@@ -37,6 +37,7 @@ import {
   type ManagedLiveToolActivitySnapshot,
   type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
+  type ProviderSecretStore,
   type RememberUserProfileResult,
   type SandboxExecutionBackend,
   type SandboxImageAttachment,
@@ -511,6 +512,8 @@ export interface ManagedAgentHostDeps {
   /** Unified SharedCapabilityRegistry shared with Live Voice (single source of truth). */
   sharedCapabilities?: SharedCapabilityRegistry;
   getUiLanguage?: () => string | null | undefined;
+  /** Optional external OS-vault secret store for provider API keys (e.g. GeminiKeyVault). */
+  secretStore?: ProviderSecretStore;
 }
 
 export interface ManagedAgentHost {
@@ -3203,7 +3206,10 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         ? deps.backend
         : deps.defaultBackendHooks?.turnExecutor
           ? createDefaultInMemoryBackend(factoryCtx, deps.defaultBackendHooks)
-          : createDurableManagedAgentBackend(factoryCtx, { hooks: deps.defaultBackendHooks });
+          : createDurableManagedAgentBackend(factoryCtx, {
+              hooks: deps.defaultBackendHooks,
+              ...(deps.secretStore ? { secretStore: deps.secretStore } : {}),
+            });
   backendRef = backend;
 
   return {

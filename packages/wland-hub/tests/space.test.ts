@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createHubServer } from '../src/server.ts';
+import { createHubServer, isAllowedViewerApiRoute } from '../src/server.ts';
 import {
   defaultVisibleSpaceDir,
   ensureSpaceSubdirs,
@@ -744,5 +744,139 @@ test(
     mkdirSync(existingSpace, { recursive: true });
     writeFileSync(join(existingSpace, 'random.txt'), 'not-hi0', 'utf8');
     assert.equal(defaultVisibleSpaceDir(fakeHome), join(fakeHome, 'Hi0-Computer-2'));
+  }),
+);
+
+test(
+  'DELETE /api/space/file deletes regular workspace files, cleans DeclaredOutputsStore, and rejects traversal/symlinks/directories',
+  withTempDir(async (dir) => {
+    const baseDataDir = join(dir, 'app-support');
+    const spaceDir = join(dir, 'user-space');
+    const outsideFile = join(dir, 'outside-secret.txt');
+    const readonlyHostDir = join(dir, 'readonly-host');
+    ensureSpaceSubdirs(spaceDir);
+    mkdirSync(readonlyHostDir, { recursive: true });
+    writeFileSync(outsideFile, 'do-not-delete', 'utf8');
+    writeFileSync(join(readonlyHostDir, 'locked.txt'), 'readonly', 'utf8');
+
+    const spaceConfig = new SpaceConfigManager(baseDataDir);
+    spaceConfig.selectSpace(spaceDir);
+    spaceConfig.addLinkedFolder(readonlyHostDir, { name: 'docs-ro', readOnly: true });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      spaceConfig,
+      agentDir: join(baseDataDir, 'agent'),
+      workspaceDir: spaceDir,
+      initialControlState: 'AGENT_CONTROL',
+    });
+
+    try {
+      const authHeaders = { Authorization: `Bearer ${hub.sessionToken}` };
+
+      // 1. Save a deliverable via POST /api/outputs so it exists on disk AND in DeclaredOutputsStore
+      const createRes = await fetch(`${hub.url}/api/outputs`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Daily Report',
+          filename: 'daily-report.md',
+          content: '# Daily Report\nAll systems green.',
+        }),
+      });
+      assert.equal(createRes.status, 200);
+      const createBody = (await createRes.json()) as {
+        ok: boolean;
+        output: { relPath: string };
+      };
+      assert.equal(createBody.ok, true);
+      const savedRel = createBody.output.relPath;
+      const savedAbs = join(spaceDir, savedRel);
+      assert.equal(existsSync(savedAbs), true);
+
+      // 2. Missing path parameter -> 400
+      const missingParamRes = await fetch(`${hub.url}/api/space/file`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      assert.equal(missingParamRes.status, 400);
+
+      // 3. Path traversal -> 403 and outside file remains intact
+      const traversalRes = await fetch(
+        `${hub.url}/api/space/file?path=${encodeURIComponent('../outside-secret.txt')}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(traversalRes.status, 403);
+      assert.equal(existsSync(outsideFile), true);
+
+      // 4. Symlink inside Space -> 403 and symlink + target remain intact
+      const linkPath = join(spaceDir, 'out', 'escape-link.txt');
+      symlinkSync(outsideFile, linkPath);
+      const symlinkRes = await fetch(
+        `${hub.url}/api/space/file?path=${encodeURIComponent('out/escape-link.txt')}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(symlinkRes.status, 403);
+      assert.equal(existsSync(outsideFile), true);
+
+      // 5. Directory -> 403 and directory remains intact
+      const subDir = join(spaceDir, 'out', 'keep-folder');
+      mkdirSync(subDir, { recursive: true });
+      const dirRes = await fetch(
+        `${hub.url}/api/space/file?path=${encodeURIComponent('out/keep-folder')}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(dirRes.status, 403);
+      assert.equal(existsSync(subDir), true);
+
+      // 6. Internal .hi0 metadata -> 403
+      const internalRes = await fetch(
+        `${hub.url}/api/space/file?path=${encodeURIComponent('.hi0/space-marker.json')}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(internalRes.status, 403);
+      assert.equal(existsSync(join(spaceDir, '.hi0', 'space-marker.json')), true);
+
+      // 7. Read-only linked host folder -> 403
+      const roRes = await fetch(
+        `${hub.url}/api/space/file?path=${encodeURIComponent('projects/docs-ro/locked.txt')}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(roRes.status, 403);
+      assert.equal(existsSync(join(readonlyHostDir, 'locked.txt')), true);
+
+      // 8. Missing file -> 404
+      const notFoundRes = await fetch(
+        `${hub.url}/api/space/file?path=${encodeURIComponent('out/does-not-exist.md')}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(notFoundRes.status, 404);
+
+      // 9. Valid regular file -> 200, unlinked from disk AND removed from DeclaredOutputsStore
+      const delRes = await fetch(`${hub.url}/api/space/file?path=${encodeURIComponent(savedRel)}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      assert.equal(delRes.status, 200);
+      const delBody = (await delRes.json()) as {
+        ok: boolean;
+        deleted: boolean;
+        removedFromRegistry: boolean;
+        recentOutputs: Array<{ path: string }>;
+      };
+      assert.equal(delBody.ok, true);
+      assert.equal(delBody.deleted, true);
+      assert.equal(delBody.removedFromRegistry, true);
+      assert.equal(existsSync(savedAbs), false);
+      assert.equal(
+        delBody.recentOutputs.some((o) => o.path.endsWith('daily-report.md')),
+        false,
+      );
+      assert.equal(isAllowedViewerApiRoute('DELETE', '/api/space/file', false), false);
+      assert.equal(isAllowedViewerApiRoute('DELETE', '/api/space/file', true), false);
+    } finally {
+      await hub.close();
+    }
   }),
 );

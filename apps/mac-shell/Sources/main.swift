@@ -1,6 +1,7 @@
 import AVFoundation
 import Cocoa
 import Darwin
+import Security
 import WebKit
 
 private struct ShellStrings {
@@ -858,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
           window.hi0Native = {
             isDesktopShell: true,
             platform: 'macos',
+            secretStorageBackend: 'macos-keychain',
             startWindowDrag: function() {
               try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag'); } catch (_) {}
             },
@@ -1377,7 +1379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.resolvePickFolder(requestId: requestId, path: nil)
                 return
             }
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
@@ -1794,12 +1796,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if wasAccessory {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window.isVisible else { return }
                 self.window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+                NSApp.activate()
             }
         }
         refreshStatusMenuTitles()
@@ -2028,7 +2030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let cancelBtn = alert.addButton(withTitle: s.cancel)
         cancelBtn.keyEquivalent = "\u{1b}"
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if alert.runModal() == .alertFirstButtonReturn {
             quitApplication()
         }
@@ -2224,7 +2226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         if !window.isVisible {
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
         }
         let safeTitle = escapeHTML(title)
         let safeDetail = escapeHTML(detail)
@@ -2894,6 +2896,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         env["HI0_PARENT_STDIN_WATCH"] = "1"
         env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
         env["HI0_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        let vaultHelperPath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
+        if !vaultHelperPath.isEmpty {
+            env["HI0_SECRET_VAULT_HELPER"] = vaultHelperPath
+            env["HI0_SECRET_VAULT_BACKEND"] = "macos-keychain"
+        }
         if dataDirInfo.isCustomOverride {
             env["HI0_DATA_DIR"] = dataDirInfo.url.path
             env["HI0_DISABLE_MCP_AUTOSYNC"] = "1"
@@ -3145,6 +3152,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
     }
+}
+
+private enum MacKeychainVault {
+    private static let service = "app.hi0.space.secrets"
+
+    private static func isValidAccount(_ account: String) -> Bool {
+        guard !account.isEmpty, account.count <= 128, !account.hasPrefix("."), !account.contains("..") else { return false }
+        return account.unicodeScalars.allSatisfy { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" || scalar == "."
+        }
+    }
+
+    static func get(account: String) -> String? {
+        guard isValidAccount(account) else { return nil }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: kCFBooleanTrue as Any,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func set(account: String, secret: String) -> Bool {
+        guard isValidAccount(account), let data = secret.data(using: .utf8) else { return false }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let attributes: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData] = data
+            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    static func delete(account: String) -> Bool {
+        guard isValidAccount(account) else { return false }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// Handles `--hi0-vault get|set|delete <account>` invoked by the local wland-hub process.
+    /// Secrets are read strictly from stdin for `set` so they never appear in argv or process lists.
+    static func handleCliIfRequested(_ args: [String]) -> Int32? {
+        guard args.count >= 4, args[1] == "--hi0-vault" else {
+            return nil
+        }
+        let action = args[2]
+        let account = args[3]
+        switch action {
+        case "get":
+            guard let secret = get(account: account) else {
+                return 2
+            }
+            if let out = secret.data(using: .utf8) {
+                FileHandle.standardOutput.write(out)
+            }
+            return 0
+        case "set":
+            let stdinData = FileHandle.standardInput.readDataToEndOfFile()
+            let secret = (String(data: stdinData, encoding: .utf8) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !secret.isEmpty else {
+                return 1
+            }
+            return set(account: account, secret: secret) ? 0 : 1
+        case "delete":
+            return delete(account: account) ? 0 : 1
+        default:
+            return 1
+        }
+    }
+}
+
+if let vaultExitCode = MacKeychainVault.handleCliIfRequested(CommandLine.arguments) {
+    exit(vaultExitCode)
 }
 
 guard let singleInstanceLock = SingleInstanceLock.acquireOrFocusExisting() else {

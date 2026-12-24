@@ -1,17 +1,33 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, Check, ChevronLeft, Copy, LoaderCircle, Plus, RotateCw, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import {
+  Bot,
+  Check,
+  ChevronLeft,
+  Copy,
+  LoaderCircle,
+  Plus,
+  RotateCw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import {
   applyMcpClientsPayload,
+  cachePendingCustomToken,
+  clearPendingCustomToken,
+  getPendingCustomToken,
   useMcpClientsLease,
   type CustomAgentSummary,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
 import {
   BUILTIN_AGENT_META,
+  isBuiltinClientConfigured,
   isBuiltinClientId,
+  resolveBuiltinClientState,
+  type AgentConnectionState,
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from '../onboarding/ai-agents';
@@ -47,38 +63,55 @@ export function DynamicIslandConnectView({
   const [focusedClientId, setFocusedClientId] = useState<BuiltinClientId | null>(null);
 
   const [creatingCustom, setCreatingCustom] = useState(false);
-  const [customToken, setCustomToken] = useState<string | null>(null);
+  const [discardingCustom, setDiscardingCustom] = useState(false);
   const [activeCustomUserId, setActiveCustomUserId] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
-  const ephemeralCustomRef = useRef<{ userId: string; copied: boolean } | null>(null);
 
-  // Share ONE store across the app: fast-poll ONLY while waiting on custom handshake.
-  const store = useMcpClientsLease(true, subView === 'custom' && Boolean(activeCustomUserId));
+  // Share ONE store across the app: fast-poll while the connect popover is open so
+  // status badges flip to Connected immediately when `lastSeenAt` arrives.
+  const store = useMcpClientsLease(true, true);
   const localClients = store.loaded ? store.clients : propClients;
   const localCustomUsers = store.loaded ? store.customUsers : propCustomUsers;
 
   const detectedClients = useMemo(
     () =>
       localClients
-        .filter((c) => isBuiltinClientId(c.id) && (c.detected || c.connected))
+        .filter((c) => isBuiltinClientId(c.id) && (c.detected || isBuiltinClientConfigured(c)))
         .sort((a, b) => {
-          if (a.connected !== b.connected) return a.connected ? -1 : 1;
-          return 0;
+          const stateRank = (s: AgentConnectionState) =>
+            s === 'connected' ? 0 : s === 'awaiting_handshake' ? 1 : 2;
+          return stateRank(resolveBuiltinClientState(a)) - stateRank(resolveBuiltinClientState(b));
         }),
     [localClients],
   );
 
   const connectedCount = useMemo(() => {
-    const builtinConn = localClients.filter((c) => c.connected).length;
+    const builtinConn = localClients.filter(
+      (c) => resolveBuiltinClientState(c) === 'connected',
+    ).length;
     const customConn = localCustomUsers.filter((u) => u.enabled && Boolean(u.connected)).length;
     return builtinConn + customConn;
   }, [localClients, localCustomUsers]);
 
+  const awaitingHandshakeCount = useMemo(() => {
+    const builtinAwaiting = localClients.filter(
+      (c) => resolveBuiltinClientState(c) === 'awaiting_handshake',
+    ).length;
+    const customAwaiting = localCustomUsers.filter(
+      (u) => u.enabled && !Boolean(u.connected),
+    ).length;
+    return builtinAwaiting + customAwaiting;
+  }, [localClients, localCustomUsers]);
+
   const activePreviewId: BuiltinClientId | null = useMemo(() => {
     if (focusedClientId && focusedClientId in BUILTIN_AGENT_META) return focusedClientId;
-    const firstConnected = detectedClients.find((c) => c.connected);
-    if (firstConnected) return firstConnected.id;
+    const firstLive = detectedClients.find((c) => resolveBuiltinClientState(c) === 'connected');
+    if (firstLive) return firstLive.id;
+    const firstAwaiting = detectedClients.find(
+      (c) => resolveBuiltinClientState(c) === 'awaiting_handshake',
+    );
+    if (firstAwaiting) return firstAwaiting.id;
     return null;
   }, [detectedClients, focusedClientId]);
 
@@ -93,8 +126,9 @@ export function DynamicIslandConnectView({
     setFocusedClientId(client.id);
     setHintTone('idle');
     setHintText('');
+    const configured = isBuiltinClientConfigured(client);
     try {
-      const res = client.connected
+      const res = configured
         ? await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}`, { method: 'DELETE' })
         : await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
             method: 'POST',
@@ -102,6 +136,7 @@ export function DynamicIslandConnectView({
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
         clients?: HostMcpClientStatus[];
+        users?: McpOsUser[];
         error?: string;
       };
       if (!res.ok || !data.ok) {
@@ -109,8 +144,20 @@ export function DynamicIslandConnectView({
         setHintText(data.error || t('drawer.connect.error'));
         return;
       }
-      if (Array.isArray(data.clients)) {
-        applyMcpClientsPayload({ clients: data.clients });
+      if (Array.isArray(data.clients) || Array.isArray(data.users)) {
+        applyMcpClientsPayload({
+          ...(Array.isArray(data.clients) ? { clients: data.clients } : {}),
+          ...(Array.isArray(data.users) ? { users: data.users } : {}),
+        });
+      }
+      if (!configured) {
+        const meta = BUILTIN_AGENT_META[client.id];
+        if (meta) {
+          setHintTone('ok');
+          setHintText(
+            `${t(meta.openTipKey, { name: meta.name })} · ${t(meta.connectHintKey, { name: meta.name })}`,
+          );
+        }
       }
       onAgentChanged?.();
     } catch {
@@ -121,40 +168,11 @@ export function DynamicIslandConnectView({
     }
   }
 
-  const localCustomUsersRef = useRef(localCustomUsers);
-  localCustomUsersRef.current = localCustomUsers;
-
-  function cleanupUnusedEphemeralSlot() {
-    const eph = ephemeralCustomRef.current;
-    ephemeralCustomRef.current = null;
-    if (!eph || eph.copied) return;
-    const match = localCustomUsersRef.current.find((u) => u.id === eph.userId);
-    if (match?.connected) return;
-    void hubFetch(`/api/users/${encodeURIComponent(eph.userId)}`, { method: 'DELETE' })
-      .then((res) => res.json().catch(() => null))
-      .then((data) => {
-        if (data && typeof data === 'object' && 'users' in data) {
-          applyMcpClientsPayload(data as { users?: McpOsUser[] });
-          onAgentChanged?.();
-        }
-      })
-      .catch(() => null);
-  }
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
-  useEffect(() => {
-    return () => {
-      cleanupUnusedEphemeralSlot();
-    };
-  }, []);
-
   async function openNewCustomAgent() {
     if (creatingCustom) return;
-    cleanupUnusedEphemeralSlot();
     setSubView('custom');
     setCustomError(null);
     setActiveCustomUserId(null);
-    setCustomToken(null);
     setCopiedJson(false);
     setCreatingCustom(true);
     try {
@@ -180,11 +198,10 @@ export function DynamicIslandConnectView({
         setCustomError(data.error || t('drawer.connect.error'));
         return;
       }
+      cachePendingCustomToken(data.user.id, data.token);
       if (Array.isArray(data.users)) {
         applyMcpClientsPayload({ users: data.users });
       }
-      ephemeralCustomRef.current = { userId: data.user.id, copied: false };
-      setCustomToken(data.token);
       setActiveCustomUserId(data.user.id);
       onAgentChanged?.();
     } catch {
@@ -194,8 +211,39 @@ export function DynamicIslandConnectView({
     }
   }
 
+  async function handleDiscardCustomSlot(userId: string) {
+    if (discardingCustom || creatingCustom) return;
+    setDiscardingCustom(true);
+    setCustomError(null);
+    try {
+      const res = await hubFetch(`/api/users/${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        users?: McpOsUser[];
+        error?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        setCustomError(data.error || t('drawer.connect.error'));
+        return;
+      }
+      clearPendingCustomToken(userId);
+      if (Array.isArray(data.users)) {
+        applyMcpClientsPayload({ users: data.users });
+      }
+      setActiveCustomUserId(null);
+      setSubView('grid');
+      onAgentChanged?.();
+    } catch {
+      setCustomError(t('drawer.connect.error'));
+    } finally {
+      setDiscardingCustom(false);
+    }
+  }
+
   async function handleRegenerateCustomToken(userId: string) {
-    if (creatingCustom) return;
+    if (creatingCustom || discardingCustom) return;
     setCreatingCustom(true);
     setCustomError(null);
     try {
@@ -212,19 +260,16 @@ export function DynamicIslandConnectView({
         setCustomError(rotateData.error || t('drawer.connect.error'));
         return;
       }
+      cachePendingCustomToken(userId, rotateData.token);
       if (Array.isArray(rotateData.users)) {
         applyMcpClientsPayload({ users: rotateData.users });
       }
-      setCustomToken(rotateData.token);
       const nextPrompt = buildCustomAgentConnectPrompt({
         token: rotateData.token,
         includeToken: true,
         locale,
       });
       void navigator.clipboard?.writeText(nextPrompt).catch(() => null);
-      if (ephemeralCustomRef.current?.userId === userId) {
-        ephemeralCustomRef.current.copied = true;
-      }
       setCopiedJson(true);
       window.setTimeout(() => setCopiedJson(false), 1600);
       onAgentChanged?.();
@@ -234,6 +279,15 @@ export function DynamicIslandConnectView({
       setCreatingCustom(false);
     }
   }
+
+  const activeCustomUser = activeCustomUserId
+    ? (localCustomUsers.find((u) => u.id === activeCustomUserId) ?? null)
+    : null;
+  const customHandshakeConnected = Boolean(activeCustomUser?.connected);
+  const customToken =
+    activeCustomUserId && !customHandshakeConnected
+      ? getPendingCustomToken(activeCustomUserId)
+      : null;
 
   const customSnippet = useMemo(() => {
     if (!customToken && !activeCustomUserId) return null;
@@ -246,19 +300,12 @@ export function DynamicIslandConnectView({
 
   function handleCopySnippet() {
     if (!customSnippet) return;
-    if (ephemeralCustomRef.current && ephemeralCustomRef.current.userId === activeCustomUserId) {
-      ephemeralCustomRef.current.copied = true;
-    }
     void navigator.clipboard?.writeText(customSnippet).catch(() => null);
     setCopiedJson(true);
     window.setTimeout(() => setCopiedJson(false), 1600);
   }
 
   if (subView === 'custom') {
-    const activeCustomUser = activeCustomUserId
-      ? (localCustomUsers.find((u) => u.id === activeCustomUserId) ?? null)
-      : null;
-    const customHandshakeConnected = Boolean(activeCustomUser?.connected);
     const customHeading =
       activeCustomUser && !activeCustomUser.autoNamePending
         ? activeCustomUser.displayName
@@ -271,11 +318,9 @@ export function DynamicIslandConnectView({
             type="button"
             className="hi0-di-connect__back"
             onClick={() => {
-              cleanupUnusedEphemeralSlot();
               setSubView('grid');
               setCustomError(null);
               setActiveCustomUserId(null);
-              setCustomToken(null);
             }}
           >
             <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
@@ -285,10 +330,7 @@ export function DynamicIslandConnectView({
             type="button"
             className="hi0-di-micro-btn"
             aria-label={t('common.close')}
-            onClick={() => {
-              cleanupUnusedEphemeralSlot();
-              onClose();
-            }}
+            onClick={onClose}
           >
             <X size={12.5} aria-hidden="true" />
           </button>
@@ -334,7 +376,7 @@ export function DynamicIslandConnectView({
                   <button
                     type="button"
                     className="hi0-di-custom__copy"
-                    disabled={creatingCustom}
+                    disabled={creatingCustom || discardingCustom}
                     onClick={() => void handleRegenerateCustomToken(activeCustomUserId)}
                   >
                     {creatingCustom ? (
@@ -347,20 +389,13 @@ export function DynamicIslandConnectView({
                 ) : null
               ) : null}
             </div>
+            {!customHandshakeConnected && !customToken && activeCustomUserId ? (
+              <p className="hi0-di-custom__warn" role="status">
+                {t('drawer.connect.customRegenerateWarning')}
+              </p>
+            ) : null}
             {!customHandshakeConnected ? (
-              <pre
-                className="hi0-di-custom__prompt"
-                onCopy={() => {
-                  if (
-                    ephemeralCustomRef.current &&
-                    ephemeralCustomRef.current.userId === activeCustomUserId
-                  ) {
-                    ephemeralCustomRef.current.copied = true;
-                  }
-                }}
-              >
-                {customSnippet}
-              </pre>
+              <pre className="hi0-di-custom__prompt">{customSnippet}</pre>
             ) : null}
           </div>
         ) : creatingCustom ? (
@@ -374,19 +409,31 @@ export function DynamicIslandConnectView({
           </div>
         ) : null}
 
-        {connectedCount > 0 ? (
+        {(!customHandshakeConnected && activeCustomUserId) || connectedCount > 0 ? (
           <div className="hi0-di-connect__foot">
-            <span />
-            <button
-              type="button"
-              className="hi0-di-connect__done"
-              onClick={() => {
-                cleanupUnusedEphemeralSlot();
-                onClose();
-              }}
-            >
-              {t('drawer.connect.done')}
-            </button>
+            {!customHandshakeConnected && activeCustomUserId ? (
+              <button
+                type="button"
+                className="hi0-di-custom__discard"
+                data-action="discard-custom-slot"
+                disabled={discardingCustom || creatingCustom}
+                onClick={() => void handleDiscardCustomSlot(activeCustomUserId)}
+              >
+                {discardingCustom ? (
+                  <LoaderCircle size={11} className="hi0-di-spin-icon" aria-hidden="true" />
+                ) : (
+                  <Trash2 size={11} aria-hidden="true" />
+                )}
+                <span>{t('drawer.connect.customDiscard')}</span>
+              </button>
+            ) : (
+              <span />
+            )}
+            {connectedCount > 0 ? (
+              <button type="button" className="hi0-di-connect__done" onClick={onClose}>
+                {t('drawer.connect.done')}
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -399,13 +446,15 @@ export function DynamicIslandConnectView({
         <span className="hi0-di-connect__status">
           <span
             className="hi0-di-status-dot"
-            data-tone={connectedCount > 0 ? 'ready' : 'red'}
+            data-tone={connectedCount > 0 ? 'ready' : awaitingHandshakeCount > 0 ? 'warn' : 'red'}
             aria-hidden="true"
           />
           <span>
             {connectedCount > 0
               ? tp('drawer.connect.tagConnected', connectedCount)
-              : t('drawer.state.unconnected')}
+              : awaitingHandshakeCount > 0
+                ? t('settings.mcp.status.awaitingHandshake')
+                : t('drawer.state.unconnected')}
           </span>
         </span>
         <button
@@ -459,13 +508,23 @@ export function DynamicIslandConnectView({
           {detectedClients.map((client) => {
             const meta = BUILTIN_AGENT_META[client.id];
             const isBusy = busyId === client.id;
+            const state = resolveBuiltinClientState(client);
+            const isConnected = state === 'connected';
+            const isAwaiting = state === 'awaiting_handshake';
+            const statusText = isConnected
+              ? t('settings.mcp.status.connected')
+              : isAwaiting
+                ? t('settings.mcp.status.awaitingHandshake')
+                : t('settings.mcp.status.notConnected');
             return (
               <button
                 key={client.id}
                 type="button"
                 className="hi0-di-orb-item"
-                data-connected={client.connected}
+                data-state={state}
+                data-connected={isConnected}
                 disabled={Boolean(busyId) && !isBusy}
+                title={`${meta?.name || client.name} · ${statusText}`}
                 onMouseEnter={() => setFocusedClientId(client.id)}
                 onMouseLeave={() => {
                   if (!busyId) setFocusedClientId((prev) => (prev === client.id ? null : prev));
@@ -490,26 +549,36 @@ export function DynamicIslandConnectView({
                       aria-hidden="true"
                     />
                   ) : null}
-                  <span className="hi0-di-orb-badge" aria-hidden="true">
-                    <Check size={10} strokeWidth={3} />
+                  <span className="hi0-di-orb-badge" data-state={state} aria-hidden="true">
+                    {isAwaiting ? (
+                      <LoaderCircle size={9.5} className="hi0-di-spin-icon" strokeWidth={2.6} />
+                    ) : (
+                      <Check size={10} strokeWidth={3} />
+                    )}
                   </span>
                 </span>
                 <span className="hi0-di-orb-name">{meta?.name || client.name}</span>
+                {isAwaiting ? (
+                  <span className="hi0-di-orb-state" data-state="awaiting_handshake">
+                    {t('settings.mcp.status.awaitingHandshake')}
+                  </span>
+                ) : null}
               </button>
             );
           })}
 
           {localCustomUsers.map((u) => {
             const isConnected = u.enabled && Boolean(u.connected);
+            const state: AgentConnectionState = isConnected ? 'connected' : 'awaiting_handshake';
+            const isAwaiting = state === 'awaiting_handshake';
             return (
               <button
                 key={u.id}
                 type="button"
                 className="hi0-di-orb-item"
+                data-state={state}
                 data-connected={isConnected}
                 onClick={() => {
-                  cleanupUnusedEphemeralSlot();
-                  setCustomToken(null);
                   setCustomError(null);
                   setActiveCustomUserId(u.id);
                   setSubView('custom');
@@ -522,11 +591,20 @@ export function DynamicIslandConnectView({
                   <span className="hi0-di-orb-initials" aria-hidden="true">
                     {(u.displayName.trim().slice(0, 2) || 'AI').toUpperCase()}
                   </span>
-                  <span className="hi0-di-orb-badge" aria-hidden="true">
-                    <Check size={10} strokeWidth={3} />
+                  <span className="hi0-di-orb-badge" data-state={state} aria-hidden="true">
+                    {isAwaiting ? (
+                      <LoaderCircle size={9.5} className="hi0-di-spin-icon" strokeWidth={2.6} />
+                    ) : (
+                      <Check size={10} strokeWidth={3} />
+                    )}
                   </span>
                 </span>
                 <span className="hi0-di-orb-name">{u.displayName}</span>
+                {isAwaiting ? (
+                  <span className="hi0-di-orb-state" data-state="awaiting_handshake">
+                    {t('settings.mcp.status.awaitingHandshake')}
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -545,8 +623,8 @@ export function DynamicIslandConnectView({
         </div>
       </div>
 
-      {hintTone === 'error' && hintText ? (
-        <p className="hi0-di-connect__hint" data-tone="error">
+      {hintText ? (
+        <p className="hi0-di-connect__hint" data-tone={hintTone}>
           {hintText}
         </p>
       ) : null}
@@ -556,7 +634,7 @@ export function DynamicIslandConnectView({
         <button
           type="button"
           className="hi0-di-connect__done"
-          disabled={connectedCount === 0}
+          disabled={connectedCount === 0 && awaitingHandshakeCount === 0}
           onClick={onClose}
         >
           {t('drawer.connect.done')}

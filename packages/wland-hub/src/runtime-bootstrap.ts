@@ -180,6 +180,28 @@ function sanitizeFileStem(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'hi0-runtime';
 }
 
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message || err.name || '未知错误';
+  }
+  if (typeof err === 'string') {
+    return err.trim() || '未知错误';
+  }
+  if (err === null || err === undefined) {
+    return '未知错误';
+  }
+  if (
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string'
+  ) {
+    const msg = (err as { message: string }).message.trim();
+    if (msg) return msg;
+  }
+  const str = String(err);
+  return str && str !== '[object Object]' ? str : '未知错误';
+}
+
 export function computeRuntimeDiskPreflightBytes(params: {
   sizeBytes: number;
   isGzip: boolean;
@@ -335,7 +357,12 @@ export class RuntimeBootstrapManager {
 
     const hostPlatform = getHostPlatform();
     const runtimeEngine: VmRuntimeKind =
-      this.driver.runtime ?? (hostPlatform === 'win32' ? 'wsl2' : 'apple-container');
+      this.driver.runtime ??
+      (hostPlatform === 'win32'
+        ? 'wsl2'
+        : hostPlatform === 'darwin'
+          ? 'apple-container'
+          : 'docker');
     const runtimeImageFormat: 'oci' | 'wsl-rootfs' =
       this.driver.imageFormat ?? (runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci');
     const guestArch: GuestArch = this.driver.guestArch ?? getDefaultGuestArch();
@@ -559,400 +586,502 @@ export class RuntimeBootstrapManager {
     gen: number,
   ): Promise<RuntimeBootstrapSnapshot> {
     const isStale = () => signal.aborted || gen !== this.runGeneration;
-    if (this.state.phase !== 'need_container_cli') {
-      this.patch({
-        phase: 'checking',
-        ready: false,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        percent: 0,
-        error: null,
-        errorCode: null,
-        canRetry: false,
-        speedBps: 0,
-        etaSec: null,
-      });
-    }
-
-    // 1. Check container/VM engine availability
-    const diag: EngineDiagnostics = this.driver.getEngineDiagnostics
-      ? await this.driver.getEngineDiagnostics()
-      : { available: await this.driver.checkContainerCli() };
-    const hasCli = diag.available;
-    if (isStale()) return this.getSnapshot();
-    const engineLabel = engineDisplayName(this.state.runtimeEngine);
-    this.patch({ containerCliInstalled: hasCli, needsReboot: Boolean(diag.needsReboot) });
-    if (!hasCli) {
-      this.patch({
-        phase: 'need_container_cli',
-        error: diag.message || `未检测到 ${engineLabel} 隔离引擎，请先安装后再继续。`,
-        errorCode: 'CONTAINER_CLI_MISSING',
-        canRetry: true,
-      });
-      return this.getSnapshot();
-    }
-
-    // 2. Ensure container/VM engine is started & initialized
-    this.patch({ phase: 'starting_engine' });
     try {
-      await this.driver.ensureSystemStarted();
-    } catch (err) {
-      this.patch({
-        phase: 'error',
-        error: `启动 ${engineLabel} 引擎失败：${(err as Error).message}`,
-        errorCode: 'ENGINE_START_FAILED',
-        canRetry: true,
-      });
-      return this.getSnapshot();
-    }
-    if (isStale()) return this.getSnapshot();
-
-    // 3. Check local image presence & offline-safe remote manifest freshness
-    const imageExists = await this.driver.hasImage(this.driver.image);
-    if (isStale()) return this.getSnapshot();
-    this.patch({ imagePresent: imageExists });
-
-    let preFetchedManifest: RuntimeImageManifest | null = null;
-    let needsImageImport = !imageExists;
-    let upgradingExistingImage = false;
-
-    if (imageExists && this.checkRemoteFreshness && !this.directTarballUrl) {
-      const installedState = this.readInstalledImageState();
-      try {
-        const remoteManifest = await this.resolveManifest(
-          opts,
-          signal,
-          this.freshnessCheckTimeoutMs,
-        );
-        if (isStale()) return this.getSnapshot();
-        if (
-          isRuntimeImageOutdated(installedState, remoteManifest, {
-            image: this.driver.image,
-            arch: this.state.guestArch,
-            format: this.state.runtimeImageFormat,
-          })
-        ) {
-          preFetchedManifest = remoteManifest;
-          needsImageImport = true;
-          upgradingExistingImage = true;
-        } else if (installedState) {
-          this.patch({
-            installedImageVersion: installedState.version,
-            installedImageSha256: installedState.sha256,
-          });
-        }
-      } catch {
-        // Offline-safe: if remote manifest is unreachable and local image exists, boot local image.
-      }
-    }
-
-    if (needsImageImport) {
-      // 4. Resolve manifest & download runtime archive with HTTP Range resume
-      let manifest: RuntimeImageManifest;
-      if (preFetchedManifest) {
-        manifest = preFetchedManifest;
-      } else {
-        try {
-          manifest = await this.resolveManifest(opts, signal);
-        } catch (err) {
-          if (isStale()) return this.getSnapshot();
-          this.patch({
-            phase: 'error',
-            error: `无法获取运行环境清单：${(err as Error).message}`,
-            errorCode: 'MANIFEST_FETCH_FAILED',
-            canRetry: true,
-          });
-          return this.getSnapshot();
-        }
-      }
-      if (isStale()) return this.getSnapshot();
-
-      const mirrors = (manifest.mirrors ?? []).filter(
-        (u): u is string => typeof u === 'string' && u.trim().length > 0,
-      );
-      const primary = manifest.url?.trim() || '';
-      const rawUrls =
-        opts.cnMirror && mirrors.length > 0 ? [...mirrors, primary] : [primary, ...mirrors];
-      const candidateUrls = Array.from(new Set(rawUrls.filter((u) => u.length > 0)));
-      if (candidateUrls.length === 0) {
+      if (this.state.phase !== 'need_container_cli') {
         this.patch({
-          phase: 'error',
-          error: '运行环境清单中缺少有效下载地址。',
-          errorCode: 'MANIFEST_FETCH_FAILED',
-          canRetry: true,
+          phase: 'checking',
+          ready: false,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 0,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+          speedBps: 0,
+          etaSec: null,
         });
-        return this.getSnapshot();
       }
 
-      mkdirSync(this.cacheDir, { recursive: true });
-      const stem = sanitizeFileStem(
-        `${manifest.image || this.driver.image}-${manifest.arch || 'arm64'}`,
-      );
-      const isGzip =
-        manifest.compression === 'gzip' ||
-        /\.tar\.gz($|\?)/i.test(manifest.url) ||
-        /\.tgz($|\?)/i.test(manifest.url);
-      const partPath = join(this.cacheDir, `${stem}.${isGzip ? 'tar.gz' : 'tar'}.part`);
-      const chunksMetaPath = `${partPath}.chunks.json`;
-      const tarPath = join(this.cacheDir, `${stem}.tar`);
-      const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+      const engineLabel = engineDisplayName(this.state.runtimeEngine);
 
-      // Disk space preflight before downloading a multi-hundred-MB archive
-      if (manifest.sizeBytes && manifest.sizeBytes > 0) {
-        try {
-          const fsStats = statfsSync(this.cacheDir);
-          const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
-          const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
-          const requiredBytes = computeRuntimeDiskPreflightBytes({
-            sizeBytes: manifest.sizeBytes,
-            isGzip,
-            supportsGzipArchive,
-            upgradingExistingImage,
-            runtimeEngine: this.state.runtimeEngine,
-            existingPartBytes,
-          });
-          if (Number.isFinite(freeBytes) && freeBytes > 0 && requiredBytes > freeBytes) {
-            const needGb = (
-              Math.max(requiredBytes, manifest.sizeBytes) /
-              (1024 * 1024 * 1024)
-            ).toFixed(1);
-            const freeGb = (freeBytes / (1024 * 1024 * 1024)).toFixed(1);
-            this.patch({
-              phase: 'error',
-              error: `磁盘剩余空间不足（当前可用 ${freeGb} GB，至少需要约 ${needGb} GB），请清理空间后重试。`,
-              errorCode: 'DOWNLOAD_FAILED',
-              canRetry: true,
-            });
-            return this.getSnapshot();
-          }
-        } catch {
-          // Ignore statfs failures on virtual/unsupported filesystems
-        }
-      }
-
-      const readPartProgressBytes = (): number => {
-        if (existsSync(chunksMetaPath)) {
-          try {
-            const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
-              totalBytes?: number;
-              chunkSize?: number;
-              done?: number[];
-            };
-            if (
-              typeof saved.totalBytes === 'number' &&
-              saved.totalBytes > 0 &&
-              typeof saved.chunkSize === 'number' &&
-              saved.chunkSize > 0 &&
-              Array.isArray(saved.done)
-            ) {
-              let bytes = 0;
-              for (const idx of saved.done) {
-                if (Number.isInteger(idx) && idx >= 0) {
-                  const start = idx * saved.chunkSize;
-                  const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
-                  if (end >= start) bytes += end - start + 1;
-                }
-              }
-              return bytes;
-            }
-          } catch {
-            // Fall back to raw file size below
-          }
-        }
-        return existsSync(partPath) ? statSync(partPath).size : 0;
-      };
-
-      const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
-      let downloaded = false;
-      let verifiedCachedPart = false;
-      let lastDownloadError: Error | null = null;
-
-      // Reuse an already-downloaded and SHA-256-verified cached archive on retry without network fetches
-      if (expectedSha && existsSync(partPath)) {
-        try {
-          const partSize = statSync(partPath).size;
-          if (partSize > 0 && (!manifest.sizeBytes || partSize === manifest.sizeBytes)) {
-            this.patch({
-              phase: 'verifying',
-              downloadedBytes: partSize,
-              totalBytes: manifest.sizeBytes || partSize,
-              percent: 100,
-              speedBps: 0,
-              etaSec: null,
-            });
-            const existingSha = (await computeFileSha256(partPath)).toLowerCase();
-            if (isStale()) return this.getSnapshot();
-            if (existingSha === expectedSha) {
-              downloaded = true;
-              verifiedCachedPart = true;
-            } else if (manifest.sizeBytes && partSize === manifest.sizeBytes) {
-              try {
-                rmSync(partPath, { force: true });
-                rmSync(chunksMetaPath, { force: true });
-              } catch {
-                // Ignore cleanup failure
-              }
-            }
-          }
-        } catch {
-          // Fall back to download loop below
-        }
-      }
-
-      const MAX_URL_AUTO_RESUMES = 4;
-      if (!downloaded) {
-        for (const url of candidateUrls) {
-          if (isStale()) return this.getSnapshot();
-          for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
-            if (isStale() || signal.aborted) break;
-            const beforeBytes = readPartProgressBytes();
-            try {
-              const usedParallel = await this.tryDownloadParallel(
-                url,
-                partPath,
-                manifest.sizeBytes ?? 0,
-                signal,
-              );
-              if (!usedParallel) {
-                await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
-              }
-              downloaded = true;
-              break;
-            } catch (err) {
-              lastDownloadError = err as Error;
-              if (signal.aborted || isStale()) break;
-              const afterBytes = readPartProgressBytes();
-              const madeProgress = afterBytes > beforeBytes;
-              // Silently auto-resume on transient mid-stream EOF/disconnects when progress was made
-              // (or once when there is no alternate mirror to fail over to).
-              if (
-                attempt < MAX_URL_AUTO_RESUMES &&
-                (madeProgress || (candidateUrls.length === 1 && attempt === 1))
-              ) {
-                await new Promise((r) => setTimeout(r, 400 * attempt));
-                continue;
-              }
-              break;
-            }
-          }
-          if (downloaded) break;
-        }
-      }
-
-      if (isStale()) return this.getSnapshot();
-      if (!downloaded) {
+      // 1. Check container/VM engine availability
+      let diag: EngineDiagnostics;
+      try {
+        diag = this.driver.getEngineDiagnostics
+          ? await this.driver.getEngineDiagnostics()
+          : { available: await this.driver.checkContainerCli() };
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
         this.patch({
           phase: 'error',
-          error: `镜像下载中断：${lastDownloadError?.message ?? '网络连接异常'}（支持断点续传）`,
-          errorCode: 'DOWNLOAD_FAILED',
+          ready: false,
+          error: `检测 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
+          errorCode: 'ENGINE_START_FAILED',
           canRetry: true,
           speedBps: 0,
           etaSec: null,
         });
         return this.getSnapshot();
       }
+      const hasCli = diag.available;
+      if (isStale()) return this.getSnapshot();
+      this.patch({ containerCliInstalled: hasCli, needsReboot: Boolean(diag.needsReboot) });
+      if (!hasCli) {
+        this.patch({
+          phase: 'need_container_cli',
+          error: diag.message || `未检测到 ${engineLabel} 隔离引擎，请先安装后再继续。`,
+          errorCode: 'CONTAINER_CLI_MISSING',
+          canRetry: true,
+        });
+        return this.getSnapshot();
+      }
 
-      // 5. Verify SHA-256 checksum
-      if (expectedSha && !verifiedCachedPart) {
-        this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
-        const actualSha = (await computeFileSha256(partPath)).toLowerCase();
-        if (actualSha !== expectedSha) {
-          try {
-            rmSync(partPath, { force: true });
-            rmSync(chunksMetaPath, { force: true });
-          } catch {
-            // Ignore cleanup failure
+      // 2. Ensure container/VM engine is started & initialized
+      this.patch({ phase: 'starting_engine' });
+      try {
+        await this.driver.ensureSystemStarted();
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
+          errorCode: 'ENGINE_START_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      }
+      if (isStale()) return this.getSnapshot();
+
+      // 3. Check local image presence & offline-safe remote manifest freshness
+      let imageExists: boolean;
+      try {
+        imageExists = await this.driver.hasImage(this.driver.image);
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `检查本地运行环境镜像失败：${formatErrorMessage(err)}`,
+          errorCode: 'ENGINE_START_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      }
+      if (isStale()) return this.getSnapshot();
+      this.patch({ imagePresent: imageExists });
+
+      let preFetchedManifest: RuntimeImageManifest | null = null;
+      let needsImageImport = !imageExists;
+      let upgradingExistingImage = false;
+
+      if (imageExists && this.checkRemoteFreshness && !this.directTarballUrl) {
+        const installedState = this.readInstalledImageState();
+        try {
+          const remoteManifest = await this.resolveManifest(
+            opts,
+            signal,
+            this.freshnessCheckTimeoutMs,
+          );
+          if (isStale()) return this.getSnapshot();
+          if (
+            isRuntimeImageOutdated(installedState, remoteManifest, {
+              image: this.driver.image,
+              arch: this.state.guestArch,
+              format: this.state.runtimeImageFormat,
+            })
+          ) {
+            preFetchedManifest = remoteManifest;
+            needsImageImport = true;
+            upgradingExistingImage = true;
+          } else if (installedState) {
+            this.patch({
+              installedImageVersion: installedState.version,
+              installedImageSha256: installedState.sha256,
+            });
           }
+        } catch {
+          // Offline-safe: if remote manifest is unreachable and local image exists, boot local image.
+        }
+      }
+
+      if (needsImageImport) {
+        // 4. Resolve manifest & download runtime archive with HTTP Range resume
+        let manifest: RuntimeImageManifest;
+        if (preFetchedManifest) {
+          manifest = preFetchedManifest;
+        } else {
+          try {
+            manifest = await this.resolveManifest(opts, signal);
+          } catch (err) {
+            if (isStale()) return this.getSnapshot();
+            this.patch({
+              phase: 'error',
+              ready: false,
+              error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
+              errorCode: 'MANIFEST_FETCH_FAILED',
+              canRetry: true,
+              speedBps: 0,
+              etaSec: null,
+            });
+            return this.getSnapshot();
+          }
+        }
+        if (isStale()) return this.getSnapshot();
+
+        const mirrors = (manifest.mirrors ?? []).filter(
+          (u): u is string => typeof u === 'string' && u.trim().length > 0,
+        );
+        const primary = manifest.url?.trim() || '';
+        const rawUrls =
+          opts.cnMirror && mirrors.length > 0 ? [...mirrors, primary] : [primary, ...mirrors];
+        const candidateUrls = Array.from(new Set(rawUrls.filter((u) => u.length > 0)));
+        if (candidateUrls.length === 0) {
           this.patch({
             phase: 'error',
-            downloadedBytes: 0,
-            percent: 0,
-            error: '镜像完整性校验失败（SHA-256 不匹配），已清除损坏缓存，请点击重试。',
-            errorCode: 'CHECKSUM_MISMATCH',
+            error: '运行环境清单中缺少有效下载地址。',
+            errorCode: 'MANIFEST_FETCH_FAILED',
             canRetry: true,
           });
           return this.getSnapshot();
         }
+
+        try {
+          mkdirSync(this.cacheDir, { recursive: true });
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `无法创建镜像缓存目录：${formatErrorMessage(err)}`,
+            errorCode: 'DOWNLOAD_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        const stem = sanitizeFileStem(
+          `${manifest.image || this.driver.image}-${manifest.arch || 'arm64'}`,
+        );
+        const isGzip =
+          manifest.compression === 'gzip' ||
+          /\.tar\.gz($|\?)/i.test(manifest.url) ||
+          /\.tgz($|\?)/i.test(manifest.url);
+        const partPath = join(this.cacheDir, `${stem}.${isGzip ? 'tar.gz' : 'tar'}.part`);
+        const chunksMetaPath = `${partPath}.chunks.json`;
+        const tarPath = join(this.cacheDir, `${stem}.tar`);
+        const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+
+        // Disk space preflight before downloading a multi-hundred-MB archive
+        if (manifest.sizeBytes && manifest.sizeBytes > 0) {
+          try {
+            const fsStats = statfsSync(this.cacheDir);
+            const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+            const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+            const requiredBytes = computeRuntimeDiskPreflightBytes({
+              sizeBytes: manifest.sizeBytes,
+              isGzip,
+              supportsGzipArchive,
+              upgradingExistingImage,
+              runtimeEngine: this.state.runtimeEngine,
+              existingPartBytes,
+            });
+            if (Number.isFinite(freeBytes) && freeBytes > 0 && requiredBytes > freeBytes) {
+              const needGb = (
+                Math.max(requiredBytes, manifest.sizeBytes) /
+                (1024 * 1024 * 1024)
+              ).toFixed(1);
+              const freeGb = (freeBytes / (1024 * 1024 * 1024)).toFixed(1);
+              this.patch({
+                phase: 'error',
+                error: `磁盘剩余空间不足（当前可用 ${freeGb} GB，至少需要约 ${needGb} GB），请清理空间后重试。`,
+                errorCode: 'DOWNLOAD_FAILED',
+                canRetry: true,
+              });
+              return this.getSnapshot();
+            }
+          } catch {
+            // Ignore statfs failures on virtual/unsupported filesystems
+          }
+        }
+
+        const readPartProgressBytes = (): number => {
+          if (existsSync(chunksMetaPath)) {
+            try {
+              const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
+                totalBytes?: number;
+                chunkSize?: number;
+                done?: number[];
+              };
+              if (
+                typeof saved.totalBytes === 'number' &&
+                saved.totalBytes > 0 &&
+                typeof saved.chunkSize === 'number' &&
+                saved.chunkSize > 0 &&
+                Array.isArray(saved.done)
+              ) {
+                let bytes = 0;
+                for (const idx of saved.done) {
+                  if (Number.isInteger(idx) && idx >= 0) {
+                    const start = idx * saved.chunkSize;
+                    const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
+                    if (end >= start) bytes += end - start + 1;
+                  }
+                }
+                return bytes;
+              }
+            } catch {
+              // Fall back to raw file size below
+            }
+          }
+          return existsSync(partPath) ? statSync(partPath).size : 0;
+        };
+
+        const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
+        let downloaded = false;
+        let verifiedCachedPart = false;
+        let lastDownloadError: Error | null = null;
+
+        // Reuse an already-downloaded and SHA-256-verified cached archive on retry without network fetches
+        if (expectedSha && existsSync(partPath)) {
+          try {
+            const partSize = statSync(partPath).size;
+            if (partSize > 0 && (!manifest.sizeBytes || partSize === manifest.sizeBytes)) {
+              this.patch({
+                phase: 'verifying',
+                downloadedBytes: partSize,
+                totalBytes: manifest.sizeBytes || partSize,
+                percent: 100,
+                speedBps: 0,
+                etaSec: null,
+              });
+              const existingSha = (await computeFileSha256(partPath)).toLowerCase();
+              if (isStale()) return this.getSnapshot();
+              if (existingSha === expectedSha) {
+                downloaded = true;
+                verifiedCachedPart = true;
+              } else if (manifest.sizeBytes && partSize === manifest.sizeBytes) {
+                try {
+                  rmSync(partPath, { force: true });
+                  rmSync(chunksMetaPath, { force: true });
+                } catch {
+                  // Ignore cleanup failure
+                }
+              }
+            }
+          } catch {
+            // Fall back to download loop below
+          }
+        }
+
+        const MAX_URL_AUTO_RESUMES = 4;
+        if (!downloaded) {
+          for (const url of candidateUrls) {
+            if (isStale()) return this.getSnapshot();
+            for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
+              if (isStale() || signal.aborted) break;
+              const beforeBytes = readPartProgressBytes();
+              try {
+                const usedParallel = await this.tryDownloadParallel(
+                  url,
+                  partPath,
+                  manifest.sizeBytes ?? 0,
+                  signal,
+                );
+                if (!usedParallel) {
+                  await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
+                }
+                downloaded = true;
+                break;
+              } catch (err) {
+                lastDownloadError = err as Error;
+                if (signal.aborted || isStale()) break;
+                const afterBytes = readPartProgressBytes();
+                const madeProgress = afterBytes > beforeBytes;
+                // Silently auto-resume on transient mid-stream EOF/disconnects when progress was made
+                // (or once when there is no alternate mirror to fail over to).
+                if (
+                  attempt < MAX_URL_AUTO_RESUMES &&
+                  (madeProgress || (candidateUrls.length === 1 && attempt === 1))
+                ) {
+                  await new Promise((r) => setTimeout(r, 400 * attempt));
+                  continue;
+                }
+                break;
+              }
+            }
+            if (downloaded) break;
+          }
+        }
+
+        if (isStale()) return this.getSnapshot();
+        if (!downloaded) {
+          this.patch({
+            phase: 'error',
+            error: `镜像下载中断：${lastDownloadError?.message ?? '网络连接异常'}（支持断点续传）`,
+            errorCode: 'DOWNLOAD_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+
+        // 5. Verify SHA-256 checksum
+        if (expectedSha && !verifiedCachedPart) {
+          this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
+          let actualSha: string;
+          try {
+            actualSha = (await computeFileSha256(partPath)).toLowerCase();
+          } catch (err) {
+            if (isStale()) return this.getSnapshot();
+            this.patch({
+              phase: 'error',
+              ready: false,
+              downloadedBytes: 0,
+              percent: 0,
+              error: `镜像完整性校验失败：${formatErrorMessage(err)}`,
+              errorCode: 'CHECKSUM_MISMATCH',
+              canRetry: true,
+              speedBps: 0,
+              etaSec: null,
+            });
+            return this.getSnapshot();
+          }
+          if (isStale()) return this.getSnapshot();
+          if (actualSha !== expectedSha) {
+            try {
+              rmSync(partPath, { force: true });
+              rmSync(chunksMetaPath, { force: true });
+            } catch {
+              // Ignore cleanup failure
+            }
+            this.patch({
+              phase: 'error',
+              downloadedBytes: 0,
+              percent: 0,
+              error: '镜像完整性校验失败（SHA-256 不匹配），已清除损坏缓存，请点击重试。',
+              errorCode: 'CHECKSUM_MISMATCH',
+              canRetry: true,
+            });
+            return this.getSnapshot();
+          }
+        }
+
+        // 6. Decompress (if gzip and driver does not accept gzip directly) & import into container/VM store
+        this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
+        let importInputPath = partPath;
+        let createdDecompressedTar = false;
+        let importSucceeded = false;
+        try {
+          if (isGzip && !supportsGzipArchive) {
+            await pipeline(createReadStream(partPath), createGunzip(), createWriteStream(tarPath));
+            importInputPath = tarPath;
+            createdDecompressedTar = true;
+          }
+          await this.driver.loadImageArchive(importInputPath);
+          importSucceeded = true;
+          const persisted = this.writeInstalledImageState(manifest);
+          this.patch({
+            imagePresent: true,
+            installedImageVersion: persisted.version,
+            installedImageSha256: persisted.sha256,
+          });
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
+            errorCode: 'IMPORT_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        } finally {
+          if (createdDecompressedTar) {
+            try {
+              rmSync(tarPath, { force: true });
+            } catch {
+              // Ignore
+            }
+          }
+          if (importSucceeded) {
+            try {
+              rmSync(partPath, { force: true });
+              rmSync(chunksMetaPath, { force: true });
+            } catch {
+              // Ignore
+            }
+          }
+        }
       }
 
-      // 6. Decompress (if gzip and driver does not accept gzip directly) & import into container/VM store
-      this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
-      let importInputPath = partPath;
-      let createdDecompressedTar = false;
-      let importSucceeded = false;
+      if (isStale()) return this.getSnapshot();
+
+      // 7. Boot isolated micro-VM and wait for Wayland display readiness
+      //    When upgrading an existing image in place, recreate the container via reset() if supported.
+      this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
       try {
-        if (isGzip && !supportsGzipArchive) {
-          await pipeline(createReadStream(partPath), createGunzip(), createWriteStream(tarPath));
-          importInputPath = tarPath;
-          createdDecompressedTar = true;
+        const vmStatus =
+          upgradingExistingImage && this.driver.reset
+            ? await this.driver.reset()
+            : await this.driver.ensureRunning();
+        if (!vmStatus.vmRunning) {
+          throw new Error('容器未能进入运行态');
         }
-        await this.driver.loadImageArchive(importInputPath);
-        importSucceeded = true;
-        const persisted = this.writeInstalledImageState(manifest);
+        if (!vmStatus.waylandReady) {
+          throw new Error('隔离桌面显示服务尚未就绪，请点击重试');
+        }
         this.patch({
+          phase: 'ready',
+          ready: true,
           imagePresent: true,
-          installedImageVersion: persisted.version,
-          installedImageSha256: persisted.sha256,
-        });
-      } catch (err) {
-        this.patch({
-          phase: 'error',
-          error: `导入隔离桌面镜像失败：${(err as Error).message}`,
-          errorCode: 'IMPORT_FAILED',
-          canRetry: true,
+          percent: 100,
+          error: null,
+          errorCode: null,
+          canRetry: false,
         });
         return this.getSnapshot();
-      } finally {
-        if (createdDecompressedTar) {
-          try {
-            rmSync(tarPath, { force: true });
-          } catch {
-            // Ignore
-          }
-        }
-        if (importSucceeded) {
-          try {
-            rmSync(partPath, { force: true });
-            rmSync(chunksMetaPath, { force: true });
-          } catch {
-            // Ignore
-          }
-        }
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `启动隔离桌面失败：${formatErrorMessage(err)}`,
+          errorCode: 'VM_START_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
       }
-    }
-
-    if (isStale()) return this.getSnapshot();
-
-    // 7. Boot isolated micro-VM and wait for Wayland display readiness
-    //    When upgrading an existing image in place, recreate the container via reset() if supported.
-    this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
-    try {
-      const vmStatus =
-        upgradingExistingImage && this.driver.reset
-          ? await this.driver.reset()
-          : await this.driver.ensureRunning();
-      if (!vmStatus.vmRunning) {
-        throw new Error('容器未能进入运行态');
-      }
-      if (!vmStatus.waylandReady) {
-        throw new Error('隔离桌面显示服务尚未就绪，请点击重试');
-      }
-      this.patch({
-        phase: 'ready',
-        ready: true,
-        imagePresent: true,
-        percent: 100,
-        error: null,
-        errorCode: null,
-        canRetry: false,
-      });
-      return this.getSnapshot();
     } catch (err) {
+      if (isStale()) return this.getSnapshot();
+      const fallbackErrorCode: RuntimeBootstrapErrorCode =
+        this.state.phase === 'downloading'
+          ? 'DOWNLOAD_FAILED'
+          : this.state.phase === 'verifying'
+            ? 'CHECKSUM_MISMATCH'
+            : this.state.phase === 'importing'
+              ? 'IMPORT_FAILED'
+              : this.state.phase === 'starting_vm'
+                ? 'VM_START_FAILED'
+                : 'ENGINE_START_FAILED';
       this.patch({
         phase: 'error',
-        error: `启动隔离桌面失败：${(err as Error).message}`,
-        errorCode: 'VM_START_FAILED',
+        ready: false,
+        error: `初始化运行环境时发生意外错误：${formatErrorMessage(err)}`,
+        errorCode: fallbackErrorCode,
         canRetry: true,
+        speedBps: 0,
+        etaSec: null,
       });
       return this.getSnapshot();
     }

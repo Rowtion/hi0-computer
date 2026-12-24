@@ -30,8 +30,10 @@ import type { HostFolderLinkApprovalResult } from '../mcp-runtime.js';
 import { isUnsafeDirectOpenTarget } from '../platform.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import {
+  DEFAULT_MAX_SPACE_UPLOAD_BYTES,
   resolveSafeSpacePath,
   safeOpenRegularFileNoFollow,
+  safeStreamWriteSpaceUpload,
   validateAndPrepareSpaceDir,
   type LinkedHostFolder,
   type SpaceConfigManager,
@@ -96,6 +98,49 @@ async function copyFdToPrivateTempFile(
     } catch {
       // Ignore close error
     }
+  }
+}
+
+const DISALLOWED_UPLOAD_CSRF_CONTENT_TYPE_RE =
+  /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)(?:\s*;|$)/i;
+
+function resolveConfiguredMaxUploadBytes(override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  const envVal = Number(process.env.HI0_MAX_UPLOAD_BYTES);
+  if (Number.isFinite(envVal) && envVal > 0) {
+    return Math.floor(envVal);
+  }
+  return DEFAULT_MAX_SPACE_UPLOAD_BYTES;
+}
+
+function formatUploadLimitLabel(maxBytes: number): string {
+  if (maxBytes >= 1024 * 1024) {
+    const mb = maxBytes / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+  if (maxBytes >= 1024) {
+    const kb = maxBytes / 1024;
+    return Number.isInteger(kb) ? `${kb} KB` : `${kb.toFixed(1)} KB`;
+  }
+  return `${maxBytes} bytes`;
+}
+
+function extractUploadFilename(req: IncomingMessage, url: URL): string {
+  const fromQuery = url.searchParams.get('filename') ?? url.searchParams.get('name');
+  if (fromQuery && fromQuery.trim()) {
+    return fromQuery.trim();
+  }
+  const headerRaw =
+    (typeof req.headers['x-hi0-filename'] === 'string' ? req.headers['x-hi0-filename'] : '') ||
+    (typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : '');
+  const trimmed = headerRaw.trim();
+  if (!trimmed) return '';
+  try {
+    return decodeURIComponent(trimmed);
+  } catch {
+    return trimmed;
   }
 }
 
@@ -345,8 +390,11 @@ export function createSpaceRouteHandler(deps: {
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
+  declaredOutputs?: { remove: (rawPath: string) => boolean };
+  broadcastOutputsSnapshot?: () => Promise<unknown[]> | unknown[];
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
+  maxUploadBytes?: number;
 }) {
   return async function handleSpaceRoute(
     req: IncomingMessage,
@@ -1001,6 +1049,229 @@ export function createSpaceRouteHandler(deps: {
             }
           }
         }
+      } catch (err) {
+        deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/space/upload') {
+      const rawContentType =
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim() : '';
+      const mimeType = rawContentType.split(';')[0]?.trim().toLowerCase() ?? '';
+      if (
+        !mimeType ||
+        DISALLOWED_UPLOAD_CSRF_CONTENT_TYPE_RE.test(rawContentType) ||
+        mimeType !== 'application/octet-stream'
+      ) {
+        deps.sendJson(res, 415, {
+          ok: false,
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+          error: 'Content-Type must be application/octet-stream',
+        });
+        return true;
+      }
+
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+
+      const rawFilename = extractUploadFilename(req, url);
+      if (!rawFilename) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: 'filename query parameter or X-Hi0-Filename header is required',
+        });
+        return true;
+      }
+
+      const maxBytes = resolveConfiguredMaxUploadBytes(deps.maxUploadBytes);
+      const declaredLength = Number(req.headers['content-length']);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        const body = JSON.stringify({
+          ok: false,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: `File exceeds maximum allowed size of ${formatUploadLimitLabel(maxBytes)}`,
+          maxBytes,
+        });
+        res.writeHead(413, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          Connection: 'close',
+        });
+        res.end(body, () => {
+          if (!req.readableEnded) req.destroy();
+        });
+        return true;
+      }
+
+      try {
+        const saved = await safeStreamWriteSpaceUpload({
+          spaceDir: spaceRoot,
+          rawFilename,
+          stream: req,
+          maxBytes,
+        });
+        deps.sendJson(res, 200, {
+          ok: true,
+          name: saved.name,
+          relPath: saved.relPath,
+          path: saved.path,
+          size: saved.size,
+          byteLength: saved.size,
+        });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EFBIG') {
+          const body = JSON.stringify({
+            ok: false,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: `File exceeds maximum allowed size of ${formatUploadLimitLabel(maxBytes)}`,
+            maxBytes,
+          });
+          res.writeHead(413, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body),
+            Connection: 'close',
+          });
+          res.end(body, () => {
+            if (!req.readableEnded) req.destroy();
+          });
+          return true;
+        }
+        if (code === 'ELOOP' || code === 'EACCES' || code === 'ENOTDIR') {
+          deps.sendJson(res, 403, {
+            ok: false,
+            code: 'FORBIDDEN_UPLOAD_TARGET',
+            error: (err as Error).message,
+          });
+          return true;
+        }
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: (err as Error).message || 'Upload failed',
+        });
+      }
+      return true;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/space/file') {
+      if (!currentSpaceState.spaceDir) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+      const rel = url.searchParams.get('path') ?? '';
+      if (!rel.trim()) {
+        deps.sendJson(res, 400, { ok: false, error: 'path query parameter is required' });
+        return true;
+      }
+      try {
+        const effectiveRoots = deps.getEffectiveSpaceRoots();
+        const normalizedInput = rel.replace(/\\/g, '/').trim();
+        const externalMatch = normalizedInput.match(/^\/?(?:projects|host)\/([^/]+)(?:\/(.*))?$/);
+        if (externalMatch) {
+          const mountName = externalMatch[1];
+          const linked = effectiveRoots.find(
+            (f) => f.mountName === mountName || f.id === mountName,
+          );
+          if (linked?.readOnly) {
+            deps.sendJson(res, 403, {
+              ok: false,
+              error: 'Cannot delete file inside read-only linked folder',
+            });
+            return true;
+          }
+        } else {
+          const cleanRel = normalizeSpaceRelPath(rel);
+          if (!cleanRel || cleanRel === '.hi0' || cleanRel.startsWith('.hi0/')) {
+            deps.sendJson(res, 403, {
+              ok: false,
+              error: 'Cannot delete internal Space metadata',
+            });
+            return true;
+          }
+        }
+
+        const target = resolveSafeSpacePath(currentSpaceState.spaceDir, rel, effectiveRoots);
+
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(target);
+        } catch (statErr) {
+          const code = (statErr as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') {
+            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
+            return true;
+          }
+          throw statErr;
+        }
+
+        if (st.isSymbolicLink()) {
+          deps.sendJson(res, 403, { ok: false, error: 'Refusing to delete symbolic link' });
+          return true;
+        }
+        if (!st.isFile()) {
+          deps.sendJson(res, 403, {
+            ok: false,
+            error: 'Refusing to delete directory or non-regular file',
+          });
+          return true;
+        }
+
+        // Verify regular file identity with O_NOFOLLOW before unlinking to guard against symlink TOCTOU
+        let verifyFd: number | null = null;
+        let verifiedStat: Stats;
+        try {
+          const verified = safeOpenRegularFileNoFollow(target);
+          verifyFd = verified.fd;
+          verifiedStat = verified.stats;
+        } catch (openErr) {
+          const code = (openErr as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') {
+            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
+            return true;
+          }
+          if (code === 'ELOOP' || code === 'EISDIR' || code === 'EACCES') {
+            deps.sendJson(res, 403, { ok: false, error: (openErr as Error).message });
+            return true;
+          }
+          throw openErr;
+        } finally {
+          if (verifyFd !== null) {
+            try {
+              closeSync(verifyFd);
+            } catch {
+              // Ignore close error
+            }
+          }
+        }
+
+        const preUnlinkStat = lstatSync(target);
+        if (
+          preUnlinkStat.isSymbolicLink() ||
+          !preUnlinkStat.isFile() ||
+          preUnlinkStat.ino !== verifiedStat.ino ||
+          preUnlinkStat.dev !== verifiedStat.dev
+        ) {
+          deps.sendJson(res, 403, {
+            ok: false,
+            error: 'Refusing to delete non-regular file or symlink',
+          });
+          return true;
+        }
+
+        unlinkSync(target);
+        const removedFromRegistry = deps.declaredOutputs?.remove(rel) ?? false;
+        const recentOutputs = await deps.broadcastOutputsSnapshot?.();
+        deps.sendJson(res, 200, {
+          ok: true,
+          deleted: true,
+          removedFromRegistry,
+          path: normalizeSpaceRelPath(rel),
+          ...(recentOutputs ? { recentOutputs } : {}),
+        });
       } catch (err) {
         deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
       }

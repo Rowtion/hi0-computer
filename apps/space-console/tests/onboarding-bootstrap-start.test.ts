@@ -1,0 +1,236 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  computeOnboardingErrorVisibility,
+  parseBootstrapStartResponse,
+  requestBootstrapStart,
+  shouldClearBootstrapStartError,
+  type RuntimeBootstrapSnapshot,
+} from '../src/onboarding/bootstrap-start';
+
+const FALLBACK_ERROR = 'Failed to start runtime';
+
+function makeSnapshot(overrides: Partial<RuntimeBootstrapSnapshot> = {}): RuntimeBootstrapSnapshot {
+  return {
+    phase: 'idle',
+    ready: false,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    percent: 0,
+    speedBps: 0,
+    error: null,
+    ...overrides,
+  };
+}
+
+test('parseBootstrapStartResponse rejects HTTP 501 with server error message', () => {
+  const result = parseBootstrapStartResponse(
+    false,
+    { ok: false, error: 'Bootstrap manager not configured' },
+    FALLBACK_ERROR,
+  );
+  assert.deepEqual(result, {
+    ok: false,
+    error: 'Bootstrap manager not configured',
+  });
+});
+
+test('parseBootstrapStartResponse rejects HTTP 200 { ok: false } and non-2xx { ok: true }', () => {
+  const payloadFalseWithError = parseBootstrapStartResponse(
+    true,
+    { ok: false, error: 'Engine unavailable' },
+    FALLBACK_ERROR,
+  );
+  assert.deepEqual(payloadFalseWithError, {
+    ok: false,
+    error: 'Engine unavailable',
+  });
+
+  const payloadFalseWithoutError = parseBootstrapStartResponse(true, { ok: false }, FALLBACK_ERROR);
+  assert.deepEqual(payloadFalseWithoutError, {
+    ok: false,
+    error: FALLBACK_ERROR,
+  });
+
+  const non2xxWithOkTrue = parseBootstrapStartResponse(false, { ok: true }, FALLBACK_ERROR);
+  assert.deepEqual(non2xxWithOkTrue, {
+    ok: false,
+    error: FALLBACK_ERROR,
+  });
+
+  const malformedBody = parseBootstrapStartResponse(false, null, FALLBACK_ERROR);
+  assert.deepEqual(malformedBody, {
+    ok: false,
+    error: FALLBACK_ERROR,
+  });
+});
+
+test('parseBootstrapStartResponse accepts VM-only HTTP 200 { ok: true } without bootstrap snapshot', () => {
+  const result = parseBootstrapStartResponse(true, { ok: true }, FALLBACK_ERROR);
+  assert.deepEqual(result, {
+    ok: true,
+    bootstrap: null,
+  });
+});
+
+test('parseBootstrapStartResponse accepts HTTP 200 { ok: true, bootstrap } with snapshot', () => {
+  const snapshot = makeSnapshot({ phase: 'checking' });
+  const result = parseBootstrapStartResponse(
+    true,
+    { ok: true, bootstrap: snapshot },
+    FALLBACK_ERROR,
+  );
+  assert.deepEqual(result, {
+    ok: true,
+    bootstrap: snapshot,
+  });
+});
+
+test('requestBootstrapStart returns explicit error on 501, network failure, and non-JSON response', async () => {
+  const res501 = await requestBootstrapStart(
+    async () => ({
+      ok: false,
+      json: async () => ({ ok: false, error: 'Bootstrap manager not configured' }),
+    }),
+    FALLBACK_ERROR,
+  );
+  assert.deepEqual(res501, {
+    ok: false,
+    error: 'Bootstrap manager not configured',
+  });
+
+  const networkErr = await requestBootstrapStart(async () => {
+    throw new TypeError('Failed to fetch');
+  }, FALLBACK_ERROR);
+  assert.deepEqual(networkErr, {
+    ok: false,
+    error: 'Failed to fetch',
+  });
+
+  const emptyThrownErr = await requestBootstrapStart(async () => {
+    throw new Error('   ');
+  }, FALLBACK_ERROR);
+  assert.deepEqual(emptyThrownErr, {
+    ok: false,
+    error: FALLBACK_ERROR,
+  });
+
+  const invalidJson500 = await requestBootstrapStart(
+    async () => ({
+      ok: false,
+      json: async () => {
+        throw new SyntaxError('Unexpected token <');
+      },
+    }),
+    FALLBACK_ERROR,
+  );
+  assert.deepEqual(invalidJson500, {
+    ok: false,
+    error: FALLBACK_ERROR,
+  });
+});
+
+test('requestBootstrapStart succeeds in VM-only mode and passes POST forceRetry payload', async () => {
+  let capturedUrl = '';
+  let capturedInit: RequestInit | undefined;
+  const result = await requestBootstrapStart(async (url, init) => {
+    capturedUrl = url;
+    capturedInit = init;
+    return {
+      ok: true,
+      json: async () => ({ ok: true }),
+    };
+  }, FALLBACK_ERROR);
+
+  assert.equal(capturedUrl, '/api/system/bootstrap/start');
+  assert.equal(capturedInit?.method, 'POST');
+  assert.equal(capturedInit?.body, JSON.stringify({ forceRetry: true }));
+  assert.deepEqual(result, { ok: true, bootstrap: null });
+});
+
+test('computeOnboardingErrorVisibility keeps CTA and wsError visible when pre-confirm start fails', () => {
+  const ui = computeOnboardingErrorVisibility({
+    reconfigureMode: false,
+    confirmed: false,
+    bootstrap: makeSnapshot({ phase: 'idle' }),
+    bootstrapStartError: null,
+    wsError: 'Bootstrap manager not configured',
+    setupStep: 'login',
+  });
+
+  assert.equal(ui.isReady, false);
+  assert.equal(ui.isError, false);
+  assert.equal(ui.hidePrimaryFooterCta, false);
+  assert.equal(ui.hideWorkspaceFooter, false);
+  assert.equal(ui.showWorkspaceError, true);
+});
+
+test('computeOnboardingErrorVisibility surfaces post-confirmation retry failure in error bar and keeps Retry CTA visible', () => {
+  const retryFailOverIdle = computeOnboardingErrorVisibility({
+    reconfigureMode: false,
+    confirmed: true,
+    bootstrap: makeSnapshot({ phase: 'need_container_cli', error: null }),
+    bootstrapStartError: 'Bootstrap manager not configured',
+    wsError: null,
+    setupStep: 'login',
+  });
+
+  assert.equal(retryFailOverIdle.isReady, false);
+  assert.equal(retryFailOverIdle.isError, true);
+  assert.equal(retryFailOverIdle.errorBarMessage, 'Bootstrap manager not configured');
+  assert.equal(retryFailOverIdle.hidePrimaryFooterCta, false);
+
+  const retryFailOverridesPriorError = computeOnboardingErrorVisibility({
+    reconfigureMode: false,
+    confirmed: true,
+    bootstrap: makeSnapshot({ phase: 'error', error: 'Previous download error' }),
+    bootstrapStartError: 'Failed to fetch',
+    wsError: null,
+    setupStep: 'login',
+  });
+
+  assert.equal(retryFailOverridesPriorError.isError, true);
+  assert.equal(retryFailOverridesPriorError.errorBarMessage, 'Failed to fetch');
+  assert.equal(retryFailOverridesPriorError.hidePrimaryFooterCta, false);
+});
+
+test('computeOnboardingErrorVisibility hides CTA during active startup and clears error when ready', () => {
+  const running = computeOnboardingErrorVisibility({
+    reconfigureMode: false,
+    confirmed: true,
+    bootstrap: makeSnapshot({ phase: 'downloading' }),
+    bootstrapStartError: null,
+    wsError: null,
+    setupStep: 'login',
+  });
+  assert.equal(running.isReady, false);
+  assert.equal(running.isError, false);
+  assert.equal(running.errorBarMessage, null);
+  assert.equal(running.hidePrimaryFooterCta, true);
+
+  const ready = computeOnboardingErrorVisibility({
+    reconfigureMode: false,
+    confirmed: true,
+    bootstrap: makeSnapshot({ phase: 'ready', ready: true }),
+    bootstrapStartError: 'Stale error',
+    wsError: null,
+    setupStep: 'login',
+  });
+  assert.equal(ready.isReady, true);
+  assert.equal(ready.isError, false);
+  assert.equal(ready.errorBarMessage, null);
+});
+
+test('shouldClearBootstrapStartError clears on active or ready phases and preserves on idle/error/need_container_cli', () => {
+  assert.equal(shouldClearBootstrapStartError(null), false);
+  assert.equal(shouldClearBootstrapStartError(makeSnapshot({ phase: 'idle' })), false);
+  assert.equal(shouldClearBootstrapStartError(makeSnapshot({ phase: 'error' })), false);
+  assert.equal(
+    shouldClearBootstrapStartError(makeSnapshot({ phase: 'need_container_cli' })),
+    false,
+  );
+  assert.equal(shouldClearBootstrapStartError(makeSnapshot({ phase: 'checking' })), true);
+  assert.equal(shouldClearBootstrapStartError(makeSnapshot({ phase: 'downloading' })), true);
+  assert.equal(shouldClearBootstrapStartError(makeSnapshot({ phase: 'starting_vm' })), true);
+  assert.equal(shouldClearBootstrapStartError(makeSnapshot({ phase: 'ready', ready: true })), true);
+});

@@ -1,10 +1,23 @@
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { FolderOpen, History, X } from 'lucide-react';
+import { FolderOpen, History, Upload, X } from 'lucide-react';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { useI18n } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';
 import { lazyWithReload } from '../lib/lazy-with-reload';
+import {
+  uploadSpaceFiles,
+  type SpaceUploadBatchResult,
+  type SpaceUploadProgress,
+} from '../lib/space-upload';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
@@ -52,6 +65,7 @@ export interface NativeAppManagerProps {
     originRect?: QuickLookOriginRect | null,
   ) => void;
   onOpenHostFileManager?: () => void;
+  onFilesUploaded?: (result: SpaceUploadBatchResult) => void;
   onOpenMcpSettings?: () => void;
   onOpenAgentSettings?: () => void;
 }
@@ -65,12 +79,42 @@ export function NativeAppManager({
   onClose,
   onOpenQuickLook,
   onOpenHostFileManager,
+  onFilesUploaded,
   onOpenMcpSettings,
   onOpenAgentSettings,
 }: NativeAppManagerProps) {
   const { t, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<SpaceUploadProgress | null>(null);
+
+  const handleOpenUploadPicker = useCallback(() => {
+    uploadInputRef.current?.click();
+  }, []);
+
+  const handleUploadInputChange = useCallback(
+    async (ev: ChangeEvent<HTMLInputElement>) => {
+      const files = ev.target.files;
+      if (!files || files.length === 0) return;
+      const picked = Array.from(files);
+      ev.target.value = '';
+      setUploadProgress({
+        completed: 0,
+        total: picked.length,
+        currentFile: picked[0]?.name || 'upload',
+      });
+      try {
+        const result = await uploadSpaceFiles(picked, {
+          onProgress: (progress) => setUploadProgress(progress),
+        });
+        onFilesUploaded?.(result);
+      } finally {
+        setUploadProgress(null);
+      }
+    },
+    [onFilesUploaded],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: locale is an intentional trigger dependency to recompute the translated label
   const openHostLabel = useMemo(() => {
     const os = detectClientHostOs();
     if (os === 'macos') return t('outputs.host.openFinder');
@@ -125,6 +169,33 @@ export function NativeAppManager({
             </div>
 
             <div className="hi0-act-fullscreen__actions">
+              <input
+                ref={uploadInputRef}
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                aria-hidden="true"
+                tabIndex={-1}
+                onChange={(ev) => void handleUploadInputChange(ev)}
+              />
+              <button
+                type="button"
+                className="hi0-act-fullscreen__pill"
+                disabled={uploadProgress !== null}
+                title={t('outputs.upload.button')}
+                onClick={handleOpenUploadPicker}
+              >
+                <Upload size={13.5} aria-hidden="true" />
+                <span>
+                  {uploadProgress
+                    ? t('outputs.upload.uploading', {
+                        completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
+                        total: uploadProgress.total,
+                      })
+                    : t('outputs.upload.button')}
+                </span>
+              </button>
+
               {onOpenHostFileManager ? (
                 <button
                   type="button"
@@ -176,6 +247,8 @@ export function NativeAppManager({
                 initialManagedSessionId={initialManagedSessionId}
                 searchFocusSignal={searchSignal}
                 onOpenOutput={(p, siblings, originRect) => onOpenQuickLook(p, siblings, originRect)}
+                onUploadFiles={handleOpenUploadPicker}
+                uploadingFiles={uploadProgress !== null}
                 onOpenMcpSettings={onOpenMcpSettings}
                 onOpenAgentSettings={onOpenAgentSettings}
               />

@@ -2,7 +2,8 @@ import { Check, Copy } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
-import { Switch } from '../ui';
+import { useMcpClientsLease } from '../stores/mcp-clients-store';
+import { Badge, Switch } from '../ui';
 
 export interface ExternalAgentAccessRowProps {
   active: boolean;
@@ -25,6 +26,19 @@ export function ExternalAgentAccessRow({ active, onChanged }: ExternalAgentAcces
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mcpStore = useMcpClientsLease(active && enabled);
+  const statusTone =
+    mcpStore.connectedCount > 0
+      ? 'success'
+      : mcpStore.awaitingHandshakeCount > 0
+        ? 'warning'
+        : 'neutral';
+  const statusLabel =
+    mcpStore.connectedCount > 0
+      ? t('settings.mcp.status.connected')
+      : mcpStore.awaitingHandshakeCount > 0
+        ? t('settings.mcp.status.awaitingHandshake')
+        : t('settings.mcp.status.notConnected');
 
   const loadStatus = useCallback(async () => {
     try {
@@ -102,6 +116,11 @@ export function ExternalAgentAccessRow({ active, onChanged }: ExternalAgentAcces
         ) : null}
       </div>
       <div className="hi0-macset__row-right hi0-macset__row-right--tight">
+        {enabled && mcpStore.loaded ? (
+          <Badge size="sm" tone={statusTone} data-mcp-status={statusTone}>
+            {statusLabel}
+          </Badge>
+        ) : null}
         {enabled ? (
           <button
             type="button"

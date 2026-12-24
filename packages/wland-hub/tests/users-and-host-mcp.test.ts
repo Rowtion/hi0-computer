@@ -50,7 +50,12 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
     });
     assert.deepEqual(normalizeUserIdentity('cursor'), {
       id: 'cursor',
-      displayName: 'Grok Build',
+      displayName: 'Cursor',
+      color: '#3b82f6',
+    });
+    assert.deepEqual(normalizeUserIdentity('grok-build'), {
+      id: 'cursor',
+      displayName: 'Cursor',
       color: '#3b82f6',
     });
 
@@ -120,9 +125,33 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
 
     // Persistence survives reload (and no fake users/<id> directories created)
     mgr.close();
+    // Legacy persisted 'Grok Build' displayName for id 'cursor' normalizes to 'Cursor' on load
+    const persistedJson = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      version: number;
+      users: Array<Record<string, unknown>>;
+    };
+    persistedJson.users.push({
+      id: 'cursor',
+      name: 'Grok Build',
+      displayName: 'Grok Build',
+      role: 'agent',
+      source: 'mcp-host',
+      enabled: true,
+      readonly: false,
+      color: '#3b82f6',
+      trustLevel: 'collaborator',
+      permissions: { desktopControl: true, shellExec: true, systemAdmin: false },
+      token: 'hi0_u_legacy_cursor_token_0001',
+      tokenPreview: 'hi0_u_lega…0001',
+      createdAt: Date.now(),
+      lastSeenAt: null,
+      actionCount: 0,
+    });
+    writeFileSync(storePath, JSON.stringify(persistedJson, null, 2));
     const reloaded = new OsUserManager({ storePath });
     assert.equal(reloaded.get('claude-code')?.enabled, false);
     assert.equal(reloaded.get('claude-code')?.readonly, true);
+    assert.equal(reloaded.get('cursor')?.displayName, 'Cursor');
     reloaded.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -189,7 +218,7 @@ test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.
     assert.equal(initial.length, 6);
     const byId = new Map(initial.map((c) => [c.id, c]));
     assert.equal(byId.get('codex')?.name, 'ChatGPT · Codex');
-    assert.equal(byId.get('cursor')?.name, 'Grok Build');
+    assert.equal(byId.get('cursor')?.name, 'Cursor');
     assert.equal(byId.get('gemini-cli')?.name, 'Gemini CLI');
     for (const id of HOST_MCP_CLIENT_IDS) {
       assert.equal(byId.get(id)?.detected, true, `${id} should be detected`);
@@ -1031,5 +1060,107 @@ test('Gemini CLI detection is disjoint from Antigravity and preserves ~/.gemini/
     rmSync(tmpAgyOnly, { recursive: true, force: true });
     rmSync(tmpGeminiSettings, { recursive: true, force: true });
     rmSync(tmpGeminiBin, { recursive: true, force: true });
+  }
+});
+
+test('Hub /api/mcp/clients separates static configured status from liveHandshake and lastSeenAt', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-handshake-'));
+  try {
+    const hubHome = join(tmp, 'home');
+    mkdirSync(hubHome, { recursive: true });
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      userStorePath: join(tmp, 'users.json'),
+      spaceStorePath: join(tmp, 'spaces.json'),
+      hostBrowser: null,
+    });
+    try {
+      const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+      // 1. Before install: configured=false, liveHandshake=false, lastSeenAt=null
+      const beforeRes = await fetch(`${hub.url}/api/mcp/clients`, { headers: auth });
+      assert.equal(beforeRes.status, 200);
+      const beforeJson = (await beforeRes.json()) as {
+        ok: boolean;
+        clients: Array<{
+          id: string;
+          configured: boolean;
+          connected: boolean;
+          liveHandshake: boolean;
+          lastSeenAt: number | null;
+        }>;
+      };
+      const ccBefore = beforeJson.clients.find((c) => c.id === 'claude-code')!;
+      assert.equal(ccBefore.configured, false);
+      assert.equal(ccBefore.connected, false);
+      assert.equal(ccBefore.liveHandshake, false);
+      assert.equal(ccBefore.lastSeenAt, null);
+
+      // 2. After /install: configured=true (backward-compat connected=true), liveHandshake=false, lastSeenAt=null
+      const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(installRes.status, 200);
+      const installJson = (await installRes.json()) as {
+        ok: boolean;
+        client: {
+          id: string;
+          configured: boolean;
+          connected: boolean;
+          liveHandshake: boolean;
+          lastSeenAt: number | null;
+        };
+        user: { id: string; token: string };
+      };
+      assert.equal(installJson.client.configured, true);
+      assert.equal(installJson.client.connected, true);
+      assert.equal(installJson.client.liveHandshake, false);
+      assert.equal(installJson.client.lastSeenAt, null);
+
+      // 3. After a live MCP initialize call with the client Bearer token: liveHandshake=true & non-null lastSeenAt
+      const initRes = await fetch(`${hub.url}/mcp?user=claude-code`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${installJson.user.token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'claude-code', version: '1.0.0' },
+          },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+
+      const afterRes = await fetch(`${hub.url}/api/mcp/clients`, { headers: auth });
+      assert.equal(afterRes.status, 200);
+      const afterJson = (await afterRes.json()) as {
+        ok: boolean;
+        clients: Array<{
+          id: string;
+          configured: boolean;
+          connected: boolean;
+          liveHandshake: boolean;
+          lastSeenAt: number | null;
+        }>;
+      };
+      const ccAfter = afterJson.clients.find((c) => c.id === 'claude-code')!;
+      assert.equal(ccAfter.configured, true);
+      assert.equal(ccAfter.connected, true);
+      assert.equal(ccAfter.liveHandshake, true);
+      assert.ok(typeof ccAfter.lastSeenAt === 'number' && ccAfter.lastSeenAt > 0);
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

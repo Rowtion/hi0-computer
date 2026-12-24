@@ -1,10 +1,21 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
-import { Activity, ArrowUpRight, ChevronRight, PlugZap, Plus, Search, X } from 'lucide-react';
+import {
+  Activity,
+  ArrowUpRight,
+  ChevronRight,
+  FolderOutput,
+  PlugZap,
+  Plus,
+  Search,
+  Upload,
+  X,
+} from 'lucide-react';
 import { Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
+import { OutputsGalleryView } from './OutputsGalleryView';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
@@ -52,6 +63,8 @@ export interface Hi0ActivityAppProps {
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onUploadFiles?: () => void;
+  uploadingFiles?: boolean;
   onOpenMcpSettings?: () => void;
   onOpenAgentSettings?: () => void;
 }
@@ -175,6 +188,8 @@ export function Hi0ActivityApp({
   initialManagedSessionId = null,
   searchFocusSignal = 0,
   onOpenOutput,
+  onUploadFiles,
+  uploadingFiles = false,
   onOpenMcpSettings,
   onOpenAgentSettings,
 }: Hi0ActivityAppProps) {
@@ -191,6 +206,7 @@ export function Hi0ActivityApp({
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
+  const [galleryViewActive, setGalleryViewActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
@@ -205,6 +221,7 @@ export function Hi0ActivityApp({
   useEffect(() => {
     if (!initialManagedSessionId) return;
     autoSelectedOnceRef.current = true;
+    setGalleryViewActive(false);
     setManagedViewId(initialManagedSessionId);
     if (initialManagedSessionId !== '__empty__') {
       void managed.selectSession(initialManagedSessionId);
@@ -943,6 +960,18 @@ export function Hi0ActivityApp({
 
         <LayoutGroup id="hi0-act-rail-nav">
           <nav className="hi0-act-rail__group">
+            {renderRailButton({
+              key: 'outputs-gallery',
+              active: galleryViewActive,
+              icon: <FolderOutput size={15} strokeWidth={1.9} aria-hidden="true" />,
+              label: `${t('apps.files')}${outputByRel.size > 0 ? ` (${outputByRel.size})` : ''}`,
+              onClick: () => {
+                setGalleryViewActive(true);
+              },
+            })}
+
+            <div className="hi0-act-rail__divider" aria-hidden="true" />
+
             {/* Grouped Historical Tasks (Built-in Agent Sessions) */}
             {groupedSessions.length > 0 ? (
               groupedSessions.map((group) => (
@@ -955,7 +984,7 @@ export function Hi0ActivityApp({
                       sess.status === 'running' ||
                       sess.status === 'waiting_question' ||
                       sess.status === 'waiting_human';
-                    const isActive = managedViewId === sess.id;
+                    const isActive = !galleryViewActive && managedViewId === sess.id;
                     const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
                     const statusKey = isLive
                       ? 'running'
@@ -974,6 +1003,7 @@ export function Hi0ActivityApp({
                         title={railCollapsed ? displayTitle : undefined}
                         aria-current={isActive ? 'page' : undefined}
                         onClick={() => {
+                          setGalleryViewActive(false);
                           setManagedViewId(sess.id);
                           void managed.selectSession(sess.id);
                         }}
@@ -1029,11 +1059,14 @@ export function Hi0ActivityApp({
 
                 {renderRailButton({
                   key: 'all-activity',
-                  active: managedViewId === null && selectedUserId === null,
+                  active: !galleryViewActive && managedViewId === null && selectedUserId === null,
                   icon: <Activity size={15} strokeWidth={1.9} aria-hidden="true" />,
                   label: t('activity.stream.allActivity'),
-                  live: anyRunning && (managedViewId !== null || selectedUserId !== null),
+                  live:
+                    anyRunning &&
+                    (galleryViewActive || managedViewId !== null || selectedUserId !== null),
                   onClick: () => {
+                    setGalleryViewActive(false);
                     setManagedViewId(null);
                     setSelectedUserId(null);
                   },
@@ -1042,11 +1075,13 @@ export function Hi0ActivityApp({
                 {agents.map((agent) =>
                   renderRailButton({
                     key: `agent-${agent.id}`,
-                    active: managedViewId === null && selectedUserId === agent.id,
+                    active:
+                      !galleryViewActive && managedViewId === null && selectedUserId === agent.id,
                     icon: <AgentBrandMark id={agent.id} color={agent.color} size={15} colored />,
                     label: agent.name,
                     live: agent.working,
                     onClick: () => {
+                      setGalleryViewActive(false);
                       setManagedViewId(null);
                       setSelectedUserId((cur) =>
                         managedViewId === null && cur === agent.id ? null : agent.id,
@@ -1064,84 +1099,116 @@ export function Hi0ActivityApp({
         className="hi0-act-sheet"
         style={{ '--hi0-sheet-pad': railCollapsed ? '28px' : '34px' } as CSSProperties}
       >
-        <div className="hi0-act-sheet__scroll">
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={
-                managedViewId !== null
-                  ? `pane-managed-${managedViewId}`
-                  : `pane-activity-${selectedUserId ?? 'all'}`
-              }
-              className="hi0-act-flow"
-              initial={reducedMotion ? false : { opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
-              transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
-            >
-              {managedViewId !== null ? (
-                <ManagedSessionDetailView
-                  configured={managed.configured}
-                  session={activeManagedSession}
-                  streaming={activeManagedStreaming}
-                  taskOutputs={activeManagedOutputs}
-                  outputsByRel={outputByRel}
-                  sending={managed.sending}
-                  lastError={managed.lastError}
-                  onOpenOutput={onOpenOutput}
-                  onCreateSession={handleCreateManagedSession}
-                  onDeleteSession={async (id) => {
-                    const ok = await managed.deleteSession(id);
-                    if (ok) {
-                      const nextFirst = managed.sessions.find((s) => s.id !== id);
-                      setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
-                      if (nextFirst) {
-                        void managed.selectSession(nextFirst.id);
+        {galleryViewActive ? (
+          <OutputsGalleryView
+            outputs={recentOutputs}
+            searchFocusSignal={searchFocusSignal}
+            onOpenOutput={onOpenOutput}
+          />
+        ) : (
+          <div className="hi0-act-sheet__scroll">
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={
+                  managedViewId !== null
+                    ? `pane-managed-${managedViewId}`
+                    : `pane-activity-${selectedUserId ?? 'all'}`
+                }
+                className="hi0-act-flow"
+                initial={reducedMotion ? false : { opacity: 0, y: 4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
+                transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
+              >
+                {managedViewId !== null ? (
+                  <ManagedSessionDetailView
+                    configured={managed.configured}
+                    session={activeManagedSession}
+                    streaming={activeManagedStreaming}
+                    taskOutputs={activeManagedOutputs}
+                    outputsByRel={outputByRel}
+                    sending={managed.sending}
+                    lastError={managed.lastError}
+                    onOpenOutput={onOpenOutput}
+                    onCreateSession={handleCreateManagedSession}
+                    onDeleteSession={async (id) => {
+                      const ok = await managed.deleteSession(id);
+                      if (ok) {
+                        const nextFirst = managed.sessions.find((s) => s.id !== id);
+                        setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
+                        if (nextFirst) {
+                          void managed.selectSession(nextFirst.id);
+                        }
                       }
+                    }}
+                    onSendPrompt={(text, mode, sid) =>
+                      managed.sendPrompt(text, mode, { sessionId: sid })
                     }
-                  }}
-                  onSendPrompt={(text, mode, sid) =>
-                    managed.sendPrompt(text, mode, { sessionId: sid })
-                  }
-                  onSteer={(text, sid) => managed.steer(text, sid)}
-                  onCancel={(sid) => managed.cancel(sid)}
-                  onAnswerQuestion={(reqId, answers, action, sid) =>
-                    managed.answerQuestion(reqId, answers, action, sid)
-                  }
-                  onOpenAgentSettings={onOpenAgentSettings}
-                />
-              ) : primaryStory ? (
-                <>
-                  {renderPrimaryRun(primaryStory)}
+                    onSteer={(text, sid) => managed.steer(text, sid)}
+                    onCancel={(sid) => managed.cancel(sid)}
+                    onAnswerQuestion={(reqId, answers, action, sid) =>
+                      managed.answerQuestion(reqId, answers, action, sid)
+                    }
+                    onOpenAgentSettings={onOpenAgentSettings}
+                  />
+                ) : primaryStory ? (
+                  <>
+                    {renderPrimaryRun(primaryStory)}
 
-                  {earlierStories.length > 0 ? (
-                    <section className="hi0-act-history" aria-label={t('activity.history.earlier')}>
-                      <div className="hi0-act-history__head">
-                        <span>{t('activity.history.earlier')}</span>
-                      </div>
-                      <div className="hi0-act-history__list">
-                        {earlierStories.map((story) => renderHistoryRun(story))}
-                      </div>
-                    </section>
-                  ) : null}
-                </>
-              ) : (
-                <div className="hi0-act-empty">
-                  <p className="hi0-act-empty__title">{t('activity.historyPanel.emptyTasks')}</p>
-                  {mcpStore.connectedCount === 0 && onOpenMcpSettings ? (
-                    <button
-                      type="button"
-                      className="hi0-act-empty__action"
-                      onClick={onOpenMcpSettings}
+                    {earlierStories.length > 0 ? (
+                      <section
+                        className="hi0-act-history"
+                        aria-label={t('activity.history.earlier')}
+                      >
+                        <div className="hi0-act-history__head">
+                          <span>{t('activity.history.earlier')}</span>
+                        </div>
+                        <div className="hi0-act-history__list">
+                          {earlierStories.map((story) => renderHistoryRun(story))}
+                        </div>
+                      </section>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="hi0-act-empty">
+                    <p className="hi0-act-empty__title">{t('activity.historyPanel.emptyTasks')}</p>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        flexWrap: 'wrap',
+                        justifyContent: 'center',
+                      }}
                     >
-                      <PlugZap size={14} aria-hidden="true" />
-                      <span>{t('settings.cat.mcp')}</span>
-                    </button>
-                  ) : null}
-                </div>
-              )}
-            </motion.div>
-          </AnimatePresence>
-        </div>
+                      {onUploadFiles ? (
+                        <button
+                          type="button"
+                          className="hi0-act-empty__action"
+                          disabled={uploadingFiles}
+                          onClick={onUploadFiles}
+                        >
+                          <Upload size={14} aria-hidden="true" />
+                          <span>{t('outputs.upload.button')}</span>
+                        </button>
+                      ) : null}
+                      {mcpStore.connectedCount === 0 && onOpenMcpSettings ? (
+                        <button
+                          type="button"
+                          className="hi0-act-empty__action"
+                          onClick={onOpenMcpSettings}
+                        >
+                          <PlugZap size={14} aria-hidden="true" />
+                          <span>{t('settings.cat.mcp')}</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </div>
+        )}
       </main>
     </div>
   );

@@ -1,0 +1,147 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { type GeminiKeyVault, validateGeminiApiKey } from '../gemini-key-vault.js';
+import type { ManagedAgentHost } from '../managed-agent-host.js';
+
+export interface GeminiKeyRouteDeps {
+  vault: GeminiKeyVault;
+  host: ManagedAgentHost;
+  readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
+  sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
+  fetchImpl?: typeof fetch;
+}
+
+export interface GeminiKeyRouteController {
+  handleRequest: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>;
+}
+
+/**
+ * Handles `/api/gemini/key` (`GET`, `POST`, `PUT`, `DELETE`) for Hub-proxied Gemini BYOK:
+ * - Validates keys against the Gemini API with distinct error codes (`INVALID_KEY`, `QUOTA_EXCEEDED`, `NETWORK_ERROR`).
+ * - Persists keys strictly inside `GeminiKeyVault` (macOS Keychain / Windows DPAPI / AES-256-GCM encrypted vault).
+ * - Never returns the raw Gemini API key in any HTTP response.
+ */
+export function createGeminiKeyRouteController(deps: GeminiKeyRouteDeps): GeminiKeyRouteController {
+  const { vault, host, readJsonBody, sendJson, fetchImpl } = deps;
+
+  async function handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<boolean> {
+    if (url.pathname !== '/api/gemini/key') {
+      return false;
+    }
+
+    const method = (req.method ?? 'GET').toUpperCase();
+
+    // GET /api/gemini/key — check status (masked key + storage backend, never raw secret)
+    if (method === 'GET') {
+      const status = vault.getStatus();
+      sendJson(res, 200, {
+        ok: true,
+        ...status,
+      });
+      return true;
+    }
+
+    // POST / PUT /api/gemini/key — validate against Gemini API & save to OS vault
+    if (method === 'POST' || method === 'PUT') {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_BODY',
+          error: err instanceof Error ? err.message : 'Invalid JSON request body.',
+        });
+        return true;
+      }
+
+      const rawKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const shouldValidate = body.validate !== false;
+      const setActive = typeof body.setActive === 'boolean' ? body.setActive : false;
+
+      if (!rawKey) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'MISSING_KEY',
+          error: 'Please enter a Gemini API key.',
+        });
+        return true;
+      }
+
+      let latencyMs: number | undefined;
+      let modelsCount: number | undefined;
+      let verified = false;
+
+      if (shouldValidate) {
+        const validation = await validateGeminiApiKey(rawKey, { fetchImpl });
+        if (!validation.ok) {
+          sendJson(res, validation.status, {
+            ok: false,
+            code: validation.code,
+            error: validation.error,
+            latencyMs: validation.latencyMs,
+          });
+          return true;
+        }
+        verified = true;
+        latencyMs = validation.latencyMs;
+        modelsCount = validation.modelsCount;
+      }
+
+      const verifiedAt = verified ? Date.now() : undefined;
+      const status = vault.setKey(rawKey, { verifiedAt });
+
+      // Synchronize managed agent provider metadata (session-store routes gemini key through vault, never plaintext SQLite)
+      try {
+        await host.updateProviderConfig({
+          provider: 'gemini',
+          apiKey: rawKey,
+          setActive,
+        });
+      } catch {
+        // Vault write already succeeded; managed host will resolve from vault directly.
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        verified,
+        ...(latencyMs !== undefined ? { latencyMs } : {}),
+        ...(modelsCount !== undefined ? { modelsCount } : {}),
+        ...status,
+      });
+      return true;
+    }
+
+    // DELETE /api/gemini/key — clear stored Gemini key from OS vault and managed agent
+    if (method === 'DELETE') {
+      const status = vault.clearKey();
+      try {
+        await host.updateProviderConfig({
+          provider: 'gemini',
+          clearApiKey: true,
+          setActive: false,
+        });
+      } catch {
+        // Ignore if managed agent has no provider row yet
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        ...status,
+      });
+      return true;
+    }
+
+    sendJson(res, 405, {
+      ok: false,
+      code: 'METHOD_NOT_ALLOWED',
+      error: `Method ${method} not allowed on /api/gemini/key.`,
+    });
+    return true;
+  }
+
+  return { handleRequest };
+}

@@ -1,0 +1,590 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  CheckSquare,
+  Download,
+  FolderOutput,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { OutputFileIcon } from '../components/OutputFileIcon';
+import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import { useI18n } from '../i18n';
+import { extractFileExtension } from '../lib/file-types';
+import { hubFetch } from '../lib/hub-auth';
+import {
+  buildOutputDownloadUrl,
+  buildOutputThumbUrl,
+  DEFAULT_OUTPUTS_GALLERY_FILTERS,
+  extractOutputAgents,
+  filterAndSortGalleryOutputs,
+  hasActiveGalleryFilters,
+  isImageOutputItem,
+  normalizeWorkspaceRel,
+  type OutputCategoryFilter,
+  type OutputGallerySort,
+  type OutputsGalleryFilterState,
+  type OutputTimeRange,
+} from '../lib/outputs-model';
+import type { LiveWorkspaceOutput } from '../types/activity';
+import { Button, Dialog, DialogContent, EmptyState } from '../ui';
+import { formatByteSize, formatFullTimestamp } from './activity-helpers';
+import './outputs-gallery.css';
+
+export interface OutputsGalleryViewProps {
+  outputs: readonly LiveWorkspaceOutput[];
+  searchFocusSignal?: number;
+  defaultFilters?: Partial<OutputsGalleryFilterState>;
+  defaultSelectionMode?: boolean;
+  onOpenOutput: (
+    path: string,
+    siblings?: LiveWorkspaceOutput[],
+    originRect?: QuickLookOriginRect | null,
+  ) => void;
+}
+
+const CATEGORY_ORDER: readonly OutputCategoryFilter[] = [
+  'all',
+  'web',
+  'image',
+  'doc',
+  'data',
+  'other',
+];
+
+function triggerBulkDownloads(items: readonly LiveWorkspaceOutput[]): void {
+  if (typeof document === 'undefined') return;
+  items.forEach((item, index) => {
+    window.setTimeout(() => {
+      const a = document.createElement('a');
+      a.href = buildOutputDownloadUrl(item.path, item.mtimeMs);
+      a.download = item.name;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }, index * 120);
+  });
+}
+
+export function OutputsGalleryView({
+  outputs,
+  searchFocusSignal = 0,
+  defaultFilters,
+  defaultSelectionMode = false,
+  onOpenOutput,
+}: OutputsGalleryViewProps) {
+  const { t, tp } = useI18n();
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [filters, setFilters] = useState<OutputsGalleryFilterState>(() => ({
+    ...DEFAULT_OUTPUTS_GALLERY_FILTERS,
+    ...defaultFilters,
+  }));
+  const [selectionMode, setSelectionMode] = useState(defaultSelectionMode);
+  const [selectedRels, setSelectedRels] = useState<string[]>([]);
+  const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeletingMode, setBulkDeletingMode] = useState<'gallery' | 'disk' | null>(null);
+  const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!searchFocusSignal) return;
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, [searchFocusSignal]);
+
+  const ownerFallback = t('outputs.ownerFallback');
+
+  const agentOptions = useMemo(
+    () => extractOutputAgents(outputs, ownerFallback),
+    [outputs, ownerFallback],
+  );
+
+  // Reset agent filter if the selected agent no longer has any items
+  useEffect(() => {
+    if (
+      filters.agentId !== null &&
+      agentOptions.length > 0 &&
+      !agentOptions.some((a) => a.id === filters.agentId)
+    ) {
+      setFilters((prev) => ({ ...prev, agentId: null }));
+    }
+  }, [agentOptions, filters.agentId]);
+
+  const { items, categoryCounts, totalNonDir } = useMemo(
+    () => filterAndSortGalleryOutputs(outputs, filters),
+    [outputs, filters],
+  );
+
+  const validRelSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const o of outputs) {
+      if (!o.isDirectory) s.add(normalizeWorkspaceRel(o.path));
+    }
+    return s;
+  }, [outputs]);
+
+  const activeSelectedRels = useMemo(
+    () => selectedRels.filter((rel) => validRelSet.has(rel)),
+    [selectedRels, validRelSet],
+  );
+
+  const selectedRelSet = useMemo(() => new Set(activeSelectedRels), [activeSelectedRels]);
+
+  const selectedItems = useMemo(
+    () =>
+      outputs.filter((o) => !o.isDirectory && selectedRelSet.has(normalizeWorkspaceRel(o.path))),
+    [outputs, selectedRelSet],
+  );
+
+  const filtersActive = hasActiveGalleryFilters(filters);
+
+  const categoryLabel = (cat: OutputCategoryFilter): string => {
+    switch (cat) {
+      case 'all':
+        return t('outputs.gallery.allCategories');
+      case 'web':
+        return t('outputs.kind.web');
+      case 'image':
+        return t('outputs.kind.image');
+      case 'doc':
+        return t('outputs.kind.doc');
+      case 'data':
+        return t('outputs.kind.data');
+      default:
+        return t('outputs.kind.other');
+    }
+  };
+
+  const resetAllFilters = () => {
+    setFilters((prev) => ({
+      ...DEFAULT_OUTPUTS_GALLERY_FILTERS,
+      sort: prev.sort,
+    }));
+  };
+
+  const toggleSelectRel = (rel: string) => {
+    setSelectedRels((prev) =>
+      prev.includes(rel) ? prev.filter((r) => r !== rel) : [...prev, rel],
+    );
+  };
+
+  const executeBulkRemoval = async (mode: 'gallery' | 'disk') => {
+    if (activeSelectedRels.length === 0) return;
+    setBulkDeletingMode(mode);
+    setBulkDeleteError(null);
+    const endpoint = mode === 'disk' ? '/api/space/file' : '/api/outputs';
+    let firstError: string | null = null;
+    const succeeded = new Set<string>();
+
+    for (const rel of activeSelectedRels) {
+      try {
+        const res = await hubFetch(`${endpoint}?path=${encodeURIComponent(rel)}`, {
+          method: 'DELETE',
+        });
+        const body = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (res.ok && body?.ok) {
+          succeeded.add(rel);
+        } else if (!firstError) {
+          firstError = body?.error || t('quickLook.deleteFailed');
+        }
+      } catch {
+        if (!firstError) firstError = t('quickLook.deleteFailed');
+      }
+    }
+
+    setBulkDeletingMode(null);
+    if (succeeded.size > 0) {
+      setSelectedRels((prev) => prev.filter((r) => !succeeded.has(r)));
+    }
+    if (firstError) {
+      setBulkDeleteError(firstError);
+    } else {
+      setBulkDeleteOpen(false);
+    }
+  };
+
+  return (
+    <div className="hi0-og-shell" data-selection-mode={selectionMode ? 'true' : 'false'}>
+      <div className="hi0-og-controls">
+        <div className="hi0-og-controls__row">
+          <div className="hi0-og-categories" role="tablist" aria-label={t('apps.files')}>
+            {CATEGORY_ORDER.map((cat) => {
+              const count = categoryCounts[cat];
+              const active = filters.category === cat;
+              if (cat !== 'all' && count === 0 && !active) return null;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className="hi0-og-cat-pill"
+                  data-category={cat}
+                  data-active={active ? 'true' : 'false'}
+                  onClick={() => setFilters((prev) => ({ ...prev, category: cat }))}
+                >
+                  <span>{categoryLabel(cat)}</span>
+                  <span className="hi0-og-cat-pill__count tabular-nums">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="hi0-og-filters">
+            <div className="hi0-og-search">
+              <Search size={13} className="hi0-og-search__icon" aria-hidden="true" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                className="hi0-og-search__input"
+                value={filters.query}
+                placeholder={t('outputs.search.placeholder')}
+                aria-label={t('outputs.search.label')}
+                onChange={(ev) => setFilters((prev) => ({ ...prev, query: ev.target.value }))}
+              />
+              {filters.query ? (
+                <button
+                  type="button"
+                  className="hi0-og-search__clear"
+                  aria-label={t('desktop.launcher.clearSearchAria')}
+                  onClick={() => setFilters((prev) => ({ ...prev, query: '' }))}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+
+            <select
+              className="hi0-og-select"
+              data-filter="agent"
+              aria-label={t('outputs.gallery.agentFilterAria')}
+              value={filters.agentId ?? ''}
+              onChange={(ev) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  agentId: ev.target.value ? ev.target.value : null,
+                }))
+              }
+            >
+              <option value="">{t('outputs.gallery.allAgents')}</option>
+              {agentOptions.map((agent) => (
+                <option key={agent.id} value={agent.id}>
+                  {`${agent.label} (${agent.count})`}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="hi0-og-select"
+              data-filter="time"
+              aria-label={t('outputs.gallery.timeFilterAria')}
+              value={filters.timeRange}
+              onChange={(ev) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  timeRange: ev.target.value as OutputTimeRange,
+                }))
+              }
+            >
+              <option value="all">{t('outputs.gallery.timeAll')}</option>
+              <option value="today">{t('outputs.time.today')}</option>
+              <option value="yesterday">{t('outputs.time.yesterday')}</option>
+              <option value="earlier">{t('outputs.time.earlier')}</option>
+            </select>
+
+            <select
+              className="hi0-og-select"
+              data-filter="sort"
+              aria-label={t('outputs.gallery.sortAria')}
+              value={filters.sort}
+              onChange={(ev) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  sort: ev.target.value as OutputGallerySort,
+                }))
+              }
+            >
+              <option value="modified_desc">{t('outputs.gallery.sortModifiedDesc')}</option>
+              <option value="modified_asc">{t('outputs.gallery.sortModifiedAsc')}</option>
+              <option value="created_desc">{t('outputs.gallery.sortCreatedDesc')}</option>
+            </select>
+
+            {filtersActive ? (
+              <button
+                type="button"
+                className="hi0-og-action-btn"
+                data-action="reset-gallery-filters"
+                onClick={resetAllFilters}
+              >
+                <RotateCcw size={12.5} aria-hidden="true" />
+                <span>{t('outputs.gallery.resetFilters')}</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              className="hi0-og-action-btn"
+              data-action="toggle-selection-mode"
+              data-active={selectionMode ? 'true' : 'false'}
+              aria-pressed={selectionMode}
+              disabled={totalNonDir === 0}
+              onClick={() => {
+                setSelectionMode((prev) => {
+                  if (prev) setSelectedRels([]);
+                  return !prev;
+                });
+              }}
+            >
+              <CheckSquare size={13} aria-hidden="true" />
+              <span>
+                {selectionMode
+                  ? t('outputs.gallery.doneSelecting')
+                  : t('outputs.gallery.selectMode')}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {selectionMode ? (
+          <div
+            className="hi0-og-bulk-bar"
+            role="region"
+            aria-label={t('outputs.gallery.selectMode')}
+          >
+            <div className="hi0-og-bulk-bar__left">
+              <span className="hi0-og-bulk-bar__count tabular-nums">
+                {tp('outputs.gallery.selectedCount', activeSelectedRels.length)}
+              </span>
+              <button
+                type="button"
+                className="hi0-og-bulk-link"
+                data-action="select-all-outputs"
+                disabled={items.length === 0}
+                onClick={() =>
+                  setSelectedRels(items.map((item) => normalizeWorkspaceRel(item.path)))
+                }
+              >
+                {t('outputs.gallery.selectAll')}
+              </button>
+              {activeSelectedRels.length > 0 ? (
+                <button
+                  type="button"
+                  className="hi0-og-bulk-link"
+                  data-action="clear-selection"
+                  onClick={() => setSelectedRels([])}
+                >
+                  {t('outputs.gallery.clearSelection')}
+                </button>
+              ) : null}
+            </div>
+
+            <div className="hi0-og-bulk-bar__actions">
+              <Button
+                variant="secondary"
+                size="sm"
+                data-action="bulk-download"
+                disabled={selectedItems.length === 0}
+                onClick={() => triggerBulkDownloads(selectedItems)}
+              >
+                <Download size={13} aria-hidden="true" />
+                <span>{t('outputs.gallery.bulkDownload')}</span>
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                data-action="bulk-remove"
+                disabled={selectedItems.length === 0}
+                onClick={() => {
+                  setBulkDeleteError(null);
+                  setBulkDeleteOpen(true);
+                }}
+              >
+                <Trash2 size={13} aria-hidden="true" />
+                <span>{t('outputs.gallery.bulkRemove')}</span>
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="hi0-og-scroll">
+        {totalNonDir === 0 ? (
+          <div className="hi0-og-empty">
+            <EmptyState
+              icon={<FolderOutput size={24} strokeWidth={1.6} />}
+              title={t('outputs.empty.declared')}
+            />
+          </div>
+        ) : items.length === 0 ? (
+          <div className="hi0-og-empty" data-empty-filter="true">
+            <EmptyState
+              icon={<Search size={22} strokeWidth={1.6} />}
+              title={t('outputs.gallery.noFilterMatch')}
+              description={t('outputs.gallery.noFilterMatchHint')}
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-action="reset-gallery-filters-empty"
+                  onClick={resetAllFilters}
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  <span>{t('outputs.gallery.resetFilters')}</span>
+                </Button>
+              }
+            />
+          </div>
+        ) : (
+          <div className="hi0-og-grid">
+            {items.map((item) => {
+              const rel = normalizeWorkspaceRel(item.path);
+              const isSelected = selectedRelSet.has(rel);
+              const isImg = isImageOutputItem(item) && !failedThumbs[rel];
+              const displayTitle = item.title?.trim() || item.name;
+              const extBadge =
+                extractFileExtension(item.name).replace(/^\./, '').toUpperCase() || 'FILE';
+              const agentLabel = item.ownerDisplayName?.trim() || ownerFallback;
+              const ts = item.mtimeMs || item.createdAtMs || 0;
+
+              return (
+                <button
+                  key={item.path}
+                  type="button"
+                  className="hi0-og-card"
+                  data-output-path={rel}
+                  data-selected={isSelected ? 'true' : undefined}
+                  aria-pressed={selectionMode ? isSelected : undefined}
+                  onClick={(ev) => {
+                    if (selectionMode) {
+                      toggleSelectRel(rel);
+                      return;
+                    }
+                    const rect = ev.currentTarget.getBoundingClientRect();
+                    onOpenOutput(item.path, items, {
+                      left: rect.left,
+                      top: rect.top,
+                      width: rect.width,
+                      height: rect.height,
+                    });
+                  }}
+                >
+                  <div className="hi0-og-card__preview">
+                    {isImg ? (
+                      <img
+                        src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 420)}
+                        alt={displayTitle}
+                        loading="lazy"
+                        decoding="async"
+                        className="hi0-og-card__img"
+                        onError={() => setFailedThumbs((prev) => ({ ...prev, [rel]: true }))}
+                      />
+                    ) : (
+                      <div className="hi0-og-card__icon-stage">
+                        <OutputFileIcon name={item.name} isDirectory={false} size={34} />
+                      </div>
+                    )}
+                    <span className="hi0-og-card__ext">{extBadge}</span>
+                    {selectionMode ? (
+                      <span
+                        className="hi0-og-card__check"
+                        data-checked={isSelected ? 'true' : 'false'}
+                        aria-hidden="true"
+                      >
+                        {isSelected ? <Check size={12} strokeWidth={2.5} /> : null}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="hi0-og-card__body">
+                    <div className="hi0-og-card__title" title={displayTitle}>
+                      {displayTitle}
+                    </div>
+                    <div className="hi0-og-card__meta">
+                      <span className="hi0-og-card__agent">
+                        <span
+                          className="hi0-og-card__agent-dot"
+                          style={{ backgroundColor: item.ownerColor || '#1868c4' }}
+                          aria-hidden="true"
+                        />
+                        <span>{agentLabel}</span>
+                      </span>
+                      {item.size > 0 ? (
+                        <span className="tabular-nums">{formatByteSize(item.size)}</span>
+                      ) : null}
+                      {ts > 0 ? (
+                        <span className="tabular-nums">{formatFullTimestamp(ts)}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <Dialog
+        open={bulkDeleteOpen}
+        onOpenChange={(nextOpen) => {
+          if (!bulkDeletingMode) {
+            setBulkDeleteOpen(nextOpen);
+            if (!nextOpen) setBulkDeleteError(null);
+          }
+        }}
+      >
+        <DialogContent
+          title={t('outputs.gallery.bulkRemoveTitle')}
+          description={tp('outputs.gallery.bulkRemoveDescription', activeSelectedRels.length)}
+          closeLabel={t('common.cancel')}
+        >
+          {bulkDeleteError ? (
+            <p className="hi0-og-delete-error" role="alert">
+              {bulkDeleteError}
+            </p>
+          ) : null}
+          <div className="hi0-og-delete-actions">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={Boolean(bulkDeletingMode)}
+              onClick={() => {
+                setBulkDeleteOpen(false);
+                setBulkDeleteError(null);
+              }}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-action="bulk-confirm-remove-gallery"
+              disabled={Boolean(bulkDeletingMode)}
+              onClick={() => void executeBulkRemoval('gallery')}
+            >
+              {t('quickLook.removeFromGallery')}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              data-action="bulk-confirm-delete-disk"
+              disabled={Boolean(bulkDeletingMode)}
+              onClick={() => void executeBulkRemoval('disk')}
+            >
+              {t('quickLook.deleteFromDisk')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

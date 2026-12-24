@@ -134,6 +134,13 @@ export interface ResolvedProviderCredentials {
   discoveredModels?: string[];
 }
 
+export interface ProviderSecretStore {
+  handles(providerId: ManagedProviderId): boolean;
+  get(providerId: ManagedProviderId): string | null;
+  set(providerId: ManagedProviderId, secret: string): void;
+  delete(providerId: ManagedProviderId): void;
+}
+
 export interface ManagedSessionStoreOptions {
   /** Existing `DatabaseSync` instance (e.g. shared with `SqliteDurableWorld`). */
   db?: DatabaseSync;
@@ -141,6 +148,8 @@ export interface ManagedSessionStoreOptions {
   dbPath?: string;
   /** Whether to reset interrupted `'running'`/`'waiting_*'` sessions to `'idle'` on startup. Default `true`. */
   recoverRunningOnOpen?: boolean;
+  /** Optional external OS-vault/encrypted secret store for provider API keys (never stored in plaintext SQLite). */
+  secretStore?: ProviderSecretStore;
 }
 
 interface ProviderCredentialRow {
@@ -225,6 +234,7 @@ export class ManagedSessionStore {
   readonly db: DatabaseSync;
   readonly dbPath: string | null;
   private readonly ownsDb: boolean;
+  private readonly secretStore?: ProviderSecretStore;
   private readonly emitter = new EventEmitter();
   private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
   private txCounter = 0;
@@ -232,6 +242,7 @@ export class ManagedSessionStore {
   private closed = false;
 
   constructor(options: ManagedSessionStoreOptions = {}) {
+    this.secretStore = options.secretStore;
     if (!options.db && !options.dbPath) {
       this.db = openManagedSqliteDb(':memory:');
       this.dbPath = null;
@@ -629,6 +640,34 @@ export class ManagedSessionStore {
       .get(providerId) as ProviderCredentialRow | undefined;
   }
 
+  private resolveStoredApiKey(
+    providerId: ManagedProviderId,
+    row?: ProviderCredentialRow,
+  ): string | undefined {
+    if (this.secretStore?.handles(providerId)) {
+      const vaulted = this.secretStore.get(providerId)?.trim();
+      if (vaulted) {
+        if (row?.api_key && row.api_key.trim().length > 0) {
+          // Scrub any legacy plaintext copy in SQLite once vaulted.
+          this.db
+            .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
+            .run(providerId);
+        }
+        return vaulted;
+      }
+      const legacy = row?.api_key?.trim();
+      if (legacy) {
+        this.secretStore.set(providerId, legacy);
+        this.db
+          .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
+          .run(providerId);
+        return legacy;
+      }
+      return undefined;
+    }
+    return row?.api_key && row.api_key.trim().length > 0 ? row.api_key.trim() : undefined;
+  }
+
   private collectRawSecrets(): string[] {
     const secrets: string[] = [];
     for (const row of this.listRawCredentialRows()) {
@@ -639,6 +678,12 @@ export class ManagedSessionStore {
             secrets.push(trimmed);
           }
         }
+      }
+    }
+    if (this.secretStore?.handles('gemini')) {
+      const vaultedGemini = this.secretStore.get('gemini')?.trim();
+      if (vaultedGemini && vaultedGemini.length >= 6) {
+        secrets.push(vaultedGemini);
       }
     }
     secrets.sort((a, b) => b.length - a.length);
@@ -784,8 +829,9 @@ export class ManagedSessionStore {
       rowById.set(pid, row);
 
       const protocol = row.protocol ? normalizeRelayProtocol(row.protocol, pid) : preset.protocol;
-      const hasApiKey = Boolean(row.api_key && row.api_key.trim().length > 0);
-      const masked = hasApiKey ? maskApiKey(row.api_key) : undefined;
+      const resolvedKey = this.resolveStoredApiKey(pid, row);
+      const hasApiKey = Boolean(resolvedKey);
+      const masked = hasApiKey ? maskApiKey(resolvedKey) : undefined;
       const oauthConnected = Boolean(
         row.oauth_access_token && row.oauth_access_token.trim().length > 0,
       );
@@ -838,10 +884,25 @@ export class ManagedSessionStore {
       }
     }
 
+    if (!configuredProviders.gemini && this.secretStore?.handles('gemini')) {
+      const vaultedGemini = this.secretStore.get('gemini')?.trim();
+      if (vaultedGemini) {
+        const geminiPreset = this.getPreset('gemini');
+        configuredProviders.gemini = {
+          model: geminiPreset.defaultModel,
+          baseUrl: geminiPreset.defaultBaseUrl,
+          hasApiKey: true,
+          maskedApiKey: maskApiKey(vaultedGemini),
+          oauthConnected: false,
+        };
+      }
+    }
+
     const activeRow = rowById.get(activeProvider);
     const activeSummary = configuredProviders[activeProvider];
-    const hasApiKey = Boolean(activeRow?.api_key && activeRow.api_key.trim().length > 0);
-    const maskedApiKey = hasApiKey ? maskApiKey(activeRow?.api_key) : undefined;
+    const activeResolvedKey = this.resolveStoredApiKey(activeProvider, activeRow);
+    const hasApiKey = Boolean(activeResolvedKey);
+    const maskedApiKey = hasApiKey ? maskApiKey(activeResolvedKey) : undefined;
     const oauthConnected = Boolean(
       activeRow?.oauth_access_token && activeRow.oauth_access_token.trim().length > 0,
     );
@@ -890,21 +951,23 @@ export class ManagedSessionStore {
     const preset = this.getPreset(pid);
     const row = this.getRawCredentialRow(pid);
 
+    const resolvedKey = this.resolveStoredApiKey(pid, row);
+
     if (preset.authKind === 'optional_key') {
       return Boolean(row);
     }
     if (preset.authKind === 'oauth') {
       return Boolean(
         (row?.oauth_access_token && row.oauth_access_token.trim().length > 0) ||
-          (row?.api_key && row.api_key.trim().length > 0),
+          Boolean(resolvedKey),
       );
     }
     if (pid === 'custom' || isCustomProfileId(pid)) {
       const base = row?.base_url?.trim() ?? '';
       if (!base) return false;
-      return Boolean((row?.api_key && row.api_key.trim().length > 0) || isLoopbackUrl(base));
+      return Boolean(Boolean(resolvedKey) || isLoopbackUrl(base));
     }
-    return Boolean(row?.api_key && row.api_key.trim().length > 0);
+    return Boolean(resolvedKey);
   }
 
   /**
@@ -918,7 +981,7 @@ export class ManagedSessionStore {
     const row = this.getRawCredentialRow(pid);
     const protocol = row?.protocol ? normalizeRelayProtocol(row.protocol, pid) : preset.protocol;
 
-    const apiKey = row?.api_key && row.api_key.trim().length > 0 ? row.api_key.trim() : undefined;
+    const apiKey = this.resolveStoredApiKey(pid, row);
     const oauth: StoredProviderOAuthToken | undefined =
       row?.oauth_access_token && row.oauth_access_token.trim().length > 0
         ? {
@@ -1028,12 +1091,27 @@ export class ManagedSessionStore {
           update.baseUrl !== undefined
             ? update.baseUrl.trim()
             : (existing?.base_url ?? preset.defaultBaseUrl);
-        const nextApiKey =
-          update.clearApiKey === true
-            ? null
-            : update.apiKey !== undefined
-              ? update.apiKey.trim() || null
-              : (existing?.api_key ?? null);
+        let nextApiKey: string | null;
+        if (this.secretStore?.handles(resolvedTarget)) {
+          if (update.clearApiKey === true) {
+            this.secretStore.delete(resolvedTarget);
+          } else if (update.apiKey !== undefined) {
+            const trimmedKey = update.apiKey.trim();
+            if (trimmedKey) {
+              this.secretStore.set(resolvedTarget, trimmedKey);
+            } else {
+              this.secretStore.delete(resolvedTarget);
+            }
+          }
+          nextApiKey = null;
+        } else {
+          nextApiKey =
+            update.clearApiKey === true
+              ? null
+              : update.apiKey !== undefined
+                ? update.apiKey.trim() || null
+                : (existing?.api_key ?? null);
+        }
 
         const nextDiscoveredJson =
           existing?.discovered_models_json ??

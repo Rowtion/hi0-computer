@@ -248,22 +248,30 @@ export function OnboardingModelSystemStep({
 
       const cleanVoiceKey = voiceKeyDraft.trim();
       if (!isGemini && cleanVoiceKey) {
-        const voiceRes = await hubFetch('/api/managed/providers/config', {
-          method: 'PUT',
+        const voiceRes = await hubFetch('/api/gemini/key', {
+          method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            provider: 'gemini',
-            providerId: 'gemini',
             apiKey: cleanVoiceKey,
+            validate: true,
             setActive: false,
           }),
         });
         const voiceData = (await voiceRes.json().catch(() => ({ ok: false }))) as {
           ok?: boolean;
+          code?: string;
           error?: string;
         };
         if (!voiceRes.ok || voiceData.ok === false) {
-          setSubmitError(voiceData.error || t('onboarding.os.voiceSaveError'));
+          if (voiceData.code === 'INVALID_KEY') {
+            setSubmitError(t('onboarding.os.voiceErrInvalidKey'));
+          } else if (voiceData.code === 'QUOTA_EXCEEDED') {
+            setSubmitError(t('onboarding.os.voiceErrQuota'));
+          } else if (voiceData.code === 'NETWORK_ERROR') {
+            setSubmitError(t('onboarding.os.voiceErrNetwork'));
+          } else {
+            setSubmitError(voiceData.error || t('onboarding.os.voiceSaveError'));
+          }
           return;
         }
       }

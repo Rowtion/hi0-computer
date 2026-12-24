@@ -87,7 +87,7 @@ const TIER1_AGENT_PROFILES: ReadonlyArray<{
   {
     match: /^(cursor|grok[-_\s]?build)([-_\s]?(vscode|ide|agent))?$/i,
     id: 'cursor',
-    displayName: 'Grok Build',
+    displayName: 'Cursor',
     color: '#3b82f6',
   },
   {
@@ -302,8 +302,8 @@ export class OsUserManager {
                     ? 'Hi0 Admin'
                     : id;
             const migratedName =
-              id === 'cursor' && /^cursor$/i.test(rawName)
-                ? 'Grok Build'
+              id === 'cursor' && /^(cursor|grok[-_\s]?build)$/i.test(rawName)
+                ? 'Cursor'
                 : id === 'codex' && /^codex$/i.test(rawName)
                   ? 'ChatGPT · Codex'
                   : rawName;
@@ -597,7 +597,7 @@ export class OsUserManager {
       return null;
     }
     const cleaned = rawClientName
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from client names
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strips ASCII control characters from untrusted MCP client names
       .replace(/[\u0000-\u001f\u007f]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
