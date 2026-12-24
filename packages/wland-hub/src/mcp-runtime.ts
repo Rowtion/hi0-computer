@@ -4235,12 +4235,18 @@ export function createMcpRuntime(options: {
         // Instead capture full-viewport PNG without `clip` and crop locally in Node.
         const useLocalRegionCrop = Boolean(cdpRegion && !input.fullPage);
         const captureFormat: 'png' | 'jpeg' = useLocalRegionCrop ? 'png' : cdpFormat;
-        const [shot, vpEval] = await Promise.all([
+        type SensitiveProbeValue = {
+          width: number;
+          height: number;
+          dpr: number;
+          sensitiveRects?: RedactRect[];
+        };
+        const captureCdpScreenshot = (format: 'png' | 'jpeg') =>
           cdp<{ data?: string }>(
             'Page.captureScreenshot',
             {
-              format: captureFormat,
-              ...(captureFormat === 'jpeg' ? { quality: cdpQuality } : {}),
+              format,
+              ...(format === 'jpeg' ? { quality: cdpQuality } : {}),
               ...(cdpRegion && !useLocalRegionCrop
                 ? { clip: { x: cdpRegion.x, y: cdpRegion.y, width: cdpRegion.width, height: cdpRegion.height, scale: 1 } }
                 : {}),
@@ -4248,22 +4254,52 @@ export function createMcpRuntime(options: {
             },
             targetId,
             shotCdpPort,
-          ),
-          evalPage<{
-            width: number;
-            height: number;
-            dpr: number;
-            sensitiveRects?: RedactRect[];
-          }>(
-            buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
-            targetId,
-            shotCdpPort,
-          ).catch(() => null),
-        ]);
+          );
+
+        let shot: Awaited<ReturnType<typeof captureCdpScreenshot>>;
+        let vpEval: { targetId?: string | null; value: SensitiveProbeValue } | null = null;
+        let cdpFinalFormat: 'png' | 'jpeg' = captureFormat;
+        if (captureFormat === 'jpeg') {
+          // Probe sensitive inputs before capturing so pages with secrets perform a single
+          // lossless PNG capture instead of a wasted speculative JPEG + PNG recapture.
+          try {
+            vpEval = await evalPage<SensitiveProbeValue>(
+              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+              targetId,
+              shotCdpPort,
+            );
+          } catch (err) {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              err instanceof Error ? err.message : 'Failed to probe sensitive fields before screenshot',
+            );
+          }
+          if (!vpEval?.value || typeof vpEval.value !== 'object') {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              'Sensitive-field probe returned no result before screenshot',
+            );
+          }
+          const probedRects = Array.isArray(vpEval.value.sensitiveRects)
+            ? vpEval.value.sensitiveRects
+            : [];
+          cdpFinalFormat = probedRects.length > 0 ? 'png' : 'jpeg';
+          shot = await captureCdpScreenshot(cdpFinalFormat);
+        } else {
+          // Explicit PNG or viewport-local region crop already requires PNG bytes;
+          // run the DOM probe and full-viewport PNG capture in parallel.
+          [shot, vpEval] = await Promise.all([
+            captureCdpScreenshot('png'),
+            evalPage<SensitiveProbeValue>(
+              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+              targetId,
+              shotCdpPort,
+            ).catch(() => null),
+          ]);
+        }
         if (!shot.ok || !shot.result?.data) {
           return makeFail('SEMANTIC_UNAVAILABLE', shot.error ?? 'Failed to capture screenshot');
         }
-        let cdpFinalFormat: 'png' | 'jpeg' = captureFormat;
         let finalImgBuf: Buffer = Buffer.from(shot.result.data, 'base64');
         const cdpSensitiveRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval!.value.sensitiveRects
@@ -4282,30 +4318,17 @@ export function createMcpRuntime(options: {
           cdpFinalFormat = processed.format;
           redactedCount = processed.redactedCount;
         } else if (cdpSensitiveRects.length > 0) {
-          // Ensure PNG bytes when redacting sensitive inputs so pixel masking is exact
-          let rawPngBuf = finalImgBuf;
-          if (cdpFinalFormat !== 'png') {
-            const pngRetry = await cdp<{ data?: string }>(
-              'Page.captureScreenshot',
-              {
-                format: 'png',
-                ...(cdpRegion && !useLocalRegionCrop
-                  ? { clip: { x: cdpRegion.x, y: cdpRegion.y, width: cdpRegion.width, height: cdpRegion.height, scale: 1 } }
-                  : {}),
-                ...(input.fullPage ? { captureBeyondViewport: true } : {}),
-              },
-              targetId,
-              shotCdpPort,
-            );
-            if (pngRetry.ok && pngRetry.result?.data) {
-              rawPngBuf = Buffer.from(pngRetry.result.data, 'base64');
-              cdpFinalFormat = 'png';
-            }
-          }
-          if (cdpFinalFormat === 'png') {
-            const redacted = await redactPngRegionsAsync(rawPngBuf, cdpSensitiveRects);
+          // cdpFinalFormat is guaranteed to be 'png' here (probed upfront for JPEG requests,
+          // or captured directly as PNG for explicit PNG requests).
+          try {
+            const redacted = await redactPngRegionsAsync(finalImgBuf, cdpSensitiveRects);
             finalImgBuf = redacted.png;
             redactedCount = redacted.redactedCount;
+          } catch (err) {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              err instanceof Error ? err.message : 'Failed to redact sensitive regions in screenshot',
+            );
           }
         }
         const savedPath = rawCdpSaveAs ? await saveOutPng(finalImgBuf, rawCdpSaveAs) : undefined;
