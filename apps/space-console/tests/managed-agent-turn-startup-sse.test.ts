@@ -309,7 +309,7 @@ test('5s simulated thinking pause records 0 GET /api/managed/sessions/:id polls 
       sessionId: 'sess_think_5s',
       timestamp: Date.now(),
       type: 'turn.started',
-      prompt: 'Think for 5 seconds',
+      turnId: 'turn_think_5s',
     });
 
     // Simulate a 5s thinking pause with a turn.heartbeat at 2.5s and a : ping frame at 4s
@@ -319,6 +319,7 @@ test('5s simulated thinking pause records 0 GET /api/managed/sessions/:id polls 
       sessionId: 'sess_think_5s',
       timestamp: Date.now(),
       type: 'turn.heartbeat',
+      turnId: 'turn_think_5s',
       phase: 'thinking',
       elapsedMs: 2_500,
     });
@@ -502,7 +503,7 @@ test('turn.completed and turn.failed issue 0 fetchManagedSessionDetail calls on 
     await sendManagedPrompt('Hi', 'auto');
 
     // Case A: Hydrated session, contiguous seq 1 -> 2 -> turn.completed => 0 detail fetches
-    sse.pushEvent({ seq: 1, sessionId: 'sess_hyd', timestamp: 101, type: 'turn.started', prompt: 'Hi' });
+    sse.pushEvent({ seq: 1, sessionId: 'sess_hyd', timestamp: 101, type: 'turn.started', turnId: 'turn_hyd' });
     sse.pushEvent({
       seq: 2,
       sessionId: 'sess_hyd',
@@ -664,7 +665,7 @@ test('simulated SSE disconnect reconnects within 1s, replays missed deltas via a
       }
     };
 
-    emitAndRecord({ seq: 1, sessionId: 'sess_reconn', timestamp: 200, type: 'turn.started', prompt: 'Stream test' });
+    emitAndRecord({ seq: 1, sessionId: 'sess_reconn', timestamp: 200, type: 'turn.started', turnId: 'turn_reconn' });
     emitAndRecord({ seq: 2, sessionId: 'sess_reconn', timestamp: 210, type: 'text.delta', delta: 'Part 1 - ' });
 
     await waitForCondition(

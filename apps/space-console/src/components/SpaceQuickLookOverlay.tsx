@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { forwardRef, memo, useEffect, useMemo, useRef, useState } from 'react';
+import { m, useReducedMotion, type HTMLMotionProps } from 'motion/react';
 import {
   Check,
   ChevronLeft,
@@ -18,6 +18,7 @@ import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import {
   BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
@@ -39,7 +40,8 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent } from '../ui';
+import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
+import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
   type QuickLookOriginRect,
@@ -284,25 +286,54 @@ function stripDuplicateDeliverableTitleHeading(source: string, metaTitle: string
 export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
   props: SpaceQuickLookOverlayProps,
 ) {
+  const { t } = useI18n();
   const normRel = props.filePath ? normalizeWorkspaceRel(props.filePath) : null;
+  const dialogLabel = useMemo(() => {
+    if (!normRel) return t('quickLook.closeAria');
+    const matched = props.recentOutputs?.find((o) => normalizeWorkspaceRel(o.path) === normRel);
+    return matched?.title || normRel.split('/').pop() || normRel;
+  }, [normRel, props.recentOutputs, t]);
+
   return (
-    <AnimatePresence>
+    <OverlayDialog
+      open={Boolean(normRel)}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) props.onClose();
+      }}
+      aria-label={dialogLabel}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.QUICK_LOOK)) {
+          ev.preventDefault();
+        }
+      }}
+      asChild
+    >
       {normRel ? (
         <SpaceQuickLookOverlayBody key="hi0-quick-look" {...props} normRel={normRel} />
       ) : null}
-    </AnimatePresence>
+    </OverlayDialog>
   );
 });
 
-function SpaceQuickLookOverlayBody({
-  normRel,
-  recentOutputs = [],
-  originRect = null,
-  canvasBackdrop = false,
-  onClose,
-  onSelectPath,
-  onOutputDeleted,
-}: SpaceQuickLookOverlayProps & { normRel: string }) {
+type SpaceQuickLookOverlayBodyProps = SpaceQuickLookOverlayProps & {
+  normRel: string;
+} & Omit<HTMLMotionProps<'div'>, keyof SpaceQuickLookOverlayProps | 'normRel' | 'children'>;
+
+const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverlayBodyProps>(
+  function SpaceQuickLookOverlayBody(
+    {
+      normRel,
+      recentOutputs = [],
+      originRect = null,
+      canvasBackdrop = false,
+      onClose,
+      onSelectPath,
+      onOutputDeleted,
+      filePath: _filePath,
+      ...dialogProps
+    },
+    ref,
+  ) {
   const { t } = useI18n();
   const { notifyWarning } = useActionFeedback();
   const hostOs = detectClientHostOs();
@@ -356,9 +387,17 @@ function SpaceQuickLookOverlayBody({
     error: null,
   });
   const [docRetrySeq, setDocRetrySeq] = useState(0);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const [mediaPreview, setMediaPreview] = useState<{
+    path: string;
+    retrySeq: number;
+    status: 'loading' | 'loaded' | 'error';
+  }>({
+    path: '',
+    retrySeq: 0,
+    status: 'loading',
+  });
+  const mediaImgRef = useRef<HTMLImageElement | null>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const browsableList = useMemo(
     () =>
@@ -597,65 +636,19 @@ function SpaceQuickLookOverlayBody({
   const canStepNext =
     currentIdx >= 0 && currentIdx < browsableList.length - 1 && Boolean(onSelectPath);
 
-  const isOpen = Boolean(activeMeta);
+  useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, onClose);
 
-  // Focus management: focus dialog on open and restore previous focus on close
-  useEffect(() => {
-    if (!isOpen) return;
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const rafId = window.requestAnimationFrame(() => {
-      const container = dialogRef.current;
-      if (container && !container.contains(document.activeElement)) {
-        container.focus({ preventScroll: true });
-      }
-    });
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      const prev = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (prev && prev.isConnected) {
-        prev.focus({ preventScroll: true });
-      }
-    };
-  }, [isOpen]);
-
-  // Keyboard shortcuts: Esc to dismiss, Tab focus containment, Left/Right arrows to flip through deliverables
+  // Keyboard shortcuts: Left/Right arrows flip through deliverables (Esc & Tab containment handled by OverlayDialog)
   useEffect(() => {
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (deleteConfirmOpen) return;
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onClose();
-        return;
-      }
-      if (ev.key === 'Tab') {
-        const container = dialogRef.current;
-        if (container) {
-          const focusables = Array.from(
-            container.querySelectorAll<HTMLElement>(
-              'button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
-            ),
-          ).filter((el) => el.offsetParent !== null);
-          if (focusables.length > 0) {
-            const first = focusables[0];
-            const last = focusables[focusables.length - 1];
-            const current = document.activeElement as HTMLElement | null;
-            if (ev.shiftKey) {
-              if (!current || current === first || !container.contains(current)) {
-                ev.preventDefault();
-                last.focus();
-              }
-            } else if (!current || current === last || !container.contains(current)) {
-              ev.preventDefault();
-              first.focus();
-            }
-          }
-        }
-        return;
-      }
+      const target = ev.target as HTMLElement | null;
+      const inTablist = Boolean(
+        target?.closest('[role="tablist"]') ||
+          document.activeElement?.closest('[role="tablist"]'),
+      );
+      if (inTablist) return;
       if (ev.key === 'ArrowLeft' && canStepPrev && onSelectPath) {
         ev.preventDefault();
         onSelectPath(browsableList[currentIdx - 1].rel);
@@ -697,9 +690,53 @@ function SpaceQuickLookOverlayBody({
   ]);
 
   const fileUrl = activeMeta ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs) : '';
+  const mediaFileUrl = useMemo(() => {
+    if (!fileUrl || docRetrySeq === 0) return fileUrl;
+    const sep = fileUrl.includes('?') ? '&' : '?';
+    return `${fileUrl}${sep}retry=${docRetrySeq}`;
+  }, [fileUrl, docRetrySeq]);
   const downloadUrl = activeMeta
     ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs, true)
     : '';
+  const mediaStatus: 'loading' | 'loaded' | 'error' =
+    activeMeta &&
+    (activeMeta.kind === 'image' || activeMeta.kind === 'pdf') &&
+    mediaPreview.path === activeMeta.rel &&
+    mediaPreview.retrySeq === docRetrySeq
+      ? mediaPreview.status
+      : 'loading';
+
+  useEffect(() => {
+    if (!activeRel) return;
+    if (activeKind === 'image') {
+      const img = mediaImgRef.current;
+      if (img && img.complete) {
+        setMediaPreview({
+          path: activeRel,
+          retrySeq: docRetrySeq,
+          status: img.naturalWidth > 0 ? 'loaded' : 'error',
+        });
+      }
+      return;
+    }
+    if (activeKind !== 'pdf' || !mediaFileUrl) return;
+    let cancelled = false;
+    void hubFetch(mediaFileUrl, { method: 'HEAD' })
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.ok && res.status !== 405 && res.status !== 501) {
+          setMediaPreview({ path: activeRel, retrySeq: docRetrySeq, status: 'error' });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMediaPreview({ path: activeRel, retrySeq: docRetrySeq, status: 'error' });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRel, activeKind, docRetrySeq, mediaFileUrl]);
   const isolatedHtmlUrl = useMemo(() => {
     if (activeMeta?.kind !== 'html' || htmlPreview.path !== activeMeta.rel || !htmlPreview.url) {
       return null;
@@ -779,26 +816,100 @@ function SpaceQuickLookOverlayBody({
       ? activeXlsxSheets[Math.min(activeSheetIdx, activeXlsxSheets.length - 1)]
       : null;
 
+  const { announce } = useLiveAnnouncer();
+  const isDocKind = Boolean(
+    activeMeta &&
+      activeMeta.kind !== 'image' &&
+      activeMeta.kind !== 'pdf' &&
+      activeMeta.kind !== 'html' &&
+      activeMeta.kind !== 'spreadsheet',
+  );
+  const isPreviewLoading = Boolean(
+    activeMeta &&
+      ((activeMeta.kind === 'html' && htmlPreview.loading && htmlPreview.path === activeMeta.rel) ||
+        (activeMeta.kind === 'spreadsheet' && sheetState.loading && sheetState.path === activeMeta.rel) ||
+        (isDocKind && docState.loading && docState.path === activeMeta.rel)),
+  );
+  const previewErrorMessage = !activeMeta
+    ? null
+    : activeMeta.kind === 'html' &&
+        htmlPreview.path === activeMeta.rel &&
+        !htmlPreview.loading &&
+        !isolatedHtmlUrl &&
+        htmlPreview.fallbackText === null
+      ? htmlPreview.error || t('quickLook.loadFailed')
+      : activeMeta.kind === 'spreadsheet' &&
+          sheetState.path === activeMeta.rel &&
+          !sheetState.loading &&
+          sheetState.error
+        ? sheetState.error
+        : isDocKind && docState.path === activeMeta.rel && !docState.loading && docState.error
+          ? docState.error
+          : null;
+  const isPreviewEmpty = Boolean(
+    activeMeta &&
+      !isPreviewLoading &&
+      !previewErrorMessage &&
+      ((activeMeta.kind === 'spreadsheet' &&
+        sheetState.path === activeMeta.rel &&
+        (!activeSheet || activeSheet.rows.length === 0)) ||
+        (isDocKind && docState.path === activeMeta.rel && docState.text === '')),
+  );
+
+  const lastQuickLookAnnouncementRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeMeta) {
+      lastQuickLookAnnouncementRef.current = null;
+      return;
+    }
+    if (previewErrorMessage) {
+      const key = `error:${activeMeta.rel}:${previewErrorMessage}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(previewErrorMessage, { politeness: 'assertive', dedupeKey: key });
+      }
+      return;
+    }
+    if (isPreviewLoading) {
+      const key = `loading:${activeMeta.rel}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(t('quickLook.loading'), { politeness: 'polite', dedupeKey: key });
+      }
+      return;
+    }
+    if (isPreviewEmpty) {
+      const key = `empty:${activeMeta.rel}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(t('quickLook.emptyFile'), { politeness: 'polite', dedupeKey: key });
+      }
+      return;
+    }
+    lastQuickLookAnnouncementRef.current = null;
+  }, [activeMeta, announce, isPreviewEmpty, isPreviewLoading, previewErrorMessage, t]);
+
   if (!activeMeta) return null;
 
   return (
     <m.div
-      ref={dialogRef}
+      ref={ref}
+      {...dialogProps}
       key="hi0-quick-look"
       className="hi0-ql-backdrop"
       data-canvas-backdrop={canvasBackdrop || undefined}
-      role="dialog"
-      aria-modal="true"
-      aria-label={activeMeta.title}
       tabIndex={-1}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
       onClick={(ev) => {
+        dialogProps.onClick?.(ev);
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4321} />
+
           {/* Close button */}
           <button
             type="button"
@@ -883,17 +994,80 @@ function SpaceQuickLookOverlayBody({
               }}
             >
               {activeMeta.kind === 'image' ? (
-                <m.img
-                  key={activeMeta.rel}
-                  src={fileUrl}
-                  alt={activeMeta.name}
-                  className="hi0-ql-photo"
-                  initial={stageInitial}
-                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-                  exit={stageInitial}
-                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
-                  onClick={(ev) => ev.stopPropagation()}
-                />
+                mediaStatus === 'error' ? (
+                  <m.div
+                    key={`img-err-${activeMeta.rel}`}
+                    className="hi0-ql-card hi0-ql-card--media"
+                    initial={stageInitial}
+                    animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                    exit={stageInitial}
+                    transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                    onClick={(ev) => ev.stopPropagation()}
+                  >
+                    <div className="hi0-ql-empty-state">
+                      <span>{t('quickLook.loadFailed')}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  </m.div>
+                ) : (
+                  <>
+                    {mediaStatus === 'loading' ? (
+                      <div
+                        className="hi0-ql-card hi0-ql-card--media"
+                        role="status"
+                        aria-live="polite"
+                        onClick={(ev) => ev.stopPropagation()}
+                      >
+                        <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
+                      </div>
+                    ) : null}
+                    <m.img
+                      ref={mediaImgRef}
+                      key={`${activeMeta.rel}-${docRetrySeq}`}
+                      src={mediaFileUrl}
+                      alt={activeMeta.name}
+                      className="hi0-ql-photo"
+                      data-loading={mediaStatus === 'loading' ? 'true' : undefined}
+                      initial={stageInitial}
+                      animate={{ opacity: mediaStatus === 'loaded' ? 1 : 0, x: 0, y: 0, scale: 1 }}
+                      exit={stageInitial}
+                      transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                      onLoad={() =>
+                        setMediaPreview({
+                          path: activeMeta.rel,
+                          retrySeq: docRetrySeq,
+                          status: 'loaded',
+                        })
+                      }
+                      onError={() =>
+                        setMediaPreview({
+                          path: activeMeta.rel,
+                          retrySeq: docRetrySeq,
+                          status: 'error',
+                        })
+                      }
+                      onClick={(ev) => ev.stopPropagation()}
+                    />
+                  </>
+                )
               ) : activeMeta.kind === 'pdf' ? (
                 <m.div
                   key={activeMeta.rel}
@@ -904,7 +1078,63 @@ function SpaceQuickLookOverlayBody({
                   transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
                   onClick={(ev) => ev.stopPropagation()}
                 >
-                  <iframe src={fileUrl} title={activeMeta.name} className="hi0-ql-iframe" />
+                  {mediaStatus === 'error' ? (
+                    <div className="hi0-ql-empty-state">
+                      <span>{t('quickLook.loadFailed')}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {mediaStatus === 'loading' ? (
+                        <div
+                          className="hi0-ql-empty-state hi0-ql-frame-loading"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          {t('quickLook.loading')}
+                        </div>
+                      ) : null}
+                      <iframe
+                        key={`${activeMeta.rel}-${docRetrySeq}`}
+                        src={mediaFileUrl}
+                        title={activeMeta.name}
+                        className="hi0-ql-iframe"
+                        data-loading={mediaStatus === 'loading' ? 'true' : undefined}
+                        onLoad={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'loaded',
+                          })
+                        }
+                        onError={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'error',
+                          })
+                        }
+                      />
+                    </>
+                  )}
                 </m.div>
               ) : activeMeta.kind === 'html' ? (
                 <m.div
@@ -993,47 +1223,66 @@ function SpaceQuickLookOverlayBody({
                       </div>
                     </div>
                   ) : activeSheet ? (
-                    <>
-                      {activeXlsxSheets && activeXlsxSheets.length > 1 ? (
-                        <div
+                    activeXlsxSheets && activeXlsxSheets.length > 1 ? (
+                      <Tabs.Root
+                        className="hi0-ql-sheet-root"
+                        value={String(Math.min(activeSheetIdx, activeXlsxSheets.length - 1))}
+                        onValueChange={(next) => setActiveSheetIdx(Number(next))}
+                      >
+                        <Tabs.List
                           className="hi0-ql-sheet-tabs"
-                          role="tablist"
                           aria-label={t('quickLook.sheetsAria')}
                         >
                           {activeXlsxSheets.map((sh, idx) => {
                             const selected = idx === Math.min(activeSheetIdx, activeXlsxSheets.length - 1);
                             return (
-                              <button
+                              <Tabs.Trigger
                                 key={`${sh.name}-${idx}`}
-                                type="button"
-                                role="tab"
-                                aria-selected={selected}
+                                value={String(idx)}
                                 className="hi0-ql-sheet-tab"
                                 data-active={selected || undefined}
-                                onClick={() => setActiveSheetIdx(idx)}
                               >
                                 {sh.name}
-                              </button>
+                              </Tabs.Trigger>
                             );
                           })}
-                        </div>
-                      ) : null}
-                      {activeSheet.rows.length > 0 ? (
-                        <SpreadsheetTableView
-                          sheet={activeSheet}
-                          truncatedLabel={
-                            activeSheet.truncatedRows || activeSheet.truncatedCols
-                              ? t('quickLook.sheetTruncated', {
-                                  rows: activeSheet.rows.length,
-                                  totalRows: activeSheet.totalRows,
-                                })
-                              : undefined
-                          }
-                        />
-                      ) : (
-                        <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
-                      )}
-                    </>
+                        </Tabs.List>
+                        <Tabs.Content
+                          value={String(Math.min(activeSheetIdx, activeXlsxSheets.length - 1))}
+                          className="hi0-ql-sheet-panel"
+                        >
+                          {activeSheet.rows.length > 0 ? (
+                            <SpreadsheetTableView
+                              sheet={activeSheet}
+                              truncatedLabel={
+                                activeSheet.truncatedRows || activeSheet.truncatedCols
+                                  ? t('quickLook.sheetTruncated', {
+                                      rows: activeSheet.rows.length,
+                                      totalRows: activeSheet.totalRows,
+                                    })
+                                  : undefined
+                              }
+                            />
+                          ) : (
+                            <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                          )}
+                        </Tabs.Content>
+                      </Tabs.Root>
+                    ) : activeSheet.rows.length > 0 ? (
+                      <SpreadsheetTableView
+                        sheet={activeSheet}
+                        truncatedLabel={
+                          activeSheet.truncatedRows || activeSheet.truncatedCols
+                            ? t('quickLook.sheetTruncated', {
+                                rows: activeSheet.rows.length,
+                                totalRows: activeSheet.totalRows,
+                              })
+                            : undefined
+                        }
+                      />
+                    ) : (
+                      <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                    )
                   ) : (
                     <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
                   )}
@@ -1190,7 +1439,13 @@ function SpaceQuickLookOverlayBody({
             <button
               type="button"
               className="hi0-ql-tool-btn"
-              onClick={() => void copyPath(activeMeta.displayPath)}
+              onClick={() => {
+                void copyPath(activeMeta.displayPath).then((ok) => {
+                  if (ok) {
+                    announce(t('common.copied'), { politeness: 'polite' });
+                  }
+                });
+              }}
             >
               {copiedPath ? (
                 <Check size={13} aria-hidden="true" />
@@ -1339,4 +1594,4 @@ function SpaceQuickLookOverlayBody({
           </Dialog>
     </m.div>
   );
-}
+});
