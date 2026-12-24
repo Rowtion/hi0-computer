@@ -92,7 +92,7 @@
 
 .hi0-handoff-bar__error {
   font-size: 12px;
-  color: var(--signal-down);
+  color: var(--hi0-danger);
 }
 
 .hi0-handoff-bar__timer {
