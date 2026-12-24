@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import test from 'node:test';
+import type { ActivityEntry, HubServerEvent } from '@hi0/protocol';
+import {
+  type ActivityStreamEvent,
+  diffWorkspaceTree,
+  snapshotWorkspaceTree,
+} from '../src/activity.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
+import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import {
   cropRgbaImage,
   encodeJPEG,
@@ -12,6 +19,8 @@ import {
   shutdownJpegWorker,
 } from '../src/image-codec.js';
 import { InputArbiter } from '../src/index.js';
+import { createManagedAgentHost } from '../src/managed-agent-host.js';
+import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
 import {
   decodePngToRgba,
@@ -22,6 +31,8 @@ import {
   shutdownPngWorker,
 } from '../src/redaction.js';
 import type { ShadowCompositor } from '../src/shadow-compositor.js';
+import { ShellRunRegistry } from '../src/shell-stream.js';
+import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
   return {
@@ -397,5 +408,325 @@ test('PNG redaction worker keeps main-thread stalls below 8.3ms 120 FPS budget a
     }
   } finally {
     shutdownPngWorker();
+  }
+});
+
+test('snapshotWorkspaceTree detects created and modified files asynchronously without blocking event-loop timers', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-ws-scan-async-'));
+  try {
+    // Missing out/ and downloads/ directories must resolve cleanly to an empty map
+    const emptySnap = await snapshotWorkspaceTree(tmp);
+    assert.equal(emptySnap.size, 0);
+
+    const outDir = join(tmp, 'out');
+    const downloadsDir = join(tmp, 'downloads');
+    const nestedDir = join(outDir, 'reports', 'q4');
+    const ignoredDir = join(outDir, 'node_modules', 'pkg');
+    mkdirSync(nestedDir, { recursive: true });
+    mkdirSync(downloadsDir, { recursive: true });
+    mkdirSync(ignoredDir, { recursive: true });
+
+    // Populate ~400 files across out/ and downloads/ plus hidden and ignored entries
+    for (let i = 0; i < 200; i += 1) {
+      writeFileSync(join(nestedDir, `item-${i}.txt`), `out-${i}`);
+      writeFileSync(join(downloadsDir, `dl-${i}.txt`), `dl-${i}`);
+    }
+    writeFileSync(join(outDir, '.hidden.txt'), 'secret');
+    writeFileSync(join(ignoredDir, 'index.js'), 'module.exports = {}');
+
+    // Run async snapshot while monitoring event-loop delay and firing timers
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const loopDelay = monitorEventLoopDelay({ resolution: 1 });
+    loopDelay.enable();
+    const before = await snapshotWorkspaceTree(tmp);
+    loopDelay.disable();
+
+    const maxDelayMs = loopDelay.max / 1e6;
+    assert.ok(
+      maxDelayMs < 50,
+      `snapshotWorkspaceTree max event-loop delay ${maxDelayMs.toFixed(2)}ms exceeded 50ms ceiling`,
+    );
+
+    // Hidden and ignored entries must be excluded while normal files are tracked
+    assert.equal(before.has('/workspace/out/.hidden.txt'), false);
+    assert.equal(before.has('/workspace/out/node_modules/pkg/index.js'), false);
+    assert.equal(before.has('/workspace/out/reports/q4/item-0.txt'), true);
+    assert.equal(before.has('/workspace/downloads/dl-0.txt'), true);
+
+    // Create a new file in out/ and modify an existing file in downloads/
+    const createdPath = join(outDir, 'summary.md');
+    writeFileSync(createdPath, '# Created Report\n');
+    const modifiedPath = join(downloadsDir, 'dl-0.txt');
+    writeFileSync(modifiedPath, 'dl-0-updated-with-more-bytes');
+    const bumped = new Date(Date.now() + 2_000);
+    utimesSync(modifiedPath, bumped, bumped);
+
+    const after = await snapshotWorkspaceTree(tmp);
+    const diff = diffWorkspaceTree(before, after);
+    assert.ok(diff.includes('/workspace/out/summary.md'), `expected created file in diff: ${JSON.stringify(diff)}`);
+    assert.ok(diff.includes('/workspace/downloads/dl-0.txt'), `expected modified file in diff: ${JSON.stringify(diff)}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute with N mutating nested RPCs runs only 2 workspace scans and reports changed files in outer workspaceDiff', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-nested-scan-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+
+  try {
+    let scanCount = 0;
+    const countingSnapshot: typeof snapshotWorkspaceTree = async (dir) => {
+      scanCount += 1;
+      return snapshotWorkspaceTree(dir);
+    };
+
+    const N = 5;
+    const activityLog: ActivityEntry[] = [];
+    const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
+    const controlEvents: HubServerEvent[] = [];
+
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string, input: Record<string, unknown>) => {
+        if (tool === 'workspace_files' && input.action === 'write') {
+          const relPath = String(input.path ?? '').replace(/^\/?workspace\//, '');
+          const absPath = join(tmp, relPath);
+          mkdirSync(join(absPath, '..'), { recursive: true });
+          writeFileSync(absPath, String(input.content ?? ''));
+          return {
+            ok: true,
+            data: { path: `/workspace/${relPath}`, bytes: String(input.content ?? '').length },
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+          };
+        }
+        return {
+          ok: true,
+          data: { ok: true },
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      },
+    };
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners,
+      activityLog,
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: tmp,
+        defaultSpaceDir: tmp,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => controlEvents.length + 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: (ev) => {
+        controlEvents.push(ev);
+      },
+      broadcastActivityEvent: () => {},
+      snapshotWorkspaceTree: countingSnapshot,
+    });
+
+    const res = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+for i in range(${N}):
+    hi0.files.write(f"out/nested-{i}.txt", f"payload-{i}")
+hi0.result({"written": ${N}})
+`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+
+    assert.equal(res.ok, true, JSON.stringify(res));
+    // Must only scan before + after outer hi0_execute (2 total, not 2 + 2*N)
+    assert.equal(scanCount, 2, `Expected exactly 2 workspace scans for ${N} nested writes, got ${scanCount}`);
+
+    const outerEntry = activityLog.find((e) => e.tool === 'hi0_execute');
+    assert.ok(outerEntry, 'Expected outer hi0_execute activity entry');
+    assert.ok(Array.isArray(outerEntry.workspaceDiff), 'Expected outer workspaceDiff');
+    for (let i = 0; i < N; i += 1) {
+      const expected = `/workspace/out/nested-${i}.txt`;
+      assert.ok(
+        outerEntry.workspaceDiff.includes(expected),
+        `Expected ${expected} in outer workspaceDiff: ${JSON.stringify(outerEntry.workspaceDiff)}`,
+      );
+      assert.ok(outputOwners.has(expected), `Expected ${expected} in outputOwners`);
+    }
+
+    // Nested mutating RPC entries should have skipped redundant workspace diffing
+    const nestedEntries = activityLog.filter((e) => e.tool === 'workspace_files');
+    assert.equal(nestedEntries.length, N);
+    for (const nested of nestedEntries) {
+      assert.equal(nested.workspaceDiff, undefined);
+    }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('recordKernelToolActivity computes async workspaceDiff and emits it on action.result and activity.done', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-kernel-diff-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+
+  const controlEvents: HubServerEvent[] = [];
+  const activityEvents: ActivityStreamEvent[] = [];
+  let seq = 0;
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+    activityLog: [],
+    vm: {
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test-vm',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: true,
+        waylandReady: false,
+        firewallActive: true,
+        blockedCidrs: [],
+        workspaceDir: tmp,
+        apps: [],
+      }),
+      execShell: async () => {
+        // Give the unawaited start-phase snapshotWorkspaceTree a moment to complete on the empty out/ dir
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        writeFileSync(join(tmp, 'out', 'kernel-artifact.txt'), 'generated-by-kernel-shell');
+        return {
+          exitCode: 0,
+          stdout: 'created kernel-artifact.txt',
+          stderr: '',
+          cwd: '/workspace',
+          user: 'guiuser' as const,
+        };
+      },
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: tmp,
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => {
+      seq += 1;
+      return seq;
+    },
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: (ev) => {
+      controlEvents.push(ev);
+    },
+    broadcastActivityEvent: (ev) => {
+      activityEvents.push(ev);
+    },
+  });
+
+  try {
+    const shellTool = host.tools.find((t) => t.name === 'shell');
+    assert.ok(shellTool, 'Expected shell kernel tool on managed agent host');
+
+    const toolRes = (await shellTool.execute(
+      { command: 'echo hi > /workspace/out/kernel-artifact.txt' },
+      {
+        sessionId: 'sess_kernel_diff',
+        executionId: 'exec_kernel_diff_1',
+        signal: new AbortController().signal,
+      },
+    )) as { isError?: boolean };
+    assert.notEqual(toolRes.isError, true);
+
+    // Wait for async done-phase snapshot + event broadcast
+    const deadline = Date.now() + 3_000;
+    while (
+      Date.now() < deadline &&
+      (!controlEvents.some((e) => e.type === 'action.result') ||
+        !activityEvents.some((e) => e.type === 'activity.done'))
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const actionResult = controlEvents.find(
+      (e): e is Extract<HubServerEvent, { type: 'action.result' }> => e.type === 'action.result',
+    );
+    assert.ok(actionResult, 'Expected action.result control event');
+    assert.deepEqual(actionResult.workspaceDiff, ['/workspace/out/kernel-artifact.txt']);
+
+    const activityDone = activityEvents.find(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.ok(activityDone, 'Expected activity.done event');
+    assert.deepEqual(activityDone.entry.workspaceDiff, ['/workspace/out/kernel-artifact.txt']);
+  } finally {
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

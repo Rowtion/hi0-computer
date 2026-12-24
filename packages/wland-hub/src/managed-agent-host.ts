@@ -2415,7 +2415,11 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
       }
 
-      const wsBefore = isMutatingKernelTool ? snapshotWorkspaceTree(wsRoot) : null;
+      const wsBefore = isMutatingKernelTool
+        ? snapshotWorkspaceTree(wsRoot).catch(
+            () => new Map<string, { mtimeMs: number; size: number }>(),
+          )
+        : null;
       const shellRunId = ev.toolName === 'shell' && commandText ? actionId : null;
       if (shellRunId && commandText) {
         deps.shellRuns.startRun(
@@ -2495,14 +2499,6 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       }
 
-      if (inflight.wsBefore) {
-        const wsAfter = snapshotWorkspaceTree(wsRoot);
-        const diff = diffWorkspaceTree(inflight.wsBefore, wsAfter);
-        if (diff.length > 0) {
-          inflight.entry.workspaceDiff = diff;
-        }
-      }
-
       if (inflight.shellRunId) {
         deps.shellRuns.finishRun(inflight.shellRunId, {
           status: ok ? 'completed' : 'failed',
@@ -2510,47 +2506,71 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         });
       }
 
-      const completedMeta = tracker?.recordCompletedActivity(inflight.entry, {
-        sessionId: ev.sessionId,
-        input: ev.input,
-      });
-      if (completedMeta) {
-        inflight.entry.phaseId = completedMeta.phaseId;
-        inflight.entry.phaseKind = completedMeta.phaseKind;
-        inflight.entry.phaseTitle = completedMeta.phaseTitle;
-        inflight.entry.phaseStepCount = completedMeta.phaseStepCount;
-        inflight.entry.phaseElapsedMs = completedMeta.phaseElapsedMs;
-      }
+      const finalizeDone = () => {
+        const completedMeta = tracker?.recordCompletedActivity(inflight.entry, {
+          sessionId: ev.sessionId,
+          input: ev.input,
+        });
+        if (completedMeta) {
+          inflight.entry.phaseId = completedMeta.phaseId;
+          inflight.entry.phaseKind = completedMeta.phaseKind;
+          inflight.entry.phaseTitle = completedMeta.phaseTitle;
+          inflight.entry.phaseStepCount = completedMeta.phaseStepCount;
+          inflight.entry.phaseElapsedMs = completedMeta.phaseElapsedMs;
+        }
 
-      deps.broadcastControlEvent({
-        type: 'action.result',
-        seq: deps.nextSeq(),
-        epoch: deps.arbiter.getSnapshot().epoch,
-        actionId: inflight.entry.actionId,
-        ok,
-        elapsedMs,
-        disposition: {
-          delivery: ok ? 'confirmed' : 'not_delivered',
-          retry: 'safe',
-        },
-        ...(inflight.entry.errorCode ? { errorCode: inflight.entry.errorCode } : {}),
-        ...(inflight.entry.workspaceDiff ? { workspaceDiff: inflight.entry.workspaceDiff } : {}),
-      });
-      const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
-      const emitDone = (recentOutputs: WorkspaceOutputItem[]) => {
-        deps.broadcastActivityEvent({
-          type: 'activity.done',
-          entry: { ...inflight.entry },
-          recentOutputs,
-          ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
+        deps.broadcastControlEvent({
+          type: 'action.result',
+          seq: deps.nextSeq(),
+          epoch: deps.arbiter.getSnapshot().epoch,
+          actionId: inflight.entry.actionId,
+          ok,
+          elapsedMs,
+          disposition: {
+            delivery: ok ? 'confirmed' : 'not_delivered',
+            retry: 'safe',
+          },
+          ...(inflight.entry.errorCode ? { errorCode: inflight.entry.errorCode } : {}),
+          ...(inflight.entry.workspaceDiff ? { workspaceDiff: inflight.entry.workspaceDiff } : {}),
         });
+        const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
+        const emitDone = (recentOutputs: WorkspaceOutputItem[]) => {
+          deps.broadcastActivityEvent({
+            type: 'activity.done',
+            entry: { ...inflight.entry },
+            recentOutputs,
+            ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
+          });
+        };
+        if (Array.isArray(outputsOrPromise)) {
+          emitDone(outputsOrPromise);
+        } else {
+          void outputsOrPromise.then(emitDone, () => {
+            emitDone([]);
+          });
+        }
       };
-      if (Array.isArray(outputsOrPromise)) {
-        emitDone(outputsOrPromise);
+
+      if (inflight.wsBefore) {
+        const beforePromise = inflight.wsBefore;
+        void (async () => {
+          try {
+            const before = await beforePromise;
+            const wsAfter = await snapshotWorkspaceTree(wsRoot).catch(
+              () => new Map<string, { mtimeMs: number; size: number }>(),
+            );
+            const diff = diffWorkspaceTree(before, wsAfter);
+            if (diff.length > 0) {
+              inflight.entry.workspaceDiff = diff;
+            }
+          } catch {
+            // Never drop action.result or activity.done on filesystem errors
+          } finally {
+            finalizeDone();
+          }
+        })();
       } else {
-        void outputsOrPromise.then(emitDone, () => {
-          emitDone([]);
-        });
+        finalizeDone();
       }
     }
   }
