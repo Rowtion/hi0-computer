@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, useCallback, useMemo, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
@@ -139,14 +139,21 @@ export function renderRichInlineMarkdown(text: string, depth = 0): ReactNode[] {
   return nodes;
 }
 
-function CodeFenceBlock({ langTag, code }: { langTag: string; code: string }) {
+const CodeFenceBlock = memo(function CodeFenceBlock({
+  langTag,
+  code,
+}: {
+  langTag: string;
+  code: string;
+}) {
   const { t } = useI18n();
   const { copied, copy } = useCopyFeedback(1400);
   const lang = parseCodeLang(langTag);
+  const highlighted = useMemo(() => renderHighlightedCode(code, lang), [code, lang]);
 
-  const handleCopy = () => {
+  const handleCopy = useCallback(() => {
     void copy(code);
-  };
+  }, [copy, code]);
 
   return (
     <div className="hi0-mmd__codeblock">
@@ -163,11 +170,11 @@ function CodeFenceBlock({ langTag, code }: { langTag: string; code: string }) {
         </button>
       </div>
       <pre className="hi0-mmd__codepre">
-        <code>{renderHighlightedCode(code, lang)}</code>
+        <code>{highlighted}</code>
       </pre>
     </div>
   );
-}
+});
 
 interface ParsedListLine {
   indent: number;
@@ -474,12 +481,16 @@ export function renderManagedMarkdownBlocks(source: string): ReactNode[] {
   return blocks;
 }
 
-export function ManagedMarkdown({ text, className }: ManagedMarkdownProps) {
+export const ManagedMarkdown = memo(function ManagedMarkdown({
+  text,
+  className,
+}: ManagedMarkdownProps) {
   const clean = text.trim();
+  const blocks = useMemo(() => (clean ? renderManagedMarkdownBlocks(clean) : null), [clean]);
   if (!clean) return null;
   return (
     <div className={className ? `hi0-mmd ${className}` : 'hi0-mmd'}>
-      {renderManagedMarkdownBlocks(clean)}
+      {blocks}
     </div>
   );
-}
+});

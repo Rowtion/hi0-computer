@@ -58,6 +58,7 @@ export async function uploadSpaceFile(
           'X-Hi0-Filename': encodeURIComponent(filename),
         },
         body: file,
+        timeoutMs: 60_000,
       },
       fetchImpl,
     );

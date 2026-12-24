@@ -136,6 +136,7 @@ function startDesktopSse(): void {
       const res = await hubFetch(url, {
         headers: { Accept: 'text/event-stream' },
         signal: controller.signal,
+        timeoutMs: null,
       });
       if (!res.ok || !res.body) {
         throw new Error(`HTTP ${res.status}`);
