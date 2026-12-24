@@ -1,6 +1,7 @@
-import { memo, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
+import { memo, Suspense, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Upload } from 'lucide-react';
+import { useLiveAnnouncer } from './ui';
 import {
   createWland,
   createWsLink,
@@ -31,27 +32,27 @@ import {
   type WindowRect,
 } from './window-layout';
 import {
-  Hi0BrowserWindow,
   isNewTabBrowserUrl,
   makeSpatialWaylandCardId,
-  matchBrowserTabBySourceUrl,
   resolveEffectiveBrowserLayoutMode,
-  resolveOptimalSafeInsetsForObstacle,
   type BrowserContextMenuState,
   type BrowserHistoryAction,
   type BrowserRect,
   type BrowserStageLayoutMode,
   type BrowserTabItem,
   type SpatialWaylandCardItem,
-  type ViewportObstacleBox,
   type WaylandCanvasProjection,
-} from './components/Hi0BrowserWindow';
+} from './components/hi0-browser-helpers';
+import {
+  matchBrowserTabBySourceUrl,
+  resolveOptimalSafeInsetsForObstacle,
+  type ViewportObstacleBox,
+} from './components/spatial-browser-canvas';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import {
   computeContainedRect,
   createHostBrowserWindowEntry,
   HOST_BROWSER_HIDDEN_SLEEP_MS,
-  HostBrowserViewport,
   reconcileHostBrowserTabs,
   resolveHostBrowserPointerHighlight,
   resolveHostBrowserSurfaceHandoff,
@@ -60,7 +61,15 @@ import {
   useHostBrowserController,
   type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
-} from './components/HostBrowserViewport';
+} from './components/host-browser-helpers';
+import { lazyWithReload } from './lib/lazy-with-reload';
+
+const Hi0BrowserWindow = lazyWithReload(() =>
+  import('./components/Hi0BrowserWindow').then((mod) => ({ default: mod.Hi0BrowserWindow })),
+);
+const HostBrowserViewport = lazyWithReload(() =>
+  import('./components/HostBrowserViewport').then((mod) => ({ default: mod.HostBrowserViewport })),
+);
 import { t, useI18n } from './i18n';
 import {
   appendViewerTokenToUrl,
@@ -74,6 +83,12 @@ import {
   type SpaceUploadBatchResult,
   type SpaceUploadProgress,
 } from './lib/space-upload';
+import {
+  buildWindowActionMenuItems,
+  computeNudgedWindowRect,
+  computeResizedWindowRect,
+} from './lib/window-actions';
+import type { ContextMenuState } from './SystemContextMenu';
 import {
   dismissSpatialDeliverable,
   useSpatialDeliverables,
@@ -133,6 +148,7 @@ export interface WlandStageProps {
   onWlandReady?: (wl: Wland | null) => void;
   onWindowsChange?: (windows: WindowEntry[], stats: RendererStats) => void;
   onHostBrowserOpenReady?: (openHostBrowser: ((url?: string) => Promise<boolean>) | null) => void;
+  onOpenContextMenu?: (menu: ContextMenuState) => void;
   onBrowserCanvasSummaryChange?: (summary: ActiveBrowserCanvasSummary) => void;
   floatingObstacleRect?: ViewportObstacleBox | null;
   highlightedSourceUrl?: string | null;
@@ -255,7 +271,7 @@ function makeFallbackWindowAppGlyph(): SVGSVGElement {
 }
 
 function makeWindowControlIcon(
-  kind: 'minimize' | 'maximize' | 'restore' | 'fullscreen' | 'close',
+  kind: 'menu' | 'minimize' | 'maximize' | 'restore' | 'fullscreen' | 'close',
 ): SVGSVGElement {
   const svgNs = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(svgNs, 'svg');
@@ -267,7 +283,16 @@ function makeWindowControlIcon(
   if (kind === 'maximize') svg.classList.add('hi0-win-icon', 'hi0-win-icon--max');
   if (kind === 'restore') svg.classList.add('hi0-win-icon', 'hi0-win-icon--restore');
 
-  if (kind === 'minimize') {
+  if (kind === 'menu') {
+    for (const cx of ['3', '7', '11']) {
+      const dot = document.createElementNS(svgNs, 'circle');
+      dot.setAttribute('cx', cx);
+      dot.setAttribute('cy', '7');
+      dot.setAttribute('r', '1.15');
+      dot.setAttribute('fill', 'currentColor');
+      svg.append(dot);
+    }
+  } else if (kind === 'minimize') {
     const line = document.createElementNS(svgNs, 'path');
     line.setAttribute('d', 'M2.25 7h9.5');
     line.setAttribute('stroke', 'currentColor');
@@ -330,6 +355,7 @@ function attachWindowDecorations(
   onRestoreKey: (key: string) => void,
   onSnapKey: (key: string, side: SnapSide) => void,
   onDragSnapChange: (zone: DragSnapZone) => void,
+  onOpenWindowMenu?: (key: string, anchor: { x: number; y: number }, triggerEl: HTMLElement | null) => void,
   isAgentReadOnly = false,
 ): void {
   const el = viewWin.element;
@@ -400,7 +426,7 @@ function attachWindowDecorations(
     const controls = document.createElement('div');
     controls.className = 'hi0-win-controls';
 
-    const makeBtn = (kind: 'minimize' | 'maximize' | 'close', label: string) => {
+    const makeBtn = (kind: 'menu' | 'minimize' | 'maximize' | 'close', label: string) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `hi0-win-ghost hi0-win-ghost--${kind}`;
@@ -411,6 +437,19 @@ function attachWindowDecorations(
       });
       return btn;
     };
+
+    const menuBtn = makeBtn('menu', t('stage.window.actionsMenuAria'));
+    menuBtn.setAttribute('aria-haspopup', 'menu');
+    menuBtn.appendChild(makeWindowControlIcon('menu'));
+    menuBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const bounds = menuBtn.getBoundingClientRect();
+      onOpenWindowMenu?.(
+        viewWin.key,
+        { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+        menuBtn,
+      );
+    });
 
     const minBtn = makeBtn('minimize', t('stage.window.minimize'));
     minBtn.appendChild(makeWindowControlIcon('minimize'));
@@ -442,8 +481,21 @@ function attachWindowDecorations(
       current?.close();
     });
 
-    controls.append(minBtn, maxBtn, closeBtn);
+    controls.append(menuBtn, minBtn, maxBtn, closeBtn);
     bar.append(brand, controls);
+
+    bar.addEventListener('keydown', (ev) => {
+      if (!((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu')) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const triggerEl = ev.target instanceof HTMLElement ? ev.target : menuBtn;
+      const bounds = triggerEl.getBoundingClientRect();
+      onOpenWindowMenu?.(
+        viewWin.key,
+        { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+        triggerEl,
+      );
+    });
 
     bar.addEventListener('dblclick', (ev) => {
       if ((ev.target as HTMLElement).closest('button')) return;
@@ -584,6 +636,12 @@ function attachWindowDecorations(
   if (titleEl && titleEl.textContent !== badge.label) {
     titleEl.textContent = badge.label;
   }
+  const menuBtnEl = bar.querySelector<HTMLButtonElement>('.hi0-win-ghost--menu');
+  if (menuBtnEl) {
+    const label = t('stage.window.actionsMenuAria');
+    menuBtnEl.setAttribute('aria-label', label);
+    menuBtnEl.title = label;
+  }
   const minBtnEl = bar.querySelector<HTMLButtonElement>('.hi0-win-ghost--minimize');
   if (minBtnEl) {
     const label = t('stage.window.minimize');
@@ -677,6 +735,7 @@ function syncAllWindows(
   onDragSnapChange: (zone: DragSnapZone) => void,
   zCoord: WindowZCoordinator,
   onWaylandStageSync?: WaylandStageSyncCallback,
+  onOpenWindowMenu?: (key: string, anchor: { x: number; y: number }, triggerEl: HTMLElement | null) => void,
   isUnifiedSpatialStage = false,
 ): WindowEntry[] {
   const entries = wl.windows();
@@ -840,6 +899,7 @@ function syncAllWindows(
       (k) => restoreKey(k, false),
       snapKey,
       onDragSnapChange,
+      onOpenWindowMenu,
       isAgentReadOnly,
     );
     if (isUnifiedSpatialStage) {
@@ -951,6 +1011,7 @@ export const WlandStage = memo(function WlandStage({
   onWlandReady,
   onWindowsChange,
   onHostBrowserOpenReady,
+  onOpenContextMenu,
   onBrowserCanvasSummaryChange,
   floatingObstacleRect = null,
   highlightedSourceUrl = null,
@@ -1072,6 +1133,105 @@ export const WlandStage = memo(function WlandStage({
   const allocateWindowZRef = useRef(allocateWindowZ);
   const getTopWindowZRef = useRef(getTopWindowZ);
   const onWaylandWindowFocusRef = useRef(onWaylandWindowFocus);
+  const onOpenContextMenuRef = useRef(onOpenContextMenu);
+  onOpenContextMenuRef.current = onOpenContextMenu;
+
+  const openWaylandWindowMenuRef = useRef<
+    (key: string, anchor: { x: number; y: number }, triggerEl: HTMLElement | null) => void
+  >(() => {});
+  openWaylandWindowMenuRef.current = (key, anchor, triggerEl) => {
+    const openMenu = onOpenContextMenuRef.current;
+    const wl = wlandRef.current;
+    const host = containerRef.current;
+    const cs = controlStateRef.current;
+    if (!openMenu || !wl || !host) return;
+    if (cs === 'AGENT_CONTROL' || cs === 'AWAITING_HUMAN') return;
+
+    const entry = wl.windows().find((w) => w.key === key);
+    const viewWin = wl.view.windows().find((w) => w.key === key);
+    if (!entry || !viewWin) return;
+
+    const el = viewWin.element;
+    const viewport = getStageViewport(host);
+    const minContentTop = MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT;
+
+    const currentRect = (): WindowRect => ({
+      x: el.offsetLeft,
+      y: el.offsetTop,
+      width: Math.max(320, el.offsetWidth || 640),
+      height: Math.max(220, el.offsetHeight || 440),
+    });
+
+    openMenu({
+      x: anchor.x,
+      y: anchor.y,
+      triggerEl,
+      ariaLabel: t('stage.window.actionsMenuAria'),
+      items: buildWindowActionMenuItems({
+        maximized: Boolean(entry.maximized || viewWin.maximized),
+        fullscreen: Boolean(entry.fullscreen || viewWin.fullscreen),
+        t: (k) => t(k as Parameters<typeof t>[0]),
+        onSnap: (side) => {
+          snapWindowByKey(wl, key, side, viewport, pendingSnapsRef.current);
+        },
+        onNudge: (dx, dy) => {
+          const cur = wl.windows().find((w) => w.key === key);
+          const vw = wl.view.windows().find((w) => w.key === key);
+          if (!cur || !vw || cur.maximized || cur.fullscreen) return;
+          cur.raise();
+          const next = computeNudgedWindowRect(currentRect(), dx, dy, viewport, {
+            minTop: minContentTop,
+            minWidth: 320,
+            minHeight: 220,
+            bottomInset: 40,
+          });
+          vw.element.style.left = `${next.x}px`;
+          vw.element.style.top = `${next.y}px`;
+          wl.engine.setWindowPosition(vw.conn, vw.surface, next.x, next.y);
+        },
+        onResize: (dw, dh) => {
+          const cur = wl.windows().find((w) => w.key === key);
+          const vw = wl.view.windows().find((w) => w.key === key);
+          if (!cur || !vw || cur.maximized || cur.fullscreen) return;
+          cur.raise();
+          const next = computeResizedWindowRect(currentRect(), dw, dh, viewport, {
+            minTop: minContentTop,
+            minWidth: 320,
+            minHeight: 220,
+            bottomInset: DOCK_CLEARANCE,
+            sideInset: MAXIMIZE_SIDE_INSET,
+          });
+          wl.engine.requestResize(vw.conn, vw.surface, next.width, next.height);
+        },
+        onToggleMaximize: () => {
+          const cur = wl.windows().find((w) => w.key === key);
+          if (!cur) return;
+          hiddenKeysRef.current.delete(key);
+          syncStageBounds(wl, el.parentElement);
+          cur.setMaximized(!cur.maximized);
+        },
+        onMinimize: () => {
+          const cur = wl.windows().find((w) => w.key === key);
+          const vw = wl.view.windows().find((w) => w.key === key);
+          hiddenKeysRef.current.add(key);
+          if (lastFocusedRef.current === key) lastFocusedRef.current = null;
+          if (vw) {
+            vw.element.style.display = 'none';
+            vw.element.dataset.minimized = 'true';
+          }
+          if (cur) {
+            cur.setVisible(false);
+            cur.minimize();
+            if (cur.focused) wl.input.blur();
+          }
+        },
+        onClose: () => {
+          const cur = wl.windows().find((w) => w.key === key);
+          cur?.close();
+        },
+      }),
+    });
+  };
   const windowReportTimerRef = useRef<number | null>(null);
   const lastReportedWindowsJsonRef = useRef<string>('');
   const onHostBrowserOpenReadyRef = useRef(onHostBrowserOpenReady);
@@ -2131,6 +2291,7 @@ export const WlandStage = memo(function WlandStage({
       setDragSnapStable,
       buildZCoordinator(),
       handleWaylandStageSync,
+      openWaylandWindowMenuRef.current,
       unifiedSpatialStageRef.current,
     );
     syncWaylandSummaryFromList(rawSync);
@@ -2380,8 +2541,10 @@ export const WlandStage = memo(function WlandStage({
     };
   }, [isAgentControl, actionHighlight?.windowKey, actionHighlight?.actionId]);
 
+  const windowShortcutsBlocked = controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN';
+
   useEffect(() => {
-    if (unifiedSpatialStage || isAgentControl || !hasEverBeenReady) return;
+    if (unifiedSpatialStage || windowShortcutsBlocked || !hasEverBeenReady) return;
 
     const swallowedCodes = new Set<string>();
     const isEditableTarget = (node: EventTarget | null, host: HTMLElement | null): boolean => {
@@ -2447,7 +2610,7 @@ export const WlandStage = memo(function WlandStage({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
     };
-  }, [hasEverBeenReady, isAgentControl]);
+  }, [hasEverBeenReady, unifiedSpatialStage, windowShortcutsBlocked]);
 
   const [displaySleeping, setDisplaySleeping] = useState<boolean>(
     () => typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState),
@@ -2658,6 +2821,7 @@ export const WlandStage = memo(function WlandStage({
         setDragSnapStable,
         buildZCoordinator(),
         handleWaylandStageSync,
+        openWaylandWindowMenuRef.current,
         unifiedSpatialStageRef.current,
       );
       syncWaylandSummaryFromList(rawSync);
@@ -3428,22 +3592,24 @@ export const WlandStage = memo(function WlandStage({
 
   const hostBrowserViewportSlot =
     hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized ? (
-    <HostBrowserViewport
-      interactive={!isAgentControl}
-      clientId={clientId}
-      remoteViewport={hostBrowser.viewport}
-      reconnectWakeKey={controlState}
-      preserveDesktopLayout={!unifiedSpatialStage && effectiveBrowserLayout !== 'single'}
-      onStateChange={hostBrowser.handleStateChange}
-      onAgentCursor={hostBrowser.handleAgentCursor}
-      onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
-      onInteract={() => {
-        setBrowserContextMenu(null);
-        focusActiveBrowserSurface();
-        requestAnimationFrame(() => publishCurrent());
-      }}
-      onContextMenuRequest={handleBrowserContextMenuRequest}
-    />
+      <Suspense fallback={null}>
+        <HostBrowserViewport
+          interactive={!isAgentControl}
+          clientId={clientId}
+          remoteViewport={hostBrowser.viewport}
+          reconnectWakeKey={controlState}
+          preserveDesktopLayout={!unifiedSpatialStage && effectiveBrowserLayout !== 'single'}
+          onStateChange={hostBrowser.handleStateChange}
+          onAgentCursor={hostBrowser.handleAgentCursor}
+          onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
+          onInteract={() => {
+            setBrowserContextMenu(null);
+            focusActiveBrowserSurface();
+            requestAnimationFrame(() => publishCurrent());
+          }}
+          onContextMenuRequest={handleBrowserContextMenuRequest}
+        />
+      </Suspense>
   ) : undefined;
 
   const hasOpenWaylandSurfaces =
@@ -3455,6 +3621,50 @@ export const WlandStage = memo(function WlandStage({
     hostBrowserConnected,
     hasOpenWaylandSurfaces,
   });
+
+  const { announce } = useLiveAnnouncer();
+  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill
+    ? null
+    : systemWaking && !hasEverBeenReady && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized)
+      ? { key: 'waking', text: t('stage.status.waking') }
+      : linkStatus === 'error'
+        ? {
+            key: takenOver ? 'taken-over' : 'disconnected',
+            text: takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected'),
+          }
+        : linkStatus === 'reconnecting'
+          ? { key: 'reconnecting', text: t('stage.status.reconnecting') }
+          : null;
+
+  const lastStageStatusKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!stageStatusNotice) {
+      lastStageStatusKeyRef.current = null;
+      return;
+    }
+    if (lastStageStatusKeyRef.current === stageStatusNotice.key) return;
+    lastStageStatusKeyRef.current = stageStatusNotice.key;
+    announce(stageStatusNotice.text, {
+      politeness: 'polite',
+      dedupeKey: `stage-status:${stageStatusNotice.key}`,
+      throttleMs: 1200,
+    });
+  }, [announce, stageStatusNotice?.key, stageStatusNotice?.text]);
+
+  useEffect(() => {
+    if (!uploadProgress) return;
+    announce(
+      t('outputs.upload.uploading', {
+        completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
+        total: uploadProgress.total,
+      }),
+      {
+        politeness: 'polite',
+        dedupeKey: 'stage-upload',
+        throttleMs: 800,
+      },
+    );
+  }, [announce, t, uploadProgress?.completed, uploadProgress?.total]);
 
   return (
     <div
@@ -3489,6 +3699,7 @@ export const WlandStage = memo(function WlandStage({
       <div
         className="hi0-wland-canvas-host"
         ref={containerRef}
+        role="region"
         aria-label={t('stage.canvasAria')}
       />
 
@@ -3518,94 +3729,98 @@ export const WlandStage = memo(function WlandStage({
               resetKey={browserActiveTabId ?? ''}
               onClose={() => closeHostBrowser()}
             >
-              <Hi0BrowserWindow
-              tabs={hasBrowserWindow && !browserMinimized ? apiBrowserTabs : []}
-              activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
-              rect={browserRect}
-              maximized={browserMaximized}
-              focused={browserFocused || ((hasSpatialDeliverable || hasTaskWindow) && !nativeFocused)}
-              agentControlActive={isAgentControl}
-              zIndex={browserZIndex}
-              lastDownload={hostBrowser.lastDownload}
-              contextMenu={browserContextMenu}
-              onDismissContextMenu={() => {
-                browserContextReqSeqRef.current += 1;
-                setBrowserContextMenu(null);
-              }}
-              viewportRef={browserViewportRef}
-              viewportSlot={hostBrowserViewportSlot}
-              viewportOverlay={browserViewportOverlay}
-              navigationError={browserNavError}
-              onDismissNavigationError={() => setBrowserNavError(null)}
-              unavailableReason={
-                showBrowserInstallGuide && !hostBrowser.isHostBrowserMode
-                  ? (hostBrowser.unavailableReason ?? 'no_host_browser')
-                  : null
-              }
-              onRetryAvailability={() => {
-                void openHostBrowserRef.current();
-              }}
-              onOpenExternalUrl={onOpenExternalUrl}
-              onFocus={() => {
-                focusActiveBrowserSurface();
-                requestAnimationFrame(() => publishCurrent());
-              }}
-              onRectChange={(next) => {
-                userPositionedBrowserRef.current = true;
-                setBrowserRect(next);
-              }}
-              onToggleMaximize={() => setBrowserMaximized((v) => !v)}
-              onMinimize={() => minimizeHostBrowser()}
-              onCloseAll={() => closeHostBrowser()}
-              onSelectTab={handleBrowserSelectTab}
-              onNewTab={(url) => {
-                void handleBrowserNewTab(url);
-              }}
-              onCloseTab={handleBrowserCloseTab}
-              onReopenClosedTab={handleBrowserReopenClosedTab}
-              onNavigate={handleBrowserNavigate}
-              onHistory={handleBrowserHistory}
-              preferredLayoutMode={browserPreferredLayout}
-              onPreferredLayoutModeChange={setBrowserPreferredLayout}
-              canvasSafeInsets={browserCanvasSafeInsets}
-              highlightedSourceUrl={highlightedSourceUrl}
-              spatialDeliverable={spatialDeliverable}
-              spatialDeliverables={spatialDeliverables}
-              spatialTaskWindow={spatialTaskWindow}
-              onDismissSpatialDeliverable={(outputId) => {
-                dismissSpatialDeliverable(outputId);
-              }}
-              onOpenDeliverableSourceUrl={(url) => {
-                void openHostBrowserRef.current(url);
-              }}
-              waylandCards={unifiedSpatialStage ? waylandSpatialCards : []}
-              focusedWaylandKey={unifiedSpatialStage ? focusedWaylandKey : null}
-              spatialStageMode={unifiedSpatialStage}
-              onFocusWaylandCard={(key) => {
-                focusedWaylandKeyRef.current = key;
-                setFocusedWaylandKey(key);
-                browserPreferredLayoutRef.current = 'single';
-                setBrowserPreferredLayout('single');
-                const wlNow = wlandRef.current;
-                const live = wlNow?.windows().find((w) => w.key === key);
-                if (live) {
-                  live.setVisible(true);
-                  if (live.minimized) live.restore();
-                  live.raise();
-                }
-                requestAnimationFrame(() => publishCurrent());
-              }}
-              onCloseWaylandCard={(key) => {
-                const wlNow = wlandRef.current;
-                wlNow?.windows().find((w) => w.key === key)?.close();
-              }}
-              onExitWaylandFocusToOverview={() => {
-                focusedWaylandKeyRef.current = null;
-                setFocusedWaylandKey(null);
-                wlandRef.current?.input.blur();
-              }}
-              onWaylandProjectionChange={applyWaylandCanvasProjection}
-            />
+              <Suspense fallback={null}>
+                <Hi0BrowserWindow
+                  tabs={hasBrowserWindow && !browserMinimized ? apiBrowserTabs : []}
+                  activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
+                  rect={browserRect}
+                  maximized={browserMaximized}
+                  focused={browserFocused || ((hasSpatialDeliverable || hasTaskWindow) && !nativeFocused)}
+                  agentControlActive={isAgentControl}
+                  awaitingHuman={controlState === 'AWAITING_HUMAN'}
+                  zIndex={browserZIndex}
+                  lastDownload={hostBrowser.lastDownload}
+                  contextMenu={browserContextMenu}
+                  onDismissContextMenu={() => {
+                    browserContextReqSeqRef.current += 1;
+                    setBrowserContextMenu(null);
+                  }}
+                  onOpenContextMenu={onOpenContextMenu}
+                  viewportRef={browserViewportRef}
+                  viewportSlot={hostBrowserViewportSlot}
+                  viewportOverlay={browserViewportOverlay}
+                  navigationError={browserNavError}
+                  onDismissNavigationError={() => setBrowserNavError(null)}
+                  unavailableReason={
+                    showBrowserInstallGuide && !hostBrowser.isHostBrowserMode
+                      ? (hostBrowser.unavailableReason ?? 'no_host_browser')
+                      : null
+                  }
+                  onRetryAvailability={() => {
+                    void openHostBrowserRef.current();
+                  }}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                  onFocus={() => {
+                    focusActiveBrowserSurface();
+                    requestAnimationFrame(() => publishCurrent());
+                  }}
+                  onRectChange={(next) => {
+                    userPositionedBrowserRef.current = true;
+                    setBrowserRect(next);
+                  }}
+                  onToggleMaximize={() => setBrowserMaximized((v) => !v)}
+                  onMinimize={() => minimizeHostBrowser()}
+                  onCloseAll={() => closeHostBrowser()}
+                  onSelectTab={handleBrowserSelectTab}
+                  onNewTab={(url) => {
+                    void handleBrowserNewTab(url);
+                  }}
+                  onCloseTab={handleBrowserCloseTab}
+                  onReopenClosedTab={handleBrowserReopenClosedTab}
+                  onNavigate={handleBrowserNavigate}
+                  onHistory={handleBrowserHistory}
+                  preferredLayoutMode={browserPreferredLayout}
+                  onPreferredLayoutModeChange={setBrowserPreferredLayout}
+                  canvasSafeInsets={browserCanvasSafeInsets}
+                  highlightedSourceUrl={highlightedSourceUrl}
+                  spatialDeliverable={spatialDeliverable}
+                  spatialDeliverables={spatialDeliverables}
+                  spatialTaskWindow={spatialTaskWindow}
+                  onDismissSpatialDeliverable={(outputId) => {
+                    dismissSpatialDeliverable(outputId);
+                  }}
+                  onOpenDeliverableSourceUrl={(url) => {
+                    void openHostBrowserRef.current(url);
+                  }}
+                  waylandCards={unifiedSpatialStage ? waylandSpatialCards : []}
+                  focusedWaylandKey={unifiedSpatialStage ? focusedWaylandKey : null}
+                  spatialStageMode={unifiedSpatialStage}
+                  onFocusWaylandCard={(key) => {
+                    focusedWaylandKeyRef.current = key;
+                    setFocusedWaylandKey(key);
+                    browserPreferredLayoutRef.current = 'single';
+                    setBrowserPreferredLayout('single');
+                    const wlNow = wlandRef.current;
+                    const live = wlNow?.windows().find((w) => w.key === key);
+                    if (live) {
+                      live.setVisible(true);
+                      if (live.minimized) live.restore();
+                      live.raise();
+                    }
+                    requestAnimationFrame(() => publishCurrent());
+                  }}
+                  onCloseWaylandCard={(key) => {
+                    const wlNow = wlandRef.current;
+                    wlNow?.windows().find((w) => w.key === key)?.close();
+                  }}
+                  onExitWaylandFocusToOverview={() => {
+                    focusedWaylandKeyRef.current = null;
+                    setFocusedWaylandKey(null);
+                    wlandRef.current?.input.blur();
+                  }}
+                  onWaylandProjectionChange={applyWaylandCanvasProjection}
+                />
+              </Suspense>
             </SurfaceErrorBoundary>,
             containerRef.current,
           )
@@ -3750,12 +3965,12 @@ export const WlandStage = memo(function WlandStage({
             </div>
           );
         })() : systemWaking && !hasEverBeenReady && !hideWaylandDisplayPill && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
-          <div className="hi0-stage-pill" role="status">
+          <div className="hi0-stage-pill">
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>
           </div>
       ) : linkStatus === 'error' && !hideWaylandDisplayPill ? (
-        <div className="hi0-stage-pill hi0-stage-pill--action" role="status">
+        <div className="hi0-stage-pill hi0-stage-pill--action">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>
           <button
             type="button"
@@ -3770,14 +3985,14 @@ export const WlandStage = memo(function WlandStage({
           </button>
         </div>
       ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill ? (
-        <div className="hi0-stage-pill" role="status">
+        <div className="hi0-stage-pill">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
         </div>
       ) : null}
 
       {uploadProgress ? (
-        <div className="hi0-stage-pill hi0-stage-upload-pill" role="status" aria-live="polite">
+        <div className="hi0-stage-pill hi0-stage-upload-pill">
           <Upload size={13} aria-hidden="true" />
           <span>
             {t('outputs.upload.uploading', {

@@ -117,8 +117,8 @@ export function formatToolCallJsonRpcResult(
 }
 
 /**
- * Classifies MCP JSON-RPC requests that are safe to execute concurrently once prior
- * mutating writes settle, keeping GUI-driving and filesystem-mutating calls serialized.
+ * Classifies MCP JSON-RPC requests that are safe to execute concurrently with in-flight
+ * mutating writes, keeping GUI-driving and filesystem-mutating calls serialized.
  */
 export function isConcurrentReadOnlyMcpRequest(msg: {
   method?: string;

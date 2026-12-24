@@ -193,7 +193,7 @@
 
 .hi0-msess__out-ext[data-kind='web'] {
   background: color-mix(in srgb, var(--hi0-accent) 14%, transparent);
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
 }
 
 .hi0-msess__out-ext[data-kind='doc'] {
