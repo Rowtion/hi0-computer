@@ -737,6 +737,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         spaceDir: options.workspaceDir ? resolve(options.workspaceDir) : '',
         defaultSpaceDir: options.workspaceDir ? resolve(options.workspaceDir) : '',
         linkedFolders: [],
+        voiceBootstrapCompletedAt: null,
       };
 
   const openInFinder =
@@ -2371,13 +2372,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
     normalizeLiveVoicePrefs: (raw, fallback) =>
       normalizePersistedLiveVoicePreferences(raw, fallback ?? undefined),
-    onLiveVoiceChanged: ({ voice, model, subtitles, source }) => {
+    onLiveVoiceChanged: ({ voice, model, orbDefaultInteraction, subtitles, source }) => {
       seq += 1;
       broadcastControlEvent({
         type: 'live_voice.changed',
         seq,
         ...(voice ? { voice } : {}),
         ...(model ? { model } : {}),
+        ...(orbDefaultInteraction ? { orbDefaultInteraction } : {}),
         ...(subtitles ? { subtitles } : {}),
         source,
       });
@@ -2445,13 +2447,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
         source,
       });
     },
-    applyLiveVoiceBroadcast: ({ voice, model, subtitles, source }) => {
+    applyLiveVoiceBroadcast: ({ voice, model, orbDefaultInteraction, subtitles, source }) => {
       seq += 1;
       broadcastControlEvent({
         type: 'live_voice.changed',
         seq,
         voice,
         model,
+        orbDefaultInteraction,
         subtitles,
         source,
       });
@@ -3080,6 +3083,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         needsReboot: false,
         containerCliInstalled: vmStatus ? true : null,
         imagePresent: vmStatus?.vmRunning ? true : null,
+        bundledImageAvailable: false,
+        sourceKind: vmStatus?.vmRunning ? 'local' : null,
         downloadedBytes: 0,
         totalBytes: 0,
         percent: vmStatus?.waylandReady ? 100 : 0,

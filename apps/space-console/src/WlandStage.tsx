@@ -376,13 +376,18 @@ function attachWindowDecorations(
         MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT,
       );
     } else if (hasChrome && !viewWin.maximized) {
-      const minContentTop = MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT;
+      const minContentTop = Math.max(48, MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT);
+      const rawLeft = parseFloat(el.style.left);
       const rawTop = parseFloat(el.style.top);
-      if (Number.isFinite(rawTop) && rawTop < minContentTop) {
-        el.style.top = `${minContentTop}px`;
-        const x = parseFloat(el.style.left);
-        if (Number.isFinite(x)) {
-          wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, x, minContentTop);
+      const needsLeftClamp = Number.isFinite(rawLeft) && rawLeft < 16;
+      const needsTopClamp = Number.isFinite(rawTop) && rawTop < minContentTop;
+      if (needsLeftClamp || needsTopClamp) {
+        const clampedX = needsLeftClamp ? 16 : rawLeft;
+        const clampedY = needsTopClamp ? minContentTop : rawTop;
+        if (needsLeftClamp) el.style.left = `${clampedX}px`;
+        if (needsTopClamp) el.style.top = `${clampedY}px`;
+        if (Number.isFinite(clampedX) && Number.isFinite(clampedY)) {
+          wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, clampedX, clampedY);
         }
       }
     }
@@ -1475,7 +1480,7 @@ export const WlandStage = memo(function WlandStage({
   ): BrowserRect => {
     const safeW = vw >= 200 ? vw : 1280;
     const safeH = vh >= 200 ? vh : 800;
-    const pad = isMcpPane || safeW < 960 ? 14 : multiTabOverview ? 18 : 24;
+    const pad = isMcpPane || safeW < 960 ? 16 : multiTabOverview ? 18 : 24;
     const top = MAXIMIZE_TOP_OFFSET;
     const bottomReserve = isMcpPane ? 86 : multiTabOverview ? 24 : DOCK_CLEARANCE;
     const availW = Math.max(320, safeW - pad * 2);
@@ -2444,7 +2449,7 @@ export const WlandStage = memo(function WlandStage({
       );
       return;
     }
-    const pad = clientId === 'mcp-console' || vw < 960 ? 14 : 20;
+    const pad = clientId === 'mcp-console' || vw < 960 ? 16 : 20;
     const maxW = Math.max(320, vw - pad * 2);
     const maxH = Math.max(260, vh - 152);
     setBrowserRect((prev) => {
@@ -2520,13 +2525,13 @@ export const WlandStage = memo(function WlandStage({
           const clampedH = Math.min(winH, maxH);
           const offscreen =
             !Number.isFinite(rawLeft) ||
-            rawLeft < 8 ||
-            rawLeft + clampedW > vp.width - 8;
+            rawLeft < 16 ||
+            rawLeft + clampedW > vp.width - 16;
           const safeTop = Number.isFinite(rawTop)
             ? Math.max(minContentTop, Math.min(vp.height - 180, rawTop))
             : minContentTop + cascadeIdx * 24;
           const safeLeft = offscreen
-            ? Math.max(12, Math.min(vp.width - clampedW - 12, 16 + cascadeIdx * 24))
+            ? Math.max(16, Math.min(vp.width - clampedW - 16, 16 + cascadeIdx * 24))
             : rawLeft;
           if (offscreen || safeTop !== rawTop) {
             vw.element.style.left = `${safeLeft}px`;

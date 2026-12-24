@@ -630,3 +630,13 @@ export interface ManagedCatalogResponse {
   modelsByProvider: Partial<Record<ManagedProviderId, ManagedModelInfo[]>>;
   catalogModels: ManagedModelInfo[];
 }
+
+const VOICE_BOOTSTRAP_PHASES = [
+  'inactive',
+  'abyss',
+  'revealing',
+  'docked_missions',
+] as const;
+
+const VoiceBootstrapPhaseSchema = z.enum(VOICE_BOOTSTRAP_PHASES);
+export type VoiceBootstrapPhase = z.infer<typeof VoiceBootstrapPhaseSchema>;

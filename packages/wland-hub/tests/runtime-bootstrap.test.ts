@@ -10,6 +10,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { downloadParallelRanges } from '../src/download-manager.js';
 import {
+  discoverBundledRuntimeImage,
   RUNTIME_IMAGE_STATE_FILENAME,
   RuntimeBootstrapManager,
   STAGED_RUNTIME_UPDATE_FILENAME,
@@ -1803,6 +1804,231 @@ test('RuntimeBootstrapManager resetToIdle aborts in-flight background download c
     assert.equal(mgr.getSnapshot().stagedUpdateReady, false);
     assert.equal(existsSync(join(dir, STAGED_RUNTIME_UPDATE_FILENAME)), false);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager imports bundled offline OCI image with zero network calls', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bundled-'));
+  const bundledDir = join(dir, 'bundled-images');
+  mkdirSync(bundledDir, { recursive: true });
+  const payload = Buffer.from('hi0-offline-bundled-oci-archive-'.repeat(512), 'utf8');
+  const sha = createHash('sha256').update(payload).digest('hex');
+  const tarName = 'hi0-runtime-v1-arm64.tar';
+  writeFileSync(join(bundledDir, tarName), payload);
+  writeFileSync(
+    join(bundledDir, 'manifest.json'),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'arm64',
+      format: 'oci',
+      version: '1.2.0',
+      url: `https://dl.hi0.app/runtime/v1/${tarName}`,
+      sizeBytes: payload.byteLength,
+      sha256: sha,
+      compression: 'none',
+    }),
+  );
+
+  let importedBytes: Buffer | null = null;
+  let fetchCalled = false;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    runtime: 'apple-container',
+    guestArch: 'arm64',
+    imageFormat: 'oci',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return false;
+    },
+    async loadImageArchive(tarPath) {
+      importedBytes = readFileSync(tarPath);
+    },
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const discovered = discoverBundledRuntimeImage({
+      image: 'hi0-runtime:v1',
+      arch: 'arm64',
+      format: 'oci',
+      bundledImageDir: bundledDir,
+      searchDefaultDirs: false,
+    });
+    assert.ok(discovered);
+    assert.equal(discovered.manifest.version, '1.2.0');
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: join(dir, 'cache'),
+      bundledImageDir: bundledDir,
+      fetchFn: (async () => {
+        fetchCalled = true;
+        throw new Error('network fetch must not be called when bundled image exists');
+      }) as typeof fetch,
+    });
+    assert.equal(mgr.getSnapshot().bundledImageAvailable, true);
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(snap.sourceKind, 'bundled');
+    assert.equal(snap.installedImageVersion, '1.2.0');
+    assert.equal(fetchCalled, false);
+    assert.ok(importedBytes);
+    assert.equal(Buffer.compare(importedBytes, payload), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager decompresses bundled gzip WSL2 rootfs and upgrades outdated local images offline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bundled-wsl-'));
+  const bundledDir = join(dir, 'bundled-images');
+  const cacheDir = join(dir, 'cache');
+  mkdirSync(bundledDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+
+  const rawTar = Buffer.from('hi0-offline-wsl-rootfs-v2-'.repeat(512), 'utf8');
+  const gzPayload = gzipSync(rawTar);
+  const gzSha = createHash('sha256').update(gzPayload).digest('hex');
+  const gzName = 'hi0-runtime-v1-amd64-rootfs.tar.gz';
+  writeFileSync(join(bundledDir, gzName), gzPayload);
+  writeFileSync(`${join(bundledDir, gzName)}.sha256`, `${gzSha}  ${gzName}\n`);
+  writeFileSync(
+    join(bundledDir, 'manifest.json'),
+    JSON.stringify({
+      platforms: {
+        'linux/amd64:wsl-rootfs': {
+          image: 'hi0-runtime:v1',
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          version: '2.0.0',
+          file: gzName,
+          sha256: gzSha,
+          compression: 'gzip',
+        },
+      },
+    }),
+  );
+
+  // Pretend older 1.1.0 image is already installed
+  writeFileSync(
+    join(cacheDir, 'runtime-image-state.json'),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: 'a'.repeat(64),
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+
+  let importedTar: Buffer | null = null;
+  let resetCalled = false;
+  let fetchCalled = false;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    runtime: 'wsl2',
+    guestArch: 'amd64',
+    imageFormat: 'wsl-rootfs',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive(tarPath) {
+      importedTar = readFileSync(tarPath);
+    },
+    async ensureRunning() {
+      throw new Error('reset() should be used when upgrading existing image');
+    },
+    async reset() {
+      resetCalled = true;
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir,
+      bundledImageDir: bundledDir,
+      fetchFn: (async () => {
+        fetchCalled = true;
+        throw new Error('network fetch must not be called for bundled offline upgrade');
+      }) as typeof fetch,
+    });
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(snap.sourceKind, 'bundled');
+    assert.equal(snap.installedImageVersion, '2.0.0');
+    assert.equal(resetCalled, true);
+    assert.equal(fetchCalled, false);
+    assert.ok(importedTar);
+    assert.equal(Buffer.compare(importedTar, rawTar), 0);
+    assert.equal(existsSync(join(cacheDir, 'hi0-runtime_v1-amd64.bundled.tar')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Hub persists voiceBootstrapCompletedAt via /api/space/voice-bootstrap/complete and resets via /reset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-vb-persist-'));
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir: dir,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const initial = (await (
+      await fetch(`${hub.url}/api/space`, { headers: authHeaders })
+    ).json()) as { ok: boolean; voiceBootstrapCompletedAt: string | null };
+    assert.equal(initial.ok, true);
+    assert.equal(initial.voiceBootstrapCompletedAt, null);
+
+    const stamp = '2026-12-24T12:34:56.000Z';
+    const completeRes = (await (
+      await fetch(`${hub.url}/api/space/voice-bootstrap/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ completedAt: stamp }),
+      })
+    ).json()) as { ok: boolean; voiceBootstrapCompletedAt: string | null };
+    assert.equal(completeRes.ok, true);
+    assert.equal(completeRes.voiceBootstrapCompletedAt, stamp);
+
+    const afterComplete = (await (
+      await fetch(`${hub.url}/api/space`, { headers: authHeaders })
+    ).json()) as { ok: boolean; voiceBootstrapCompletedAt: string | null };
+    assert.equal(afterComplete.voiceBootstrapCompletedAt, stamp);
+
+    const resetRes = (await (
+      await fetch(`${hub.url}/api/space/voice-bootstrap/reset`, {
+        method: 'POST',
+        headers: authHeaders,
+      })
+    ).json()) as { ok: boolean; voiceBootstrapCompletedAt: string | null };
+    assert.equal(resetRes.ok, true);
+    assert.equal(resetRes.voiceBootstrapCompletedAt, null);
+
+    const afterReset = (await (
+      await fetch(`${hub.url}/api/space`, { headers: authHeaders })
+    ).json()) as { ok: boolean; voiceBootstrapCompletedAt: string | null };
+    assert.equal(afterReset.voiceBootstrapCompletedAt, null);
+  } finally {
+    await hub.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

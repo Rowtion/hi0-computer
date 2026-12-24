@@ -786,6 +786,9 @@ export function createManagedLiveWebSocketController(
 
   const handleClientConnection = async (clientWs: WebSocket, url: URL): Promise<void> => {
     const binaryAudioOut = url.searchParams.get('binary') === '1';
+    const bootstrapMode = url.searchParams.get('bootstrap') === '1';
+    const bootstrapLocale: 'zh-Hans' | 'en' =
+      url.searchParams.get('locale')?.trim().toLowerCase().startsWith('zh') ? 'zh-Hans' : 'en';
     let clientSupportsDeltaTranscript = url.searchParams.get('transcriptDelta') === '1';
     const requestedTransport: 'webrtc' | 'websocket' =
       url.searchParams.get('transport')?.trim().toLowerCase() === 'webrtc'
@@ -823,7 +826,11 @@ export function createManagedLiveWebSocketController(
 
     const requestedSessionId = url.searchParams.get('sessionId')?.trim() ?? '';
     let activeSessionId = '';
-    if (requestedSessionId) {
+    if (bootstrapMode) {
+      // During first-boot voice awakening, keep an ephemeral virtual session ID so zero ghost
+      // "Live Voice" rows ever appear in Task History until a real mission is dispatched.
+      activeSessionId = `bootstrap_${randomUUID().slice(0, 8)}`;
+    } else if (requestedSessionId) {
       const requestedSession = deps.host.getSession(requestedSessionId);
       if (
         requestedSession &&
@@ -906,6 +913,15 @@ export function createManagedLiveWebSocketController(
     let firstAudioOutLogged = false;
     let preReadyMicBytes = 0;
     let upstreamReadyLogged = false;
+    let bootstrapMissionStarted = false;
+    let bootstrapLiveReady = false;
+    let bootstrapClientAudioReady = false;
+    let bootstrapAwakeningSent = false;
+    let bootstrapQuietPauseSent = false;
+    let bootstrapFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let muteAudioOutput = false;
+    let muteNextReplyAudio = false;
+    const canPersistLiveTranscript = (): boolean => !bootstrapMode || bootstrapMissionStarted;
     let stageVisionTimer: ReturnType<typeof setInterval> | null = null;
     let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
     const activeUiSyntheses = new Map<
@@ -1403,6 +1419,7 @@ export function createManagedLiveWebSocketController(
     const transport: GeminiLiveDuplexTransport = new GeminiLiveDuplexTransport({
       ...(requestedModel ? { model: requestedModel } : {}),
       preferredMode,
+      ...(bootstrapMode ? { bootstrapMode: true, bootstrapLocale } : {}),
       ...(deps.sharedCapabilities ? { sharedCapabilities: deps.sharedCapabilities } : {}),
       minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
@@ -1667,6 +1684,17 @@ export function createManagedLiveWebSocketController(
               });
             }
           }
+          if (bootstrapMode && (filteredPatch.wallpaper || filteredPatch.wallpaperPath)) {
+            sendClientJson({
+              type: 'bootstrap.dawn_applied',
+              sessionId: activeSessionId,
+              wallpaper:
+                typeof sysRes.wallpaper === 'string'
+                  ? sysRes.wallpaper
+                  : (filteredPatch.wallpaper ?? 'custom'),
+              timestamp: Date.now(),
+            });
+          }
           return {
             applied: true,
             ...(nextVoice ? { voiceSwitched } : {}),
@@ -1682,6 +1710,19 @@ export function createManagedLiveWebSocketController(
           contextNotes,
           saveToOutputs,
         }) => {
+          bootstrapMissionStarted = true;
+          if (!deps.host.getSession(activeSessionId)) {
+            const freshTitle =
+              (title ? redactSecretText(title).trim() : redactSecretText(goal).trim()).slice(0, 48) ||
+              'Live Voice';
+            const created = deps.host.createSession({ title: freshTitle });
+            activeSessionId = created.id;
+            void bindBridgeToSession(clientBridge, activeSessionId);
+            sendClientJson({
+              type: 'session.switched',
+              sessionId: activeSessionId,
+            });
+          }
           clearOutputStreamTimer();
           const synthesisSessionId = activeSessionId;
           const cleanTargetId =
@@ -2313,10 +2354,13 @@ export function createManagedLiveWebSocketController(
           return savedPath ? { savedOutputPath: savedPath } : {};
         },
         dispatchOrSteer: async ({ instruction, mode }) => {
+          bootstrapMissionStarted = true;
           const cleanInstruction = instruction.trim();
           let currentSession = deps.host.getSession(activeSessionId);
           if (!currentSession) {
-            currentSession = deps.host.createSession({ title: 'Live Voice' });
+            currentSession = deps.host.createSession({
+              title: cleanInstruction.slice(0, 48) || 'Live Voice',
+            });
             activeSessionId = currentSession.id;
             void bindBridgeToSession(clientBridge, activeSessionId);
             sendClientJson({
@@ -2457,8 +2501,52 @@ export function createManagedLiveWebSocketController(
           }
           return { ...deps.host.updateUserProfile({ action, fact }) } as Record<string, unknown>;
         },
+        completeBootstrapIdentity: ({ userName, agentName }) => {
+          const cleanUser = redactSecretText(userName).replace(/\s+/g, ' ').trim().slice(0, 64);
+          const cleanAgent = redactSecretText(agentName).replace(/\s+/g, ' ').trim().slice(0, 64);
+          if (deps.host.updateUserProfile) {
+            if (cleanUser) {
+              deps.host.updateUserProfile({
+                action: 'remember',
+                fact: `User preferred name: ${cleanUser}`,
+              });
+            }
+            if (cleanAgent) {
+              deps.host.updateUserProfile({
+                action: 'remember',
+                fact: `AI companion preferred name: ${cleanAgent}`,
+              });
+            }
+          }
+          sendClientJson({
+            type: 'bootstrap.identity_saved',
+            sessionId: activeSessionId,
+            userName: cleanUser,
+            agentName: cleanAgent,
+            timestamp: Date.now(),
+          });
+          return {
+            ok: true,
+            userName: cleanUser || undefined,
+            agentName: cleanAgent || undefined,
+          };
+        },
       },
     });
+
+    const fireBootstrapAwakeningOnce = (): void => {
+      if (!bootstrapMode || bootstrapAwakeningSent || cleanedUp) return;
+      bootstrapAwakeningSent = true;
+      if (bootstrapFallbackTimer) {
+        clearTimeout(bootstrapFallbackTimer);
+        bootstrapFallbackTimer = null;
+      }
+      const prompt =
+        bootstrapLocale === 'zh-Hans'
+          ? '[BOOTSTRAP_WAKE] 你刚刚首次苏醒。请用 1–2 句自然温暖的中文向用户问好，顺口说一句「我正在准备我自己的独立电脑」，然后停顿倾听。绝不要提前给自己报名字。'
+          : '[BOOTSTRAP_WAKE] You have just awakened for the first time. Greet the user warmly in 1–2 short, natural sentences, casually mention you are getting your own isolated computer ready in the background, and then pause to listen. Never announce a name for yourself yet.';
+      transport.notifySystemEvent(prompt);
+    };
 
     const flushPendingAssistantTranscripts = (): void => {
       if (rollingOutputByQuery.size === 0) return;
@@ -2469,7 +2557,11 @@ export function createManagedLiveWebSocketController(
         if (tailFromRedactor) state.emittedChunks.push(tailFromRedactor);
         if (flushedSanitized) state.emittedChunks.push(flushedSanitized);
         const finalSpoken = state.emittedChunks.join('').trim();
-        if (finalSpoken && finalSpoken !== lastPersistedAssistantTranscript) {
+        if (
+          finalSpoken &&
+          finalSpoken !== lastPersistedAssistantTranscript &&
+          canPersistLiveTranscript()
+        ) {
           lastPersistedAssistantTranscript = finalSpoken;
           try {
             deps.host.appendLiveMessage?.(activeSessionId, {
@@ -2562,6 +2654,10 @@ export function createManagedLiveWebSocketController(
       if (stageVisionTimer) {
         clearInterval(stageVisionTimer);
         stageVisionTimer = null;
+      }
+      if (bootstrapFallbackTimer) {
+        clearTimeout(bootstrapFallbackTimer);
+        bootstrapFallbackTimer = null;
       }
       resetStageVisionRunner?.();
       clearOutputStreamTimer();
@@ -2656,9 +2752,22 @@ export function createManagedLiveWebSocketController(
             outputSampleRateHz: ev.sampleRateHz || GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
             timestamp: ev.timestamp,
           });
+          if (bootstrapMode && !bootstrapAwakeningSent) {
+            bootstrapLiveReady = true;
+            if (bootstrapClientAudioReady) {
+              bootstrapFallbackTimer = setTimeout(() => fireBootstrapAwakeningOnce(), 100);
+              bootstrapFallbackTimer.unref?.();
+            } else {
+              bootstrapFallbackTimer = setTimeout(() => fireBootstrapAwakeningOnce(), 650);
+              bootstrapFallbackTimer.unref?.();
+            }
+          }
           return;
         }
         case 'audio.output': {
+          if (muteAudioOutput || muteNextReplyAudio) {
+            return;
+          }
           if (binaryAudioOut) {
             const bytes =
               typeof ev.frame.pcm16 === 'string'
@@ -2779,15 +2888,18 @@ export function createManagedLiveWebSocketController(
 
             if (ev.final && trimmedTranscript !== lastPersistedUserTranscript) {
               flushPendingAssistantTranscripts();
+              muteNextReplyAudio = false;
               lastPersistedUserTranscript = trimmedTranscript;
-              try {
-                deps.host.appendLiveMessage?.(activeSessionId, {
-                  role: 'user',
-                  text: trimmedTranscript,
-                  titleHint: trimmedTranscript.slice(0, 48),
-                });
-              } catch {
-                // Non-fatal
+              if (canPersistLiveTranscript()) {
+                try {
+                  deps.host.appendLiveMessage?.(activeSessionId, {
+                    role: 'user',
+                    text: trimmedTranscript,
+                    titleHint: trimmedTranscript.slice(0, 48),
+                  });
+                } catch {
+                  // Non-fatal
+                }
               }
             }
           }
@@ -2842,7 +2954,11 @@ export function createManagedLiveWebSocketController(
           if (ev.final) {
             rollingOutputByQuery.delete(qid);
             const cleanFull = state.emittedChunks.join('').trim();
-            if (cleanFull && cleanFull !== lastPersistedAssistantTranscript) {
+            if (
+              cleanFull &&
+              cleanFull !== lastPersistedAssistantTranscript &&
+              canPersistLiveTranscript()
+            ) {
               lastPersistedAssistantTranscript = cleanFull;
               try {
                 deps.host.appendLiveMessage?.(activeSessionId, {
@@ -3102,7 +3218,7 @@ export function createManagedLiveWebSocketController(
         preRollDelivered = true;
         pendingFallbackPreRollPromise = null;
         latestUserSpeechTranscript = trimmed;
-        if (trimmed !== lastPersistedUserTranscript) {
+        if (trimmed !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
           lastPersistedUserTranscript = trimmed;
           try {
             deps.host.appendLiveMessage?.(activeSessionId, {
@@ -3198,6 +3314,10 @@ export function createManagedLiveWebSocketController(
       if (stageVisionTimer) {
         clearInterval(stageVisionTimer);
         stageVisionTimer = null;
+      }
+      if (bootstrapFallbackTimer) {
+        clearTimeout(bootstrapFallbackTimer);
+        bootstrapFallbackTimer = null;
       }
       void pushLiveStageVisionFrame(true);
       stageVisionTimer = setInterval(() => {
@@ -3535,6 +3655,71 @@ export function createManagedLiveWebSocketController(
       } else if (msgType === 'live.capabilities') {
         if (typeof parsed.deltaTranscript === 'boolean') {
           clientSupportsDeltaTranscript = parsed.deltaTranscript;
+        }
+      } else if (msgType === 'text.input' && typeof parsed.text === 'string') {
+        const cleanText = sanitizeLiveTranscriptText(redactSecretText(parsed.text), {
+          trim: true,
+        });
+        if (!cleanText) return;
+        muteNextReplyAudio = parsed.muteReplyAudio === true || muteAudioOutput;
+        latestUserSpeechTranscript = cleanText;
+        if (cleanText !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
+          lastPersistedUserTranscript = cleanText;
+          try {
+            deps.host.appendLiveMessage?.(activeSessionId, {
+              role: 'user',
+              text: cleanText,
+              titleHint: cleanText.slice(0, 48),
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
+        sendClientJson({
+          type: 'transcript.input',
+          sessionId: activeSessionId,
+          text: cleanText,
+          final: true,
+          timestamp: Date.now(),
+        });
+        transport.sendUserTextTurn(cleanText);
+      } else if (msgType === 'audio.mute_output') {
+        muteAudioOutput = Boolean(parsed.muted);
+        if (!muteAudioOutput) {
+          muteNextReplyAudio = false;
+        }
+      } else if (msgType === 'bootstrap.audio_ready' && bootstrapMode) {
+        bootstrapClientAudioReady = true;
+        if (bootstrapLiveReady && !bootstrapAwakeningSent) {
+          if (bootstrapFallbackTimer) {
+            clearTimeout(bootstrapFallbackTimer);
+            bootstrapFallbackTimer = null;
+          }
+          bootstrapFallbackTimer = setTimeout(() => fireBootstrapAwakeningOnce(), 100);
+          bootstrapFallbackTimer.unref?.();
+        }
+      } else if (msgType === 'bootstrap.progress' && bootstrapMode) {
+        // Silently record runtime progress without interrupting ongoing chat
+      } else if (msgType === 'bootstrap.stage_cue' && bootstrapMode) {
+        const cue = typeof parsed.cue === 'string' ? parsed.cue.trim() : '';
+        const missionLabel =
+          typeof parsed.mission === 'string'
+            ? redactSecretText(parsed.mission).replace(/\s+/g, ' ').trim().slice(0, 120)
+            : '';
+        if ((cue === 'ready' || cue === 'quiet_pause') && !bootstrapQuietPauseSent) {
+          bootstrapQuietPauseSent = true;
+          transport.notifySystemEvent(
+            bootstrapLocale === 'zh-Hans'
+              ? '[BOOTSTRAP_QUIET_PAUSE] 独立电脑桌面已经悄悄准备就绪且用户安静了数秒。请用一句轻松自然的话顺带提一下：我的独立电脑已经准备好了，可以试试下方的几个任务建议，或者直接说想做的事。'
+              : '[BOOTSTRAP_QUIET_PAUSE] Your isolated computer desktop is ready and the user has been quiet for several seconds. Casually mention in one relaxed sentence that your computer is ready and they can try one of the quick suggestions below or say whatever is on their mind.',
+          );
+        } else if (cue === 'mission_running') {
+          bootstrapMissionStarted = true;
+          transport.notifySystemEvent(
+            bootstrapLocale === 'zh-Hans'
+              ? `[BOOTSTRAP_MISSION_RUNNING] 用户刚启动了首张桌面任务${missionLabel ? `（${missionLabel}）` : ''}，任务正在后台运行。请用一句自然轻松的话告诉用户已经在后台开跑了，不用干等，随时可以继续聊或插嘴调整。`
+              : `[BOOTSTRAP_MISSION_RUNNING] The user just started their first desktop task${missionLabel ? ` ("${missionLabel}")` : ''} in the background. Let them know in one relaxed sentence that it’s running in the background—no need to wait, they can keep chatting or chime in anytime.`,
+          );
         }
       } else if (msgType === 'audio.interrupt') {
         transport.interruptOutput();

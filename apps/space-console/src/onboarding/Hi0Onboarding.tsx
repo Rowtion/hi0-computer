@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
@@ -25,14 +25,18 @@ import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i
 import { formatUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
-import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
+import {
+  fetchManagedProviderModels,
+  refreshManagedProviders,
+  refreshManagedStatus,
+} from '../managed-agent/useManagedAgent';
 import {
   applyMcpClientsPayload,
   refreshMcpClients,
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, Input, OverlayDialog, Select, useLiveAnnouncer } from '../ui';
+import { Badge, ChromeButton, Input, OverlayDialog, Select, useLiveAnnouncer } from '../ui';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
@@ -58,6 +62,7 @@ export type ThemePreference = 'light' | 'dark' | 'system';
 
 export type OnboardingSetupStep =
   | 'login'
+  | 'gemini-guide'
   | 'choose'
   | 'byo-agent'
   | 'byo-agent-handoff'
@@ -83,6 +88,7 @@ export interface Hi0OnboardingProps {
   onSpaceInitialized: (spaceDir: string) => void;
   onAgentChanged?: () => void;
   onComplete: () => void;
+  onStartVoiceBootstrap?: (opts: { runtimeReady: boolean; silent?: boolean }) => void;
   onStartVoiceSession?: () => void;
   onClose?: () => void;
 }
@@ -723,6 +729,7 @@ export function Hi0Onboarding({
   onSpaceInitialized,
   onAgentChanged,
   onComplete,
+  onStartVoiceBootstrap,
   onStartVoiceSession,
   onClose,
 }: Hi0OnboardingProps) {
@@ -820,6 +827,10 @@ export function Hi0Onboarding({
   const [clearingVoiceKey, setClearingVoiceKey] = useState(false);
   const [voiceKeyError, setVoiceKeyError] = useState<string | null>(null);
   const [voiceKeyErrorCode, setVoiceKeyErrorCode] = useState<string | null>(null);
+  const geminiKeyInputId = useId();
+  const geminiKeyErrorId = useId();
+  const geminiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const silentPrewarmStartedRef = useRef(false);
   const [geminiVaultStatus, setGeminiVaultStatus] = useState<{
     configured: boolean;
     maskedKey?: string;
@@ -955,60 +966,98 @@ export function Hi0Onboarding({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, reconfigureMode, langMenuOpen, handleCloseToDesktop]);
 
-  // On mount, inspect current bootstrap snapshot & live VM status WITHOUT triggering download.
+  // On mount in first-boot mode, inspect bootstrap status AND silently prewarm the default
+  // visible workspace directory + `POST /api/system/bootstrap/start` in the background while
+  // the user pastes their Gemini API Key in Act 0.
   useEffect(() => {
     if (!open || reconfigureMode) return;
     let cancelled = false;
-    void Promise.all([
-      hubFetch('/api/system/bootstrap').then((r) => (r.ok ? r.json() : null)),
-      hubFetch('/api/status').then((r) => (r.ok ? r.json() : null)),
-    ])
-      .then(
-        ([bootData, statusData]: [
+    void (async () => {
+      try {
+        const [bootData, statusData] = (await Promise.all([
+          hubFetch('/api/system/bootstrap').then((r) => (r.ok ? r.json() : null)),
+          hubFetch('/api/status').then((r) => (r.ok ? r.json() : null)),
+        ])) as [
           { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot } | null,
           { ok?: boolean; vm?: { waylandReady?: boolean; vmRunning?: boolean } } | null,
-        ]) => {
-          if (cancelled) return;
-          const vmAlreadyLive = Boolean(
-            statusData?.ok && (statusData.vm?.waylandReady || statusData.vm?.vmRunning),
-          );
-          if (bootData?.ok && bootData.bootstrap) {
-            if (vmAlreadyLive && bootData.bootstrap.phase === 'idle' && !bootData.bootstrap.ready) {
-              setBootstrap({ ...bootData.bootstrap, phase: 'ready', ready: true });
-              setWsError(null);
-              setBootstrapStartError(null);
-              setConfirmed(true);
-              return;
-            }
-            setBootstrap(bootData.bootstrap);
-            if (bootData.bootstrap.phase !== 'idle') {
-              setWsError(null);
-              if (shouldClearBootstrapStartError(bootData.bootstrap)) {
-                setBootstrapStartError(null);
-              }
-              setConfirmed(true);
-            }
-          } else if (vmAlreadyLive) {
-            setBootstrap({
-              phase: 'ready',
-              ready: true,
-              downloadedBytes: 0,
-              totalBytes: 0,
-              percent: 100,
-              speedBps: 0,
-              error: null,
-            });
+        ];
+        if (cancelled) return;
+        const vmAlreadyLive = Boolean(
+          statusData?.ok && (statusData.vm?.waylandReady || statusData.vm?.vmRunning),
+        );
+        if (bootData?.ok && bootData.bootstrap) {
+          if (vmAlreadyLive && bootData.bootstrap.phase === 'idle' && !bootData.bootstrap.ready) {
+            setBootstrap({ ...bootData.bootstrap, phase: 'ready', ready: true });
             setWsError(null);
             setBootstrapStartError(null);
             setConfirmed(true);
+            return;
           }
-        },
-      )
-      .catch(() => null);
+          setBootstrap(bootData.bootstrap);
+          if (bootData.bootstrap.phase !== 'idle') {
+            setWsError(null);
+            if (shouldClearBootstrapStartError(bootData.bootstrap)) {
+              setBootstrapStartError(null);
+            }
+            setConfirmed(true);
+          }
+        } else if (vmAlreadyLive) {
+          setBootstrap({
+            phase: 'ready',
+            ready: true,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            percent: 100,
+            speedBps: 0,
+            error: null,
+          });
+          setWsError(null);
+          setBootstrapStartError(null);
+          setConfirmed(true);
+          return;
+        }
+
+        // Silent prewarm: auto-initialize default visible space dir and start container bootstrap
+        if (!silentPrewarmStartedRef.current) {
+          silentPrewarmStartedRef.current = true;
+          const targetDir = (chosenDir || defaultSpaceDir || '').trim();
+          if (!spaceInitialized && targetDir) {
+            const selRes = await selectSpaceDir(targetDir).catch(() => ({ ok: false as const }));
+            if (!cancelled && selRes.ok) {
+              const resolvedDir = selRes.spaceDir || targetDir;
+              setChosenDir(resolvedDir);
+              setDraftDir(resolvedDir);
+              onSpaceInitialized(resolvedDir);
+            }
+          }
+          if (!cancelled) {
+            setConfirmed(true);
+            if (!vmAlreadyLive && !bootData?.bootstrap?.ready) {
+              const startRes = await hubFetch('/api/system/bootstrap/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ forceRetry: false }),
+              }).catch(() => null);
+              const started = startRes
+                ? ((await startRes.json().catch(() => null)) as {
+                    ok?: boolean;
+                    bootstrap?: RuntimeBootstrapSnapshot;
+                  } | null)
+                : null;
+              if (!cancelled && started?.ok && started.bootstrap) {
+                setBootstrap(started.bootstrap);
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: polling will continue retrying
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, [open, reconfigureMode]);
+  }, [open, reconfigureMode, spaceInitialized, chosenDir, defaultSpaceDir, onSpaceInitialized]);
 
   // Poll bootstrap status while setup is running, stopping immediately once ready
   useEffect(() => {
@@ -1477,49 +1526,60 @@ export function Hi0Onboarding({
 
   const currentLocaleObj = SUPPORTED_LOCALES.find((l) => l.id === locale) ?? SUPPORTED_LOCALES[0]!;
 
-  const headingText = !confirmed && !reconfigureMode
-    ? t('onboarding.os.hIdle')
-    : isReady
-      ? setupStep === 'login'
-        ? t('onboarding.os.loginTitle')
-        : setupStep === 'choose'
-          ? t('onboarding.os.chooseTitle')
-          : setupStep === 'byo-agent'
-            ? t('onboarding.os.connectTitle')
-            : setupStep === 'byo-agent-handoff'
-              ? t('onboarding.os.handoffTitle')
-              : setupStep === 'byok-brain'
-                ? t('onboarding.os.brainTitle')
-                : setupStep === 'byok-models'
-                  ? t('onboarding.os.modelSysTitle')
-                  : t('onboarding.os.voiceStepTitle')
-      : isNeedEngine
-        ? t('onboarding.os.hNeedEngine')
-        : isError
-          ? t('onboarding.os.hError')
-          : t('onboarding.os.hRun');
+  const showAct0KeyGate =
+    !reconfigureMode && !isNeedEngine && (setupStep === 'login' || setupStep === 'gemini-guide');
 
-  const subtitleText = !confirmed && !reconfigureMode
-    ? t('onboarding.os.sIdle')
-    : isReady
-      ? setupStep === 'login'
-        ? t('onboarding.os.loginSubtitle')
-        : setupStep === 'choose'
-          ? t('onboarding.os.chooseSubtitle')
-          : setupStep === 'byo-agent'
-            ? t('onboarding.os.sDoneConnect')
-            : setupStep === 'byo-agent-handoff'
-              ? t('onboarding.os.handoffSubtitle')
-              : setupStep === 'byok-brain'
-              ? t('onboarding.os.brainSubtitle')
-              : setupStep === 'byok-models'
-                ? t('onboarding.os.modelSysSubtitle')
-                : t('onboarding.os.voiceStepSubtitle')
-      : isNeedEngine
-        ? t('onboarding.os.sNeedEngine')
-        : isError
-          ? t('onboarding.os.sError')
-          : t('onboarding.os.sRun');
+  const headingText = showAct0KeyGate
+    ? setupStep === 'gemini-guide'
+      ? t('onboarding.os.geminiGuideTitle')
+      : t('onboarding.os.geminiKeyGateTitle')
+    : !confirmed && !reconfigureMode
+      ? t('onboarding.os.hIdle')
+      : isReady
+        ? setupStep === 'login'
+          ? t('onboarding.os.loginTitle')
+          : setupStep === 'choose'
+            ? t('onboarding.os.chooseTitle')
+            : setupStep === 'byo-agent'
+              ? t('onboarding.os.connectTitle')
+              : setupStep === 'byo-agent-handoff'
+                ? t('onboarding.os.handoffTitle')
+                : setupStep === 'byok-brain'
+                  ? t('onboarding.os.brainTitle')
+                  : setupStep === 'byok-models'
+                    ? t('onboarding.os.modelSysTitle')
+                    : t('onboarding.os.voiceStepTitle')
+        : isNeedEngine
+          ? t('onboarding.os.hNeedEngine')
+          : isError
+            ? t('onboarding.os.hError')
+            : t('onboarding.os.hRun');
+
+  const subtitleText = showAct0KeyGate
+    ? setupStep === 'gemini-guide'
+      ? t('onboarding.os.geminiGuideSubtitle')
+      : t('onboarding.os.geminiKeyGateSubtitle')
+    : !confirmed && !reconfigureMode
+      ? t('onboarding.os.sIdle')
+      : isReady
+        ? setupStep === 'login'
+          ? t('onboarding.os.loginSubtitle')
+          : setupStep === 'choose'
+            ? t('onboarding.os.chooseSubtitle')
+            : setupStep === 'byo-agent'
+              ? t('onboarding.os.sDoneConnect')
+              : setupStep === 'byo-agent-handoff'
+                ? t('onboarding.os.handoffSubtitle')
+                : setupStep === 'byok-brain'
+                  ? t('onboarding.os.brainSubtitle')
+                  : setupStep === 'byok-models'
+                    ? t('onboarding.os.modelSysSubtitle')
+                    : t('onboarding.os.voiceStepSubtitle')
+        : isNeedEngine
+          ? t('onboarding.os.sNeedEngine')
+          : isError
+            ? t('onboarding.os.sError')
+            : t('onboarding.os.sRun');
 
   const appleBtnText =
     appleInstaller?.phase === 'downloading'
@@ -1606,6 +1666,104 @@ export function Hi0Onboarding({
       setSetupStep('byok-models');
     },
     [onAgentChanged],
+  );
+
+  // Act 0 Gemini API Key verification: validates key & auto-configures the 'auto' Gemini model
+  // stack cleanly WITHOUT redirecting to a pricing confirmation table (`gemini-models`).
+  const handleVerifyGeminiKeyAndWake = useCallback(async () => {
+    if (exiting || savingVoiceKey) return;
+    const trimmedKey = voiceKeyDraft.trim();
+    if (!trimmedKey) {
+      setVoiceKeyError(t('onboarding.os.brainNeedAuthHint'));
+      geminiKeyInputRef.current?.focus();
+      return;
+    }
+    setSavingVoiceKey(true);
+    setVoiceKeyError(null);
+    setVoiceKeyErrorCode(null);
+    try {
+      const probeRes = await fetchManagedProviderModels({
+        providerId: 'gemini',
+        apiKey: trimmedKey,
+      });
+      if (!probeRes.ok) {
+        setVoiceKeyError(probeRes.error || t('onboarding.os.geminiKeyInvalid'));
+        geminiKeyInputRef.current?.focus();
+        return;
+      }
+
+      const saveRes = await hubFetch('/api/managed/providers/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activeProvider: 'gemini',
+          provider: 'gemini',
+          providerId: 'gemini',
+          model: 'auto',
+          effortMode: 'auto_fast',
+          setActive: true,
+          apiKey: trimmedKey,
+        }),
+      });
+      const saveData = (await saveRes.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!saveRes.ok || saveData.ok === false) {
+        setVoiceKeyError(saveData.error || t('onboarding.os.voiceSaveError'));
+        return;
+      }
+
+      await hubFetch('/api/gemini/key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: trimmedKey,
+          validate: false,
+          setActive: true,
+        }),
+      }).catch(() => null);
+
+      setGeminiVaultStatus((prev) => ({
+        configured: true,
+        maskedKey: prev?.maskedKey,
+        storageBackend: prev?.storageBackend,
+        verifiedAt: Date.now(),
+      }));
+      setManagedProbe({
+        configured: true,
+        geminiConfigured: true,
+        activeProviderLabel: 'Gemini',
+        activeModelLabel: 'auto',
+      });
+      setVoiceKeyDraft('');
+      setEditingVoiceKey(false);
+      void refreshManagedProviders();
+      void refreshManagedStatus();
+      void refreshGeminiVaultStatus();
+      onAgentChanged?.();
+    } catch {
+      setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
+    } finally {
+      setSavingVoiceKey(false);
+    }
+  }, [exiting, onAgentChanged, refreshGeminiVaultStatus, savingVoiceKey, t, voiceKeyDraft]);
+
+  const handleDirectWakeClick = useCallback(
+    (silent: boolean) => {
+      if (exiting) return;
+      if (onStartVoiceBootstrap) {
+        // Synchronously invoke inside the click stack so SpiritOrbDock resumes AudioContext & prewarms mic immediately
+        onStartVoiceBootstrap({ runtimeReady: isReady, silent });
+        return;
+      }
+      if (!silent && onStartVoiceSession) {
+        onStartVoiceSession();
+        return;
+      }
+      handleEnterDesktop();
+    },
+    [exiting, handleEnterDesktop, isReady, onStartVoiceBootstrap, onStartVoiceSession],
   );
 
   const handleSaveVoiceAndEnter = useCallback(async () => {
@@ -2064,11 +2222,220 @@ export function Hi0Onboarding({
 
         <div
           className="hi0-os-ob__mount"
-          data-shown={confirmed || reconfigureMode}
-          data-connect-mode={isReady || undefined}
+          data-shown={confirmed || reconfigureMode || showAct0KeyGate}
+          data-connect-mode={isReady || showAct0KeyGate || undefined}
         >
           <div className="hi0-os-ob__mount-inner">
-            {!isReady ? (
+            {showAct0KeyGate && setupStep === 'gemini-guide' ? (
+              <section
+                className="hi0-os-ob__wizard-card hi0-os-ob__guide-card"
+                aria-label={t('onboarding.os.geminiGuideTitle')}
+              >
+                <div className="hi0-os-ob__wizard-nav">
+                  <ChromeButton
+                    type="button"
+                    className="hi0-os-ob__nav-link"
+                    onClick={() => setSetupStep('login')}
+                  >
+                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>{t('onboarding.os.geminiGuideBackPasteCta')}</span>
+                  </ChromeButton>
+                  <Badge size="sm" tone="neutral">{t('onboarding.os.geminiGuideBadge')}</Badge>
+                </div>
+
+                <ol className="hi0-os-ob__guide-steps">
+                  <li className="hi0-os-ob__guide-step">
+                    <span className="hi0-os-ob__guide-num">1</span>
+                    <div className="hi0-os-ob__guide-copy">
+                      <strong>{t('onboarding.os.geminiGuideStep1Title')}</strong>
+                      <span>{t('onboarding.os.geminiGuideStep1Desc')}</span>
+                    </div>
+                  </li>
+                  <li className="hi0-os-ob__guide-step">
+                    <span className="hi0-os-ob__guide-num">2</span>
+                    <div className="hi0-os-ob__guide-copy">
+                      <strong>{t('onboarding.os.geminiGuideStep2Title')}</strong>
+                      <span>{t('onboarding.os.geminiGuideStep2Desc')}</span>
+                    </div>
+                  </li>
+                  <li className="hi0-os-ob__guide-step">
+                    <span className="hi0-os-ob__guide-num">3</span>
+                    <div className="hi0-os-ob__guide-copy">
+                      <strong>{t('onboarding.os.geminiGuideStep3Title')}</strong>
+                      <span>{t('onboarding.os.geminiGuideStep3Desc')}</span>
+                    </div>
+                  </li>
+                </ol>
+
+                <div className="hi0-os-ob__guide-actions">
+                  <ChromeButton
+                    type="button"
+                    className="hi0-os-ob__email-submit"
+                    onClick={() => openOnboardingExternalUrl('https://aistudio.google.com/apikey')}
+                  >
+                    <span>{t('onboarding.os.geminiGuideOpenStudioCta')}</span>
+                    <ExternalLink size={13} strokeWidth={2} aria-hidden="true" />
+                  </ChromeButton>
+                  <ChromeButton
+                    type="button"
+                    className="hi0-os-ob__quiet-skip"
+                    onClick={() => setSetupStep('login')}
+                  >
+                    {t('onboarding.os.geminiGuideBackPasteCta')}
+                  </ChromeButton>
+                </div>
+              </section>
+            ) : showAct0KeyGate ? (
+              <div className="hi0-os-ob__login-stack">
+                <section
+                  className="hi0-os-ob__auth-card hi0-os-ob__key-gate-card"
+                  aria-label={t('onboarding.os.geminiKeyGateTitle')}
+                >
+                  {geminiVoiceAlreadyReady ? (
+                    <div className="hi0-os-ob__wake-ready">
+                      <div className="hi0-os-ob__wake-verified-row">
+                        <span className="hi0-os-ob__wake-verified-pill">
+                          <Check size={13} strokeWidth={2.6} aria-hidden="true" />
+                          <span>{t('onboarding.os.geminiKeyAlreadyConfigured')}</span>
+                        </span>
+                        <ChromeButton
+                          type="button"
+                          className="hi0-os-ob__key-link"
+                          onClick={() => {
+                            setEditingVoiceKey(true);
+                            setVoiceKeyError(null);
+                            requestAnimationFrame(() => geminiKeyInputRef.current?.focus());
+                          }}
+                        >
+                          {t('onboarding.os.geminiKeyChangeLink')}
+                        </ChromeButton>
+                      </div>
+
+                      <div className="hi0-os-ob__wake-actions">
+                        <ChromeButton
+                          type="button"
+                          className="hi0-os-ob__email-submit hi0-os-ob__wake-primary"
+                          data-action="wake-with-voice"
+                          disabled={exiting}
+                          onClick={() => handleDirectWakeClick(false)}
+                        >
+                          <Mic size={15} strokeWidth={2.1} aria-hidden="true" />
+                          <span>{t('onboarding.voice.wakeCta')}</span>
+                        </ChromeButton>
+                        <ChromeButton
+                          type="button"
+                          className="hi0-os-ob__wake-silent"
+                          data-action="wake-silent"
+                          disabled={exiting}
+                          onClick={() => handleDirectWakeClick(true)}
+                        >
+                          {t('onboarding.voice.silentCta')}
+                        </ChromeButton>
+                      </div>
+                    </div>
+                  ) : (
+                    <form
+                      className="hi0-os-ob__key-form"
+                      onSubmit={(ev) => {
+                        ev.preventDefault();
+                        void handleVerifyGeminiKeyAndWake();
+                      }}
+                    >
+                      <div className="hi0-os-ob__field-stack">
+                        <div className="hi0-os-ob__field-head">
+                          <label htmlFor={geminiKeyInputId} className="hi0-os-ob__field-label">
+                            Gemini API Key
+                          </label>
+                          <ChromeButton
+                            type="button"
+                            className="hi0-os-ob__key-link"
+                            data-action="open-gemini-guide"
+                            onClick={() => setSetupStep('gemini-guide')}
+                          >
+                            <span>{t('onboarding.os.voiceGetKey')}</span>
+                            <ChevronRight size={12.5} strokeWidth={2} aria-hidden="true" />
+                          </ChromeButton>
+                        </div>
+
+                        <div className="hi0-os-ob__key-row">
+                          <Input
+                            ref={geminiKeyInputRef}
+                            id={geminiKeyInputId}
+                            name="gemini_api_key"
+                            label="Gemini API Key"
+                            hideLabel
+                            type={showVoiceKey ? 'text' : 'password'}
+                            className="hi0-os-ob__key-input hi0-os-ob__key-input--hero"
+                            value={voiceKeyDraft}
+                            disabled={savingVoiceKey}
+                            autoComplete="off"
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            enterKeyHint="done"
+                            aria-invalid={voiceKeyError ? 'true' : undefined}
+                            aria-describedby={voiceKeyError ? geminiKeyErrorId : undefined}
+                            placeholder={t('onboarding.os.geminiKeyPlaceholder')}
+                            onChange={(ev) => {
+                              setVoiceKeyDraft(ev.target.value);
+                              if (voiceKeyError) setVoiceKeyError(null);
+                            }}
+                          />
+                          <ChromeButton
+                            type="button"
+                            className="hi0-os-ob__key-eye"
+                            aria-label={
+                              showVoiceKey
+                                ? t('onboarding.os.voiceHideKeyAria')
+                                : t('onboarding.os.voiceShowKeyAria')
+                            }
+                            aria-pressed={showVoiceKey}
+                            onClick={() => setShowVoiceKey((v) => !v)}
+                          >
+                            {showVoiceKey ? (
+                              <EyeOff size={15} strokeWidth={1.9} aria-hidden="true" />
+                            ) : (
+                              <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
+                            )}
+                          </ChromeButton>
+                        </div>
+                      </div>
+
+                      {voiceKeyError ? (
+                        <div
+                          id={geminiKeyErrorId}
+                          className="hi0-os-ob__connect-err hi0-os-ob__key-err"
+                          role="alert"
+                        >
+                          {voiceKeyError}
+                        </div>
+                      ) : null}
+
+                      <ChromeButton
+                        type="submit"
+                        className="hi0-os-ob__email-submit hi0-os-ob__key-submit"
+                        data-action="verify-gemini-key"
+                        disabled={savingVoiceKey || exiting}
+                      >
+                        {savingVoiceKey
+                          ? t('onboarding.os.authVerifying')
+                          : t('onboarding.os.geminiKeyVerifyCta')}
+                      </ChromeButton>
+                    </form>
+                  )}
+                </section>
+
+                <ChromeButton
+                  type="button"
+                  className="hi0-os-ob__byo-entry hi0-os-ob__byo-entry--clean"
+                  data-action="open-external-mcp-flow"
+                  onClick={() => setSetupStep('byo-agent')}
+                >
+                  <span>{t('onboarding.os.externalMcpOnlyLink')}</span>
+                  <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
+                </ChromeButton>
+              </div>
+            ) : !isReady ? (
               <div className="hi0-os-ob__card">
                 {confirmed ? (
                   <WaveBackgroundCanvas
@@ -2942,7 +3309,7 @@ export function Hi0Onboarding({
         <button
           type="button"
           className="hi0-os-ob__cta"
-          data-hidden={hidePrimaryFooterCta || undefined}
+          data-hidden={hidePrimaryFooterCta || showAct0KeyGate || undefined}
           disabled={startingAction || exiting || connectingClients}
           onClick={() => {
             if (isReady) {
@@ -2961,7 +3328,7 @@ export function Hi0Onboarding({
           {primaryCtaLabel}
         </button>
 
-        {isReady && setupStep === 'login' && !reconfigureMode ? (
+        {showAct0KeyGate ? null : isReady && setupStep === 'login' && !reconfigureMode ? (
           <div className="hi0-os-ob__skip-wrap">
             <button
               type="button"

@@ -33,13 +33,14 @@ export function computeNudgedWindowRect(
   viewport: ViewportSize,
   constraints: WindowBoundsConstraints,
 ): WindowRect {
-  const minLeft = 80 - rect.width;
-  const maxLeft = Math.max(0, viewport.width - 80);
-  const maxTop = Math.max(constraints.minTop, viewport.height - (constraints.bottomInset ?? 40));
+  const minLeft = 16;
+  const minTop = Math.max(48, constraints.minTop);
+  const maxLeft = Math.max(minLeft, viewport.width - 80);
+  const maxTop = Math.max(minTop, viewport.height - (constraints.bottomInset ?? 40));
   return {
     ...rect,
     x: Math.round(Math.min(Math.max(rect.x + dx, minLeft), maxLeft)),
-    y: Math.round(Math.min(Math.max(rect.y + dy, constraints.minTop), maxTop)),
+    y: Math.round(Math.min(Math.max(rect.y + dy, minTop), maxTop)),
   };
 }
 

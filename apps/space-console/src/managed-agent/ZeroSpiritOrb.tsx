@@ -1016,7 +1016,7 @@ export function ZeroSpiritOrb({
     const syncCanvasBackingSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const hostSize = rootRef.current?.clientWidth || 62;
-      const targetPx = Math.max(92, Math.min(256, Math.round(hostSize * 1.86 * dpr)));
+      const targetPx = Math.max(92, Math.min(640, Math.round(hostSize * 1.86 * dpr)));
       if (canvas.width !== targetPx || canvas.height !== targetPx) {
         canvas.width = targetPx;
         canvas.height = targetPx;

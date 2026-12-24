@@ -39,6 +39,7 @@ export interface SpaceStatusResponse {
   initialized: boolean;
   spaceDir: string;
   defaultSpaceDir: string;
+  voiceBootstrapCompletedAt?: string | null;
   linkedFolders?: LinkedHostFolder[];
   pendingFolderLinkRequests?: PendingHostFolderLinkRequest[];
 }

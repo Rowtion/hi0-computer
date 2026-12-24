@@ -359,14 +359,15 @@ export function computeWaylandDragFrame(
 ): WaylandDragFrame {
   const rawLeft = snapshot.startLeft + (clientX - snapshot.startX);
   const rawTop = snapshot.startTop + (clientY - snapshot.startY);
+  const minTop = Math.max(48, snapshot.minContentTop);
   const maxLeft =
-    snapshot.hostWidth !== null ? Math.max(0, snapshot.hostWidth - 80) : rawLeft;
+    snapshot.hostWidth !== null ? Math.max(16, snapshot.hostWidth - 80) : rawLeft;
   const maxTop =
     snapshot.hostHeight !== null
-      ? Math.max(snapshot.minContentTop, snapshot.hostHeight - 40)
+      ? Math.max(minTop, snapshot.hostHeight - 40)
       : rawTop;
-  const left = Math.min(Math.max(rawLeft, 80 - snapshot.elWidth), maxLeft);
-  const top = Math.min(Math.max(rawTop, snapshot.minContentTop), maxTop);
+  const left = Math.min(Math.max(rawLeft, 16), maxLeft);
+  const top = Math.min(Math.max(rawTop, minTop), maxTop);
   const snapZone: DragSnapZone =
     clientX <= 18
       ? 'left'

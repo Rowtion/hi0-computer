@@ -202,10 +202,13 @@ export type Hi0SettingsRouteTarget =
   | 'resources'
   | 'close';
 
+export type Hi0OrbDefaultInteraction = 'voice' | 'text';
+
 export interface Hi0SystemControlPatch {
   inspect?: boolean;
   voice?: Hi0LiveVoiceId;
   voiceModel?: 'gemini-live-duplex-1' | 'gemini-live-1';
+  orbDefaultInteraction?: Hi0OrbDefaultInteraction;
   subtitles?: LiveSubtitleStylePatch;
   theme?: 'light' | 'dark' | 'system';
   wallpaper?: string;
@@ -231,7 +234,11 @@ const WALLPAPER_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; id: string }> = [
   { pattern: /^paper-morning$|paper|morning|晨纸|清晨|纸感/i, id: 'paper-morning' },
   { pattern: /^solid-dark$|pure[-_\s]?dark|纯黑|纯暗|暗色纯色/i, id: 'solid-dark' },
   { pattern: /^solid-light$|pure[-_\s]?light|纯白|纯亮|浅色纯色/i, id: 'solid-light' },
-  { pattern: /^random$|^next$|shuffle|change|switch|随机|换一张|换壁纸|下一张|换个背景/i, id: 'random' },
+  {
+    pattern:
+      /^random$|^next$|^scenic$|^photo$|^landscape$|shuffle|change|switch|photography|风景|实景|摄影|自然风景|随机|换一张|换壁纸|下一张|换个背景/i,
+    id: 'random',
+  },
 ];
 
 const ORB_PRESET_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; preset: AgentOrbPreset }> = [
@@ -356,6 +363,19 @@ function normalizeWallpaperFilePathChoice(raw: unknown): string | undefined {
   return undefined;
 }
 
+function normalizeOrbDefaultInteractionChoice(raw: unknown): Hi0OrbDefaultInteraction | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return undefined;
+  if (/^text$|^typing$|^type$|^keyboard$|^input$|^chat$|打字|文字|文本|键盘|输入框|静音/.test(clean)) {
+    return 'text';
+  }
+  if (/^voice$|^audio$|^mic$|^speech$|^speak$|语音|说话|开麦|麦克风/.test(clean)) {
+    return 'voice';
+  }
+  return undefined;
+}
+
 function normalizeSettingsRouteChoice(raw: unknown): Hi0SettingsRouteTarget | undefined {
   if (typeof raw !== 'string') return undefined;
   const clean = raw.trim().toLowerCase();
@@ -406,6 +426,14 @@ export function normalizeHi0SystemControlPatch(
     hasField = true;
   } else if (rawModel === 'gemini-live-1' || rawModel === 'standard') {
     patch.voiceModel = 'gemini-live-1';
+    hasField = true;
+  }
+
+  const orbDefaultInteraction = normalizeOrbDefaultInteractionChoice(
+    args.orbDefaultInteraction ?? args.defaultInteraction ?? args.interactionMode,
+  );
+  if (orbDefaultInteraction) {
+    patch.orbDefaultInteraction = orbDefaultInteraction;
     hasField = true;
   }
 

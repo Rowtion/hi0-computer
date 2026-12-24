@@ -21,29 +21,54 @@ import type { SharedWallpaperState, SystemPreferences } from './routes/system-ro
 export interface PersistedLiveVoicePreferences {
   voice: Hi0LiveVoiceId;
   model: 'gemini-live-duplex-1' | 'gemini-live-1';
+  orbDefaultInteraction: 'voice' | 'text';
   subtitles: LiveSubtitleStyle;
 }
 
-const SCENIC_WALLPAPER_ROTATION = [
-  'alpine-mist',
-  'abyss-sea',
-  'amber-dusk',
-  'forest-veil',
-  'glacier-silk',
-  'paper-morning',
+const CURATED_SCENIC_PHOTOS = [
+  { id: '866', author: 'Samuel Zeller', w: 4704, h: 3136, src: '9RqA6tnT0gA' },
+  { id: '992', author: 'Elliott Engelmann', w: 4000, h: 2660, src: 'DjlKxYFJlTc' },
+  { id: '184', author: 'Tim de Groot', w: 4288, h: 2848, src: 'yNGQ830uFB4' },
+  { id: '876', author: 'Carmine De Fazio', w: 5000, h: 3338, src: '3ytjETpQMNY' },
+  { id: '450', author: 'Tanvi Malik', w: 4288, h: 2848, src: 'OeC1wIsKNpk' },
+  { id: '377', author: 'Martin Staněk', w: 4884, h: 3256, src: '8WClaa1CmZ0' },
+  { id: '525', author: 'Luca Zanon', w: 5000, h: 3333, src: 'aViOQZzikVs' },
+  { id: '724', author: 'Nelly Volkovich', w: 5000, h: 3333, src: 'ZSMgNjYrHRM' },
+  { id: '922', author: 'Patrick Hendry', w: 4452, h: 2472, src: '37ZuGYD3JOk' },
+  { id: '715', author: 'Leah Tardivel', w: 4272, h: 2848, src: 'v8-AqxWvb6A' },
+  { id: '426', author: 'Ales Krivec', w: 4272, h: 2848, src: '01ZeHnK3F_4' },
+  { id: '905', author: 'Caitlin Wynne', w: 5000, h: 3333, src: '94sVs1D3Vvw' },
+  { id: '327', author: 'Ryan Schroeder', w: 4442, h: 2961, src: 'Gg7uKdHFb_c' },
+  { id: '702', author: 'Dominik Schröder', w: 5000, h: 3333, src: '9PCmMdc4Crw' },
+  { id: '733', author: 'Dominik Schröder', w: 5000, h: 3334, src: 'FIKD9t5_5zQ' },
+  { id: '942', author: 'Carl Nenzen Loven', w: 5000, h: 3333, src: 'busqfOj6i80' },
+  { id: '964', author: 'Jon Ottosson', w: 5000, h: 3490, src: 'YD1uvthZwg4' },
+  { id: '814', author: 'Ales Krivec', w: 5000, h: 3272, src: 'duoMdMm3aY0' },
+  { id: '675', author: 'Barn Images', w: 4000, h: 2678, src: 'hBYzBU1xP6s' },
+  { id: '969', author: 'Lee Miller', w: 4360, h: 2900, src: '_rsGm7nob3w' },
 ] as const;
+
+function pickNextCuratedScenicPhoto(currentPhotoId?: string | null) {
+  const pool = CURATED_SCENIC_PHOTOS.filter((p) => p.id !== currentPhotoId);
+  const candidates = pool.length > 0 ? pool : CURATED_SCENIC_PHOTOS;
+  const idx = Math.floor(Math.random() * candidates.length);
+  return { ...candidates[idx]! };
+}
 
 export function normalizePersistedLiveVoicePreferences(
   raw: unknown,
   fallback?: {
     voice?: string;
     model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: Partial<LiveSubtitleStyle>;
   } | null,
 ): PersistedLiveVoicePreferences {
   const baseVoice = normalizeExactHi0VoiceId(fallback?.voice) ?? DEFAULT_HI0_LIVE_VOICE;
   const baseModel: 'gemini-live-duplex-1' | 'gemini-live-1' =
     fallback?.model === 'gemini-live-duplex-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
+  const baseInteraction: 'voice' | 'text' =
+    fallback?.orbDefaultInteraction === 'text' ? 'text' : 'voice';
   const baseSubtitles: LiveSubtitleStyle = fallback?.subtitles
     ? applySubtitleStylePatch(
         { ...DEFAULT_LIVE_SUBTITLE_STYLE },
@@ -55,6 +80,7 @@ export function normalizePersistedLiveVoicePreferences(
     return {
       voice: baseVoice,
       model: baseModel,
+      orbDefaultInteraction: baseInteraction,
       subtitles: baseSubtitles,
     };
   }
@@ -66,12 +92,19 @@ export function normalizePersistedLiveVoicePreferences(
       : obj.model === 'gemini-live-duplex-1'
         ? 'gemini-live-duplex-1'
         : baseModel;
+  const orbDefaultInteraction: 'voice' | 'text' =
+    obj.orbDefaultInteraction === 'text'
+      ? 'text'
+      : obj.orbDefaultInteraction === 'voice'
+        ? 'voice'
+        : baseInteraction;
   const subPatch = normalizeSubtitleStylePatch(obj.subtitles);
   const subtitles = subPatch ? applySubtitleStylePatch(baseSubtitles, subPatch) : baseSubtitles;
 
   return {
     voice,
     model,
+    orbDefaultInteraction,
     subtitles,
   };
 }
@@ -90,6 +123,7 @@ export interface Hi0SystemControlDeps {
   applyLiveVoiceBroadcast?: (payload: {
     voice: Hi0LiveVoiceId;
     model: 'gemini-live-duplex-1' | 'gemini-live-1';
+    orbDefaultInteraction: 'voice' | 'text';
     subtitles: LiveSubtitleStyle;
     source: string;
   }) => void;
@@ -124,6 +158,7 @@ export async function executeHi0SystemControl(
     patch.inspect &&
     !patch.voice &&
     !patch.voiceModel &&
+    !patch.orbDefaultInteraction &&
     !patch.subtitles &&
     !patch.theme &&
     !patch.wallpaper &&
@@ -144,6 +179,7 @@ export async function executeHi0SystemControl(
       ok: true,
       voice: prevLive.voice,
       voiceModel: prevLive.model,
+      orbDefaultInteraction: prevLive.orbDefaultInteraction,
       availableVoices: HI0_LIVE_VOICE_CATALOG.map((v) => ({
         id: v.id,
         gender: v.gender,
@@ -169,9 +205,10 @@ export async function executeHi0SystemControl(
   const changed: string[] = [];
   const applied: Record<string, unknown> = { ok: true };
 
-  // 1. Voice & Subtitles
+  // 1. Voice, Default Orb Interaction & Subtitles
   let nextVoice: Hi0LiveVoiceId = prevLive.voice;
   let nextModel: 'gemini-live-duplex-1' | 'gemini-live-1' = prevLive.model;
+  let nextOrbDefaultInteraction: 'voice' | 'text' = prevLive.orbDefaultInteraction;
   let nextSubtitles: LiveSubtitleStyle = prevLive.subtitles;
   let liveVoiceDirty = false;
 
@@ -200,6 +237,13 @@ export async function executeHi0SystemControl(
     applied.voiceModel = nextModel;
   }
 
+  if (patch.orbDefaultInteraction) {
+    nextOrbDefaultInteraction = patch.orbDefaultInteraction;
+    liveVoiceDirty = true;
+    changed.push('orbDefaultInteraction');
+    applied.orbDefaultInteraction = nextOrbDefaultInteraction;
+  }
+
   if (patch.subtitles) {
     nextSubtitles = applySubtitleStylePatch(prevLive.subtitles, patch.subtitles);
     liveVoiceDirty = true;
@@ -213,6 +257,7 @@ export async function executeHi0SystemControl(
       liveVoice: {
         voice: nextVoice,
         model: nextModel,
+        orbDefaultInteraction: nextOrbDefaultInteraction,
         subtitles: nextSubtitles,
       },
     };
@@ -233,33 +278,38 @@ export async function executeHi0SystemControl(
     applied.wallpaper = 'custom';
     applied.wallpaperUrl = customWp.url;
   } else if (patch.wallpaper) {
-    const currentPresetId =
-      nextPrefs.wallpaper?.selection.kind === 'preset' ? nextPrefs.wallpaper.selection.id : null;
-    const chosenId =
-      patch.wallpaper === 'random'
-        ? (SCENIC_WALLPAPER_ROTATION.find((id) => id !== currentPresetId) ??
-          SCENIC_WALLPAPER_ROTATION[
-            (SCENIC_WALLPAPER_ROTATION.indexOf(
-              (currentPresetId as (typeof SCENIC_WALLPAPER_ROTATION)[number]) ?? 'alpine-mist',
-            ) +
-              1) %
-              SCENIC_WALLPAPER_ROTATION.length
-          ] ??
-          'alpine-mist')
-        : patch.wallpaper;
-
-    nextWallpaperState = {
-      selection: { kind: 'preset', id: chosenId },
-      activePhoto: null,
-      fallbackPresetId: chosenId,
-      updatedAt: Date.now(),
-    };
-    nextPrefs = {
-      ...nextPrefs,
-      wallpaper: nextWallpaperState,
-    };
-    changed.push('wallpaper');
-    applied.wallpaper = chosenId;
+    if (patch.wallpaper === 'random') {
+      const currentPhotoId = nextPrefs.wallpaper?.activePhoto?.id ?? null;
+      const pickedPhoto = pickNextCuratedScenicPhoto(currentPhotoId);
+      nextWallpaperState = {
+        selection: { kind: 'random' },
+        activePhoto: pickedPhoto,
+        fallbackPresetId: 'alpine-mist',
+        updatedAt: Date.now(),
+      };
+      nextPrefs = {
+        ...nextPrefs,
+        wallpaper: nextWallpaperState,
+      };
+      changed.push('wallpaper');
+      applied.wallpaper = 'random';
+      applied.photoId = pickedPhoto.id;
+      applied.photographer = pickedPhoto.author;
+    } else {
+      const chosenId = patch.wallpaper;
+      nextWallpaperState = {
+        selection: { kind: 'preset', id: chosenId },
+        activePhoto: null,
+        fallbackPresetId: chosenId,
+        updatedAt: Date.now(),
+      };
+      nextPrefs = {
+        ...nextPrefs,
+        wallpaper: nextWallpaperState,
+      };
+      changed.push('wallpaper');
+      applied.wallpaper = chosenId;
+    }
   }
 
   // 3. Language
@@ -329,6 +379,7 @@ export async function executeHi0SystemControl(
     deps.applyLiveVoiceBroadcast?.({
       voice: nextVoice,
       model: nextModel,
+      orbDefaultInteraction: nextOrbDefaultInteraction,
       subtitles: nextSubtitles,
       source,
     });
@@ -404,6 +455,12 @@ export function createHi0SystemSettingsTool(
           type: 'string',
           description:
             'Spoken voice persona ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir", or "next", "female", "male", "warm", "calm", "bright").',
+        },
+        orbDefaultInteraction: {
+          type: 'string',
+          enum: ['voice', 'text'],
+          description:
+            'Default action when clicking the Spirit Orb on the desktop: "voice" (start live duplex voice) or "text" (open the typing/file-drop composer without enabling mic).',
         },
         subtitleAction: {
           type: 'string',

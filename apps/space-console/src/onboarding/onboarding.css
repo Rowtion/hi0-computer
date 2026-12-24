@@ -2514,6 +2514,220 @@
   margin-top: 4px;
 }
 
+/* ── Act 0 Gemini Key Gate & Direct Voice Wake Controls ── */
+.hi0-os-ob__key-gate-card {
+  padding: 20px;
+}
+
+.hi0-os-ob__key-form,
+.hi0-os-ob__wake-ready {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hi0-os-ob__field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hi0-os-ob__field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hi0-os-ob__field-label {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__key-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--ob-ink-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+  transition: color 130ms ease;
+}
+
+.hi0-os-ob__key-link:hover {
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__key-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.hi0-os-ob__key-row .arc-ui {
+  width: 100%;
+}
+
+.hi0-os-ob__key-input--hero {
+  width: 100%;
+  height: 44px;
+  padding: 0 42px 0 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--ob-card-border);
+  background: var(--hi0-control);
+  color: var(--ob-ink-strong);
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 150ms ease;
+}
+
+.hi0-os-ob__key-input--hero:focus {
+  border-color: var(--hi0-accent);
+}
+
+.hi0-os-ob__key-eye {
+  position: absolute;
+  right: 8px;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ob-ink-muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.hi0-os-ob__key-eye:hover {
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__key-submit,
+.hi0-os-ob__wake-primary {
+  width: 100%;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.hi0-os-ob__wake-verified-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hi0-os-ob__wake-verified-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 540;
+  color: var(--ob-done-ink, var(--hi0-success));
+}
+
+.hi0-os-ob__wake-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hi0-os-ob__wake-silent {
+  border: 0;
+  background: transparent;
+  padding: 6px 10px;
+  color: var(--ob-ink-muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 480;
+  cursor: pointer;
+  text-align: center;
+  transition: color 130ms ease;
+}
+
+.hi0-os-ob__wake-silent:hover {
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__byo-entry--clean {
+  color: var(--ob-ink-muted);
+  box-shadow: none;
+  text-shadow: none;
+}
+
+.hi0-os-ob__guide-card {
+  padding-bottom: 18px;
+}
+
+.hi0-os-ob__guide-steps {
+  list-style: none;
+  margin: 0;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hi0-os-ob__guide-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.hi0-os-ob__guide-num {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--ob-card-border);
+  color: var(--ob-ink-strong);
+  font-size: 12px;
+  font-weight: 600;
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
+}
+
+.hi0-os-ob__guide-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ob-ink-muted);
+}
+
+.hi0-os-ob__guide-copy strong {
+  color: var(--ob-ink-strong);
+  font-weight: 560;
+}
+
+.hi0-os-ob__guide-actions {
+  padding: 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hi0-os-ob__guide-actions .hi0-os-ob__email-submit {
+  width: 100%;
+  height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hi0-os-ob *,
   .hi0-os-ob *::before,

@@ -210,6 +210,7 @@ export interface SettingsModalProps {
   vmGpu?: RuntimeGpuInfo | null;
   onAgentChanged?: () => void;
   onOpenOnboarding?: (step: OnboardingSetupStep) => void;
+  onReplayVoiceBootstrap?: () => void;
   onOpenSpaceFinder?: () => void;
   onChangeSpaceDir?: () => void;
   initialUpdateInfo?: Hi0UpdateInfo | null;
@@ -237,6 +238,7 @@ export function SettingsModal({
   egressMode = 'all',
   onAgentChanged,
   onOpenOnboarding,
+  onReplayVoiceBootstrap,
   onOpenSpaceFinder,
   onChangeSpaceDir,
   initialUpdateInfo = null,
@@ -904,6 +906,34 @@ export function SettingsModal({
                 {currentRoute === 'general/maintenance' ? (
                   <section className="hi0-macset__section" data-section="general-maintenance">
                     <div className="hi0-macset__group">
+                      {onReplayVoiceBootstrap ? (
+                        <div className="hi0-macset__row">
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title">
+                              {t('settings.general.replayVoiceAwakening')}
+                            </span>
+                            <span className="hi0-macset__row-sub">
+                              {t('settings.general.replayVoiceAwakeningDesc')}
+                            </span>
+                          </div>
+                          <div className="hi0-macset__row-right">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-action="replay-voice-awakening"
+                              onClick={() => {
+                                void hubFetch('/api/space/voice-bootstrap/reset', {
+                                  method: 'POST',
+                                }).catch(() => null);
+                                onReplayVoiceBootstrap();
+                              }}
+                            >
+                              <RotateCcw size={13} aria-hidden="true" />
+                              <span>{t('settings.general.replayVoiceAwakeningBtn')}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
                       <div className="hi0-macset__row">
                         <div className="hi0-macset__row-text">
                           <span className="hi0-macset__row-title">

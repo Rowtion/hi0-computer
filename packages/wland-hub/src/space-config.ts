@@ -45,6 +45,7 @@ export interface SpaceConfigFile {
   initialized: boolean;
   spaceDir: string;
   linkedFolders?: LinkedHostFolder[];
+  voiceBootstrapCompletedAt?: string | null;
 }
 
 export interface SpaceState {
@@ -52,6 +53,7 @@ export interface SpaceState {
   spaceDir: string;
   defaultSpaceDir: string;
   linkedFolders: LinkedHostFolder[];
+  voiceBootstrapCompletedAt?: string | null;
 }
 
 export interface ResolvedHostPathMatch {
@@ -1615,6 +1617,7 @@ export class SpaceConfigManager {
         spaceDir: currentDefault,
         defaultSpaceDir: currentDefault,
         linkedFolders: [],
+        voiceBootstrapCompletedAt: null,
       };
     }
     try {
@@ -1624,11 +1627,17 @@ export class SpaceConfigManager {
           ? resolve(expandUserPath(parsed.spaceDir))
           : currentDefault;
       const linkedFolders = normalizeStoredLinkedFolders(parsed.linkedFolders);
+      const voiceBootstrapCompletedAt =
+        typeof parsed.voiceBootstrapCompletedAt === 'string' &&
+        parsed.voiceBootstrapCompletedAt.trim()
+          ? parsed.voiceBootstrapCompletedAt.trim()
+          : null;
       return {
         initialized: Boolean(parsed.initialized),
         spaceDir,
         defaultSpaceDir: currentDefault,
         linkedFolders,
+        voiceBootstrapCompletedAt,
       };
     } catch {
       return {
@@ -1636,6 +1645,7 @@ export class SpaceConfigManager {
         spaceDir: currentDefault,
         defaultSpaceDir: currentDefault,
         linkedFolders: [],
+        voiceBootstrapCompletedAt: null,
       };
     }
   }
@@ -1663,6 +1673,9 @@ export class SpaceConfigManager {
       initialized: true,
       spaceDir: resolved,
       ...(prev.linkedFolders.length > 0 ? { linkedFolders: prev.linkedFolders } : {}),
+      ...(prev.voiceBootstrapCompletedAt !== undefined
+        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
+        : {}),
     };
     this.writeState(nextFile);
     return {
@@ -1670,7 +1683,25 @@ export class SpaceConfigManager {
       spaceDir: resolved,
       defaultSpaceDir: this.defaultSpaceDir,
       linkedFolders: prev.linkedFolders,
+      voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt ?? null,
       changed: prev.spaceDir !== resolved,
+    };
+  }
+
+  setVoiceBootstrapCompletedAt(timestamp: string | null): SpaceState {
+    const prev = this.getState();
+    const normalized =
+      typeof timestamp === 'string' && timestamp.trim() ? timestamp.trim() : null;
+    const nextFile: SpaceConfigFile = {
+      initialized: prev.initialized,
+      spaceDir: prev.spaceDir,
+      ...(prev.linkedFolders.length > 0 ? { linkedFolders: prev.linkedFolders } : {}),
+      voiceBootstrapCompletedAt: normalized,
+    };
+    this.writeState(nextFile);
+    return {
+      ...prev,
+      voiceBootstrapCompletedAt: normalized,
     };
   }
 
@@ -1748,6 +1779,9 @@ export class SpaceConfigManager {
       initialized: prev.initialized,
       spaceDir: prev.spaceDir,
       linkedFolders: nextLinked,
+      ...(prev.voiceBootstrapCompletedAt !== undefined
+        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
+        : {}),
     });
     const nextState: SpaceState = {
       ...prev,
@@ -1784,6 +1818,9 @@ export class SpaceConfigManager {
       initialized: prev.initialized,
       spaceDir: prev.spaceDir,
       ...(nextLinked.length > 0 ? { linkedFolders: nextLinked } : {}),
+      ...(prev.voiceBootstrapCompletedAt !== undefined
+        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
+        : {}),
     });
     return {
       state: { ...prev, linkedFolders: nextLinked },

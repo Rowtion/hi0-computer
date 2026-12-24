@@ -41,9 +41,14 @@ import {
   IntelligentUiActionProvider,
   type Hi0UiHostActionHandlers,
 } from './managed-agent/IntelligentUiRenderer';
-import { SpiritOrbDock, type SpiritOrbStage } from './managed-agent/SpiritOrbDock';
+import {
+  SpiritOrbDock,
+  type SpiritOrbDockHandle,
+  type SpiritOrbStage,
+} from './managed-agent/SpiritOrbDock';
 import {
   patchLiveSubtitleStyle,
+  setOrbDefaultInteraction,
   setPreferredLiveVoice,
 } from './managed-agent/live-subtitle-style';
 import {
@@ -106,6 +111,10 @@ import {
 } from './native-apps/NativeAppManager';
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
+import {
+  stripOnboardingQueryParam,
+  type VoiceBootstrapPhase,
+} from './onboarding/voice-bootstrap-state';
 import {
   fetchSpaceWithRetry,
   resolveInitialOnboardingGate,
@@ -380,6 +389,15 @@ export function App() {
     seq: number;
     reconfigure: boolean;
   }>({ step: 'login', seq: 0, reconfigure: false });
+
+  // Single-orb first-boot voice awakening state (Zero Duplicate Orb / Zero Duplicate Voice Hook)
+  const [voiceBootstrapPhase, setVoiceBootstrapPhase] = useState<VoiceBootstrapPhase>('inactive');
+  const [voiceBootstrapRuntime, setVoiceBootstrapRuntime] = useState<{
+    ready: boolean;
+    percent: number;
+  }>({ ready: false, percent: 0 });
+  const spiritOrbDockRef = useRef<SpiritOrbDockHandle | null>(null);
+  const silentBackgroundMissionRef = useRef<boolean>(false);
 
   const openOnboardingSetup = useCallback(
     (step: OnboardingSetupStep = 'login') => {
@@ -1154,6 +1172,7 @@ export function App() {
               locale?: unknown;
               voice?: unknown;
               model?: unknown;
+              orbDefaultInteraction?: unknown;
               subtitles?: unknown;
               route?: unknown;
               action?: unknown;
@@ -1185,6 +1204,9 @@ export function App() {
               }
               if (ext.model === 'gemini-live-duplex-1' || ext.model === 'gemini-live-1') {
                 writePersistedLiveVoiceModel(ext.model);
+              }
+              if (ext.orbDefaultInteraction === 'voice' || ext.orbDefaultInteraction === 'text') {
+                setOrbDefaultInteraction(ext.orbDefaultInteraction);
               }
               if (ext.subtitles && typeof ext.subtitles === 'object' && !Array.isArray(ext.subtitles)) {
                 patchLiveSubtitleStyle(ext.subtitles as Record<string, unknown>);
@@ -2861,6 +2883,122 @@ export function App() {
     [controlState, launchApp, openNativeApp],
   );
 
+  // Poll real runtime readiness while in Act 1 (`abyss`) so SpiritOrbDock can render the 1px SVG
+  // progress arc and strictly gate Act 2 dawn reveal on real `runtimeReady === true`.
+  useEffect(() => {
+    if (voiceBootstrapPhase !== 'abyss') return;
+    if (waylandReady || voiceBootstrapRuntime.ready) {
+      setVoiceBootstrapRuntime({ ready: true, percent: 100 });
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await hubFetch('/api/system/bootstrap');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          bootstrap?: { ready?: boolean; phase?: string; percent?: number };
+        } | null;
+        if (cancelled || !data?.ok || !data.bootstrap) return;
+        const isBootReady = Boolean(data.bootstrap.ready || data.bootstrap.phase === 'ready');
+        const pct = isBootReady
+          ? 100
+          : typeof data.bootstrap.percent === 'number' && Number.isFinite(data.bootstrap.percent)
+            ? data.bootstrap.percent
+            : 12;
+        setVoiceBootstrapRuntime({ ready: isBootReady, percent: pct });
+      } catch {
+        // Retry next interval
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [voiceBootstrapPhase, voiceBootstrapRuntime.ready, waylandReady]);
+
+  const handleCompleteVoiceBootstrap = useCallback(() => {
+    setVoiceBootstrapPhase('inactive');
+    try {
+      localStorage.setItem('hi0.onboarding.v1.done', 'true');
+    } catch {
+      // Ignore storage errors
+    }
+    if (typeof window !== 'undefined') {
+      const cleaned = stripOnboardingQueryParam(window.location.href);
+      if (cleaned) {
+        try {
+          window.history.replaceState(window.history.state, '', cleaned);
+        } catch {
+          // Ignore history API restrictions
+        }
+      }
+    }
+    void hubFetch('/api/space/voice-bootstrap/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ completedAt: new Date().toISOString() }),
+    }).catch(() => null);
+  }, []);
+
+  const handleStartVoiceBootstrap = useCallback(
+    (opts: { runtimeReady: boolean; silent?: boolean }) => {
+      try {
+        localStorage.setItem('hi0.onboarding.v1.done', 'true');
+      } catch {
+        // Ignore storage errors
+      }
+      const readyNow = Boolean(opts.runtimeReady || waylandReady);
+      setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
+      setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+      setOsOnboardingOpen(false);
+      setOnboardingDefaultDir(null);
+      setVoiceBootstrapPhase('abyss');
+      // Synchronously start single-orb live voice inside the originating user click stack
+      spiritOrbDockRef.current?.startBootstrapVoice({ silent: Boolean(opts.silent) });
+      void refreshMcpClients();
+      void refreshStatus();
+      void managedAgent.refreshStatus();
+    },
+    [managedAgent, refreshStatus, setOsOnboardingOpen, waylandReady],
+  );
+
+  const handleReplayVoiceBootstrap = useCallback(() => {
+    setSettingsOpen(false);
+    setActivityDrawerOpen(false);
+    setLauncherOpen(false);
+    setVoiceBootstrapRuntime({ ready: Boolean(waylandReady), percent: waylandReady ? 100 : 12 });
+    setVoiceBootstrapPhase('abyss');
+    spiritOrbDockRef.current?.startBootstrapVoice({ silent: false });
+  }, [waylandReady]);
+
+  const handleLaunchBootstrapMission = useCallback(
+    (prompt: string, label: string) => {
+      // Run the first try-me mission silently in the background without popping a raw terminal card
+      silentBackgroundMissionRef.current = true;
+      const liveActive = spiritOrbDockRef.current?.isLiveVoiceActive() ?? false;
+      if (liveActive) {
+        const sent = spiritOrbDockRef.current?.sendLiveTextTurn(prompt, {
+          muteReplyAudio: false,
+        });
+        if (!sent) {
+          void managedAgent.sendPrompt(prompt, 'prompt');
+        } else {
+          spiritOrbDockRef.current?.sendBootstrapStageCue('mission_running', label);
+        }
+      } else {
+        void managedAgent.sendPrompt(prompt, 'prompt');
+      }
+      handleCompleteVoiceBootstrap();
+    },
+    [handleCompleteVoiceBootstrap, managedAgent],
+  );
+
   const agentActive = controlState === 'AGENT_CONTROL';
   const agentWorking = agentActive;
   const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
@@ -3017,13 +3155,15 @@ export function App() {
         managedAgent.stageSession?.title?.trim() ||
         runningHierarchy?.traceTitle?.trim() ||
         t('managed.stage.thinking');
+      const runSilentlyInBackground = silentBackgroundMissionRef.current;
+      silentBackgroundMissionRef.current = false;
       setTaskWindowState({
         runId: `${sessionId}:${now}`,
         title: sessionTitle,
         startedAt: now,
         finishedAt: null,
-        visible: true,
-        minimized: false,
+        visible: !runSilentlyInBackground,
+        minimized: runSilentlyInBackground,
       });
     } else if (managedIsRunning && wasRunning) {
       const updatedTitle =
@@ -3506,7 +3646,7 @@ export function App() {
         {!embedMode ? (
           <>
             <DesktopEntryLayer
-              visible={managedStageBarVisible}
+              visible={managedStageBarVisible && voiceBootstrapPhase !== 'abyss'}
               receded={
                 browserCanvasSummary.overviewActive ||
                 activityFullscreenOpen ||
@@ -3747,6 +3887,7 @@ export function App() {
           <AgentActivityDrawer
             embedMode={embedMode}
             ambientHidden={ambientDynamicIslandHidden}
+            suppressed={voiceBootstrapPhase === 'abyss'}
             handoffActive={handoffVisible}
             fullscreenOverlayActive={activityFullscreenOpen || Boolean(quickLookPath)}
             open={activityDrawerOpen}
@@ -3868,12 +4009,33 @@ export function App() {
         }}
       />
 
+      {/* Pure black abyss veil (#05070B, zero blur, opacity-only 900ms fade) sitting ABOVE desktop & BELOW the single SpiritOrbDock */}
+      {voiceBootstrapPhase === 'abyss' || voiceBootstrapPhase === 'revealing' ? (
+        <div
+          className="hi0-abyss-veil"
+          data-revealing={voiceBootstrapPhase === 'revealing' ? 'true' : undefined}
+          style={{ '--hi0-abyss-bg': '#05070B' } as React.CSSProperties}
+          aria-hidden="true"
+        />
+      ) : null}
+
       {/* Sculptural WebGL Spirit Orb (Default bottom-center, draggable to corners, side-docked panel) */}
       <SurfaceErrorBoundary surfaceName="Spirit Orb" resetKey={managedAgent.stageSession?.id ?? null}>
       <SpiritOrbDock
-        visible={managedStageBarVisible}
-        suspendVoice={embedMode || setupModalOpen || onboardingChecking || hubOffline}
+        visible={managedStageBarVisible || voiceBootstrapPhase !== 'inactive'}
+        suspendVoice={
+          voiceBootstrapPhase !== 'inactive'
+            ? false
+            : embedMode || setupModalOpen || onboardingChecking || hubOffline
+        }
         configured={managedAgent.configured}
+        bootstrapPhase={voiceBootstrapPhase}
+        bootstrapRuntimeReady={Boolean(waylandReady || voiceBootstrapRuntime.ready)}
+        bootstrapRuntimePercent={waylandReady ? 100 : voiceBootstrapRuntime.percent}
+        onBootstrapPhaseChange={setVoiceBootstrapPhase}
+        onCompleteVoiceBootstrap={handleCompleteVoiceBootstrap}
+        onLaunchBootstrapMission={handleLaunchBootstrapMission}
+        dockHandleRef={spiritOrbDockRef}
         topBannerVisible={topBannerVisible}
         wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
         backdropOccluded={
@@ -4494,6 +4656,7 @@ export function App() {
               void managedAgent.refreshStatus();
             }}
             onOpenOnboarding={openOnboardingSetup}
+            onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
             onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
             onChangeSpaceDir={() => void handleChangeSpaceDir()}
             initialUpdateInfo={updateInfo}
@@ -4578,6 +4741,7 @@ export function App() {
               void refreshStatus();
               void managedAgent.refreshStatus();
             }}
+            onStartVoiceBootstrap={handleStartVoiceBootstrap}
             onStartVoiceSession={() => {
               try {
                 localStorage.setItem('hi0.onboarding.v1.done', 'true');

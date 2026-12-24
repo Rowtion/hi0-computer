@@ -286,6 +286,7 @@ export interface SystemPreferences {
   liveVoice?: {
     voice?: string;
     model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: {
       visible: boolean;
       fontSizePx: number;
@@ -407,6 +408,7 @@ export function createSystemRouteHandler(deps: {
   onLiveVoiceChanged?: (payload: {
     voice?: string;
     model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: {
       visible: boolean;
       fontSizePx: number;

@@ -10,8 +10,9 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
 import {
   computeFileSha256,
@@ -54,12 +55,20 @@ export interface RuntimeImageManifest {
   format?: 'oci' | 'wsl-rootfs';
   version?: string;
   url: string;
+  /** Optional relative local archive filename when loaded from a bundled offline directory. */
+  file?: string;
   mirrors?: string[];
   sizeBytes?: number;
   sha256?: string;
   compression?: 'none' | 'gzip';
   createdAt?: string;
   platforms?: Record<string, Partial<RuntimeImageManifest>>;
+}
+
+interface BundledRuntimeImageSpec {
+  archivePath: string;
+  manifest: RuntimeImageManifest;
+  isGzip: boolean;
 }
 
 export type RuntimeBackgroundUpdateStatus =
@@ -83,6 +92,8 @@ export interface RuntimeBootstrapSnapshot {
   needsReboot: boolean;
   containerCliInstalled: boolean | null;
   imagePresent: boolean | null;
+  bundledImageAvailable?: boolean;
+  sourceKind?: 'bundled' | 'remote' | 'local' | null;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
@@ -151,6 +162,10 @@ export interface RuntimeBootstrapDriver {
 export interface RuntimeBootstrapManagerOptions {
   driver: RuntimeBootstrapDriver;
   cacheDir: string;
+  /** Optional bundled offline runtime image directory (e.g. `Hi0.app/Contents/Resources/runtime/images`). */
+  bundledImageDir?: string;
+  /** Optional explicit bundled offline runtime image archive path (`.tar` or `.tar.gz`). */
+  bundledImagePath?: string;
   /** Default public Cloudflare R2 manifest URL (override via HI0_RUNTIME_MANIFEST_URL). */
   manifestUrl?: string;
   /** Optional direct archive URL (skips manifest fetch; override via HI0_RUNTIME_TARBALL_URL). */
@@ -206,6 +221,198 @@ function engineDisplayName(runtime: VmRuntimeKind): string {
 
 function sanitizeFileStem(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'hi0-runtime';
+}
+
+function readSidecarSha256(archivePath: string): string | undefined {
+  const shaFile = `${archivePath}.sha256`;
+  if (!existsSync(shaFile)) return undefined;
+  try {
+    const raw = readFileSync(shaFile, 'utf8').trim();
+    const token = raw.split(/\s+/)[0]?.trim().toLowerCase() ?? '';
+    return /^[a-f0-9]{64}$/.test(token) ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isArchiveGzip(filePath: string, compression?: string): boolean {
+  if (compression === 'gzip') return true;
+  if (compression === 'none') return false;
+  return /\.(?:tar\.gz|tgz)$/i.test(filePath);
+}
+
+function selectManifestPlatformEntry(
+  parsed: Partial<RuntimeImageManifest>,
+  targetArch: GuestArch,
+  targetFormat: 'oci' | 'wsl-rootfs',
+): Partial<RuntimeImageManifest> {
+  if (parsed?.platforms && typeof parsed.platforms === 'object') {
+    const candidates = [
+      `linux/${targetArch}:${targetFormat}`,
+      `${targetArch}:${targetFormat}`,
+      `linux/${targetArch}`,
+      targetArch,
+    ];
+    for (const key of candidates) {
+      const entry = parsed.platforms[key];
+      if (entry && typeof entry === 'object') {
+        return { ...parsed, ...entry };
+      }
+    }
+  }
+  return parsed;
+}
+
+function defaultBundledImageSearchDirs(): string[] {
+  const dirs: string[] = [];
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    // Bundled layout: runtime/packages/wland-hub/dist -> runtime/images
+    dirs.push(resolve(here, '../../../images'));
+  } catch {
+    // Ignore fileURLToPath failure
+  }
+  try {
+    // Standalone Node layout: runtime/node -> runtime/images
+    dirs.push(resolve(dirname(process.execPath), 'images'));
+  } catch {
+    // Ignore execPath failure
+  }
+  return Array.from(new Set(dirs));
+}
+
+/**
+ * Discovers a bundled offline runtime image archive shipped inside the macOS `.app` or
+ * Windows installer (`runtime/images/`), enabling zero-network first boot without external CDN storage.
+ */
+export function discoverBundledRuntimeImage(opts: {
+  image: string;
+  arch: GuestArch;
+  format: 'oci' | 'wsl-rootfs';
+  bundledImageDir?: string;
+  bundledImagePath?: string;
+  searchDefaultDirs?: boolean;
+}): BundledRuntimeImageSpec | null {
+  const trySingleArchive = (
+    archivePath: string,
+    manifestHint?: Partial<RuntimeImageManifest>,
+  ): BundledRuntimeImageSpec | null => {
+    const full = resolve(archivePath);
+    if (!existsSync(full)) return null;
+    try {
+      const st = statSync(full);
+      if (!st.isFile() || st.size <= 0) return null;
+      const isGzip = isArchiveGzip(full, manifestHint?.compression);
+      const sha256 =
+        (typeof manifestHint?.sha256 === 'string' && manifestHint.sha256.trim()) ||
+        readSidecarSha256(full);
+      const fileName = basename(full);
+      return {
+        archivePath: full,
+        isGzip,
+        manifest: {
+          image: manifestHint?.image || opts.image,
+          arch: manifestHint?.arch || opts.arch,
+          format: manifestHint?.format ?? opts.format,
+          version: manifestHint?.version,
+          url: `bundled://${fileName}`,
+          file: fileName,
+          sizeBytes: st.size,
+          ...(sha256 ? { sha256 } : {}),
+          compression: isGzip ? 'gzip' : 'none',
+          createdAt: manifestHint?.createdAt,
+        },
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  if (opts.bundledImagePath?.trim()) {
+    const explicit = resolve(opts.bundledImagePath.trim());
+    const parentDir = dirname(explicit);
+    let hint: Partial<RuntimeImageManifest> | undefined;
+    const manifestPath = join(parentDir, 'manifest.json');
+    if (existsSync(manifestPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<RuntimeImageManifest>;
+        hint = selectManifestPlatformEntry(parsed, opts.arch, opts.format);
+      } catch {
+        // Ignore malformed sidecar manifest
+      }
+    }
+    const found = trySingleArchive(explicit, hint);
+    if (found) return found;
+  }
+
+  const dirs: string[] = [];
+  if (opts.bundledImageDir?.trim()) {
+    dirs.push(resolve(opts.bundledImageDir.trim()));
+  }
+  if (opts.searchDefaultDirs !== false) {
+    dirs.push(...defaultBundledImageSearchDirs());
+  }
+
+  const safeDashStem = opts.image.replace(/[:/]+/g, '-').replace(/^-+|-+$/g, '') || 'hi0-runtime';
+  const safeUnderStem = sanitizeFileStem(opts.image);
+  const stems = Array.from(new Set([safeDashStem, safeUnderStem, 'hi0-runtime-v1', 'hi0-runtime']));
+
+  for (const dir of Array.from(new Set(dirs))) {
+    if (!dir || !existsSync(dir)) continue;
+
+    // 1. Prefer manifest.json in the bundled directory for exact version & SHA-256 verification
+    const manifestPath = join(dir, 'manifest.json');
+    if (existsSync(manifestPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<RuntimeImageManifest>;
+        const chosen = selectManifestPlatformEntry(parsed, opts.arch, opts.format);
+        const candidates: string[] = [];
+        if (typeof chosen.file === 'string' && chosen.file.trim()) {
+          candidates.push(basename(chosen.file.trim()));
+        }
+        if (typeof chosen.url === 'string' && chosen.url.trim()) {
+          try {
+            const u = new URL(chosen.url.trim());
+            const b = basename(u.pathname);
+            if (b) candidates.push(b);
+          } catch {
+            const b = basename(chosen.url.trim());
+            if (b) candidates.push(b);
+          }
+        }
+        for (const name of Array.from(new Set(candidates))) {
+          const found = trySingleArchive(join(dir, name), chosen);
+          if (found) return found;
+        }
+      } catch {
+        // Fall back to filename probing below
+      }
+    }
+
+    // 2. Fallback to conventional bundled filenames
+    const names: string[] = [];
+    for (const stem of stems) {
+      if (opts.format === 'wsl-rootfs') {
+        names.push(
+          `${stem}-${opts.arch}-rootfs.tar.gz`,
+          `${stem}-${opts.arch}-rootfs.tgz`,
+          `${stem}-${opts.arch}-rootfs.tar`,
+        );
+      } else {
+        names.push(
+          `${stem}-${opts.arch}.tar.gz`,
+          `${stem}-${opts.arch}.tgz`,
+          `${stem}-${opts.arch}.tar`,
+        );
+      }
+    }
+    for (const name of names) {
+      const found = trySingleArchive(join(dir, name));
+      if (found) return found;
+    }
+  }
+
+  return null;
 }
 
 function formatErrorMessage(err: unknown): string {
@@ -326,6 +533,9 @@ export function isRuntimeImageOutdated(
 export class RuntimeBootstrapManager {
   private readonly driver: RuntimeBootstrapDriver;
   private readonly cacheDir: string;
+  private readonly bundledImageDir?: string;
+  private readonly bundledImagePath?: string;
+  private readonly searchDefaultBundledDirs: boolean;
   private readonly defaultManifestUrl: string;
   private readonly directTarballUrl?: string;
   private readonly directTarballSha256?: string;
@@ -347,6 +557,14 @@ export class RuntimeBootstrapManager {
   constructor(options: RuntimeBootstrapManagerOptions) {
     this.driver = options.driver;
     this.cacheDir = options.cacheDir;
+    this.bundledImageDir =
+      options.bundledImageDir !== undefined
+        ? options.bundledImageDir.trim() || undefined
+        : process.env.HI0_BUNDLED_RUNTIME_IMAGE_DIR?.trim() || undefined;
+    this.bundledImagePath =
+      options.bundledImagePath !== undefined
+        ? options.bundledImagePath.trim() || undefined
+        : process.env.HI0_BUNDLED_RUNTIME_IMAGE_PATH?.trim() || undefined;
     this.defaultManifestUrl =
       options.manifestUrl?.trim() ||
       process.env.HI0_RUNTIME_MANIFEST_URL?.trim() ||
@@ -364,6 +582,10 @@ export class RuntimeBootstrapManager {
         : 30_000;
     const isNodeTestRunner =
       process.execArgv.includes('--test') || Boolean(process.env.NODE_TEST_CONTEXT);
+    this.searchDefaultBundledDirs =
+      options.bundledImageDir !== '' &&
+      options.bundledImagePath !== '' &&
+      (!isNodeTestRunner || Boolean(this.bundledImageDir || this.bundledImagePath));
     const envSkipFreshness =
       process.env.HI0_SKIP_RUNTIME_FRESHNESS_CHECK === '1' ||
       process.env.HI0_SKIP_RUNTIME_FRESHNESS_CHECK?.toLowerCase() === 'true';
@@ -398,6 +620,14 @@ export class RuntimeBootstrapManager {
       guestArch,
       runtimeImageFormat,
     );
+    const bundledSpec = discoverBundledRuntimeImage({
+      image: this.driver.image,
+      arch: guestArch,
+      format: runtimeImageFormat,
+      bundledImageDir: this.bundledImageDir,
+      bundledImagePath: this.bundledImagePath,
+      searchDefaultDirs: this.searchDefaultBundledDirs,
+    });
 
     this.state = {
       phase: 'idle',
@@ -411,12 +641,14 @@ export class RuntimeBootstrapManager {
       needsReboot: false,
       containerCliInstalled: null,
       imagePresent: null,
+      bundledImageAvailable: Boolean(bundledSpec),
+      sourceKind: bundledSpec ? 'bundled' : null,
       downloadedBytes: 0,
       totalBytes: 0,
       percent: 0,
       speedBps: 0,
       etaSec: null,
-      sourceUrl: null,
+      sourceUrl: bundledSpec ? bundledSpec.manifest.url : null,
       containerDownloadUrl: defaultEngineDownloadUrl(runtimeEngine),
       error: null,
       errorCode: null,
@@ -433,6 +665,17 @@ export class RuntimeBootstrapManager {
       stagedUpdateSha256: persistedStagedUpdate?.sha256 ?? null,
       updatedAt: Date.now(),
     };
+  }
+
+  private resolveBundledImage(): BundledRuntimeImageSpec | null {
+    return discoverBundledRuntimeImage({
+      image: this.driver.image,
+      arch: this.state.guestArch,
+      format: this.state.runtimeImageFormat,
+      bundledImageDir: this.bundledImageDir,
+      bundledImagePath: this.bundledImagePath,
+      searchDefaultDirs: this.searchDefaultBundledDirs,
+    });
   }
 
   getSnapshot(): RuntimeBootstrapSnapshot {
@@ -857,11 +1100,42 @@ export class RuntimeBootstrapManager {
         }
       }
       if (isStale()) return this.getSnapshot();
-      this.patch({ imagePresent: imageExists });
+      const bundledImage = this.resolveBundledImage();
+      this.patch({
+        imagePresent: imageExists,
+        bundledImageAvailable: Boolean(bundledImage),
+        sourceKind: bundledImage ? 'bundled' : imageExists ? 'local' : null,
+      });
 
+    let useBundledForImport = false;
     let needsImageImport = !imageExists;
     let upgradingExistingImage = false;
     let appliedStagedUpdate = false;
+
+    if (bundledImage) {
+      if (!imageExists) {
+        useBundledForImport = true;
+        needsImageImport = true;
+      } else {
+        const installedState = this.readInstalledImageState();
+        if (
+          isRuntimeImageOutdated(installedState, bundledImage.manifest, {
+            image: this.driver.image,
+            arch: this.state.guestArch,
+            format: this.state.runtimeImageFormat,
+          })
+        ) {
+          useBundledForImport = true;
+          needsImageImport = true;
+          upgradingExistingImage = true;
+        } else if (installedState) {
+          this.patch({
+            installedImageVersion: installedState.version,
+            installedImageSha256: installedState.sha256,
+          });
+        }
+      }
+    }
 
     // 3b. If local image exists and a staged update is pending in cacheDir, re-verify SHA-256 and import it
     //     with zero network requests. Corrupted or mismatched staged archives are deleted immediately and
@@ -991,7 +1265,89 @@ export class RuntimeBootstrapManager {
       }
     }
 
-    if (needsImageImport) {
+    if (needsImageImport && useBundledForImport && bundledImage) {
+      // Offline zero-download path: verify & import bundled archive shipped inside the app package.
+      const manifest = bundledImage.manifest;
+      const totalBytes = manifest.sizeBytes ?? 0;
+      this.patch({
+        sourceKind: 'bundled',
+        sourceUrl: manifest.url,
+        downloadedBytes: totalBytes,
+        totalBytes,
+        percent: 100,
+        speedBps: 0,
+        etaSec: 0,
+      });
+
+      if (manifest.sha256 && manifest.sha256.trim().length > 0) {
+        this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
+        const actualSha = (await computeFileSha256(bundledImage.archivePath)).toLowerCase();
+        const expectedSha = manifest.sha256.trim().toLowerCase();
+        if (isStale()) return this.getSnapshot();
+        if (actualSha !== expectedSha) {
+          this.patch({
+            phase: 'error',
+            downloadedBytes: 0,
+            percent: 0,
+            error: '内置运行环境镜像完整性校验失败（SHA-256 不匹配），请重新下载安装包。',
+            errorCode: 'CHECKSUM_MISMATCH',
+            canRetry: true,
+          });
+          return this.getSnapshot();
+        }
+      }
+      if (isStale()) return this.getSnapshot();
+
+      this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
+      mkdirSync(this.cacheDir, { recursive: true });
+      const stem = sanitizeFileStem(
+        `${manifest.image || this.driver.image}-${manifest.arch || this.state.guestArch}`,
+      );
+      const tarPath = join(this.cacheDir, `${stem}.bundled.tar`);
+      const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+      let importInputPath = bundledImage.archivePath;
+      let createdDecompressedTar = false;
+      try {
+        if (bundledImage.isGzip && !supportsGzipArchive) {
+          createdDecompressedTar = true;
+          await pipeline(
+            createReadStream(bundledImage.archivePath),
+            createGunzip(),
+            createWriteStream(tarPath),
+            { signal },
+          );
+          importInputPath = tarPath;
+        }
+        await this.driver.loadImageArchive(importInputPath, signal);
+        const persisted = this.writeInstalledImageState(manifest);
+        this.patch({
+          imagePresent: true,
+          installedImageVersion: persisted.version,
+          installedImageSha256: persisted.sha256,
+        });
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `导入内置隔离桌面镜像失败：${formatErrorMessage(err)}`,
+          errorCode: 'IMPORT_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      } finally {
+        if (createdDecompressedTar) {
+          try {
+            rmSync(tarPath, { force: true });
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+    } else if (needsImageImport) {
+      this.patch({ sourceKind: 'remote' });
       // 4. Resolve manifest & download runtime archive with HTTP Range resume
       let manifest: RuntimeImageManifest;
       try {
@@ -1324,7 +1680,14 @@ export class RuntimeBootstrapManager {
         errorCode: null,
         canRetry: false,
       });
-      if (imageExists && !appliedStagedUpdate && this.checkRemoteFreshness && !this.directTarballUrl) {
+      if (
+        imageExists &&
+        !useBundledForImport &&
+        !bundledImage &&
+        !appliedStagedUpdate &&
+        this.checkRemoteFreshness &&
+        !this.directTarballUrl
+      ) {
         this.startBackgroundFreshnessCheck(opts);
       }
       return this.getSnapshot();

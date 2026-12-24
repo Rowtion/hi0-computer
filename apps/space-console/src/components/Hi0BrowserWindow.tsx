@@ -2024,13 +2024,12 @@ export function Hi0BrowserWindow({
     const startY = ev.clientY;
     const origX = rect.x;
     const origY = rect.y;
-    const origWidth = rect.width;
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
 
     const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
-      const nextX = Math.max(80 - origWidth, Math.min(viewportWidth - 120, origX + (clientX - startX)));
-      const nextY = Math.max(60, Math.min(viewportHeight - 120, origY + (clientY - startY)));
+      const nextX = Math.max(16, Math.min(viewportWidth - 120, origX + (clientX - startX)));
+      const nextY = Math.max(48, Math.min(viewportHeight - 120, origY + (clientY - startY)));
       onRectChange({ ...rect, x: nextX, y: nextY });
     });
 

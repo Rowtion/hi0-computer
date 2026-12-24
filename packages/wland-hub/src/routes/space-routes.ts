@@ -417,7 +417,37 @@ export function createSpaceRouteHandler(deps: {
         spaceDir: currentSpaceState.spaceDir,
         defaultSpaceDir: currentSpaceState.defaultSpaceDir,
         linkedFolders: currentSpaceState.linkedFolders,
+        voiceBootstrapCompletedAt: currentSpaceState.voiceBootstrapCompletedAt ?? null,
         pendingFolderLinkRequests: deps.listPendingFolderLinkRequests(),
+      });
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/space/voice-bootstrap/complete') {
+      const body = await deps.readJsonBody(req).catch(() => ({}) as Record<string, unknown>);
+      const ts =
+        typeof body.completedAt === 'string' && body.completedAt.trim()
+          ? body.completedAt.trim()
+          : new Date().toISOString();
+      const next = deps.spaceConfig
+        ? deps.spaceConfig.setVoiceBootstrapCompletedAt(ts)
+        : { ...currentSpaceState, voiceBootstrapCompletedAt: ts };
+      deps.setCurrentSpaceState(next);
+      deps.sendJson(res, 200, {
+        ok: true,
+        voiceBootstrapCompletedAt: next.voiceBootstrapCompletedAt ?? ts,
+      });
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/space/voice-bootstrap/reset') {
+      const next = deps.spaceConfig
+        ? deps.spaceConfig.setVoiceBootstrapCompletedAt(null)
+        : { ...currentSpaceState, voiceBootstrapCompletedAt: null };
+      deps.setCurrentSpaceState(next);
+      deps.sendJson(res, 200, {
+        ok: true,
+        voiceBootstrapCompletedAt: null,
       });
       return true;
     }

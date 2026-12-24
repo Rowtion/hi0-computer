@@ -83,6 +83,12 @@ async function main() {
     : new RuntimeBootstrapManager({
         driver: vm,
         cacheDir: join(vm.baseDataDir, 'runtime-cache'),
+        ...(process.env.HI0_BUNDLED_RUNTIME_IMAGE_DIR
+          ? { bundledImageDir: process.env.HI0_BUNDLED_RUNTIME_IMAGE_DIR }
+          : {}),
+        ...(process.env.HI0_BUNDLED_RUNTIME_IMAGE_PATH
+          ? { bundledImagePath: process.env.HI0_BUNDLED_RUNTIME_IMAGE_PATH }
+          : {}),
       });
 
   const cftInstaller =

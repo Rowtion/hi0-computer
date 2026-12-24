@@ -326,6 +326,43 @@ if (Test-Path $PluginsSource) {
   }
 }
 
+# Embed offline WSL2 rootfs runtime image into runtime\images\ so first boot needs zero CDN download
+$GuestArch = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+$BundledImgSrcDir = if ($env:HI0_BUNDLED_RUNTIME_IMAGE_DIR) { $env:HI0_BUNDLED_RUNTIME_IMAGE_DIR } else { Join-Path $RootDir 'dist\release\runtime\v1' }
+$BundledImgFile = $env:HI0_BUNDLED_RUNTIME_IMAGE_PATH
+$BundledImgOutDir = Join-Path $RuntimeDir 'images'
+$ResolvedWinArchive = $null
+if ($BundledImgFile -and (Test-Path $BundledImgFile)) {
+  $ResolvedWinArchive = $BundledImgFile
+} elseif (Test-Path $BundledImgSrcDir) {
+  foreach ($candName in @(
+    "hi0-runtime-v1-$GuestArch-rootfs.tar.gz",
+    "hi0-runtime-v1-$GuestArch-rootfs.tar"
+  )) {
+    $candPath = Join-Path $BundledImgSrcDir $candName
+    if (Test-Path $candPath) {
+      $ResolvedWinArchive = $candPath
+      break
+    }
+  }
+}
+if ($ResolvedWinArchive) {
+  New-Item -ItemType Directory -Force -Path $BundledImgOutDir | Out-Null
+  $ArchiveLeaf = Split-Path -Leaf $ResolvedWinArchive
+  Copy-Item -Force $ResolvedWinArchive (Join-Path $BundledImgOutDir $ArchiveLeaf)
+  if (Test-Path "$ResolvedWinArchive.sha256") {
+    Copy-Item -Force "$ResolvedWinArchive.sha256" (Join-Path $BundledImgOutDir "$ArchiveLeaf.sha256")
+  }
+  $ArchiveDir = Split-Path -Parent $ResolvedWinArchive
+  $ManifestSrc = Join-Path $ArchiveDir 'manifest.json'
+  if (Test-Path $ManifestSrc) {
+    Copy-Item -Force $ManifestSrc (Join-Path $BundledImgOutDir 'manifest.json')
+  }
+  Write-Host "Bundled offline WSL2 runtime image into $BundledImgOutDir\$ArchiveLeaf"
+} elseif ($env:HI0_REQUIRE_BUNDLED_IMAGE -eq '1') {
+  throw "HI0_REQUIRE_BUNDLED_IMAGE=1 but no WSL2 rootfs archive was found in $BundledImgSrcDir. Export hi0-runtime-v1-$GuestArch-rootfs.tar.gz first."
+}
+
 # Prune any pnpm symlinks/junctions escaping runtime/ so portable ZIP & Inno Setup stay self-contained
 $PruneScript = @'
 const fs = require("fs");

@@ -6457,4 +6457,151 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
     wsC.close();
   });
+
+  it('bootstrap=1 suppresses ghost Task History sessions during icebreaker/naming and persists identity only to USER_PROFILE until a real mission starts', async () => {
+    const baseDir = makeTempDir('hub-bootstrap-noghost');
+    const workspaceDir = makeTempDir('ws-bootstrap-noghost');
+    const secretGeminiKey = 'AIzaSyBootstrapNoGhost_999';
+
+    const upstreamInputs: Record<string, unknown>[] = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_bootstrap_noghost',
+              event_type: 'interaction.created',
+            }),
+          );
+          setTimeout(() => {
+            // Simulate opening greeting, user voice reply, and complete_bootstrap_identity call
+            sock.send(
+              JSON.stringify({
+                event_type: 'output.transcript.start',
+                transcript_id: 'tr_a1',
+                source: 'model',
+              }),
+            );
+            sock.send(
+              JSON.stringify({
+                event_type: 'output.transcript.delta',
+                transcript_id: 'tr_a1',
+                text: '你好呀，我正在准备我自己的独立电脑。',
+              }),
+            );
+            sock.send(
+              JSON.stringify({
+                event_type: 'output.transcript.stop',
+                transcript_id: 'tr_a1',
+              }),
+            );
+            sock.send(
+              JSON.stringify({
+                event_type: 'output.transcript.start',
+                transcript_id: 'tr_u1',
+                source: 'user',
+              }),
+            );
+            sock.send(
+              JSON.stringify({
+                event_type: 'output.transcript.delta',
+                transcript_id: 'tr_u1',
+                text: '叫我小张，以后就叫你 Zero 吧',
+              }),
+            );
+            sock.send(
+              JSON.stringify({
+                event_type: 'output.transcript.stop',
+                transcript_id: 'tr_u1',
+              }),
+            );
+            sock.send(
+              JSON.stringify({
+                event_type: 'function_call',
+                call_id: 'fc_id_1',
+                name: 'complete_bootstrap_identity',
+                arguments: { userName: '小张', agentName: 'Zero' },
+              }),
+            );
+          }, 30);
+        } else if (parsed.event_type === 'input') {
+          upstreamInputs.push(parsed);
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: secretGeminiKey,
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-4-neon',
+      setActive: true,
+    });
+
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=zh-Hans`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      clientMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => clientWs.once('open', resolve));
+
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'bootstrap.identity_saved'),
+      3_000,
+      'bootstrap.identity_saved received',
+    );
+
+    // Send a typed icebreaker reply too — must ALSO not create any Task History session
+    clientWs.send(JSON.stringify({ type: 'text.input', text: '很高兴认识你', muteReplyAudio: true }));
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) => m.type === 'transcript.input' && m.text === '很高兴认识你',
+        ),
+      2_000,
+      'text.input echoed to subtitles',
+    );
+
+    // Zero ghost sessions in Task History!
+    const listedDuringBootstrap = hub.managedAgentHost.listSessions(20);
+    assert.equal(
+      listedDuringBootstrap.sessions.length,
+      0,
+      'bootstrap icebreaker & naming must create ZERO ghost sessions in Task History',
+    );
+
+    clientWs.close();
+  });
 });

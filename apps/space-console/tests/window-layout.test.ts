@@ -382,12 +382,12 @@ test('computeWaylandDragFrame clamps window bounds and resolves left, right, max
   assert.equal(mid.translateY, 60);
   assert.equal(mid.snapZone, null);
 
-  // Left edge snap + left clamping (80 - elWidth = -520)
+  // Left edge snap + left clamping (x >= 16 prevents half-clipped offscreen stage cards)
   const leftEdge = computeWaylandDragFrame(snapshot, 10, 260);
   assert.equal(leftEdge.snapZone, 'left');
-  assert.equal(leftEdge.left, -90);
+  assert.equal(leftEdge.left, 16);
   const farLeft = computeWaylandDragFrame(snapshot, -900, 260);
-  assert.equal(farLeft.left, 80 - snapshot.elWidth);
+  assert.equal(farLeft.left, 16);
   assert.equal(farLeft.snapZone, 'left');
 
   // Right edge snap + right clamping (hostWidth - 80 = 1200)

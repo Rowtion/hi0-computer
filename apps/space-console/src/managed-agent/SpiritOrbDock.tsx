@@ -16,13 +16,33 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { ChromeButton, Input } from '../ui';
+import {
+  BOOTSTRAP_TRY_MISSIONS,
+  DAWN_POST_FIRST_TURN_SILENCE_MS,
+  DAWN_REVEAL_DURATION_MS,
+  DOCKED_QUIET_PAUSE_MS,
+  shouldTriggerDawnReveal,
+  type VoiceBootstrapPhase,
+} from '../onboarding/voice-bootstrap-state';
+import { ensureScenicWallpaperLoaded, getWallpaperState, nextRandomWallpaper } from '../wallpapers';
 import { AgentAvatar } from './AgentAvatar';
 import {
   useLiveSubtitleStyle,
+  useOrbDefaultInteraction,
   type LiveSubtitleStyle,
 } from './live-subtitle-style';
 import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
@@ -546,11 +566,39 @@ const SpiritHistoryMessageItem = memo(function SpiritHistoryMessageItem({
   );
 });
 
+export interface SpiritOrbDockHandle {
+  /** Synchronously unlocks audio, prewarms mic (unless silent), and starts bootstrap live voice in the single SpiritOrbDock. */
+  startBootstrapVoice: (opts?: { silent?: boolean }) => void;
+  /** Sends a text turn over the active Live Voice session. */
+  sendLiveTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
+  /** Sends a bootstrap stage cue over the active Live Voice session. */
+  sendBootstrapStageCue: (
+    cue: 'ready' | 'quiet_pause' | 'mission_running',
+    mission?: string,
+  ) => boolean;
+  /** Reports whether the single Live Voice session is currently active. */
+  isLiveVoiceActive: () => boolean;
+}
+
 export interface SpiritOrbDockProps {
   visible: boolean;
   /** Disconnect active live voice only when the host/shell itself is offline or blocked (NOT when browsing Outputs/Settings/QuickLook). */
   suspendVoice?: boolean;
   configured: boolean;
+  /** Single-orb first-boot voice awakening phase managed by App.tsx. */
+  bootstrapPhase?: VoiceBootstrapPhase;
+  /** Whether the underlying isolated VM/container runtime is ready for desktop dawn reveal. */
+  bootstrapRuntimeReady?: boolean;
+  /** Real bootstrap progress percentage (0-100) shown on the 1px SVG ring if runtime isn't ready after turn 1. */
+  bootstrapRuntimePercent?: number;
+  /** Called when the single SpiritOrbDock transitions bootstrap phases (e.g. abyss -> revealing -> docked_missions). */
+  onBootstrapPhaseChange?: (phase: VoiceBootstrapPhase) => void;
+  /** Called when bootstrap finishes or is dismissed (persists completion & strips ?onboarding=1 while keeping live voice alive). */
+  onCompleteVoiceBootstrap?: () => void;
+  /** Called when a user clicks one of the 3 docked try-me mission capsules. */
+  onLaunchBootstrapMission?: (prompt: string, label: string) => void;
+  /** Imperative handle ref allowing Hi0Onboarding to start voice synchronously in its click handler. */
+  dockHandleRef?: React.RefObject<SpiritOrbDockHandle | null>;
   /** Whether a top banner (Needs You / Handoff / External MCP Dynamic Island) is currently occupying top-center. */
   topBannerVisible?: boolean;
   /** Wallpaper luminance tone for frameless empty-desktop subtitle legibility. */
@@ -616,6 +664,13 @@ export function SpiritOrbDock({
   visible,
   suspendVoice = false,
   configured,
+  bootstrapPhase = 'inactive',
+  bootstrapRuntimeReady = true,
+  bootstrapRuntimePercent = 100,
+  onBootstrapPhaseChange,
+  onCompleteVoiceBootstrap,
+  onLaunchBootstrapMission,
+  dockHandleRef,
   topBannerVisible = false,
   wallpaperTone,
   backdropOccluded = false,
@@ -652,9 +707,11 @@ export function SpiritOrbDock({
   onOpenAgentSettings,
   onOpenSystemSettings,
 }: SpiritOrbDockProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const reducedMotion = useReducedMotion();
   const spatialDeliverables = useSpatialDeliverables();
+  const orbDefaultInteraction = useOrbDefaultInteraction();
+  const isBootstrapActive = bootstrapPhase !== 'inactive';
   const effectiveBackdropOccluded = backdropOccluded || spatialDeliverables.length > 0;
 
   const [stage, setStageState] = useState<SpiritOrbStage>(() =>
@@ -805,12 +862,203 @@ export function SpiritOrbDock({
   });
   const storedSubtitleStyle = useLiveSubtitleStyle();
   const effectiveSubtitleStyle = controlledSubtitleStyle ?? storedSubtitleStyle;
+  const isAbyssOrRevealing = bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing';
+  const bootstrapSubtitleStyle = useMemo<LiveSubtitleStyle>(
+    () =>
+      isAbyssOrRevealing
+        ? { ...effectiveSubtitleStyle, visible: true, placement: 'top' }
+        : effectiveSubtitleStyle,
+    [effectiveSubtitleStyle, isAbyssOrRevealing],
+  );
+
+  // First-boot single-orb voice awakening progression state (zero blind 4.2s timers)
+  const [bootstrapDraft, setBootstrapDraft] = useState('');
+  const [bootstrapFirstTurnDone, setBootstrapFirstTurnDone] = useState(false);
+  const [bootstrapPostTurnSilenceElapsed, setBootstrapPostTurnSilenceElapsed] = useState(false);
+  const bootstrapHasSpokenRef = useRef(false);
+  const bootstrapDawnTriggeredRef = useRef(false);
+  const bootstrapQuietPauseSentRef = useRef(false);
+  const bootstrapCapsuleInputRef = useRef<HTMLInputElement>(null);
+
+  useImperativeHandle(
+    dockHandleRef,
+    () => ({
+      startBootstrapVoice: (opts?: { silent?: boolean }) => {
+        const silent = Boolean(opts?.silent);
+        bootstrapHasSpokenRef.current = false;
+        bootstrapDawnTriggeredRef.current = false;
+        bootstrapQuietPauseSentRef.current = false;
+        setBootstrapFirstTurnDone(false);
+        setBootstrapPostTurnSilenceElapsed(false);
+        setBootstrapDraft('');
+        setStage('orb');
+        if (!silent) {
+          liveVoice.prewarmMic();
+        }
+        void liveVoice.start(undefined, {
+          bootstrap: true,
+          locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
+          silent,
+        });
+      },
+      sendLiveTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) =>
+        liveVoice.sendTextTurn(text, opts),
+      sendBootstrapStageCue: (
+        cue: 'ready' | 'quiet_pause' | 'mission_running',
+        mission?: string,
+      ) => liveVoice.sendBootstrapStageCue(cue, mission),
+      isLiveVoiceActive: () => liveVoice.active,
+    }),
+    [liveVoice, locale, setStage],
+  );
+
+  // Reset per-run bootstrap refs whenever leaving bootstrap mode
+  useEffect(() => {
+    if (bootstrapPhase === 'inactive') {
+      bootstrapHasSpokenRef.current = false;
+      bootstrapDawnTriggeredRef.current = false;
+      bootstrapQuietPauseSentRef.current = false;
+      setBootstrapFirstTurnDone(false);
+      setBootstrapPostTurnSilenceElapsed(false);
+      setBootstrapDraft('');
+    } else if (bootstrapPhase === 'abyss') {
+      bootstrapDawnTriggeredRef.current = false;
+      bootstrapQuietPauseSentRef.current = false;
+      setStage('orb');
+    }
+  }, [bootstrapPhase, setStage]);
+
+  // Report real runtime readiness to the Live Voice backend during abyss awakening
+  useEffect(() => {
+    if (bootstrapPhase !== 'abyss' || !liveVoice.active) return;
+    liveVoice.sendBootstrapProgress(bootstrapRuntimeReady);
+  }, [bootstrapPhase, bootstrapRuntimeReady, liveVoice]);
+
+  // Detect genuine completion of the opening greeting turn:
+  // - Voice mode: speaking -> listening/idle transition
+  // - Silent mode (or finalized transcript): assistantTurnCompletedCount >= 1
+  useEffect(() => {
+    if (bootstrapPhase !== 'abyss') return;
+    if (liveVoice.status === 'speaking') {
+      bootstrapHasSpokenRef.current = true;
+      return;
+    }
+    if (
+      bootstrapHasSpokenRef.current &&
+      (liveVoice.status === 'listening' || liveVoice.status === 'idle')
+    ) {
+      setBootstrapFirstTurnDone(true);
+      return;
+    }
+    if (liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1 && liveVoice.silentMode) {
+      setBootstrapFirstTurnDone(true);
+    }
+  }, [
+    bootstrapPhase,
+    liveVoice.bootstrapSignal.assistantTurnCompletedCount,
+    liveVoice.silentMode,
+    liveVoice.status,
+  ]);
+
+  // Wait 5s of silence AFTER the opening greeting finishes before auto-unveiling if user stays quiet
+  useEffect(() => {
+    if (bootstrapPhase !== 'abyss' || !bootstrapFirstTurnDone) {
+      setBootstrapPostTurnSilenceElapsed(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setBootstrapPostTurnSilenceElapsed(true);
+    }, DAWN_POST_FIRST_TURN_SILENCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [bootstrapFirstTurnDone, bootstrapPhase]);
+
+  // Gate Act 1 (`abyss`) -> Act 2 (`revealing`) strictly on runtimeReady + firstTurnCompleted + engagement/5s silence
+  useEffect(() => {
+    if (bootstrapDawnTriggeredRef.current) return;
+    const readyForDawn = shouldTriggerDawnReveal({
+      phase: bootstrapPhase,
+      runtimeReady: bootstrapRuntimeReady,
+      firstTurnCompleted: bootstrapFirstTurnDone,
+      userInteractionCount: liveVoice.bootstrapSignal.userInteractionCount,
+      identitySaved: liveVoice.bootstrapSignal.identitySavedAt !== null,
+      dawnApplied: liveVoice.bootstrapSignal.dawnAppliedAt !== null,
+      silenceAfterFirstTurnElapsed: bootstrapPostTurnSilenceElapsed,
+    });
+    if (!readyForDawn) return;
+    bootstrapDawnTriggeredRef.current = true;
+
+    // Ensure a crisp scenic wallpaper is loaded behind the veil (avoid revealing a pure-black solid-dark backdrop)
+    if (liveVoice.bootstrapSignal.dawnAppliedAt === null) {
+      const sel = getWallpaperState().prefs.selection;
+      if (sel.kind === 'preset' && sel.id === 'solid-dark') {
+        void nextRandomWallpaper().catch(() => undefined);
+      } else {
+        void ensureScenicWallpaperLoaded().catch(() => undefined);
+      }
+    }
+
+    onBootstrapPhaseChange?.('revealing');
+  }, [
+    bootstrapFirstTurnDone,
+    bootstrapPhase,
+    bootstrapPostTurnSilenceElapsed,
+    bootstrapRuntimeReady,
+    liveVoice.bootstrapSignal.assistantTurnCompletedCount,
+    liveVoice.bootstrapSignal.dawnAppliedAt,
+    liveVoice.bootstrapSignal.identitySavedAt,
+    liveVoice.bootstrapSignal.userInteractionCount,
+    onBootstrapPhaseChange,
+  ]);
+
+  // Transition Act 2 (`revealing`) -> Act 3 (`docked_missions`) once the 900ms veil & orb-dock animation finishes
+  useEffect(() => {
+    if (bootstrapPhase !== 'revealing') return;
+    const durationMs = reducedMotion ? 140 : DAWN_REVEAL_DURATION_MS;
+    const timer = window.setTimeout(() => {
+      onBootstrapPhaseChange?.('docked_missions');
+    }, durationMs);
+    return () => window.clearTimeout(timer);
+  }, [bootstrapPhase, onBootstrapPhaseChange, reducedMotion]);
+
+  // In `docked_missions`, gently cue the agent only after 6.5s of mutual quiet
+  useEffect(() => {
+    if (bootstrapPhase !== 'docked_missions' || !liveVoice.active || bootstrapQuietPauseSentRef.current) {
+      return;
+    }
+    if (liveVoice.status === 'speaking') return;
+    const timer = window.setTimeout(() => {
+      if (bootstrapQuietPauseSentRef.current) return;
+      bootstrapQuietPauseSentRef.current = true;
+      liveVoice.sendBootstrapStageCue('quiet_pause');
+    }, DOCKED_QUIET_PAUSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [bootstrapPhase, liveVoice]);
+
+  // Escape key exits bootstrap cleanly while keeping live voice online
+  useEffect(() => {
+    if (!isBootstrapActive) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        onCompleteVoiceBootstrap?.();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isBootstrapActive, onCompleteVoiceBootstrap]);
+
+  // Focus the native bottom capsule input when entering silent abyss mode
+  useEffect(() => {
+    if (bootstrapPhase === 'abyss' && liveVoice.silentMode) {
+      requestAnimationFrame(() => bootstrapCapsuleInputRef.current?.focus());
+    }
+  }, [bootstrapPhase, liveVoice.silentMode]);
 
   useEffect(() => {
-    if (suspendVoice && liveVoice.active) {
+    if (suspendVoice && !isBootstrapActive && liveVoice.active) {
       liveVoice.stop();
     }
-  }, [liveVoice, suspendVoice]);
+  }, [isBootstrapActive, liveVoice, suspendVoice]);
 
   const lastHandledAutoStartVoiceSeqRef = useRef<number>(autoStartVoiceSeq);
   useEffect(() => {
@@ -880,12 +1128,25 @@ export function SpiritOrbDock({
       onOpenAgentSettings();
       return;
     }
+    if (!isBootstrapActive && !effectiveLiveVoiceActive && orbDefaultInteraction === 'text') {
+      setStage('capsule');
+      return;
+    }
     if (onToggleLiveVoice) {
       onToggleLiveVoice();
       return;
     }
     liveVoice.toggle();
-  }, [configured, effectiveLiveVoiceActive, liveVoice, onOpenAgentSettings, onToggleLiveVoice]);
+  }, [
+    configured,
+    effectiveLiveVoiceActive,
+    isBootstrapActive,
+    liveVoice,
+    onOpenAgentSettings,
+    onToggleLiveVoice,
+    orbDefaultInteraction,
+    setStage,
+  ]);
 
   const isRunning =
     session?.status === 'running' ||
@@ -1274,11 +1535,29 @@ export function SpiritOrbDock({
     visible,
   ]);
 
+  const deliverableOpenedTurnKeyRef = useRef<string | null>(null);
+  const currentTurnDeliverableKey = `${activeSessionKey}:${activeTurnTrack?.startedAt ?? pendingLocalSubmit?.submittedAt ?? messages.length}`;
+  useEffect(() => {
+    if (spatialDeliverables.length > 0) {
+      deliverableOpenedTurnKeyRef.current = currentTurnDeliverableKey;
+    }
+  }, [currentTurnDeliverableKey, spatialDeliverables.length]);
+
   // De-emphasized chat history: never auto-pop the heavy side chatbox panel on text turns.
   // Instead, present only the current turn's fresh answer as a weightless ephemeral reply above the Orb/Capsule
-  // (never during Live Voice, never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
+  // (never during Live Voice, never while a spatial deliverable window is visible or just opened for this turn,
+  // never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
   const ephemeralReply = useMemo(() => {
-    if (!visible || effectiveLiveVoiceActive || stage === 'panel') return null;
+    if (
+      !visible ||
+      effectiveLiveVoiceActive ||
+      stage === 'panel' ||
+      isBootstrapActive ||
+      spatialDeliverables.length > 0 ||
+      deliverableOpenedTurnKeyRef.current === currentTurnDeliverableKey
+    ) {
+      return null;
+    }
     const streamText = streaming?.text?.trim() ?? '';
     if (isRunning && streamText && canDisplayLiveTurnInWindow) {
       if (extractHi0UiCodeFromDeliverableText(streamText).foundFence) return null;
@@ -1294,6 +1573,7 @@ export function SpiritOrbDock({
 
     if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text?.trim()) {
       if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) return null;
+      if (deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)) return null;
       const key = `${activeSessionKey}:msg:${latestAssistantMsg.id}`;
       if (dismissedReplyKey === key) return null;
       return {
@@ -1308,14 +1588,17 @@ export function SpiritOrbDock({
     activeSessionKey,
     activeTurnTrack,
     canDisplayLiveTurnInWindow,
+    currentTurnDeliverableKey,
     dismissedReplyKey,
     effectiveLiveVoiceActive,
+    isBootstrapActive,
     isFreshCompletedMsg,
     isRunning,
     lastError,
     latestAssistantMsg,
     messages.length,
     pendingLocalSubmit,
+    spatialDeliverables.length,
     stage,
     streaming?.text,
     visible,
@@ -1765,9 +2048,14 @@ export function SpiritOrbDock({
     [submitWithMode],
   );
 
+  const effectiveRail = useMemo<SpiritOrbRailPosition>(
+    () => (isBootstrapActive ? { edge: 'bottom', ratio: 0.5 } : rail),
+    [isBootstrapActive, rail],
+  );
+
   const safePoint = useMemo(
-    () => resolveSafeRailPoint(rail, viewport, { topIslandVisible: topBannerVisible }),
-    [rail, topBannerVisible, viewport],
+    () => resolveSafeRailPoint(effectiveRail, viewport, { topIslandVisible: topBannerVisible }),
+    [effectiveRail, topBannerVisible, viewport],
   );
 
   // Report occupied floating rect (including resting `62×62` Spirit Orb!) so `100vw × 100vh`
@@ -2115,6 +2403,28 @@ export function SpiritOrbDock({
   const settingsSatelliteSlot: '0' | '1' =
     safePoint.horizontalAlign === 'center' || !configured ? '0' : '1';
 
+  const showBootstrapProgressRing =
+    bootstrapPhase === 'abyss' && !bootstrapRuntimeReady && bootstrapFirstTurnDone;
+  const clampedBootstrapPercent = Math.max(
+    4,
+    Math.min(99, Math.round(bootstrapRuntimePercent || 0)),
+  );
+  const ringRadius = 35;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const ringDashOffset = ringCircumference * (1 - clampedBootstrapPercent / 100);
+
+  const handleBootstrapCapsuleSubmit = (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const clean = bootstrapDraft.trim();
+    if (!clean) return;
+    setBootstrapDraft('');
+    if (liveVoice.active) {
+      liveVoice.sendTextTurn(clean, { muteReplyAudio: liveVoice.silentMode });
+    } else {
+      void onSendPrompt(clean, 'prompt');
+    }
+  };
+
   return (
     <>
       {/* Full-Viewport Live Voice Wake Shockwaves & Living Screen-Edge Presence Aura */}
@@ -2123,24 +2433,28 @@ export function SpiritOrbDock({
         status={effectiveLiveVoiceStatus}
         voiceLevel={effectiveVoiceLevel}
         originX={safePoint.x + (dragOffset?.x ?? 0)}
-        originY={safePoint.y + (dragOffset?.y ?? 0)}
+        originY={
+          bootstrapPhase === 'abyss'
+            ? Math.round(viewport.height * 0.5)
+            : safePoint.y + (dragOffset?.y ?? 0)
+        }
         anchor={safePoint.anchor}
         wakePulseSeq={voiceWakePulseSeq}
-        docTheme={docTheme}
+        docTheme={isAbyssOrRevealing ? 'dark' : docTheme}
         usePortal={useSubtitlePortal}
       />
 
       {/* Independent Frameless Skydive-Style Large Live Subtitles (voice-stylable size, color & placement) */}
       <LiveSubtitleOverlay
         active={effectiveLiveVoiceActive}
-        style={effectiveSubtitleStyle}
-        docTheme={docTheme}
-        wallpaperTone={wallpaperTone}
-        backdropOccluded={effectiveBackdropOccluded}
+        style={bootstrapSubtitleStyle}
+        docTheme={isAbyssOrRevealing ? 'dark' : docTheme}
+        wallpaperTone={isAbyssOrRevealing ? 'dark' : wallpaperTone}
+        backdropOccluded={isAbyssOrRevealing ? false : effectiveBackdropOccluded}
         userCaption={effectiveUserCaption}
         assistantCaption={effectiveAssistantCaption}
         fallbackCaption={effectiveLiveCaption}
-        topBannerVisible={topBannerVisible}
+        topBannerVisible={isAbyssOrRevealing ? false : topBannerVisible}
         orbAnchor={safePoint.anchor}
         extraBottomOffsetPx={
           showOverheadThinkingPill && effectiveLiveVoiceActive && safePoint.verticalZone === 'bottom'
@@ -2149,6 +2463,43 @@ export function SpiritOrbDock({
         }
         usePortal={useSubtitlePortal}
       />
+
+      {/* Native Bottom Capsule Input during Act 1 (`abyss`) for silent / typed replies without unmounting the Orb */}
+      {bootstrapPhase === 'abyss' ? (
+        <div className="hi0-spirit-bootstrap-capsule">
+          {showBootstrapProgressRing ? (
+            <div className="hi0-spirit-bootstrap-status" role="status" aria-live="polite">
+              {t('onboarding.voice.runtimePreparing', { percent: clampedBootstrapPercent })}
+            </div>
+          ) : null}
+          <section
+            className="hi0-spirit-shell hi0-spirit-shell--capsule"
+            data-stage="capsule"
+            data-tone="dark"
+            aria-label={t('onboarding.voice.inputPlaceholder')}
+          >
+            <form className="hi0-spirit-capsule" onSubmit={handleBootstrapCapsuleSubmit}>
+              <Input
+                ref={bootstrapCapsuleInputRef}
+                type="text"
+                label={t('onboarding.voice.inputPlaceholder')}
+                hideLabel
+                className="hi0-spirit-capsule__input"
+                value={bootstrapDraft}
+                onChange={(ev) => setBootstrapDraft(ev.target.value)}
+                onCompositionEnd={handleCompositionEnd}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Enter' && isImeConfirmKeyDown(ev)) {
+                    ev.preventDefault();
+                  }
+                }}
+                placeholder={t('onboarding.voice.inputPlaceholder')}
+                aria-label={t('onboarding.voice.inputPlaceholder')}
+              />
+            </form>
+          </section>
+        </div>
+      ) : null}
 
       {magneticSnapTargets ? (
         <div className="hi0-spirit-snap-guides" aria-hidden="true">
@@ -2171,8 +2522,9 @@ export function SpiritOrbDock({
         ref={rootRef}
         className="hi0-spirit-dock"
         data-stage={stage}
+        data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
         data-configured={configured ? 'true' : 'false'}
-        data-edge={rail.edge}
+        data-edge={effectiveRail.edge}
         data-anchor={safePoint.anchor}
         data-vzone={safePoint.verticalZone}
         data-halign={safePoint.horizontalAlign}
@@ -2503,16 +2855,56 @@ export function SpiritOrbDock({
           </div>
         ) : null}
 
+        {/* Act 3 (`docked_missions`): 3 lightweight try-me mission pills rendered ONLY after the single Orb has docked back to bottom-center */}
+        {bootstrapPhase === 'docked_missions' && stage === 'orb' ? (
+          <div
+            className="hi0-spirit-bootstrap-missions"
+            role="group"
+            aria-label={t('onboarding.voice.bubbleEarnings')}
+          >
+            {BOOTSTRAP_TRY_MISSIONS.map((mission) => {
+              const label = t(mission.labelKey);
+              const prompt = t(mission.promptKey);
+              return (
+                <ChromeButton
+                  key={mission.id}
+                  type="button"
+                  className="hi0-spirit-bootstrap-mission-pill"
+                  data-mission-id={mission.id}
+                  onClick={() => {
+                    onLaunchBootstrapMission?.(prompt, label);
+                  }}
+                >
+                  <span>{label}</span>
+                </ChromeButton>
+              );
+            })}
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-bootstrap-missions__close"
+              aria-label={t('onboarding.voice.dismissMissionsAria')}
+              title={t('onboarding.voice.dismissMissionsAria')}
+              onClick={() => onCompleteVoiceBootstrap?.()}
+            >
+              <X size={13} aria-hidden="true" />
+            </ChromeButton>
+          </div>
+        ) : null}
+
         {/* Pure Sculptural Spirit Orb <-> Minimal Text Capsule (`⌘K`) <-> Explicit Side Panel */}
+        <div
+          className="hi0-spirit-orb-stage-transform"
+          data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
+        >
         <m.section
-          layout={!reducedMotion && !dragOffset && stage !== 'orb'}
+          layout={!reducedMotion && !dragOffset && stage !== 'orb' && !isBootstrapActive}
           className={`hi0-spirit-shell hi0-spirit-shell--${stage}`}
           data-stage={stage}
-          data-tone={isLightOrb ? 'light' : 'dark'}
+          data-tone={isAbyssOrRevealing ? 'dark' : isLightOrb ? 'light' : 'dark'}
           data-busy={isRunning}
           aria-label="Hi0 Agent"
           style={
-            stage === 'orb' && dragOffset
+            stage === 'orb' && dragOffset && !isAbyssOrRevealing
               ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
               : undefined
           }
@@ -2560,6 +2952,35 @@ export function SpiritOrbDock({
                   </div>
                 ) : null}
 
+                {showBootstrapProgressRing ? (
+                  <svg
+                    className="hi0-spirit-bootstrap-ring"
+                    viewBox="0 0 76 76"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      className="hi0-spirit-bootstrap-ring__track"
+                      cx="38"
+                      cy="38"
+                      r={ringRadius}
+                      fill="none"
+                      strokeWidth="1"
+                    />
+                    <circle
+                      className="hi0-spirit-bootstrap-ring__arc"
+                      cx="38"
+                      cy="38"
+                      r={ringRadius}
+                      fill="none"
+                      strokeWidth="1"
+                      strokeLinecap="round"
+                      strokeDasharray={ringCircumference}
+                      strokeDashoffset={ringDashOffset}
+                      transform="rotate(-90 38 38)"
+                    />
+                  </svg>
+                ) : null}
+
                 <button
                   type="button"
                   className="hi0-spirit-orb-btn"
@@ -2573,10 +2994,10 @@ export function SpiritOrbDock({
                   }
                   onFocus={scheduleHoverOpen}
                   onBlur={scheduleHoverClose}
-                  onPointerDown={handleOrbPointerDown}
-                  onPointerMove={handleOrbPointerMove}
-                  onPointerUp={handleOrbPointerUp}
-                  onPointerCancel={handleOrbPointerCancel}
+                  onPointerDown={isAbyssOrRevealing ? undefined : handleOrbPointerDown}
+                  onPointerMove={isAbyssOrRevealing ? undefined : handleOrbPointerMove}
+                  onPointerUp={isAbyssOrRevealing ? undefined : handleOrbPointerUp}
+                  onPointerCancel={isAbyssOrRevealing ? undefined : handleOrbPointerCancel}
                   onClick={handleOrbClick}
                 >
                   <ZeroSpiritOrb
@@ -2591,7 +3012,7 @@ export function SpiritOrbDock({
                 </button>
 
                 {/* Hover-only micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
-                {configured && !dragOffset ? (
+                {configured && !dragOffset && !isAbyssOrRevealing ? (
                   <button
                     type="button"
                     className="hi0-spirit-orb-kbd-trigger"
@@ -2613,7 +3034,7 @@ export function SpiritOrbDock({
                   </button>
                 ) : null}
 
-                {!dragOffset ? (
+                {!dragOffset && !isAbyssOrRevealing ? (
                   <button
                     type="button"
                     className="hi0-spirit-orb-settings-trigger"
@@ -3032,6 +3453,7 @@ export function SpiritOrbDock({
             )}
           </AnimatePresence>
         </m.section>
+        </div>
       </div>
     </>
   );

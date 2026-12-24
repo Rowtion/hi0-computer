@@ -1217,6 +1217,16 @@ export async function nextRandomWallpaper(): Promise<void> {
   await rollRandom(false);
 }
 
+/**
+ * Quietly ensures a curated high-res scenic photograph is loaded behind the dark veil
+ * during first-boot awakening when wallpaper mode is `random` and only an offline fallback is shown.
+ */
+export async function ensureScenicWallpaperLoaded(): Promise<void> {
+  if (state.prefs.selection.kind !== 'random') return;
+  if (state.shown && state.shown.kind === 'photo' && !state.shown.isFallback) return;
+  await rollRandom(true);
+}
+
 export function keepCurrentPhoto(): void {
   const photo = state.shown?.photo;
   if (!photo) return;
@@ -1361,7 +1371,7 @@ export function syncServerWallpaperState(
       const seq = ++loadSeq;
       void (async () => {
         try {
-          await loadPhoto(targetPhoto, seq, { lowPriority: true });
+          await loadPhoto(targetPhoto, seq, { lowPriority: false });
         } catch {
           if (seq === loadSeq && !state.shown) {
             if (remote.fallbackPresetId) showPresetById(remote.fallbackPresetId, true);

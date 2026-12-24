@@ -159,6 +159,58 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
     find "$RUNTIME_DIR/plugins" -type f -name '*.win32.json' -delete
   fi
 
+  # Embed offline Linux sandbox image into Hi0.app/Contents/Resources/runtime/images/
+  # so first boot runs locally with zero secondary CDN downloads.
+  BUNDLED_IMG_SRC_DIR="${HI0_BUNDLED_RUNTIME_IMAGE_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
+  BUNDLED_IMG_FILE="${HI0_BUNDLED_RUNTIME_IMAGE_PATH:-}"
+  if [[ -z "$BUNDLED_IMG_FILE" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.gz" ]]; then
+    if [[ "${HI0_AUTO_EXPORT_RUNTIME_IMAGE:-0}" == "1" ]]; then
+      echo "Exporting local arm64 OCI runtime image for offline bundling..."
+      HI0_RUNTIME_ARCH=arm64 HI0_EXPORT_FORMAT=oci HI0_RELEASE_OUT_DIR="$BUNDLED_IMG_SRC_DIR" \
+        bash "$ROOT_DIR/scripts/export-runtime-image.sh"
+    fi
+  fi
+
+  BUNDLED_IMG_OUT_DIR="$RUNTIME_DIR/images"
+  if [[ -n "$BUNDLED_IMG_FILE" && -f "$BUNDLED_IMG_FILE" ]]; then
+    mkdir -p "$BUNDLED_IMG_OUT_DIR"
+    cp "$BUNDLED_IMG_FILE" "$BUNDLED_IMG_OUT_DIR/$(basename "$BUNDLED_IMG_FILE")"
+    if [[ -f "${BUNDLED_IMG_FILE}.sha256" ]]; then
+      cp "${BUNDLED_IMG_FILE}.sha256" "$BUNDLED_IMG_OUT_DIR/$(basename "$BUNDLED_IMG_FILE").sha256"
+    fi
+    if [[ -f "$(dirname "$BUNDLED_IMG_FILE")/manifest.json" ]]; then
+      cp "$(dirname "$BUNDLED_IMG_FILE")/manifest.json" "$BUNDLED_IMG_OUT_DIR/manifest.json"
+    fi
+    echo "Bundled offline runtime image into $BUNDLED_IMG_OUT_DIR/$(basename "$BUNDLED_IMG_FILE")"
+  elif [[ -d "$BUNDLED_IMG_SRC_DIR" ]]; then
+    FOUND_ARM64_ARCHIVE=""
+    for cand in \
+      "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.gz" \
+      "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar"; do
+      if [[ -f "$cand" ]]; then
+        FOUND_ARM64_ARCHIVE="$cand"
+        break
+      fi
+    done
+    if [[ -n "$FOUND_ARM64_ARCHIVE" ]]; then
+      mkdir -p "$BUNDLED_IMG_OUT_DIR"
+      cp "$FOUND_ARM64_ARCHIVE" "$BUNDLED_IMG_OUT_DIR/$(basename "$FOUND_ARM64_ARCHIVE")"
+      if [[ -f "${FOUND_ARM64_ARCHIVE}.sha256" ]]; then
+        cp "${FOUND_ARM64_ARCHIVE}.sha256" "$BUNDLED_IMG_OUT_DIR/$(basename "$FOUND_ARM64_ARCHIVE").sha256"
+      fi
+      if [[ -f "$BUNDLED_IMG_SRC_DIR/manifest.json" ]]; then
+        cp "$BUNDLED_IMG_SRC_DIR/manifest.json" "$BUNDLED_IMG_OUT_DIR/manifest.json"
+      fi
+      echo "Bundled offline runtime image into $BUNDLED_IMG_OUT_DIR/$(basename "$FOUND_ARM64_ARCHIVE")"
+    elif [[ "${HI0_REQUIRE_BUNDLED_IMAGE:-0}" == "1" ]]; then
+      echo "Error: HI0_REQUIRE_BUNDLED_IMAGE=1 but no arm64 OCI archive was found in $BUNDLED_IMG_SRC_DIR. Run 'bash scripts/export-runtime-image.sh' first." >&2
+      exit 1
+    fi
+  elif [[ "${HI0_REQUIRE_BUNDLED_IMAGE:-0}" == "1" ]]; then
+    echo "Error: HI0_REQUIRE_BUNDLED_IMAGE=1 but $BUNDLED_IMG_SRC_DIR does not exist. Run 'bash scripts/export-runtime-image.sh' first." >&2
+    exit 1
+  fi
+
   # 1. Strip any pnpm deploy symlinks escaping the app bundle (required for strict macOS codesign/notarization)
   # 2. Break any pnpm store/workspace hardlinks so subsequent repo builds or branch switches never mutate Hi0.app
   python3 - "$RUNTIME_DIR" <<'PY'

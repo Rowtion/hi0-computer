@@ -59,6 +59,8 @@ export interface AgentActivityDrawerProps {
   embedMode?: boolean;
   /** When true, keeps the top area clean during normal idle & built-in Agent runs; surfaces only on Needs You / Blocked / Paused / Locked / Toast / Open. */
   ambientHidden?: boolean;
+  /** Hard-suppresses the top Dynamic Island (e.g. during Act 1 first-boot abyss awakening). */
+  suppressed?: boolean;
   handoffActive?: boolean;
   /** When true, a fullscreen workspace panel (Activity / Outputs / Quick Look) is open beneath the island. */
   fullscreenOverlayActive?: boolean;
@@ -215,6 +217,7 @@ function AgentPillIcon({
 export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   embedMode = false,
   ambientHidden = false,
+  suppressed = false,
   handoffActive = false,
   fullscreenOverlayActive = false,
   open,
@@ -763,7 +766,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     toastCount: 0,
   });
 
-  if (!shouldRenderIsland) {
+  if (suppressed || !shouldRenderIsland) {
     return null;
   }
 

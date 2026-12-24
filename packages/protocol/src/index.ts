@@ -318,6 +318,7 @@ export type HubServerEvent =
       seq: number;
       voice?: string;
       model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+      orbDefaultInteraction?: 'voice' | 'text';
       subtitles?: {
         visible: boolean;
         fontSizePx: number;

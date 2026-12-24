@@ -263,3 +263,56 @@ export function usePreferredLiveVoice(): Hi0ClientVoiceId {
     getPreferredLiveVoice,
   );
 }
+
+type OrbDefaultInteractionMode = 'voice' | 'text';
+const ORB_DEFAULT_INTERACTION_STORAGE_KEY = 'hi0.orb.defaultInteraction.v1';
+
+function readStoredOrbDefaultInteraction(): OrbDefaultInteractionMode {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(ORB_DEFAULT_INTERACTION_STORAGE_KEY)?.trim().toLowerCase();
+      if (raw === 'text') return 'text';
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'voice';
+}
+
+let currentOrbDefaultInteraction: OrbDefaultInteractionMode = readStoredOrbDefaultInteraction();
+const orbInteractionListeners = new Set<() => void>();
+
+function getOrbDefaultInteraction(): OrbDefaultInteractionMode {
+  return currentOrbDefaultInteraction;
+}
+
+export function setOrbDefaultInteraction(raw: unknown): OrbDefaultInteractionMode {
+  const next: OrbDefaultInteractionMode =
+    typeof raw === 'string' && raw.trim().toLowerCase() === 'text' ? 'text' : 'voice';
+  if (next === currentOrbDefaultInteraction) return currentOrbDefaultInteraction;
+  currentOrbDefaultInteraction = next;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ORB_DEFAULT_INTERACTION_STORAGE_KEY, next);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  for (const fn of orbInteractionListeners) fn();
+  return currentOrbDefaultInteraction;
+}
+
+function subscribeOrbDefaultInteraction(listener: () => void): () => void {
+  orbInteractionListeners.add(listener);
+  return () => {
+    orbInteractionListeners.delete(listener);
+  };
+}
+
+export function useOrbDefaultInteraction(): OrbDefaultInteractionMode {
+  return useSyncExternalStore(
+    subscribeOrbDefaultInteraction,
+    getOrbDefaultInteraction,
+    getOrbDefaultInteraction,
+  );
+}
