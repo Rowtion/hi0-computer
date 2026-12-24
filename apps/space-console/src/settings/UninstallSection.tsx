@@ -1,5 +1,5 @@
 import { AlertTriangle, Loader2, RotateCw, Trash2 } from 'lucide-react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   TechnicalDetailsDisclosure,
@@ -261,7 +261,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
 
       <AnimatePresence initial={false}>
         {open ? (
-          <motion.div
+          <m.div
             key="inline-uninstall-confirm"
             className="hi0-macset__inline-confirm-wrap"
             role="alertdialog"
@@ -470,7 +470,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                 </Button>
               </div>
             </div>
-          </motion.div>
+          </m.div>
         ) : null}
       </AnimatePresence>
     </>
