@@ -242,9 +242,10 @@ $uninstProc = Start-Process -FilePath $UninstallExe -ArgumentList '/VERYSILENT',
 if ($uninstProc.ExitCode -ne 0) {
   throw "Inno Setup silent uninstall failed with exit code $($uninstProc.ExitCode)"
 }
+$LocalAppDataHi0 = Join-Path $env:LOCALAPPDATA 'Hi0'
 # Inno Setup uninstaller stages a temporary copy to remove unins000.exe cleanly; wait briefly for files to clear
 for ($i = 0; $i -lt 25; $i++) {
-  if (-not (Test-Path $Hi0Exe) -and -not (Test-Path $RegKey) -and -not (Test-Path $InstallDirRegKey)) {
+  if (-not (Test-Path $Hi0Exe) -and -not (Test-Path $RegKey) -and -not (Test-Path $InstallDirRegKey) -and -not (Test-Path $LocalAppDataHi0)) {
     break
   }
   Start-Sleep -Milliseconds 300
@@ -268,5 +269,8 @@ $ProgramDataHi0 = Join-Path $env:ProgramData 'Hi0'
 if (Test-Path $ProgramDataHi0) {
   throw "ProgramData Hi0 directory still exists after uninstall: $ProgramDataHi0"
 }
-Write-Host '  OK: Cleanly uninstalled files, ProgramData, and registry metadata'
+if (Test-Path $LocalAppDataHi0) {
+  throw "LocalAppData Hi0 directory still exists after uninstall: $LocalAppDataHi0"
+}
+Write-Host '  OK: Cleanly uninstalled files, LocalAppData, ProgramData, and registry metadata'
 Write-Host 'ALL WINDOWS E2E SMOKE CHECKS PASSED!'
