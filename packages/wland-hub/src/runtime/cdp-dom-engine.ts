@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DOM_SECRET_FIELD_CHECK_HELPER } from '../ui-commitment-guard.js';
 
 const DOM_DEEP_TRAVERSAL_SNIPPET = `
@@ -105,14 +106,16 @@ const DOM_DEEP_TRAVERSAL_SNIPPET = `
     }
     return last;
   };
-  const deepQueryAllWithOffsets = (rootDoc, selector, maxScanned = 6000) => {
+  const deepQueryAllWithScopes = (rootDoc, selector, maxScanned = 6000) => {
     const out = [];
+    const scopes = [];
     const seenEls = new Set();
     const seenRoots = new Set();
     let scanned = 0;
     const visit = (root, ox, oy, depth) => {
       if (!root || depth > MAX_TRAVERSE_DEPTH || seenRoots.has(root) || scanned >= maxScanned) return;
       seenRoots.add(root);
+      scopes.push({ root, offsetX: ox, offsetY: oy });
       try {
         const matched = root.querySelectorAll(selector);
         for (const el of matched) {
@@ -150,8 +153,10 @@ const DOM_DEEP_TRAVERSAL_SNIPPET = `
       }
     };
     visit(rootDoc, 0, 0, 0);
-    return out;
+    return { entries: out, scopes };
   };
+  const deepQueryAllWithOffsets = (rootDoc, selector, maxScanned = 6000) =>
+    deepQueryAllWithScopes(rootDoc, selector, maxScanned).entries;
 `;
 
 const DOM_IDENTITY_HELPERS_SNIPPET = `
@@ -240,25 +245,36 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
   };
 `;
 
-export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
+export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSample = true) => {
   const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
   const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
-  const entries = deepQueryAllWithOffsets(document, selector);
+  const { entries, scopes } = deepQueryAllWithScopes(document, selector);
   if (queryNeedle) {
+    const queryTokens = queryNeedle.split(/\\s+/).filter(Boolean);
     const seenEls = new Set(entries.map((entry) => entry.el));
     let extraMatches = 0;
-    for (const candidateEntry of deepQueryAllWithOffsets(document, 'p,span,div,li,td,th,label,h4,h5,h6')) {
+    for (const scope of scopes) {
       if (extraMatches >= 12) break;
-      const candidate = candidateEntry.el;
-      if (seenEls.has(candidate) || candidate.children.length > 2) continue;
-      const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (!txt || txt.length > 180) continue;
-      if (txt.toLowerCase().includes(queryNeedle)) {
-        entries.push(candidateEntry);
-        seenEls.add(candidate);
-        extraMatches += 1;
+      let candidates = [];
+      try {
+        candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
+      } catch {
+        continue;
+      }
+      for (const candidate of candidates) {
+        if (extraMatches >= 12) break;
+        if (seenEls.has(candidate) || candidate.children.length > 2) continue;
+        const rawText = String(candidate.textContent || '').toLowerCase();
+        if (!rawText || !queryTokens.every((tok) => rawText.includes(tok))) continue;
+        const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!txt || txt.length > 180) continue;
+        if (txt.toLowerCase().includes(queryNeedle)) {
+          entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
+          seenEls.add(candidate);
+          extraMatches += 1;
+        }
       }
     }
   }
@@ -490,9 +506,13 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
       return '';
     }
   };
-  const rawBodyText = collectRedactedBodyText(document.body || document.documentElement);
-  const textSample = rawBodyText.trim().slice(0, 4000);
-  if (nodes.length === 0 && textSample) {
+  const wantTextSample = includeTextSample !== false;
+  const rawBodyText =
+    wantTextSample || nodes.length === 0
+      ? collectRedactedBodyText(document.body || document.documentElement)
+      : '';
+  const bodyTextSample = rawBodyText.trim().slice(0, 4000);
+  if (nodes.length === 0 && bodyTextSample) {
     const contentEl = document.querySelector('pre, main, article') || document.body || document.documentElement;
     if (contentEl) {
       const r = contentEl.getBoundingClientRect();
@@ -501,7 +521,7 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
         tag: contentEl.tagName ? contentEl.tagName.toLowerCase() : 'body',
         role: 'document',
         name: document.title || location.pathname || 'document',
-        text: textSample.slice(0, 400),
+        text: bodyTextSample.slice(0, 400),
         inViewport: true,
         x: Math.max(0, Math.round(r.left + Math.min(r.width, vw) / 2)),
         y: Math.max(0, Math.round(r.top + Math.min(r.height, vh) / 2)),
@@ -514,11 +534,18 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
   return {
     url: location.href,
     title: document.title || '',
-    textSample,
+    ...(wantTextSample ? { textSample: bodyTextSample } : {}),
     viewport: { width: vw, height: vh },
     nodes,
   };
 }`;
+
+export function buildObserveHelperKey(expression: string): string {
+  const shortHash = createHash('sha256').update(expression).digest('hex').slice(0, 12);
+  return `__hi0Observe_${shortHash}`;
+}
+
+export const OBSERVE_HELPER_KEY = buildObserveHelperKey(OBSERVE_EXPRESSION);
 
 export const SCROLL_REF_INTO_VIEW_EXPRESSION = `async (snapId, nodeId, expectedRole, expectedName) => {
   const el = window.__hi0Refs && window.__hi0Refs[snapId] && window.__hi0Refs[snapId][nodeId];
@@ -863,92 +890,237 @@ export function validateWaitSelector(raw: string): { ok: true } | { ok: false; r
 
 export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains, maxMs) => new Promise((resolve) => {
   const budget = Math.max(40, Math.min(4000, Number(maxMs) || 1000));
+  const THROTTLE_MS = 25;
   let done = false;
   let observer = null;
   let pollTimer = null;
   let deadlineTimer = null;
-  const deepHasSelector = (root, sel, depth = 0, seen = new Set()) => {
-    if (!root || depth > 8 || seen.has(root)) return false;
-    seen.add(root);
-    if (root.querySelector(sel)) return true;
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot && deepHasSelector(el.shadowRoot, sel, depth + 1, seen)) return true;
-      const t = el.tagName ? el.tagName.toUpperCase() : '';
-      if (t === 'IFRAME' || t === 'FRAME') {
-        try {
-          if (el.contentDocument && deepHasSelector(el.contentDocument, sel, depth + 1, seen)) return true;
-        } catch {}
+  let throttleTimer = null;
+  let rafId = null;
+  let listenersAttached = false;
+  let selectorValidated = !selector;
+  let dirty = false;
+  let rootsDirty = true;
+  let hasNestedContainers = false;
+  let nestedRoots = [];
+  let lastCheckAt = 0;
+  let lastUrl = '';
+
+  const collectNestedRoots = () => {
+    const roots = [];
+    const seen = new Set();
+    let foundContainer = false;
+    const walk = (root, depth) => {
+      if (!root || depth > 8 || seen.has(root)) return;
+      seen.add(root);
+      if (depth > 0) roots.push(root);
+      if (depth >= 8) return;
+      let nodes;
+      try {
+        nodes = root.querySelectorAll('*');
+      } catch {
+        return;
       }
+      for (const el of nodes) {
+        if (el.shadowRoot) {
+          foundContainer = true;
+          walk(el.shadowRoot, depth + 1);
+        }
+        const t = el.tagName ? el.tagName.toUpperCase() : '';
+        if (t === 'IFRAME' || t === 'FRAME') {
+          foundContainer = true;
+          try {
+            if (el.contentDocument) walk(el.contentDocument, depth + 1);
+          } catch {}
+        }
+      }
+    };
+    walk(document, 0);
+    nestedRoots = roots;
+    hasNestedContainers = foundContainer;
+    rootsDirty = false;
+    return nestedRoots;
+  };
+
+  const getNestedRoots = () => (rootsDirty ? collectNestedRoots() : nestedRoots);
+
+  const deepHasSelector = (sel) => {
+    if (document.querySelector(sel)) return true;
+    for (const root of getNestedRoots()) {
+      try {
+        if (root.querySelector(sel)) return true;
+      } catch {}
     }
     return false;
   };
-  const deepHasText = (root, needle, depth = 0, seen = new Set()) => {
-    if (!root || depth > 8 || seen.has(root)) return false;
-    seen.add(root);
-    const txt = (root.body ? root.body.innerText : root.textContent) || '';
-    if (txt.includes(needle)) return true;
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot && deepHasText(el.shadowRoot, needle, depth + 1, seen)) return true;
-      const t = el.tagName ? el.tagName.toUpperCase() : '';
-      if (t === 'IFRAME' || t === 'FRAME') {
-        try {
-          if (el.contentDocument && deepHasText(el.contentDocument, needle, depth + 1, seen)) return true;
-        } catch {}
-      }
+
+  const readRootText = (root) => {
+    try {
+      return (root.body ? root.body.innerText : root.textContent) || '';
+    } catch {
+      return '';
+    }
+  };
+
+  const deepHasText = (needle) => {
+    if (readRootText(document).includes(needle)) return true;
+    for (const root of getNestedRoots()) {
+      if (readRootText(root).includes(needle)) return true;
     }
     return false;
   };
+
+  const clearScheduled = () => {
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+    if (throttleTimer !== null) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+    }
+  };
+
   const check = () => {
+    lastCheckAt = Date.now();
+    dirty = false;
     const url = location.href || '';
+    lastUrl = url;
     const title = document.title || '';
     const urlOk = !urlContains || url.includes(urlContains);
+    if (!urlOk) {
+      if (selector && !selectorValidated) {
+        try {
+          document.querySelector(selector);
+          selectorValidated = true;
+        } catch (err) {
+          return { matched: false, invalidSelector: true, error: String((err && err.message) || err), url, title };
+        }
+      }
+      return null;
+    }
     let hasSelector = true;
     if (selector) {
       try {
-        hasSelector = deepHasSelector(document, selector);
+        hasSelector = deepHasSelector(selector);
+        selectorValidated = true;
       } catch (err) {
         return { matched: false, invalidSelector: true, error: String((err && err.message) || err), url, title };
       }
+      if (!hasSelector) return null;
     }
-    const textOk = !needleText || deepHasText(document, needleText);
-    if (urlOk && hasSelector && textOk) {
-      return { matched: true, url, title, hasSelector };
+    if (needleText && !deepHasText(needleText)) {
+      return null;
     }
-    return null;
+    return { matched: true, url, title, hasSelector };
   };
+
   const finish = (hit) => {
     if (done) return;
     done = true;
-    if (observer) { try { observer.disconnect(); } catch {} }
-    if (pollTimer !== null) clearInterval(pollTimer);
-    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
-    window.removeEventListener('popstate', onChange);
-    window.removeEventListener('hashchange', onChange);
+    clearScheduled();
+    if (observer) {
+      try { observer.disconnect(); } catch {}
+      observer = null;
+    }
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (deadlineTimer !== null) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = null;
+    }
+    if (listenersAttached) {
+      window.removeEventListener('popstate', onUrlChange);
+      window.removeEventListener('hashchange', onUrlChange);
+      listenersAttached = false;
+    }
     resolve(hit || { matched: false, url: location.href || '', title: document.title || '' });
   };
-  const onChange = () => {
+
+  const runCheck = () => {
+    clearScheduled();
+    if (done) return;
     const hit = check();
     if (hit) finish(hit);
   };
+
+  const scheduleCheck = () => {
+    if (done || rafId !== null || throttleTimer !== null) return;
+    const elapsed = Date.now() - lastCheckAt;
+    if (elapsed >= THROTTLE_MS) {
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(runCheck);
+      }
+      throttleTimer = setTimeout(runCheck, THROTTLE_MS);
+    } else {
+      throttleTimer = setTimeout(runCheck, THROTTLE_MS - elapsed);
+    }
+  };
+
+  const onMutations = (records) => {
+    dirty = true;
+    if (Array.isArray(records)) {
+      for (let i = 0; i < records.length; i += 1) {
+        if (records[i] && records[i].type === 'childList') {
+          rootsDirty = true;
+          break;
+        }
+      }
+    } else {
+      rootsDirty = true;
+    }
+    scheduleCheck();
+  };
+
+  const onUrlChange = () => {
+    runCheck();
+  };
+
+  const onPoll = () => {
+    if (done) return;
+    if (hasNestedContainers || !observer) {
+      rootsDirty = true;
+      runCheck();
+      return;
+    }
+    if (urlContains) {
+      const currentUrl = location.href || '';
+      if (currentUrl !== lastUrl && currentUrl.includes(urlContains)) {
+        runCheck();
+        return;
+      }
+    }
+    if (dirty && rafId === null && throttleTimer === null) {
+      runCheck();
+    }
+  };
+
   const immediate = check();
   if (immediate) {
     finish(immediate);
     return;
   }
-  window.addEventListener('popstate', onChange);
-  window.addEventListener('hashchange', onChange);
+
+  window.addEventListener('popstate', onUrlChange);
+  window.addEventListener('hashchange', onUrlChange);
+  listenersAttached = true;
   try {
     const root = document.documentElement || document.body;
     if (root && typeof MutationObserver === 'function') {
-      observer = new MutationObserver(onChange);
+      observer = new MutationObserver(onMutations);
       observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
     }
   } catch {}
-  // Also poll lightly so mutations inside open Shadow DOM or same-origin iframes wake promptly.
+  // Poll lightly so mutations inside open Shadow DOM, same-origin iframes, or pushState URLs wake promptly.
   if (urlContains || selector || needleText) {
-    pollTimer = setInterval(onChange, 60);
+    pollTimer = setInterval(onPoll, 60);
   }
-  deadlineTimer = setTimeout(() => finish(check()), budget);
+  deadlineTimer = setTimeout(() => {
+    if (hasNestedContainers) rootsDirty = true;
+    finish(check());
+  }, budget);
 })`;
 
 export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {

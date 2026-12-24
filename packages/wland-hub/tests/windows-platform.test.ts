@@ -1207,7 +1207,8 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     const shaV110 = createHash('sha256').update(payloadV110).digest('hex');
 
     // Case 1: Legacy 0.2.2 user (hasImage=true, NO runtime-image-state.json) + remote 1.1.0 published
-    //         -> automatically downloads, re-imports, persists state marker, and calls driver.reset()
+    //         -> Boot 1 boots local image immediately via ensureRunning() and stages verified 1.1.0 in background
+    //         -> Boot 2 imports staged 1.1.0 with zero network requests, persists state marker, and calls driver.reset()
     let loadCalls = 0;
     let resetCalls = 0;
     let ensureCalls = 0;
@@ -1263,11 +1264,35 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     });
     const snap1 = await mgr1.start();
     assert.equal(snap1.phase, 'ready');
+    assert.equal(loadCalls, 0);
+    assert.equal(resetCalls, 0);
+    assert.equal(ensureCalls, 1);
+
+    await mgr1.waitForBackgroundUpdate();
+    assert.equal(mgr1.getSnapshot().backgroundUpdateStatus, 'staged');
+    assert.equal(mgr1.getSnapshot().stagedUpdateReady, true);
+    assert.equal(mgr1.getSnapshot().stagedUpdateVersion, '1.1.0');
+    assert.equal(mgr1.getSnapshot().stagedUpdateSha256, shaV110);
+
+    // Next cold boot applies the verified staged 1.1.0 update with zero network requests
+    let boot2NetworkCalls = 0;
+    const mgr1NextBoot = new RuntimeBootstrapManager({
+      driver: upgradeDriver,
+      cacheDir: cache1,
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async () => {
+        boot2NetworkCalls += 1;
+        throw new Error('should not fetch network during staged update import');
+      },
+    });
+    const snap1Next = await mgr1NextBoot.start();
+    assert.equal(snap1Next.phase, 'ready');
+    assert.equal(boot2NetworkCalls, 0);
     assert.equal(loadCalls, 1);
     assert.equal(resetCalls, 1);
-    assert.equal(ensureCalls, 0);
-    assert.equal(snap1.installedImageVersion, '1.1.0');
-    assert.equal(snap1.installedImageSha256, shaV110);
+    assert.equal(ensureCalls, 1);
+    assert.equal(snap1Next.installedImageVersion, '1.1.0');
+    assert.equal(snap1Next.installedImageSha256, shaV110);
     assert.equal(existsSync(join(cache1, RUNTIME_IMAGE_STATE_FILENAME)), true);
 
     // Case 2: Subsequent launch with matching marker skips download and calls ensureRunning()
@@ -1279,8 +1304,10 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     });
     const snap2 = await mgr2.start();
     assert.equal(snap2.phase, 'ready');
+    await mgr2.waitForBackgroundUpdate();
     assert.equal(loadCalls, 1, 'should not re-download when version & sha256 match');
-    assert.equal(ensureCalls, 1);
+    assert.equal(ensureCalls, 2);
+    assert.equal(mgr2.getSnapshot().backgroundUpdateStatus, 'up_to_date');
 
     // Case 3: Offline mode (manifest fetch throws) still boots existing local image cleanly
     const cacheOffline = join(dir, 'cache-offline');

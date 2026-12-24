@@ -1,6 +1,3 @@
-import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { Worker } from 'node:worker_threads';
 import { deflateSync, inflateSync } from 'node:zlib';
 import {
   cropRgbaImage,
@@ -8,6 +5,7 @@ import {
   type CropRegion,
   type RgbaBufferImage,
 } from './image-codec.js';
+import { copyToTransferableBuffer, createSingletonWorkerPool } from './singleton-worker-pool.js';
 
 export const REDACTED_VALUE = '[redacted]';
 
@@ -745,106 +743,24 @@ interface PngWorkerReply {
   error?: string;
 }
 
-let pngWorker: Worker | null = null;
-let pngWorkerSeq = 0;
-let pngWorkerIdleTimer: ReturnType<typeof setTimeout> | null = null;
-const pngWorkerPending = new Map<
-  number,
-  {
-    resolve: (reply: { buffer: ArrayBuffer; format?: 'png' | 'jpeg'; redactedCount: number }) => void;
-    reject: (err: Error) => void;
-  }
->();
-
-function resolvePngWorkerUrl(): URL | null {
-  try {
-    const sibling = new URL('./png-worker.js', import.meta.url);
-    if (existsSync(fileURLToPath(sibling))) {
-      return sibling;
-    }
-    const compiled = new URL('../dist/png-worker.js', import.meta.url);
-    if (existsSync(fileURLToPath(compiled))) {
-      return compiled;
-    }
-  } catch {
-    // Ignore non-file URLs
-  }
-  return null;
-}
-
-function teardownPngWorker(err?: Error): void {
-  if (pngWorkerIdleTimer) {
-    clearTimeout(pngWorkerIdleTimer);
-    pngWorkerIdleTimer = null;
-  }
-  const w = pngWorker;
-  pngWorker = null;
-  if (w) {
-    void w.terminate().catch(() => null);
-  }
-  if (err) {
-    for (const entry of pngWorkerPending.values()) {
-      entry.reject(err);
-    }
-    pngWorkerPending.clear();
-  }
-}
-
-function schedulePngWorkerIdle(): void {
-  if (pngWorkerIdleTimer) {
-    clearTimeout(pngWorkerIdleTimer);
-    pngWorkerIdleTimer = null;
-  }
-  if (!pngWorker || pngWorkerPending.size > 0) return;
-  pngWorker.unref();
-  pngWorkerIdleTimer = setTimeout(() => {
-    if (pngWorkerPending.size === 0) {
-      teardownPngWorker();
-    }
-  }, 30_000);
-  pngWorkerIdleTimer.unref();
-}
-
-export function shutdownPngWorker(): void {
-  teardownPngWorker(new Error('PNG worker shut down'));
-}
-
-function getOrSpawnPngWorker(workerUrl: URL): Worker {
-  if (!pngWorker) {
-    const w = new Worker(workerUrl);
-    w.on('message', (msg: PngWorkerReply) => {
-      const entry = pngWorkerPending.get(msg.id);
-      if (!entry) return;
-      pngWorkerPending.delete(msg.id);
-      schedulePngWorkerIdle();
-      if (msg.ok && msg.buffer) {
-        entry.resolve({
+const pngWorkerPool = createSingletonWorkerPool<
+  PngWorkerReply,
+  { buffer: ArrayBuffer; format?: 'png' | 'jpeg'; redactedCount: number }
+>({
+  label: 'PNG',
+  scriptName: 'png-worker.js',
+  parseReply: (msg) =>
+    msg.buffer
+      ? {
           buffer: msg.buffer,
           format: msg.format,
           redactedCount: msg.redactedCount ?? 0,
-        });
-      } else {
-        entry.reject(new Error(msg.error || 'PNG worker failed'));
-      }
-    });
-    w.on('error', (err) => {
-      if (pngWorker === w) {
-        teardownPngWorker(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
-    w.on('exit', (code) => {
-      if (pngWorker === w) {
-        teardownPngWorker(new Error(`PNG worker exited (code ${code})`));
-      }
-    });
-    pngWorker = w;
-  }
-  if (pngWorkerIdleTimer) {
-    clearTimeout(pngWorkerIdleTimer);
-    pngWorkerIdleTimer = null;
-  }
-  pngWorker.ref();
-  return pngWorker;
+        }
+      : null,
+});
+
+export function shutdownPngWorker(): void {
+  pngWorkerPool.shutdown();
 }
 
 function clonePlainRegions(regions: readonly RedactRect[]): RedactRect[] {
@@ -869,37 +785,19 @@ export async function redactPngRegionsAsync(
   if (regions.length === 0 || png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
     return { png, redactedCount: 0 };
   }
-  const workerUrl = resolvePngWorkerUrl();
-  if (!workerUrl) {
-    return redactPngRegions(png, regions, options);
-  }
   try {
-    const w = getOrSpawnPngWorker(workerUrl);
-    const id = ++pngWorkerSeq;
-    const copy = new Uint8Array(png.byteLength);
-    copy.set(png);
-    const reply = await new Promise<{
-      buffer: ArrayBuffer;
-      format?: 'png' | 'jpeg';
-      redactedCount: number;
-    }>((resolve, reject) => {
-      pngWorkerPending.set(id, { resolve, reject });
-      try {
-        w.postMessage(
-          {
-            id,
-            op: 'redact',
-            buffer: copy.buffer,
-            regions: clonePlainRegions(regions),
-            pad: options.pad,
-          },
-          [copy.buffer],
-        );
-      } catch (err) {
-        pngWorkerPending.delete(id);
-        schedulePngWorkerIdle();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+    const reply = await pngWorkerPool.run((id) => {
+      const buffer = copyToTransferableBuffer(png);
+      return {
+        message: {
+          id,
+          op: 'redact',
+          buffer,
+          regions: clonePlainRegions(regions),
+          pad: options.pad,
+        },
+        transferList: [buffer],
+      };
     });
     return {
       png: Buffer.from(reply.buffer),
@@ -922,49 +820,31 @@ export async function redactAndCropPngAsync(
   if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
     return { data: png, format: 'png', redactedCount: 0 };
   }
-  const workerUrl = resolvePngWorkerUrl();
-  if (!workerUrl) {
-    return redactAndCropPngSync(png, options);
-  }
   try {
-    const w = getOrSpawnPngWorker(workerUrl);
-    const id = ++pngWorkerSeq;
-    const copy = new Uint8Array(png.byteLength);
-    copy.set(png);
     const regions = options.regions ?? [];
-    const reply = await new Promise<{
-      buffer: ArrayBuffer;
-      format?: 'png' | 'jpeg';
-      redactedCount: number;
-    }>((resolve, reject) => {
-      pngWorkerPending.set(id, { resolve, reject });
-      try {
-        w.postMessage(
-          {
-            id,
-            op: 'redactAndCrop',
-            buffer: copy.buffer,
-            regions: clonePlainRegions(regions),
-            pad: options.pad,
-            cropRegion: {
-              x: options.cropRegion.x,
-              y: options.cropRegion.y,
-              width: options.cropRegion.width,
-              height: options.cropRegion.height,
-            },
-            viewport: options.viewport
-              ? { width: options.viewport.width, height: options.viewport.height }
-              : undefined,
-            outputFormat: options.outputFormat,
-            quality: options.quality,
+    const reply = await pngWorkerPool.run((id) => {
+      const buffer = copyToTransferableBuffer(png);
+      return {
+        message: {
+          id,
+          op: 'redactAndCrop',
+          buffer,
+          regions: clonePlainRegions(regions),
+          pad: options.pad,
+          cropRegion: {
+            x: options.cropRegion.x,
+            y: options.cropRegion.y,
+            width: options.cropRegion.width,
+            height: options.cropRegion.height,
           },
-          [copy.buffer],
-        );
-      } catch (err) {
-        pngWorkerPending.delete(id);
-        schedulePngWorkerIdle();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+          viewport: options.viewport
+            ? { width: options.viewport.width, height: options.viewport.height }
+            : undefined,
+          outputFormat: options.outputFormat,
+          quality: options.quality,
+        },
+        transferList: [buffer],
+      };
     });
     return {
       data: Buffer.from(reply.buffer),
