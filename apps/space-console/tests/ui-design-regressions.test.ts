@@ -2285,6 +2285,61 @@ test('mac-shell stops managed Hub on terminate, readiness timeout, and hi0Retry 
   );
 });
 
+test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbacks, and component focus indicators satisfy WCAG 2.2', () => {
+  const generatedTokens = readFileSync(resolve(consoleRoot, 'src/styles/generated-tokens.css'), 'utf8');
+  assert.match(generatedTokens, /--hi0-focus-ring-width:\s*2px;/);
+  assert.match(generatedTokens, /--hi0-focus-ring-offset:\s*2px;/);
+  assert.match(generatedTokens, /--hi0-focus-ring:\s*#1868C4;/);
+  assert.match(generatedTokens, /--hi0-focus-ring:\s*#2474DB;/);
+  assert.match(generatedTokens, /--focus-ring:\s*var\(--hi0-focus-ring\b/);
+  assert.match(generatedTokens, /--focus-outline:\s*var\(--hi0-focus-ring\b/);
+
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  assert.match(globalCss, /:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+  assert.match(globalCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*Highlight/s);
+
+  const arcCss = readFileSync(resolve(consoleRoot, 'src/ui/arc.css'), 'utf8');
+  assert.match(arcCss, /:where\(\.arc-ui\)\s+:focus-visible:where\(:not\([^)]*\)\)\s*\{[^}]*--hi0-focus-ring/s);
+  assert.doesNotMatch(arcCss, /:not\([^)]*\b(?:input|textarea)\b/);
+  assert.match(arcCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*Highlight/s);
+
+  const inputCss = readFileSync(resolve(consoleRoot, 'src/components/arc/input/input.module.css'), 'utf8');
+  assert.match(inputCss, /\.input:focus-visible\s*\{[^}]*outline:[^}]*--hi0-focus-ring/s);
+  assert.match(inputCss, /\.input\[aria-invalid="true"\]:focus-visible\s*\{[^}]*outline:[^}]*--hi0-danger/s);
+  assert.doesNotMatch(inputCss, /\.input:focus-visible\s*\{[^}]*--hi0-accent-soft/s);
+
+  const searchCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/expanding-search/expanding-search.module.css'),
+    'utf8',
+  );
+  assert.doesNotMatch(searchCss, /\.shell:focus-within\s*\{[^}]*--hi0-accent-soft/s);
+  assert.match(searchCss, /\.trigger:focus-visible\s*\{[^}]*--hi0-focus-ring[^}]*outline-offset:\s*-2px;/s);
+  assert.match(searchCss, /\.input:focus-visible\s*\{[^}]*--hi0-focus-ring[^}]*outline-offset:\s*-2px;/s);
+
+  const segCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/segmented-control/segmented-control.module.css'),
+    'utf8',
+  );
+  assert.match(segCss, /\.button:focus-visible\s*\{[^}]*--hi0-focus-ring[^}]*outline-offset:\s*-2px;/s);
+
+  const dialogCss = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.module.css'), 'utf8');
+  assert.doesNotMatch(dialogCss, /\.content:focus\s*\{\s*outline:\s*none;\s*\}/);
+  assert.match(dialogCss, /\.content:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(consoleCss, /\.hi0-launcher__spotlight-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(settingsCss, /\.hi0-macset__range:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
+  assert.match(onboardingCss, /\.hi0-os-ob__ws-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  assert.doesNotMatch(handoffCss, /\.hi0-handoff-pill:focus-visible\s*\{[^}]*#fbbf24/s);
+  assert.match(handoffCss, /\.hi0-handoff-pill:focus-visible\s*\{[^}]*outline:[^}]*--hi0-focus-ring/s);
+});
+
 test('Dark-mode Quick Look preserves readable preview canvases and rim-lit floating elevation parity', () => {
   const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
 

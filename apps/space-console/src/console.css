@@ -1199,13 +1199,22 @@
   min-width: 0;
   height: 32px;
   border: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   font-size: 20px;
   font-weight: 500;
   line-height: 1.35;
   letter-spacing: -0.01em;
+}
+
+.hi0-launcher__spotlight-input:focus:not(:focus-visible) {
   outline: none;
+}
+
+.hi0-launcher__spotlight-input:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-launcher__spotlight-input::placeholder {

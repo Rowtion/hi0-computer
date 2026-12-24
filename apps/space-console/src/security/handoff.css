@@ -198,8 +198,8 @@
 }
 
 .hi0-handoff-pill:focus-visible {
-  outline: 2px solid var(--hi0-handoff-icon);
-  outline-offset: 2px;
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset);
 }
 
 .hi0-handoff-pill--primary,
@@ -219,7 +219,6 @@
 
 .hi0-handoff-pill--primary:focus-visible,
 .hi0-handoff-action--primary:focus-visible {
-  outline: none;
   box-shadow: var(--hi0-handoff-orb-focus-shadow);
 }
 
@@ -241,7 +240,6 @@
 
 .hi0-handoff-pill--secondary:focus-visible,
 .hi0-handoff-action--secondary:focus-visible {
-  outline: none;
   box-shadow: var(--hi0-handoff-secondary-focus-shadow);
 }
 

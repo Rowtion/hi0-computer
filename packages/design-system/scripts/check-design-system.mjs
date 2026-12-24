@@ -369,6 +369,13 @@ export function runDesignSystemChecks(opts = {}) {
       ['signal.success on signal.successSoft over surface.canvas', t.signal.success, t.signal.successSoft, 4.5, t.surface.canvas],
       ['terminal.foreground on terminal.background', t.terminal.foreground, t.terminal.background, 7.0],
       // WCAG 2.2 SC 1.4.11 (Level AA >= 3.0:1) — Non-text UI contrast (Techniques G195, G207, G209)
+      ['focus.ring on surface.canvas', t.focus.ring, t.surface.canvas, 3.0],
+      ['focus.ring on surface.chrome', t.focus.ring, t.surface.chrome, 3.0],
+      ['focus.ring on surface.sidebar', t.focus.ring, t.surface.sidebar, 3.0],
+      ['focus.ring on surface.sunken', t.focus.ring, t.surface.sunken, 3.0],
+      ['focus.ring on surface.card', t.focus.ring, t.surface.card, 3.0],
+      ['focus.ring on surface.control', t.focus.ring, t.surface.control, 3.0],
+      ['focus.ring on surface.overlay', t.focus.ring, t.surface.overlay, 3.0],
       ['border.default on surface.card', t.border.default, t.surface.card, 3.0],
       ['border.default on surface.canvas', t.border.default, t.surface.canvas, 3.0],
       ['border.strong on surface.card', t.border.strong, t.surface.card, 3.0],
@@ -459,6 +466,19 @@ export function runDesignSystemChecks(opts = {}) {
     }
     for (const [k, v] of Object.entries(tokens.control?.height || {})) {
       const decl = `--control-height-${k}: ${v};`;
+      if (!consoleCss.includes(decl)) {
+        failures.push(
+          `[TOKENS DRIFT] apps/space-console/src/styles/generated-tokens.css missing "${decl}" (run pnpm design:build)`,
+        );
+      }
+    }
+    const focusDecls = [
+      `--hi0-focus-ring-width: ${tokens.focus.ringWidth};`,
+      `--hi0-focus-ring-offset: ${tokens.focus.ringOffset};`,
+      `--hi0-focus-ring: ${tokens.themes.light.focus.ring};`,
+      `--hi0-focus-ring: ${tokens.themes.dark.focus.ring};`,
+    ];
+    for (const decl of focusDecls) {
       if (!consoleCss.includes(decl)) {
         failures.push(
           `[TOKENS DRIFT] apps/space-console/src/styles/generated-tokens.css missing "${decl}" (run pnpm design:build)`,
