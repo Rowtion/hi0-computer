@@ -12,7 +12,10 @@ import {
   Globe,
   KeyRound,
   LoaderCircle,
+  Mic,
+  MicOff,
   PlugZap,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import { selectSpaceDir } from '../settings/space-types';
@@ -78,6 +81,7 @@ export interface Hi0OnboardingProps {
   onSpaceInitialized: (spaceDir: string) => void;
   onAgentChanged?: () => void;
   onComplete: () => void;
+  onStartVoiceSession?: () => void;
   onClose?: () => void;
 }
 
@@ -727,6 +731,7 @@ export function Hi0Onboarding({
   onSpaceInitialized,
   onAgentChanged,
   onComplete,
+  onStartVoiceSession,
   onClose,
 }: Hi0OnboardingProps) {
   const { t, locale, setLocale } = useI18n();
@@ -822,7 +827,80 @@ export function Hi0Onboarding({
   const [showVoiceKey, setShowVoiceKey] = useState(false);
   const [editingVoiceKey, setEditingVoiceKey] = useState(false);
   const [savingVoiceKey, setSavingVoiceKey] = useState(false);
+  const [clearingVoiceKey, setClearingVoiceKey] = useState(false);
   const [voiceKeyError, setVoiceKeyError] = useState<string | null>(null);
+  const [voiceKeyErrorCode, setVoiceKeyErrorCode] = useState<string | null>(null);
+  const [geminiVaultStatus, setGeminiVaultStatus] = useState<{
+    configured: boolean;
+    maskedKey?: string;
+    storageBackend?: string;
+    verifiedAt?: number;
+  } | null>(null);
+  const [micCheckState, setMicCheckState] = useState<'idle' | 'checking' | 'ready' | 'denied'>('idle');
+  const [micLevel, setMicLevel] = useState(0);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micRafRef = useRef<number | null>(null);
+
+  const stopMicCheck = useCallback(() => {
+    if (micRafRef.current !== null) {
+      window.cancelAnimationFrame(micRafRef.current);
+      micRafRef.current = null;
+    }
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      micStreamRef.current = null;
+    }
+    if (micAudioCtxRef.current) {
+      void micAudioCtxRef.current.close().catch(() => undefined);
+      micAudioCtxRef.current = null;
+    }
+    setMicLevel(0);
+  }, []);
+
+  useEffect(() => {
+    if (!open || setupStep !== 'byok-voice') {
+      stopMicCheck();
+      setMicCheckState((prev) => (prev === 'ready' ? 'idle' : prev));
+    }
+  }, [open, setupStep, stopMicCheck]);
+
+  useEffect(() => () => stopMicCheck(), [stopMicCheck]);
+
+  const refreshGeminiVaultStatus = useCallback(async () => {
+    try {
+      const res = await hubFetch('/api/gemini/key');
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        configured?: boolean;
+        maskedKey?: string;
+        storageBackend?: string;
+        verifiedAt?: number;
+      } | null;
+      if (data?.ok) {
+        setGeminiVaultStatus({
+          configured: Boolean(data.configured),
+          maskedKey: data.maskedKey,
+          storageBackend: data.storageBackend,
+          verifiedAt: data.verifiedAt,
+        });
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshGeminiVaultStatus();
+  }, [open, refreshGeminiVaultStatus]);
 
   useEffect(() => {
     if (!open) return;
@@ -1565,25 +1643,46 @@ export function Hi0Onboarding({
     }
     setSavingVoiceKey(true);
     setVoiceKeyError(null);
+    setVoiceKeyErrorCode(null);
     try {
-      const res = await hubFetch('/api/managed/providers/config', {
-        method: 'PUT',
+      const res = await hubFetch('/api/gemini/key', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          provider: 'gemini',
-          providerId: 'gemini',
           apiKey: trimmedKey,
+          validate: true,
           setActive: false,
         }),
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
+        code?: string;
         error?: string;
+        configured?: boolean;
+        maskedKey?: string;
+        storageBackend?: string;
+        verifiedAt?: number;
       };
       if (!res.ok || data.ok === false) {
-        setVoiceKeyError(data.error || t('onboarding.os.voiceSaveError'));
+        const code = data.code || '';
+        setVoiceKeyErrorCode(code || null);
+        if (code === 'INVALID_KEY') {
+          setVoiceKeyError(t('onboarding.os.voiceErrInvalidKey'));
+        } else if (code === 'QUOTA_EXCEEDED') {
+          setVoiceKeyError(t('onboarding.os.voiceErrQuota'));
+        } else if (code === 'NETWORK_ERROR') {
+          setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
+        } else {
+          setVoiceKeyError(data.error || t('onboarding.os.voiceSaveError'));
+        }
         return;
       }
+      setGeminiVaultStatus({
+        configured: Boolean(data.configured ?? true),
+        maskedKey: data.maskedKey,
+        storageBackend: data.storageBackend,
+        verifiedAt: data.verifiedAt ?? Date.now(),
+      });
       setManagedProbe((prev) => ({
         configured: true,
         geminiConfigured: true,
@@ -1594,13 +1693,111 @@ export function Hi0Onboarding({
       setEditingVoiceKey(false);
       void refreshManagedStatus();
       onAgentChanged?.();
-      handleEnterDesktop();
     } catch {
-      setVoiceKeyError(t('onboarding.os.voiceSaveError'));
+      setVoiceKeyErrorCode('NETWORK_ERROR');
+      setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
     } finally {
       setSavingVoiceKey(false);
     }
   }, [exiting, handleEnterDesktop, onAgentChanged, savingVoiceKey, t, voiceKeyDraft]);
+
+  const handleClearVoiceKey = useCallback(async () => {
+    if (exiting || clearingVoiceKey) return;
+    setClearingVoiceKey(true);
+    setVoiceKeyError(null);
+    setVoiceKeyErrorCode(null);
+    stopMicCheck();
+    setMicCheckState('idle');
+    try {
+      const res = await hubFetch('/api/gemini/key', { method: 'DELETE' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        storageBackend?: string;
+      };
+      if (res.ok && data.ok !== false) {
+        setGeminiVaultStatus({
+          configured: false,
+          storageBackend: data.storageBackend,
+        });
+        setManagedProbe((prev) =>
+          prev ? { ...prev, geminiConfigured: false } : prev,
+        );
+        setEditingVoiceKey(false);
+        setVoiceKeyDraft('');
+        void refreshManagedStatus();
+        onAgentChanged?.();
+      }
+    } finally {
+      setClearingVoiceKey(false);
+    }
+  }, [clearingVoiceKey, exiting, onAgentChanged, stopMicCheck]);
+
+  const startMicCheck = useCallback(async (): Promise<boolean> => {
+    stopMicCheck();
+    setMicCheckState('checking');
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      setMicCheckState('denied');
+      return false;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        micAudioCtxRef.current = ctx;
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const dataArray = new Uint8Array(analyser.fftSize);
+        const tick = () => {
+          analyser.getByteTimeDomainData(dataArray);
+          let sum = 0;
+          for (let i = 0; i < dataArray.length; i += 1) {
+            const v = (dataArray[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / dataArray.length);
+          setMicLevel(Math.min(100, Math.round(rms * 280)));
+          micRafRef.current = window.requestAnimationFrame(tick);
+        };
+        micRafRef.current = window.requestAnimationFrame(tick);
+      }
+      setMicCheckState('ready');
+      return true;
+    } catch {
+      stopMicCheck();
+      setMicCheckState('denied');
+      return false;
+    }
+  }, [stopMicCheck]);
+
+  const handleStartVoiceFromOnboarding = useCallback(async () => {
+    if (exiting) return;
+    if (micCheckState !== 'ready') {
+      const granted = await startMicCheck();
+      if (!granted) return;
+    }
+    stopMicCheck();
+    setExiting(true);
+    if (exitTimerRef.current !== null) {
+      window.clearTimeout(exitTimerRef.current);
+    }
+    exitTimerRef.current = window.setTimeout(() => {
+      if (onStartVoiceSession) {
+        onStartVoiceSession();
+      } else {
+        onComplete();
+      }
+    }, reducedMotion ? 16 : 220);
+  }, [exiting, micCheckState, onComplete, onStartVoiceSession, reducedMotion, startMicCheck, stopMicCheck]);
 
   const handleUseExternalAgentEnter = useCallback(async () => {
     if (exiting || connectingClients) return;
@@ -1707,8 +1904,32 @@ export function Hi0Onboarding({
 
   if (!open) return null;
 
-  const geminiVoiceAlreadyReady = Boolean(managedProbe?.geminiConfigured) && !editingVoiceKey;
+  const geminiVoiceAlreadyReady =
+    Boolean(geminiVaultStatus?.configured || managedProbe?.geminiConfigured) && !editingVoiceKey;
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
+  const hostPlatform =
+    typeof document !== 'undefined' ? document.documentElement.dataset.hi0Shell : undefined;
+  const micDeniedInstructions =
+    hostPlatform === 'macos'
+      ? t('onboarding.os.voiceMicDeniedMac')
+      : hostPlatform === 'windows'
+        ? t('onboarding.os.voiceMicDeniedWin')
+        : t('onboarding.os.voiceMicDeniedLinux');
+  const vaultBackend =
+    geminiVaultStatus?.storageBackend ??
+    (typeof window !== 'undefined' ? window.hi0Native?.secretStorageBackend : undefined);
+  const voiceVaultBadgeKey: MessageKey =
+    vaultBackend === 'macos-keychain'
+      ? 'onboarding.os.voiceVaultBadge'
+      : vaultBackend === 'windows-dpapi'
+        ? 'onboarding.os.voiceVaultBadgeWin'
+        : vaultBackend === 'encrypted-vault'
+          ? 'onboarding.os.voiceVaultBadgeEncrypted'
+          : hostPlatform === 'macos'
+            ? 'onboarding.os.voiceVaultBadge'
+            : hostPlatform === 'windows'
+              ? 'onboarding.os.voiceVaultBadgeWin'
+              : 'onboarding.os.voiceVaultBadgeEncrypted';
 
   const primaryCtaLabel = isReady
     ? setupStep === 'byo-agent-handoff'
@@ -2444,30 +2665,140 @@ export function Hi0Onboarding({
                   ) : null}
 
                   {geminiVoiceAlreadyReady ? (
-                    <div className="hi0-os-ob__voice-form">
+                    <div className="hi0-os-ob__voice-form" data-testid="gemini-voice-activation-card">
                       <div className="hi0-os-ob__voice-ready-row">
                         <span className="hi0-os-ob__voice-ready-title">
                           <CheckBadge />
                           <span>{t('onboarding.os.voiceAlreadyActive')}</span>
                         </span>
+                        <div className="hi0-os-ob__voice-key-actions">
+                          <button
+                            type="button"
+                            className="hi0-os-ob__quiet-link"
+                            disabled={clearingVoiceKey}
+                            onClick={() => {
+                              setVoiceKeyError(null);
+                              setVoiceKeyErrorCode(null);
+                              setEditingVoiceKey(true);
+                            }}
+                          >
+                            {t('onboarding.os.voiceChangeKey')}
+                          </button>
+                          <button
+                            type="button"
+                            className="hi0-os-ob__quiet-link"
+                            disabled={clearingVoiceKey}
+                            onClick={() => void handleClearVoiceKey()}
+                          >
+                            {clearingVoiceKey
+                              ? t('onboarding.os.voiceClearingKey')
+                              : t('onboarding.os.voiceClearKey')}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="hi0-os-ob__voice-key-meta">
+                        <span className="hi0-os-ob__vault-badge">
+                          <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+                          <span>{t(voiceVaultBadgeKey)}</span>
+                        </span>
+                        {geminiVaultStatus?.maskedKey ? (
+                          <span className="hi0-os-ob__voice-key-masked">
+                            {geminiVaultStatus.maskedKey}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {micCheckState === 'denied' ? (
+                        <div className="hi0-os-ob__mic-denied" role="alert">
+                          <span className="hi0-os-ob__mic-denied-title">
+                            <MicOff size={14} strokeWidth={2} aria-hidden="true" />
+                            <span>{t('onboarding.os.voiceMicDeniedTitle')}</span>
+                          </span>
+                          <span className="hi0-os-ob__mic-denied-body">
+                            {micDeniedInstructions}
+                          </span>
+                          <div className="hi0-os-ob__mic-denied-actions">
+                            <button
+                              type="button"
+                              className="hi0-os-ob__quiet-link"
+                              onClick={() => void startMicCheck()}
+                            >
+                              {t('onboarding.os.voiceMicRetry')}
+                            </button>
+                            <button
+                              type="button"
+                              className="hi0-os-ob__quiet-link"
+                              onClick={handleEnterDesktop}
+                            >
+                              {t('onboarding.os.voiceFallbackText')}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="hi0-os-ob__mic-card">
+                          <div className="hi0-os-ob__mic-head">
+                            <span className="hi0-os-ob__mic-label">
+                              <Mic size={14} strokeWidth={2} aria-hidden="true" />
+                              <span>{t('onboarding.os.voiceMicCheckTitle')}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="hi0-os-ob__quiet-link"
+                              disabled={micCheckState === 'checking'}
+                              onClick={() => {
+                                if (micCheckState === 'ready') {
+                                  stopMicCheck();
+                                  setMicCheckState('idle');
+                                } else {
+                                  void startMicCheck();
+                                }
+                              }}
+                            >
+                              {micCheckState === 'ready'
+                                ? t('onboarding.os.voiceMicStopBtn')
+                                : t('onboarding.os.voiceMicTestBtn')}
+                            </button>
+                          </div>
+                          <div
+                            className="hi0-os-ob__mic-meter-track"
+                            role="progressbar"
+                            aria-label={t('onboarding.os.voiceMicCheckTitle')}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={micLevel}
+                          >
+                            <div
+                              className="hi0-os-ob__mic-meter-fill"
+                              style={{ width: `${micLevel}%` }}
+                            />
+                          </div>
+                          {micCheckState === 'ready' ? (
+                            <span className="hi0-os-ob__mic-hint">
+                              {t('onboarding.os.voiceMicReady')}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+
+                      <div className="hi0-os-ob__voice-cta-stack">
                         <button
                           type="button"
-                          className="hi0-os-ob__quiet-link"
-                          onClick={() => {
-                            setVoiceKeyError(null);
-                            setEditingVoiceKey(true);
-                          }}
+                          className="hi0-os-ob__email-submit"
+                          disabled={exiting || micCheckState === 'checking'}
+                          onClick={() => void handleStartVoiceFromOnboarding()}
                         >
-                          {t('onboarding.os.voiceChangeKey')}
+                          {t('onboarding.os.voiceStartSession')}
+                        </button>
+                        <button
+                          type="button"
+                          className="hi0-os-ob__quiet-skip"
+                          disabled={exiting}
+                          onClick={handleEnterDesktop}
+                        >
+                          {t('onboarding.os.voiceFallbackText')}
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        className="hi0-os-ob__email-submit"
-                        onClick={handleEnterDesktop}
-                      >
-                        {t('onboarding.os.ctaFinishDone')}
-                      </button>
                     </div>
                   ) : (
                     <form
@@ -2504,7 +2835,10 @@ export function Hi0Onboarding({
                             placeholder="AIzaSy…"
                             onChange={(ev) => {
                               setVoiceKeyDraft(ev.target.value);
-                              if (voiceKeyError) setVoiceKeyError(null);
+                              if (voiceKeyError) {
+                                setVoiceKeyError(null);
+                                setVoiceKeyErrorCode(null);
+                              }
                             }}
                           />
                           <button
@@ -2525,10 +2859,19 @@ export function Hi0Onboarding({
                             )}
                           </button>
                         </div>
+
+                        <span className="hi0-os-ob__vault-badge">
+                          <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+                          <span>{t(voiceVaultBadgeKey)}</span>
+                        </span>
                       </div>
 
                       {voiceKeyError ? (
-                        <div className="hi0-os-ob__connect-err" role="alert">
+                        <div
+                          className="hi0-os-ob__connect-err"
+                          role="alert"
+                          data-error-code={voiceKeyErrorCode ?? undefined}
+                        >
                           {voiceKeyError}
                         </div>
                       ) : null}
@@ -2539,9 +2882,9 @@ export function Hi0Onboarding({
                         disabled={savingVoiceKey || exiting}
                       >
                         {savingVoiceKey
-                          ? t('onboarding.os.ctaSavingKey')
+                          ? t('onboarding.os.voiceValidating')
                           : hasVoiceDraft
-                            ? t('onboarding.os.brainFinishGemini')
+                            ? t('onboarding.os.voiceValidateBtn')
                             : t('onboarding.os.voiceSkipFinish')}
                       </button>
 
