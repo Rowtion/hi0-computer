@@ -16,7 +16,7 @@ import {
 } from '../src/vm-exec-security.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
-test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, exposes getLauncherAuthHeaders, and scrubs shelluser env', () => {
+test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, exposes getLauncherAuthHeaders, and scrubs guiuser env', () => {
   const dir1 = mkdtempSync(join(tmpdir(), 'hi0-vm-tok-1-'));
   const dir2 = mkdtempSync(join(tmpdir(), 'hi0-vm-tok-2-'));
   try {
@@ -38,16 +38,16 @@ test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, expo
       'buildContainerRunArgs must pass -e HI0_LAUNCHER_TOKEN=<token>',
     );
 
-    // shelluser spawns scrub HI0_LAUNCHER_TOKEN so unprivileged shelluser never inherits it
-    const pyShellSpec = vm1.buildGuestPythonSpawnSpec(['-c', 'import os; print(os.environ.get("HI0_LAUNCHER_TOKEN"))'], {
-      user: 'shelluser',
+    // guiuser spawns scrub HI0_LAUNCHER_TOKEN so unprivileged guiuser never inherits it
+    const pyGuiSpec = vm1.buildGuestPythonSpawnSpec(['-c', 'import os; print(os.environ.get("HI0_LAUNCHER_TOKEN"))'], {
+      user: 'guiuser',
     });
-    const envIdx = pyShellSpec.args.indexOf('/usr/bin/env');
-    assert.ok(envIdx >= 0, 'shelluser python spawn must invoke /usr/bin/env -u HI0_LAUNCHER_TOKEN');
-    assert.equal(pyShellSpec.args[envIdx + 1], '-u');
-    assert.equal(pyShellSpec.args[envIdx + 2], 'HI0_LAUNCHER_TOKEN');
+    const envIdx = pyGuiSpec.args.indexOf('/usr/bin/env');
+    assert.ok(envIdx >= 0, 'guiuser python spawn must invoke /usr/bin/env -u HI0_LAUNCHER_TOKEN');
+    assert.equal(pyGuiSpec.args[envIdx + 1], '-u');
+    assert.equal(pyGuiSpec.args[envIdx + 2], 'HI0_LAUNCHER_TOKEN');
 
-    // root spawn does not need shelluser scrub
+    // root spawn does not need guiuser scrub
     const pyRootSpec = vm1.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' });
     assert.equal(pyRootSpec.args.includes('/usr/bin/env'), false);
 
@@ -157,7 +157,7 @@ test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launch
   }
 });
 
-test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN, scrub shelluser, and auth probeLauncherPort', async () => {
+test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN, scrub guiuser, and auth probeLauncherPort', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-vm-docker-wsl-tok-'));
   let healthProbeToken: string | undefined;
   const expectedToken = 'b'.repeat(64);
@@ -180,11 +180,11 @@ test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN,
     const dockerVm = new DockerVmDriver({ baseDataDir: dir, launcherToken: expectedToken });
     const dockerRunArgs = dockerVm.buildContainerRunArgs();
     assert.ok(dockerRunArgs.includes(`HI0_LAUNCHER_TOKEN=${expectedToken}`));
-    const dockerShellPy = dockerVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'shelluser' });
-    const dockerEnvIdx = dockerShellPy.args.indexOf('/usr/bin/env');
+    const dockerGuiPy = dockerVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'guiuser' });
+    const dockerEnvIdx = dockerGuiPy.args.indexOf('/usr/bin/env');
     assert.ok(dockerEnvIdx >= 0);
-    assert.equal(dockerShellPy.args[dockerEnvIdx + 1], '-u');
-    assert.equal(dockerShellPy.args[dockerEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
+    assert.equal(dockerGuiPy.args[dockerEnvIdx + 1], '-u');
+    assert.equal(dockerGuiPy.args[dockerEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
     assert.equal(
       dockerVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' }).args.includes('/usr/bin/env'),
       false,
@@ -198,11 +198,11 @@ test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN,
     });
     const wslEntryArgs = wslVm.buildEntrypointCommandArgs();
     assert.ok(wslEntryArgs.includes(`HI0_LAUNCHER_TOKEN=${expectedToken}`));
-    const wslShellPy = wslVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'shelluser' });
-    const wslEnvIdx = wslShellPy.args.indexOf('/usr/bin/env');
+    const wslGuiPy = wslVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'guiuser' });
+    const wslEnvIdx = wslGuiPy.args.indexOf('/usr/bin/env');
     assert.ok(wslEnvIdx >= 0);
-    assert.equal(wslShellPy.args[wslEnvIdx + 1], '-u');
-    assert.equal(wslShellPy.args[wslEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
+    assert.equal(wslGuiPy.args[wslEnvIdx + 1], '-u');
+    assert.equal(wslGuiPy.args[wslEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
     assert.equal(
       wslVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' }).args.includes('/usr/bin/env'),
       false,
@@ -411,9 +411,6 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
 
       const pyGuiSpec = d.buildGuestPythonSpawnSpec(['-u', '-c', 'pass'], { cwd: '/workspace', user: 'guiuser' });
       assertCapLockedUserSpec(pyGuiSpec, `${name}:pyGui`, ['python3', '-u', '-c', 'pass'], isWsl);
-
-      const pyLegacyShellSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass'], { cwd: '/workspace', user: 'shelluser' });
-      assertCapLockedUserSpec(pyLegacyShellSpec, `${name}:pyShelluser`, ['python3', '-c', 'pass'], isWsl);
 
       const codeModeSpec = d.buildCodeModeSpawnSpec('print("hi")', '/workspace');
       assertCapLockedUserSpec(codeModeSpec, `${name}:codeMode`, ['python3', '-u', '-c', 'print("hi")'], isWsl);

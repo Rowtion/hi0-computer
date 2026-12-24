@@ -13,6 +13,7 @@ import {
   BaseHttpGuestVmDriver,
   type EngineDiagnostics,
   type GuestExecSpec,
+  type GuestPythonSpawnOptions,
   type VmDriverOptions,
 } from './vm-driver.js';
 import {
@@ -1334,10 +1335,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ): GuestExecSpec {
-    const requestedUser = options?.user ?? 'root';
-    const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
+    const targetUser = options?.user ?? 'root';
     const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
     const args = [
       '-d',

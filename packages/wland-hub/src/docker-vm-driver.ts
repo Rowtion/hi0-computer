@@ -6,6 +6,7 @@ import { getDefaultGuestArch } from './platform.js';
 import {
   BaseHttpGuestVmDriver,
   type GuestExecSpec,
+  type GuestPythonSpawnOptions,
   type VmDriverOptions,
 } from './vm-driver.js';
 import { buildGuestCapLockedUserExecArgs } from './vm-exec-security.js';
@@ -294,14 +295,13 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
 
   buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ): GuestExecSpec {
     const args = ['exec'];
     if (options?.interactive !== false) {
       args.push('-i');
     }
-    const requestedUser = options?.user ?? 'root';
-    const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
+    const targetUser = options?.user ?? 'root';
     const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
     args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.vmName);
     if (targetUser === 'root') {
