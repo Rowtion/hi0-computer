@@ -2193,9 +2193,17 @@
   );
   background-clip: content-box;
   border-radius: 999px;
-  outline: none;
   cursor: pointer;
   touch-action: pan-y;
+}
+
+.hi0-macset__range:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hi0-macset__range:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-macset__range::-webkit-slider-thumb {

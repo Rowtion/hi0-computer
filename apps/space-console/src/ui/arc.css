@@ -11,10 +11,18 @@
   --hi0-muted: var(--hi0-sunken);
 }
 
-.arc-ui:focus-visible,
-.arc-ui :focus-visible:not(input, textarea, [role="option"], [role="menuitem"], [role="switch"], [tabindex="-1"]) {
-  outline: 2px solid var(--hi0-accent, var(--focus-ring));
-  outline-offset: 2px;
+:where(.arc-ui):focus-visible,
+:where(.arc-ui) :focus-visible:where(:not([role="option"], [role="menuitem"], [role="switch"], [tabindex="-1"])) {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
+}
+
+@media (forced-colors: active) {
+  :where(.arc-ui):focus-visible,
+  :where(.arc-ui) :focus-visible:where(:not([role="option"], [role="menuitem"], [role="switch"], [tabindex="-1"])) {
+    outline: var(--hi0-focus-ring-width, 2px) solid Highlight;
+    outline-offset: var(--hi0-focus-ring-offset, 2px);
+  }
 }
 
 /* Radix popovers & menus render in portals outside .shell; keep host elevation layer. */
