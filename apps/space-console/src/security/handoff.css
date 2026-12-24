@@ -1,4 +1,4 @@
-/* Human Takeover Dynamic Island Cluster + Detached Handback Orb (Cloud & Abyss) */
+/* Human Takeover & Host Folder Approval Floating Capsule (Cloud & Abyss) */
 .hi0-handoff-cluster {
   position: fixed;
   top: 12px;
@@ -22,12 +22,14 @@
 
 .hi0-handoff-bar {
   pointer-events: auto;
-  min-height: 36px;
-  max-width: min(640px, calc(100vw - 80px));
+  min-height: 38px;
+  max-width: min(920px, calc(100vw - 24px));
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 6px 14px 6px 12px;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 5px 6px 5px 13px;
   border-radius: var(--radius-lg);
   box-sizing: border-box;
   background: var(--hi0-handoff-bar-bg);
@@ -35,6 +37,14 @@
   color: var(--hi0-handoff-bar-ink);
   font-size: 12.5px;
   line-height: 1.38;
+}
+
+.hi0-handoff-bar__content {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .hi0-handoff-bar__icon {
@@ -51,7 +61,7 @@
 }
 
 .hi0-handoff-bar__reason {
-  font-weight: 500;
+  font-weight: 550;
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -62,11 +72,24 @@
   user-select: text;
 }
 
+.hi0-handoff-bar__note {
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--hi0-handoff-target-ink);
+  white-space: nowrap;
+}
+
+.hi0-handoff-bar__note::before {
+  content: '·';
+  margin-right: 6px;
+  opacity: 0.7;
+}
+
 .hi0-handoff-bar__target {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 240px;
+  max-width: min(260px, 100%);
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--hi0-handoff-target-border);
@@ -81,11 +104,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.hi0-handoff-bar__error {
-  font-size: 12px;
-  color: var(--hi0-danger);
 }
 
 .hi0-handoff-bar__timer {
@@ -118,147 +136,134 @@
   color: var(--hi0-handoff-timer-expired-ink);
   font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
 }
-
-.hi0-handoff-actions {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.hi0-handoff-action {
-  pointer-events: auto;
-  height: 36px;
-  padding: 0 13px;
-  border: none;
-  border-radius: var(--radius-pill);
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  cursor: pointer;
-  flex-shrink: 0;
-  white-space: nowrap;
-  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1;
-  transition: background-color 140ms ease, box-shadow 180ms ease, color 140ms ease, transform 120ms ease;
-}
-
-.hi0-handoff-action svg {
-  display: block;
-  flex-shrink: 0;
-}
-
-.hi0-handoff-action:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
-.hi0-handoff-action:disabled {
-  opacity: 0.68;
-  cursor: default;
-}
-
-.hi0-handoff-action--primary {
-  background: var(--hi0-handoff-orb-bg);
-  box-shadow: var(--hi0-handoff-orb-shadow);
-  color: var(--hi0-handoff-orb-ink);
-}
-
-.hi0-handoff-action--primary:hover:not(:disabled) {
-  background: var(--hi0-handoff-orb-hover-bg);
-  color: var(--hi0-handoff-orb-hover-ink);
-  box-shadow: var(--hi0-handoff-orb-hover-shadow);
-}
-
-.hi0-handoff-action--primary:focus-visible {
-  outline: none;
-  box-shadow: var(--hi0-handoff-orb-focus-shadow);
-}
-
-.hi0-handoff-action--secondary {
-  background: var(--hi0-handoff-secondary-bg);
-  box-shadow: var(--hi0-handoff-secondary-shadow);
-  color: var(--hi0-handoff-secondary-ink);
-}
-
-.hi0-handoff-action--secondary:hover:not(:disabled) {
-  background: var(--hi0-handoff-secondary-hover-bg);
-  color: var(--hi0-handoff-secondary-hover-ink);
-  box-shadow: var(--hi0-handoff-secondary-hover-shadow);
-}
-
-.hi0-handoff-action--secondary:focus-visible {
-  outline: none;
-  box-shadow: var(--hi0-handoff-secondary-focus-shadow);
-}
-
-/* Detached Handback Satellite Orb (matches .hi0-di-lock-orb geometry & elevation) */
-.hi0-handoff-orb {
-  pointer-events: auto;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-pill);
-  box-sizing: border-box;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  flex-shrink: 0;
-  background: var(--hi0-handoff-orb-bg);
-  box-shadow: var(--hi0-handoff-orb-shadow);
-  color: var(--hi0-handoff-orb-ink);
-  transition: background-color 140ms ease, box-shadow 180ms ease, color 140ms ease, transform 120ms ease;
-}
-
-.hi0-handoff-orb svg {
-  display: block;
-  flex-shrink: 0;
-}
-
-.hi0-handoff-orb:hover:not(:disabled) {
-  background: var(--hi0-handoff-orb-hover-bg);
-  color: var(--hi0-handoff-orb-hover-ink);
-  box-shadow: var(--hi0-handoff-orb-hover-shadow);
-}
-
-.hi0-handoff-orb:active:not(:disabled) {
-  transform: scale(0.92);
-}
-
-.hi0-handoff-orb:disabled {
-  opacity: 0.68;
-  cursor: default;
-}
-
-.hi0-handoff-orb:focus-visible {
-  outline: none;
-  box-shadow: var(--hi0-handoff-orb-focus-shadow);
-}
-
 .hi0-handoff-bar__target--static {
   cursor: default;
 }
 
 .hi0-handoff-bar__count {
   font-size: 11px;
-  opacity: 0.72;
+  opacity: 0.76;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-.hi0-handoff-orb--secondary {
+.hi0-handoff-bar__error {
+  font-size: 12px;
+  color: var(--hi0-danger);
+}
+
+.hi0-handoff-bar__actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* Inline Labeled Action Pills */
+.hi0-handoff-pill {
+  pointer-events: auto;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 160ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.hi0-handoff-pill svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.hi0-handoff-pill:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.hi0-handoff-pill:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.hi0-handoff-pill:focus-visible {
+  outline: 2px solid var(--hi0-handoff-icon);
+  outline-offset: 2px;
+}
+
+.hi0-handoff-pill--primary,
+.hi0-handoff-action--primary {
+  background: var(--hi0-handoff-orb-bg);
+  border-color: var(--hi0-handoff-target-border);
+  box-shadow: var(--hi0-handoff-orb-shadow);
+  color: var(--hi0-handoff-orb-ink);
+}
+
+.hi0-handoff-pill--primary:hover:not(:disabled),
+.hi0-handoff-action--primary:hover:not(:disabled) {
+  background: var(--hi0-handoff-orb-hover-bg);
+  color: var(--hi0-handoff-orb-hover-ink);
+  box-shadow: var(--hi0-handoff-orb-hover-shadow);
+}
+
+.hi0-handoff-pill--primary:focus-visible,
+.hi0-handoff-action--primary:focus-visible {
+  outline: none;
+  box-shadow: var(--hi0-handoff-orb-focus-shadow);
+}
+
+.hi0-handoff-pill--secondary,
+.hi0-handoff-action--secondary {
   background: var(--hi0-handoff-secondary-bg);
+  border-color: var(--hi0-border);
   box-shadow: var(--hi0-handoff-secondary-shadow);
   color: var(--hi0-handoff-secondary-ink);
 }
 
-.hi0-handoff-orb--secondary:hover:not(:disabled) {
+.hi0-handoff-pill--secondary:hover:not(:disabled),
+.hi0-handoff-action--secondary:hover:not(:disabled) {
   background: var(--hi0-handoff-secondary-hover-bg);
+  border-color: var(--hi0-danger);
   color: var(--hi0-handoff-secondary-hover-ink);
   box-shadow: var(--hi0-handoff-secondary-hover-shadow);
+}
+
+.hi0-handoff-pill--secondary:focus-visible,
+.hi0-handoff-action--secondary:focus-visible {
+  outline: none;
+  box-shadow: var(--hi0-handoff-secondary-focus-shadow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-handoff-pill {
+    transition: none;
+  }
+  .hi0-handoff-pill:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .hi0-handoff-bar {
+    border-radius: var(--radius-md);
+    padding: 8px 10px;
+  }
+  .hi0-handoff-bar__note {
+    white-space: normal;
+  }
+  .hi0-handoff-bar__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }

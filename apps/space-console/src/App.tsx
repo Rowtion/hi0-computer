@@ -3582,6 +3582,7 @@ export function App() {
             <HostFolderApprovalBanner
               pending={pendingFolderLinks}
               externalClient={recentExternalClient}
+              externalWaiting={waitingExternalTakeover}
               onResolved={(id, decision, mode) => {
                 setPendingFolderLinks((prev) => prev.filter((r) => r.id !== id));
                 if (decision === 'allow') {
