@@ -1,6 +1,9 @@
 import { Check, Copy } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { useMcpClientsLease } from '../stores/mcp-clients-store';
 import { Badge, Switch } from '../ui';
@@ -20,12 +23,12 @@ interface ExternalAgentAccessResponse {
 const DEFAULT_LOCAL_MCP_ENDPOINT = 'http://127.0.0.1:1108/mcp';
 
 export function ExternalAgentAccessRow({ active, onChanged }: ExternalAgentAccessRowProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [enabled, setEnabled] = useState(true);
   const [endpoint, setEndpoint] = useState(DEFAULT_LOCAL_MCP_ENDPOINT);
   const [saving, setSaving] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { copied, copy } = useCopyFeedback(1600);
+  const [error, setError] = useState<FormattedUserError | null>(null);
   const mcpStore = useMcpClientsLease(active && enabled);
   const statusTone =
     mcpStore.connectedCount > 0
@@ -80,7 +83,13 @@ export function ExternalAgentAccessRow({ active, onChanged }: ExternalAgentAcces
       const data = (await res.json().catch(() => null)) as ExternalAgentAccessResponse | null;
       if (!res.ok || !data?.ok) {
         setEnabled(prev);
-        setError(data?.error || t('settings.externalAgent.toggleError'));
+        setError(
+          formatUserError(data?.error || `HTTP ${res.status}`, {
+            fallbackMessage: t('settings.externalAgent.toggleError'),
+            locale,
+            context: 'connection',
+          }),
+        );
         return;
       }
       if (typeof data.enabled === 'boolean') {
@@ -90,18 +99,22 @@ export function ExternalAgentAccessRow({ active, onChanged }: ExternalAgentAcces
         setEndpoint(data.endpoint.trim());
       }
       onChanged?.();
-    } catch {
+    } catch (err) {
       setEnabled(prev);
-      setError(t('settings.externalAgent.toggleError'));
+      setError(
+        formatUserError(err, {
+          fallbackMessage: t('settings.externalAgent.toggleError'),
+          locale,
+          context: 'connection',
+        }),
+      );
     } finally {
       setSaving(false);
     }
   };
 
   const handleCopyEndpoint = () => {
-    void navigator.clipboard?.writeText(endpoint).catch(() => null);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    void copy(endpoint);
   };
 
   return (
@@ -110,9 +123,10 @@ export function ExternalAgentAccessRow({ active, onChanged }: ExternalAgentAcces
         <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
         <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>
         {error ? (
-          <span className="hi0-macset__row-error" role="alert">
-            {error}
-          </span>
+          <div className="hi0-macset__row-error" role="alert">
+            <span>{error.message}</span>
+            <TechnicalDetailsDisclosure compact details={error.technicalDetail} />
+          </div>
         ) : null}
       </div>
       <div className="hi0-macset__row-right hi0-macset__row-right--tight">

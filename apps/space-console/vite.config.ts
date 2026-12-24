@@ -5,6 +5,110 @@ import { defineConfig } from 'vite';
 const hubHttpTarget = process.env.HI0_HUB_PROXY_TARGET ?? 'http://127.0.0.1:1108';
 const hubWsTarget = hubHttpTarget.replace(/^http/i, 'ws');
 
+type GetModuleInfo = (id: string) => {
+  isEntry?: boolean;
+  importers?: readonly string[];
+} | null;
+
+function isStaticallyReachableFromEntry(
+  moduleId: string,
+  getModuleInfo: GetModuleInfo,
+  cache: Map<string, boolean>,
+  visiting = new Set<string>(),
+): boolean {
+  const cached = cache.get(moduleId);
+  if (cached !== undefined) return cached;
+  if (visiting.has(moduleId)) return false;
+  visiting.add(moduleId);
+
+  const info = getModuleInfo(moduleId);
+  if (!info) {
+    cache.set(moduleId, false);
+    return false;
+  }
+  if (info.isEntry) {
+    cache.set(moduleId, true);
+    return true;
+  }
+  const importers = info.importers ?? [];
+  for (const importer of importers) {
+    if (isStaticallyReachableFromEntry(importer, getModuleInfo, cache, visiting)) {
+      cache.set(moduleId, true);
+      return true;
+    }
+  }
+  cache.set(moduleId, false);
+  return false;
+}
+
+const staticReachabilityCache = new Map<string, boolean>();
+
+function resolveManualChunk(
+  id: string,
+  meta: { getModuleInfo: GetModuleInfo },
+): string | undefined {
+  const normalized = id.replace(/\\/g, '/');
+  if (!normalized.includes('/node_modules/')) {
+    if (
+      normalized.includes('/src/WlandStage.tsx') ||
+      normalized.includes('/src/window-layout.ts')
+    ) {
+      return 'space-stage';
+    }
+    if (
+      /\/src\/managed-agent\/(SpiritOrbDock|useLiveDuplexVoice|ZeroSpiritOrb|LiveVoiceAmbientOverlay|LiveSubtitleOverlay|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
+        normalized,
+      )
+    ) {
+      return 'managed-agent-orb';
+    }
+    return undefined;
+  }
+
+  if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
+    return 'vendor-react';
+  }
+
+  // Only group statically reachable vendor modules into eager vendor chunks so
+  // lazy dynamic imports (such as motion's domMax features or wland's keymaps)
+  // remain in their own on-demand async chunks.
+  const isEager = isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
+  if (!isEager) return undefined;
+
+  if (/\/node_modules\/(motion|motion-dom|framer-motion|motion-utils)\//.test(normalized)) {
+    // Keep LazyMotion's deferred domMax feature modules out of the eager vendor-motion chunk
+    // so Rollup emits them in the async motion-features chunk loaded on demand.
+    if (
+      (/\/node_modules\/framer-motion\/dist\/es\/(motion\/features|projection|gestures)\//.test(
+        normalized,
+      ) &&
+        !/\/node_modules\/framer-motion\/dist\/es\/(motion\/features\/(load-features|definitions)|projection\/node\/(group|state))\./.test(
+          normalized,
+        )) ||
+      /\/node_modules\/framer-motion\/dist\/es\/render\/(dom\/features-|dom\/create-visual-element|html\/HTMLVisualElement|svg\/SVGVisualElement)/.test(
+        normalized,
+      )
+    ) {
+      return 'motion-features';
+    }
+    return 'vendor-motion';
+  }
+  if (/\/node_modules\/wland\//.test(normalized)) {
+    return 'vendor-wland';
+  }
+  if (/\/node_modules\/(lucide-react|simple-icons)\//.test(normalized)) {
+    return 'vendor-icons';
+  }
+  if (
+    /\/node_modules\/(overlayscrollbars|overlayscrollbars-react|radix-ui|@radix-ui|@floating-ui)\//.test(
+      normalized,
+    )
+  ) {
+    return 'vendor-ui';
+  }
+  return undefined;
+}
+
 export default defineConfig({
   resolve: {
     alias: { '@': resolve(import.meta.dirname, 'src') },
@@ -16,40 +120,7 @@ export default defineConfig({
     assetsInlineLimit: 0,
     rollupOptions: {
       output: {
-        manualChunks(id) {
-          const norm = id.replace(/\\/g, '/');
-          if (norm.includes('/node_modules/')) {
-            if (/\/node_modules\/(react|react-dom|scheduler)\//.test(norm)) {
-              return 'vendor-react';
-            }
-            if (/\/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(norm)) {
-              return 'vendor-motion';
-            }
-            if (/\/node_modules\/(lucide-react|simple-icons)\//.test(norm)) {
-              return 'vendor-icons';
-            }
-            if (
-              /\/node_modules\/(radix-ui|@radix-ui|overlayscrollbars|overlayscrollbars-react)\//.test(
-                norm,
-              )
-            ) {
-              return 'vendor-ui';
-            }
-            if (norm.includes('/node_modules/wland/') && !norm.includes('keymaps')) {
-              return 'vendor-wland';
-            }
-            return undefined;
-          }
-          if (
-            norm.includes('/src/WlandStage.tsx') ||
-            norm.includes('/src/window-layout.ts') ||
-            norm.includes('/src/components/HostBrowserViewport.tsx') ||
-            norm.includes('/src/components/Hi0BrowserWindow.tsx')
-          ) {
-            return 'space-stage';
-          }
-          return undefined;
-        },
+        manualChunks: resolveManualChunk,
       },
     },
   },

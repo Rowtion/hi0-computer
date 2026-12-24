@@ -4,7 +4,7 @@ import { isValidElement, useEffect, useLayoutEffect, useRef, type ReactNode } fr
 import {
   AnimatePresence,
   animate,
-  motion,
+  m,
   useIsPresent,
   useMotionValue,
   useReducedMotion,
@@ -57,7 +57,7 @@ const fadeOut: TargetAndTransition = {
 /** Outgoing copies are hidden from assistive tech while they fade. */
 function Swap(props: HTMLMotionProps<'span'>) {
   const present = useIsPresent();
-  return <motion.span {...props} aria-hidden={present ? props['aria-hidden'] : true} />;
+  return <m.span {...props} aria-hidden={present ? props['aria-hidden'] : true} />;
 }
 
 /** A new icon component crossfades in; re-rendering the same icon stays still. */
@@ -123,11 +123,11 @@ function HeightFrame({
     };
   }, [height, reduce]);
   return (
-    <motion.div ref={frame} className={styles.frame} style={{ height }}>
+    <m.div ref={frame} className={styles.frame} style={{ height }}>
       <div ref={content} className={styles.copy}>
         {children}
       </div>
-    </motion.div>
+    </m.div>
   );
 }
 

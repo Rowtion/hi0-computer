@@ -3,7 +3,7 @@
 import { forwardRef, useEffect, useRef, useState } from 'react';
 import type { ComponentPropsWithoutRef, ElementRef } from 'react';
 import { Switch as SwitchPrimitive } from 'radix-ui';
-import { animate, motion, useMotionValue, useReducedMotion } from 'motion/react';
+import { animate, m, useMotionValue, useReducedMotion } from 'motion/react';
 import type { Transition } from 'motion/react';
 import { motionTokens } from '../motion-tokens';
 import styles from './switch.module.css';
@@ -107,7 +107,7 @@ export const Switch = forwardRef<ElementRef<typeof SwitchPrimitive.Root>, Switch
       >
         <span className={styles.track}>
           {/* The thumb stretches like a held finger and keeps its far edge anchored, then travels on a spring. */}
-          <motion.span
+          <m.span
             className={styles.thumb}
             style={{ scaleX }}
             initial={false}

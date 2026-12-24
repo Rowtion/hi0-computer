@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import {
   applyMcpClientsPayload,
@@ -65,7 +66,11 @@ export function DynamicIslandConnectView({
   const [creatingCustom, setCreatingCustom] = useState(false);
   const [discardingCustom, setDiscardingCustom] = useState(false);
   const [activeCustomUserId, setActiveCustomUserId] = useState<string | null>(null);
-  const [copiedJson, setCopiedJson] = useState(false);
+  const {
+    copied: copiedJson,
+    copy: copyJsonPrompt,
+    reset: resetCopiedJson,
+  } = useCopyFeedback(1600);
   const [customError, setCustomError] = useState<string | null>(null);
 
   // Share ONE store across the app: fast-poll while the connect popover is open so
@@ -173,7 +178,7 @@ export function DynamicIslandConnectView({
     setSubView('custom');
     setCustomError(null);
     setActiveCustomUserId(null);
-    setCopiedJson(false);
+    resetCopiedJson();
     setCreatingCustom(true);
     try {
       const res = await hubFetch('/api/users', {
@@ -269,9 +274,7 @@ export function DynamicIslandConnectView({
         includeToken: true,
         locale,
       });
-      void navigator.clipboard?.writeText(nextPrompt).catch(() => null);
-      setCopiedJson(true);
-      window.setTimeout(() => setCopiedJson(false), 1600);
+      await copyJsonPrompt(nextPrompt);
       onAgentChanged?.();
     } catch {
       setCustomError(t('drawer.connect.error'));
@@ -298,11 +301,9 @@ export function DynamicIslandConnectView({
     });
   }, [activeCustomUserId, customToken, locale]);
 
-  function handleCopySnippet() {
+  async function handleCopySnippet() {
     if (!customSnippet) return;
-    void navigator.clipboard?.writeText(customSnippet).catch(() => null);
-    setCopiedJson(true);
-    window.setTimeout(() => setCopiedJson(false), 1600);
+    await copyJsonPrompt(customSnippet);
   }
 
   if (subView === 'custom') {

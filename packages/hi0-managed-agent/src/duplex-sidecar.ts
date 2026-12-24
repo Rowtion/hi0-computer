@@ -1048,9 +1048,9 @@ export class ManagedDuplexSidecar {
       if (synthesisMode === 'app' && !abortController.signal.aborted) {
         const candidateHtml = sanitizeInteractiveHtmlApp(rawText, input.theme ?? 'dark');
         const smoke = candidateHtml
-          ? smokeTestInteractiveHtmlApp(candidateHtml)
+          ? await smokeTestInteractiveHtmlApp(candidateHtml, { signal: abortController.signal })
           : { ok: false, error: 'Empty HTML output.' };
-        if (!smoke.ok && smoke.error) {
+        if (!smoke.ok && smoke.error && !abortController.signal.aborted) {
           try {
             const repairSessionId = await sidecarAgent.newSessionId();
             const repairModelOpts: FxModelOptions = useLowEffort
@@ -1083,7 +1083,15 @@ export class ManagedDuplexSidecar {
                 repairedRawText,
                 input.theme ?? 'dark',
               );
-              if (repairedSanitized && smokeTestInteractiveHtmlApp(repairedSanitized).ok) {
+              if (
+                repairedSanitized &&
+                !abortController.signal.aborted &&
+                (
+                  await smokeTestInteractiveHtmlApp(repairedSanitized, {
+                    signal: abortController.signal,
+                  })
+                ).ok
+              ) {
                 rawText = repairedRawText;
               }
             }

@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { t } from '../i18n';
 import { hubFetch } from './hub-auth';
+import {
+  normalizeHubNetworkError,
+  parseHubJsonResponse,
+  resolveHubErrorMessage,
+} from './hub-response';
 
 export interface Hi0UpdateInfo {
   ok: boolean;
@@ -29,6 +34,9 @@ export interface Hi0AppUpdateSnapshot {
   speedBps: number;
   stagedAppPath: string | null;
   error: string | null;
+  errorCode?: string | null;
+  errorDetail?: string | null;
+  retryable?: boolean;
   updatedAt: number;
 }
 
@@ -46,15 +54,18 @@ export function useInAppUpdater(active: boolean) {
   const refreshStatus = useCallback(async () => {
     try {
       const res = await hubFetch('/api/system/update-status');
-      if (!res.ok) return;
-      const data = (await res.json()) as {
+      const parsed = await parseHubJsonResponse<{
         ok?: boolean;
         canSelfUpdate?: boolean;
         updater?: Hi0AppUpdateSnapshot;
-      };
-      if (data.ok) {
-        if (typeof data.canSelfUpdate === 'boolean') setCanSelfUpdate(data.canSelfUpdate);
-        if (data.updater) setUpdater(data.updater);
+      }>(res);
+      if (parsed.ok) {
+        if (typeof parsed.data.canSelfUpdate === 'boolean') {
+          setCanSelfUpdate(parsed.data.canSelfUpdate);
+        }
+        if (parsed.data.updater) {
+          setUpdater(parsed.data.updater);
+        }
       }
     } catch {
       // Ignore transient errors
@@ -88,15 +99,17 @@ export function useInAppUpdater(active: boolean) {
           sizeBytes: info.sizeBytes ?? null,
         }),
       });
-      const data = (await res.json()) as {
+      const parsed = await parseHubJsonResponse<{
         ok?: boolean;
         updater?: Hi0AppUpdateSnapshot;
-        error?: string;
-      };
-      if (res.ok && data.ok && data.updater) {
-        setUpdater(data.updater);
+      }>(res);
+      if (parsed.ok && parsed.data.updater) {
+        setUpdater(parsed.data.updater);
         return true;
       }
+      const apiErr = parsed.ok
+        ? { status: parsed.status, errorCode: 'INVALID_RESPONSE', retryable: true }
+        : parsed.error;
       setUpdater({
         phase: 'error',
         targetVersion: info.latestVersion,
@@ -105,11 +118,15 @@ export function useInAppUpdater(active: boolean) {
         percent: 0,
         speedBps: 0,
         stagedAppPath: null,
-        error: data.error || t('settings.update.errorStartDownload'),
+        error: resolveHubErrorMessage(apiErr, 'settings.update.errorStartDownload'),
+        errorCode: apiErr.errorCode,
+        errorDetail: apiErr.detail ?? null,
+        retryable: apiErr.retryable,
         updatedAt: Date.now(),
       });
       return false;
-    } catch {
+    } catch (err) {
+      const netErr = normalizeHubNetworkError(err);
       setUpdater({
         phase: 'error',
         targetVersion: info.latestVersion,
@@ -119,6 +136,9 @@ export function useInAppUpdater(active: boolean) {
         speedBps: 0,
         stagedAppPath: null,
         error: t('settings.update.errorNetworkDownload'),
+        errorCode: netErr.errorCode,
+        errorDetail: netErr.detail ?? null,
+        retryable: true,
         updatedAt: Date.now(),
       });
       return false;
@@ -128,18 +148,20 @@ export function useInAppUpdater(active: boolean) {
   const applyAndRestart = useCallback(async () => {
     try {
       const res = await hubFetch('/api/system/update-apply', { method: 'POST' });
-      const data = (await res.json()) as {
+      const parsed = await parseHubJsonResponse<{
         ok?: boolean;
         updater?: Hi0AppUpdateSnapshot;
-        error?: string;
-      };
-      if (res.ok && data.ok && data.updater) {
-        setUpdater(data.updater);
+      }>(res);
+      if (parsed.ok && parsed.data.updater) {
+        setUpdater(parsed.data.updater);
         window.setTimeout(() => {
           window.hi0Native?.quitForUpdate?.();
         }, 120);
         return true;
       }
+      const apiErr = parsed.ok
+        ? { status: parsed.status, errorCode: 'UPDATE_APPLY_FAILED', retryable: true }
+        : parsed.error;
       setUpdater((prev) => ({
         phase: 'error',
         targetVersion: prev?.targetVersion ?? null,
@@ -147,12 +169,16 @@ export function useInAppUpdater(active: boolean) {
         totalBytes: prev?.totalBytes ?? 0,
         percent: prev?.percent ?? 0,
         speedBps: 0,
-        stagedAppPath: null,
-        error: data.error || t('settings.update.errorApply'),
+        stagedAppPath: apiErr.retryable ? (prev?.stagedAppPath ?? null) : null,
+        error: resolveHubErrorMessage(apiErr, 'settings.update.errorApply'),
+        errorCode: apiErr.errorCode,
+        errorDetail: apiErr.detail ?? null,
+        retryable: apiErr.retryable,
         updatedAt: Date.now(),
       }));
       return false;
-    } catch {
+    } catch (err) {
+      const netErr = normalizeHubNetworkError(err);
       setUpdater((prev) => ({
         phase: 'error',
         targetVersion: prev?.targetVersion ?? null,
@@ -160,8 +186,11 @@ export function useInAppUpdater(active: boolean) {
         totalBytes: prev?.totalBytes ?? 0,
         percent: prev?.percent ?? 0,
         speedBps: 0,
-        stagedAppPath: null,
+        stagedAppPath: prev?.stagedAppPath ?? null,
         error: t('settings.update.errorNetworkApply'),
+        errorCode: netErr.errorCode,
+        errorDetail: netErr.detail ?? null,
+        retryable: true,
         updatedAt: Date.now(),
       }));
       return false;

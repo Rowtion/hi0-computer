@@ -1,8 +1,19 @@
-import { AlertTriangle, Loader2, Trash2 } from 'lucide-react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, Loader2, RotateCw, Trash2 } from 'lucide-react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  TechnicalDetailsDisclosure,
+  type TechnicalDetailEntry,
+} from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
+import { formatUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
+import {
+  normalizeHubNetworkError,
+  parseHubJsonResponse,
+  resolveHubErrorMessage,
+  type HubApiError,
+} from '../lib/hub-response';
 import { Button } from '../ui';
 
 interface UninstallPlanResponse {
@@ -53,13 +64,13 @@ export interface UninstallSectionProps {
 }
 
 export function UninstallSection({ disabled = false, onUninstalled }: UninstallSectionProps) {
-  const { t, tp } = useI18n();
+  const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion();
 
   const [open, setOpen] = useState(false);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [plan, setPlan] = useState<UninstallPlanResponse['plan'] | null>(null);
-  const [planError, setPlanError] = useState<string | null>(null);
+  const [planError, setPlanError] = useState<HubApiError | null>(null);
 
   const [removeRuntime, setRemoveRuntime] = useState(true);
   const [removeMcpAndSkills, setRemoveMcpAndSkills] = useState(true);
@@ -68,24 +79,32 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
   const [stopContainerEngine, setStopContainerEngine] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
-  const [execError, setExecError] = useState<string | null>(null);
+  const [execError, setExecError] = useState<HubApiError | null>(null);
   const [doneMessage, setDoneMessage] = useState<string | null>(null);
 
   const fetchPlan = useCallback(async () => {
     setLoadingPlan(true);
-    setPlanError(null);
     try {
       const res = await hubFetch('/api/system/uninstall-plan', { method: 'GET' });
-      const data = (await res.json()) as UninstallPlanResponse;
-      if (!res.ok || !data.ok || !data.plan) {
-        setPlanError(data.error || `HTTP ${res.status}`);
+      const parsed = await parseHubJsonResponse<UninstallPlanResponse>(res);
+      if (!parsed.ok) {
+        setPlanError(parsed.error);
+        setPlan(null);
+      } else if (!parsed.data.plan) {
+        setPlanError({
+          status: parsed.status,
+          errorCode: 'UNINSTALL_PLAN_FAILED',
+          retryable: true,
+          detail: 'Missing plan payload in /api/system/uninstall-plan response',
+        });
         setPlan(null);
       } else {
-        setPlan(data.plan);
+        setPlanError(null);
+        setPlan(parsed.data.plan);
         setRemoveWorkspace(false);
       }
     } catch (err) {
-      setPlanError(err instanceof Error ? err.message : String(err));
+      setPlanError(normalizeHubNetworkError(err));
       setPlan(null);
     } finally {
       setLoadingPlan(false);
@@ -94,6 +113,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
 
   useEffect(() => {
     if (!open) return;
+    setPlanError(null);
     setExecError(null);
     setDoneMessage(null);
     void fetchPlan();
@@ -125,9 +145,9 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
           removeAppBundle: false,
         }),
       });
-      const data = (await res.json()) as UninstallExecuteResponse;
-      if (!res.ok || !data.ok) {
-        setExecError(data.error || data.result?.errors?.join('; ') || `HTTP ${res.status}`);
+      const parsed = await parseHubJsonResponse<UninstallExecuteResponse>(res);
+      if (!parsed.ok) {
+        setExecError(parsed.error);
       } else {
         setDoneMessage(t('settings.general.uninstallDone'));
         if (onUninstalled) {
@@ -137,15 +157,72 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
         }
       }
     } catch (err) {
-      setExecError(err instanceof Error ? err.message : String(err));
+      setExecError(normalizeHubNetworkError(err));
     } finally {
       setSubmitting(false);
     }
   };
 
+  const planErrorFormatted = useMemo(
+    () =>
+      planError
+        ? formatUserError(planError.detail || `HTTP ${planError.status}`, {
+            fallbackMessage: resolveHubErrorMessage(
+              planError,
+              'errors.api.uninstallPlanFailed',
+              locale,
+            ),
+            locale,
+            context: 'uninstall',
+          })
+        : null,
+    [planError, locale],
+  );
+  const execErrorFormatted = useMemo(
+    () =>
+      execError
+        ? formatUserError(execError.detail || `HTTP ${execError.status}`, {
+            fallbackMessage: resolveHubErrorMessage(
+              execError,
+              'errors.api.uninstallFailed',
+              locale,
+            ),
+            locale,
+            context: 'uninstall',
+          })
+        : null,
+    [execError, locale],
+  );
+
+  const runtimeItemCount = plan ? plan.containers.length + plan.images.length : 0;
   const runtimeSummary = plan
-    ? [...plan.containers, ...plan.images].join(' · ') || t('settings.general.uninstallNone')
+    ? runtimeItemCount > 0
+      ? tp('settings.general.uninstallRuntimeCount', runtimeItemCount)
+      : t('settings.general.uninstallNone')
     : '';
+  const planTechnicalDetails = useMemo<TechnicalDetailEntry[]>(() => {
+    if (!plan) return [];
+    const entries: TechnicalDetailEntry[] = [];
+    if (plan.containers.length > 0) {
+      entries.push({ label: 'Containers', value: plan.containers.join(', ') });
+    }
+    if (plan.images.length > 0) {
+      entries.push({ label: 'Images', value: plan.images.join(', ') });
+    }
+    if (plan.connectedMcpClients.length > 0) {
+      entries.push({
+        label: 'Config paths',
+        value: plan.connectedMcpClients.map((c) => `${c.name}: ${c.configPath}`).join('\n'),
+      });
+    }
+    if (plan.workspaceDir) {
+      entries.push({ label: 'Workspace', value: plan.workspaceDir });
+    }
+    if (plan.appleContainerInstalled) {
+      entries.push({ label: 'Stop command', value: 'container system stop' });
+    }
+    return entries;
+  }, [plan]);
   const mcpSummary = plan
     ? plan.connectedMcpClients.length > 0 || plan.installedSkillDirs.length > 0
       ? [
@@ -188,7 +265,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
 
       <AnimatePresence initial={false}>
         {open ? (
-          <motion.div
+          <m.div
             key="inline-uninstall-confirm"
             className="hi0-macset__inline-confirm-wrap"
             role="alertdialog"
@@ -220,13 +297,33 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                 </div>
               </div>
 
-              {loadingPlan && !plan ? (
+              {loadingPlan && !plan && !planError ? (
                 <div className="hi0-macset__uninstall-status">
                   <Loader2 size={13} className="hi0-spin" aria-hidden="true" />
                   <span>{t('settings.general.uninstallLoading')}</span>
                 </div>
               ) : planError ? (
-                <div className="hi0-macset__uninstall-error">{planError}</div>
+                <div className="hi0-macset__uninstall-error-block" role="alert">
+                  <div className="hi0-macset__uninstall-error-row">
+                    <span className="hi0-macset__uninstall-error">
+                      {resolveHubErrorMessage(planError, 'errors.api.uninstallPlanFailed')}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={loadingPlan}
+                      disabled={loadingPlan}
+                      onClick={() => void fetchPlan()}
+                    >
+                      <RotateCw size={12} aria-hidden="true" />
+                      <span>{t('errorBoundary.retry')}</span>
+                    </Button>
+                  </div>
+                  <TechnicalDetailsDisclosure
+                    compact
+                    details={planErrorFormatted?.technicalDetail ?? planError.detail}
+                  />
+                </div>
               ) : plan ? (
                 <>
                   <div className="hi0-macset__uninstall-list">
@@ -241,9 +338,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                         <span className="hi0-macset__uninstall-item-label">
                           {t('settings.general.uninstallOptRuntime')}
                         </span>
-                        <span className="hi0-macset__uninstall-item-meta hi0-macset__mono">
-                          {runtimeSummary}
-                        </span>
+                        <span className="hi0-macset__uninstall-item-meta">{runtimeSummary}</span>
                       </span>
                     </label>
 
@@ -301,10 +396,12 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                           <span className="hi0-macset__uninstall-item-label">
                             {t('settings.general.uninstallOptWorkspace')}
                           </span>
-                          <span className="hi0-macset__uninstall-item-meta hi0-macset__mono">
+                          <span className="hi0-macset__uninstall-item-meta">
                             {plan.workspaceProtectedReason
                               ? plan.workspaceProtectedReason
-                              : `${plan.workspaceDir} (${formatSize(plan.workspaceBytes)})`}
+                              : t('settings.general.uninstallWorkspaceSize', {
+                                  size: formatSize(plan.workspaceBytes),
+                                })}
                           </span>
                         </span>
                       </label>
@@ -322,17 +419,28 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                           <span className="hi0-macset__uninstall-item-label">
                             {t('settings.general.uninstallOptStopEngine')}
                           </span>
-                          <span className="hi0-macset__uninstall-item-meta hi0-macset__mono">
-                            container system stop
+                          <span className="hi0-macset__uninstall-item-meta">
+                            {t('settings.general.uninstallStopEngineMeta')}
                           </span>
                         </span>
                       </label>
                     ) : null}
                   </div>
+                  <TechnicalDetailsDisclosure compact details={planTechnicalDetails} />
                 </>
               ) : null}
 
-              {execError ? <div className="hi0-macset__uninstall-error">{execError}</div> : null}
+              {execError ? (
+                <div className="hi0-macset__uninstall-error-block" role="alert">
+                  <div className="hi0-macset__uninstall-error">
+                    {resolveHubErrorMessage(execError, 'errors.api.uninstallFailed')}
+                  </div>
+                  <TechnicalDetailsDisclosure
+                    compact
+                    details={execErrorFormatted?.technicalDetail ?? execError.detail}
+                  />
+                </div>
+              ) : null}
               {doneMessage ? (
                 <div className="hi0-macset__uninstall-done" role="status">
                   {doneMessage}
@@ -364,7 +472,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                 </Button>
               </div>
             </div>
-          </motion.div>
+          </m.div>
         ) : null}
       </AnimatePresence>
     </>

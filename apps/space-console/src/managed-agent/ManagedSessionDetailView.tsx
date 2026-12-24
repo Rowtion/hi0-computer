@@ -16,6 +16,7 @@ import {
 import { Alert, Badge, Button, EmptyState, Input, SegmentedControl, Textarea } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { useI18n } from '../i18n';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import {
   buildOutputThumbUrl,
   isImageOutputItem,
@@ -169,23 +170,13 @@ function ToolTracesList({
 }) {
   const { t, tp, locale } = useI18n();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
-    };
-  }, []);
+  const { copiedKeys, copyKey } = useKeyedCopyFeedback(1400);
 
   if (traces.length === 0) return null;
 
   const handleCopy = (id: string, text: string) => {
     if (!text) return;
-    void navigator.clipboard?.writeText(text).catch(() => null);
-    setCopiedId(id);
-    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1400);
+    void copyKey(id, text);
   };
 
   return (
@@ -275,7 +266,7 @@ function ToolTracesList({
                         className="hi0-msess__io-copy"
                         onClick={() => handleCopy(`in:${tr.callId}`, parsed.inputBlock)}
                       >
-                        {copiedId === `in:${tr.callId}` ? (
+                        {copiedKeys[`in:${tr.callId}`] ? (
                           <Check size={11.5} aria-hidden="true" />
                         ) : (
                           <Copy size={11.5} aria-hidden="true" />
@@ -297,7 +288,7 @@ function ToolTracesList({
                         className="hi0-msess__io-copy"
                         onClick={() => handleCopy(`out:${tr.callId}`, parsed.outputBlock)}
                       >
-                        {copiedId === `out:${tr.callId}` ? (
+                        {copiedKeys[`out:${tr.callId}`] ? (
                           <Check size={11.5} aria-hidden="true" />
                         ) : (
                           <Copy size={11.5} aria-hidden="true" />

@@ -78,6 +78,25 @@ export interface HubStatusSnapshot {
   recentLaunchIssues: readonly LaunchCompatibilityIssue[];
 }
 
+export interface HubStatusAppSlice {
+  loaded: boolean;
+  controlState: ControlState;
+  controlLocked: boolean;
+  waitingExternalTakeover: boolean;
+  externalTakeoverDeadlineAt: number | null;
+  vmRunning: boolean;
+  waylandReady: boolean;
+  bootstrapPhase: string | null;
+  workspaceDir: string;
+  firewallActive: boolean;
+  blockedCidrs: readonly string[];
+  egressMode: NetworkEgressMode;
+  apps: GuestAppInfo[];
+  bootstrapIssue: StageBootstrapIssue | null;
+  needsOnboardingReset: boolean;
+  recentLaunchIssues: readonly LaunchCompatibilityIssue[];
+}
+
 const ACTIVE_BOOTSTRAP_PHASES = new Set([
   'checking',
   'starting_engine',
@@ -126,6 +145,66 @@ let snapshot: HubStatusSnapshot = {
   recentLaunchIssues: [],
 };
 
+let appSliceSnapshot: HubStatusAppSlice = {
+  loaded: snapshot.loaded,
+  controlState: snapshot.controlState,
+  controlLocked: snapshot.controlLocked,
+  waitingExternalTakeover: snapshot.waitingExternalTakeover,
+  externalTakeoverDeadlineAt: snapshot.externalTakeoverDeadlineAt,
+  vmRunning: snapshot.vmRunning,
+  waylandReady: snapshot.waylandReady,
+  bootstrapPhase: snapshot.bootstrapPhase,
+  workspaceDir: snapshot.workspaceDir,
+  firewallActive: snapshot.firewallActive,
+  blockedCidrs: snapshot.blockedCidrs,
+  egressMode: snapshot.egressMode,
+  apps: snapshot.apps,
+  bootstrapIssue: snapshot.bootstrapIssue,
+  needsOnboardingReset: snapshot.needsOnboardingReset,
+  recentLaunchIssues: snapshot.recentLaunchIssues,
+};
+
+function syncAppSliceSnapshot(): void {
+  if (
+    appSliceSnapshot.loaded === snapshot.loaded &&
+    appSliceSnapshot.controlState === snapshot.controlState &&
+    appSliceSnapshot.controlLocked === snapshot.controlLocked &&
+    appSliceSnapshot.waitingExternalTakeover === snapshot.waitingExternalTakeover &&
+    appSliceSnapshot.externalTakeoverDeadlineAt === snapshot.externalTakeoverDeadlineAt &&
+    appSliceSnapshot.vmRunning === snapshot.vmRunning &&
+    appSliceSnapshot.waylandReady === snapshot.waylandReady &&
+    appSliceSnapshot.bootstrapPhase === snapshot.bootstrapPhase &&
+    appSliceSnapshot.workspaceDir === snapshot.workspaceDir &&
+    appSliceSnapshot.firewallActive === snapshot.firewallActive &&
+    appSliceSnapshot.blockedCidrs === snapshot.blockedCidrs &&
+    appSliceSnapshot.egressMode === snapshot.egressMode &&
+    appSliceSnapshot.apps === snapshot.apps &&
+    appSliceSnapshot.bootstrapIssue === snapshot.bootstrapIssue &&
+    appSliceSnapshot.needsOnboardingReset === snapshot.needsOnboardingReset &&
+    appSliceSnapshot.recentLaunchIssues === snapshot.recentLaunchIssues
+  ) {
+    return;
+  }
+  appSliceSnapshot = {
+    loaded: snapshot.loaded,
+    controlState: snapshot.controlState,
+    controlLocked: snapshot.controlLocked,
+    waitingExternalTakeover: snapshot.waitingExternalTakeover,
+    externalTakeoverDeadlineAt: snapshot.externalTakeoverDeadlineAt,
+    vmRunning: snapshot.vmRunning,
+    waylandReady: snapshot.waylandReady,
+    bootstrapPhase: snapshot.bootstrapPhase,
+    workspaceDir: snapshot.workspaceDir,
+    firewallActive: snapshot.firewallActive,
+    blockedCidrs: snapshot.blockedCidrs,
+    egressMode: snapshot.egressMode,
+    apps: snapshot.apps,
+    bootstrapIssue: snapshot.bootstrapIssue,
+    needsOnboardingReset: snapshot.needsOnboardingReset,
+    recentLaunchIssues: snapshot.recentLaunchIssues,
+  };
+}
+
 const listeners = new Set<() => void>();
 let pollConsumers = 0;
 let pollTimer: number | null = null;
@@ -134,6 +213,7 @@ let visibilityWired = false;
 let prefsSeeded = false;
 
 function emit(): void {
+  syncAppSliceSnapshot();
   for (const listener of listeners) {
     listener();
   }
@@ -512,6 +592,10 @@ export function getHubStatusSnapshot(): HubStatusSnapshot {
   return snapshot;
 }
 
+export function getHubStatusAppSliceSnapshot(): HubStatusAppSlice {
+  return appSliceSnapshot;
+}
+
 export function useHubStatusSelector<T>(selector: (s: HubStatusSnapshot) => T): T {
   return useSyncExternalStore(
     subscribe,
@@ -520,8 +604,19 @@ export function useHubStatusSelector<T>(selector: (s: HubStatusSnapshot) => T): 
   );
 }
 
-export function useHubStatusPolling(enabled = true): HubStatusSnapshot {
-  const snap = useSyncExternalStore(subscribe, getHubStatusSnapshot, getHubStatusSnapshot);
+/**
+ * Subscribes to non-resource, non-GPU hub status fields so fluctuating VM resource
+ * polls (`memoryAvailableMb`, `diskFreeGb`) never re-render the root App shell.
+ */
+export function useHubStatusAppSlice(): HubStatusAppSlice {
+  return useSyncExternalStore(
+    subscribe,
+    getHubStatusAppSliceSnapshot,
+    getHubStatusAppSliceSnapshot,
+  );
+}
+
+export function useHubStatusPollingLifecycle(enabled = true): void {
   useEffect(() => {
     if (!enabled) return;
     pollConsumers += 1;
@@ -535,5 +630,4 @@ export function useHubStatusPolling(enabled = true): HubStatusSnapshot {
       reconcileTimer();
     };
   }, [enabled]);
-  return snap;
 }

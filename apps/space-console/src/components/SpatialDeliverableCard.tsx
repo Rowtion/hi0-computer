@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
+import { useCopyFeedback } from '../lib/clipboard';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { openInFinder } from '../settings/space-types';
@@ -201,9 +203,10 @@ export function SpatialDeliverableCard({
   const actions = useIntelligentUiActions();
   const menuId = useId();
   const menuTriggerId = `${menuId}-trigger`;
+  const { notifyWarning } = useActionFeedback();
   const [saving, setSaving] = useState(false);
   const [pinnedFeedback, setPinnedFeedback] = useState(false);
-  const [copiedFeedback, setCopiedFeedback] = useState(false);
+  const { copied: copiedFeedback, copy: copyDeliverableContent } = useCopyFeedback(1600);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [fetchedPreviewUrl, setFetchedPreviewUrl] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -211,17 +214,12 @@ export function SpatialDeliverableCard({
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const menuPanelRef = useRef<HTMLDivElement | null>(null);
   const pinTimerRef = useRef<number | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (pinTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(pinTimerRef.current);
         pinTimerRef.current = null;
-      }
-      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
       }
     };
   }, []);
@@ -527,25 +525,12 @@ export function SpatialDeliverableCard({
                 resolvedTitle,
               )
             : deliverable.rawText.trim();
-      if (!text || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
-      try {
-        await navigator.clipboard.writeText(text);
-        setCopiedFeedback(true);
-        if (copyTimerRef.current !== null && typeof window !== 'undefined') {
-          window.clearTimeout(copyTimerRef.current);
-        }
-        if (typeof window !== 'undefined') {
-          copyTimerRef.current = window.setTimeout(() => {
-            setCopiedFeedback(false);
-            copyTimerRef.current = null;
-          }, 1600);
-        }
-      } catch {
-        // Clipboard permission unavailable
-      }
+      if (!text) return;
+      await copyDeliverableContent(text);
     },
     [
       closeOverflowMenu,
+      copyDeliverableContent,
       deliverable.document,
       deliverable.html,
       deliverable.kind,
@@ -567,7 +552,10 @@ export function SpatialDeliverableCard({
           targetPath = await persistDeliverableToOutputs();
         }
         if (targetPath) {
-          await openInFinder(normalizeWorkspaceRel(targetPath), 'reveal');
+          const ok = await openInFinder(normalizeWorkspaceRel(targetPath), 'reveal');
+          if (!ok) {
+            notifyWarning(t('feedback.finderOpenFailed'), targetPath);
+          }
         }
       } catch (err) {
         setSaveError(err instanceof Error ? err.message : t('managed.status.error'));
@@ -575,7 +563,14 @@ export function SpatialDeliverableCard({
         setSaving(false);
       }
     },
-    [closeOverflowMenu, deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
+    [
+      closeOverflowMenu,
+      deliverable.savedOutputPath,
+      notifyWarning,
+      persistDeliverableToOutputs,
+      saving,
+      t,
+    ],
   );
 
   const isSynthesizingUnfinished = Boolean(deliverable.synthesizing && !hasReadyContent);

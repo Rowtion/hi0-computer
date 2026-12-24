@@ -1,5 +1,5 @@
 import { useId, useMemo, useState } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
 import { buildOutputThumbUrl, isImageOutputItem } from '../lib/outputs-model';
@@ -185,7 +185,7 @@ export function DockOutputsStack({
               const targetY = -18 - (1 - Math.abs(offset)) * 6;
               const targetRot = offset * 10;
               return (
-                <motion.span
+                <m.span
                   key={item.path}
                   className="hi0-dock-stack-peek__card"
                   initial={{ opacity: 0, x: 0, y: 6, scale: 0.72, rotate: 0 }}
@@ -208,7 +208,7 @@ export function DockOutputsStack({
                   ) : (
                     <OutputFileIcon name={item.name} isDirectory={item.isDirectory} size={18} />
                   )}
-                </motion.span>
+                </m.span>
               );
             })}
           </div>

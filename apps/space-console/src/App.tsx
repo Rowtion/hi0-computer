@@ -40,10 +40,7 @@ import {
 } from './managed-agent/spatial-deliverable-store';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import { useManagedAgent } from './managed-agent/useManagedAgent';
-import {
-  SpaceQuickLookOverlay,
-  type QuickLookOriginRect,
-} from './components/SpaceQuickLookOverlay';
+import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
@@ -97,6 +94,9 @@ const SettingsModal = lazyWithReload(() =>
 const Hi0Onboarding = lazyWithReload(() =>
   import('./onboarding/Hi0Onboarding').then((m) => ({ default: m.Hi0Onboarding })),
 );
+const SpaceQuickLookOverlay = lazyWithReload(() =>
+  import('./components/SpaceQuickLookOverlay').then((m) => ({ default: m.SpaceQuickLookOverlay })),
+);
 import type { Hi0UpdateInfo } from './lib/use-in-app-updater';
 import {
   openInFinder,
@@ -113,7 +113,8 @@ import {
   isPinnedDockApp,
   type GuestAppInfo,
 } from './app-catalog';
-import { applyHostSuggestedLocale, setLocale, useI18n } from './i18n';
+import { applyHostSuggestedLocale, formatTime, setLocale, t as i18nT, useI18n } from './i18n';
+import { useActionFeedback } from './lib/action-feedback';
 import {
   appendViewerTokenToUrl,
   hubFetch,
@@ -122,13 +123,25 @@ import {
   updateMcpViewerToken,
 } from './lib/hub-auth';
 import {
+  appendActivityChunk,
+  applyActivityDone,
+  applyActivitySnapshot,
+  applyActivityStart,
+  getActivityEntriesSnapshot,
+  useActivityEntries,
+  useActivitySummaryMeta,
+  useLiveHierarchies,
+} from './stores/activity-store';
+import {
+  getHubStatusSnapshot,
   isWaylandSystemWaking,
   refreshHubStatus,
   setHubApps,
   setHubBootstrapIssue,
   setHubControlPatch,
   setHubWorkspaceDir,
-  useHubStatusPolling,
+  useHubStatusAppSlice,
+  useHubStatusPollingLifecycle,
 } from './stores/hub-status-store';
 import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
 import { WlandStage, type ActiveBrowserCanvasSummary, type RuntimeAppId } from './WlandStage';
@@ -180,14 +193,6 @@ function detectImageMime(file: File): string {
   if (lowerName.endsWith('.png')) return 'image/png';
   if (lowerName.endsWith('.webp')) return 'image/webp';
   return 'image/jpeg';
-}
-
-interface DesktopNotificationPayload {
-  id: string;
-  title: string;
-  body?: string;
-  tone: 'info' | 'success' | 'warning';
-  createdAt?: string;
 }
 
 export function App() {
@@ -399,7 +404,8 @@ export function App() {
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
 
-  const hubStatus = useHubStatusPolling(true);
+  useHubStatusPollingLifecycle(true);
+  const hubStatus = useHubStatusAppSlice();
   const statusReady = hubStatus.loaded;
   const controlState = hubStatus.controlState;
   const controlLocked = hubStatus.controlLocked;
@@ -408,10 +414,10 @@ export function App() {
   const waylandReady = hubStatus.waylandReady;
   const vmRunning = hubStatus.vmRunning;
   const bootstrapIssue = hubStatus.bootstrapIssue;
-  const vmResources = hubStatus.resources;
-  const vmGpu = hubStatus.gpu;
   const workspaceDir = hubStatus.workspaceDir;
   const apps = hubStatus.apps;
+  const needsOnboardingReset = hubStatus.needsOnboardingReset;
+  const recentLaunchIssues = hubStatus.recentLaunchIssues;
 
   const [hubOffline, setHubOffline] = useState(false);
   const [retryingOffline, setRetryingOffline] = useState(false);
@@ -491,9 +497,14 @@ export function App() {
     });
   }, []);
   const [quickLookPath, setQuickLookPath] = useState<string | null>(null);
+  const [quickLookMounted, setQuickLookMounted] = useState(false);
   const [quickLookSiblings, setQuickLookSiblings] = useState<LiveWorkspaceOutput[] | null>(null);
   const [quickLookOriginRect, setQuickLookOriginRect] = useState<QuickLookOriginRect | null>(null);
   const quickLookAutoOpenedRef = useRef(false);
+
+  useEffect(() => {
+    if (quickLookPath) setQuickLookMounted(true);
+  }, [quickLookPath]);
 
   const openQuickLook = useCallback(
     (
@@ -578,8 +589,13 @@ export function App() {
 
   const [windows, setWindows] = useState<WindowEntry[]>([]);
   const [agentActivity, setAgentActivity] = useState<LocalizableActivitySummary | null>(null);
-  const [activityEntries, setActivityEntries] = useState<LiveActivityEntry[]>([]);
-  const [liveHierarchies, setLiveHierarchies] = useState<LiveActivityHierarchy[]>([]);
+  const {
+    runningActivityEntry,
+    latestActivityEntry,
+    hasEntries: hasActivityEntries,
+  } = useActivitySummaryMeta();
+  const activityEntries = useActivityEntries();
+  const liveHierarchies = useLiveHierarchies();
   const [recentOutputs, setRecentOutputs] = useState<LiveWorkspaceOutput[]>([]);
   const [outputsSeenAtMs, setOutputsSeenAtMs] = useState<number | null>(() =>
     readOutputsSeenAtMs(),
@@ -635,15 +651,8 @@ export function App() {
     setSettingsRequestedRoute((prev) => ({ route, seq: (prev?.seq ?? 0) + 1 }));
     setSettingsOpen(true);
   }, []);
-  const [toasts, setToasts] = useState<DesktopNotificationPayload[]>([]);
+  const { toasts, pushToast: pushDesktopToast, dismissToast, notifyWarning } = useActionFeedback();
   const seenLaunchIssuesRef = useRef<Set<string>>(new Set());
-
-  const pushDesktopToast = useCallback((toast: DesktopNotificationPayload, durationMs = 5500) => {
-    setToasts((prev) => [...prev.slice(-2), toast]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== toast.id));
-    }, durationMs);
-  }, []);
 
   const handleSpaceFilesUploaded = useCallback(
     (result: SpaceUploadBatchResult) => {
@@ -819,7 +828,7 @@ export function App() {
   // Sync onboarding reset & launch compatibility notifications from shared hub-status store
   // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
-    if (hubStatus.needsOnboardingReset && !embedMode && !settingsOpenRef.current) {
+    if (needsOnboardingReset && !embedMode && !settingsOpenRef.current) {
       try {
         localStorage.removeItem('hi0.onboarding.v1.done');
       } catch {
@@ -827,10 +836,10 @@ export function App() {
       }
       setOsOnboardingOpen(true);
     }
-  }, [hubStatus.needsOnboardingReset, embedMode]);
+  }, [needsOnboardingReset, embedMode]);
 
   useEffect(() => {
-    for (const issue of hubStatus.recentLaunchIssues) {
+    for (const issue of recentLaunchIssues) {
       if (issue.code !== 'WAYLAND_INCOMPATIBLE') continue;
       const dedupeKey = `${issue.app}:${issue.detectedAt ?? ''}`;
       if (seenLaunchIssuesRef.current.has(dedupeKey)) continue;
@@ -847,7 +856,7 @@ export function App() {
         11000,
       );
     }
-  }, [hubStatus.recentLaunchIssues, pushDesktopToast, t]);
+  }, [recentLaunchIssues, pushDesktopToast, t]);
 
   const refreshStatus = useCallback(async () => {
     await refreshHubStatus();
@@ -1167,21 +1176,20 @@ export function App() {
               }
             } else if (ext.type === 'ui.timer_fired' && !mcpEmbedMode) {
               const timerLabel =
-                typeof ext.label === 'string' && ext.label.trim() ? ext.label.trim() : 'Timer';
+                typeof ext.label === 'string' && ext.label.trim()
+                  ? ext.label.trim()
+                  : i18nT('desktop.timer.defaultLabel');
               const timerId =
                 typeof ext.timerId === 'string' && ext.timerId.trim()
                   ? ext.timerId.trim()
                   : String(Date.now());
-              const isZh =
-                typeof document !== 'undefined' &&
-                document.documentElement.lang.toLowerCase().startsWith('zh');
               pushDesktopToast(
                 {
                   id: `timer_${timerId}`,
-                  title: isZh ? '提醒时间到了' : 'Reminder Due',
+                  title: i18nT('desktop.timer.dueTitle'),
                   body: timerLabel,
                   tone: 'info',
-                  createdAt: new Date().toLocaleTimeString([], {
+                  createdAt: formatTime(Date.now(), {
                     hour: '2-digit',
                     minute: '2-digit',
                   }),
@@ -1445,7 +1453,10 @@ export function App() {
               };
 
           if (msg.type === 'activity.snapshot') {
-            setActivityEntries(Array.isArray(msg.entries) ? msg.entries : []);
+            applyActivitySnapshot(
+              Array.isArray(msg.entries) ? msg.entries : [],
+              Array.isArray(msg.liveHierarchies) ? msg.liveHierarchies : undefined,
+            );
             const incomingOutputs = Array.isArray(msg.recentOutputs) ? msg.recentOutputs : [];
             recentOutputsRef.current = incomingOutputs;
             setRecentOutputs(incomingOutputs);
@@ -1471,9 +1482,6 @@ export function App() {
             if (Array.isArray(msg.pendingFolderLinkRequests)) {
               setPendingFolderLinks(msg.pendingFolderLinkRequests);
             }
-            if (Array.isArray(msg.liveHierarchies)) {
-              setLiveHierarchies(msg.liveHierarchies);
-            }
           } else if (msg.type === 'space.folder_link.requested') {
             setPendingFolderLinks((prev) => [
               ...prev.filter((r) => r.id !== msg.request.id),
@@ -1485,15 +1493,7 @@ export function App() {
               void refreshStatus();
             }
           } else if (msg.type === 'activity.start') {
-            setActivityEntries((prev) =>
-              [msg.entry, ...prev.filter((e) => e.actionId !== msg.entry.actionId)].slice(0, 500),
-            );
-            if (msg.liveHierarchy) {
-              const incomingH = msg.liveHierarchy;
-              setLiveHierarchies((prev) =>
-                [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12),
-              );
-            }
+            applyActivityStart(msg.entry, msg.liveHierarchy);
             if (msg.entry.client !== 'hi0-builtin') {
               setRecentMcpClients((prev) =>
                 [
@@ -1503,13 +1503,7 @@ export function App() {
               );
             }
           } else if (msg.type === 'activity.chunk') {
-            setActivityEntries((prev) =>
-              prev.map((ent) =>
-                ent.actionId === msg.actionId
-                  ? { ...ent, outputTail: `${ent.outputTail}${msg.chunk}`.slice(-16_000) }
-                  : ent,
-              ),
-            );
+            appendActivityChunk(msg.actionId, msg.chunk);
           } else if (msg.type === 'activity.highlight') {
             const incoming: LiveActivityHighlight = {
               ...msg.highlight,
@@ -1536,15 +1530,7 @@ export function App() {
               highlightTimerRef.current = null;
             }, holdMs);
           } else if (msg.type === 'activity.done') {
-            setActivityEntries((prev) =>
-              [msg.entry, ...prev.filter((e) => e.actionId !== msg.entry.actionId)].slice(0, 500),
-            );
-            if (msg.liveHierarchy) {
-              const incomingH = msg.liveHierarchy;
-              setLiveHierarchies((prev) =>
-                [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12),
-              );
-            }
+            applyActivityDone(msg.entry, msg.liveHierarchy);
             if (Array.isArray(msg.recentOutputs)) {
               setRecentOutputs(msg.recentOutputs);
             }
@@ -1641,17 +1627,41 @@ export function App() {
   const handleTakeover = useCallback(
     (locked = true) => {
       lastHumanInputAtRef.current = Date.now();
+      const prevSnap = getHubStatusSnapshot();
+      const prevControl = {
+        controlState: prevSnap.controlState,
+        controlLocked: prevSnap.controlLocked,
+        waitingExternalTakeover: prevSnap.waitingExternalTakeover,
+      };
       setHubControlPatch({ controlState: 'HUMAN_TAKEOVER', controlLocked: locked });
       const sent = sendControl({ type: 'control.takeover', clientId: consoleClientId, locked });
       if (!sent) {
-        void hubFetch('/api/control/takeover', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clientId: consoleClientId, locked }),
-        }).catch(() => null);
+        void (async () => {
+          try {
+            const res = await hubFetch('/api/control/takeover', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ clientId: consoleClientId, locked }),
+            });
+            const data = (await res.json().catch(() => null)) as {
+              ok?: boolean;
+              error?: string;
+            } | null;
+            if (!res.ok || data?.ok === false) {
+              setHubControlPatch(prevControl);
+              notifyWarning(
+                t('feedback.agentControlFailed'),
+                data?.error ?? t('desktop.error.serviceUnavailable'),
+              );
+            }
+          } catch {
+            setHubControlPatch(prevControl);
+            notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+          }
+        })();
       }
     },
-    [sendControl, consoleClientId],
+    [sendControl, consoleClientId, notifyWarning, t],
   );
 
   const handleLockHuman = useCallback(() => {
@@ -1669,13 +1679,29 @@ export function App() {
       clearClipboard: true,
     });
     if (!sent) {
-      void hubFetch('/api/control/handback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clientId: consoleClientId }),
-      }).catch(() => null);
+      void (async () => {
+        try {
+          const res = await hubFetch('/api/control/handback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clientId: consoleClientId }),
+          });
+          const data = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            error?: string;
+          } | null;
+          if (!res.ok || data?.ok === false) {
+            notifyWarning(
+              t('feedback.agentControlFailed'),
+              data?.error ?? t('desktop.error.serviceUnavailable'),
+            );
+          }
+        } catch {
+          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+        }
+      })();
     }
-  }, [sendControl, consoleClientId]);
+  }, [sendControl, consoleClientId, notifyWarning, t]);
 
   const handlePauseAgent = useCallback(() => {
     const managedRunning =
@@ -1686,7 +1712,7 @@ export function App() {
     if (managedRunning) {
       void managedAgent.cancel();
     }
-    const hasRunningExternalMcp = activityEntries.some(
+    const hasRunningExternalMcp = getActivityEntriesSnapshot().some(
       (entry) =>
         entry.status === 'running' && Boolean(entry.client) && entry.client !== 'hi0-builtin',
     );
@@ -1694,19 +1720,59 @@ export function App() {
       handleTakeover(false);
       return;
     }
+    const prevSnap = getHubStatusSnapshot();
+    const prevControl = {
+      controlState: prevSnap.controlState,
+      controlLocked: prevSnap.controlLocked,
+      waitingExternalTakeover: prevSnap.waitingExternalTakeover,
+    };
     setHubControlPatch({ controlState: 'PAUSED' });
     const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
     if (!sent) {
-      void hubFetch('/api/control/pause', { method: 'POST' }).catch(() => null);
+      void (async () => {
+        try {
+          const res = await hubFetch('/api/control/pause', { method: 'POST' });
+          const data = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            error?: string;
+          } | null;
+          if (!res.ok || data?.ok === false) {
+            setHubControlPatch(prevControl);
+            notifyWarning(
+              t('feedback.agentControlFailed'),
+              data?.error ?? t('desktop.error.serviceUnavailable'),
+            );
+          }
+        } catch {
+          setHubControlPatch(prevControl);
+          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+        }
+      })();
     }
-  }, [activityEntries, consoleClientId, handleTakeover, managedAgent, sendControl]);
+  }, [consoleClientId, handleTakeover, managedAgent, notifyWarning, sendControl, t]);
 
   const handleResumeAgent = useCallback(() => {
     const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
     if (!sent) {
-      void hubFetch('/api/control/resume', { method: 'POST' }).catch(() => null);
+      void (async () => {
+        try {
+          const res = await hubFetch('/api/control/resume', { method: 'POST' });
+          const data = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            error?: string;
+          } | null;
+          if (!res.ok || data?.ok === false) {
+            notifyWarning(
+              t('feedback.agentControlFailed'),
+              data?.error ?? t('desktop.error.serviceUnavailable'),
+            );
+          }
+        } catch {
+          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+        }
+      })();
     }
-  }, [sendControl, consoleClientId]);
+  }, [sendControl, consoleClientId, notifyWarning, t]);
 
   // Mark workspace outputs as seen whenever the user is viewing the Historical Tasks panel
   useEffect(() => {
@@ -1840,7 +1906,10 @@ export function App() {
       cls.kind === 'installer' ||
       cls.kind === 'binary'
     ) {
-      void openInFinder(cleanRel);
+      const ok = await openInFinder(cleanRel);
+      if (!ok) {
+        notifyWarning(t('feedback.finderOpenFailed'), workspacePath);
+      }
       return;
     }
     if (cls.kind === 'preview' || cls.kind === 'editor' || cls.kind === 'browser') {
@@ -1848,7 +1917,10 @@ export function App() {
       return;
     }
     if (!cleanRel || workspacePath.trim().endsWith('/')) {
-      void openInFinder(cleanRel.replace(/\/+$/, ''));
+      const ok = await openInFinder(cleanRel.replace(/\/+$/, ''));
+      if (!ok) {
+        notifyWarning(t('feedback.finderOpenFailed'), workspacePath);
+      }
       return;
     }
     try {
@@ -2099,23 +2171,47 @@ export function App() {
         },
         body: file,
       });
-      if (!res.ok) return;
-      const body = (await res.json()) as WallpaperResponse;
-      if (body.ok && body.url) {
-        const resolvedUrl = appendViewerTokenToUrl(body.url);
-        setCustomWallpaperUrl(resolvedUrl);
-        syncCustomWallpaper(resolvedUrl);
-        void selectWallpaper({ kind: 'custom' });
+      const body = (await res.json().catch(() => ({ ok: false }))) as WallpaperResponse & {
+        error?: string;
+      };
+      if (!res.ok || !body.ok || !body.url) {
+        notifyWarning(
+          t('feedback.wallpaperUploadFailed'),
+          body.error ?? t('desktop.error.serviceUnavailable'),
+        );
+        return;
       }
+      const resolvedUrl = appendViewerTokenToUrl(body.url);
+      setCustomWallpaperUrl(resolvedUrl);
+      syncCustomWallpaper(resolvedUrl);
+      void selectWallpaper({ kind: 'custom' });
+    } catch {
+      notifyWarning(t('feedback.wallpaperUploadFailed'), t('desktop.error.serviceUnavailable'));
     } finally {
       setUploadingWallpaper(false);
     }
   }
 
   async function handleRemoveCustomWallpaper() {
-    await hubFetch('/api/wallpaper', { method: 'DELETE' });
+    const prevWallpaperUrl = customWallpaperUrl;
     setCustomWallpaperUrl(null);
     syncCustomWallpaper(null);
+    try {
+      const res = await hubFetch('/api/wallpaper', { method: 'DELETE' });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || data?.ok === false) {
+        setCustomWallpaperUrl(prevWallpaperUrl);
+        syncCustomWallpaper(prevWallpaperUrl);
+        notifyWarning(
+          t('feedback.wallpaperRemoveFailed'),
+          data?.error ?? t('desktop.error.serviceUnavailable'),
+        );
+      }
+    } catch {
+      setCustomWallpaperUrl(prevWallpaperUrl);
+      syncCustomWallpaper(prevWallpaperUrl);
+      notifyWarning(t('feedback.wallpaperRemoveFailed'), t('desktop.error.serviceUnavailable'));
+    }
   }
 
   async function handleRestartVm() {
@@ -2202,6 +2298,10 @@ export function App() {
     try {
       const result = await selectSpaceDir(trimmed);
       if (!result.ok || !result.spaceDir) {
+        notifyWarning(
+          t('space.switchError'),
+          result.error ?? t('desktop.error.serviceUnavailable'),
+        );
         return;
       }
       setHubWorkspaceDir(result.spaceDir);
@@ -2216,7 +2316,7 @@ export function App() {
       }
       await refreshStatus();
     } catch {
-      // Ignore transient service errors
+      notifyWarning(t('space.switchError'), t('desktop.error.serviceUnavailable'));
     }
   }
 
@@ -2284,7 +2384,10 @@ export function App() {
   }
 
   async function handleOpenSpaceFinder() {
-    await openInFinder();
+    const ok = await openInFinder();
+    if (!ok) {
+      notifyWarning(t('feedback.finderOpenFailed'), workspaceDir || undefined);
+    }
   }
 
   const pinnedDockSet = useMemo(() => new Set(pinnedDockIds), [pinnedDockIds]);
@@ -2667,7 +2770,7 @@ export function App() {
     if (
       !q ||
       activityTitle.toLowerCase().includes(q) ||
-      'activity 活动 执行流 产物 监控 board 灵动岛'.includes(q)
+      t('desktop.launcher.keywords.activity').toLowerCase().includes(q)
     ) {
       systemEntries.push({
         id: '__hi0_activity__',
@@ -2685,7 +2788,7 @@ export function App() {
     if (
       !q ||
       settingsTitle.toLowerCase().includes(q) ||
-      '设置 系统设置 settings 偏好 preferences'.includes(q)
+      t('desktop.launcher.keywords.settings').toLowerCase().includes(q)
     ) {
       systemEntries.push({
         id: '__hi0_settings__',
@@ -2726,11 +2829,6 @@ export function App() {
   );
 
   const agentActive = controlState === 'AGENT_CONTROL';
-  const runningActivityEntry = useMemo(
-    () => activityEntries.find((entry) => entry.status === 'running') ?? null,
-    [activityEntries],
-  );
-  const latestActivityEntry = runningActivityEntry ?? activityEntries[0] ?? null;
   const agentWorking = agentActive;
   const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
   // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
@@ -3084,6 +3182,144 @@ export function App() {
     }
   }, [retryingOffline, refreshStatus, refreshWallpaper]);
 
+  const asyncHandlersRef = useRef({
+    handleRetryBootstrapFromStage,
+    handleChangeSpaceDir,
+    handleOpenExternalUrl,
+    handleOpenWorkspaceOutput,
+    handleOpenSpaceFinder,
+  });
+  asyncHandlersRef.current = {
+    handleRetryBootstrapFromStage,
+    handleChangeSpaceDir,
+    handleOpenExternalUrl,
+    handleOpenWorkspaceOutput,
+    handleOpenSpaceFinder,
+  };
+
+  const handleStageRetryBootstrap = useCallback(() => {
+    void asyncHandlersRef.current.handleRetryBootstrapFromStage();
+  }, []);
+
+  const handleStageChooseSpaceFolder = useCallback(() => {
+    if (typeof window.hi0Native?.pickFolder === 'function') {
+      void asyncHandlersRef.current.handleChangeSpaceDir();
+    } else {
+      setSettingsRequestedRoute((prev) => ({ route: 'general', seq: (prev?.seq ?? 0) + 1 }));
+      setSettingsOpen(true);
+      void asyncHandlersRef.current.handleChangeSpaceDir();
+    }
+  }, []);
+
+  const handleStageOpenExternalUrl = useCallback((url: string) => {
+    void asyncHandlersRef.current.handleOpenExternalUrl(url);
+  }, []);
+
+  const handleStageWaylandWindowFocus = useCallback(() => {
+    setFocusedNativeApp(null);
+  }, []);
+
+  const handleStageWlandReady = useCallback((wl: Wland | null) => {
+    wlandRef.current = wl;
+  }, []);
+
+  const handleStageHostBrowserOpenReady = useCallback(
+    (openHostBrowser: ((url?: string) => Promise<boolean>) | null) => {
+      hostBrowserOpenRef.current = openHostBrowser;
+    },
+    [],
+  );
+
+  const handleStageWindowsChange = useCallback(
+    (list: WindowEntry[]) => {
+      setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
+      if (list.length < prevWindowCountRef.current) {
+        if (closeRefreshTimerRef.current !== null) {
+          window.clearTimeout(closeRefreshTimerRef.current);
+        }
+        closeRefreshTimerRef.current = window.setTimeout(() => {
+          closeRefreshTimerRef.current = null;
+          void refreshStatus();
+        }, 350);
+      }
+      prevWindowCountRef.current = list.length;
+    },
+    [refreshStatus],
+  );
+
+  const handleDrawerAgentChanged = useCallback(() => {
+    void refreshMcpClients();
+  }, []);
+
+  const handleDrawerOpenNetworkSettings = useCallback(() => {
+    openSettingsAt('network');
+  }, [openSettingsAt]);
+
+  const handleDrawerDismissBlocked = useCallback(() => {
+    setBlockedNotice(null);
+  }, []);
+
+  const handleDrawerOpenOutput = useCallback((path: string) => {
+    void asyncHandlersRef.current.handleOpenWorkspaceOutput(path);
+  }, []);
+
+  const handleDrawerViewOutputs = useCallback(() => {
+    markOutputsSeen();
+  }, [markOutputsSeen]);
+
+  const handleDrawerExpandWindow = useCallback(() => {
+    setActivityDrawerOpen(false);
+    openNativeApp('activity');
+  }, [openNativeApp]);
+
+  const handleDrawerDismissToast = useCallback(
+    (id: string) => {
+      dismissToast(id);
+    },
+    [dismissToast],
+  );
+
+  const handleStreamOpenActivity = useCallback(() => {
+    setActivityDrawerOpen(false);
+    openNativeApp('activity');
+  }, [openNativeApp]);
+
+  const handleNativeOpenQuickLook = useCallback(
+    (
+      relPath: string,
+      siblings?: LiveWorkspaceOutput[],
+      originRect?: QuickLookOriginRect | null,
+    ) => {
+      openQuickLook(relPath, siblings, originRect);
+    },
+    [openQuickLook],
+  );
+
+  const handleNativeOpenHostFileManager = useCallback(() => {
+    void asyncHandlersRef.current.handleOpenSpaceFinder();
+  }, []);
+
+  const handleNativeOpenMcpSettings = useCallback(() => {
+    openSettingsAt('mcp');
+  }, [openSettingsAt]);
+
+  const handleNativeOpenAgentSettings = useCallback(() => {
+    openSettingsAt('agent');
+  }, [openSettingsAt]);
+
+  const handleQuickLookClose = useCallback(() => {
+    quickLookAutoOpenedRef.current = false;
+    setQuickLookPath(null);
+    setQuickLookSiblings(null);
+    setQuickLookOriginRect(null);
+  }, []);
+
+  const handleQuickLookSelectPath = useCallback((rel: string) => {
+    quickLookAutoOpenedRef.current = false;
+    setQuickLookOriginRect(null);
+    setQuickLookPath(rel);
+  }, []);
+
   if (hubOffline) {
     return (
       <>
@@ -3250,51 +3486,24 @@ export function App() {
           clientId={consoleClientId}
           bootstrapIssue={bootstrapIssue}
           retryingBootstrap={retryingBootstrap}
-          onRetryBootstrap={() => void handleRetryBootstrapFromStage()}
-          onChooseSpaceFolder={() => {
-            if (typeof window.hi0Native?.pickFolder === 'function') {
-              void handleChangeSpaceDir();
-            } else {
-              setSettingsRequestedRoute((prev) => ({
-                route: 'general',
-                seq: (prev?.seq ?? 0) + 1,
-              }));
-              setSettingsOpen(true);
-              void handleChangeSpaceDir();
-            }
-          }}
-          onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+          onRetryBootstrap={handleStageRetryBootstrap}
+          onChooseSpaceFolder={handleStageChooseSpaceFolder}
+          onOpenExternalUrl={handleStageOpenExternalUrl}
           apps={apps}
           agentIdentity={activeAgentIdentity}
           actionHighlight={actionHighlight}
           nativeFocused={focusedNativeApp !== null}
           allocateWindowZ={allocateWindowZ}
           getTopWindowZ={getTopWindowZ}
-          onWaylandWindowFocus={() => setFocusedNativeApp(null)}
-          onWlandReady={(wl) => {
-            wlandRef.current = wl;
-          }}
-          onHostBrowserOpenReady={(openHostBrowser) => {
-            hostBrowserOpenRef.current = openHostBrowser;
-          }}
+          onWaylandWindowFocus={handleStageWaylandWindowFocus}
+          onWlandReady={handleStageWlandReady}
+          onHostBrowserOpenReady={handleStageHostBrowserOpenReady}
           onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
           floatingObstacleRect={orbObstacleRect}
           highlightedSourceUrl={hoveredStageUrl}
           spatialTaskWindow={spatialTaskWindowData}
           onFilesUploaded={handleSpaceFilesUploaded}
-          onWindowsChange={(list) => {
-            setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
-            if (list.length < prevWindowCountRef.current) {
-              if (closeRefreshTimerRef.current !== null) {
-                window.clearTimeout(closeRefreshTimerRef.current);
-              }
-              closeRefreshTimerRef.current = window.setTimeout(() => {
-                closeRefreshTimerRef.current = null;
-                void refreshStatus();
-              }, 350);
-            }
-            prevWindowCountRef.current = list.length;
-          }}
+          onWindowsChange={handleStageWindowsChange}
         />
 
         {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
@@ -3416,8 +3625,6 @@ export function App() {
               controlState={controlState}
               controlLocked={controlLocked}
               agentStageActive={agentStageMode}
-              entries={activityEntries}
-              liveHierarchies={liveHierarchies}
               recentOutputs={recentOutputs}
               unseenOutputsCount={unseenOutputsCount}
               recentClientCount={recentMcpClients.length}
@@ -3425,7 +3632,7 @@ export function App() {
               connectedAgentCount={connectedAgentCount}
               hostMcpClients={hostMcpClients}
               customAgentUsers={customAgentUsers}
-              onAgentChanged={() => void refreshMcpClients()}
+              onAgentChanged={handleDrawerAgentChanged}
               managedRunning={managedIsRunning}
               managedStatusSummary={managedStatusSummary}
               onStopManaged={() => void managedAgent.cancel()}
@@ -3441,21 +3648,18 @@ export function App() {
               onNeedsYouCountChange={setIslandNeedsYouCount}
               takeoverReason={takeoverReason}
               blockedNotice={blockedNotice}
-              onOpenNetworkSettings={() => openSettingsAt('network')}
-              onDismissBlocked={() => setBlockedNotice(null)}
+              onOpenNetworkSettings={handleDrawerOpenNetworkSettings}
+              onDismissBlocked={handleDrawerDismissBlocked}
               onHandback={handleHandback}
               onLockHuman={handleLockHuman}
               onUnlockHuman={handleUnlockHuman}
               onPauseAgent={handlePauseAgent}
               onResumeAgent={handleResumeAgent}
-              onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-              onViewOutputs={() => markOutputsSeen()}
-              onExpandWindow={() => {
-                setActivityDrawerOpen(false);
-                openNativeApp('activity');
-              }}
+              onOpenOutput={handleDrawerOpenOutput}
+              onViewOutputs={handleDrawerViewOutputs}
+              onExpandWindow={handleDrawerExpandWindow}
               toasts={toasts}
-              onDismissToast={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
+              onDismissToast={handleDrawerDismissToast}
             />
           </>
         ) : null}
@@ -3464,7 +3668,7 @@ export function App() {
         !folderApprovalVisible &&
         !liveStreamVisible &&
         agentActivity &&
-        activityEntries.length === 0 ? (
+        !hasActivityEntries ? (
           <div className="hi0-stage-pill" role="status">
             <span className="hi0-pill-dot hi0-pill-dot--agent" />
             <span>{formatActivitySummary(agentActivity, locale)}</span>
@@ -3572,10 +3776,7 @@ export function App() {
         <StageLiveStreamStrip
           entry={runningActivityEntry}
           visible={liveStreamVisible}
-          onOpenActivity={() => {
-            setActivityDrawerOpen(false);
-            openNativeApp('activity');
-          }}
+          onOpenActivity={handleStreamOpenActivity}
         />
 
         {/* Fullscreen Top Edge Exit Bar & Bottom Dock Reveal Sensor */}
@@ -3953,121 +4154,129 @@ export function App() {
         ) : null}
 
         {/* First-Party Native Full-Screen Historical Tasks Surface */}
-        <NativeAppManager
-          windows={nativeApps}
-          focusedId={focusedNativeApp}
-          recentOutputs={recentOutputs}
-          activityEntries={activityEntries}
-          liveHierarchies={liveHierarchies}
-          agentControlActive={agentActive}
-          overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
-          onFocus={focusNativeApp}
-          onMinimize={minimizeNativeApp}
-          onClose={closeNativeApp}
-          onOpenQuickLook={(relPath, siblings, originRect) =>
-            openQuickLook(relPath, siblings, originRect)
-          }
-          onOpenHostFileManager={() => void handleOpenSpaceFinder()}
-          onFilesUploaded={handleSpaceFilesUploaded}
-          onOpenMcpSettings={() => openSettingsAt('mcp')}
-          onOpenAgentSettings={() => openSettingsAt('agent')}
-        />
+        <SurfaceErrorBoundary
+          surfaceName={t('activity.historyPanel.title')}
+          presentation="overlay"
+          resetKey={nativeApps.activity?.open ? 'open' : 'closed'}
+          onClose={() => closeNativeApp('activity')}
+        >
+          <NativeAppManager
+            windows={nativeApps}
+            focusedId={focusedNativeApp}
+            recentOutputs={recentOutputs}
+            agentControlActive={agentActive}
+            overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
+            onFocus={focusNativeApp}
+            onMinimize={minimizeNativeApp}
+            onClose={closeNativeApp}
+            onOpenQuickLook={handleNativeOpenQuickLook}
+            onOpenHostFileManager={handleNativeOpenHostFileManager}
+            onFilesUploaded={handleSpaceFilesUploaded}
+            onOpenMcpSettings={handleNativeOpenMcpSettings}
+            onOpenAgentSettings={handleNativeOpenAgentSettings}
+          />
+        </SurfaceErrorBoundary>
 
         {/* Unified Desktop Quick Look Overlay (standalone & Task History instant preview) */}
-        <SurfaceErrorBoundary surfaceName="Quick Look" resetKey={quickLookPath ?? ''}>
-          <SpaceQuickLookOverlay
-            filePath={quickLookPath}
-            recentOutputs={quickLookSiblings ?? recentOutputs}
-            originRect={quickLookOriginRect}
-            canvasBackdrop={activityFullscreenOpen}
-            onClose={() => {
-              quickLookAutoOpenedRef.current = false;
-              setQuickLookPath(null);
-              setQuickLookSiblings(null);
-              setQuickLookOriginRect(null);
-            }}
-            onSelectPath={(rel) => {
-              quickLookAutoOpenedRef.current = false;
-              setQuickLookOriginRect(null);
-              setQuickLookPath(rel);
-            }}
-          />
+        <SurfaceErrorBoundary
+          surfaceName="Quick Look"
+          presentation="overlay"
+          resetKey={quickLookPath ?? ''}
+          onClose={handleQuickLookClose}
+        >
+          {quickLookMounted || Boolean(quickLookPath) ? (
+            <Suspense fallback={null}>
+              <SpaceQuickLookOverlay
+                filePath={quickLookPath}
+                recentOutputs={quickLookSiblings ?? recentOutputs}
+                originRect={quickLookOriginRect}
+                canvasBackdrop={activityFullscreenOpen}
+                onClose={handleQuickLookClose}
+                onSelectPath={handleQuickLookSelectPath}
+              />
+            </Suspense>
+          ) : null}
         </SurfaceErrorBoundary>
 
         {/* System Settings Window (General + Appearance & Wallpaper + AI Apps + Resources & Network) */}
         {settingsOpen ? (
-          <Suspense fallback={null}>
-            <SettingsModal
-              open={settingsOpen}
-              onOpenChange={setSettingsOpen}
-              requestedRoute={settingsRequestedRoute}
-              theme={theme}
-              themePreference={themePreference}
-              onThemeChange={handleUserThemePreferenceChange}
-              onThemePreferenceChange={handleUserThemePreferenceChange}
-              customWallpaperUrl={customWallpaperUrl}
-              uploadingWallpaper={uploadingWallpaper}
-              onUploadWallpaper={(file) => void handleWallpaperFile(file)}
-              onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
-              restarting={restarting}
-              onRestartVm={() => void handleRestartVm()}
-              resetting={resetting}
-              onResetVm={() => void handleResetVm()}
-              workspaceDir={workspaceDir}
-              egressMode={hubStatus.egressMode}
-              vmResources={vmResources}
-              vmGpu={vmGpu}
-              onAgentChanged={() => {
-                void refreshMcpClients();
-                void managedAgent.refreshStatus();
-              }}
-              onOpenOnboarding={openOnboardingSetup}
-              onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
-              onChangeSpaceDir={() => void handleChangeSpaceDir()}
-              initialUpdateInfo={updateInfo}
-              onUpdateInfoChange={setUpdateInfo}
-              onUninstalled={({ removedRuntime, removedAppData }) => {
-                setSettingsOpen(false);
-                autoConnectPromptedRef.current = false;
-                void refreshMcpClients();
-                if (removedRuntime || removedAppData) {
-                  try {
-                    localStorage.removeItem('hi0.onboarding.v1.done');
-                  } catch {
-                    // Ignore storage errors
+          <SurfaceErrorBoundary
+            surfaceName={t('settings.dialogAria')}
+            presentation="overlay"
+            resetKey={settingsRequestedRoute?.seq ?? 0}
+            onClose={() => setSettingsOpen(false)}
+          >
+            <Suspense fallback={null}>
+              <SettingsModal
+                open={settingsOpen}
+                onOpenChange={setSettingsOpen}
+                requestedRoute={settingsRequestedRoute}
+                theme={theme}
+                themePreference={themePreference}
+                onThemeChange={handleUserThemePreferenceChange}
+                onThemePreferenceChange={handleUserThemePreferenceChange}
+                customWallpaperUrl={customWallpaperUrl}
+                uploadingWallpaper={uploadingWallpaper}
+                onUploadWallpaper={(file) => void handleWallpaperFile(file)}
+                onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
+                restarting={restarting}
+                onRestartVm={() => void handleRestartVm()}
+                resetting={resetting}
+                onResetVm={() => void handleResetVm()}
+                workspaceDir={workspaceDir}
+                egressMode={hubStatus.egressMode}
+                onAgentChanged={() => {
+                  void refreshMcpClients();
+                  void managedAgent.refreshStatus();
+                }}
+                onOpenOnboarding={openOnboardingSetup}
+                onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
+                onChangeSpaceDir={() => void handleChangeSpaceDir()}
+                initialUpdateInfo={updateInfo}
+                onUpdateInfoChange={setUpdateInfo}
+                onUninstalled={({ removedRuntime, removedAppData }) => {
+                  setSettingsOpen(false);
+                  autoConnectPromptedRef.current = false;
+                  void refreshMcpClients();
+                  if (removedRuntime || removedAppData) {
+                    try {
+                      localStorage.removeItem('hi0.onboarding.v1.done');
+                    } catch {
+                      // Ignore storage errors
+                    }
+                    setHubWorkspaceDir('');
+                    setWindows([]);
+                    setOnboardingDefaultDir('');
+                    setOnboardingStepReq((prev) => ({
+                      step: 'login',
+                      seq: prev.seq + 1,
+                      reconfigure: false,
+                    }));
+                    setOsOnboardingOpen(true);
+                    void hubFetch('/api/space')
+                      .then((r) => (r.ok ? r.json() : null))
+                      .then(
+                        (
+                          data: {
+                            ok?: boolean;
+                            defaultSpaceDir?: string;
+                            spaceDir?: string;
+                            space?: { defaultSpaceDir?: string };
+                          } | null,
+                        ) => {
+                          const nextDir =
+                            data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
+                          if (data?.ok && nextDir) {
+                            setOnboardingDefaultDir(nextDir);
+                          }
+                        },
+                      )
+                      .catch(() => null);
                   }
-                  setHubWorkspaceDir('');
-                  setWindows([]);
-                  setOnboardingDefaultDir('');
-                  setOnboardingStepReq((prev) => ({
-                    step: 'login',
-                    seq: prev.seq + 1,
-                    reconfigure: false,
-                  }));
-                  setOsOnboardingOpen(true);
-                  void hubFetch('/api/space')
-                    .then((r) => (r.ok ? r.json() : null))
-                    .then(
-                      (
-                        data: {
-                          ok?: boolean;
-                          defaultSpaceDir?: string;
-                          spaceDir?: string;
-                          space?: { defaultSpaceDir?: string };
-                        } | null,
-                      ) => {
-                        const nextDir =
-                          data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
-                        if (data?.ok && nextDir) {
-                          setOnboardingDefaultDir(nextDir);
-                        }
-                      },
-                    )
-                    .catch(() => null);
-                }
-              }}
-            />
-          </Suspense>
+                }}
+              />
+            </Suspense>
+          </SurfaceErrorBoundary>
         ) : null}
 
         {setupModalOpen ? (

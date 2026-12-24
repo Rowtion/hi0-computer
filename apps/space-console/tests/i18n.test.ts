@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import {
   DEFAULT_LOCALE,
   SUPPORTED_LOCALES,
   applyHostSuggestedLocale,
+  formatDuration,
   getLocale,
   normalizeLocale,
   preloadLocale,
@@ -176,7 +179,7 @@ test('Windows zh-Hans tp() preserves Chinese "访达" -> "文件资源管理器"
 test('formatMcpToolName localizes active MCP tools directly and removed Studio/credential/demo/legacy keys stay pruned', async () => {
   const { formatMcpToolName } = await import('../src/lib/activity-summary');
   assert.equal(formatMcpToolName('hi0_execute', 'zh-Hans'), '代码执行');
-  assert.equal(formatMcpToolName('hi0_execute', 'en'), 'Code Mode');
+  assert.equal(formatMcpToolName('hi0_execute', 'en'), 'Run Code');
   assert.equal(formatMcpToolName('hi0_screenshot', 'zh-Hans'), '视觉截屏');
   assert.equal(formatMcpToolName('hi0_screenshot', 'en'), 'Screenshot');
 
@@ -350,4 +353,161 @@ test('MCP sidebar host locale hints never override saved/Hub-persisted locales o
   const appSrc = readFileSync(join(__dirname, '../src/App.tsx'), 'utf8');
   assert.match(appSrc, /applyHostSuggestedLocale\(queryLocale\)/);
   assert.match(appSrc, /applyHostSuggestedLocale\(msg\.locale\.trim\(\)\)/);
+});
+
+function walkSourceFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === '__tests__') continue;
+      results.push(...walkSourceFiles(full));
+    } else if (/\.(ts|tsx)$/.test(entry.name)) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) branches, zero trailing-space prefix keys, and active formatDate/formatTime callers', () => {
+  const srcRoot = join(__dirname, '../src');
+  const files = walkSourceFiles(srcRoot);
+  const nonI18nFiles = files.filter((f) => {
+    const rel = relative(srcRoot, f).replace(/\\/g, '/');
+    return !rel.startsWith('i18n/');
+  });
+
+  const getLocaleViolations: string[] = [];
+  const startsWithZhViolations: string[] = [];
+  let formatDateCallers = 0;
+  let formatTimeCallers = 0;
+
+  for (const file of nonI18nFiles) {
+    const rel = relative(srcRoot, file).replace(/\\/g, '/');
+    const content = readFileSync(file, 'utf8');
+
+    // Only src/main.tsx may read getLocale() once during pre-React bootstrap for documentElement.lang.
+    if (rel !== 'main.tsx' && /\bgetLocale\s*\(/.test(content)) {
+      getLocaleViolations.push(rel);
+    }
+    if (/\.startsWith\(\s*['"]zh['"]\s*\)/.test(content)) {
+      startsWithZhViolations.push(rel);
+    }
+    if (/\bformatDate\s*\(/.test(content)) {
+      formatDateCallers += 1;
+    }
+    if (/\bformatTime\s*\(/.test(content)) {
+      formatTimeCallers += 1;
+    }
+  }
+
+  assert.deepEqual(
+    getLocaleViolations,
+    [],
+    `Inline getLocale() calls are forbidden outside src/i18n/ (use useI18n or t): ${getLocaleViolations.join(', ')}`,
+  );
+  assert.deepEqual(
+    startsWithZhViolations,
+    [],
+    `startsWith('zh') branches are forbidden outside src/i18n/: ${startsWithZhViolations.join(', ')}`,
+  );
+  assert.ok(
+    formatDateCallers > 0,
+    'formatDate export in src/i18n/index.tsx must have active callers in src/',
+  );
+  assert.ok(
+    formatTimeCallers > 0,
+    'formatTime export in src/i18n/index.tsx must have active callers in src/',
+  );
+
+  // Forbid trailing whitespace in locale dictionary values (e.g. prefix concatenation keys).
+  const trailingSpaceKeys: string[] = [];
+  for (const ns of NAMESPACES) {
+    for (const { id: locale } of SUPPORTED_LOCALES) {
+      const dict = readNamespace(locale, ns);
+      for (const [key, val] of Object.entries(dict)) {
+        if (/\s+$/.test(val)) {
+          trailingSpaceKeys.push(`${locale}/${ns}.json[${key}]`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(
+    trailingSpaceKeys,
+    [],
+    `Locale values must not end with trailing whitespace (use {{placeholder}} templates instead): ${trailingSpaceKeys.join(', ')}`,
+  );
+});
+
+test('formatDuration, custom-agent-prompt, AppErrorBoundaryFallback, and catalog/wallpaper labels localize cleanly across en and zh-Hans', async () => {
+  const originalLocale = getLocale();
+  try {
+    // 1. formatDuration uses Intl unit formatting in both locales
+    assert.equal(formatDuration(undefined, { running: false }, 'en'), '');
+    assert.equal(formatDuration(undefined, { running: true }, 'en'), '0.0s');
+    assert.equal(formatDuration(250, { running: false }, 'en'), '250ms');
+    assert.equal(formatDuration(12_300, { running: false }, 'en'), '12.3s');
+    assert.equal(formatDuration(125_000, { running: false }, 'en'), '2m 5s');
+
+    assert.equal(formatDuration(undefined, { running: true }, 'zh-Hans'), '0.0秒');
+    assert.equal(formatDuration(12_300, { running: false }, 'zh-Hans'), '12.3秒');
+    assert.equal(formatDuration(125_000, { running: false }, 'zh-Hans'), '2分钟 5秒');
+
+    // 2. buildCustomAgentConnectPrompt loads from locale JSON and interpolates variables
+    const { buildCustomAgentConnectPrompt } = await import('../src/onboarding/custom-agent-prompt');
+    const enPrompt = buildCustomAgentConnectPrompt({
+      origin: 'http://127.0.0.1:1108',
+      token: 'tok_123',
+      includeToken: true,
+      locale: 'en',
+    });
+    assert.ok(enPrompt.includes('Connect to my local Hi0 Computer'));
+    assert.ok(enPrompt.includes('http://127.0.0.1:1108/mcp'));
+    assert.ok(enPrompt.includes('Bearer tok_123'));
+
+    const zhPrompt = buildCustomAgentConnectPrompt({
+      origin: 'http://127.0.0.1:1108',
+      token: 'tok_123',
+      includeToken: true,
+      locale: 'zh-Hans',
+    });
+    assert.ok(zhPrompt.includes('请接入我本地运行的 Hi0 Computer'));
+    assert.ok(zhPrompt.includes('http://127.0.0.1:1108/mcp'));
+    assert.ok(zhPrompt.includes('Bearer tok_123'));
+
+    // 3. AppErrorBoundaryFallback subscribes to useI18n and updates when locale switches
+    const { AppErrorBoundaryFallback } = await import('../src/components/AppErrorBoundary');
+    await setLocale('en', { persist: false });
+    const enCrashHtml = renderToStaticMarkup(
+      React.createElement(AppErrorBoundaryFallback, { reloading: false, isStaleChunk: false }),
+    );
+    assert.ok(enCrashHtml.includes('Something went wrong — reload to continue'));
+    assert.ok(enCrashHtml.includes('Reload'));
+
+    await setLocale('zh-Hans', { persist: false });
+    const zhCrashHtml = renderToStaticMarkup(
+      React.createElement(AppErrorBoundaryFallback, { reloading: false, isStaleChunk: true }),
+    );
+    assert.ok(zhCrashHtml.includes('界面版本已更新，需要重新加载'));
+    assert.ok(zhCrashHtml.includes('重新加载'));
+
+    const zhRefreshingHtml = renderToStaticMarkup(
+      React.createElement(AppErrorBoundaryFallback, { reloading: true, isStaleChunk: true }),
+    );
+    assert.ok(zhRefreshingHtml.includes('正在更新界面…'));
+
+    // 4. Typed catalog and wallpaper MessageKey helpers have zero Han leakage in English
+    const { CORE_APP_CATEGORIES, getLocalizedCategoryLabel } = await import('../src/app-catalog');
+    const { WALLPAPER_PRESETS, getLocalizedWallpaperName } = await import('../src/wallpapers');
+    for (const cat of CORE_APP_CATEGORIES) {
+      assert.ok(!HAN_CHAR_RE.test(getLocalizedCategoryLabel(cat.id, 'en')));
+      assert.ok(HAN_CHAR_RE.test(getLocalizedCategoryLabel(cat.id, 'zh-Hans')));
+    }
+    for (const preset of WALLPAPER_PRESETS) {
+      assert.ok(!HAN_CHAR_RE.test(getLocalizedWallpaperName(preset, 'en')));
+      assert.ok(HAN_CHAR_RE.test(getLocalizedWallpaperName(preset, 'zh-Hans')));
+    }
+  } finally {
+    await setLocale(originalLocale || DEFAULT_LOCALE, { persist: false });
+  }
 });

@@ -1,5 +1,5 @@
 import './managed-stage.css';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import {
   Check,
   ExternalLink,
@@ -2281,7 +2281,7 @@ export function SpiritOrbDock({
 
             <AnimatePresence>
               {ephemeralReply ? (
-                <motion.div
+                <m.div
                   key="spirit-ephemeral-reply"
                   className="hi0-spirit-ephemeral-reply"
                   data-streaming={ephemeralReply.streaming ? 'true' : undefined}
@@ -2317,13 +2317,13 @@ export function SpiritOrbDock({
                       <ManagedMarkdown text={ephemeralReply.text} />
                     )}
                   </div>
-                </motion.div>
+                </m.div>
               ) : null}
             </AnimatePresence>
 
             <AnimatePresence>
               {showOverheadThinkingPill ? (
-                <motion.div
+                <m.div
                   key="spirit-thinking-pill"
                   className="hi0-spirit-thinking-pill"
                   role="status"
@@ -2344,7 +2344,7 @@ export function SpiritOrbDock({
                       {formatCompactElapsedClock(thinkingElapsedSec)}
                     </span>
                   ) : null}
-                </motion.div>
+                </m.div>
               ) : null}
             </AnimatePresence>
 
@@ -2411,7 +2411,7 @@ export function SpiritOrbDock({
             {/* Upward-floating Sent & Delivered Bubble feedback right off the capsule/orb */}
             <AnimatePresence>
               {sentBubble && stage !== 'panel' ? (
-                <motion.div
+                <m.div
                   key={sentBubble.id}
                   className="hi0-spirit-sent-bubble"
                   data-delivered={sentBubble.delivered ? 'true' : 'false'}
@@ -2452,14 +2452,14 @@ export function SpiritOrbDock({
                   >
                     <Check size={11.5} strokeWidth={2.6} />
                   </span>
-                </motion.div>
+                </m.div>
               ) : null}
             </AnimatePresence>
           </div>
         ) : null}
 
         {/* Pure Sculptural Spirit Orb <-> Minimal Text Capsule (`⌘K`) <-> Explicit Side Panel */}
-        <motion.section
+        <m.section
           layout={!reducedMotion && !dragOffset && stage !== 'orb'}
           className={`hi0-spirit-shell hi0-spirit-shell--${stage}`}
           data-stage={stage}
@@ -2479,7 +2479,7 @@ export function SpiritOrbDock({
         >
           <AnimatePresence mode="wait" initial={false}>
             {stage === 'orb' ? (
-              <motion.div
+              <m.div
                 key="spirit-orb-cluster"
                 className="hi0-spirit-orb-cluster"
                 data-dormant={!configured ? 'true' : undefined}
@@ -2594,9 +2594,9 @@ export function SpiritOrbDock({
                     <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
                   </button>
                 ) : null}
-              </motion.div>
+              </m.div>
             ) : stage === 'capsule' ? (
-              <motion.form
+              <m.form
                 key="spirit-capsule"
                 className="hi0-spirit-capsule"
                 onSubmit={handleSubmit}
@@ -2662,9 +2662,9 @@ export function SpiritOrbDock({
                     <Square size={10.5} fill="currentColor" aria-hidden="true" />
                   </button>
                 ) : null}
-              </motion.form>
+              </m.form>
             ) : (
-              <motion.div
+              <m.div
                 key="spirit-panel"
                 className="hi0-spirit-panel"
                 initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
@@ -3012,10 +3012,10 @@ export function SpiritOrbDock({
                     ) : null}
                   </form>
                 </footer>
-              </motion.div>
+              </m.div>
             )}
           </AnimatePresence>
-        </motion.section>
+        </m.section>
       </div>
     </>
   );

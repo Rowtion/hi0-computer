@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { Tooltip as TooltipPrimitive } from 'radix-ui';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { motionTokens } from '../motion-tokens';
 import styles from './tooltip.module.css';
 
@@ -76,7 +76,7 @@ function TooltipText({ text }: { text: string }) {
     return () => observer.disconnect();
   }, []);
   return (
-    <motion.span
+    <m.span
       className={styles.text}
       initial={false}
       animate={size ? { width: size.width, height: size.height } : undefined}
@@ -86,7 +86,7 @@ function TooltipText({ text }: { text: string }) {
         {text}
       </span>
       <AnimatePresence mode="popLayout" initial={false}>
-        <motion.span
+        <m.span
           key={text}
           className={styles.line}
           initial={
@@ -114,9 +114,9 @@ function TooltipText({ text }: { text: string }) {
           }}
         >
           {text}
-        </motion.span>
+        </m.span>
       </AnimatePresence>
-    </motion.span>
+    </m.span>
   );
 }
 

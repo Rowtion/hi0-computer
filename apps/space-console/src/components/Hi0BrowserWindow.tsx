@@ -35,11 +35,28 @@ import {
 import { AppIcon } from '../AppIcon';
 import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import {
+  buildBrowserTabSnapshotUrl,
+  isNewTabBrowserUrl,
+  makeSpatialWaylandCardId,
+  NEW_TAB_PATH_RE,
+  resolveEffectiveBrowserLayoutMode,
+  type BrowserContextMenuState,
+  type BrowserHistoryAction,
+  type BrowserRect,
+  type BrowserStageLayoutMode,
+  type BrowserTabItem,
+  type SpatialWaylandCardItem,
+  type WaylandCanvasProjection,
+  type WaylandCardScreenPlacement,
+} from './hi0-browser-helpers';
 import type {
   HostBrowserDownloadNotice,
   HostBrowserUnavailableReason,
-} from './HostBrowserViewport';
+} from './host-browser-helpers';
 import {
   makeSpatialDeliverableCardId,
   useLiveCanvasActivity,
@@ -81,13 +98,17 @@ import {
 import './hi0-browser.css';
 
 export {
+  buildBrowserTabSnapshotUrl,
   computeNiriStripLayout,
   computeSpatialCanvasLayout,
   computeSpatialWorkArea,
   computeSpotlightCanvasLayout,
   isCameraAtFitAll,
+  isNewTabBrowserUrl,
+  makeSpatialWaylandCardId,
   matchBrowserTabBySourceUrl,
   panSpatialCamera,
+  resolveEffectiveBrowserLayoutMode,
   resolveOptimalSafeInsetsForObstacle,
   SPATIAL_MAX_ZOOM,
   SPATIAL_MIN_ZOOM,
@@ -97,117 +118,22 @@ export {
   SPATIAL_WINDOW_BODY_HEIGHT,
   SPATIAL_WINDOW_BODY_WIDTH,
   zoomSpatialCameraAtPoint,
+  type BrowserContextMenuState,
+  type BrowserHistoryAction,
+  type BrowserRect,
+  type BrowserStageLayoutMode,
+  type BrowserTabItem,
   type MatchBrowserTabOptions,
   type NiriStripLayoutOptions,
   type SpatialCanvasCamera,
   type SpatialCanvasLayout,
   type SpatialSafeInsets,
+  type SpatialWaylandCardItem,
   type SpatialWindowPlacement,
   type ViewportObstacleBox,
+  type WaylandCanvasProjection,
+  type WaylandCardScreenPlacement,
 };
-
-export interface BrowserTabItem {
-  id: string;
-  appId: string;
-  targetId?: string | null;
-  title: string;
-  url: string;
-  canGoBack?: boolean;
-  canGoForward?: boolean;
-  loading?: boolean;
-  snapshotSeq?: number;
-}
-
-export type BrowserStageLayoutMode = 'overview' | 'single' | 'strip';
-
-export interface SpatialWaylandCardItem {
-  key: string;
-  cardId: string;
-  appId: string;
-  title: string;
-  app?: GuestAppInfo | null;
-  bodyWidth: number;
-  bodyHeight: number;
-}
-
-export interface WaylandCardScreenPlacement {
-  screenX: number;
-  screenY: number;
-  screenWidth: number;
-  screenHeight: number;
-  bodyWidth: number;
-  bodyHeight: number;
-  scale: number;
-  interactive: boolean;
-  stripNeighbor: boolean;
-  enterFromScreenX?: number;
-  enterFromScreenY?: number;
-}
-
-export type WaylandCanvasProjection =
-  | { mode: 'hidden' }
-  | {
-      mode: 'canvas';
-      focusedKey: string | null;
-      panning: boolean;
-      placements: ReadonlyMap<string, WaylandCardScreenPlacement>;
-    };
-
-export function makeSpatialWaylandCardId(key: string): string {
-  return `wayland:${key}`;
-}
-
-export function resolveEffectiveBrowserLayoutMode(
-  tabCount: number,
-  preferred?: BrowserStageLayoutMode | null,
-  hasDeliverableCard = false,
-  waylandCardCount = 0,
-): 'overview' | 'single' {
-  const safeTabCount = Number.isFinite(tabCount) && tabCount > 0 ? Math.floor(tabCount) : 0;
-  const safeWaylandCount =
-    Number.isFinite(waylandCardCount) && waylandCardCount > 0 ? Math.floor(waylandCardCount) : 0;
-  const totalCanvasCards = safeTabCount + safeWaylandCount + (hasDeliverableCard ? 1 : 0);
-  if (hasDeliverableCard && safeTabCount === 0 && safeWaylandCount === 0) {
-    return 'overview';
-  }
-  if (totalCanvasCards <= 1) {
-    return 'single';
-  }
-  if (preferred === 'single') {
-    return 'single';
-  }
-  return 'overview';
-}
-
-export function buildBrowserTabSnapshotUrl(
-  tab: Pick<BrowserTabItem, 'id' | 'targetId' | 'snapshotSeq'>,
-): string {
-  const target = (tab.targetId || tab.id || '').trim();
-  const seq =
-    typeof tab.snapshotSeq === 'number' && Number.isFinite(tab.snapshotSeq) && tab.snapshotSeq >= 0
-      ? Math.floor(tab.snapshotSeq)
-      : 0;
-  return appendViewerTokenToUrl(
-    `/api/browser/tabs/snapshot?id=${encodeURIComponent(target)}&v=${seq}`,
-  );
-}
-
-export interface BrowserRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface BrowserContextMenuState {
-  clientX: number;
-  clientY: number;
-  linkUrl?: string;
-  selectionText?: string;
-  isEditable?: boolean;
-}
-
-export type BrowserHistoryAction = 'back' | 'forward' | 'reload' | 'stop';
 
 export interface Hi0BrowserWindowProps {
   tabs: BrowserTabItem[];
@@ -267,7 +193,6 @@ export interface Hi0BrowserWindowProps {
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
 const LEGACY_SPACE_PREVIEW_PATH_RE = /^\/api\/space-preview\/[^/]+\/(.+)$/;
-const NEW_TAB_PATH_RE = /^\/new-tab\/?$/;
 const DEV_PORT_PROXY_HOST_RE = /^(\d+)\.hi0\.localhost$/i;
 const NAMED_DEV_PORT_PROXY_HOST_RE = /^([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\.hi0\.localhost$/i;
 const AUTOMATED_SERP_HOST_RE = /(?:^|\.)duckduckgo\.com$/i;
@@ -291,23 +216,6 @@ const HOST_BROWSER_INSTALL_OPTIONS = [
   { id: 'edge', label: 'Microsoft Edge', url: 'https://www.microsoft.com/edge' },
   { id: 'brave', label: 'Brave', url: 'https://brave.com/download/' },
 ] as const;
-
-export function isNewTabBrowserUrl(rawUrl: string | null | undefined): boolean {
-  if (!rawUrl || rawUrl === 'about:blank') return true;
-  try {
-    const u = new URL(rawUrl);
-    if (
-      (u.protocol === 'http:' || u.protocol === 'https:') &&
-      (u.hostname === '127.0.0.1' || u.hostname === 'localhost') &&
-      NEW_TAB_PATH_RE.test(u.pathname)
-    ) {
-      return true;
-    }
-  } catch {
-    // Non-URL string
-  }
-  return false;
-}
 
 export function splitDisplayUrl(rawUrl: string): {
   host: string;
@@ -497,32 +405,6 @@ function OmnibarLeadIcon({ kind }: { kind: ReturnType<typeof splitDisplayUrl>['k
   }
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 function isImeConfirmKey(ev: React.KeyboardEvent): boolean {
   return ev.nativeEvent.isComposing || ev.keyCode === 229;
 }
@@ -699,6 +581,7 @@ export function Hi0BrowserWindow({
   spatialStageMode = false,
 }: Hi0BrowserWindowProps) {
   const { t } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const winRef = useRef<HTMLDivElement>(null);
   const newTabInputId = useId();
 
@@ -2260,11 +2143,16 @@ export function Hi0BrowserWindow({
             <div className="hi0-browser-nav-group">
               <span className="hi0-browser-brand" aria-hidden="true">
                 <AppIcon
-                  app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
+                  app={{
+                    id: 'chromium',
+                    title: t('catalog.app.browser'),
+                    kind: 'builtin',
+                    installed: true,
+                  }}
                   size={16}
                 />
               </span>
-              <span className="hi0-browser-guide-bar-title">Chromium</span>
+              <span className="hi0-browser-guide-bar-title">{t('catalog.app.browser')}</span>
             </div>
           ) : isWaylandSpotlight && focusedWaylandCard ? (
             <div className="hi0-browser-nav-group">
@@ -2635,7 +2523,11 @@ export function Hi0BrowserWindow({
                 onClick={() => {
                   const link = contextMenu.linkUrl!;
                   onDismissContextMenu?.();
-                  void copyTextToClipboard(link);
+                  void copyTextToClipboard(link).then((ok) => {
+                    if (!ok) {
+                      notifyWarning(t('feedback.copyFailedTitle'), t('feedback.copyFailedBody'));
+                    }
+                  });
                 }}
               >
                 <Link2 size={13.5} strokeWidth={1.85} aria-hidden="true" />
@@ -2654,7 +2546,11 @@ export function Hi0BrowserWindow({
               onClick={() => {
                 const text = contextMenu.selectionText!;
                 onDismissContextMenu?.();
-                void copyTextToClipboard(text);
+                void copyTextToClipboard(text).then((ok) => {
+                  if (!ok) {
+                    notifyWarning(t('feedback.copyFailedTitle'), t('feedback.copyFailedBody'));
+                  }
+                });
               }}
             >
               <Copy size={13.5} strokeWidth={1.85} aria-hidden="true" />

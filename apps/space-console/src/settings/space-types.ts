@@ -1,5 +1,8 @@
+import type { PendingHostFolderLinkRequest } from '@hi0/protocol';
 import { t } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+
+export type { PendingHostFolderLinkRequest };
 
 declare global {
   interface Window {
@@ -29,15 +32,6 @@ interface LinkedHostFolder {
   readOnly?: boolean;
   addedAt: string;
   addedBy?: string;
-}
-
-export interface PendingHostFolderLinkRequest {
-  id: string;
-  hostPath: string;
-  name: string;
-  client: string;
-  reason?: string;
-  requestedAt: number;
 }
 
 export interface SpaceStatusResponse {

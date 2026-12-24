@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
 import type { EditorLanguage } from '../lib/file-types';
 import { renderHighlightedCode } from '../native-apps/editor-render';
 import { IntelligentUiMarkdownBlock, useIntelligentUiActions } from './IntelligentUiRenderer';
@@ -137,15 +138,11 @@ export function renderRichInlineMarkdown(text: string, depth = 0): ReactNode[] {
 
 function CodeFenceBlock({ langTag, code }: { langTag: string; code: string }) {
   const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(1400);
   const lang = parseCodeLang(langTag);
 
   const handleCopy = () => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(code).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    });
+    void copy(code);
   };
 
   return (

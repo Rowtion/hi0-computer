@@ -77,8 +77,8 @@ export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps
   const winH = Math.max(1, win.height);
   const kind = highlight.kind ?? 'element';
   const accentColor = highlight.userColor || 'var(--hi0-accent)';
-  const { locale } = useI18n();
-  const agentName = highlight.userDisplayName || 'Agent';
+  const { t, locale } = useI18n();
+  const agentName = highlight.userDisplayName || t('activity.defaultAgentName');
 
   // Unique gesture key: dedupes action.intent + activity.highlight metadata updates for the
   // same gesture while cleanly restarting animation for each stroke inside a multi-stroke call.

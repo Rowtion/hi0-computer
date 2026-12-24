@@ -1,4 +1,5 @@
 import {
+  memo,
   Suspense,
   useCallback,
   useEffect,
@@ -7,9 +8,10 @@ import {
   useState,
   type ChangeEvent,
 } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
-import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import type { QuickLookOriginRect } from '../components/quick-look-helpers';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';
 import { lazyWithReload } from '../lib/lazy-with-reload';
@@ -51,8 +53,8 @@ export interface NativeAppManagerProps {
   windows: Record<NativeAppId, NativeAppWindowState>;
   focusedId: NativeAppId | null;
   recentOutputs: LiveWorkspaceOutput[];
-  activityEntries?: LiveActivityEntry[];
-  liveHierarchies?: LiveActivityHierarchy[];
+  activityEntries?: readonly LiveActivityEntry[];
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   agentControlActive?: boolean;
   /** True when Quick Look or Settings modal sits above the panel (prevents Esc stealing). */
   overlayAboveActive?: boolean;
@@ -70,11 +72,11 @@ export interface NativeAppManagerProps {
   onOpenAgentSettings?: () => void;
 }
 
-export function NativeAppManager({
+export const NativeAppManager = memo(function NativeAppManager({
   windows,
   recentOutputs,
-  activityEntries = [],
-  liveHierarchies = [],
+  activityEntries,
+  liveHierarchies,
   overlayAboveActive = false,
   onClose,
   onOpenQuickLook,
@@ -151,7 +153,7 @@ export function NativeAppManager({
   return (
     <AnimatePresence>
       {isOpen ? (
-        <motion.div
+        <m.div
           key="hi0-activity-fullscreen"
           className="hi0-act-fullscreen"
           role="dialog"
@@ -221,41 +223,49 @@ export function NativeAppManager({
           </header>
 
           <div className="hi0-act-fullscreen__body">
-            <Suspense
-              fallback={
-                <div
-                  role="status"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    width: '100%',
-                    height: '100%',
-                    fontSize: 13,
-                    color: 'var(--hi0-ink-secondary)',
-                    background: 'var(--hi0-chrome)',
-                  }}
-                >
-                  {t('quickLook.loading')}
-                </div>
-              }
+            <SurfaceErrorBoundary
+              surfaceName={t('activity.historyPanel.title')}
+              resetKey={initialManagedSessionId ?? ''}
+              onClose={() => onClose('activity')}
             >
-              <Hi0ActivityApp
-                entries={activityEntries}
-                liveHierarchies={liveHierarchies}
-                recentOutputs={recentOutputs}
-                initialManagedSessionId={initialManagedSessionId}
-                searchFocusSignal={searchSignal}
-                onOpenOutput={(p, siblings, originRect) => onOpenQuickLook(p, siblings, originRect)}
-                onUploadFiles={handleOpenUploadPicker}
-                uploadingFiles={uploadProgress !== null}
-                onOpenMcpSettings={onOpenMcpSettings}
-                onOpenAgentSettings={onOpenAgentSettings}
-              />
-            </Suspense>
+              <Suspense
+                fallback={
+                  <div
+                    role="status"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: '100%',
+                      height: '100%',
+                      fontSize: 13,
+                      color: 'var(--hi0-ink-secondary)',
+                      background: 'var(--hi0-chrome)',
+                    }}
+                  >
+                    {t('quickLook.loading')}
+                  </div>
+                }
+              >
+                <Hi0ActivityApp
+                  entries={activityEntries}
+                  liveHierarchies={liveHierarchies}
+                  recentOutputs={recentOutputs}
+                  initialManagedSessionId={initialManagedSessionId}
+                  searchFocusSignal={searchSignal}
+                  onOpenOutput={(p, siblings, originRect) =>
+                    onOpenQuickLook(p, siblings, originRect)
+                  }
+                  onUploadFiles={handleOpenUploadPicker}
+                  uploadingFiles={uploadProgress !== null}
+                  onOpenMcpSettings={onOpenMcpSettings}
+                  onOpenAgentSettings={onOpenAgentSettings}
+                />
+              </Suspense>
+            </SurfaceErrorBoundary>
           </div>
-        </motion.div>
+        </m.div>
       ) : null}
     </AnimatePresence>
   );
-}
+});

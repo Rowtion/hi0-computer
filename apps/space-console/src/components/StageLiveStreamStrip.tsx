@@ -1,15 +1,20 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { ArrowUpRight, Terminal } from 'lucide-react';
 import type { LiveActivityEntry } from '../types/activity';
 import { useI18n } from '../i18n';
+import { useActivityOutputTail } from '../stores/activity-store';
 import './stage-live-stream.css';
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ANSI terminal escape sequences
 const ANSI_STRIP_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
-export function extractLiveTailLines(entry: LiveActivityEntry | null, maxLines = 2): string[] {
+export function extractLiveTailLines(
+  entry: LiveActivityEntry | null,
+  maxLines = 2,
+  outputTailOverride?: string,
+): string[] {
   if (!entry) return [];
-  const raw = (entry.outputTail || '').replace(ANSI_STRIP_RE, '');
+  const raw = (outputTailOverride ?? entry.outputTail ?? '').replace(ANSI_STRIP_RE, '');
   const lines = raw
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
@@ -29,17 +34,21 @@ export interface StageLiveStreamStripProps {
   onOpenActivity: () => void;
 }
 
-export function StageLiveStreamStrip({
+export const StageLiveStreamStrip = memo(function StageLiveStreamStrip({
   entry,
   visible,
   onOpenActivity,
 }: StageLiveStreamStripProps) {
   const { t } = useI18n();
+  const liveOutputTail = useActivityOutputTail(
+    visible ? entry?.actionId : null,
+    entry?.outputTail ?? '',
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   const lines = useMemo(
-    () => extractLiveTailLines(entry, 2),
-    [entry?.actionId, entry?.outputTail, entry?.command],
+    () => extractLiveTailLines(entry, 2, liveOutputTail),
+    [entry?.actionId, liveOutputTail, entry?.command],
   );
 
   if (!visible || !entry || lines.length === 0) return null;
@@ -65,4 +74,4 @@ export function StageLiveStreamStrip({
       <pre className="hi0-live-stream__tail">{lines.join('\n')}</pre>
     </div>
   );
-}
+});

@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
+import { LayoutGroup, m, useReducedMotion } from 'motion/react';
 import { motionTokens } from '../motion-tokens';
 import styles from './segmented-control.module.css';
 
@@ -113,7 +113,7 @@ export default function SegmentedControl({
   return (
     <div className={`${styles.root} ${className ?? ''}`} role="group" aria-label={label}>
       <LayoutGroup id={id}>
-        <motion.div ref={track} layoutScroll className={styles.track}>
+        <m.div ref={track} layoutScroll className={styles.track}>
           {options.map((option, index) => (
             <button
               key={option.value}
@@ -129,7 +129,7 @@ export default function SegmentedControl({
               onFocus={onOptionIntent ? () => onOptionIntent(option.value) : undefined}
             >
               {value === option.value && (
-                <motion.span
+                <m.span
                   className={styles.selection}
                   layoutId="selection"
                   layoutDependency={value}
@@ -143,7 +143,7 @@ export default function SegmentedControl({
               </span>
             </button>
           ))}
-        </motion.div>
+        </m.div>
       </LayoutGroup>
     </div>
   );

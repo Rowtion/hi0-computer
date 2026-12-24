@@ -355,6 +355,53 @@ export function formatNumber(
   }
 }
 
+export function formatDuration(
+  ms: number | undefined,
+  options?: { running?: boolean },
+  localeOverride?: LocaleId,
+): string {
+  const running = Boolean(options?.running);
+  const locale = localeOverride ?? currentSnapshot.locale;
+  const formatUnit = (
+    value: number,
+    unit: 'millisecond' | 'second' | 'minute',
+    fractionDigits = 0,
+  ): string =>
+    formatNumber(
+      value,
+      {
+        style: 'unit',
+        unit,
+        unitDisplay: 'narrow',
+        minimumFractionDigits: fractionDigits,
+        maximumFractionDigits: fractionDigits,
+      },
+      locale,
+    );
+
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) {
+    return running ? formatUnit(0, 'second', 1) : '';
+  }
+  if (running && ms < 100) {
+    return formatUnit(0, 'second', 1);
+  }
+  if (ms < 1000) {
+    return running
+      ? formatUnit(ms / 1000, 'second', 1)
+      : formatUnit(Math.max(1, Math.round(ms)), 'millisecond', 0);
+  }
+  const sec = ms / 1000;
+  if (sec < 60) {
+    return formatUnit(sec, 'second', 1);
+  }
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  if (rem === 60) {
+    return `${formatUnit(min + 1, 'minute', 0)} ${formatUnit(0, 'second', 0)}`;
+  }
+  return `${formatUnit(min, 'minute', 0)} ${formatUnit(rem, 'second', 0)}`;
+}
+
 export function formatRelativeTime(
   value: number,
   unit: Intl.RelativeTimeFormatUnit,
@@ -391,6 +438,7 @@ export interface I18nContextValue {
   formatDate: (value: Date | number, options?: Intl.DateTimeFormatOptions) => string;
   formatTime: (value: Date | number, options?: Intl.DateTimeFormatOptions) => string;
   formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string;
+  formatDuration: (ms: number | undefined, options?: { running?: boolean }) => string;
   formatRelativeTime: (
     value: number,
     unit: Intl.RelativeTimeFormatUnit,
@@ -419,6 +467,7 @@ export function useI18n(): I18nContextValue {
       formatDate: (value, options) => formatDate(value, options, snap.locale),
       formatTime: (value, options) => formatTime(value, options, snap.locale),
       formatNumber: (value, options) => formatNumber(value, options, snap.locale),
+      formatDuration: (ms, options) => formatDuration(ms, options, snap.locale),
       formatRelativeTime: (value, unit, options) =>
         formatRelativeTime(value, unit, options, snap.locale),
     }),

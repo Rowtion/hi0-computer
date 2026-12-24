@@ -21,23 +21,85 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const defaultPkgRoot = resolve(__dirname, '..');
 const defaultRepoRoot = resolve(defaultPkgRoot, '..', '..');
 
-function parseHex(hex) {
-  const clean = hex.replace('#', '');
-  const n = parseInt(clean, 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+function parseColor(color) {
+  if (typeof color !== 'string') {
+    throw new Error(`Unsupported color value: ${String(color)}`);
+  }
+  const trimmed = color.trim();
+  if (trimmed.startsWith('#')) {
+    const clean = trimmed.slice(1);
+    if (clean.length === 3) {
+      return [
+        parseInt(clean[0] + clean[0], 16),
+        parseInt(clean[1] + clean[1], 16),
+        parseInt(clean[2] + clean[2], 16),
+        1,
+      ];
+    }
+    if (clean.length === 6) {
+      const n = parseInt(clean, 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255, 1];
+    }
+    throw new Error(`Unsupported hex color: ${color}`);
+  }
+
+  const rgbaMatch = trimmed.match(
+    /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i,
+  );
+  if (rgbaMatch) {
+    const r = Number(rgbaMatch[1]);
+    const g = Number(rgbaMatch[2]);
+    const b = Number(rgbaMatch[3]);
+    let a = 1;
+    if (rgbaMatch[4] !== undefined) {
+      a = rgbaMatch[4].endsWith('%')
+        ? Number(rgbaMatch[4].slice(0, -1)) / 100
+        : Number(rgbaMatch[4]);
+    }
+    if ([r, g, b, a].some((v) => Number.isNaN(v))) {
+      throw new Error(`Invalid rgb/rgba color: ${color}`);
+    }
+    return [r, g, b, Math.min(1, Math.max(0, a))];
+  }
+
+  throw new Error(`Unsupported color format: ${color}`);
 }
 
-function relativeLuminance(hex) {
-  const [r, g, b] = parseHex(hex).map((v) => {
+function compositeOver([fr, fg, fb, fa], [br, bg, bb]) {
+  return [fr * fa + br * (1 - fa), fg * fa + bg * (1 - fa), fb * fa + bb * (1 - fa)];
+}
+
+function relativeLuminance([r, g, b]) {
+  const [lr, lg, lb] = [r, g, b].map((v) => {
     const s = v / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
   });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
 }
 
-export function contrastRatio(hexA, hexB) {
-  const l1 = relativeLuminance(hexA);
-  const l2 = relativeLuminance(hexB);
+export function contrastRatio(colorA, colorB, backdrop = null) {
+  const fg = parseColor(colorA);
+  const bg = parseColor(colorB);
+
+  let bgRgb;
+  if (bg[3] < 1) {
+    if (!backdrop) {
+      throw new Error(
+        `Translucent background "${colorB}" requires a backdrop color for compositing`,
+      );
+    }
+    const base = parseColor(backdrop);
+    if (base[3] < 1) {
+      throw new Error(`Backdrop color "${backdrop}" must be opaque`);
+    }
+    bgRgb = compositeOver(bg, base);
+  } else {
+    bgRgb = [bg[0], bg[1], bg[2]];
+  }
+
+  const fgRgb = fg[3] < 1 ? compositeOver(fg, bgRgb) : [fg[0], fg[1], fg[2]];
+  const l1 = relativeLuminance(fgRgb);
+  const l2 = relativeLuminance(bgRgb);
   const hi = Math.max(l1, l2);
   const lo = Math.min(l1, l2);
   return (hi + 0.05) / (lo + 0.05);
@@ -78,7 +140,9 @@ export function runDesignSystemChecks(opts = {}) {
 
   for (const mode of ['light', 'dark']) {
     const t = tokens.themes[mode];
+    const accentText = t.accent.text || t.accent.base;
     const checks = [
+      // WCAG 2.2 SC 1.4.3 (Level AA >= 4.5:1) — Text contrast (Technique G18)
       ['ink.primary on surface.canvas', t.ink.primary, t.surface.canvas, 4.5],
       ['ink.primary on surface.card', t.ink.primary, t.surface.card, 4.5],
       ['ink.primary on surface.sidebar', t.ink.primary, t.surface.sidebar, 4.5],
@@ -87,25 +151,97 @@ export function runDesignSystemChecks(opts = {}) {
       ['ink.tertiary on surface.canvas', t.ink.tertiary, t.surface.canvas, 4.5],
       ['ink.tertiary on surface.card', t.ink.tertiary, t.surface.card, 4.5],
       ['ink.tertiary on surface.sunken', t.ink.tertiary, t.surface.sunken, 4.5],
+      ['ink.tertiary on surface.controlActive', t.ink.tertiary, t.surface.controlActive, 4.5],
       ['accent.on on accent.base', t.accent.on, t.accent.base, 4.5],
-      ['accent.text on surface.card', t.accent.text || t.accent.base, t.surface.card, 4.5],
+      ['accent.on on accent.hover', t.accent.on, t.accent.hover, 4.5],
+      ['accent.text on surface.card', accentText, t.surface.card, 4.5],
+      [
+        'accent.text on accent.soft over surface.card',
+        accentText,
+        t.accent.soft,
+        4.5,
+        t.surface.card,
+      ],
+      [
+        'accent.text on accent.soft over surface.canvas',
+        accentText,
+        t.accent.soft,
+        4.5,
+        t.surface.canvas,
+      ],
       ['signal.warning on surface.card', t.signal.warning, t.surface.card, 4.5],
+      [
+        'signal.warning on signal.warningSoft over surface.card',
+        t.signal.warning,
+        t.signal.warningSoft,
+        4.5,
+        t.surface.card,
+      ],
+      [
+        'signal.warning on signal.warningSoft over surface.canvas',
+        t.signal.warning,
+        t.signal.warningSoft,
+        4.5,
+        t.surface.canvas,
+      ],
       ['signal.danger on surface.card', t.signal.danger, t.surface.card, 4.5],
+      [
+        'signal.danger on signal.dangerSoft over surface.card',
+        t.signal.danger,
+        t.signal.dangerSoft,
+        4.5,
+        t.surface.card,
+      ],
+      [
+        'signal.danger on signal.dangerSoft over surface.canvas',
+        t.signal.danger,
+        t.signal.dangerSoft,
+        4.5,
+        t.surface.canvas,
+      ],
       ['signal.success on surface.card', t.signal.success, t.surface.card, 4.5],
+      [
+        'signal.success on signal.successSoft over surface.card',
+        t.signal.success,
+        t.signal.successSoft,
+        4.5,
+        t.surface.card,
+      ],
+      [
+        'signal.success on signal.successSoft over surface.canvas',
+        t.signal.success,
+        t.signal.successSoft,
+        4.5,
+        t.surface.canvas,
+      ],
       [
         'terminal.foreground on terminal.background',
         t.terminal.foreground,
         t.terminal.background,
         7.0,
       ],
+      // WCAG 2.2 SC 1.4.11 (Level AA >= 3.0:1) — Non-text UI contrast (Techniques G195, G207, G209)
+      ['border.default on surface.card', t.border.default, t.surface.card, 3.0],
+      ['border.default on surface.canvas', t.border.default, t.surface.canvas, 3.0],
+      ['border.strong on surface.card', t.border.strong, t.surface.card, 3.0],
+      ['border.strong on surface.canvas', t.border.strong, t.surface.canvas, 3.0],
+      ['control.track on surface.card', t.control.track, t.surface.card, 3.0],
+      ['control.track on surface.canvas', t.control.track, t.surface.canvas, 3.0],
+      ['control.trackHover on surface.card', t.control.trackHover, t.surface.card, 3.0],
+      ['control.trackHover on surface.canvas', t.control.trackHover, t.surface.canvas, 3.0],
+      ['control.thumb on control.track', t.control.thumb, t.control.track, 3.0],
+      ['control.thumb on control.trackHover', t.control.thumb, t.control.trackHover, 3.0],
+      ['control.thumb on accent.base', t.control.thumb, t.accent.base, 3.0],
+      ['control.thumb on accent.hover', t.control.thumb, t.accent.hover, 3.0],
+      ['signal.calm on surface.card', t.signal.calm, t.surface.card, 3.0],
+      ['signal.calm on surface.canvas', t.signal.calm, t.surface.canvas, 3.0],
     ];
 
-    for (const [label, fg, bg, min] of checks) {
-      const ratio = contrastRatio(fg, bg);
+    for (const [label, fg, bg, min, backdrop] of checks) {
+      const ratio = contrastRatio(fg, bg, backdrop ?? null);
       if (ratio < min) {
-        failures.push(
-          `[WCAG ${mode}] ${label} (${fg} on ${bg}) = ${ratio.toFixed(2)}:1 < ${min}:1`,
-        );
+        const pairDesc = backdrop ? `${fg} on ${bg} over ${backdrop}` : `${fg} on ${bg}`;
+        failures.push(`[WCAG ${mode}] ${label} (${pairDesc}) = ${ratio.toFixed(2)}:1 < ${min}:1`);
       }
     }
   }

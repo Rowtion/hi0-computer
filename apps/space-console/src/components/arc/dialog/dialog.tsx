@@ -3,7 +3,7 @@
 import { Dialog as DialogPrimitive } from 'radix-ui';
 import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from 'react';
 import type { ComponentPropsWithoutRef, ReactNode } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import type { Transition } from 'motion/react';
 import { X } from 'lucide-react';
 import { motionTokens } from '../motion-tokens';
@@ -54,7 +54,7 @@ function SwapText({ text }: { text: string }) {
   const reduced = useReducedMotion();
   return (
     <AnimatePresence mode="popLayout" initial={false}>
-      <motion.span
+      <m.span
         key={text}
         className={styles.swap}
         initial={
@@ -80,7 +80,7 @@ function SwapText({ text }: { text: string }) {
         }}
       >
         {text}
-      </motion.span>
+      </m.span>
     </AnimatePresence>
   );
 }
@@ -151,7 +151,7 @@ export function DialogContent({
       {open && (
         <DialogPrimitive.Portal key="dialog" forceMount>
           <DialogPrimitive.Overlay asChild forceMount>
-            <motion.div
+            <m.div
               className={styles.overlay}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -169,7 +169,7 @@ export function DialogContent({
             asChild
             forceMount
           >
-            <motion.div
+            <m.div
               className={classes}
               initial={reduced ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -191,7 +191,7 @@ export function DialogContent({
               }
             >
               {inner}
-            </motion.div>
+            </m.div>
           </DialogPrimitive.Content>
         </DialogPrimitive.Portal>
       )}

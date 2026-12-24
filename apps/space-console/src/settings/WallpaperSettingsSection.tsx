@@ -114,7 +114,7 @@ export function WallpaperSettingsSection({
   onUploadWallpaper,
   onRemoveCustomWallpaper,
 }: WallpaperSettingsSectionProps) {
-  const { t, tDynamic } = useI18n();
+  const { t } = useI18n();
   const prefs = useWallpaper((s) => s.prefs);
   const shown = useWallpaper((s) => s.shown);
   const pending = useWallpaper((s) => s.pending);
@@ -274,9 +274,7 @@ export function WallpaperSettingsSection({
                       />
                     ) : null}
                   </span>
-                  <span className="hi0-macset__wp-name">
-                    {tDynamic(`wallpaper.preset.${preset.id}`, preset.name)}
-                  </span>
+                  <span className="hi0-macset__wp-name">{t(preset.nameKey)}</span>
                 </button>
               );
             })}

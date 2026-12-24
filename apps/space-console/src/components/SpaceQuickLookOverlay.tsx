@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import {
   Check,
   ChevronLeft,
@@ -16,6 +16,8 @@ import {
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
+import { useCopyFeedback } from '../lib/clipboard';
 import {
   BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
@@ -38,14 +40,10 @@ import {
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button, Dialog, DialogContent } from '../ui';
+import { isIsolatedPreviewOriginUrl, type QuickLookOriginRect } from './quick-look-helpers';
 import './space-quick-look.css';
 
-export interface QuickLookOriginRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
+export { isIsolatedPreviewOriginUrl, type QuickLookOriginRect };
 
 export interface SpaceQuickLookOverlayProps {
   /** Workspace-relative path (e.g. `out/chart.png`), or null when closed */
@@ -120,24 +118,6 @@ function isNumericCell(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
   return /^[+-]?[$¥€£]?\s?\d[\d,]*(?:\.\d+)?%?$/.test(trimmed);
-}
-
-/**
- * Validates that an HTML preview URL returned by Hub's `POST /api/space/preview-url`
- * is strictly an isolated separate-origin http(s) URL (NEVER same-origin).
- */
-export function isIsolatedPreviewOriginUrl(rawUrl: string, currentOrigin?: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const origin =
-      currentOrigin ??
-      (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
-    if (origin && parsed.origin === origin) return false;
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function isMcpEmbedWindow(search?: string): boolean {
@@ -283,16 +263,30 @@ function stripDuplicateDeliverableTitleHeading(source: string, metaTitle: string
   return source;
 }
 
-export function SpaceQuickLookOverlay({
-  filePath,
+export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
+  props: SpaceQuickLookOverlayProps,
+) {
+  const normRel = props.filePath ? normalizeWorkspaceRel(props.filePath) : null;
+  return (
+    <AnimatePresence>
+      {normRel ? (
+        <SpaceQuickLookOverlayBody key="hi0-quick-look" {...props} normRel={normRel} />
+      ) : null}
+    </AnimatePresence>
+  );
+});
+
+function SpaceQuickLookOverlayBody({
+  normRel,
   recentOutputs = [],
   originRect = null,
   canvasBackdrop = false,
   onClose,
   onSelectPath,
   onOutputDeleted,
-}: SpaceQuickLookOverlayProps) {
+}: SpaceQuickLookOverlayProps & { normRel: string }) {
   const { t } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const hostOs = detectClientHostOs();
   const revealLabel =
     hostOs === 'windows'
@@ -302,8 +296,12 @@ export function SpaceQuickLookOverlay({
         : t('outputs.host.revealFinder');
   const reducedMotion = useReducedMotion() ?? false;
 
-  const [copiedPath, setCopiedPath] = useState(false);
-  const [copiedContent, setCopiedContent] = useState(false);
+  const { copied: copiedPath, copy: copyPath, reset: resetCopiedPath } = useCopyFeedback(1200);
+  const {
+    copied: copiedContent,
+    copy: copyContent,
+    reset: resetCopiedContent,
+  } = useCopyFeedback(1400);
   const [copyingContent, setCopyingContent] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingMode, setDeletingMode] = useState<'gallery' | 'disk' | null>(null);
@@ -339,8 +337,6 @@ export function SpaceQuickLookOverlay({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  const normRel = filePath ? normalizeWorkspaceRel(filePath) : null;
 
   const browsableList = useMemo(
     () =>
@@ -385,13 +381,13 @@ export function SpaceQuickLookOverlay({
   // biome-ignore lint/correctness/useExhaustiveDependencies: normRel is an intentional trigger dependency to reset ephemeral state when switching files
   useEffect(() => {
     setActiveSheetIdx(0);
-    setCopiedPath(false);
-    setCopiedContent(false);
+    resetCopiedPath();
+    resetCopiedContent();
     setCopyingContent(false);
     setDeleteConfirmOpen(false);
     setDeletingMode(null);
     setDeleteError(null);
-  }, [normRel]);
+  }, [normRel, resetCopiedContent, resetCopiedPath]);
 
   // Request an isolated separate-origin URL from Hub's workspace-preview server for HTML files.
   // Never renders untrusted HTML on Hub's console origin; falls back cleanly to plain source/download.
@@ -770,561 +766,563 @@ export function SpaceQuickLookOverlay({
       ? activeXlsxSheets[Math.min(activeSheetIdx, activeXlsxSheets.length - 1)]
       : null;
 
+  if (!activeMeta) return null;
+
   return (
-    <AnimatePresence>
-      {activeMeta ? (
-        <motion.div
-          ref={dialogRef}
-          key="hi0-quick-look"
-          className="hi0-ql-backdrop"
-          data-canvas-backdrop={canvasBackdrop || undefined}
-          role="dialog"
-          aria-modal="true"
-          aria-label={activeMeta.title}
-          tabIndex={-1}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
+    <m.div
+      ref={dialogRef}
+      key="hi0-quick-look"
+      className="hi0-ql-backdrop"
+      data-canvas-backdrop={canvasBackdrop || undefined}
+      role="dialog"
+      aria-modal="true"
+      aria-label={activeMeta.title}
+      tabIndex={-1}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
+      onClick={(ev) => {
+        if (ev.target === ev.currentTarget) onClose();
+      }}
+    >
+      {/* Close button */}
+      <button
+        type="button"
+        className="hi0-ql-close"
+        aria-label={t('quickLook.closeAria')}
+        onClick={onClose}
+      >
+        <X size={15} aria-hidden="true" />
+      </button>
+
+      {/* Optional Prev / Next navigation arrows */}
+      {canStepPrev && onSelectPath ? (
+        <button
+          type="button"
+          className="hi0-ql-nav hi0-ql-nav--prev"
+          aria-label={t('quickLook.prevAria')}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onSelectPath(browsableList[currentIdx - 1].rel);
+          }}
+        >
+          <ChevronLeft size={18} aria-hidden="true" />
+        </button>
+      ) : null}
+
+      {canStepNext && onSelectPath ? (
+        <button
+          type="button"
+          className="hi0-ql-nav hi0-ql-nav--next"
+          aria-label={t('quickLook.nextAria')}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onSelectPath(browsableList[currentIdx + 1].rel);
+          }}
+        >
+          <ChevronRight size={18} aria-hidden="true" />
+        </button>
+      ) : null}
+
+      {/* Unified Preview Layout: Centered Floating File Info Card ABOVE Standalone Content */}
+      <div
+        className="hi0-ql-center"
+        onClick={(ev) => {
+          if (ev.target === ev.currentTarget) onClose();
+        }}
+      >
+        {/* Unified Top Floating File Info Card */}
+        <m.div
+          key={`meta-${activeMeta.rel}`}
+          className="hi0-ql-meta-card"
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+          transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
+          onClick={(ev) => ev.stopPropagation()}
+        >
+          <div className="hi0-ql-meta-card__name" title={activeMeta.name}>
+            {activeMeta.title}
+          </div>
+          <div className="hi0-ql-meta-card__row">
+            <span className="hi0-ql-meta-ext">{activeMeta.extBadge}</span>
+            {activeMeta.ownerDisplayName ? (
+              <span className="hi0-ql-owner">
+                <span
+                  className="hi0-ql-owner__dot"
+                  style={{ backgroundColor: activeMeta.ownerColor || '#1868c4' }}
+                  aria-hidden="true"
+                />
+                <span>{activeMeta.ownerDisplayName}</span>
+              </span>
+            ) : null}
+            {resolvedSize > 0 ? <span>{formatByteSize(resolvedSize)}</span> : null}
+            {resolvedMtimeMs > 0 ? <span>{formatFullTimestamp(resolvedMtimeMs)}</span> : null}
+          </div>
+        </m.div>
+
+        {/* Standalone Content Stage (zero embedded file header bar) */}
+        <div
+          className="hi0-ql-stage"
           onClick={(ev) => {
             if (ev.target === ev.currentTarget) onClose();
           }}
         >
-          {/* Close button */}
-          <button
-            type="button"
-            className="hi0-ql-close"
-            aria-label={t('quickLook.closeAria')}
-            onClick={onClose}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-
-          {/* Optional Prev / Next navigation arrows */}
-          {canStepPrev && onSelectPath ? (
-            <button
-              type="button"
-              className="hi0-ql-nav hi0-ql-nav--prev"
-              aria-label={t('quickLook.prevAria')}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onSelectPath(browsableList[currentIdx - 1].rel);
-              }}
-            >
-              <ChevronLeft size={18} aria-hidden="true" />
-            </button>
-          ) : null}
-
-          {canStepNext && onSelectPath ? (
-            <button
-              type="button"
-              className="hi0-ql-nav hi0-ql-nav--next"
-              aria-label={t('quickLook.nextAria')}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onSelectPath(browsableList[currentIdx + 1].rel);
-              }}
-            >
-              <ChevronRight size={18} aria-hidden="true" />
-            </button>
-          ) : null}
-
-          {/* Unified Preview Layout: Centered Floating File Info Card ABOVE Standalone Content */}
-          <div
-            className="hi0-ql-center"
-            onClick={(ev) => {
-              if (ev.target === ev.currentTarget) onClose();
-            }}
-          >
-            {/* Unified Top Floating File Info Card */}
-            <motion.div
-              key={`meta-${activeMeta.rel}`}
-              className="hi0-ql-meta-card"
-              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-              transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
+          {activeMeta.kind === 'image' ? (
+            <m.img
+              key={activeMeta.rel}
+              src={fileUrl}
+              alt={activeMeta.name}
+              className="hi0-ql-photo"
+              initial={stageInitial}
+              animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+              exit={stageInitial}
+              transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+              onClick={(ev) => ev.stopPropagation()}
+            />
+          ) : activeMeta.kind === 'pdf' ? (
+            <m.div
+              key={activeMeta.rel}
+              className="hi0-ql-card hi0-ql-card--frame"
+              initial={stageInitial}
+              animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+              exit={stageInitial}
+              transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
               onClick={(ev) => ev.stopPropagation()}
             >
-              <div className="hi0-ql-meta-card__name" title={activeMeta.name}>
-                {activeMeta.title}
-              </div>
-              <div className="hi0-ql-meta-card__row">
-                <span className="hi0-ql-meta-ext">{activeMeta.extBadge}</span>
-                {activeMeta.ownerDisplayName ? (
-                  <span className="hi0-ql-owner">
-                    <span
-                      className="hi0-ql-owner__dot"
-                      style={{ backgroundColor: activeMeta.ownerColor || '#1868c4' }}
-                      aria-hidden="true"
-                    />
-                    <span>{activeMeta.ownerDisplayName}</span>
-                  </span>
-                ) : null}
-                {resolvedSize > 0 ? <span>{formatByteSize(resolvedSize)}</span> : null}
-                {resolvedMtimeMs > 0 ? <span>{formatFullTimestamp(resolvedMtimeMs)}</span> : null}
-              </div>
-            </motion.div>
-
-            {/* Standalone Content Stage (zero embedded file header bar) */}
-            <div
-              className="hi0-ql-stage"
-              onClick={(ev) => {
-                if (ev.target === ev.currentTarget) onClose();
-              }}
+              <iframe src={fileUrl} title={activeMeta.name} className="hi0-ql-iframe" />
+            </m.div>
+          ) : activeMeta.kind === 'html' ? (
+            <m.div
+              key={activeMeta.rel}
+              className="hi0-ql-card hi0-ql-card--frame"
+              initial={stageInitial}
+              animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+              exit={stageInitial}
+              transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+              onClick={(ev) => ev.stopPropagation()}
             >
-              {activeMeta.kind === 'image' ? (
-                <motion.img
-                  key={activeMeta.rel}
-                  src={fileUrl}
-                  alt={activeMeta.name}
-                  className="hi0-ql-photo"
-                  initial={stageInitial}
-                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-                  exit={stageInitial}
-                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
-                  onClick={(ev) => ev.stopPropagation()}
+              {htmlPreview.loading && htmlPreview.path === activeMeta.rel ? (
+                <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
+              ) : isolatedHtmlUrl ? (
+                <iframe
+                  ref={htmlIframeRef}
+                  src={isolatedHtmlUrl}
+                  title={activeMeta.name}
+                  sandbox="allow-scripts allow-forms allow-popups"
+                  className="hi0-ql-iframe"
                 />
-              ) : activeMeta.kind === 'pdf' ? (
-                <motion.div
-                  key={activeMeta.rel}
-                  className="hi0-ql-card hi0-ql-card--frame"
-                  initial={stageInitial}
-                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-                  exit={stageInitial}
-                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
-                  onClick={(ev) => ev.stopPropagation()}
-                >
-                  <iframe src={fileUrl} title={activeMeta.name} className="hi0-ql-iframe" />
-                </motion.div>
-              ) : activeMeta.kind === 'html' ? (
-                <motion.div
-                  key={activeMeta.rel}
-                  className="hi0-ql-card hi0-ql-card--frame"
-                  initial={stageInitial}
-                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-                  exit={stageInitial}
-                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
-                  onClick={(ev) => ev.stopPropagation()}
-                >
-                  {htmlPreview.loading && htmlPreview.path === activeMeta.rel ? (
-                    <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
-                  ) : isolatedHtmlUrl ? (
-                    <iframe
-                      ref={htmlIframeRef}
-                      src={isolatedHtmlUrl}
-                      title={activeMeta.name}
-                      sandbox="allow-scripts allow-forms allow-popups"
-                      className="hi0-ql-iframe"
-                    />
-                  ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
-                    <div className="hi0-ql-card__body">
-                      <pre className="hi0-ql-code">
-                        {renderHighlightedCode(htmlPreview.fallbackText, 'html')}
-                      </pre>
-                    </div>
-                  ) : (
-                    <div className="hi0-ql-empty-state">
-                      <span>{htmlPreview.error || t('quickLook.loadFailed')}</span>
-                      <div className="hi0-ql-empty-actions">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => setDocRetrySeq((s) => s + 1)}
-                        >
-                          <RotateCw size={13} aria-hidden="true" />
-                          <span>{t('quickLook.retry')}</span>
-                        </Button>
-                        <a
-                          href={downloadUrl}
-                          download={activeMeta.name}
-                          className="hi0-ql-tool-btn"
-                          style={{ textDecoration: 'none' }}
-                        >
-                          <Download size={13} aria-hidden="true" />
-                          <span>{t('quickLook.download')}</span>
-                        </a>
-                      </div>
-                    </div>
-                  )}
-                </motion.div>
-              ) : activeMeta.kind === 'spreadsheet' ? (
-                <motion.div
-                  key={activeMeta.rel}
-                  className="hi0-ql-card hi0-ql-card--sheet"
-                  initial={stageInitial}
-                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-                  exit={stageInitial}
-                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
-                  onClick={(ev) => ev.stopPropagation()}
-                >
-                  {sheetState.loading && sheetState.path === activeMeta.rel ? (
-                    <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
-                  ) : sheetState.error && sheetState.path === activeMeta.rel ? (
-                    <div className="hi0-ql-empty-state">
-                      <span>{sheetState.error}</span>
-                      <div className="hi0-ql-empty-actions">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => setDocRetrySeq((s) => s + 1)}
-                        >
-                          <RotateCw size={13} aria-hidden="true" />
-                          <span>{t('quickLook.retry')}</span>
-                        </Button>
-                        <a
-                          href={downloadUrl}
-                          download={activeMeta.name}
-                          className="hi0-ql-tool-btn"
-                          style={{ textDecoration: 'none' }}
-                        >
-                          <Download size={13} aria-hidden="true" />
-                          <span>{t('quickLook.download')}</span>
-                        </a>
-                      </div>
-                    </div>
-                  ) : activeSheet ? (
-                    <>
-                      {activeXlsxSheets && activeXlsxSheets.length > 1 ? (
-                        <div
-                          className="hi0-ql-sheet-tabs"
-                          role="tablist"
-                          aria-label={t('quickLook.sheetsAria')}
-                        >
-                          {activeXlsxSheets.map((sh, idx) => {
-                            const selected =
-                              idx === Math.min(activeSheetIdx, activeXlsxSheets.length - 1);
-                            return (
-                              <button
-                                key={`${sh.name}-${idx}`}
-                                type="button"
-                                role="tab"
-                                aria-selected={selected}
-                                className="hi0-ql-sheet-tab"
-                                data-active={selected || undefined}
-                                onClick={() => setActiveSheetIdx(idx)}
-                              >
-                                {sh.name}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                      {activeSheet.rows.length > 0 ? (
-                        <SpreadsheetTableView
-                          sheet={activeSheet}
-                          truncatedLabel={
-                            activeSheet.truncatedRows || activeSheet.truncatedCols
-                              ? t('quickLook.sheetTruncated', {
-                                  rows: activeSheet.rows.length,
-                                  totalRows: activeSheet.totalRows,
-                                })
-                              : undefined
-                          }
-                        />
-                      ) : (
-                        <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
-                      )}
-                    </>
-                  ) : (
-                    <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
-                  )}
-                </motion.div>
+              ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
+                <div className="hi0-ql-card__body">
+                  <pre className="hi0-ql-code">
+                    {renderHighlightedCode(htmlPreview.fallbackText, 'html')}
+                  </pre>
+                </div>
               ) : (
-                <motion.article
-                  key={activeMeta.rel}
-                  className={
-                    activeMeta.kind === 'data' ? 'hi0-ql-card hi0-ql-card--sheet' : 'hi0-ql-card'
-                  }
-                  data-iui-size={inlineHi0UiCardSize}
-                  initial={stageInitial}
-                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-                  exit={stageInitial}
-                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
-                  onClick={(ev) => ev.stopPropagation()}
-                >
-                  {docState.loading && docState.path === activeMeta.rel ? (
-                    <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
-                  ) : docState.error && docState.path === activeMeta.rel ? (
-                    <div className="hi0-ql-empty-state">
-                      <span>{docState.error}</span>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => setDocRetrySeq((s) => s + 1)}
-                      >
-                        <RotateCw size={13} aria-hidden="true" />
-                        <span>{t('quickLook.retry')}</span>
-                      </Button>
-                    </div>
-                  ) : docState.text === '' && docState.path === activeMeta.rel ? (
-                    <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
-                  ) : activeMeta.kind === 'data' && csvSheet ? (
-                    <SpreadsheetTableView sheet={csvSheet} />
-                  ) : (
-                    <div className="hi0-ql-card__body">
-                      {activeMeta.kind === 'markdown' && docState.text ? (
-                        hasInlineHi0UiDeliverableFence(docState.text) ? (
-                          <ManagedMarkdown
-                            text={stripDuplicateDeliverableTitleHeading(
-                              docState.text,
-                              activeMeta.title,
-                            )}
-                          />
-                        ) : (
-                          <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
-                        )
-                      ) : activeMeta.kind === 'code' && docState.text ? (
-                        <pre className="hi0-ql-code">
-                          {renderHighlightedCode(
-                            docState.text,
-                            classifyWorkspaceFile(activeMeta.name).language,
-                          )}
-                        </pre>
-                      ) : docState.text ? (
-                        <pre className="hi0-ql-code">{docState.text}</pre>
-                      ) : (
-                        <div className="hi0-ql-muted">{t('quickLook.unsupported')}</div>
-                      )}
-                    </div>
-                  )}
-                </motion.article>
+                <div className="hi0-ql-empty-state">
+                  <span>{htmlPreview.error || t('quickLook.loadFailed')}</span>
+                  <div className="hi0-ql-empty-actions">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setDocRetrySeq((s) => s + 1)}
+                    >
+                      <RotateCw size={13} aria-hidden="true" />
+                      <span>{t('quickLook.retry')}</span>
+                    </Button>
+                    <a
+                      href={downloadUrl}
+                      download={activeMeta.name}
+                      className="hi0-ql-tool-btn"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      <Download size={13} aria-hidden="true" />
+                      <span>{t('quickLook.download')}</span>
+                    </a>
+                  </div>
+                </div>
               )}
-            </div>
-          </div>
-
-          {/* Floating Bottom Action Pill */}
-          <motion.div
-            className="hi0-ql-toolbar"
-            initial={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 14, x: '-50%' }}
-            animate={{ opacity: 1, y: 0, x: '-50%' }}
-            exit={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 10, x: '-50%' }}
-            transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
-            onClick={(ev) => ev.stopPropagation()}
-          >
-            <a
-              href={downloadUrl}
-              download={activeMeta.name}
-              className="hi0-ql-tool-btn"
-              data-tone="primary"
-              data-action="ql-download"
-              style={{ textDecoration: 'none' }}
+            </m.div>
+          ) : activeMeta.kind === 'spreadsheet' ? (
+            <m.div
+              key={activeMeta.rel}
+              className="hi0-ql-card hi0-ql-card--sheet"
+              initial={stageInitial}
+              animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+              exit={stageInitial}
+              transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+              onClick={(ev) => ev.stopPropagation()}
             >
-              <Download size={13} aria-hidden="true" />
-              <span>{t('quickLook.download')}</span>
-            </a>
-            {isTextReadableQuickLookFile(activeMeta.name, activeMeta.kind) ? (
-              <button
-                type="button"
-                className="hi0-ql-tool-btn"
-                data-action="ql-copy-content"
-                disabled={copyingContent}
-                onClick={() => {
-                  void (async () => {
-                    if (!activeMeta) return;
-                    setCopyingContent(true);
-                    try {
-                      let rawText: string | null =
-                        docState.path === activeMeta.rel && docState.text !== null
-                          ? docState.text
-                          : activeMeta.kind === 'html' &&
-                              htmlPreview.path === activeMeta.rel &&
-                              htmlPreview.fallbackText !== null
-                            ? htmlPreview.fallbackText
-                            : null;
-                      if (rawText === null) {
-                        const res = await hubFetch(
-                          `/api/space/text?path=${encodeURIComponent(activeMeta.rel)}`,
+              {sheetState.loading && sheetState.path === activeMeta.rel ? (
+                <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
+              ) : sheetState.error && sheetState.path === activeMeta.rel ? (
+                <div className="hi0-ql-empty-state">
+                  <span>{sheetState.error}</span>
+                  <div className="hi0-ql-empty-actions">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setDocRetrySeq((s) => s + 1)}
+                    >
+                      <RotateCw size={13} aria-hidden="true" />
+                      <span>{t('quickLook.retry')}</span>
+                    </Button>
+                    <a
+                      href={downloadUrl}
+                      download={activeMeta.name}
+                      className="hi0-ql-tool-btn"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      <Download size={13} aria-hidden="true" />
+                      <span>{t('quickLook.download')}</span>
+                    </a>
+                  </div>
+                </div>
+              ) : activeSheet ? (
+                <>
+                  {activeXlsxSheets && activeXlsxSheets.length > 1 ? (
+                    <div
+                      className="hi0-ql-sheet-tabs"
+                      role="tablist"
+                      aria-label={t('quickLook.sheetsAria')}
+                    >
+                      {activeXlsxSheets.map((sh, idx) => {
+                        const selected =
+                          idx === Math.min(activeSheetIdx, activeXlsxSheets.length - 1);
+                        return (
+                          <button
+                            key={`${sh.name}-${idx}`}
+                            type="button"
+                            role="tab"
+                            aria-selected={selected}
+                            className="hi0-ql-sheet-tab"
+                            data-active={selected || undefined}
+                            onClick={() => setActiveSheetIdx(idx)}
+                          >
+                            {sh.name}
+                          </button>
                         );
-                        const body = (await res.json().catch(() => null)) as {
-                          ok?: boolean;
-                          content?: string;
-                        } | null;
-                        if (res.ok && body?.ok && typeof body.content === 'string') {
-                          rawText = body.content;
-                        }
+                      })}
+                    </div>
+                  ) : null}
+                  {activeSheet.rows.length > 0 ? (
+                    <SpreadsheetTableView
+                      sheet={activeSheet}
+                      truncatedLabel={
+                        activeSheet.truncatedRows || activeSheet.truncatedCols
+                          ? t('quickLook.sheetTruncated', {
+                              rows: activeSheet.rows.length,
+                              totalRows: activeSheet.totalRows,
+                            })
+                          : undefined
                       }
-                      if (rawText !== null) {
-                        await navigator.clipboard?.writeText(rawText);
-                        setCopiedContent(true);
-                        window.setTimeout(() => setCopiedContent(false), 1400);
-                      }
-                    } catch {
-                      // Non-fatal clipboard failure
-                    } finally {
-                      setCopyingContent(false);
-                    }
-                  })();
-                }}
-              >
-                {copiedContent ? (
-                  <Check size={13} aria-hidden="true" />
-                ) : (
-                  <ClipboardCopy size={13} aria-hidden="true" />
-                )}
-                <span>{copiedContent ? t('common.copied') : t('quickLook.copyContent')}</span>
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="hi0-ql-tool-btn"
-              onClick={() => void openInFinder(activeMeta.rel)}
-            >
-              <FolderOpen size={13} aria-hidden="true" />
-              <span>{revealLabel}</span>
-            </button>
-            <button
-              type="button"
-              className="hi0-ql-tool-btn"
-              onClick={() => {
-                void navigator.clipboard?.writeText(activeMeta.displayPath).then(() => {
-                  setCopiedPath(true);
-                  window.setTimeout(() => setCopiedPath(false), 1200);
-                });
-              }}
-            >
-              {copiedPath ? (
-                <Check size={13} aria-hidden="true" />
+                    />
+                  ) : (
+                    <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                  )}
+                </>
               ) : (
-                <Copy size={13} aria-hidden="true" />
+                <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
               )}
-              <span>{copiedPath ? t('common.copied') : t('outputs.copyPath')}</span>
-            </button>
-            {activeMeta.kind === 'html' ? (
-              <button
-                type="button"
-                className="hi0-ql-tool-btn"
-                onClick={() =>
-                  isolatedHtmlUrl
-                    ? openQuickLookExternalUrl(isolatedHtmlUrl)
-                    : void openInFinder(activeMeta.rel, 'open')
-                }
-              >
-                <ExternalLink size={13} aria-hidden="true" />
-                <span>{t('quickLook.openBrowser')}</span>
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="hi0-ql-tool-btn"
-              data-tone="danger"
-              data-action="ql-delete"
-              onClick={() => {
-                setDeleteError(null);
-                setDeleteConfirmOpen(true);
-              }}
+            </m.div>
+          ) : (
+            <m.article
+              key={activeMeta.rel}
+              className={
+                activeMeta.kind === 'data' ? 'hi0-ql-card hi0-ql-card--sheet' : 'hi0-ql-card'
+              }
+              data-iui-size={inlineHi0UiCardSize}
+              initial={stageInitial}
+              animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+              exit={stageInitial}
+              transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+              onClick={(ev) => ev.stopPropagation()}
             >
-              <Trash2 size={13} aria-hidden="true" />
-              <span>{t('quickLook.delete')}</span>
-            </button>
-          </motion.div>
+              {docState.loading && docState.path === activeMeta.rel ? (
+                <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
+              ) : docState.error && docState.path === activeMeta.rel ? (
+                <div className="hi0-ql-empty-state">
+                  <span>{docState.error}</span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setDocRetrySeq((s) => s + 1)}
+                  >
+                    <RotateCw size={13} aria-hidden="true" />
+                    <span>{t('quickLook.retry')}</span>
+                  </Button>
+                </div>
+              ) : docState.text === '' && docState.path === activeMeta.rel ? (
+                <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+              ) : activeMeta.kind === 'data' && csvSheet ? (
+                <SpreadsheetTableView sheet={csvSheet} />
+              ) : (
+                <div className="hi0-ql-card__body">
+                  {activeMeta.kind === 'markdown' && docState.text ? (
+                    hasInlineHi0UiDeliverableFence(docState.text) ? (
+                      <ManagedMarkdown
+                        text={stripDuplicateDeliverableTitleHeading(
+                          docState.text,
+                          activeMeta.title,
+                        )}
+                      />
+                    ) : (
+                      <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
+                    )
+                  ) : activeMeta.kind === 'code' && docState.text ? (
+                    <pre className="hi0-ql-code">
+                      {renderHighlightedCode(
+                        docState.text,
+                        classifyWorkspaceFile(activeMeta.name).language,
+                      )}
+                    </pre>
+                  ) : docState.text ? (
+                    <pre className="hi0-ql-code">{docState.text}</pre>
+                  ) : (
+                    <div className="hi0-ql-muted">{t('quickLook.unsupported')}</div>
+                  )}
+                </div>
+              )}
+            </m.article>
+          )}
+        </div>
+      </div>
 
-          <Dialog
-            open={deleteConfirmOpen}
-            onOpenChange={(nextOpen) => {
-              if (!deletingMode) {
-                setDeleteConfirmOpen(nextOpen);
-                if (!nextOpen) setDeleteError(null);
+      {/* Floating Bottom Action Pill */}
+      <m.div
+        className="hi0-ql-toolbar"
+        initial={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 14, x: '-50%' }}
+        animate={{ opacity: 1, y: 0, x: '-50%' }}
+        exit={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 10, x: '-50%' }}
+        transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        <a
+          href={downloadUrl}
+          download={activeMeta.name}
+          className="hi0-ql-tool-btn"
+          data-tone="primary"
+          data-action="ql-download"
+          style={{ textDecoration: 'none' }}
+        >
+          <Download size={13} aria-hidden="true" />
+          <span>{t('quickLook.download')}</span>
+        </a>
+        {isTextReadableQuickLookFile(activeMeta.name, activeMeta.kind) ? (
+          <button
+            type="button"
+            className="hi0-ql-tool-btn"
+            data-action="ql-copy-content"
+            disabled={copyingContent}
+            onClick={() => {
+              void (async () => {
+                if (!activeMeta) return;
+                setCopyingContent(true);
+                try {
+                  let rawText: string | null =
+                    docState.path === activeMeta.rel && docState.text !== null
+                      ? docState.text
+                      : activeMeta.kind === 'html' &&
+                          htmlPreview.path === activeMeta.rel &&
+                          htmlPreview.fallbackText !== null
+                        ? htmlPreview.fallbackText
+                        : null;
+                  if (rawText === null) {
+                    const res = await hubFetch(
+                      `/api/space/text?path=${encodeURIComponent(activeMeta.rel)}`,
+                    );
+                    const body = (await res.json().catch(() => null)) as {
+                      ok?: boolean;
+                      content?: string;
+                    } | null;
+                    if (res.ok && body?.ok && typeof body.content === 'string') {
+                      rawText = body.content;
+                    }
+                  }
+                  if (rawText !== null) {
+                    await copyContent(rawText);
+                  }
+                } catch {
+                  // Non-fatal clipboard failure
+                } finally {
+                  setCopyingContent(false);
+                }
+              })();
+            }}
+          >
+            {copiedContent ? (
+              <Check size={13} aria-hidden="true" />
+            ) : (
+              <ClipboardCopy size={13} aria-hidden="true" />
+            )}
+            <span>{copiedContent ? t('common.copied') : t('quickLook.copyContent')}</span>
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="hi0-ql-tool-btn"
+          onClick={() => {
+            void openInFinder(activeMeta.rel).then((ok) => {
+              if (!ok) {
+                notifyWarning(t('feedback.finderOpenFailed'), activeMeta.displayPath);
+              }
+            });
+          }}
+        >
+          <FolderOpen size={13} aria-hidden="true" />
+          <span>{revealLabel}</span>
+        </button>
+        <button
+          type="button"
+          className="hi0-ql-tool-btn"
+          onClick={() => void copyPath(activeMeta.displayPath)}
+        >
+          {copiedPath ? (
+            <Check size={13} aria-hidden="true" />
+          ) : (
+            <Copy size={13} aria-hidden="true" />
+          )}
+          <span>{copiedPath ? t('common.copied') : t('outputs.copyPath')}</span>
+        </button>
+        {activeMeta.kind === 'html' ? (
+          <button
+            type="button"
+            className="hi0-ql-tool-btn"
+            onClick={() => {
+              if (isolatedHtmlUrl) {
+                openQuickLookExternalUrl(isolatedHtmlUrl);
+              } else {
+                void openInFinder(activeMeta.rel, 'open').then((ok) => {
+                  if (!ok) {
+                    notifyWarning(t('feedback.finderOpenFailed'), activeMeta.displayPath);
+                  }
+                });
               }
             }}
           >
-            <DialogContent
-              title={t('quickLook.deleteDialogTitle')}
-              description={t('quickLook.deleteDialogDescription', { name: activeMeta.title })}
-              closeLabel={t('common.cancel')}
+            <ExternalLink size={13} aria-hidden="true" />
+            <span>{t('quickLook.openBrowser')}</span>
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="hi0-ql-tool-btn"
+          data-tone="danger"
+          data-action="ql-delete"
+          onClick={() => {
+            setDeleteError(null);
+            setDeleteConfirmOpen(true);
+          }}
+        >
+          <Trash2 size={13} aria-hidden="true" />
+          <span>{t('quickLook.delete')}</span>
+        </button>
+      </m.div>
+      <Dialog
+        open={deleteConfirmOpen}
+        onOpenChange={(nextOpen) => {
+          if (!deletingMode) {
+            setDeleteConfirmOpen(nextOpen);
+            if (!nextOpen) setDeleteError(null);
+          }
+        }}
+      >
+        <DialogContent
+          title={t('quickLook.deleteDialogTitle')}
+          description={t('quickLook.deleteDialogDescription', { name: activeMeta.title })}
+          closeLabel={t('common.cancel')}
+        >
+          {deleteError ? (
+            <p className="hi0-ql-delete-error" role="alert">
+              {deleteError}
+            </p>
+          ) : null}
+          <div className="hi0-ql-delete-actions">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={Boolean(deletingMode)}
+              onClick={() => {
+                setDeleteConfirmOpen(false);
+                setDeleteError(null);
+              }}
             >
-              {deleteError ? (
-                <p className="hi0-ql-delete-error" role="alert">
-                  {deleteError}
-                </p>
-              ) : null}
-              <div className="hi0-ql-delete-actions">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={Boolean(deletingMode)}
-                  onClick={() => {
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-action="ql-confirm-remove-gallery"
+              disabled={Boolean(deletingMode)}
+              onClick={() => {
+                void (async () => {
+                  setDeletingMode('gallery');
+                  setDeleteError(null);
+                  try {
+                    const res = await hubFetch(
+                      `/api/outputs?path=${encodeURIComponent(activeMeta.rel)}`,
+                      { method: 'DELETE' },
+                    );
+                    const body = (await res.json().catch(() => null)) as {
+                      ok?: boolean;
+                      error?: string;
+                    } | null;
+                    if (!res.ok || !body?.ok) {
+                      setDeleteError(body?.error || t('quickLook.deleteFailed'));
+                      return;
+                    }
                     setDeleteConfirmOpen(false);
-                    setDeleteError(null);
-                  }}
-                >
-                  {t('common.cancel')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  data-action="ql-confirm-remove-gallery"
-                  disabled={Boolean(deletingMode)}
-                  onClick={() => {
-                    void (async () => {
-                      setDeletingMode('gallery');
-                      setDeleteError(null);
-                      try {
-                        const res = await hubFetch(
-                          `/api/outputs?path=${encodeURIComponent(activeMeta.rel)}`,
-                          { method: 'DELETE' },
-                        );
-                        const body = (await res.json().catch(() => null)) as {
-                          ok?: boolean;
-                          error?: string;
-                        } | null;
-                        if (!res.ok || !body?.ok) {
-                          setDeleteError(body?.error || t('quickLook.deleteFailed'));
-                          return;
-                        }
-                        setDeleteConfirmOpen(false);
-                        onOutputDeleted?.(activeMeta.rel, 'gallery');
-                        onClose();
-                      } catch {
-                        setDeleteError(t('quickLook.deleteFailed'));
-                      } finally {
-                        setDeletingMode(null);
-                      }
-                    })();
-                  }}
-                >
-                  {t('quickLook.removeFromGallery')}
-                </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  data-action="ql-confirm-delete-disk"
-                  disabled={Boolean(deletingMode)}
-                  onClick={() => {
-                    void (async () => {
-                      setDeletingMode('disk');
-                      setDeleteError(null);
-                      try {
-                        const res = await hubFetch(
-                          `/api/space/file?path=${encodeURIComponent(activeMeta.rel)}`,
-                          { method: 'DELETE' },
-                        );
-                        const body = (await res.json().catch(() => null)) as {
-                          ok?: boolean;
-                          error?: string;
-                        } | null;
-                        if (!res.ok || !body?.ok) {
-                          setDeleteError(body?.error || t('quickLook.deleteFailed'));
-                          return;
-                        }
-                        setDeleteConfirmOpen(false);
-                        onOutputDeleted?.(activeMeta.rel, 'disk');
-                        onClose();
-                      } catch {
-                        setDeleteError(t('quickLook.deleteFailed'));
-                      } finally {
-                        setDeletingMode(null);
-                      }
-                    })();
-                  }}
-                >
-                  {t('quickLook.deleteFromDisk')}
-                </Button>
-              </div>
-            </DialogContent>
-          </Dialog>
-        </motion.div>
-      ) : null}
-    </AnimatePresence>
+                    onOutputDeleted?.(activeMeta.rel, 'gallery');
+                    onClose();
+                  } catch {
+                    setDeleteError(t('quickLook.deleteFailed'));
+                  } finally {
+                    setDeletingMode(null);
+                  }
+                })();
+              }}
+            >
+              {t('quickLook.removeFromGallery')}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              data-action="ql-confirm-delete-disk"
+              disabled={Boolean(deletingMode)}
+              onClick={() => {
+                void (async () => {
+                  setDeletingMode('disk');
+                  setDeleteError(null);
+                  try {
+                    const res = await hubFetch(
+                      `/api/space/file?path=${encodeURIComponent(activeMeta.rel)}`,
+                      { method: 'DELETE' },
+                    );
+                    const body = (await res.json().catch(() => null)) as {
+                      ok?: boolean;
+                      error?: string;
+                    } | null;
+                    if (!res.ok || !body?.ok) {
+                      setDeleteError(body?.error || t('quickLook.deleteFailed'));
+                      return;
+                    }
+                    setDeleteConfirmOpen(false);
+                    onOutputDeleted?.(activeMeta.rel, 'disk');
+                    onClose();
+                  } catch {
+                    setDeleteError(t('quickLook.deleteFailed'));
+                  } finally {
+                    setDeletingMode(null);
+                  }
+                })();
+              }}
+            >
+              {t('quickLook.deleteFromDisk')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </m.div>
   );
 }

@@ -1260,17 +1260,17 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
     'WlandStage must deduplicate POST /api/windows/state payloads',
   );
 
-  const vpSrc = readFileSync(
-    resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
+  const controllerSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/host-browser-helpers.ts'),
     'utf8',
   );
   assert.match(
-    vpSrc,
+    controllerSrc,
     /stateOnly:\s*true/,
     'Hidden Host Browser controller must use lightweight stateOnly=1 WS',
   );
   assert.doesNotMatch(
-    vpSrc,
+    controllerSrc,
     /setInterval\([\s\S]{0,180}refreshStatusRef/,
     'useHostBrowserController must not poll /api/browser/status on a 200ms timer',
   );

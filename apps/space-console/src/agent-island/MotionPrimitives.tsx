@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import './motion-primitives.css';
 
 export type PixelStatusVariant = 'ring' | 'scan' | 'ripple' | 'pulse' | 'breathe';
@@ -267,7 +267,7 @@ export function RollingNumber({ value, className }: RollingNumberProps) {
         }
         return (
           <span key={`d-${rightIdx}`} className="hi0-roll-num__slot" aria-hidden="true">
-            <motion.span
+            <m.span
               className="hi0-roll-num__wheel"
               initial={false}
               animate={{ y: `${-digit * 10}%` }}
@@ -278,7 +278,7 @@ export function RollingNumber({ value, className }: RollingNumberProps) {
                   {d}
                 </span>
               ))}
-            </motion.span>
+            </m.span>
           </span>
         );
       })}
@@ -318,7 +318,7 @@ export function MorphingLabel({ text, className, title, multiline = false }: Mor
       title={title ?? text}
     >
       <AnimatePresence mode="popLayout" initial={false}>
-        <motion.span
+        <m.span
           key={text}
           className="hi0-morph-label__inner"
           initial={{ opacity: 0, y: 6, filter: 'blur(3px)' }}
@@ -327,7 +327,7 @@ export function MorphingLabel({ text, className, title, multiline = false }: Mor
           transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
         >
           {text}
-        </motion.span>
+        </m.span>
       </AnimatePresence>
     </span>
   );

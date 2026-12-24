@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Copy, ExternalLink, Eye, EyeOff, LogOut, PlugZap } from 'lucide-react';
 import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import {
@@ -192,7 +193,7 @@ export function OnboardingByokBrainForm({ active, onSavedBrain }: OnboardingByok
   const [oauthFlow, setOauthFlow] = useState<ManagedOAuthStartResponse | null>(null);
   const [oauthCallbackDraft, setOauthCallbackDraft] = useState('');
   const [oauthError, setOauthError] = useState<string | null>(null);
-  const [copiedDeviceCode, setCopiedDeviceCode] = useState(false);
+  const { copied: copiedDeviceCode, copy: copyDeviceCode } = useCopyFeedback(1600);
 
   const autoFetchedDraftSigRef = useRef<string>('');
   const didSyncInitialRef = useRef(false);
@@ -440,9 +441,7 @@ export function OnboardingByokBrainForm({ active, onSavedBrain }: OnboardingByok
   };
 
   const handleCopyDeviceCode = (code: string) => {
-    void navigator.clipboard?.writeText(code).catch(() => null);
-    setCopiedDeviceCode(true);
-    window.setTimeout(() => setCopiedDeviceCode(false), 1600);
+    void copyDeviceCode(code);
   };
 
   const handleVerifyAndContinue = useCallback(async () => {
