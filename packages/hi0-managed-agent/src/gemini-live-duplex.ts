@@ -984,6 +984,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private readonly createWs: (url: string) => LiveWebSocketLike;
   private readonly listeners = new Set<(event: ManagedDuplexAudioEvent) => void>();
   private readonly transcripts = new Map<string, ActiveTranscriptTrack>();
+  private readonly activeToolCalls = new Map<
+    string,
+    { abort: AbortController; cancelled: boolean }
+  >();
   private readonly recentMilestones: GeminiLiveWorkerMilestone[] = [];
   private readonly preConnectAudioQueue: Array<{ pcmBytes: Buffer; sampleRateHz: number }> = [];
   private preConnectAudioBytes = 0;
@@ -2384,6 +2388,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.interrupted') {
+      this.transcripts.clear();
       this.emitDedupedBargeIn(sessionId);
       return;
     }
@@ -2490,6 +2495,22 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
     }
 
+    const toolCallCancellation =
+      (msg.toolCallCancellation as Record<string, unknown> | undefined) ??
+      (msg.tool_call_cancellation as Record<string, unknown> | undefined);
+    if (toolCallCancellation && typeof toolCallCancellation === 'object') {
+      const ids = Array.isArray(toolCallCancellation.ids) ? toolCallCancellation.ids : [];
+      for (const rawId of ids) {
+        if (typeof rawId !== 'string' || !rawId) continue;
+        const active = this.activeToolCalls.get(rawId);
+        if (active) {
+          active.cancelled = true;
+          active.abort.abort();
+          this.activeToolCalls.delete(rawId);
+        }
+      }
+    }
+
     if ('goAway' in msg || 'go_away' in msg) {
       void this.handleRequiresReconnection();
     }
@@ -2521,15 +2542,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         this.bidiUserTranscriptBuf = '';
         this.bidiUserTurnDone = false;
       }
-      if (
-        this.bidiUserTranscriptBuf &&
-        cleanInputTransText.length > this.bidiUserTranscriptBuf.length &&
-        cleanInputTransText.startsWith(this.bidiUserTranscriptBuf)
-      ) {
-        this.bidiUserTranscriptBuf = cleanInputTransText;
-      } else {
-        this.bidiUserTranscriptBuf += cleanInputTransText;
-      }
+      this.bidiUserTranscriptBuf = reconcileBidiInputTranscript(
+        this.bidiUserTranscriptBuf,
+        cleanInputTransText,
+      );
       const isUserFinal = Boolean(inputTrans?.finished);
       if (isUserFinal) {
         this.bidiUserTurnDone = true;
@@ -2645,103 +2661,120 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const callSocket = this.ws;
     const callExternalSender = this.externalEventSender;
     const startedAt = Date.now();
-    this.options.onToolCall?.({
-      sessionId,
-      callId,
-      name,
-      args,
-      status: 'started',
-    });
+    const callState = { abort: new AbortController(), cancelled: false };
+    this.activeToolCalls.set(callId, callState);
 
-    let resultPayload: Record<string, unknown>;
-    let isError = false;
     try {
-      resultPayload = await this.invokeBuiltinLiveTool(sessionId, name, args);
-    } catch (err) {
-      isError = true;
-      resultPayload = {
-        ok: false,
-        error: scrubSecretText(
-          err instanceof Error ? err.message : String(err),
-          this.activeCreds?.apiKey,
-        ),
-      };
-    }
+      this.options.onToolCall?.({
+        sessionId,
+        callId,
+        name,
+        args,
+        status: 'started',
+      });
 
-    const durationMs = Date.now() - startedAt;
-    const serialized = redactSecrets(JSON.stringify(resultPayload));
+      let resultPayload: Record<string, unknown>;
+      let isError = false;
+      try {
+        resultPayload = await this.invokeBuiltinLiveTool(sessionId, name, args);
+      } catch (err) {
+        isError = true;
+        resultPayload = {
+          ok: false,
+          error: scrubSecretText(
+            err instanceof Error ? err.message : String(err),
+            this.activeCreds?.apiKey,
+          ),
+        };
+      }
 
-    this.options.onToolCall?.({
-      sessionId,
-      callId,
-      name,
-      args,
-      status: isError ? 'error' : 'completed',
-      durationMs,
-      resultPreview: serialized.slice(0, 280),
-    });
-
-    if (callTransportKind === 'webrtc') {
-      if (
-        !this.isConnected ||
-        this.activeTransportKind !== 'webrtc' ||
-        !this.externalEventSender ||
-        this.externalEventSender !== callExternalSender
-      ) {
+      if (callState.cancelled || callState.abort.signal.aborted) {
         return;
       }
-      try {
-        this.externalEventSender({
-          event_type: 'function_result',
-          call_id: callId,
-          name,
-          is_error: isError,
-          result: serialized,
-        });
-      } catch {
-        // Ignore send races on DataChannel close
+
+      const durationMs = Date.now() - startedAt;
+      const serialized = redactSecrets(JSON.stringify(resultPayload));
+
+      this.options.onToolCall?.({
+        sessionId,
+        callId,
+        name,
+        args,
+        status: isError ? 'error' : 'completed',
+        durationMs,
+        resultPreview: serialized.slice(0, 280),
+      });
+
+      if (callState.cancelled || callState.abort.signal.aborted) {
+        return;
       }
-      return;
-    }
 
-    // If the tool hot-swapped the upstream WebSocket (e.g. `configure_system` voice switch),
-    // never send the old interaction's `call_id` onto the brand-new socket or speak with the old voice.
-    if (
-      !this.isConnected ||
-      !this.ws ||
-      this.ws !== callSocket ||
-      this.ws.readyState !== WS_OPEN_STATE
-    ) {
-      return;
-    }
-
-    try {
-      if (wireMode === 'interactions_live') {
-        this.ws.send(
-          JSON.stringify({
+      if (callTransportKind === 'webrtc') {
+        if (
+          !this.isConnected ||
+          this.activeTransportKind !== 'webrtc' ||
+          !this.externalEventSender ||
+          this.externalEventSender !== callExternalSender
+        ) {
+          return;
+        }
+        try {
+          this.externalEventSender({
             event_type: 'function_result',
             call_id: callId,
             name,
+            is_error: isError,
             result: serialized,
-          }),
-        );
-      } else {
-        this.ws.send(
-          JSON.stringify({
-            toolResponse: {
-              functionResponses: [
-                {
-                  id: callId,
-                  name,
-                  response: JSON.parse(serialized) as Record<string, unknown>,
-                },
-              ],
-            },
-          }),
-        );
+          });
+        } catch {
+          // Ignore send races on DataChannel close
+        }
+        return;
       }
-    } catch {
-      // Ignore send races on socket close
+
+      // If the tool hot-swapped the upstream WebSocket (e.g. `configure_system` voice switch),
+      // never send the old interaction's `call_id` onto the brand-new socket or speak with the old voice.
+      if (
+        !this.isConnected ||
+        !this.ws ||
+        this.ws !== callSocket ||
+        this.ws.readyState !== WS_OPEN_STATE
+      ) {
+        return;
+      }
+
+      try {
+        if (wireMode === 'interactions_live') {
+          this.ws.send(
+            JSON.stringify({
+              event_type: 'function_result',
+              call_id: callId,
+              name,
+              result: serialized,
+            }),
+          );
+        } else {
+          this.ws.send(
+            JSON.stringify({
+              toolResponse: {
+                functionResponses: [
+                  {
+                    id: callId,
+                    name,
+                    response: JSON.parse(serialized) as Record<string, unknown>,
+                  },
+                ],
+              },
+            }),
+          );
+        }
+      } catch {
+        // Ignore send races on socket close
+      }
+    } finally {
+      if (this.activeToolCalls.get(callId) === callState) {
+        this.activeToolCalls.delete(callId);
+      }
     }
   }
 
@@ -3475,6 +3508,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.abortCleanup = null;
     }
     this.cleanupSocketOnly();
+    for (const active of this.activeToolCalls.values()) {
+      active.cancelled = true;
+      active.abort.abort();
+    }
+    this.activeToolCalls.clear();
     this.clearPreConnectAudioQueue();
     this.transcripts.clear();
     this.bidiUserTranscriptBuf = '';
@@ -3493,6 +3531,79 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       });
     }
   }
+}
+
+function reconcileBidiInputTranscript(prev: string, incoming: string): string {
+  if (!prev) return incoming;
+  if (!incoming) return prev;
+
+  const prevTrimmed = prev.trim();
+  const incTrimmed = incoming.trim();
+  if (!prevTrimmed) return incoming;
+  if (!incTrimmed) return prev;
+
+  const prevLower = prevTrimmed.toLowerCase();
+  const incLower = incTrimmed.toLowerCase();
+
+  // Exact duplicate or cumulative prefix extension (exact or case-insensitive)
+  if (incLower === prevLower || incoming.startsWith(prev) || incLower.startsWith(prevLower)) {
+    return incoming;
+  }
+
+  // Incoming is already a shorter prefix of what we have
+  if (prev.startsWith(incoming) || prevLower.startsWith(incLower)) {
+    return prev;
+  }
+
+  // Suffix-prefix overlap merge (e.g., "open the weather" + "weather app" -> "open the weather app")
+  const maxOverlap = Math.min(prev.length, incoming.length);
+  for (let len = maxOverlap; len >= 2; len -= 1) {
+    const prevSuffix = prev.slice(-len);
+    const incPrefix = incoming.slice(0, len);
+    if (prevSuffix.toLowerCase() !== incPrefix.toLowerCase()) continue;
+    const prevBoundary = len === prev.length || /\s/.test(prev[prev.length - len - 1]!);
+    const incBoundary = len === incoming.length || /\s/.test(incoming[len]!);
+    if ((prevBoundary && incBoundary) || len >= 3) {
+      return prev + incoming.slice(len);
+    }
+  }
+
+  // Non-prefix full-utterance revision (e.g., "show me beat coin" -> "show me bitcoin price")
+  let commonPrefixLen = 0;
+  const minLen = Math.min(prevLower.length, incLower.length);
+  while (commonPrefixLen < minLen && prevLower[commonPrefixLen] === incLower[commonPrefixLen]) {
+    commonPrefixLen += 1;
+  }
+  const commonPrefix = prevLower.slice(0, commonPrefixLen);
+  if (
+    (/\s/.test(commonPrefix) && commonPrefix.trim().length >= 2) ||
+    (commonPrefixLen >= 3 && /[^\x00-\x7f]/.test(commonPrefix))
+  ) {
+    return incoming;
+  }
+
+  // Non-prefix revision where the opening word changed (e.g., "hi zero open browser" -> "Hi0 open browser")
+  const tokenize = (text: string): string[] =>
+    text
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+  const prevWords = tokenize(prevTrimmed);
+  const incWords = tokenize(incTrimmed);
+  if (prevWords.length >= 2 && incWords.length >= 2) {
+    const incSet = new Set(incWords);
+    let shared = 0;
+    for (const w of prevWords) {
+      if (incSet.has(w)) shared += 1;
+    }
+    if (shared >= 2 && shared / prevWords.length >= 0.5) {
+      return incoming;
+    }
+  }
+
+  // Disjoint incremental delta
+  return prev + incoming;
 }
 
 function safeParseJsonObject(raw: string): Record<string, unknown> {

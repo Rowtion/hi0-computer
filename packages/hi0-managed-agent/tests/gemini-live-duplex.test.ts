@@ -2463,4 +2463,230 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(sentDcPayloads[0]?.event_type, 'input');
     await transport.detach();
   });
+
+  it('clears buffered transcripts on output.interrupted with zero leaked text on subsequent turns', async () => {
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeInterruptKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    // Attach via WebRTC DataChannel bridge so we can feed Interactions Live events synchronously
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false });
+
+    // Start a user transcript that gets interrupted before output.transcript.stop
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_interrupted',
+      source: 'user',
+    });
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_interrupted',
+      source: 'user',
+      text: 'stale interrupted words',
+    });
+
+    // Interrupt output -> must clear this.transcripts
+    transport.handleExternalUpstreamEvent({ event_type: 'output.interrupted' });
+    assert.ok(events.some((e) => e.type === 'audio.barge_in'));
+
+    const beforeNextTurnCount = events.length;
+    // A late stop for the interrupted transcript_id must NOT emit stale text
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.stop',
+      transcript_id: 'tr_interrupted',
+    });
+    assert.equal(
+      events.slice(beforeNextTurnCount).filter((e) => e.type === 'audio.transcript.input').length,
+      0,
+      'Late output.transcript.stop after output.interrupted must not leak stale transcript',
+    );
+
+    // Subsequent turn reusing the same transcript_id starts completely clean
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_interrupted',
+      source: 'user',
+      text: 'fresh turn text',
+    });
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.stop',
+      transcript_id: 'tr_interrupted',
+    });
+    const freshFinal = events
+      .slice(beforeNextTurnCount)
+      .find((e) => e.type === 'audio.transcript.input' && e.final);
+    assert.ok(freshFinal && freshFinal.type === 'audio.transcript.input');
+    assert.equal(freshFinal.text, 'fresh turn text');
+
+    await transport.detach();
+  });
+
+  it('handles Bidi toolCallCancellation and tool_call_cancellation by suppressing toolResponse for cancelled calls', async () => {
+    const upstreamPayloads: Record<string, unknown>[] = [];
+    let peerRef: MockWsPeer | null = null;
+    let releaseCancelledCall1!: () => void;
+    let releaseCancelledCall2!: () => void;
+    const gate1 = new Promise<void>((r) => {
+      releaseCancelledCall1 = r;
+    });
+    const gate2 = new Promise<void>((r) => {
+      releaseCancelledCall2 = r;
+    });
+
+    const server = await startMockWsServer((peer, hooks) => {
+      peerRef = peer;
+      hooks.onJson((msg) => {
+        upstreamPayloads.push(msg);
+        if ('setup' in msg) {
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'models/gemini-4-live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeBidiCancelKey',
+        baseUrl: server.baseUrl,
+      }),
+      workerBridge: {
+        dispatchOrSteer: async ({ instruction }) => {
+          if (instruction === 'slow-cancel-1') await gate1;
+          if (instruction === 'slow-cancel-2') await gate2;
+          return {
+            accepted: true,
+            sessionId: 'sess_bidi_cancel',
+            action: 'dispatched',
+            status: 'running',
+          };
+        },
+        stopWorker: async () => ({
+          stopped: true,
+          sessionId: 'sess_bidi_cancel',
+          status: 'cancelled',
+        }),
+      },
+    });
+
+    await transport.attach(
+      { sessionId: 'sess_bidi_cancel', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
+      () => ({ sessionId: 'sess_bidi_cancel', isRunning: false, recentMessages: [] }),
+    );
+    assert.ok(peerRef);
+
+    // Send 3 tool calls: call_cancel_camel, call_cancel_snake, and call_keep
+    peerRef!.sendJson({
+      toolCall: {
+        functionCalls: [
+          { id: 'call_cancel_camel', name: 'dispatch_or_steer_worker', args: { instruction: 'slow-cancel-1' } },
+          { id: 'call_cancel_snake', name: 'dispatch_or_steer_worker', args: { instruction: 'slow-cancel-2' } },
+          { id: 'call_keep', name: 'dispatch_or_steer_worker', args: { instruction: 'fast-keep' } },
+        ],
+      },
+    });
+
+    // Wait briefly so all 3 calls are registered in-flight
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Cancel via camelCase and snake_case cancellation frames
+    peerRef!.sendJson({ toolCallCancellation: { ids: ['call_cancel_camel'] } });
+    peerRef!.sendJson({ tool_call_cancellation: { ids: ['call_cancel_snake'] } });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Now let the cancelled tools finish — their toolResponses must be suppressed!
+    releaseCancelledCall1();
+    releaseCancelledCall2();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const toolResponses = upstreamPayloads.filter((m) => 'toolResponse' in m);
+    const responseIds = toolResponses.flatMap((m) => {
+      const tr = m.toolResponse as { functionResponses?: Array<{ id?: string }> };
+      return (tr.functionResponses ?? []).map((fr) => fr.id);
+    });
+    assert.deepEqual(
+      responseIds,
+      ['call_keep'],
+      'Only the non-cancelled call_keep may emit a toolResponse frame',
+    );
+
+    await transport.detach();
+  });
+
+  it('reconciles non-prefix Bidi inputTranscription revisions without duplicating words', async () => {
+    const events: ManagedDuplexAudioEvent[] = [];
+    let peerRef: MockWsPeer | null = null;
+    const server = await startMockWsServer((peer, hooks) => {
+      peerRef = peer;
+      hooks.onJson((msg) => {
+        if ('setup' in msg) {
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'models/gemini-4-live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeBidiTranscriptKey',
+        baseUrl: server.baseUrl,
+      }),
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'sess_bidi_tr', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
+      () => ({ sessionId: 'sess_bidi_tr', isRunning: false, recentMessages: [] }),
+    );
+    assert.ok(peerRef);
+
+    // 1. Non-prefix revision (word corrected mid-utterance) + exact duplicate + final revision
+    peerRef!.sendJson({
+      serverContent: { inputTranscription: { text: 'show me beat coin' } },
+    });
+    peerRef!.sendJson({
+      serverContent: { inputTranscription: { text: 'show me beat coin' } },
+    });
+    peerRef!.sendJson({
+      serverContent: { inputTranscription: { text: 'show me bitcoin price', finished: true } },
+    });
+
+    // 2. Suffix-prefix overlap revision on a new turn
+    peerRef!.sendJson({
+      serverContent: { inputTranscription: { text: 'open the weather' } },
+    });
+    peerRef!.sendJson({
+      serverContent: { inputTranscription: { text: 'weather app', finished: true } },
+    });
+
+    // 3. Disjoint incremental chunks still concatenate cleanly
+    peerRef!.sendJson({
+      serverContent: { inputTranscription: { text: 'Hello ' } },
+    });
+    peerRef!.sendJson({
+      serverContent: { inputTranscription: { text: 'world', finished: true } },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    const finals = events
+      .filter((e): e is Extract<ManagedDuplexAudioEvent, { type: 'audio.transcript.input' }> =>
+        e.type === 'audio.transcript.input' && e.final,
+      )
+      .map((e) => e.text);
+
+    assert.deepEqual(finals, [
+      'show me bitcoin price',
+      'open the weather app',
+      'Hello world',
+    ]);
+
+    await transport.detach();
+  });
 });
