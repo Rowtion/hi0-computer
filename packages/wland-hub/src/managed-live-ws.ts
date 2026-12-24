@@ -910,21 +910,79 @@ export function createManagedLiveWebSocketController(
     let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
     const activeUiSyntheses = new Map<
       string,
-      { abort: AbortController; dedupeKey: string; startedAt: number }
+      {
+        abort: AbortController;
+        dedupeKey: string;
+        startedAt: number;
+        sessionId: string;
+        kind: 'html' | 'hi0-ui';
+        title?: string;
+      }
     >();
     const MAX_CONCURRENT_UI_SYNTHESES = 4;
-    const abortUiSynthesisById = (targetId: string): boolean => {
+    const emitTerminalUiSynthesisFrame = (params: {
+      sessionId: string;
+      outputId: string;
+      kind: 'html' | 'hi0-ui';
+      title?: string;
+      status: 'cancelled' | 'error';
+      error?: string;
+    }): void => {
+      if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
+      sendClientJson({
+        type: 'live.output',
+        sessionId: params.sessionId,
+        outputId: params.outputId,
+        kind: params.kind,
+        ...(params.title ? { title: params.title } : {}),
+        status: params.status,
+        ...(params.error ? { error: params.error } : {}),
+        delta: '',
+        text: '',
+        final: true,
+        timestamp: Date.now(),
+      });
+    };
+    const abortUiSynthesisById = (
+      targetId: string,
+      options?: { emitTerminal?: boolean; status?: 'cancelled' | 'error'; error?: string },
+    ): boolean => {
       const entry = activeUiSyntheses.get(targetId);
       if (!entry) return false;
       activeUiSyntheses.delete(targetId);
       entry.abort.abort();
+      if (options?.emitTerminal !== false) {
+        emitTerminalUiSynthesisFrame({
+          sessionId: entry.sessionId,
+          outputId: targetId,
+          kind: entry.kind,
+          ...(entry.title ? { title: entry.title } : {}),
+          status: options?.status ?? 'cancelled',
+          ...(options?.error ? { error: options.error } : {}),
+        });
+      }
       return true;
     };
-    const abortAllUiSyntheses = (): void => {
-      for (const entry of activeUiSyntheses.values()) {
-        entry.abort.abort();
-      }
+    const abortAllUiSyntheses = (options?: {
+      emitTerminal?: boolean;
+      status?: 'cancelled' | 'error';
+      error?: string;
+    }): void => {
+      const entries = Array.from(activeUiSyntheses.entries());
       activeUiSyntheses.clear();
+      for (const [targetId, entry] of entries) {
+        entry.abort.abort();
+        if (options?.emitTerminal !== false) {
+          emitTerminalUiSynthesisFrame({
+            sessionId: entry.sessionId,
+            outputId: targetId,
+            kind: entry.kind,
+            ...(entry.title ? { title: entry.title } : {}),
+            status: options?.status ?? 'cancelled',
+            ...(options?.error ? { error: options.error } : {}),
+          });
+        }
+      }
     };
     let streamedOutputState: { id: string; emittedText: string } | null = null;
     let activeCanvasApp: {
@@ -1112,6 +1170,32 @@ export function createManagedLiveWebSocketController(
       if (outputStreamTimer) {
         clearInterval(outputStreamTimer);
         outputStreamTimer = null;
+      }
+    };
+
+    /**
+     * Atomic session-switch reset barrier.
+     * NOTE: Any new session-scoped mutable field added to `managed-live-ws.ts` MUST be reset here
+     * so state never leaks across `session.switch` boundaries.
+     */
+    const resetSessionState = (): void => {
+      clearOutputStreamTimer();
+      streamedOutputState = null;
+      rollingOutputByQuery.clear();
+      discoveredSourcesByUrl.clear();
+      discoveredPageSummariesByUrl.clear();
+      latestUserSpeechTranscript = '';
+      lastPersistedUserTranscript = '';
+      lastPersistedAssistantTranscript = '';
+      utteranceFastReflexCategories.clear();
+      recentFastReflexByCategory.clear();
+      activeCanvasApp = null;
+      syncActiveCanvasCards([]);
+      completedCanvasArtifacts.clear();
+      const hadActiveSyntheses = activeUiSyntheses.size > 0;
+      abortAllUiSyntheses();
+      if (hadActiveSyntheses) {
+        emitLiveActivity('idle');
       }
     };
 
@@ -1637,11 +1721,6 @@ export function createManagedLiveWebSocketController(
           }
 
           const synthAbort = new AbortController();
-          activeUiSyntheses.set(outputId, {
-            abort: synthAbort,
-            dedupeKey,
-            startedAt: Date.now(),
-          });
           const theme = deps.getCurrentTheme?.() === 'light' ? 'light' : 'dark';
           const effectiveKind: 'auto' | 'app' | 'dashboard' | undefined =
             kind && kind !== 'auto'
@@ -1661,6 +1740,14 @@ export function createManagedLiveWebSocketController(
               : {}),
           });
           const deliverableKind: 'html' | 'hi0-ui' = synthMode === 'app' ? 'html' : 'hi0-ui';
+          activeUiSyntheses.set(outputId, {
+            abort: synthAbort,
+            dedupeKey,
+            startedAt: Date.now(),
+            sessionId: synthesisSessionId,
+            kind: deliverableKind,
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+          });
 
           emitLiveActivity('synthesizing', {
             activeUrls: synthMode === 'app' ? [] : listEffectiveVisibleSources().map((s) => s.url),
@@ -2059,10 +2146,18 @@ export function createManagedLiveWebSocketController(
                 : `[System event] Interactive view "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} on screen. Briefly tell the user in one short sentence that it is ready.`,
             );
             } catch (err) {
-              console.warn(
-                '[hi0-live] background synthesize_intelligent_ui failed:',
-                redactSecretText(err instanceof Error ? err.message : String(err)),
-              );
+              const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+              console.warn('[hi0-live] background synthesize_intelligent_ui failed:', safeErr);
+              if (!synthAbort.signal.aborted) {
+                emitTerminalUiSynthesisFrame({
+                  sessionId: synthesisSessionId,
+                  outputId,
+                  kind: deliverableKind,
+                  ...(cleanTitle ? { title: cleanTitle } : {}),
+                  status: 'error',
+                  error: safeErr,
+                });
+              }
             } finally {
               if (activeUiSyntheses.get(outputId)?.abort === synthAbort) {
                 activeUiSyntheses.delete(outputId);
@@ -2088,18 +2183,23 @@ export function createManagedLiveWebSocketController(
         },
         renderLiveOutput: async ({ output }) => {
           clearOutputStreamTimer();
+          const originSessionId = activeSessionId;
           let savedPath: string | undefined;
           if (output.saveToOutputs && deps.saveLiveOutput) {
             const saved = await deps
               .saveLiveOutput({
                 title: output.title,
                 content: output.markdown,
-                sessionId: activeSessionId,
+                sessionId: originSessionId,
               })
               .catch(() => null);
             if (saved?.path) {
               savedPath = saved.path;
             }
+          }
+
+          if (cleanedUp || activeSessionId !== originSessionId) {
+            return savedPath ? { savedOutputPath: savedPath } : {};
           }
 
           const cleanMarkdown = redactSecretText(output.markdown);
@@ -2124,7 +2224,7 @@ export function createManagedLiveWebSocketController(
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta: suffixToStream.trim() ? suffixToStream : '',
@@ -2144,7 +2244,7 @@ export function createManagedLiveWebSocketController(
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta: '',
@@ -2160,7 +2260,7 @@ export function createManagedLiveWebSocketController(
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta: suffixToStream,
@@ -2174,7 +2274,12 @@ export function createManagedLiveWebSocketController(
 
           let idx = 0;
           const emitNextChunk = () => {
-            if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || idx >= chunks.length) {
+            if (
+              cleanedUp ||
+              activeSessionId !== originSessionId ||
+              clientWs.readyState !== WebSocket.OPEN ||
+              idx >= chunks.length
+            ) {
               clearOutputStreamTimer();
               return;
             }
@@ -2188,7 +2293,7 @@ export function createManagedLiveWebSocketController(
             }
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta,
@@ -2200,7 +2305,7 @@ export function createManagedLiveWebSocketController(
           };
 
           emitNextChunk();
-          if (idx < chunks.length) {
+          if (!cleanedUp && activeSessionId === originSessionId && idx < chunks.length) {
             outputStreamTimer = setInterval(emitNextChunk, outputIntervalMs);
             outputStreamTimer.unref?.();
           }
@@ -2254,9 +2359,16 @@ export function createManagedLiveWebSocketController(
           void deps.host
             .submitInput(dispatchSessionId, cleanInstruction, { mode: 'prompt' })
             .catch(async (err) => {
-              if (recoverOnCancelledOrError && !cleanedUp) {
+              if (
+                recoverOnCancelledOrError &&
+                !cleanedUp &&
+                activeSessionId === dispatchSessionId
+              ) {
                 try {
                   const fresh = deps.host.createSession({ title: 'Live Voice' });
+                  if (cleanedUp || activeSessionId !== dispatchSessionId) {
+                    return;
+                  }
                   activeSessionId = fresh.id;
                   void bindBridgeToSession(clientBridge, activeSessionId);
                   sendClientJson({
@@ -2421,12 +2533,20 @@ export function createManagedLiveWebSocketController(
     };
     activeStageControllers.add(handleStageControlPush);
 
+    let teardownWebRtcSignaling: (() => void) | null = null;
+    const truncateWsCloseReason = (reason: string, maxBytes = 120): string => {
+      const buf = Buffer.from(reason, 'utf8');
+      if (buf.byteLength <= maxBytes) return reason;
+      return buf.subarray(0, maxBytes).toString('utf8');
+    };
+
     const teardownClient = async (closeOptions?: {
-      code: number;
-      reason: string;
+      code?: number;
+      reason?: string;
     }): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
+      teardownWebRtcSignaling?.();
       flushPendingAssistantTranscripts();
       activeBridges.delete(clientBridge);
       if (
@@ -2445,7 +2565,7 @@ export function createManagedLiveWebSocketController(
       }
       resetStageVisionRunner?.();
       clearOutputStreamTimer();
-      abortAllUiSyntheses();
+      abortAllUiSyntheses({ emitTerminal: false });
       streamedOutputState = null;
       discoveredSourcesByUrl.clear();
       discoveredPageSummariesByUrl.clear();
@@ -2466,7 +2586,11 @@ export function createManagedLiveWebSocketController(
           clientWs.readyState === WebSocket.CONNECTING)
       ) {
         try {
-          clientWs.close(closeOptions.code, closeOptions.reason);
+          const closeCode = closeOptions.code ?? 1000;
+          const closeReason = truncateWsCloseReason(
+            closeOptions.reason?.trim() || 'Session closed',
+          );
+          clientWs.close(closeCode, closeReason);
         } catch {
           // Ignore close error
         }
@@ -2477,7 +2601,11 @@ export function createManagedLiveWebSocketController(
         clientWs.readyState === WebSocket.CONNECTING
       ) {
         try {
-          clientWs.close(1000, 'Session closed');
+          const closeCode = closeOptions?.code ?? 1000;
+          const closeReason = truncateWsCloseReason(
+            closeOptions?.reason?.trim() || 'Session closed',
+          );
+          clientWs.close(closeCode, closeReason);
         } catch {
           // Ignore close error
         }
@@ -2778,6 +2906,18 @@ export function createManagedLiveWebSocketController(
           });
           return;
         }
+        case 'audio.reconnecting': {
+          sendClientJson({
+            type: 'live.reconnecting',
+            sessionId: activeSessionId,
+            attempt: ev.attempt,
+            maxAttempts: ev.maxAttempts,
+            delayMs: ev.delayMs,
+            reason: redactSecretText(ev.reason),
+            timestamp: ev.timestamp,
+          });
+          return;
+        }
         case 'audio.error': {
           sendClientJson({
             type: 'live.error',
@@ -2788,12 +2928,21 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.closed': {
           if (!cleanedUp) {
+            const closeKind = ev.closeKind ?? 'clean';
+            const safeReason = redactSecretText(ev.reason ?? 'closed');
             sendClientJson({
               type: 'live.closed',
               sessionId: activeSessionId,
-              reason: redactSecretText(ev.reason ?? 'closed'),
+              reason: safeReason,
+              closeKind,
+              ...(ev.code !== undefined ? { code: ev.code } : {}),
             });
-            void teardownClient();
+            const wsCloseCode = closeKind === 'abnormal' ? 1011 : 1000;
+            const wsCloseReason =
+              closeKind === 'abnormal'
+                ? safeReason || 'Upstream live transport closed abnormally'
+                : 'Session closed';
+            void teardownClient({ code: wsCloseCode, reason: wsCloseReason });
           }
           return;
         }
@@ -2854,14 +3003,161 @@ export function createManagedLiveWebSocketController(
 
     let webrtcActiveMode = requestedTransport === 'webrtc';
     let webrtcFallbackTriggered = false;
+    let webrtcHandshakeEpoch = 0;
+    let pendingWebRtcPrepEpoch = 0;
+    let pendingWebRtcPrepController: AbortController | null = null;
+    const activeWebRtcOfferControllers = new Set<AbortController>();
     let earlyPreRollSeq = 0;
     let earlyPreRollPromise: Promise<string> | null = null;
+    let pendingFallbackPreRollPromise: Promise<string> | null = null;
     let preRollCommitted = false;
+    let preRollDelivered = false;
+    let fallbackClientPcmHandoff = false;
     let pendingWebRtcPrep: Promise<{
       interactionId: string;
       model: string;
       voice: string;
     }> | null = null;
+
+    const parseHandshakeEpoch = (raw: unknown): number | null =>
+      typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : null;
+
+    const abortPendingWebRtcPrep = (reason = 'webrtc_prep_aborted'): void => {
+      const controller = pendingWebRtcPrepController;
+      pendingWebRtcPrepController = null;
+      pendingWebRtcPrep = null;
+      pendingWebRtcPrepEpoch = 0;
+      if (controller && !controller.signal.aborted) {
+        controller.abort(new Error(reason));
+      }
+    };
+
+    const abortAllWebRtcSignaling = (reason = 'webrtc_signaling_aborted'): void => {
+      abortPendingWebRtcPrep(reason);
+      for (const ctrl of Array.from(activeWebRtcOfferControllers)) {
+        if (!ctrl.signal.aborted) {
+          ctrl.abort(new Error(reason));
+        }
+      }
+      activeWebRtcOfferControllers.clear();
+    };
+
+    teardownWebRtcSignaling = () => {
+      webrtcHandshakeEpoch += 1;
+      abortAllWebRtcSignaling('client_teardown');
+      earlyPreRollPromise = null;
+      pendingFallbackPreRollPromise = null;
+    };
+
+    const startPendingWebRtcPrep = (
+      epoch: number,
+    ): Promise<{
+      interactionId: string;
+      model: string;
+      voice: string;
+    }> => {
+      abortPendingWebRtcPrep('superseded_by_new_prep');
+      const controller = new AbortController();
+      pendingWebRtcPrepController = controller;
+      pendingWebRtcPrepEpoch = epoch;
+      const prepPromise = transport.prepareWebRtcInteraction(
+        {
+          sessionId: activeSessionId,
+          inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+          outputSampleRateHz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
+          ...(voiceName ? { voiceName } : {}),
+          signal: controller.signal,
+          handshakeEpoch: epoch,
+          isEpochCurrent: () =>
+            !cleanedUp && webrtcActiveMode && webrtcHandshakeEpoch === epoch,
+        },
+        () =>
+          deps.host.getLiveExecutionSnapshot(activeSessionId, {
+            includeStageFrame: false,
+          }),
+      );
+      pendingWebRtcPrep = prepPromise;
+      void prepPromise.catch(() => {
+        if (pendingWebRtcPrep === prepPromise) {
+          pendingWebRtcPrep = null;
+        }
+        if (pendingWebRtcPrepController === controller) {
+          pendingWebRtcPrepController = null;
+          pendingWebRtcPrepEpoch = 0;
+        }
+      });
+      return prepPromise;
+    };
+
+    const deliverPreRollTranscriptOnce = (
+      cleanText: string,
+      source: string,
+      startedAt: number,
+    ): boolean => {
+      const trimmed = cleanText.trim();
+      if (cleanedUp || preRollDelivered || fallbackClientPcmHandoff || !trimmed) {
+        return false;
+      }
+      if (webrtcActiveMode) {
+        preRollDelivered = true;
+        pendingFallbackPreRollPromise = null;
+        latestUserSpeechTranscript = trimmed;
+        if (trimmed !== lastPersistedUserTranscript) {
+          lastPersistedUserTranscript = trimmed;
+          try {
+            deps.host.appendLiveMessage?.(activeSessionId, {
+              role: 'user',
+              text: trimmed,
+              titleHint: trimmed.slice(0, 48),
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
+        sendClientJson({
+          type: 'transcript.input',
+          sessionId: activeSessionId,
+          text: trimmed,
+          final: true,
+          timestamp: Date.now(),
+        });
+        const injected = transport.queueWebRtcAnnouncePrompt(trimmed);
+        console.log(
+          `[hi0-live] preroll_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
+        );
+        return injected;
+      }
+      if (!transport.connected || transport.transportKind !== 'websocket') {
+        return false;
+      }
+      preRollDelivered = true;
+      pendingFallbackPreRollPromise = null;
+      latestUserSpeechTranscript = trimmed;
+      if (trimmed !== lastPersistedUserTranscript) {
+        lastPersistedUserTranscript = trimmed;
+        try {
+          deps.host.appendLiveMessage?.(activeSessionId, {
+            role: 'user',
+            text: trimmed,
+            titleHint: trimmed.slice(0, 48),
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+      sendClientJson({
+        type: 'transcript.input',
+        sessionId: activeSessionId,
+        text: trimmed,
+        final: true,
+        timestamp: Date.now(),
+      });
+      const injected = transport.notifySystemEvent(trimmed);
+      console.log(
+        `[hi0-live] preroll_fallback_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
+      );
+      return injected;
+    };
 
     const stageVisionLeaseTimeoutMs = Math.max(
       25,
@@ -2941,6 +3237,17 @@ export function createManagedLiveWebSocketController(
         return;
       }
       startStageVisionLoop();
+      if (!fallbackClientPcmHandoff && !preRollDelivered && pendingFallbackPreRollPromise) {
+        const fallbackPreRoll = pendingFallbackPreRollPromise;
+        const handoffStart = Date.now();
+        void fallbackPreRoll
+          .then((text) => {
+            if (text) {
+              deliverPreRollTranscriptOnce(text, 'fallback_early', handoffStart);
+            }
+          })
+          .catch(() => undefined);
+      }
     };
 
     clientWs.on('message', (data, isBinary) => {
@@ -3007,52 +3314,105 @@ export function createManagedLiveWebSocketController(
       const msgType = typeof parsed.type === 'string' ? parsed.type : '';
       if (msgType === 'webrtc.offer' && typeof parsed.offerSdp === 'string' && parsed.offerSdp) {
         if (!webrtcActiveMode) return;
+        const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+        if (msgEpoch !== null) {
+          if (msgEpoch < webrtcHandshakeEpoch) {
+            return;
+          }
+          if (msgEpoch > webrtcHandshakeEpoch) {
+            webrtcHandshakeEpoch = msgEpoch;
+          }
+        } else if (webrtcHandshakeEpoch === 0) {
+          webrtcHandshakeEpoch = 1;
+        }
+        const activeEpoch = webrtcHandshakeEpoch;
         const offerSdp = parsed.offerSdp;
         const overrideInteractionId =
           typeof parsed.interactionId === 'string' && parsed.interactionId.trim()
             ? parsed.interactionId.trim()
             : undefined;
+        const offerController = new AbortController();
+        activeWebRtcOfferControllers.add(offerController);
         void (async () => {
+          let usedPrep: Promise<{
+            interactionId: string;
+            model: string;
+            voice: string;
+          }> | null = null;
           try {
             let targetInteractionId = overrideInteractionId;
             if (!targetInteractionId) {
-              if (!pendingWebRtcPrep) {
-                pendingWebRtcPrep = transport.prepareWebRtcInteraction(
-                  {
-                    sessionId: activeSessionId,
-                    inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
-                    outputSampleRateHz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
-                    ...(voiceName ? { voiceName } : {}),
-                  },
-                  () =>
-                    deps.host.getLiveExecutionSnapshot(activeSessionId, {
-                      includeStageFrame: false,
-                    }),
-                );
+              if (
+                pendingWebRtcPrep &&
+                pendingWebRtcPrepEpoch === activeEpoch &&
+                !pendingWebRtcPrepController?.signal.aborted
+              ) {
+                usedPrep = pendingWebRtcPrep;
+              } else {
+                usedPrep = startPendingWebRtcPrep(activeEpoch);
               }
-              const prepared = await pendingWebRtcPrep;
+              const prepared = await usedPrep;
               targetInteractionId = prepared.interactionId;
             }
-            if (cleanedUp || !webrtcActiveMode) return;
-            const exchanged = await transport.exchangeWebRtcOffer(offerSdp, targetInteractionId);
-            if (cleanedUp || !webrtcActiveMode) return;
+            if (
+              cleanedUp ||
+              !webrtcActiveMode ||
+              webrtcHandshakeEpoch !== activeEpoch ||
+              offerController.signal.aborted
+            ) {
+              return;
+            }
+            const exchanged = await transport.exchangeWebRtcOffer(
+              offerSdp,
+              targetInteractionId,
+              {
+                signal: offerController.signal,
+                handshakeEpoch: activeEpoch,
+                isEpochCurrent: () =>
+                  !cleanedUp && webrtcActiveMode && webrtcHandshakeEpoch === activeEpoch,
+              },
+            );
+            if (
+              cleanedUp ||
+              !webrtcActiveMode ||
+              webrtcHandshakeEpoch !== activeEpoch ||
+              offerController.signal.aborted
+            ) {
+              return;
+            }
             sendClientJson({
               type: 'webrtc.answer',
               sessionId: activeSessionId,
+              handshakeEpoch: activeEpoch,
               interactionId: exchanged.interactionId,
               answerSdp: exchanged.answerSdp,
               model: exchanged.model,
               voice: exchanged.voice || voiceName,
             });
           } catch (err) {
-            if (cleanedUp || !webrtcActiveMode) return;
+            if (usedPrep && pendingWebRtcPrep === usedPrep) {
+              pendingWebRtcPrep = null;
+              pendingWebRtcPrepController = null;
+              pendingWebRtcPrepEpoch = 0;
+            }
+            if (
+              cleanedUp ||
+              !webrtcActiveMode ||
+              webrtcHandshakeEpoch !== activeEpoch ||
+              offerController.signal.aborted
+            ) {
+              return;
+            }
             const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
             console.log(`[hi0-live] webrtc_signaling_error session=${activeSessionId} err=${safeErr}`);
             sendClientJson({
               type: 'webrtc.error',
               sessionId: activeSessionId,
+              handshakeEpoch: activeEpoch,
               error: safeErr,
             });
+          } finally {
+            activeWebRtcOfferControllers.delete(offerController);
           }
         })();
       } else if (msgType === 'webrtc.connected') {
@@ -3104,7 +3464,7 @@ export function createManagedLiveWebSocketController(
         const wavB64 = typeof parsed.audioBase64 === 'string' ? parsed.audioBase64 : '';
         if (mode === 'none') return;
         const commitStart = Date.now();
-        void (async () => {
+        const commitPromise = (async (): Promise<string> => {
           let cleanText = '';
           if (mode === 'use_early' && earlyPreRollPromise) {
             cleanText = await earlyPreRollPromise.catch(() => '');
@@ -3116,32 +3476,15 @@ export function createManagedLiveWebSocketController(
               deps.fetchImpl,
             ).catch(() => '');
           }
-          if (cleanedUp || !webrtcActiveMode || !cleanText) return;
-          latestUserSpeechTranscript = cleanText;
-          if (cleanText !== lastPersistedUserTranscript) {
-            lastPersistedUserTranscript = cleanText;
-            try {
-              deps.host.appendLiveMessage?.(activeSessionId, {
-                role: 'user',
-                text: cleanText,
-                titleHint: cleanText.slice(0, 48),
-              });
-            } catch {
-              // Non-fatal
-            }
-          }
-          sendClientJson({
-            type: 'transcript.input',
-            sessionId: activeSessionId,
-            text: cleanText,
-            final: true,
-            timestamp: Date.now(),
-          });
-          const injected = transport.queueWebRtcAnnouncePrompt(cleanText);
-          console.log(
-            `[hi0-live] preroll_injected session=${activeSessionId} mode=${mode} waitMs=${Date.now() - commitStart} injected=${injected} text=${JSON.stringify(cleanText.slice(0, 80))}`,
-          );
+          return cleanText.trim();
         })();
+        if (!fallbackClientPcmHandoff && !preRollDelivered) {
+          pendingFallbackPreRollPromise = commitPromise;
+        }
+        void commitPromise.then((cleanText) => {
+          if (cleanedUp || !cleanText) return;
+          deliverPreRollTranscriptOnce(cleanText, mode, commitStart);
+        });
       } else if (
         msgType === 'webrtc.dc_event' &&
         parsed.event &&
@@ -3151,9 +3494,22 @@ export function createManagedLiveWebSocketController(
         if (!webrtcActiveMode || cleanedUp) return;
         transport.handleExternalUpstreamEvent(parsed.event as Record<string, unknown>);
       } else if (msgType === 'webrtc.fallback') {
+        const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+        if (msgEpoch !== null && msgEpoch < webrtcHandshakeEpoch) {
+          return;
+        }
         if (!webrtcActiveMode || webrtcFallbackTriggered || cleanedUp) return;
         webrtcFallbackTriggered = true;
         webrtcActiveMode = false;
+        webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
+        abortAllWebRtcSignaling('webrtc_fallback');
+        if (parsed.prerollHandoff === 'client_pcm') {
+          fallbackClientPcmHandoff = true;
+          pendingFallbackPreRollPromise = null;
+          earlyPreRollPromise = null;
+        } else if (!preRollDelivered && earlyPreRollPromise && !pendingFallbackPreRollPromise) {
+          pendingFallbackPreRollPromise = earlyPreRollPromise;
+        }
         const reason =
           typeof parsed.reason === 'string' && parsed.reason.trim()
             ? redactSecretText(parsed.reason.trim()).slice(0, 140)
@@ -3197,8 +3553,8 @@ export function createManagedLiveWebSocketController(
       } else if (msgType === 'session.switch' && typeof parsed.sessionId === 'string') {
         const candidateId = parsed.sessionId.trim();
         if (candidateId && deps.host.getSession(candidateId)) {
-          if (candidateId !== activeSessionId && activeUiSyntheses.size > 0) {
-            abortAllUiSyntheses();
+          if (candidateId !== activeSessionId) {
+            resetSessionState();
           }
           activeSessionId = candidateId;
           void bindBridgeToSession(clientBridge, activeSessionId);
@@ -3297,10 +3653,10 @@ export function createManagedLiveWebSocketController(
             ? parsed.outputId.trim()
             : '';
         if (targetOutputId) {
-          abortUiSynthesisById(targetOutputId);
+          abortUiSynthesisById(targetOutputId, { emitTerminal: false });
         } else {
           clearOutputStreamTimer();
-          abortAllUiSyntheses();
+          abortAllUiSyntheses({ emitTerminal: false });
           streamedOutputState = null;
         }
         if (activeUiSyntheses.size === 0) {
@@ -3356,21 +3712,8 @@ export function createManagedLiveWebSocketController(
     if (webrtcActiveMode) {
       // Kick off Google `POST /v1beta/interactions` immediately at t=0ms in parallel with
       // browser microphone acquisition + SDP offer generation so total WebRTC join is ~1 RTT!
-      pendingWebRtcPrep = transport.prepareWebRtcInteraction(
-        {
-          sessionId: activeSessionId,
-          inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
-          outputSampleRateHz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
-          ...(voiceName ? { voiceName } : {}),
-        },
-        () =>
-          deps.host.getLiveExecutionSnapshot(activeSessionId, {
-            includeStageFrame: false,
-          }),
-      );
-      void pendingWebRtcPrep.catch(() => {
-        // Error surfaced cleanly when browser sends `webrtc.offer` (triggering seamless fallback)
-      });
+      webrtcHandshakeEpoch += 1;
+      startPendingWebRtcPrep(webrtcHandshakeEpoch);
       return;
     }
 

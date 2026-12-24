@@ -8,6 +8,10 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     this._buffered = 0;
     this._playing = false;
     this._startThreshold = Math.max(256, Math.round(sampleRate * 0.025));
+    this._emptyQuanta = 0;
+    this._underrunGraceQuanta = Math.max(4, Math.round((sampleRate * 0.04) / 128));
+    this._pendingStartQuanta = 0;
+    this._startWaitQuanta = Math.max(4, Math.round((sampleRate * 0.03) / 128));
     this._fadeInSamples = Math.max(64, Math.round(sampleRate * 0.006));
     this._fadeInPos = 0;
     this._fadeOutRemaining = 0;
@@ -21,6 +25,8 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
         this._readIdx = 0;
         this._writeIdx = 0;
         this._buffered = 0;
+        this._emptyQuanta = 0;
+        this._pendingStartQuanta = 0;
         if (this._playing) {
           this._fadeOutRemaining = this._fadeOutTotal;
           this._playing = false;
@@ -89,11 +95,27 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     if (!out) return true;
     const frames = out.length;
 
-    if (!this._playing && this._buffered >= this._startThreshold) {
-      this._playing = true;
-      this._fadeInPos = 0;
-      this._fadeOutRemaining = 0;
-      this.port.postMessage({ type: 'state', playing: true });
+    if (!this._playing) {
+      if (this._buffered >= this._startThreshold) {
+        this._playing = true;
+        this._emptyQuanta = 0;
+        this._pendingStartQuanta = 0;
+        this._fadeInPos = 0;
+        this._fadeOutRemaining = 0;
+        this.port.postMessage({ type: 'state', playing: true });
+      } else if (this._buffered > 0) {
+        this._pendingStartQuanta += 1;
+        if (this._pendingStartQuanta >= this._startWaitQuanta) {
+          this._playing = true;
+          this._emptyQuanta = 0;
+          this._pendingStartQuanta = 0;
+          this._fadeInPos = 0;
+          this._fadeOutRemaining = 0;
+          this.port.postMessage({ type: 'state', playing: true });
+        }
+      } else {
+        this._pendingStartQuanta = 0;
+      }
     }
 
     if (!this._playing) {
@@ -129,13 +151,25 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
       i += 1;
     }
 
-    if (i < frames) {
-      for (let j = i; j < frames; j += 1) {
+    if (i > 0) {
+      this._emptyQuanta = 0;
+      if (i < frames) {
+        for (let j = i; j < frames; j += 1) {
+          this._lastSample *= 0.85;
+          out[j] = Math.abs(this._lastSample) < 1e-5 ? 0 : this._lastSample;
+        }
+      }
+    } else {
+      for (let j = 0; j < frames; j += 1) {
         this._lastSample *= 0.85;
         out[j] = Math.abs(this._lastSample) < 1e-5 ? 0 : this._lastSample;
       }
-      this._playing = false;
-      this.port.postMessage({ type: 'state', playing: false });
+      this._emptyQuanta += 1;
+      if (this._emptyQuanta >= this._underrunGraceQuanta) {
+        this._playing = false;
+        this._emptyQuanta = 0;
+        this.port.postMessage({ type: 'state', playing: false });
+      }
     }
     return true;
   }
