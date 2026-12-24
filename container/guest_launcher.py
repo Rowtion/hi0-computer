@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
 import stat
@@ -34,6 +35,8 @@ if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
 
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
+CLIENT_SOCKET_TIMEOUT_SEC = 15.0
+WAYLAND_PROBE_TIMEOUT_SEC = 0.25
 HTTP_KEEPALIVE_TIMEOUT_SEC = 30.0
 UNIX_POOL_MAX_SIZE = 16
 UNIX_POOL_IDLE_TTL_SEC = 20.0
@@ -743,6 +746,7 @@ def _resolve_all_apps() -> tuple[list[dict], dict[str, dict]]:
 
 
 _ORPHAN_ZOMBIE_CANDIDATES: set[int] = set()
+_ORPHAN_ZOMBIE_LOCK = threading.Lock()
 
 
 def _enable_child_subreaper() -> bool:
@@ -759,52 +763,57 @@ def _enable_child_subreaper() -> bool:
 
 def _reap_confirmed_orphan_zombies() -> int:
     """Reap orphaned grandchild zombies (State=Z, PPid=self) seen across two sweeps so subprocess.run() is never raced."""
-    my_pid = os.getpid()
-    tracked_pids: set[int] = set()
-    with PROC_LOCK:
-        for p in PROCESSES.values():
-            tracked_pids.add(p.pid)
-        for p in RETIRED_PROCS:
-            tracked_pids.add(p.pid)
+    with _ORPHAN_ZOMBIE_LOCK:
+        my_pid = os.getpid()
+        tracked_pids: set[int] = set()
+        with PROC_LOCK:
+            for p in PROCESSES.values():
+                tracked_pids.add(p.pid)
+            for p in RETIRED_PROCS:
+                tracked_pids.add(p.pid)
 
-    current_zombies: set[int] = set()
-    try:
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            pid = int(entry)
-            if pid == my_pid or pid in tracked_pids:
-                continue
-            try:
-                with open(
-                    f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace"
-                ) as f:
-                    stat_text = f.read()
-                rparen = stat_text.rfind(")")
-                if rparen == -1:
-                    continue
-                fields = stat_text[rparen + 2 :].split()
-                if len(fields) >= 2 and fields[0] == "Z" and int(fields[1]) == my_pid:
-                    current_zombies.add(pid)
-            except (OSError, ValueError):
-                continue
-    except OSError:
-        return 0
-
-    reaped = 0
-    to_reap = current_zombies & _ORPHAN_ZOMBIE_CANDIDATES
-    for pid in to_reap:
+        current_zombies: set[int] = set()
         try:
-            got_pid, _ = os.waitpid(pid, os.WNOHANG)
-            if got_pid == pid:
-                reaped += 1
-        except ChildProcessError:
-            pass
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid == my_pid or pid in tracked_pids:
+                    continue
+                try:
+                    with open(
+                        f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace"
+                    ) as f:
+                        stat_text = f.read()
+                    rparen = stat_text.rfind(")")
+                    if rparen == -1:
+                        continue
+                    fields = stat_text[rparen + 2 :].split()
+                    if (
+                        len(fields) >= 2
+                        and fields[0] == "Z"
+                        and int(fields[1]) == my_pid
+                    ):
+                        current_zombies.add(pid)
+                except (OSError, ValueError):
+                    continue
         except OSError:
-            pass
-    _ORPHAN_ZOMBIE_CANDIDATES.clear()
-    _ORPHAN_ZOMBIE_CANDIDATES.update(current_zombies - to_reap)
-    return reaped
+            return 0
+
+        reaped = 0
+        to_reap = current_zombies & _ORPHAN_ZOMBIE_CANDIDATES
+        for pid in to_reap:
+            try:
+                got_pid, _ = os.waitpid(pid, os.WNOHANG)
+                if got_pid == pid:
+                    reaped += 1
+            except ChildProcessError:
+                pass
+            except OSError:
+                pass
+        _ORPHAN_ZOMBIE_CANDIDATES.clear()
+        _ORPHAN_ZOMBIE_CANDIDATES.update(current_zombies - to_reap)
+        return reaped
 
 
 def reap_retired_procs() -> None:
@@ -2043,7 +2052,7 @@ def status_payload() -> dict:
     recent_issues = get_recent_launch_issues()
     out: dict = {
         "ok": True,
-        "waylandReady": os.path.exists(WAYLAND_SOCKET),
+        "waylandReady": is_wayland_socket_ready(),
         "firewallActive": fw["firewallActive"],
         "blockedCidrs": fw["blockedCidrs"],
         "theme": CURRENT_THEME,
@@ -2056,6 +2065,22 @@ def status_payload() -> dict:
     if fw.get("firewallError"):
         out["firewallError"] = fw["firewallError"]
     return out
+
+
+def is_wayland_socket_ready(
+    socket_path: str | None = None, timeout: float = WAYLAND_PROBE_TIMEOUT_SEC
+) -> bool:
+    """Return True iff the Wayland AF_UNIX socket actively accepts a connection."""
+    path = WAYLAND_SOCKET if socket_path is None else socket_path
+    if not path:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(path)
+            return True
+    except OSError:
+        return False
 
 
 def set_clipboard(text: str) -> dict:
@@ -2291,7 +2316,7 @@ def _get_unix_peer_uid(sock: socket.socket) -> int | None:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = HTTP_KEEPALIVE_TIMEOUT_SEC
+    timeout = CLIENT_SOCKET_TIMEOUT_SEC
 
     def setup(self) -> None:
         super().setup()
@@ -2392,7 +2417,11 @@ class Handler(BaseHTTPRequestHandler):
             )
         if length == 0:
             return {}, None, 200
-        raw = self.rfile.read(length)
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            self.close_connection = True
+            return None, "Request body read timed out", 408
         if len(raw) < length:
             self.close_connection = True
             return None, "Incomplete request body", 400
@@ -2914,7 +2943,14 @@ class AuthProxyHandler(Handler):
                 )
                 return
             if length > 0:
-                body_bytes = self.rfile.read(length)
+                try:
+                    body_bytes = self.rfile.read(length)
+                except TimeoutError:
+                    self.close_connection = True
+                    self._send_json(
+                        408, {"ok": False, "error": "Request body read timed out"}
+                    )
+                    return
                 if len(body_bytes) < length:
                     self.close_connection = True
                     self._send_json(
@@ -3088,6 +3124,32 @@ class ThreadingUnixStreamHTTPServer(
         self.server_port = 0
 
 
+def _start_shutdown_fd_watcher(
+    fd_num: int, server: socketserver.BaseServer
+) -> threading.Thread:
+    """Shut down `server` cleanly when the inherited shutdown pipe reaches EOF."""
+
+    def _watch() -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd_num, 64)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd_num)
+            server.shutdown()
+
+    t = threading.Thread(target=_watch, name="hi0-shutdown-fd-watcher", daemon=True)
+    t.start()
+    return t
+
+
 def _start_orphan_reaper_thread() -> None:
     def _loop() -> None:
         while True:
@@ -3124,6 +3186,12 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Require SO_PEERCRED peer UID to match this UID on --unix-socket connections",
     )
+    parser.add_argument(
+        "--shutdown-fd",
+        type=int,
+        default=None,
+        help="Inherited pipe read-end FD that triggers clean --auth-proxy shutdown on EOF",
+    )
     args = parser.parse_args(argv)
 
     if args.auth_proxy:
@@ -3132,12 +3200,30 @@ def main(argv: list[str] | None = None) -> None:
 
             libc = ctypes.CDLL("libc.so.6")
             libc.prctl(38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+        env_shutdown_fd = (
+            os.environ.pop("HI0_AUTH_PROXY_SHUTDOWN_FD", "") or ""
+        ).strip()
+        shutdown_fd = (
+            args.shutdown_fd
+            if args.shutdown_fd is not None
+            else (int(env_shutdown_fd) if env_shutdown_fd.isdigit() else None)
+        )
         init_launcher_token()
         proxy_server = AuthProxyHTTPServer(("0.0.0.0", LAUNCHER_PORT), AuthProxyHandler)
         proxy_server.backend_socket = args.backend_socket
         proxy_server.backend_pool = _UnixConnectionPool(args.backend_socket)
+
+        def _handle_proxy_signal(_sig: int, _frame: object) -> None:
+            threading.Thread(target=proxy_server.shutdown, daemon=True).start()
+
+        for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(_sig, _handle_proxy_signal)
+
+        if shutdown_fd is not None and shutdown_fd >= 0:
+            _start_shutdown_fd_watcher(shutdown_fd, proxy_server)
+
         try:
-            proxy_server.serve_forever()
+            proxy_server.serve_forever(poll_interval=0.25)
         finally:
             proxy_server.server_close()
         return

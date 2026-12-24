@@ -359,16 +359,21 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertLess(cg_write_idx, setpriv_idx)
 
         # Plan A: `exec setpriv` drops CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF
-        # WITHOUT `--no-new-privs`, using tini -s (with python fallback only if tini is missing)
+        # WITHOUT `--no-new-privs`, using tini -s -g (with python fallback only if tini is missing)
         expected_setpriv_prefix = (
             "exec setpriv --reuid=1000 --regid=1000 --init-groups "
             "--inh-caps=-net_admin,-net_raw,-sys_admin "
             "--bounding-set=-net_admin,-net_raw,-sys_admin -- "
         )
         self.assertIn(
-            f"{expected_setpriv_prefix}tini -s -- /bin/sh /run/hi0-gui-session.sh", text
+            f"{expected_setpriv_prefix}tini -s -g -- /bin/sh /run/hi0-gui-session.sh",
+            text,
         )
         self.assertIn(f"{expected_setpriv_prefix}python3 -c '", text)
+        self.assertIn("os.killpg(child.pid, sig)", text)
+        self.assertIn("/usr/local/lib/hi0/hi0_guest/session_supervisor.py", text)
+        self.assertIn("HI0_AUTH_PROXY_SHUTDOWN_FD=5", text)
+        self.assertIn("export HI0_AUTH_PROXY_WATCH_FD=4", text)
         self.assertNotIn("--no-new-privs", text)
 
         # Root-on-reboot symlink hardening preserved
