@@ -13,6 +13,7 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
 import { buildOutputThumbUrl, isImageOutputItem } from '../lib/outputs-model';
 import { OutputFileIcon } from './OutputFileIcon';
+import { OutputThumbnail } from './OutputThumbnail';
 import { RollingNumber } from '../agent-island';
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
@@ -245,11 +246,11 @@ export function DockOutputsStack({
                       }}
                     >
                       {isImg ? (
-                        <img
+                        <OutputThumbnail
                           src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 160)}
-                          alt=""
-                          loading="lazy"
-                          decoding="async"
+                          name={item.name}
+                          isDirectory={item.isDirectory}
+                          iconSize={18}
                         />
                       ) : (
                         <OutputFileIcon name={item.name} isDirectory={item.isDirectory} size={18} />

@@ -1,6 +1,7 @@
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
+import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
@@ -218,25 +219,7 @@ export const NativeAppManager = memo(function NativeAppManager({
               resetKey={initialManagedSessionId ?? ''}
               onClose={() => onClose('activity')}
             >
-              <Suspense
-                fallback={
-                  <div
-                    role="status"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      width: '100%',
-                      height: '100%',
-                      fontSize: 13,
-                      color: 'var(--hi0-ink-secondary)',
-                      background: 'var(--hi0-chrome)',
-                    }}
-                  >
-                    {t('quickLook.loading')}
-                  </div>
-                }
-              >
+              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0ActivityApp
                   entries={activityEntries}
                   liveHierarchies={liveHierarchies}

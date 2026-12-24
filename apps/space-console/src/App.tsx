@@ -22,6 +22,7 @@ import {
   Tooltip,
 } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
+import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
 import { DockOutputsStack } from './components/DockOutputsStack';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
@@ -4128,7 +4129,7 @@ export function App() {
           resetKey={settingsRequestedRoute?.seq ?? 0}
           onClose={() => setSettingsOpen(false)}
         >
-          <Suspense fallback={null}>
+          <Suspense fallback={<ModalSuspenseFallback />}>
             <SettingsModal
             open={settingsOpen}
             onOpenChange={setSettingsOpen}
@@ -4202,7 +4203,7 @@ export function App() {
       ) : null}
 
       {setupModalOpen ? (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalSuspenseFallback />}>
           <Hi0Onboarding
             open
             workspaceDir={workspaceDir}
