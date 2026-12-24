@@ -344,7 +344,13 @@ function assertSafeSharedAncestors(
         lst = lstatSync(cur);
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && createParents) {
-          mkdirSync(cur, { mode: 0o755 });
+          try {
+            mkdirSync(cur, { mode: 0o755 });
+          } catch (mkdirErr) {
+            if ((mkdirErr as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+              throw mkdirErr;
+            }
+          }
           lst = lstatSync(cur);
         } else {
           throw err;
@@ -589,15 +595,98 @@ export function safeReadFileNoFollow(
   }
 }
 
+function isMacOsSystemRootSymlink(absPath: string): boolean {
+  if (process.platform !== 'darwin') return false;
+  const norm = normalizeComparablePath(absPath, 'darwin');
+  return norm === '/var' || norm === '/tmp' || norm === '/etc';
+}
+
+function assertNoSymlinkAncestors(absDir: string): void {
+  let cur = resolve(absDir);
+  for (let i = 0; i < 64; i += 1) {
+    const lst = lstatSync(cur);
+    if (lst.isSymbolicLink() && !isMacOsSystemRootSymlink(cur)) {
+      throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 /**
  * Safely write or append to a regular file using `O_NOFOLLOW` + `lstatSync`/`fstatSync`,
- * rejecting existing or dangling symlinks and directories.
+ * rejecting existing or dangling symlinks and directories. When `boundaryRoot` is provided,
+ * enforces full ancestor confinement under `boundaryRoot` (using `safeWriteSharedFile` for
+ * non-append writes and `assertSafeSharedAncestors` + inode identity verification for appends).
  */
 export function safeWriteFileNoFollow(
   filePath: string,
-  data: Buffer,
-  options?: { append?: boolean; mode?: number },
+  data: Buffer | string,
+  options?: { append?: boolean; mode?: number; boundaryRoot?: string },
 ): void {
+  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+  if (options?.boundaryRoot !== undefined) {
+    if (!options.append) {
+      safeWriteSharedFile(options.boundaryRoot, filePath, buf, {
+        mode: options.mode ?? 0o644,
+        createParents: false,
+      });
+      return;
+    }
+    const { rootReal, full } = resolveSharedTargetPath(options.boundaryRoot, filePath);
+    if (
+      !isPathEqualOrInside(full, rootReal) ||
+      normalizeComparablePath(full) === normalizeComparablePath(rootReal)
+    ) {
+      throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
+    }
+    const parentDir = dirname(full);
+    assertSafeSharedAncestors(rootReal, parentDir, false);
+    try {
+      const lst = lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        throw Object.assign(new Error('Refusing to write through symbolic link'), { code: 'ELOOP' });
+      }
+      if (lst.isDirectory()) {
+        throw Object.assign(new Error('Refusing to overwrite directory'), { code: 'EISDIR' });
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    const flags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_APPEND |
+      (constants.O_NOFOLLOW ?? 0);
+    const fd = openSync(full, flags, options.mode ?? 0o644);
+    try {
+      const fst = fstatSync(fd, { bigint: true });
+      if (!fst.isFile()) {
+        throw Object.assign(new Error('Write target is not a regular file'), { code: 'EACCES' });
+      }
+      assertSafeSharedAncestors(rootReal, parentDir, false);
+      const postLst = lstatSync(full, { bigint: true });
+      const sameIdentity =
+        process.platform === 'win32'
+          ? (postLst.ino === 0n || fst.ino === 0n || fst.ino === postLst.ino) && !postLst.isSymbolicLink()
+          : fst.ino === postLst.ino && fst.dev === postLst.dev && !postLst.isSymbolicLink();
+      if (!sameIdentity) {
+        throw Object.assign(new Error('Write target changed identity during open'), { code: 'EACCES' });
+      }
+      let offset = 0;
+      while (offset < buf.length) {
+        offset += writeSync(fd, buf, offset, buf.length - offset);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+
+  assertNoSymlinkAncestors(dirname(resolve(filePath)));
   try {
     const lst = lstatSync(filePath);
     if (lst.isSymbolicLink()) {
@@ -623,8 +712,8 @@ export function safeWriteFileNoFollow(
       throw Object.assign(new Error('Write target is not a regular file'), { code: 'EACCES' });
     }
     let offset = 0;
-    while (offset < data.length) {
-      offset += writeSync(fd, data, offset, data.length - offset);
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
     }
   } finally {
     closeSync(fd);
@@ -637,28 +726,28 @@ export function safeWriteFileNoFollow(
  */
 export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void {
   const absDir = resolve(dirPath);
-  const rootReal = boundaryRoot && existsSync(boundaryRoot) ? realpathCanonical(boundaryRoot) : null;
-  if (rootReal) {
-    assertSafeSharedAncestors(rootReal, absDir, true);
+  if (boundaryRoot !== undefined) {
+    const { rootReal, full } = resolveSharedTargetPath(boundaryRoot, absDir);
+    assertSafeSharedAncestors(rootReal, full, true);
     return;
   }
-  // Walk up to nearest existing non-symlink directory, rejecting any dangling symlink ancestor
+  // Walk up to nearest existing directory, unconditionally rejecting any symlink ancestor
   const missing: string[] = [];
   let cur = absDir;
   for (let i = 0; i < 64; i += 1) {
     try {
       const lst = lstatSync(cur);
       if (lst.isSymbolicLink()) {
-        const realCur = realpathCanonical(cur);
-        if (!statSync(realCur).isDirectory()) {
-          throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
+        if (!isMacOsSystemRootSymlink(cur)) {
+          throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
         }
-        cur = realCur;
+        cur = realpathCanonical(cur);
         break;
       }
       if (!lst.isDirectory()) {
         throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
       }
+      assertNoSymlinkAncestors(cur);
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
@@ -816,7 +905,10 @@ export function safeCopyNoFollow(
     if (lst.isFile()) {
       safeMkdirNoFollow(dirname(dst), options?.destBoundaryRoot);
       const { data } = safeReadFileNoFollow(src);
-      safeWriteFileNoFollow(dst, data, { mode: lst.mode & 0o777 });
+      safeWriteFileNoFollow(dst, data, {
+        mode: lst.mode & 0o777,
+        ...(options?.destBoundaryRoot !== undefined ? { boundaryRoot: options.destBoundaryRoot } : {}),
+      });
       return;
     }
     if (lst.isDirectory()) {
@@ -961,11 +1053,11 @@ function resolveInsideRoot(root: string, rel: string, originalRef: string): stri
   return full;
 }
 
-export function resolveSafeSpacePath(
+export function resolveSafeSpacePathWithRoot(
   spaceDir: string,
   relPath: string,
   linkedFolders: readonly LinkedHostFolder[] = [],
-): string {
+): { target: string; boundaryRoot: string } {
   const normalized = relPath.replace(/\\/g, '/').trim();
   const externalMatch = normalized.match(/^\/?(?:projects|host)\/([^/]+)(?:\/(.*))?$/);
   if (externalMatch) {
@@ -977,11 +1069,29 @@ export function resolveSafeSpacePath(
     if (!linked) {
       throw new Error(`Host folder not found: ${mountName}`);
     }
-    return resolveInsideRoot(linked.hostPath, subRel, relPath);
+    const resolvedRoot = resolve(linked.hostPath);
+    const boundaryRoot = existsSync(resolvedRoot) ? realpathCanonical(resolvedRoot) : resolvedRoot;
+    return {
+      target: resolveInsideRoot(linked.hostPath, subRel, relPath),
+      boundaryRoot,
+    };
   }
 
   const clean = normalized.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
-  return resolveInsideRoot(spaceDir, clean, relPath);
+  const resolvedRoot = resolve(spaceDir);
+  const boundaryRoot = existsSync(resolvedRoot) ? realpathCanonical(resolvedRoot) : resolvedRoot;
+  return {
+    target: resolveInsideRoot(spaceDir, clean, relPath),
+    boundaryRoot,
+  };
+}
+
+export function resolveSafeSpacePath(
+  spaceDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+): string {
+  return resolveSafeSpacePathWithRoot(spaceDir, relPath, linkedFolders).target;
 }
 
 export function resolveHostPathMapping(
