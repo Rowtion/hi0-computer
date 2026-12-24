@@ -362,6 +362,11 @@ export interface GuestPythonSpawnOptions {
   interactive?: boolean;
 }
 
+export interface GuestRootSpawnOptions {
+  cwd?: string;
+  interactive?: boolean;
+}
+
 export interface VmStatus {
   runtime: VmRuntimeKind;
   vmName: string;
@@ -816,6 +821,10 @@ export abstract class BaseHttpGuestVmDriver {
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
   ): GuestExecSpec;
+  abstract buildGuestRootSpawnSpec(
+    argv: readonly string[],
+    options?: GuestRootSpawnOptions,
+  ): GuestExecSpec;
 
   setEgressProxyEndpoint(endpoint: ContainerEgressProxyEndpoint | null): void {
     this.egressProxyEndpoint = endpoint;
@@ -941,13 +950,12 @@ export abstract class BaseHttpGuestVmDriver {
         });
         return { ok: true, exitCode: 0, stdout, stderr };
       }
-      const pythonArgs =
-        argv[0] === 'python3'
-          ? argv.slice(1)
-          : ['-c', 'import os,sys; os.execvp(sys.argv[1], sys.argv[1:])', ...argv];
-      const spec = this.buildGuestPythonSpawnSpec(pythonArgs, {
+      const rootArgv =
+        argv[0] === 'python3' && argv[1] !== '-I'
+          ? ['python3', '-I', ...argv.slice(1)]
+          : argv;
+      const spec = this.buildGuestRootSpawnSpec(rootArgv, {
         cwd: '/',
-        user: 'root',
         interactive: hasStdin,
       });
       const { stdout, stderr } = await execHostCommand(spec.command, spec.args, {
@@ -1132,8 +1140,8 @@ export abstract class BaseHttpGuestVmDriver {
       this.shellPromptApplied = false;
       this.ensureHostDirs();
       await this.ensureSystemStarted();
-      const { recreated } = await this.ensureGuestStartedUnlocked();
-      if (recreated) {
+      const startRes = await this.ensureGuestStartedUnlocked();
+      if (startRes?.recreated) {
         this.appliedCpus = this.cpus;
         this.appliedMemory = this.memory;
       }
@@ -1142,8 +1150,13 @@ export abstract class BaseHttpGuestVmDriver {
     return this.waitForGuestReadyUnlocked();
   }
 
+  protected sleep(ms: number): Promise<void> {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
   protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
     const deadline = Date.now() + 30_000;
+    let pollDelayMs = 50;
     try {
       while (Date.now() < deadline) {
         const health = await this.fetchGuestHealth();
@@ -1154,10 +1167,11 @@ export abstract class BaseHttpGuestVmDriver {
           let firewallActive = health.firewallActive;
           let blockedCidrs = health.blockedCidrs;
           if (!this.localMode) {
-            // Host-authoritative firewall push: always stream Hub's trusted HI0_EGRESS_FIREWALL_APPLY_PY
+            // Host-authoritative firewall push: always stream Hub's trusted firewall.sh
             // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
             const fwStatus = await this.applyNetworkEgressPolicy(
               this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
+              { refreshIfChanged: true, skipRunningCheck: true },
             );
             if (fwStatus.ok) {
               firewallActive = fwStatus.firewallActive;
@@ -1187,7 +1201,10 @@ export abstract class BaseHttpGuestVmDriver {
             apps: health.apps,
           });
         }
-        await new Promise((r) => setTimeout(r, 250));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await this.sleep(Math.min(pollDelayMs, remaining));
+        pollDelayMs = Math.min(250, pollDelayMs * 2);
       }
     } finally {
       if (!this.localMode) {
@@ -1956,15 +1973,17 @@ export abstract class BaseHttpGuestVmDriver {
         appliedAt: Date.now(),
       };
     }
-    const running = await this.isVmRunning().catch(() => false);
-    if (!running) {
-      return {
-        ok: true,
-        firewallActive: false,
-        mode: normalized.mode,
-        allowedDomains: normalized.allowedDomains,
-        appliedAt: Date.now(),
-      };
+    if (!applyOptions?.skipRunningCheck) {
+      const running = await this.isVmRunning().catch(() => false);
+      if (!running) {
+        return {
+          ok: true,
+          firewallActive: false,
+          mode: normalized.mode,
+          allowedDomains: normalized.allowedDomains,
+          appliedAt: Date.now(),
+        };
+      }
     }
     try {
       await this.refreshEgressProxyEndpoint();
@@ -2421,6 +2440,22 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     } else {
       args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }
+    return {
+      command: this.getContainerCliBin(),
+      args,
+      env: this.env(),
+    };
+  }
+
+  buildGuestRootSpawnSpec(
+    argv: readonly string[],
+    options?: GuestRootSpawnOptions,
+  ): GuestExecSpec {
+    const args = ['exec'];
+    if (options?.interactive) {
+      args.push('-i');
+    }
+    args.push('-u', 'root', '-w', options?.cwd || '/', this.vmName, ...argv);
     return {
       command: this.getContainerCliBin(),
       args,
