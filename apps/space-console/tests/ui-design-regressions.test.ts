@@ -1509,3 +1509,42 @@ test('mac-shell stops managed Hub on terminate, readiness timeout, and hi0Retry 
     'hi0Retry must stop managed Hub, switch to a free port when occupied, and call ensureHubAndLoad without stopping external Hubs',
   );
 });
+
+test('Dark-mode Quick Look preserves readable preview canvases and rim-lit floating elevation parity', () => {
+  const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+
+  // Strictly matte (glassBlur: 0px)
+  assert.doesNotMatch(qlCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
+
+  // HTML/PDF iframe preview uses explicit #ffffff paper canvas (not dark --hi0-card)
+  const iframeBlock = qlCss.match(/\.hi0-ql-iframe\s*\{([^}]*)\}/);
+  assert.ok(iframeBlock, 'space-quick-look.css must define .hi0-ql-iframe');
+  assert.match(iframeBlock[1], /background:\s*#ffffff\s*;/i);
+
+  // Dark-mode photo preview uses a light-neutral matte checkerboard so transparent dark-ink diagrams stay legible
+  const darkPhotoBlock = qlCss.match(/:root\[data-theme='dark'\]\s+\.hi0-ql-photo\s*\{([^}]*)\}/);
+  assert.ok(darkPhotoBlock, "space-quick-look.css must define :root[data-theme='dark'] .hi0-ql-photo");
+  assert.match(darkPhotoBlock[1], /background-color:\s*#f3f5f8\s*;/i);
+  assert.match(darkPhotoBlock[1], /background-image:\s*[\s\S]*linear-gradient\(/i);
+
+  // All floating Quick Look chrome and preview surfaces define dark rim-lit box-shadow overrides
+  for (const selector of [
+    '.hi0-ql-close',
+    '.hi0-ql-nav',
+    '.hi0-ql-meta-card',
+    '.hi0-ql-photo',
+    '.hi0-ql-card',
+    '.hi0-ql-toolbar',
+  ]) {
+    const escaped = selector.replace('.', '\\.');
+    const darkBlock = qlCss.match(
+      new RegExp(`:root\\[data-theme='dark'\\]\\s+${escaped}\\s*\\{([^}]*)\\}`),
+    );
+    assert.ok(darkBlock, `Missing :root[data-theme='dark'] ${selector} elevation override`);
+    assert.match(
+      darkBlock[1],
+      /box-shadow:[\s\S]*inset\s+0\s+1px\s+0\s+rgba\(\s*196\s*,\s*226\s*,\s*248\s*,/i,
+      `:root[data-theme='dark'] ${selector} must include Cloud & Abyss rim-light inset highlight`,
+    );
+  }
+});
