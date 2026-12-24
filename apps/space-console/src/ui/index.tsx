@@ -43,6 +43,16 @@ export type {
   SelectProps,
   TextareaProps,
 };
+export {
+  VisuallyHidden,
+  StatusBadge,
+  ToggleButton,
+  ResourceMeter,
+  type VisuallyHiddenProps,
+  type StatusBadgeProps,
+  type ToggleButtonProps,
+  type ResourceMeterProps,
+} from "./a11y-primitives";
 
 export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {
   return <BaseButton {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;

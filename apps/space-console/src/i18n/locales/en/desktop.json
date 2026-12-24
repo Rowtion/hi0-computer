@@ -464,5 +464,13 @@
   "desktop.launcher.keywords.activity": "activity stream outputs monitor board island",
   "desktop.launcher.keywords.settings": "settings system preferences config",
   "desktop.timer.dueTitle": "Reminder Due",
-  "desktop.timer.defaultLabel": "Timer"
+  "desktop.timer.defaultLabel": "Timer",
+  "shell.skipToMain": "Skip to workspace",
+  "shell.desktopHeading": "Hi0 Computer Desktop",
+  "shell.title.desktop": "Desktop",
+  "shell.title.onboarding": "Set Up",
+  "dock.settings.updateAvailable": "1 update available",
+  "dock.settings.updateAvailableAria": "{{title}}, 1 update available",
+  "dock.outputs.unseenCount": "{{count}} unseen",
+  "dock.outputs.unseenAria": "{{title}}, {{count}} unseen"
 }

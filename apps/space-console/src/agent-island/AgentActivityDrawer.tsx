@@ -34,7 +34,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Button, Tooltip } from '../ui';
+import { Button, ToggleButton, Tooltip } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import {
   DynamicIslandConnectView,
@@ -1252,25 +1252,25 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
                   {knownUsers.length > 1 ? (
                     <div className="hi0-island__user-filters" role="group" aria-label={t('drawer.filterByUserAria')}>
-                      <button
-                        type="button"
+                      <ToggleButton
+                        pressed={userFilter === 'all'}
                         className="hi0-runcard__chip"
                         data-active={userFilter === 'all'}
                         onClick={() => setUserFilter('all')}
                       >
                         {t('common.all')}
-                      </button>
+                      </ToggleButton>
                       {knownUsers.map((u) => (
-                        <button
+                        <ToggleButton
                           key={u.id}
-                          type="button"
+                          pressed={userFilter === u.id}
                           className="hi0-runcard__chip hi0-runcard__chip--user"
                           data-active={userFilter === u.id}
                           onClick={() => setUserFilter(u.id)}
                         >
                           <AgentPillIcon userId={u.id} color={u.color} size={12} />
                           <span>{u.label}</span>
-                        </button>
+                        </ToggleButton>
                       ))}
                     </div>
                   ) : null}
