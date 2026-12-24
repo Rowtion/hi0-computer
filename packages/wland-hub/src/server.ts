@@ -2172,6 +2172,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
     makeStateEvent,
     broadcastControlEvent,
     broadcastActivityEvent,
+    declaredOutputs,
+    broadcastOutputsSnapshot: () => {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      const updatedOutputs = listOutputsWithOwners(wsRoot);
+      broadcastActivityEvent({
+        type: 'activity.snapshot',
+        entries: activityLog,
+        recentOutputs: updatedOutputs,
+        recentClients: listRecentClients(),
+        liveHierarchies: sessionTracker.getLiveHierarchies(),
+        shellRuns: shellRuns.listRuns(),
+      });
+      return updatedOutputs;
+    },
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
   });

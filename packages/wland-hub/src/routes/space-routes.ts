@@ -282,6 +282,8 @@ export function createSpaceRouteHandler(deps: {
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
+  declaredOutputs?: { remove: (rawPath: string) => boolean };
+  broadcastOutputsSnapshot?: () => unknown[];
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
 }) {
@@ -891,6 +893,117 @@ export function createSpaceRouteHandler(deps: {
             }
           }
         }
+      } catch (err) {
+        deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/space/file') {
+      if (!currentSpaceState.spaceDir) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+      const rel = url.searchParams.get('path') ?? '';
+      if (!rel.trim()) {
+        deps.sendJson(res, 400, { ok: false, error: 'path query parameter is required' });
+        return true;
+      }
+      try {
+        const effectiveRoots = deps.getEffectiveSpaceRoots();
+        const normalizedInput = rel.replace(/\\/g, '/').trim();
+        const externalMatch = normalizedInput.match(/^\/?(?:projects|host)\/([^/]+)(?:\/(.*))?$/);
+        if (externalMatch) {
+          const mountName = externalMatch[1];
+          const linked = effectiveRoots.find(
+            (f) => f.mountName === mountName || f.id === mountName,
+          );
+          if (linked?.readOnly) {
+            deps.sendJson(res, 403, {
+              ok: false,
+              error: 'Cannot delete file inside read-only linked folder',
+            });
+            return true;
+          }
+        } else {
+          const cleanRel = normalizeSpaceRelPath(rel);
+          if (!cleanRel || cleanRel === '.hi0' || cleanRel.startsWith('.hi0/')) {
+            deps.sendJson(res, 403, {
+              ok: false,
+              error: 'Cannot delete internal Space metadata',
+            });
+            return true;
+          }
+        }
+
+        const target = resolveSafeSpacePath(
+          currentSpaceState.spaceDir,
+          rel,
+          effectiveRoots,
+        );
+
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(target);
+        } catch (statErr) {
+          const code = (statErr as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') {
+            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
+            return true;
+          }
+          throw statErr;
+        }
+
+        if (st.isSymbolicLink()) {
+          deps.sendJson(res, 403, { ok: false, error: 'Refusing to delete symbolic link' });
+          return true;
+        }
+        if (!st.isFile()) {
+          deps.sendJson(res, 403, { ok: false, error: 'Refusing to delete directory or non-regular file' });
+          return true;
+        }
+
+        // Verify regular file identity with O_NOFOLLOW before unlinking to guard against symlink TOCTOU
+        let verifyFd: number | null = null;
+        try {
+          verifyFd = safeOpenRegularFileNoFollow(target).fd;
+        } catch (openErr) {
+          const code = (openErr as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') {
+            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
+            return true;
+          }
+          if (code === 'ELOOP' || code === 'EISDIR' || code === 'EACCES') {
+            deps.sendJson(res, 403, { ok: false, error: (openErr as Error).message });
+            return true;
+          }
+          throw openErr;
+        } finally {
+          if (verifyFd !== null) {
+            try {
+              closeSync(verifyFd);
+            } catch {
+              // Ignore close error
+            }
+          }
+        }
+
+        const preUnlinkStat = lstatSync(target);
+        if (preUnlinkStat.isSymbolicLink() || !preUnlinkStat.isFile()) {
+          deps.sendJson(res, 403, { ok: false, error: 'Refusing to delete non-regular file or symlink' });
+          return true;
+        }
+
+        unlinkSync(target);
+        const removedFromRegistry = deps.declaredOutputs?.remove(rel) ?? false;
+        const recentOutputs = deps.broadcastOutputsSnapshot?.();
+        deps.sendJson(res, 200, {
+          ok: true,
+          deleted: true,
+          removedFromRegistry,
+          path: normalizeSpaceRelPath(rel),
+          ...(recentOutputs ? { recentOutputs } : {}),
+        });
       } catch (err) {
         deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
       }
