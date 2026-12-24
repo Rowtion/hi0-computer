@@ -156,6 +156,7 @@ export interface LiveWorkspaceOutput {
   ownerUserId?: string;
   ownerDisplayName?: string;
   ownerColor?: string;
+  sessionId?: string;
 }
 
 export interface BlockedAgentNotice {

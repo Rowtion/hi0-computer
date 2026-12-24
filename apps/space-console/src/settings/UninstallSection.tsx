@@ -170,16 +170,20 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
   return (
     <>
       <div className="hi0-macset__row">
-        <span className="hi0-macset__row-title">{t('settings.general.uninstallTitle')}</span>
-        <Button
-          size="sm"
-          variant="danger"
-          disabled={disabled || submitting}
-          onClick={() => setOpen((prev) => !prev)}
-        >
-          <Trash2 size={13} aria-hidden="true" />
-          <span>{t('settings.general.uninstallButton')}</span>
-        </Button>
+        <div className="hi0-macset__row-text">
+          <span className="hi0-macset__row-title">{t('settings.general.uninstallTitle')}</span>
+          <span className="hi0-macset__row-sub">{t('settings.general.uninstallDesc')}</span>
+        </div>
+        <div className="hi0-macset__row-right">
+          <Button
+            size="sm"
+            variant="danger"
+            disabled={disabled || submitting}
+            onClick={() => setOpen((prev) => !prev)}
+          >
+            <span>{t('settings.general.uninstallButton')}</span>
+          </Button>
+        </div>
       </div>
 
       <AnimatePresence initial={false}>

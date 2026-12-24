@@ -1,6 +1,8 @@
 export const SPATIAL_WINDOW_BODY_WIDTH = 1280;
 export const SPATIAL_WINDOW_BODY_HEIGHT = 800;
 export const SPATIAL_WINDOW_BASE_HEADER_HEIGHT = 34;
+export const SPATIAL_NIRI_STRIP_HEADER_HEIGHT = 44;
+export const SPATIAL_NIRI_STRIP_GAP = 24;
 export const SPATIAL_CANVAS_WORLD_GAP = 48;
 export const SPATIAL_CANVAS_PADDING = 20;
 export const SPATIAL_MIN_ZOOM = 0.06;
@@ -128,6 +130,15 @@ export interface SpatialCanvasCamera {
   translateY: number;
 }
 
+export interface SpatialCardDimensions {
+  width: number;
+  height: number;
+  /** True for windowless editorial deliverable cards that render without a browser titlebar slot. */
+  windowless?: boolean;
+  /** True ONLY for media/image cards whose natural aspect ratio should adapt cleanly inside the standard window frame. */
+  aspectAdaptive?: boolean;
+}
+
 export interface SpatialCanvasLayout {
   cols: number;
   rows: number;
@@ -138,7 +149,7 @@ export interface SpatialCanvasLayout {
   fitCamera: SpatialCanvasCamera;
   cards: SpatialWindowPlacement[];
   workArea: SpatialWorkArea;
-  layoutStyle?: 'grid' | 'spotlight';
+  layoutStyle?: 'grid' | 'spotlight' | 'strip';
 }
 
 function clampNum(value: number, min: number, max: number): number {
@@ -187,28 +198,206 @@ export function computeSpatialWorkArea(
 }
 
 /**
- * Computes aspect-optimal `1280×800` native-desktop window placements and the exact `Fit All`
- * camera transform `(scale, translateX, translateY)` inside the unobstructed stage work area.
+ * Computes aspect-optimal window/card placements and the exact `Fit All` camera transform
+ * `(scale, translateX, translateY)` inside the unobstructed stage work area.
+ * Supports optional intrinsic per-card dimensions (e.g. compact 480×600 Apple Weather cards
+ * alongside standard 1280×800 browser tabs) while preserving uniform 1280×800 defaults when omitted.
  */
+export interface SpatialLayoutOptions {
+  /** When set (e.g. 44px on Unified Spatial Stage), locks window card header height so cards remain true rigid bodies across Strip <-> Overview zoom. */
+  fixedHeaderHeight?: number;
+  /** Optional per-card dimensions for reference tabs in Output Spotlight mode. */
+  cardDimensions?: ReadonlyMap<string, SpatialCardDimensions> | null;
+}
+
 export function computeSpatialCanvasLayout(
   tabIds: readonly string[],
   stageSize: { width: number; height: number },
   safeInsets?: Partial<SpatialSafeInsets> | null,
+  cardDimensions?: ReadonlyMap<string, SpatialCardDimensions> | null,
+  options?: SpatialLayoutOptions | null,
 ): SpatialCanvasLayout {
   const workArea = computeSpatialWorkArea(stageSize, safeInsets);
   const count = tabIds.length;
+  const fixedHeaderH =
+    typeof options?.fixedHeaderHeight === 'number' &&
+    Number.isFinite(options.fixedHeaderHeight) &&
+    options.fixedHeaderHeight >= 0
+      ? Math.round(options.fixedHeaderHeight)
+      : null;
 
   if (count === 0) {
+    const emptyHdr = fixedHeaderH ?? SPATIAL_WINDOW_BASE_HEADER_HEIGHT;
     return {
       cols: 1,
       rows: 1,
       worldWidth: SPATIAL_WINDOW_BODY_WIDTH,
-      worldHeight: SPATIAL_WINDOW_BODY_HEIGHT + SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
-      headerWorldHeight: SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
+      worldHeight: SPATIAL_WINDOW_BODY_HEIGHT + emptyHdr,
+      headerWorldHeight: emptyHdr,
       headerCounterScale: 1,
       fitCamera: { scale: 1, translateX: workArea.left, translateY: workArea.top },
       cards: [],
       workArea,
+    };
+  }
+
+  const hasCustomDims =
+    fixedHeaderH !== null ||
+    (Boolean(cardDimensions && cardDimensions.size > 0) &&
+      tabIds.some((id) => cardDimensions!.has(id)));
+
+  if (hasCustomDims) {
+    const itemSpecs = tabIds.map((id) => {
+      const custom = cardDimensions?.get(id);
+      if (custom) {
+        return {
+          tabId: id,
+          bodyWidth: clampNum(Math.round(custom.width), 300, 1440),
+          bodyHeight: clampNum(Math.round(custom.height), 260, 1080),
+          windowless: Boolean(custom.windowless),
+        };
+      }
+      return {
+        tabId: id,
+        bodyWidth: SPATIAL_WINDOW_BODY_WIDTH,
+        bodyHeight: SPATIAL_WINDOW_BODY_HEIGHT,
+        windowless: false,
+      };
+    });
+
+    const availW = Math.max(120, workArea.width - SPATIAL_CANVAS_PADDING * 2);
+    const availH = Math.max(100, workArea.height - SPATIAL_CANVAS_PADDING * 2);
+    const maxCols = Math.min(count, 10);
+
+    const measureGrid = (cols: number, hdrWorld: number) => {
+      const rows = Math.ceil(count / cols);
+      const rowWidths: number[] = [];
+      const rowHeights: number[] = [];
+      for (let r = 0; r < rows; r += 1) {
+        const start = r * cols;
+        const end = Math.min(count, start + cols);
+        let rw = 0;
+        let rh = 0;
+        for (let i = start; i < end; i += 1) {
+          const spec = itemSpecs[i]!;
+          if (i > start) rw += SPATIAL_CANVAS_WORLD_GAP;
+          rw += spec.bodyWidth;
+          const cardH = spec.bodyHeight + (spec.windowless ? 0 : hdrWorld);
+          if (cardH > rh) rh = cardH;
+        }
+        rowWidths.push(rw);
+        rowHeights.push(rh);
+      }
+      const worldW = Math.max(1, ...rowWidths);
+      const worldH =
+        rowHeights.reduce((sum, h) => sum + h, 0) +
+        Math.max(0, rows - 1) * SPATIAL_CANVAS_WORLD_GAP;
+      return { rows, rowWidths, rowHeights, worldW, worldH };
+    };
+
+    let bestCols = 1;
+    let bestScore = -1;
+    for (let cols = 1; cols <= maxCols; cols += 1) {
+      if (fixedHeaderH !== null) {
+        const exact = measureGrid(cols, fixedHeaderH);
+        const candidateScale = Math.min(1, availW / exact.worldW, availH / exact.worldH);
+        const balanceBonus = exact.rows > 1 && cols >= exact.rows ? 1.015 : 1;
+        if (candidateScale * balanceBonus > bestScore) {
+          bestScore = candidateScale * balanceBonus;
+          bestCols = cols;
+        }
+      } else {
+        const rough = measureGrid(cols, SPATIAL_WINDOW_BASE_HEADER_HEIGHT * 2);
+        const s0 = Math.min(1, availW / rough.worldW, availH / rough.worldH);
+        const hScale = clampNum(s0, 0.26, 1);
+        const hdrWorld = Math.round(SPATIAL_WINDOW_BASE_HEADER_HEIGHT / hScale);
+        const exact = measureGrid(cols, hdrWorld);
+        const candidateScale = Math.min(1, availW / exact.worldW, availH / exact.worldH);
+        const balanceBonus = exact.rows > 1 && cols >= exact.rows ? 1.015 : 1;
+        if (candidateScale * balanceBonus > bestScore) {
+          bestScore = candidateScale * balanceBonus;
+          bestCols = cols;
+        }
+      }
+    }
+
+    const cols = bestCols;
+    let headerCounterScale = 1;
+    let headerWorldHeight = fixedHeaderH ?? SPATIAL_WINDOW_BASE_HEADER_HEIGHT;
+    let measured = measureGrid(cols, headerWorldHeight);
+    let fitScale = clampNum(
+      Math.min(1, availW / measured.worldW, availH / measured.worldH),
+      SPATIAL_MIN_ZOOM,
+      1,
+    );
+    if (fixedHeaderH === null) {
+      for (let pass = 0; pass < 2; pass += 1) {
+        headerCounterScale = clampNum(fitScale, 0.26, 1);
+        headerWorldHeight = Math.round(SPATIAL_WINDOW_BASE_HEADER_HEIGHT / headerCounterScale);
+        measured = measureGrid(cols, headerWorldHeight);
+        fitScale = clampNum(
+          Math.min(1, availW / measured.worldW, availH / measured.worldH),
+          SPATIAL_MIN_ZOOM,
+          1,
+        );
+      }
+    } else {
+      headerCounterScale = clampNum(fitScale, 0.26, 1);
+    }
+
+    const cards: SpatialWindowPlacement[] = [];
+    let cursorY = 0;
+    for (let r = 0; r < measured.rows; r += 1) {
+      const start = r * cols;
+      const end = Math.min(count, start + cols);
+      const rowW = measured.rowWidths[r]!;
+      const rowH = measured.rowHeights[r]!;
+      let cursorX = Math.round((measured.worldW - rowW) / 2);
+
+      for (let i = start; i < end; i += 1) {
+        const spec = itemSpecs[i]!;
+        const cardHeaderH = spec.windowless ? 0 : headerWorldHeight;
+        const cardTotalH = spec.bodyHeight + cardHeaderH;
+        const cardY = cursorY + Math.round((rowH - cardTotalH) / 2);
+        cards.push({
+          tabId: spec.tabId,
+          index: i,
+          row: r,
+          col: i - start,
+          x: cursorX,
+          y: cardY,
+          width: spec.bodyWidth,
+          height: cardTotalH,
+          headerHeight: cardHeaderH,
+          bodyY: cardY + cardHeaderH,
+          bodyWidth: spec.bodyWidth,
+          bodyHeight: spec.bodyHeight,
+        });
+        cursorX += spec.bodyWidth + SPATIAL_CANVAS_WORLD_GAP;
+      }
+      cursorY += rowH + SPATIAL_CANVAS_WORLD_GAP;
+    }
+
+    const scaledW = measured.worldW * fitScale;
+    const scaledH = measured.worldH * fitScale;
+    const translateX = Math.round((workArea.left + (workArea.width - scaledW) / 2) * 10) / 10;
+    const translateY = Math.round((workArea.top + (workArea.height - scaledH) / 2) * 10) / 10;
+
+    return {
+      cols,
+      rows: measured.rows,
+      worldWidth: measured.worldW,
+      worldHeight: measured.worldH,
+      headerWorldHeight,
+      headerCounterScale: Number(headerCounterScale.toFixed(4)),
+      fitCamera: {
+        scale: Number(fitScale.toFixed(4)),
+        translateX,
+        translateY,
+      },
+      cards,
+      workArea,
+      layoutStyle: 'grid',
     };
   }
 
@@ -341,35 +530,55 @@ export function computeSpotlightCanvasLayout(
   deliverableCardId: string,
   stageSize: { width: number; height: number },
   safeInsets?: Partial<SpatialSafeInsets> | null,
+  heroDimensions?: SpatialCardDimensions | null,
+  options?: SpatialLayoutOptions | null,
 ): SpatialCanvasLayout {
   const workArea = computeSpatialWorkArea(stageSize, safeInsets);
   const availW = Math.max(180, workArea.width - SPATIAL_CANVAS_PADDING * 2);
   const availH = Math.max(140, workArea.height - SPATIAL_CANVAS_PADDING * 2);
+  const fixedHeaderH =
+    typeof options?.fixedHeaderHeight === 'number' &&
+    Number.isFinite(options.fixedHeaderHeight) &&
+    options.fixedHeaderHeight >= 0
+      ? Math.round(options.fixedHeaderHeight)
+      : null;
+
+  const heroBodyW = heroDimensions
+    ? clampNum(Math.round(heroDimensions.width), 320, 1440)
+    : SPATIAL_WINDOW_BODY_WIDTH;
+  const heroBodyH = heroDimensions
+    ? clampNum(Math.round(heroDimensions.height), 260, 1080)
+    : SPATIAL_WINDOW_BODY_HEIGHT;
+  const heroWindowless = Boolean(heroDimensions?.windowless);
 
   const refCount = sourceTabIds.length;
-  const heroHeaderHeight = SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 8;
-  const heroTotalH = SPATIAL_WINDOW_BODY_HEIGHT + heroHeaderHeight;
+  const heroHeaderHeight = heroWindowless
+    ? 0
+    : (fixedHeaderH ?? SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 8);
+  const heroTotalH = heroBodyH + heroHeaderHeight;
 
   if (refCount === 0) {
     const fitScale = clampNum(
-      Math.min(1, availW / SPATIAL_WINDOW_BODY_WIDTH, availH / heroTotalH),
+      Math.min(1, availW / heroBodyW, availH / heroTotalH),
       SPATIAL_MIN_ZOOM,
       1,
     );
     const headerCounterScale = clampNum(fitScale, 0.4, 1);
-    const hdrWorld = Math.round((SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 6) / headerCounterScale);
-    const totalH = SPATIAL_WINDOW_BODY_HEIGHT + hdrWorld;
+    const hdrWorld = heroWindowless
+      ? 0
+      : (fixedHeaderH ?? Math.round((SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 6) / headerCounterScale));
+    const totalH = heroBodyH + hdrWorld;
     const finalScale = clampNum(
-      Math.min(1, availW / SPATIAL_WINDOW_BODY_WIDTH, availH / totalH),
+      Math.min(1, availW / heroBodyW, availH / totalH),
       SPATIAL_MIN_ZOOM,
       1,
     );
-    const scaledW = SPATIAL_WINDOW_BODY_WIDTH * finalScale;
+    const scaledW = heroBodyW * finalScale;
     const scaledH = totalH * finalScale;
     return {
       cols: 1,
       rows: 1,
-      worldWidth: SPATIAL_WINDOW_BODY_WIDTH,
+      worldWidth: heroBodyW,
       worldHeight: totalH,
       headerWorldHeight: hdrWorld,
       headerCounterScale: Number(headerCounterScale.toFixed(4)),
@@ -386,12 +595,12 @@ export function computeSpotlightCanvasLayout(
           col: 0,
           x: 0,
           y: 0,
-          width: SPATIAL_WINDOW_BODY_WIDTH,
+          width: heroBodyW,
           height: totalH,
           headerHeight: hdrWorld,
           bodyY: hdrWorld,
-          bodyWidth: SPATIAL_WINDOW_BODY_WIDTH,
-          bodyHeight: SPATIAL_WINDOW_BODY_HEIGHT,
+          bodyWidth: heroBodyW,
+          bodyHeight: heroBodyH,
           cardScale: 1,
           spotlightRole: 'hero',
         },
@@ -401,6 +610,14 @@ export function computeSpotlightCanvasLayout(
     };
   }
 
+  const refSampleDim = sourceTabIds[0] ? options?.cardDimensions?.get(sourceTabIds[0]) : undefined;
+  const refBodyW = refSampleDim
+    ? clampNum(Math.round(refSampleDim.width), 300, 1440)
+    : SPATIAL_WINDOW_BODY_WIDTH;
+  const refBodyH = refSampleDim
+    ? clampNum(Math.round(refSampleDim.height), 260, 1080)
+    : SPATIAL_WINDOW_BODY_HEIGHT;
+
   const railCols = refCount <= 4 ? 1 : 2;
   const railRows = Math.ceil(refCount / railCols);
   const heroGap = 44;
@@ -408,39 +625,41 @@ export function computeSpotlightCanvasLayout(
 
   // Estimate hero fit scale first so header counter-scaling stays crisp
   const roughRefScale = clampNum(
-    (heroTotalH - (railRows - 1) * railGap) / (railRows * (SPATIAL_WINDOW_BODY_HEIGHT + 84)),
+    (heroTotalH - (railRows - 1) * railGap) / (railRows * (refBodyH + (fixedHeaderH ?? 84))),
     0.22,
     0.44,
   );
   const roughRailW =
-    railCols * (SPATIAL_WINDOW_BODY_WIDTH * roughRefScale) + (railCols - 1) * railGap;
-  const roughWorldW = SPATIAL_WINDOW_BODY_WIDTH + heroGap + roughRailW;
+    railCols * (refBodyW * roughRefScale) + (railCols - 1) * railGap;
+  const roughWorldW = heroBodyW + heroGap + roughRailW;
   const roughScale = clampNum(
     Math.min(1, availW / roughWorldW, availH / heroTotalH),
     SPATIAL_MIN_ZOOM,
     1,
   );
   const headerCounterScale = clampNum(roughScale, 0.34, 1);
-  const headerWorldHeight = Math.round(
-    (SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 4) / headerCounterScale,
-  );
-  const cardWorldTotalH = SPATIAL_WINDOW_BODY_HEIGHT + headerWorldHeight;
+  const headerWorldHeight =
+    fixedHeaderH ?? Math.round((SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 4) / headerCounterScale);
+  const heroWorldHeaderH = heroWindowless ? 0 : headerWorldHeight;
+  const heroWorldTotalH = heroBodyH + heroWorldHeaderH;
+  const refCardWorldTotalH = refBodyH + headerWorldHeight;
 
   const refScale = Number(
     clampNum(
-      (cardWorldTotalH - (railRows - 1) * railGap) / (railRows * cardWorldTotalH),
+      (heroWorldTotalH - (railRows - 1) * railGap) / (railRows * refCardWorldTotalH),
       0.22,
       0.42,
     ).toFixed(4),
   );
-  const refVisualW = Math.round(SPATIAL_WINDOW_BODY_WIDTH * refScale);
-  const refVisualH = Math.round(cardWorldTotalH * refScale);
+  const refVisualW = Math.round(refBodyW * refScale);
+  const refVisualH = Math.round(refCardWorldTotalH * refScale);
   const railWidth = railCols * refVisualW + (railCols - 1) * railGap;
   const railStackH = railRows * refVisualH + (railRows - 1) * railGap;
-  const railStartY = Math.max(0, Math.round((cardWorldTotalH - railStackH) / 2));
+  const worldHeight = Math.max(heroWorldTotalH, railStackH);
+  const heroStartY = Math.max(0, Math.round((worldHeight - heroWorldTotalH) / 2));
+  const railStartY = Math.max(0, Math.round((worldHeight - railStackH) / 2));
 
-  const worldWidth = SPATIAL_WINDOW_BODY_WIDTH + heroGap + railWidth;
-  const worldHeight = Math.max(cardWorldTotalH, railStackH);
+  const worldWidth = heroBodyW + heroGap + railWidth;
   const fitScale = clampNum(
     Math.min(1, availW / worldWidth, availH / worldHeight),
     SPATIAL_MIN_ZOOM,
@@ -448,7 +667,7 @@ export function computeSpotlightCanvasLayout(
   );
 
   const cards: SpatialWindowPlacement[] = [];
-  const railStartX = SPATIAL_WINDOW_BODY_WIDTH + heroGap;
+  const railStartX = heroBodyW + heroGap;
 
   // Place receded reference source webpages neatly in the right rail
   for (let idx = 0; idx < refCount; idx += 1) {
@@ -463,12 +682,12 @@ export function computeSpotlightCanvasLayout(
       col: col + 1,
       x,
       y,
-      width: SPATIAL_WINDOW_BODY_WIDTH,
-      height: cardWorldTotalH,
+      width: refBodyW,
+      height: refCardWorldTotalH,
       headerHeight: headerWorldHeight,
       bodyY: y + Math.round(headerWorldHeight * refScale),
-      bodyWidth: SPATIAL_WINDOW_BODY_WIDTH,
-      bodyHeight: SPATIAL_WINDOW_BODY_HEIGHT,
+      bodyWidth: refBodyW,
+      bodyHeight: refBodyH,
       cardScale: refScale,
       spotlightRole: 'reference',
     });
@@ -481,13 +700,13 @@ export function computeSpotlightCanvasLayout(
     row: 0,
     col: 0,
     x: 0,
-    y: 0,
-    width: SPATIAL_WINDOW_BODY_WIDTH,
-    height: cardWorldTotalH,
-    headerHeight: headerWorldHeight,
-    bodyY: headerWorldHeight,
-    bodyWidth: SPATIAL_WINDOW_BODY_WIDTH,
-    bodyHeight: SPATIAL_WINDOW_BODY_HEIGHT,
+    y: heroStartY,
+    width: heroBodyW,
+    height: heroWorldTotalH,
+    headerHeight: heroWorldHeaderH,
+    bodyY: heroStartY + heroWorldHeaderH,
+    bodyWidth: heroBodyW,
+    bodyHeight: heroBodyH,
     cardScale: 1,
     spotlightRole: 'hero',
   });
@@ -512,6 +731,156 @@ export function computeSpotlightCanvasLayout(
     cards,
     workArea,
     layoutStyle: 'spotlight',
+  };
+}
+
+export interface NiriStripLayoutOptions {
+  safeInsets?: Partial<SpatialSafeInsets> | null;
+  cardDimensions?: ReadonlyMap<string, SpatialCardDimensions> | null;
+  /** Widens the focused card while preserving subtle neighbor edge peek when 2+ cards exist. */
+  expandedWide?: boolean;
+}
+
+/**
+ * Computes a Niri / PaperWM-style `1:1` (`scale = 1`) horizontal scrollable strip layout:
+ * - Centers the focused card at crisp `1:1` native resolution inside `workArea`
+ * - Leaves `~64px–116px` of adjacent left/right neighbor cards visibly peeking into the viewport margins
+ *   so spatial continuity and click-to-glide navigation need zero abstract counter pills (`[⊞ 2]`)
+ * - Shares the exact `(0..worldWidth, 0..worldHeight)` world coordinate space with `computeSpatialCanvasLayout`
+ *   so zooming between the 1D `1:1` Niri Strip and 2D `Fit-All` Panorama Overview animates seamlessly.
+ */
+export function computeNiriStripLayout(
+  cardIds: readonly string[],
+  focusedCardId: string | null | undefined,
+  stageSize: { width: number; height: number },
+  options?: NiriStripLayoutOptions | null,
+): SpatialCanvasLayout {
+  const workArea = computeSpatialWorkArea(stageSize, options?.safeInsets);
+  const count = cardIds.length;
+
+  if (count === 0) {
+    return {
+      cols: 1,
+      rows: 1,
+      worldWidth: SPATIAL_WINDOW_BODY_WIDTH,
+      worldHeight: SPATIAL_WINDOW_BODY_HEIGHT + SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+      headerWorldHeight: SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+      headerCounterScale: 1,
+      fitCamera: { scale: 1, translateX: workArea.left, translateY: workArea.top },
+      cards: [],
+      workArea,
+      layoutStyle: 'strip',
+    };
+  }
+
+  const cardDimensions = options?.cardDimensions ?? null;
+  const expandedWide = Boolean(options?.expandedWide);
+  const availW = Math.max(240, workArea.width - 28);
+  const availH = Math.max(220, workArea.height - 20);
+
+  const standardWinW = Math.min(
+    availW,
+    Math.max(320, workArea.width - 176),
+    Math.round(workArea.width * 0.82),
+    1160,
+  );
+  const expandedFocusedWinW =
+    count === 1
+      ? Math.min(availW, Math.max(320, workArea.width - 28))
+      : Math.min(availW, Math.max(340, workArea.width - 96));
+
+  const standardWinTotalH = expandedWide
+    ? availH
+    : Math.min(availH, Math.max(380, Math.round(availH * 0.94)), 840);
+
+  const resolvedFocusedId =
+    focusedCardId && cardIds.includes(focusedCardId)
+      ? focusedCardId
+      : cardIds[cardIds.length - 1]!;
+
+  const specs = cardIds.map((id) => {
+    const custom = cardDimensions?.get(id);
+    const isFocused = id === resolvedFocusedId;
+    const headerHeight = custom?.windowless ? 0 : SPATIAL_NIRI_STRIP_HEADER_HEIGHT;
+
+    // Only pure image / media cards with mismatched natural aspect ratios adapt their box;
+    // all standard windows (Chromium, Wayland, HTML reports, dashboards, Task Windows) share
+    // the exact same unified window dimensions so switching/tiling feels calm and consistent.
+    if (custom?.aspectAdaptive && custom.width > 0 && custom.height > 0) {
+      const maxBoxW = expandedWide && isFocused ? expandedFocusedWinW : standardWinW;
+      const maxBoxH = Math.max(200, standardWinTotalH - headerHeight);
+      const scaleFit = Math.min(maxBoxW / custom.width, maxBoxH / custom.height);
+      const bodyWidth = clampNum(Math.round(custom.width * scaleFit), 320, maxBoxW);
+      const bodyHeight = clampNum(Math.round(custom.height * scaleFit), 220, maxBoxH);
+      return {
+        tabId: id,
+        width: bodyWidth,
+        totalHeight: headerHeight + bodyHeight,
+        headerHeight,
+        bodyHeight,
+      };
+    }
+
+    const width = expandedWide && isFocused ? expandedFocusedWinW : standardWinW;
+    const totalHeight = standardWinTotalH;
+    const bodyHeight = Math.max(160, totalHeight - headerHeight);
+    return {
+      tabId: id,
+      width,
+      totalHeight: headerHeight + bodyHeight,
+      headerHeight,
+      bodyHeight,
+    };
+  });
+
+  const rowHeight = Math.max(1, ...specs.map((s) => s.totalHeight));
+  const cards: SpatialWindowPlacement[] = [];
+  let cursorX = 0;
+
+  for (let idx = 0; idx < count; idx += 1) {
+    const spec = specs[idx]!;
+    const y = Math.round((rowHeight - spec.totalHeight) / 2);
+    cards.push({
+      tabId: spec.tabId,
+      index: idx,
+      row: 0,
+      col: idx,
+      x: cursorX,
+      y,
+      width: spec.width,
+      height: spec.totalHeight,
+      headerHeight: spec.headerHeight,
+      bodyY: y + spec.headerHeight,
+      bodyWidth: spec.width,
+      bodyHeight: spec.bodyHeight,
+    });
+    cursorX += spec.width + (idx < count - 1 ? SPATIAL_NIRI_STRIP_GAP : 0);
+  }
+
+  const worldWidth = Math.max(1, cursorX);
+  const worldHeight = rowHeight;
+  const focusedPlacement =
+    cards.find((c) => c.tabId === resolvedFocusedId) ?? cards[cards.length - 1]!;
+  const translateX =
+    Math.round(workArea.left + (workArea.width - focusedPlacement.width) / 2) -
+    focusedPlacement.x;
+  const translateY = Math.round(workArea.top + (workArea.height - worldHeight) / 2);
+
+  return {
+    cols: count,
+    rows: 1,
+    worldWidth,
+    worldHeight,
+    headerWorldHeight: SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+    headerCounterScale: 1,
+    fitCamera: {
+      scale: 1,
+      translateX,
+      translateY,
+    },
+    cards,
+    workArea,
+    layoutStyle: 'strip',
   };
 }
 

@@ -1,4 +1,4 @@
-.button { position: relative; display: inline-flex; min-height: 32px; align-items: center; justify-content: center; gap: 6px; border: 1px solid transparent; border-radius: var(--radius-sm, 8px); padding: 0 14px; font: inherit; font-size: var(--text-control, 13px); font-weight: 500; line-height: 1.2; white-space: nowrap; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), border-color var(--duration-fast) var(--ease-standard), opacity var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard); }
+.button { position: relative; display: inline-flex; min-height: 32px; align-items: center; justify-content: center; gap: 6px; border: 1px solid transparent; border-radius: var(--radius-sm, 8px); padding: 0 14px; font: inherit; font-size: var(--text-control, 13px); font-weight: 520; line-height: 1.2; white-space: nowrap; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), border-color var(--duration-fast) var(--ease-standard), opacity var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard); }
 .button:disabled { cursor: not-allowed; opacity: .52; }
 .button[aria-busy="true"] { cursor: progress; }
 /* Anchors of floating layers never scale: Radix opens on pointerdown and would measure a shrunken trigger. */
@@ -10,22 +10,23 @@
 .labelContent { display: inline-flex; flex: none; align-items: center; }
 .labelPhase { display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
 .labelPhase svg { flex: none; }
-.primary { color: var(--hi0-accent-on, var(--accent-foreground, #FFFFFF)); background: var(--hi0-accent, var(--accent)); border-color: var(--hi0-accent, var(--accent)); }
-.secondary { color: var(--hi0-ink, var(--foreground)); background: var(--hi0-control, var(--surface)); border-color: var(--hi0-border, var(--border)); }
+.primary { color: var(--hi0-accent-on, var(--accent-foreground, #FFFFFF)); background: var(--hi0-accent, var(--accent)); border-color: var(--hi0-accent, var(--accent)); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16), 0 1px 2px rgb(0 0 0 / 0.08); }
+.secondary { color: var(--hi0-ink, var(--foreground)); background: var(--hi0-control, var(--surface)); border-color: var(--hi0-border, var(--border)); box-shadow: inset 0 1px 0 var(--hi0-rim, rgb(255 255 255 / 0.12)); }
 .ghost { color: var(--hi0-ink-secondary, var(--text-secondary)); background: transparent; border-color: transparent; }
-.danger { color: var(--hi0-danger, var(--danger)); background: var(--hi0-control, var(--surface)); border-color: var(--hi0-border, var(--border)); }
-/* A disabled outlined button keeps its shape and fades only its label, so it still reads as a button that is off, not as plain text. */
-.primary:disabled { opacity: 1; color: var(--text-muted); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); }
-.secondary:disabled, .danger:disabled { opacity: 1; color: var(--text-muted); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); }
-.danger:disabled { color: color-mix(in oklab, var(--danger) 55%, var(--surface-muted)); }
-.ghost:disabled { opacity: 1; color: var(--text-muted); }
+.danger { color: var(--hi0-danger, var(--danger)); background: var(--hi0-control, var(--surface)); border-color: color-mix(in oklab, var(--hi0-danger, var(--danger)) 28%, var(--hi0-border, var(--border))); }
+/* A disabled outlined button keeps its shape and legible ink, so it still reads cleanly in both Light and Dark themes. */
+.primary:disabled { opacity: 1; color: color-mix(in oklab, var(--hi0-ink, var(--foreground)) 46%, transparent); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); box-shadow: none; }
+.secondary:disabled, .danger:disabled { opacity: 1; color: color-mix(in oklab, var(--hi0-ink, var(--foreground)) 46%, transparent); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); box-shadow: none; }
+.danger:disabled { color: color-mix(in oklab, var(--hi0-danger, var(--danger)) 54%, var(--hi0-ink-tertiary, var(--text-muted))); }
+.ghost:disabled { opacity: 1; color: color-mix(in oklab, var(--hi0-ink, var(--foreground)) 38%, transparent); }
 @media (hover: hover) and (pointer: fine) {
   .primary:hover:not(:disabled) { background: var(--hi0-accent-hover, var(--accent-strong)); border-color: var(--hi0-accent-hover, var(--accent-strong)); }
   .secondary:hover:not(:disabled) { background: var(--hi0-control-hover, var(--surface-muted)); border-color: var(--hi0-border-strong, var(--border-strong)); }
   .ghost:hover:not(:disabled) { color: var(--hi0-ink-strong, var(--foreground)); background: var(--hi0-control-hover, var(--surface-muted)); }
   .danger:hover:not(:disabled) { border-color: var(--hi0-danger, var(--danger)); background: var(--hi0-danger-soft, var(--surface-muted)); }
 }
-/* Color feedback on press, so touch and menu triggers (which never scale) still answer the finger. */
+/* Color + micro-press feedback on active (floating triggers keep transform: none above). */
+.button:active:not(:disabled) { transform: scale(0.985); }
 .primary:active:not(:disabled) { filter: brightness(0.95); }
 .secondary:active:not(:disabled), .ghost:active:not(:disabled) { color: var(--hi0-ink-strong, var(--foreground)); background: var(--hi0-control-active, var(--surface-muted)); }
 .danger:active:not(:disabled) { border-color: var(--hi0-danger, var(--danger)); background: var(--hi0-danger-soft, var(--surface-muted)); }
@@ -36,4 +37,4 @@
 .spinner { border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
 .loadingLabel { opacity: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .button { transition: none; } .labelSlot { transition: opacity var(--duration-instant) linear; } .spinner { animation-duration: .01ms; animation-iteration-count: 1; } }
+@media (prefers-reduced-motion: reduce) { .button { transition: none; } .button:active:not(:disabled) { transform: none; } .labelSlot { transition: opacity var(--duration-instant) linear; } .spinner { animation-duration: .01ms; animation-iteration-count: 1; } }

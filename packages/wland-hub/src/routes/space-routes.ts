@@ -851,7 +851,7 @@ export function createSpaceRouteHandler(deps: {
           const cspHeader = wantDownload
             ? undefined
             : isInteractiveHtml
-              ? 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox'
+              ? "default-src 'none'; sandbox allow-scripts"
               : isStaticMarkup
                 ? "default-src 'none'; sandbox"
                 : isPdf
@@ -869,6 +869,7 @@ export function createSpaceRouteHandler(deps: {
             {
               'Content-Type': contentType,
               'X-Content-Type-Options': 'nosniff',
+              'Referrer-Policy': 'no-referrer',
               ...(wantDownload
                 ? {
                     'Content-Disposition': `attachment; filename="${asciiDownloadName}"; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`,

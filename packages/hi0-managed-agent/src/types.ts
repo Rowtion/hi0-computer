@@ -75,6 +75,8 @@ export interface ManagedOAuthCredentials {
   expiresAt?: number;
 }
 
+export type ManagedModelRoutingMode = 'official_google' | 'direct';
+
 export interface ManagedResolvedProviderConfig {
   providerId: ManagedProviderId;
   protocol?: ManagedRelayProtocol;
@@ -82,6 +84,7 @@ export interface ManagedResolvedProviderConfig {
   model: string;
   baseUrl: string;
   effortMode: ManagedEffortMode;
+  routingMode?: ManagedModelRoutingMode;
   apiKey?: string;
   oauth?: ManagedOAuthCredentials | null;
   discoveredModels?: string[];
@@ -123,6 +126,15 @@ export type ManagedSessionEventPayload =
       model: string;
       effort?: string;
       fast?: boolean;
+      routingSource?: 'decisions_api' | 'heuristic_fallback' | 'direct';
+      routingReason?:
+        | 'fast_default'
+        | 'frontier_complexity'
+        | 'uncertainty_escalation'
+        | 'session_continuation'
+        | 'explicit_deep_audit'
+        | 'user_correction_escalation'
+        | 'tool_error_escalation';
     }
   | {
       type: 'text.delta';

@@ -21,6 +21,7 @@ export interface LaunchCompatibilityIssue {
 
 export interface HubStatusPayload {
   ok?: boolean;
+  spaceInitialized?: boolean;
   control?: {
     state: ControlState;
     epoch: number;
@@ -353,9 +354,10 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
     : rawIssue;
 
   const nextNeedsOnboardingReset = Boolean(
-    !nextWaylandReady &&
-      data.bootstrap?.phase === 'idle' &&
-      data.bootstrap?.imagePresent === false,
+    data.spaceInitialized === false ||
+      (!nextWaylandReady &&
+        data.bootstrap?.phase === 'idle' &&
+        data.bootstrap?.imagePresent === false),
   );
 
   const rawLaunchIssues = Array.isArray(vm?.recentLaunchIssues)

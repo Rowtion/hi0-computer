@@ -228,6 +228,7 @@ export class ManagedSessionStore {
   private readonly emitter = new EventEmitter();
   private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
   private txCounter = 0;
+  private fts5Enabled = false;
   private closed = false;
 
   constructor(options: ManagedSessionStoreOptions = {}) {
@@ -345,16 +346,25 @@ export class ManagedSessionStore {
 
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
         ON managed_events (session_id, seq ASC);
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS managed_messages_fts USING fts5(
-        indexed_text,
-        message_seq UNINDEXED,
-        session_id UNINDEXED,
-        role UNINDEXED,
-        created_at UNINDEXED,
-        tokenize='unicode61'
-      );
     `);
+
+    // Official standalone Node 22.14 binaries compile node:sqlite without SQLITE_ENABLE_FTS5;
+    // enable FTS5 when compiled in and degrade cleanly to indexed LIKE search otherwise.
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS managed_messages_fts USING fts5(
+          indexed_text,
+          message_seq UNINDEXED,
+          session_id UNINDEXED,
+          role UNINDEXED,
+          created_at UNINDEXED,
+          tokenize='unicode61'
+        );
+      `);
+      this.fts5Enabled = true;
+    } catch {
+      this.fts5Enabled = false;
+    }
 
     // Forward-compatible column migration for existing SQLite databases on disk
     const existingCols = new Set(
@@ -401,6 +411,7 @@ export class ManagedSessionStore {
   }
 
   private backfillMessageSearchIndex(): void {
+    if (!this.fts5Enabled) return;
     const maxRow = this.db
       .prepare('SELECT COALESCE(MAX(CAST(message_seq AS INTEGER)), 0) AS max_seq FROM managed_messages_fts')
       .get() as { max_seq?: number } | undefined;
@@ -1638,7 +1649,9 @@ export class ManagedSessionStore {
   deleteSession(sessionId: string): boolean {
     return this.runInSavepoint(() => {
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
-      this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
+      if (this.fts5Enabled) {
+        this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
+      }
       const res = this.db.prepare('DELETE FROM managed_sessions WHERE id = ?').run(sessionId);
       if (this.getSetting('active_session_id') === sessionId) {
         this.setSetting('active_session_id', null);
@@ -1714,7 +1727,7 @@ export class ManagedSessionStore {
           now,
         );
 
-      if (!isSidecar) {
+      if (!isSidecar && this.fts5Enabled) {
         const indexed = tokenizeForCjkFts(safeText);
         if (indexed) {
           this.db
@@ -1804,6 +1817,19 @@ export class ManagedSessionStore {
            WHERE id = ?`,
         )
         .run(nextText, nextThought, nextToolTracesJson, nextStopReason, messageId);
+
+      if (patch.text !== undefined && !existing.is_sidecar && this.fts5Enabled) {
+        this.db.prepare('DELETE FROM managed_messages_fts WHERE message_seq = ?').run(existing.seq);
+        const indexed = tokenizeForCjkFts(nextText);
+        if (indexed) {
+          this.db
+            .prepare(
+              `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(indexed, existing.seq, existing.session_id, existing.role, existing.created_at);
+        }
+      }
 
       const preview = summarizePreview(nextText);
       if (preview) {
@@ -2038,7 +2064,7 @@ export class ManagedSessionStore {
 
     const terms = buildCjkFtsQueryTerms(rawQuery, 12);
     const runFts = (joiner: ' AND ' | ' OR '): RawRecallRow[] => {
-      if (terms.length === 0) return [];
+      if (!this.fts5Enabled || terms.length === 0) return [];
       const matchExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(joiner);
       const clauses = ['managed_messages_fts MATCH ?', 'm.is_sidecar = 0'];
       const params: Array<string | number> = [matchExpr];
@@ -2073,29 +2099,45 @@ export class ManagedSessionStore {
       rows = runFts(' OR ');
     }
     if (rows.length === 0) {
-      // Fallback for single-character CJK or punctuation/substring lookups
-      const likeTerm = `%${rawQuery.replace(/[%_\\]/g, '\\$&')}%`;
-      const clauses = ['m.is_sidecar = 0', "m.text LIKE ? ESCAPE '\\'"];
-      const params: Array<string | number> = [likeTerm];
-      if (minCreatedAt > 0) {
-        clauses.push('m.created_at >= ?');
-        params.push(minCreatedAt);
+      // Fallback for single-character CJK, punctuation/substring lookups, or SQLite builds without FTS5
+      const runLikeQuery = (matchClauses: string[], matchParams: string[]): RawRecallRow[] => {
+        const clauses = ['m.is_sidecar = 0', ...matchClauses];
+        const params: Array<string | number> = [...matchParams];
+        if (minCreatedAt > 0) {
+          clauses.push('m.created_at >= ?');
+          params.push(minCreatedAt);
+        }
+        if (excludeSid) {
+          clauses.push('m.session_id != ?');
+          params.push(excludeSid);
+        }
+        params.push(safeLimit);
+        return this.db
+          .prepare(
+            `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+             FROM managed_messages m
+             LEFT JOIN managed_sessions s ON s.id = m.session_id
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY m.seq DESC
+             LIMIT ?`,
+          )
+          .all(...params) as RawRecallRow[];
+      };
+
+      const escapeLike = (s: string) => `%${s.replace(/[%_\\]/g, '\\$&')}%`;
+      rows = runLikeQuery(["m.text LIKE ? ESCAPE '\\'"], [escapeLike(rawQuery)]);
+      if (rows.length === 0 && terms.length > 0) {
+        rows = runLikeQuery(
+          terms.map(() => "m.text LIKE ? ESCAPE '\\'"),
+          terms.map(escapeLike),
+        );
       }
-      if (excludeSid) {
-        clauses.push('m.session_id != ?');
-        params.push(excludeSid);
+      if (rows.length === 0 && terms.length > 1) {
+        rows = runLikeQuery(
+          [`(${terms.map(() => "m.text LIKE ? ESCAPE '\\'").join(' OR ')})`],
+          terms.map(escapeLike),
+        );
       }
-      params.push(safeLimit);
-      rows = this.db
-        .prepare(
-          `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
-           FROM managed_messages m
-           LEFT JOIN managed_sessions s ON s.id = m.session_id
-           WHERE ${clauses.join(' AND ')}
-           ORDER BY m.seq DESC
-           LIMIT ?`,
-        )
-        .all(...params) as RawRecallRow[];
     }
     return hydrate(rows);
   }

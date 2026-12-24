@@ -1,60 +1,64 @@
 import {
   AppWindow,
   ArrowLeft,
+  ArrowUpRight,
   Check,
   ChevronRight,
-  ExternalLink,
+  FileCode2,
+  FileText,
   FolderOutput,
+  Image as ImageIcon,
   Layers,
   LayoutGrid,
   MessageSquare,
-  PanelLeft,
   Pencil,
   Plus,
   RotateCcw,
   Search,
   Settings,
   Sliders,
+  Table2,
   Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AppIcon } from '../AppIcon';
 import { formatAppTitle, isDesktopGuiApp, type GuestAppInfo } from '../app-catalog';
-import { OutputFileIcon } from '../components/OutputFileIcon';
 import { useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
 import {
   buildOutputThumbUrl,
-  buildSnippetCacheKey,
-  canFetchTextSnippet,
   deliverableBoardKind,
-  deliverableKindMeta,
-  fetchOutputSnippetsConcurrently,
-  getCachedSnippet,
   isImageOutputItem,
   normalizeWorkspaceRel,
 } from '../lib/outputs-model';
-import { formatByteSize, parseDelimitedRows } from '../native-apps/activity-helpers';
 import type { LiveWorkspaceOutput } from '../types/activity';
-import { Badge, Button, EmptyState, Input, SegmentedControl, Tooltip } from '../ui';
+import { Button, EmptyState, Input, SegmentedControl, Tooltip } from '../ui';
 import type { ManagedSessionStatus, ManagedSessionSummary } from './types';
+import type { DesktopWidgetItem } from './useDesktopCustomization';
 import { deleteManagedSession, renameManagedSession } from './useManagedAgent';
 import './desktop-sidebar.css';
 
 export type DesktopSidebarTab = 'outputs' | 'sessions' | 'apps';
 export type DesktopSidebarView = 'home' | DesktopSidebarTab;
+export type DesktopWidgetPresetKind = 'clock-card' | 'system-stats' | 'quick-apps';
 
 export interface DesktopEdgeSidebarProps {
   visible: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Smoothly tucks the collapsed top-edge Notch when top banners or live voice subtitles own top-center. */
+  notchTucked?: boolean;
   outputs: readonly LiveWorkspaceOutput[];
   unseenOutputsCount: number;
   apps: readonly GuestAppInfo[];
   sessions: readonly ManagedSessionSummary[];
   activeSessionId: string | null;
   widgetCount: number;
+  /** Currently mounted desktop wallpaper cards so the Bento Dashboard reflects live toggle state. */
+  desktopWidgets?: readonly DesktopWidgetItem[];
+  onTogglePresetWidget?: (preset: DesktopWidgetPresetKind) => void;
+  onRequestCustomWidget?: () => void;
   hasUpdateAvailable?: boolean;
   defaultTab?: DesktopSidebarTab;
   tab?: DesktopSidebarTab;
@@ -232,7 +236,9 @@ export function formatOutputCardTitle(
   const explicit = item.title?.trim();
   if (explicit) return explicit;
   const ext = extractFileExtension(item.name);
-  const stem = (ext ? item.name.slice(0, -ext.length) : item.name).trim();
+  const stem = (ext ? item.name.slice(0, -ext.length) : item.name)
+    .replace(/^\d{4}-\d{2}-\d{2}[-_\s]+/, '')
+    .trim();
   if (!stem) return item.name;
   const spaced = stem.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!spaced) return item.name;
@@ -240,6 +246,62 @@ export function formatOutputCardTitle(
     return spaced.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
   }
   return spaced;
+}
+
+export type SidebarOutputKind = 'app' | 'doc' | 'data' | 'code' | 'image' | 'file';
+
+const SIDEBAR_CODE_EXT_RE = /^\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|sh|zsh|bash|css|scss|sql|yaml|yml|toml|c|cpp|h|java|swift)$/i;
+
+export function resolveSidebarOutputKind(item: LiveWorkspaceOutput): SidebarOutputKind {
+  if (isImageOutputItem(item)) return 'image';
+  const boardKind = deliverableBoardKind(item.name);
+  if (boardKind === 'web') return 'app';
+  if (boardKind === 'data') return 'data';
+  if (SIDEBAR_CODE_EXT_RE.test(extractFileExtension(item.name))) return 'code';
+  if (boardKind === 'doc') return 'doc';
+  return 'file';
+}
+
+export interface CollapsedSidebarOutput {
+  readonly item: LiveWorkspaceOutput;
+  readonly displayTitle: string;
+  readonly kind: SidebarOutputKind;
+  readonly duplicateCount: number;
+}
+
+/**
+ * Collapses repeated runs of identically-titled deliverables (e.g. 3 saved copies of "中国象棋")
+ * into a single clean sidebar row pointing to the latest file, preserving an unobtrusive `×N` count.
+ */
+export function collapseSidebarOutputs(
+  sortedItems: readonly LiveWorkspaceOutput[],
+): CollapsedSidebarOutput[] {
+  const result: CollapsedSidebarOutput[] = [];
+  const indexByKey = new Map<string, number>();
+
+  for (const item of sortedItems) {
+    const displayTitle = formatOutputCardTitle(item);
+    const kind = resolveSidebarOutputKind(item);
+    const key = `${kind}:${displayTitle.toLowerCase()}`;
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      const prev = result[existingIdx]!;
+      result[existingIdx] = {
+        ...prev,
+        duplicateCount: prev.duplicateCount + 1,
+      };
+    } else {
+      indexByKey.set(key, result.length);
+      result.push({
+        item,
+        displayTitle,
+        kind,
+        duplicateCount: 1,
+      });
+    }
+  }
+
+  return result;
 }
 
 export function cleanMessagePreview(raw?: string | null): string {
@@ -355,16 +417,55 @@ function sessionStatusLabel(
   }
 }
 
+function sidebarOutputKindLabel(
+  kind: SidebarOutputKind,
+  tFn: (key: MessageKey) => string,
+): string {
+  switch (kind) {
+    case 'app':
+      return tFn('managed.sidebar.kindApp');
+    case 'doc':
+      return tFn('managed.sidebar.kindDoc');
+    case 'data':
+      return tFn('managed.sidebar.kindData');
+    case 'code':
+      return tFn('managed.sidebar.kindCode');
+    case 'image':
+      return tFn('managed.sidebar.kindImage');
+    default:
+      return tFn('managed.sidebar.kindFile');
+  }
+}
+
+function renderSidebarOutputGlyph(kind: SidebarOutputKind) {
+  switch (kind) {
+    case 'app':
+      return <Layers size={14.5} strokeWidth={1.9} aria-hidden="true" />;
+    case 'data':
+      return <Table2 size={14.5} strokeWidth={1.9} aria-hidden="true" />;
+    case 'code':
+      return <FileCode2 size={14.5} strokeWidth={1.9} aria-hidden="true" />;
+    case 'image':
+      return <ImageIcon size={14.5} strokeWidth={1.9} aria-hidden="true" />;
+    default:
+      return <FileText size={14.5} strokeWidth={1.9} aria-hidden="true" />;
+  }
+}
+
 export function DesktopEdgeSidebar({
   visible,
   open,
   onOpenChange,
+  notchTucked = false,
   outputs,
   unseenOutputsCount,
   apps,
   sessions,
   activeSessionId,
   widgetCount,
+  desktopWidgets = [],
+  onTogglePresetWidget,
+  onRequestCustomWidget,
   hasUpdateAvailable = false,
   defaultTab,
   tab: controlledTab,
@@ -395,6 +496,7 @@ export function DesktopEdgeSidebar({
   stashedDeliverableTitle = null,
   stashPulseSeq = 0,
   onRestoreStashedDeliverable,
+  onOpenLaunchpad,
 }: DesktopEdgeSidebarProps) {
   const { t, locale } = useI18n();
   const baseId = useId();
@@ -403,16 +505,22 @@ export function DesktopEdgeSidebar({
     () => controlledTab ?? defaultTab ?? 'home',
   );
   const currentView: DesktopSidebarView = controlledTab ?? uncontrolledView;
-  const currentTab: DesktopSidebarTab =
-    currentView === 'home' ? 'outputs' : currentView;
+  const currentTab: DesktopSidebarTab = currentView === 'home' ? 'outputs' : currentView;
 
   const [appQuery, setAppQuery] = useState(defaultAppQuery);
   const [sessionQuery, setSessionQuery] = useState(defaultSessionQuery);
-  const [snippets, setSnippets] = useState<Record<string, string>>({});
   const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [optimisticTitles, setOptimisticTitles] = useState<Record<string, string>>({});
   const [stashPulsing, setStashPulsing] = useState(false);
+  const [notchNow, setNotchNow] = useState<Date>(() => new Date());
   const lastStashPulseSeqRef = useRef(stashPulseSeq);
+
+  useEffect(() => {
+    if (!visible || typeof window === 'undefined') return;
+    setNotchNow(new Date());
+    const timer = window.setInterval(() => setNotchNow(new Date()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [visible]);
 
   useEffect(() => {
     if (stashPulseSeq <= 0 || stashPulseSeq === lastStashPulseSeqRef.current) return;
@@ -438,6 +546,60 @@ export function DesktopEdgeSidebar({
 
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const skipNextBlurCommitRef = useRef(false);
+  const notchTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const dashboardPanelRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(open);
+
+  // Move focus into Bento Dashboard on open, trap Tab inside while open, and restore focus to Top Notch on close
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (open && !wasOpenRef.current) {
+      const raf = window.requestAnimationFrame(() => {
+        const panel = dashboardPanelRef.current;
+        if (!panel) return;
+        const firstFocusable = panel.querySelector<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        (firstFocusable ?? panel).focus();
+      });
+      wasOpenRef.current = true;
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      notchTriggerRef.current?.focus();
+    }
+    return undefined;
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !visible || typeof window === 'undefined') return;
+    const onTabKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Tab') return;
+      const panel = dashboardPanelRef.current;
+      if (!panel) return;
+      const focusables = Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null);
+      if (focusables.length === 0) return;
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      if (ev.shiftKey) {
+        if (!active || !panel.contains(active) || active === first) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (!active || !panel.contains(active) || active === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onTabKeyDown, true);
+    return () => window.removeEventListener('keydown', onTabKeyDown, true);
+  }, [open, visible]);
 
   const handleSetView = useCallback(
     (next: DesktopSidebarView) => {
@@ -459,7 +621,7 @@ export function DesktopEdgeSidebar({
     [handleSetView],
   );
 
-  // Clear ephemeral inline edit/delete states (and return drill-down to 3-section home) when drawer closes
+  // Clear ephemeral inline edit/delete states (and return drill-down to home) when drawer closes
   useEffect(() => {
     if (!open) {
       setInteraction((prev) =>
@@ -490,43 +652,10 @@ export function DesktopEdgeSidebar({
     [outputs],
   );
 
-  // Lazily load concise text/CSV snippets for visible doc & data cards when Outputs section/tab is open
-  useEffect(() => {
-    if (!visible || !open || (currentView !== 'outputs' && currentView !== 'home')) return;
-    const signal = { cancelled: false };
-    const candidates = sortedFileOutputs
-      .filter((item) => canFetchTextSnippet(item.name))
-      .slice(0, 12);
-
-    const immediate: Record<string, string> = {};
-    const toFetch: LiveWorkspaceOutput[] = [];
-    for (const item of candidates) {
-      const rel = normalizeWorkspaceRel(item.path);
-      const key = buildSnippetCacheKey(rel, item.mtimeMs);
-      const cached = getCachedSnippet(rel, item.mtimeMs);
-      if (cached !== undefined) {
-        immediate[key] = cached;
-      } else {
-        toFetch.push(item);
-      }
-    }
-    if (Object.keys(immediate).length > 0) {
-      setSnippets((prev) => ({ ...prev, ...immediate }));
-    }
-    if (toFetch.length === 0) return;
-
-    void fetchOutputSnippetsConcurrently(
-      toFetch,
-      (cacheKey, _rel, text) => {
-        setSnippets((prev) => ({ ...prev, [cacheKey]: text }));
-      },
-      signal,
-      3,
-    );
-    return () => {
-      signal.cancelled = true;
-    };
-  }, [visible, open, currentView, sortedFileOutputs]);
+  const collapsedOutputs = useMemo(
+    () => collapseSidebarOutputs(sortedFileOutputs),
+    [sortedFileOutputs],
+  );
 
   const dedupedApps = useMemo(() => deduplicateSidebarApps(apps), [apps]);
 
@@ -565,13 +694,13 @@ export function DesktopEdgeSidebar({
         !ev.altKey &&
         ev.key.toLowerCase() === 'b'
       ) {
-        if (document.querySelector('[role="dialog"]')) return;
+        if (document.querySelector('[role="dialog"]:not(#hi0-bento-workspace)')) return;
         ev.preventDefault();
         onOpenChange(!open);
         return;
       }
       if (ev.key === 'Escape' && open) {
-        if (document.querySelector('[role="dialog"]')) return;
+        if (document.querySelector('[role="dialog"]:not(#hi0-bento-workspace)')) return;
         if (interaction.editingSessionId) {
           ev.preventDefault();
           skipNextBlurCommitRef.current = true;
@@ -587,6 +716,11 @@ export function DesktopEdgeSidebar({
           );
           return;
         }
+        if (!hasExplicitTabMode && currentView !== 'home') {
+          ev.preventDefault();
+          handleSetView('home');
+          return;
+        }
         ev.preventDefault();
         onOpenChange(false);
       }
@@ -594,11 +728,14 @@ export function DesktopEdgeSidebar({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    currentView,
+    handleSetView,
+    hasExplicitTabMode,
+    interaction.confirmDeleteSessionId,
+    interaction.editingSessionId,
     onOpenChange,
     open,
     visible,
-    interaction.editingSessionId,
-    interaction.confirmDeleteSessionId,
   ]);
 
   const commitInlineRename = useCallback(
@@ -610,13 +747,24 @@ export function DesktopEdgeSidebar({
       setOptimisticTitles((prev) => ({ ...prev, [sess.id]: committed }));
       const handler =
         onRenameSession ?? ((id: string, nextTitle: string) => renameManagedSession(id, nextTitle));
-      void Promise.resolve(handler(sess.id, committed)).catch(() => {
+      const clearOptimistic = () => {
         setOptimisticTitles((prev) => {
+          if (!(sess.id in prev)) return prev;
           const next = { ...prev };
           delete next[sess.id];
           return next;
         });
-      });
+      };
+      void Promise.resolve(handler(sess.id, committed))
+        .then((result) => {
+          // Clear local optimistic title once server settles (or rolls back cleanly on null/false failure)
+          if (result === null || result === false || result !== undefined) {
+            clearOptimistic();
+          }
+        })
+        .catch(() => {
+          clearOptimistic();
+        });
     },
     [onRenameSession, optimisticTitles],
   );
@@ -630,11 +778,6 @@ export function DesktopEdgeSidebar({
       });
     },
     [onDeleteSession],
-  );
-
-  const orderedHomeSessions = useMemo(
-    () => [...groupedSessions.active, ...groupedSessions.recent],
-    [groupedSessions.active, groupedSessions.recent],
   );
 
   if (!visible) {
@@ -657,42 +800,30 @@ export function DesktopEdgeSidebar({
     activeBrowserTabCount === 0 &&
     Boolean(stashedDeliverableTitle) &&
     Boolean(onRestoreStashedDeliverable);
-  const showSidebarActiveCanvasCard =
+  const showSidebarActiveCanvasStrip =
     (activeBrowserTabCount > 0 && Boolean(onResumeBrowserCanvas)) ||
     (activeWaylandWindowCount > 0 && Boolean(onSwitchToWaylandDesktop)) ||
     (Boolean(stashedDeliverableTitle) && Boolean(onRestoreStashedDeliverable));
 
-  const renderOutputCardItem = (item: LiveWorkspaceOutput, compact = false) => {
+  const renderOutputRow = (entry: CollapsedSidebarOutput) => {
+    const { item, displayTitle, kind, duplicateCount } = entry;
     const rel = normalizeWorkspaceRel(item.path);
-    const kind = deliverableBoardKind(item.name);
-    const kindMeta = deliverableKindMeta(kind, t);
-    const displayTitle = formatOutputCardTitle(item);
-    const ext = extractFileExtension(item.name).replace(/^\./, '').toUpperCase();
-    const isImg = isImageOutputItem(item) && !failedThumbs[rel];
-    const cacheKey = buildSnippetCacheKey(rel, item.mtimeMs);
-    const snippet =
-      snippets[cacheKey] ??
-      (canFetchTextSnippet(item.name) ? getCachedSnippet(rel, item.mtimeMs) : undefined);
-    const miniSheet =
-      kind === 'data' && snippet
-        ? parseDelimitedRows(
-            snippet,
-            extractFileExtension(item.name) === '.tsv' ? '\t' : ',',
-            3,
-          ).map((row) => row.slice(0, 3))
-        : null;
+    const isRealImage = kind === 'image' && !failedThumbs[rel];
+    const kindLabel = sidebarOutputKindLabel(kind, t);
     const ts = item.mtimeMs || item.createdAtMs || 0;
     const relTime = formatSidebarRelativeTime(ts, locale, t);
-    const sizeLabel = item.size > 0 ? formatByteSize(item.size) : '';
-    const statsParts = compact ? [relTime || sizeLabel].filter(Boolean) : [sizeLabel, relTime].filter(Boolean);
+    const metaParts = [
+      kindLabel,
+      relTime,
+      duplicateCount > 1 ? t('managed.sidebar.duplicateCount', { count: duplicateCount }) : '',
+    ].filter(Boolean);
 
     return (
       <li key={item.path}>
         <button
           type="button"
-          className="hi0-dsidebar__out-card"
+          className="hi0-dsidebar__out-row"
           data-output-kind={kind}
-          data-compact={compact ? 'true' : undefined}
           data-action="open-output-card"
           title={`${displayTitle} (${item.name})`}
           onClick={() => {
@@ -700,116 +831,39 @@ export function DesktopEdgeSidebar({
             onOpenOutputItem(item.path, sortedFileOutputs);
           }}
         >
-          <div className="hi0-dsidebar__out-stage">
-            {isImg ? (
+          <span className="hi0-dsidebar__out-glyph" data-kind={kind}>
+            {isRealImage ? (
               <img
-                src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 520)}
+                src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 160)}
                 alt={displayTitle}
                 loading="lazy"
                 decoding="async"
                 draggable={false}
-                className="hi0-dsidebar__out-img"
+                className="hi0-dsidebar__out-thumb"
                 onError={() => setFailedThumbs((prev) => ({ ...prev, [rel]: true }))}
               />
-            ) : kind === 'web' ? (
-              <div className="hi0-dsidebar__out-web" aria-hidden="true">
-                <div className="hi0-dsidebar__out-web-bar">
-                  <span className="hi0-dsidebar__out-web-dot" />
-                  <span className="hi0-dsidebar__out-web-dot" />
-                  <span className="hi0-dsidebar__out-web-dot" />
-                  <span className="hi0-dsidebar__out-web-file">{item.name}</span>
-                </div>
-                <div className="hi0-dsidebar__out-web-canvas">
-                  <OutputFileIcon name={item.name} size={18} />
-                  <div className="hi0-dsidebar__out-web-blocks">
-                    <span className="hi0-dsidebar__out-web-block hi0-dsidebar__out-web-block--wide" />
-                    <span className="hi0-dsidebar__out-web-block" />
-                    <span className="hi0-dsidebar__out-web-block" />
-                  </div>
-                </div>
-              </div>
-            ) : kind === 'data' ? (
-              <div className="hi0-dsidebar__out-paper" aria-hidden="true">
-                <div className="hi0-dsidebar__out-paper-head">
-                  <span className="hi0-dsidebar__out-paper-file">{item.name}</span>
-                  <span className="hi0-dsidebar__out-paper-ext">{ext || 'DATA'}</span>
-                </div>
-                <div className="hi0-dsidebar__out-grid">
-                  {(miniSheet && miniSheet.length > 0
-                    ? miniSheet
-                    : [
-                        ['', '', ''],
-                        ['', '', ''],
-                        ['', '', ''],
-                      ]
-                  ).map((row, ri) => (
-                    <div key={ri} className="hi0-dsidebar__out-grid-row">
-                      {[0, 1, 2].map((ci) => (
-                        <span key={ci} className="hi0-dsidebar__out-grid-cell">
-                          {miniSheet && miniSheet.length > 0 ? (
-                            row[ci] || '—'
-                          ) : (
-                            <span className="hi0-dsidebar__out-grid-bar" />
-                          )}
-                        </span>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              </div>
             ) : (
-              <div className="hi0-dsidebar__out-paper" aria-hidden="true">
-                <div className="hi0-dsidebar__out-paper-head">
-                  <span className="hi0-dsidebar__out-paper-file">{item.name}</span>
-                  <span className="hi0-dsidebar__out-paper-ext">{ext || 'DOC'}</span>
-                </div>
-                {snippet ? (
-                  <div className="hi0-dsidebar__out-lines">
-                    {snippet
-                      .split(/\r?\n/)
-                      .map((l) => l.replace(/^#+\s*/, '').trim())
-                      .filter(Boolean)
-                      .slice(0, compact ? 2 : 3)
-                      .map((line, li) => (
-                        <span key={li} className="hi0-dsidebar__out-line-text">
-                          {line}
-                        </span>
-                      ))}
-                  </div>
-                ) : (
-                  <div className="hi0-dsidebar__out-rules">
-                    <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--title" />
-                    <span className="hi0-dsidebar__out-rule" />
-                    <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--mid" />
-                    {!compact ? (
-                      <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--short" />
-                    ) : null}
-                  </div>
-                )}
-              </div>
+              renderSidebarOutputGlyph(kind)
             )}
-          </div>
+          </span>
 
-          <div className="hi0-dsidebar__out-body">
+          <span className="hi0-dsidebar__out-copy">
             <span className="hi0-dsidebar__out-title">{displayTitle}</span>
-            <div className="hi0-dsidebar__out-meta">
-              <span className="hi0-dsidebar__kind-pill" data-kind={kind}>
-                <OutputFileIcon name={item.name} size={11} />
-                <span>{kindMeta.label}</span>
-              </span>
-              {statsParts.length > 0 ? (
-                <span className="hi0-dsidebar__out-stats tabular-nums">
-                  {statsParts.join(' · ')}
-                </span>
-              ) : null}
-            </div>
-          </div>
+            <span className="hi0-dsidebar__out-meta tabular-nums">{metaParts.join(' · ')}</span>
+          </span>
+
+          <ArrowUpRight
+            size={13}
+            strokeWidth={1.9}
+            className="hi0-dsidebar__row-arrow"
+            aria-hidden="true"
+          />
         </button>
       </li>
     );
   };
 
-  const renderSessionCard = (sess: ManagedSessionSummary, compactRow = false) => {
+  const renderSessionRow = (sess: ManagedSessionSummary) => {
     const isSelected = sess.id === activeSessionId;
     const isEditing = interaction.editingSessionId === sess.id;
     const isConfirmingDelete = interaction.confirmDeleteSessionId === sess.id;
@@ -819,20 +873,15 @@ export function DesktopEdgeSidebar({
         : sess.title?.trim()) || t('activity.managed.untitled');
     const preview = cleanMessagePreview(sess.lastMessagePreview);
     const statusText = sessionStatusLabel(sess.status, t);
-    const relTime = formatSidebarRelativeTime(
-      sess.updatedAt || sess.createdAt,
-      locale,
-      t,
-    );
+    const relTime = formatSidebarRelativeTime(sess.updatedAt || sess.createdAt, locale, t);
     const renameInputId = `${baseId}-rename-${sess.id}`;
 
     return (
       <li key={sess.id}>
         <div
-          className="hi0-dsidebar__session-card"
+          className="hi0-dsidebar__session-row"
           data-session-id={sess.id}
           data-status={sess.status}
-          data-compact={compactRow ? 'true' : undefined}
           data-selected={isSelected || undefined}
           data-editing={isEditing || undefined}
           data-confirming-delete={isConfirmingDelete || undefined}
@@ -905,46 +954,19 @@ export function DesktopEdgeSidebar({
                     aria-hidden="true"
                   />
                   <span className="hi0-dsidebar__session-title">{resolvedTitle}</span>
-                  {compactRow ? (
-                    statusText ? (
-                      <span
-                        className="hi0-dsidebar__session-status-tag"
-                        data-status={sess.status}
-                      >
-                        {statusText}
-                      </span>
-                    ) : relTime ? (
-                      <span className="hi0-dsidebar__session-time hi0-dsidebar__session-time--inline tabular-nums">
-                        {relTime}
-                      </span>
-                    ) : null
+                  {statusText ? (
+                    <span
+                      className="hi0-dsidebar__session-status-tag"
+                      data-status={sess.status}
+                    >
+                      {statusText}
+                    </span>
+                  ) : relTime ? (
+                    <span className="hi0-dsidebar__session-time tabular-nums">{relTime}</span>
                   ) : null}
                 </span>
 
-                {!compactRow && preview ? (
-                  <span className="hi0-dsidebar__session-preview">{preview}</span>
-                ) : null}
-
-                {!compactRow ? (
-                  <span className="hi0-dsidebar__session-meta">
-                    <span className="hi0-dsidebar__session-tags">
-                      {statusText ? (
-                        <span
-                          className="hi0-dsidebar__session-status-tag"
-                          data-status={sess.status}
-                        >
-                          {statusText}
-                        </span>
-                      ) : null}
-                      {sess.model ? (
-                        <span className="hi0-dsidebar__session-model">{sess.model}</span>
-                      ) : null}
-                    </span>
-                    {relTime ? (
-                      <span className="hi0-dsidebar__session-time tabular-nums">{relTime}</span>
-                    ) : null}
-                  </span>
-                ) : null}
+                {preview ? <span className="hi0-dsidebar__session-preview">{preview}</span> : null}
               </button>
 
               <div className="hi0-dsidebar__session-actions">
@@ -1031,85 +1053,98 @@ export function DesktopEdgeSidebar({
     );
   };
 
+  const notchTimeStr = notchNow.toLocaleTimeString(locale === 'zh-Hans' ? 'zh-CN' : 'en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+
   return (
     <>
-      {/* Quiet Edge Handle when collapsed — keeps Day-0 desktop clean; pulses softly when an output stashes into Outputs */}
-      {!open ? (
-        <div className="hi0-edge-dock-cluster">
-          <Tooltip content={`${t('managed.sidebar.openAria')} (⌘B)`}>
-            <button
-              type="button"
-              className="hi0-edge-trigger"
-              data-stash-pulse={stashPulsing ? 'true' : undefined}
-              onClick={() => onOpenChange(true)}
-              aria-label={t('managed.sidebar.openAria')}
+      {/* Liquid-Cutout Waterfall Dynamic Island Notch (morphs seamlessly into expanded waterfall sheet) */}
+      <div
+        className="hi0-edge-dock-cluster hi0-top-notch-shell"
+        data-open={open ? 'true' : 'false'}
+        data-tucked={notchTucked && !open ? 'true' : undefined}
+      >
+        <button
+          ref={notchTriggerRef}
+          type="button"
+          className="hi0-edge-trigger hi0-top-notch"
+          data-open={open ? 'true' : 'false'}
+          data-stash-pulse={stashPulsing ? 'true' : undefined}
+          data-unseen={badgeCount > 0 ? 'true' : undefined}
+          aria-expanded={open}
+          aria-controls="hi0-bento-workspace"
+          aria-label={t('managed.sidebar.openAria')}
+          onClick={() => onOpenChange(!open)}
+        >
+          <span className="hi0-top-notch__dot" aria-hidden="true" />
+          <span className="hi0-top-notch__time tabular-nums">{notchTimeStr}</span>
+          {badgeCount > 0 ? (
+            <span
+              className="hi0-edge-trigger__badge hi0-top-notch__badge tabular-nums"
+              aria-hidden="true"
             >
-              <PanelLeft size={15} aria-hidden="true" />
-              {badgeCount > 0 ? (
-                <span className="hi0-edge-trigger__badge tabular-nums" aria-hidden="true">
-                  {badgeCount > 9 ? '9+' : badgeCount}
-                </span>
-              ) : null}
-            </button>
-          </Tooltip>
-
-          {showMinimizedCanvasPill ? (
-            <button
-              type="button"
-              className="hi0-edge-canvas-pill"
-              data-action="resume-minimized-canvas"
-              aria-label={t('managed.sidebar.stashedPillAria')}
-              title={
-                activeBrowserTitles.length > 0
-                  ? activeBrowserTitles.join(' · ')
-                  : t('managed.sidebar.activeCanvasTitle')
-              }
-              onClick={() => onResumeBrowserCanvas?.()}
-            >
-              <LayoutGrid size={13} strokeWidth={1.9} aria-hidden="true" />
-              <span className="hi0-edge-canvas-pill__text tabular-nums">
-                {t('managed.sidebar.activeCanvasPages', { count: activeBrowserTabCount })}
-              </span>
-            </button>
-          ) : showWaylandSwitchPill ? (
-            <button
-              type="button"
-              className="hi0-edge-canvas-pill"
-              data-action="switch-to-wayland-desktop"
-              aria-label={t('managed.sidebar.activeDesktopAppsTitle')}
-              title={
-                activeWaylandTitles.length > 0
-                  ? activeWaylandTitles.join(' · ')
-                  : t('managed.sidebar.activeDesktopAppsTitle')
-              }
-              onClick={() => onSwitchToWaylandDesktop?.()}
-            >
-              <AppWindow size={13} strokeWidth={1.9} aria-hidden="true" />
-              <span className="hi0-edge-canvas-pill__text tabular-nums">
-                {activeWaylandWindowCount === 1 && activeWaylandTitles[0]
-                  ? t('managed.sidebar.switchToDesktopApp', { title: activeWaylandTitles[0] })
-                  : t('managed.sidebar.switchToDesktopCount', { count: activeWaylandWindowCount })}
-              </span>
-            </button>
-          ) : showStashedDeliverablePill ? (
-            <button
-              type="button"
-              className="hi0-edge-canvas-pill"
-              data-action="restore-stashed-deliverable"
-              aria-label={t('managed.sidebar.restoreDeliverable')}
-              title={stashedDeliverableTitle ?? t('managed.sidebar.restoreDeliverable')}
-              onClick={() => onRestoreStashedDeliverable?.()}
-            >
-              <Layers size={13} strokeWidth={1.9} aria-hidden="true" />
-              <span className="hi0-edge-canvas-pill__text">
-                {stashedDeliverableTitle}
-              </span>
-            </button>
+              +{badgeCount > 9 ? '9' : badgeCount}
+            </span>
           ) : null}
-        </div>
-      ) : null}
+        </button>
 
-      {/* Backdrop click catcher when drawer is open */}
+        {showMinimizedCanvasPill ? (
+          <button
+            type="button"
+            className="hi0-edge-canvas-pill"
+            data-action="resume-minimized-canvas"
+            aria-label={t('managed.sidebar.stashedPillAria')}
+            title={
+              activeBrowserTitles.length > 0
+                ? activeBrowserTitles.join(' · ')
+                : t('managed.sidebar.activeCanvasTitle')
+            }
+            onClick={() => onResumeBrowserCanvas?.()}
+          >
+            <LayoutGrid size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span className="hi0-edge-canvas-pill__text tabular-nums">
+              {t('managed.sidebar.activeCanvasPages', { count: activeBrowserTabCount })}
+            </span>
+          </button>
+        ) : showWaylandSwitchPill ? (
+          <button
+            type="button"
+            className="hi0-edge-canvas-pill"
+            data-action="switch-to-wayland-desktop"
+            aria-label={t('managed.sidebar.activeDesktopAppsTitle')}
+            title={
+              activeWaylandTitles.length > 0
+                ? activeWaylandTitles.join(' · ')
+                : t('managed.sidebar.activeDesktopAppsTitle')
+            }
+            onClick={() => onSwitchToWaylandDesktop?.()}
+          >
+            <AppWindow size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span className="hi0-edge-canvas-pill__text tabular-nums">
+              {activeWaylandWindowCount === 1 && activeWaylandTitles[0]
+                ? t('managed.sidebar.switchToDesktopApp', { title: activeWaylandTitles[0] })
+                : t('managed.sidebar.switchToDesktopCount', { count: activeWaylandWindowCount })}
+            </span>
+          </button>
+        ) : showStashedDeliverablePill ? (
+          <button
+            type="button"
+            className="hi0-edge-canvas-pill"
+            data-action="restore-stashed-deliverable"
+            aria-label={t('managed.sidebar.restoreDeliverable')}
+            title={stashedDeliverableTitle ?? t('managed.sidebar.restoreDeliverable')}
+            onClick={() => onRestoreStashedDeliverable?.()}
+          >
+            <Layers size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span className="hi0-edge-canvas-pill__text">{stashedDeliverableTitle}</span>
+          </button>
+        ) : null}
+      </div>
+
+      {/* Subtle backdrop scrim when Waterfall Dynamic Island is expanded */}
       {open ? (
         <div
           className="hi0-edge-backdrop"
@@ -1119,347 +1154,303 @@ export function DesktopEdgeSidebar({
       ) : null}
 
       <aside
-        className="hi0-edge-sidebar hi0-dsidebar"
+        ref={dashboardPanelRef}
+        id="hi0-bento-workspace"
+        role={open ? 'dialog' : undefined}
+        aria-modal={open ? true : undefined}
+        tabIndex={open ? -1 : undefined}
+        className="hi0-edge-sidebar hi0-dsidebar hi0-bento-dash"
         data-open={open}
         data-view={currentView}
         aria-label={t('managed.sidebar.aria')}
         aria-hidden={!open || undefined}
         inert={!open ? true : undefined}
       >
-        <header className="hi0-dsidebar__header">
-          {hasExplicitTabMode ? (
-            <div className="hi0-dsidebar__seg-wrap">
-              <SegmentedControl
-                className="hi0-dsidebar__seg"
-                label={t('managed.sidebar.tabsAria')}
-                value={currentTab}
-                onValueChange={(val) => handleSetTab(val as DesktopSidebarTab)}
-                options={[
-                  {
-                    value: 'outputs',
-                    label: t('managed.sidebar.tabOutputs'),
-                    accessory:
-                      unseenOutputsCount > 0 ? (
-                        <span className="hi0-dsidebar__tab-pill tabular-nums">
-                          {unseenOutputsCount}
-                        </span>
-                      ) : undefined,
-                  },
-                  {
-                    value: 'sessions',
-                    label: t('managed.sidebar.tabSessions'),
-                    accessory:
-                      activeTotalCount > 0 ? (
-                        <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
-                      ) : undefined,
-                  },
-                  {
-                    value: 'apps',
-                    label: t('managed.sidebar.tabApps'),
-                  },
-                ]}
-              />
-            </div>
-          ) : currentView !== 'home' ? (
-            <button
-              type="button"
-              className="hi0-dsidebar__back-btn"
-              data-action="back-to-home"
-              onClick={() => handleSetView('home')}
-            >
-              <ArrowLeft size={14} aria-hidden="true" />
-              <span>
-                {currentView === 'apps'
-                  ? t('managed.sidebar.tabApps')
-                  : currentView === 'sessions'
-                    ? t('managed.sidebar.tabSessions')
-                    : t('managed.sidebar.tabOutputs')}
-              </span>
-            </button>
-          ) : (
-            <div className="hi0-dsidebar__brand">
-              <span className="hi0-dsidebar__brand-mark" aria-hidden="true" />
-              <span className="hi0-dsidebar__brand-name">Hi0</span>
-            </div>
-          )}
-
-          <Tooltip content={`${t('common.close')} (Esc)`}>
-            <button
-              type="button"
-              className="hi0-dsidebar__close"
-              onClick={() => onOpenChange(false)}
-              aria-label={t('common.close')}
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
-          </Tooltip>
-        </header>
-
-        <div className="hi0-dsidebar__body">
-          {currentView === 'home' ? (
-            <div className="hi0-dsidebar__home" data-sidebar-layout="unified-three-section">
-              {showSidebarActiveCanvasCard ? (
-                <section
-                  className="hi0-dsidebar__active-canvas-wrap"
-                  data-sidebar-section="active-canvas"
-                  aria-label={t('managed.sidebar.activeCanvasTitle')}
-                >
-                  {activeBrowserTabCount > 0 && onResumeBrowserCanvas ? (
-                    <button
-                      type="button"
-                      className="hi0-dsidebar__active-canvas-card"
-                      data-action="resume-active-canvas"
-                      onClick={() => {
-                        onOpenChange(false);
-                        onResumeBrowserCanvas();
-                      }}
-                    >
-                      <span className="hi0-dsidebar__active-canvas-icon" aria-hidden="true">
-                        <LayoutGrid size={14} strokeWidth={1.9} />
-                      </span>
-                      <span className="hi0-dsidebar__active-canvas-copy">
-                        <span className="hi0-dsidebar__active-canvas-title">
-                          {t('managed.sidebar.activeCanvasTitle')}
-                        </span>
-                        <span className="hi0-dsidebar__active-canvas-sub tabular-nums">
-                          {t('managed.sidebar.activeCanvasPages', { count: activeBrowserTabCount })}
-                          {activeBrowserTitles[0] ? ` · ${activeBrowserTitles[0]}` : ''}
-                        </span>
-                      </span>
-                      <span className="hi0-dsidebar__active-canvas-cta">
-                        {t('managed.sidebar.resumeCanvas')}
-                      </span>
-                    </button>
-                  ) : null}
-
-                  {activeWaylandWindowCount > 0 && onSwitchToWaylandDesktop ? (
-                    <button
-                      type="button"
-                      className="hi0-dsidebar__active-canvas-card"
-                      data-action="switch-wayland-desktop-sidebar"
-                      onClick={() => {
-                        onOpenChange(false);
-                        onSwitchToWaylandDesktop();
-                      }}
-                    >
-                      <span className="hi0-dsidebar__active-canvas-icon" aria-hidden="true">
-                        <AppWindow size={14} strokeWidth={1.9} />
-                      </span>
-                      <span className="hi0-dsidebar__active-canvas-copy">
-                        <span className="hi0-dsidebar__active-canvas-title">
-                          {t('managed.sidebar.activeDesktopAppsTitle')}
-                        </span>
-                        <span className="hi0-dsidebar__active-canvas-sub tabular-nums">
-                          {activeWaylandTitles.length > 0
-                            ? activeWaylandTitles.join(' · ')
-                            : t('managed.sidebar.switchToDesktopCount', {
-                                count: activeWaylandWindowCount,
-                              })}
-                        </span>
-                      </span>
-                      <span className="hi0-dsidebar__active-canvas-cta">
-                        {t('menu.app.switchToWindow')}
-                      </span>
-                    </button>
-                  ) : null}
-
-                  {stashedDeliverableTitle && onRestoreStashedDeliverable ? (
-                    <button
-                      type="button"
-                      className="hi0-dsidebar__active-canvas-card hi0-dsidebar__active-canvas-card--deliverable"
-                      data-action="restore-deliverable-sidebar"
-                      onClick={() => {
-                        onOpenChange(false);
-                        onRestoreStashedDeliverable();
-                      }}
-                    >
-                      <span className="hi0-dsidebar__active-canvas-icon" aria-hidden="true">
-                        <Layers size={14} strokeWidth={1.9} />
-                      </span>
-                      <span className="hi0-dsidebar__active-canvas-copy">
-                        <span className="hi0-dsidebar__active-canvas-title">
-                          {stashedDeliverableTitle}
-                        </span>
-                        <span className="hi0-dsidebar__active-canvas-sub">
-                          {t('managed.sidebar.restoreDeliverable')}
-                        </span>
-                      </span>
-                      <span className="hi0-dsidebar__active-canvas-cta">
-                        {t('managed.sidebar.resumeCanvas')}
-                      </span>
-                    </button>
-                  ) : null}
-                </section>
-              ) : null}
-
-              {/* Section 1 (Primary): Outputs Visual Thumbnail Cards matching SpaceOutputsBoard */}
-              <section
-                className="hi0-dsidebar__section hi0-dsidebar__section--grow"
-                data-sidebar-section="outputs"
-                aria-label={t('managed.sidebar.tabOutputs')}
-              >
-                <div className="hi0-dsidebar__section-head">
-                  <button
-                    type="button"
-                    className="hi0-dsidebar__section-title-btn"
-                    data-action="open-outputs-board"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onOpenOutputsBoard();
-                    }}
-                  >
-                    <span>{t('managed.sidebar.tabOutputs')}</span>
-                    {sortedFileOutputs.length > 0 ? (
-                      <span className="hi0-dsidebar__group-count tabular-nums">
-                        {sortedFileOutputs.length}
-                      </span>
-                    ) : null}
-                    {unseenOutputsCount > 0 ? (
-                      <span className="hi0-dsidebar__tab-pill tabular-nums">
-                        +{unseenOutputsCount}
-                      </span>
-                    ) : null}
-                  </button>
-
-                  <button
-                    type="button"
-                    className="hi0-dsidebar__section-link"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onOpenOutputsBoard();
-                    }}
-                  >
-                    <span>{t('managed.sidebar.openBoardShort')}</span>
-                    <ExternalLink size={11.5} aria-hidden="true" />
-                  </button>
+        <div className="hi0-dsidebar__inner">
+          {hasExplicitTabMode || currentView !== 'home' ? (
+            <header className="hi0-dsidebar__header">
+              {hasExplicitTabMode ? (
+                <div className="hi0-dsidebar__seg-wrap">
+                  <SegmentedControl
+                    className="hi0-dsidebar__seg"
+                    label={t('managed.sidebar.tabsAria')}
+                    value={currentTab}
+                    onValueChange={(val) => handleSetTab(val as DesktopSidebarTab)}
+                    options={[
+                      {
+                        value: 'outputs',
+                        label: t('managed.sidebar.tabOutputs'),
+                        accessory:
+                          unseenOutputsCount > 0 ? (
+                            <span className="hi0-dsidebar__tab-pill tabular-nums">
+                              {unseenOutputsCount}
+                            </span>
+                          ) : undefined,
+                      },
+                      {
+                        value: 'sessions',
+                        label: t('managed.sidebar.historyAction'),
+                        accessory:
+                          activeTotalCount > 0 ? (
+                            <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
+                          ) : undefined,
+                      },
+                      {
+                        value: 'apps',
+                        label: t('managed.sidebar.tabApps'),
+                      },
+                    ]}
+                  />
                 </div>
-
-                {sortedFileOutputs.length === 0 ? (
-                  <button
-                    type="button"
-                    className="hi0-dsidebar__outputs-empty-card"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onOpenOutputsBoard();
-                    }}
-                  >
-                    <FolderOutput size={17} strokeWidth={1.65} aria-hidden="true" />
-                    <span>{t('managed.sidebar.noOutputs')}</span>
-                  </button>
-                ) : (
-                  <ul className="hi0-dsidebar__gallery hi0-dsidebar__gallery--grid">
-                    {sortedFileOutputs.slice(0, 8).map((item) => renderOutputCardItem(item, true))}
-                  </ul>
-                )}
-              </section>
-
-              <div className="hi0-dsidebar__divider" role="separator" />
-
-              {/* Section 2 (De-emphasized): Quiet Recent Sessions (ask the Agent directly or drill in if needed) */}
-              <section
-                className="hi0-dsidebar__section hi0-dsidebar__section--quiet"
-                data-sidebar-section="sessions"
-                aria-label={t('managed.sidebar.tabSessions')}
-              >
-                <div className="hi0-dsidebar__section-head">
-                  <span className="hi0-dsidebar__section-title">
-                    {t('managed.sidebar.tabSessions')}
-                    {activeTotalCount > 0 ? (
-                      <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
-                    ) : null}
+              ) : (
+                <button
+                  type="button"
+                  className="hi0-dsidebar__back-btn"
+                  data-action="back-to-home"
+                  onClick={() => handleSetView('home')}
+                >
+                  <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
+                  <span>
+                    {currentView === 'apps'
+                      ? t('managed.sidebar.tabApps')
+                      : currentView === 'sessions'
+                        ? t('managed.sidebar.historyAction')
+                        : t('managed.sidebar.tabOutputs')}
                   </span>
-                  <div className="hi0-dsidebar__section-tools">
-                    {orderedHomeSessions.length > 3 ? (
+                </button>
+              )}
+
+              <div className="hi0-dsidebar__header-actions">
+                <button
+                  type="button"
+                  className="hi0-dsidebar__close"
+                  onClick={() => onOpenChange(false)}
+                  aria-label={t('common.close')}
+                  title={`${t('common.close')} (Esc)`}
+                >
+                  <X size={14} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </div>
+            </header>
+          ) : null}
+
+          <div className="hi0-dsidebar__body">
+            {currentView === 'home' ? (
+              <div
+                className="hi0-dsidebar__home hi0-bento-dash__home"
+                data-sidebar-layout="waterfall-island"
+              >
+                {/* Live Stage Strip (only shown when active pages / Wayland windows / stashed card exist) */}
+                {showSidebarActiveCanvasStrip ? (
+                  <section
+                    className="hi0-dsidebar__live-strip"
+                    data-sidebar-section="active-canvas"
+                    aria-label={t('managed.sidebar.activeCanvasTitle')}
+                  >
+                    {activeBrowserTabCount > 0 && onResumeBrowserCanvas ? (
                       <button
                         type="button"
-                        className="hi0-dsidebar__section-link"
-                        data-action="drill-sessions"
-                        onClick={() => handleSetView('sessions')}
-                      >
-                        {t('managed.sidebar.viewAllCount', { count: orderedHomeSessions.length })}
-                      </button>
-                    ) : null}
-                    <Tooltip content={t('managed.orb.newSession')}>
-                      <button
-                        type="button"
-                        className="hi0-dsidebar__section-icon-btn"
-                        data-action="new-session"
-                        aria-label={t('managed.orb.newSession')}
+                        className="hi0-dsidebar__live-pill"
+                        data-action="resume-active-canvas"
                         onClick={() => {
                           onOpenChange(false);
-                          onCreateNewSession();
+                          onResumeBrowserCanvas();
                         }}
                       >
-                        <Plus size={13.5} aria-hidden="true" />
+                        <span className="hi0-dsidebar__live-dot" aria-hidden="true" />
+                        <span className="hi0-dsidebar__live-label">
+                          {activeBrowserTitles[0] || t('managed.sidebar.activeCanvasTitle')}
+                        </span>
+                        <span className="hi0-dsidebar__live-meta tabular-nums">
+                          {t('managed.sidebar.activeCanvasPages', { count: activeBrowserTabCount })}
+                        </span>
+                        <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
                       </button>
-                    </Tooltip>
+                    ) : null}
+
+                    {activeWaylandWindowCount > 0 && onSwitchToWaylandDesktop ? (
+                      <button
+                        type="button"
+                        className="hi0-dsidebar__live-pill"
+                        data-action="switch-wayland-desktop-sidebar"
+                        onClick={() => {
+                          onOpenChange(false);
+                          onSwitchToWaylandDesktop();
+                        }}
+                      >
+                        <AppWindow size={13} strokeWidth={1.9} aria-hidden="true" />
+                        <span className="hi0-dsidebar__live-label">
+                          {activeWaylandTitles[0] || t('managed.sidebar.activeDesktopAppsTitle')}
+                        </span>
+                        <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
+                      </button>
+                    ) : null}
+
+                    {stashedDeliverableTitle && onRestoreStashedDeliverable ? (
+                      <button
+                        type="button"
+                        className="hi0-dsidebar__live-pill"
+                        data-action="restore-deliverable-sidebar"
+                        onClick={() => {
+                          onOpenChange(false);
+                          onRestoreStashedDeliverable();
+                        }}
+                      >
+                        <Layers size={13} strokeWidth={1.9} aria-hidden="true" />
+                        <span className="hi0-dsidebar__live-label">{stashedDeliverableTitle}</span>
+                        <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </section>
+                ) : null}
+
+                {/* Zone 1: Outputs › (with small corner Settings gear button) */}
+                <section
+                  className="hi0-island-zone"
+                  data-sidebar-section="outputs"
+                  aria-label={t('managed.sidebar.tabOutputs')}
+                >
+                  <div className="hi0-island-zone__head">
+                    <button
+                      type="button"
+                      className="hi0-island-zone__title-btn"
+                      data-action="open-outputs-board"
+                      title={t('managed.sidebar.openOutputsBoard')}
+                      onClick={() => {
+                        onOpenChange(false);
+                        onOpenOutputsBoard();
+                      }}
+                    >
+                      <span>{t('managed.sidebar.tabOutputs')}</span>
+                      {collapsedOutputs.length > 0 ? (
+                        <span className="hi0-dsidebar__count tabular-nums">
+                          {collapsedOutputs.length}
+                        </span>
+                      ) : null}
+                      {unseenOutputsCount > 0 ? (
+                        <span className="hi0-dsidebar__tab-pill tabular-nums">
+                          +{unseenOutputsCount}
+                        </span>
+                      ) : null}
+                      <ChevronRight
+                        size={14}
+                        strokeWidth={2}
+                        className="hi0-dsidebar__section-arrow"
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="hi0-island-gear-btn"
+                      data-action="open-system-settings"
+                      aria-label={t('catalog.app.settings')}
+                      title={t('catalog.app.settings')}
+                      onClick={() => {
+                        onOpenChange(false);
+                        onOpenSystemSettings();
+                      }}
+                    >
+                      <Settings size={15} strokeWidth={1.85} aria-hidden="true" />
+                      {hasUpdateAvailable ? (
+                        <span className="hi0-island-gear-btn__dot" aria-hidden="true" />
+                      ) : null}
+                    </button>
                   </div>
-                </div>
 
-                {orderedHomeSessions.length === 0 ? (
-                  <button
-                    type="button"
-                    className="hi0-dsidebar__quiet-new-row"
-                    data-action="new-session-empty"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onCreateNewSession();
-                    }}
+                  {collapsedOutputs.length === 0 ? (
+                    <p className="hi0-island-empty-caption">{t('managed.sidebar.noOutputs')}</p>
+                  ) : (
+                    <ul className="hi0-dsidebar__out-list hi0-bento-out-grid">
+                      {collapsedOutputs.slice(0, 6).map((entry) => renderOutputRow(entry))}
+                    </ul>
+                  )}
+                </section>
+
+                {/* Zone 2: Launchpad-Style Large App Icons + Direct Launchpad Entry */}
+                {dedupedApps.length > 0 ? (
+                  <section
+                    className="hi0-island-zone hi0-island-zone--divider"
+                    data-sidebar-section="apps"
+                    aria-label={t('managed.sidebar.tabApps')}
                   >
-                    <Plus size={13} aria-hidden="true" />
-                    <span>{t('managed.orb.newSession')}</span>
-                  </button>
-                ) : (
-                  <ul className="hi0-dsidebar__session-list hi0-dsidebar__session-list--compact">
-                    {orderedHomeSessions.slice(0, 3).map((sess) => renderSessionCard(sess, true))}
-                  </ul>
-                )}
-              </section>
+                    <div className="hi0-island-zone__head">
+                      <button
+                        type="button"
+                        className="hi0-island-zone__title-btn"
+                        data-action="open-apps-launcher"
+                        onClick={() => {
+                          if (onOpenLaunchpad) {
+                            onOpenChange(false);
+                            onOpenLaunchpad();
+                          } else {
+                            handleSetView('apps');
+                          }
+                        }}
+                      >
+                        <span>{t('managed.sidebar.tabApps')}</span>
+                        <ChevronRight
+                          size={14}
+                          strokeWidth={2}
+                          className="hi0-dsidebar__section-arrow"
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
 
-              {widgetCount > 0 ? (
-                <div className="hi0-dsidebar__widget-bar" data-action="widget-reset-bar">
-                  <span className="hi0-dsidebar__widget-count tabular-nums">
-                    {t('managed.sidebar.activeWidgets', { count: widgetCount })}
-                  </span>
-                  <Button variant="secondary" size="sm" onClick={() => onClearWidgets()}>
-                    <RotateCcw size={12} aria-hidden="true" />
-                    <span>{t('managed.sidebar.resetCleanDesktop')}</span>
-                  </Button>
-                </div>
-              ) : null}
-            </div>
-          ) : currentView === 'outputs' ? (
+                    <ul className="hi0-island-app-grid">
+                      {dedupedApps.slice(0, 8).map((app) => {
+                        const title = formatAppTitle(app, locale);
+                        return (
+                          <li key={app.id} className="hi0-island-app-cell">
+                            <button
+                              type="button"
+                              className="hi0-island-app-tile"
+                              data-app-id={app.id}
+                              data-running={app.running || undefined}
+                              title={title}
+                              onClick={() => {
+                                onOpenChange(false);
+                                onLaunchApp(app);
+                              }}
+                            >
+                              <span className="hi0-island-app-tile__icon">
+                                <AppIcon app={app} size={48} />
+                              </span>
+                              <span className="hi0-island-app-tile__name">{title}</span>
+                              {app.running ? (
+                                <span
+                                  className="hi0-dsidebar__app-dot"
+                                  aria-label={t('managed.sidebar.appRunning')}
+                                />
+                              ) : null}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </section>
+                ) : null}
+              </div>
+            ) : currentView === 'outputs' ? (
             <div className="hi0-dsidebar__panel" data-tab-panel="outputs">
               <button
                 type="button"
-                className="hi0-dsidebar__top-action"
+                className="hi0-dsidebar__top-link"
                 data-action="open-outputs-board"
                 onClick={() => {
                   onOpenChange(false);
                   onOpenOutputsBoard();
                 }}
               >
-                <FolderOutput
-                  size={14}
-                  className="hi0-dsidebar__top-action-icon"
-                  aria-hidden="true"
-                />
-                <span className="hi0-dsidebar__top-action-label">
+                <FolderOutput size={14} aria-hidden="true" />
+                <span className="hi0-dsidebar__top-link-label">
                   {t('managed.sidebar.openOutputsBoard')}
                 </span>
-                {sortedFileOutputs.length > 0 ? (
-                  <Badge tone="neutral" size="sm" className="tabular-nums">
-                    {sortedFileOutputs.length}
-                  </Badge>
-                ) : null}
-                <ExternalLink
-                  size={13}
-                  className="hi0-dsidebar__top-action-icon"
-                  aria-hidden="true"
-                />
+                <ArrowUpRight size={13} aria-hidden="true" />
               </button>
 
-              {sortedFileOutputs.length === 0 ? (
+              {collapsedOutputs.length === 0 ? (
                 <div className="hi0-dsidebar__empty-wrap">
                   <EmptyState
                     icon={<FolderOutput size={22} strokeWidth={1.6} />}
@@ -1467,8 +1458,8 @@ export function DesktopEdgeSidebar({
                   />
                 </div>
               ) : (
-                <ul className="hi0-dsidebar__gallery hi0-dsidebar__gallery--grid">
-                  {sortedFileOutputs.slice(0, 24).map((item) => renderOutputCardItem(item, false))}
+                <ul className="hi0-dsidebar__out-list">
+                  {collapsedOutputs.slice(0, 30).map((entry) => renderOutputRow(entry))}
                 </ul>
               )}
             </div>
@@ -1527,7 +1518,7 @@ export function DesktopEdgeSidebar({
                       <li key={app.id}>
                         <button
                           type="button"
-                          className="hi0-dsidebar__app-item"
+                          className="hi0-dsidebar__app-row"
                           data-app-id={app.id}
                           data-running={app.running || undefined}
                           onClick={() => {
@@ -1535,16 +1526,13 @@ export function DesktopEdgeSidebar({
                             onLaunchApp(app);
                           }}
                         >
-                          <span className="hi0-dsidebar__app-icon">
-                            <AppIcon app={app} size={24} />
+                          <span className="hi0-dsidebar__app-row-icon">
+                            <AppIcon app={app} size={20} />
                           </span>
-                          <span className="hi0-dsidebar__app-title">{title}</span>
+                          <span className="hi0-dsidebar__app-row-title">{title}</span>
                           {app.running ? (
                             <span className="hi0-dsidebar__app-running">
-                              <span
-                                className="hi0-dsidebar__app-dot"
-                                aria-hidden="true"
-                              />
+                              <span className="hi0-dsidebar__app-dot" aria-hidden="true" />
                               <span>{t('managed.sidebar.appRunning')}</span>
                             </span>
                           ) : null}
@@ -1556,18 +1544,18 @@ export function DesktopEdgeSidebar({
               )}
 
               {widgetCount > 0 ? (
-                <div className="hi0-dsidebar__widget-bar" data-action="widget-reset-bar">
+                <div className="hi0-dsidebar__widget-strip" data-action="widget-reset-bar">
                   <span className="hi0-dsidebar__widget-count tabular-nums">
                     {t('managed.sidebar.activeWidgets', { count: widgetCount })}
                   </span>
-                  <Button
-                    variant="secondary"
-                    size="sm"
+                  <button
+                    type="button"
+                    className="hi0-dsidebar__widget-reset"
                     onClick={() => onClearWidgets()}
                   >
-                    <RotateCcw size={12} aria-hidden="true" />
+                    <RotateCcw size={11.5} strokeWidth={2} aria-hidden="true" />
                     <span>{t('managed.sidebar.resetCleanDesktop')}</span>
-                  </Button>
+                  </button>
                 </div>
               ) : null}
             </div>
@@ -1605,21 +1593,19 @@ export function DesktopEdgeSidebar({
                   </div>
                 ) : null}
 
-                <div className="hi0-dsidebar__new-session-wrap">
-                  <Button
-                    variant="secondary"
-                    size="md"
-                    className="hi0-dsidebar__new-session-btn"
-                    data-action="new-session"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onCreateNewSession();
-                    }}
-                  >
-                    <Plus size={14} aria-hidden="true" />
-                    <span>{t('managed.orb.newSession')}</span>
-                  </Button>
-                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="hi0-dsidebar__new-session-btn"
+                  data-action="new-session"
+                  onClick={() => {
+                    onOpenChange(false);
+                    onCreateNewSession();
+                  }}
+                >
+                  <Plus size={13.5} aria-hidden="true" />
+                  <span>{t('managed.orb.newSession')}</span>
+                </Button>
               </div>
 
               {sessions.length === 0 ? (
@@ -1629,8 +1615,7 @@ export function DesktopEdgeSidebar({
                     title={t('managed.orb.emptyHint')}
                   />
                 </div>
-              ) : groupedSessions.active.length === 0 &&
-                groupedSessions.recent.length === 0 ? (
+              ) : groupedSessions.active.length === 0 && groupedSessions.recent.length === 0 ? (
                 <div className="hi0-dsidebar__empty-wrap">
                   <EmptyState
                     icon={<Search size={20} strokeWidth={1.6} />}
@@ -1638,23 +1623,23 @@ export function DesktopEdgeSidebar({
                   />
                 </div>
               ) : (
-                <>
+                <div className="hi0-dsidebar__session-groups">
                   {groupedSessions.active.length > 0 ? (
                     <section
                       className="hi0-dsidebar__group"
                       data-session-group="active"
                       aria-label={t('managed.sidebar.sessionsActive')}
                     >
-                      <div className="hi0-dsidebar__group-head">
-                        <span className="hi0-dsidebar__group-title">
+                      <div className="hi0-dsidebar__section-head">
+                        <span className="hi0-dsidebar__section-label">
                           {t('managed.sidebar.sessionsActive')}
                         </span>
-                        <span className="hi0-dsidebar__group-count tabular-nums">
+                        <span className="hi0-dsidebar__count tabular-nums">
                           {groupedSessions.active.length}
                         </span>
                       </div>
                       <ul className="hi0-dsidebar__session-list">
-                        {groupedSessions.active.map((s) => renderSessionCard(s, false))}
+                        {groupedSessions.active.map((s) => renderSessionRow(s))}
                       </ul>
                     </section>
                   ) : null}
@@ -1665,72 +1650,64 @@ export function DesktopEdgeSidebar({
                       data-session-group="recent"
                       aria-label={t('managed.sidebar.sessionsRecent')}
                     >
-                      <div className="hi0-dsidebar__group-head">
-                        <span className="hi0-dsidebar__group-title">
+                      <div className="hi0-dsidebar__section-head">
+                        <span className="hi0-dsidebar__section-label">
                           {t('managed.sidebar.sessionsRecent')}
                         </span>
-                        <span className="hi0-dsidebar__group-count tabular-nums">
+                        <span className="hi0-dsidebar__count tabular-nums">
                           {groupedSessions.recent.length}
                         </span>
                       </div>
                       <ul className="hi0-dsidebar__session-list">
-                        {groupedSessions.recent.map((s) => renderSessionCard(s, false))}
+                        {groupedSessions.recent.map((s) => renderSessionRow(s))}
                       </ul>
                     </section>
                   ) : null}
-                </>
+                </div>
               )}
             </div>
-          )}
-        </div>
+            )}
+          </div>
 
-        {/* Section 3: Clean Bottom Bar — strictly 2 entries in unified 3-section mode: Apps Launcher + Settings */}
-        <footer className="hi0-dsidebar__footer" data-sidebar-section="bottom-bar">
-          {!hasExplicitTabMode ? (
-            <button
-              type="button"
-              className="hi0-dsidebar__foot-btn hi0-dsidebar__foot-btn--apps"
-              data-action="open-apps-launcher"
-              data-active={currentView === 'apps' ? 'true' : undefined}
-              onClick={() => handleSetView(currentView === 'apps' ? 'home' : 'apps')}
-            >
-              <AppWindow size={14} aria-hidden="true" />
-              <span>{t('managed.sidebar.tabApps')}</span>
-              {dedupedApps.some((a) => a.running) ? (
-                <span className="hi0-dsidebar__app-dot" aria-hidden="true" />
-              ) : null}
-              <ChevronRight size={12.5} className="hi0-dsidebar__foot-chevron" aria-hidden="true" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="hi0-dsidebar__foot-btn"
-              data-action="open-agent-settings"
-              onClick={() => {
-                onOpenChange(false);
-                onOpenAgentSettings();
-              }}
-            >
-              <Sliders size={14} aria-hidden="true" />
-              <span>{t('managed.sidebar.agentSettings')}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="hi0-dsidebar__foot-btn"
-            data-action="open-system-settings"
-            onClick={() => {
-              onOpenChange(false);
-              onOpenSystemSettings();
-            }}
-          >
-            <Settings size={14} aria-hidden="true" />
-            <span>{t('catalog.app.settings')}</span>
-            {hasUpdateAvailable ? (
-              <span className="hi0-dsidebar__update-dot" aria-hidden="true" />
-            ) : null}
-          </button>
-        </footer>
+          {hasExplicitTabMode ? (
+            <footer className="hi0-dsidebar__footer" data-sidebar-section="bottom-bar">
+              <button
+                type="button"
+                className="hi0-dsidebar__foot-ghost"
+                data-action="open-agent-settings"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenAgentSettings();
+                }}
+              >
+                <Sliders size={14} strokeWidth={1.9} aria-hidden="true" />
+                <span>{t('managed.sidebar.agentSettings')}</span>
+              </button>
+
+              <button
+                type="button"
+                className="hi0-dsidebar__foot-ghost hi0-dsidebar__foot-ghost--full"
+                data-action="open-system-settings"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenSystemSettings();
+                }}
+              >
+                <Settings size={14} strokeWidth={1.9} aria-hidden="true" />
+                <span>{t('catalog.app.settings')}</span>
+                {hasUpdateAvailable ? (
+                  <span className="hi0-dsidebar__update-dot" aria-hidden="true" />
+                ) : null}
+                <ChevronRight
+                  size={13}
+                  strokeWidth={1.9}
+                  className="hi0-dsidebar__foot-chevron"
+                  aria-hidden="true"
+                />
+              </button>
+            </footer>
+          ) : null}
+        </div>
       </aside>
     </>
   );

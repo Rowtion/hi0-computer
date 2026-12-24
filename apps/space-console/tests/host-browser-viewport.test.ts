@@ -1819,8 +1819,33 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   );
   assert.match(skeletonCanvasHtml, /data-canvas-fullscreen="true"/);
   assert.match(skeletonCanvasHtml, /data-deliverable-card="true"/);
-  assert.match(skeletonCanvasHtml, /hi0-spatial-deliverable__skeleton/);
+  assert.match(skeletonCanvasHtml, /hi0-spatial-deliverable--windowless/);
+  assert.match(skeletonCanvasHtml, /hi0-spatial-deliverable__building/);
+  assert.match(skeletonCanvasHtml, /hi0-spatial-deliverable__building-track/);
   assert.match(skeletonCanvasHtml, /Pipeline Throughput Explorer/);
+
+  // Parallel second deliverable coexists on the Spatial Canvas alongside the first
+  const secondDeliverable = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'ui_canvas_02',
+    kind: 'html',
+    title: 'Interactive Chess Board',
+    status: 'synthesizing',
+    final: false,
+  });
+  assert.ok(secondDeliverable);
+  const parallelCanvasHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [fiveTabs[0]!],
+      activeTabId: 't1',
+      spatialDeliverables: [skeletonDeliverable, secondDeliverable],
+    }),
+  );
+  assert.match(parallelCanvasHtml, /data-output-id="ui_canvas_01"/);
+  assert.match(parallelCanvasHtml, /data-output-id="ui_canvas_02"/);
+  assert.match(parallelCanvasHtml, /Pipeline Throughput Explorer/);
+  assert.match(parallelCanvasHtml, /Interactive Chess Board/);
+  dismissSpatialDeliverable('ui_canvas_02');
 
   // Compiled interactive hi0-ui deliverable automatically enters Output Spotlight:
   // hero centerpiece prominently scaled up, sibling webpages receded to the right reference rail
@@ -1916,9 +1941,9 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.match(coEqualCanvasHtml, /8\.33/);
   assert.match(coEqualCanvasHtml, /Display Refresh/);
   assert.match(coEqualCanvasHtml, /hi0-iui__source-chip/);
-  assert.match(coEqualCanvasHtml, /aria-label="Save to Outputs"/);
-  assert.match(coEqualCanvasHtml, /aria-label="Pin to Desktop"/);
-  assert.match(coEqualCanvasHtml, /aria-label="Stash to Outputs"/);
+  assert.match(coEqualCanvasHtml, /hi0-spatial-deliverable--windowless/);
+  assert.match(coEqualCanvasHtml, /aria-label="Focus interactive card"/);
+  assert.match(coEqualCanvasHtml, /title="Stash to Outputs"/);
 
   // Stashing deliverable (`×`) preserves it in stashed snapshot and bumps left-edge stash pulse
   dismissSpatialDeliverable('ui_canvas_01');
@@ -1981,5 +2006,170 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     maskedSerpOverviewHtml,
     /hi0-browser-live-slot" data-layout="overview" data-ready="false"/,
   );
+
+  // Intrinsic card dimensions in Spotlight & Grid layouts: compact 480x600 card centers at 1.0x scale
+  const { resolveDeliverableCardDimensions } = await import(
+    '../src/components/SpatialDeliverableCard'
+  );
+  const compactDims = resolveDeliverableCardDimensions({
+    kind: 'hi0-ui',
+    document: {
+      version: 1,
+      id: 'weather-1',
+      title: 'Tokyo Weather',
+      root: {
+        type: 'stack',
+        children: [{ type: 'hero-stat', value: '11°C', label: 'Clear' }],
+      },
+    },
+  });
+  assert.equal(compactDims.size, 'compact');
+  assert.equal(compactDims.width, 480);
+  assert.equal(compactDims.height, 600);
+
+  const compactSpotlight = computeSpotlightCanvasLayout(
+    [],
+    '__deliverable__:weather',
+    { width: 1440, height: 900 },
+    null,
+    { width: compactDims.width, height: compactDims.height, windowless: true },
+  );
+  assert.equal(compactSpotlight.worldWidth, 480);
+  assert.equal(compactSpotlight.worldHeight, 600);
+  assert.equal(compactSpotlight.fitCamera.scale, 1);
+  assert.equal(compactSpotlight.cards[0]?.width, 480);
+  assert.equal(compactSpotlight.cards[0]?.height, 600);
+
+  const mixedGrid = computeSpatialCanvasLayout(
+    ['tab-1', '__deliverable__:weather'],
+    { width: 1440, height: 900 },
+    null,
+    new Map([['__deliverable__:weather', { width: 480, height: 600, windowless: true }]]),
+  );
+  const tabCard = mixedGrid.cards.find((c) => c.tabId === 'tab-1');
+  const weatherCard = mixedGrid.cards.find((c) => c.tabId === '__deliverable__:weather');
+  assert.equal(tabCard?.width, 1280);
+  assert.equal(weatherCard?.width, 480);
+  assert.equal(weatherCard?.height, 600);
+  assert.equal(weatherCard?.headerHeight, 0);
+
+  // 13. Unified Spatial Canvas (Route 1 — Niri Scrollable Strip + Edge Peek + 2D Panorama Overview):
+  //     Wayland desktop apps (Terminal / Linux GUI), Browser tabs, and Deliverables coexist on one
+  //     continuous `.hi0-browser-canvas-world` with zero `[⊞ 2]` counter pill and visible neighbor Edge Peek.
+  const { computeNiriStripLayout, makeSpatialWaylandCardId, SPATIAL_NIRI_STRIP_GAP } = await import(
+    '../src/components/Hi0BrowserWindow'
+  );
+  assert.equal(resolveEffectiveBrowserLayoutMode(0, null, false, 1), 'single');
+  assert.equal(resolveEffectiveBrowserLayoutMode(0, null, false, 2), 'overview');
+  assert.equal(resolveEffectiveBrowserLayoutMode(1, null, false, 1), 'overview');
+  assert.equal(resolveEffectiveBrowserLayoutMode(1, 'single', false, 1), 'single');
+  assert.equal(resolveEffectiveBrowserLayoutMode(0, null, true, 1), 'overview');
+
+  for (const vw of [960, 1080, 1280, 1440, 1728]) {
+    const strip = computeNiriStripLayout(
+      ['wayland:1:3', 't1', 't2'],
+      't1',
+      { width: vw, height: 860 },
+      { safeInsets: { top: 56, bottom: 80, left: 0, right: 0 } },
+    );
+    assert.equal(strip.layoutStyle, 'strip');
+    assert.equal(strip.fitCamera.scale, 1);
+    const leftCard = strip.cards[0]!;
+    const centerCard = strip.cards[1]!;
+    const rightCard = strip.cards[2]!;
+    const centerScreenX = strip.fitCamera.translateX + centerCard.x;
+    const leftRightEdgeOnScreen = strip.fitCamera.translateX + leftCard.x + leftCard.width;
+    const rightLeftEdgeOnScreen = strip.fitCamera.translateX + rightCard.x;
+    assert.equal(
+      centerScreenX - leftRightEdgeOnScreen,
+      SPATIAL_NIRI_STRIP_GAP,
+      'Strip gap must separate peeking left neighbor and focused center card',
+    );
+    assert.ok(
+      leftRightEdgeOnScreen >= 60,
+      `Left neighbor must peek >= 60px on ${vw}px stage (got ${leftRightEdgeOnScreen}px)`,
+    );
+    assert.ok(
+      vw - rightLeftEdgeOnScreen >= 60,
+      `Right neighbor must peek >= 60px on ${vw}px stage (got ${vw - rightLeftEdgeOnScreen}px)`,
+    );
+  }
+
+  const terminalCard = {
+    key: '1:3',
+    cardId: makeSpatialWaylandCardId('1:3'),
+    appId: 'foot',
+    title: '终端',
+    bodyWidth: 1040,
+    bodyHeight: 660,
+  };
+
+  // Overview with 1 Browser tab + 1 Terminal card renders both cards side-by-side on the 2D Panorama Canvas
+  const unifiedOverviewHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [fiveTabs[0]!],
+      activeTabId: 't1',
+      waylandCards: [terminalCard],
+      spatialStageMode: true,
+    }),
+  );
+  assert.match(unifiedOverviewHtml, /data-canvas-fullscreen="true"/);
+  assert.match(unifiedOverviewHtml, /data-tab-id="t1"/);
+  assert.match(unifiedOverviewHtml, /hi0-wayland-spatial-card/);
+  assert.match(unifiedOverviewHtml, /data-wayland-key="1:3"/);
+
+  // Niri Strip Focus on Terminal card renders full-bleed continuous canvas (`data-canvas-fullscreen="true"`),
+  // focused Terminal card (`data-strip-focused="true"`), peeking Browser neighbor (`data-strip-neighbor="true"`),
+  // and ZERO cryptic `.hi0-browser-overview-return` (`[⊞ 2]`) counter badge!
+  const terminalSpotlightHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [fiveTabs[0]!],
+      activeTabId: 't1',
+      waylandCards: [terminalCard],
+      focusedWaylandKey: '1:3',
+      preferredLayoutMode: 'single',
+      spatialStageMode: true,
+    }),
+  );
+  assert.match(terminalSpotlightHtml, /data-canvas-fullscreen="true"/);
+  assert.match(terminalSpotlightHtml, /data-wayland-spotlight="true"/);
+  assert.match(terminalSpotlightHtml, /data-strip-focused="true"[^>]*data-wayland-key="1:3"/);
+  assert.match(terminalSpotlightHtml, /data-strip-neighbor="true"[^>]*data-tab-id="t1"/);
+  assert.doesNotMatch(terminalSpotlightHtml, /hi0-browser-overview-return/);
+  assert.doesNotMatch(terminalSpotlightHtml, /hi0-win-ghost--minimize/);
+  assert.doesNotMatch(terminalSpotlightHtml, /hi0-browser-resize/);
+
+  // Rigid-body invariant geometry across Niri Strip (`single`) <-> 2D Panorama Overview (`overview`):
+  // Every card keeps the exact same logical `width`, `height`, `headerHeight` (44px), `bodyWidth`, and `bodyHeight`
+  // so toggling perspective animates ONLY GPU `translate3d(...) scale(...)` with zero aspect-ratio morph or reflow!
+  const { SPATIAL_NIRI_STRIP_HEADER_HEIGHT } = await import('../src/components/Hi0BrowserWindow');
+  const stageBox = { width: 1440, height: 860 };
+  const stageInsets = { top: 56, bottom: 80, left: 0, right: 0 };
+  const rigidStrip = computeNiriStripLayout(['1:3', 't1', 't2'], 't1', stageBox, {
+    safeInsets: stageInsets,
+  });
+  const rigidDimsMap = new Map(
+    rigidStrip.cards.map((c) => [
+      c.tabId,
+      { width: c.bodyWidth, height: c.bodyHeight, windowless: false },
+    ]),
+  );
+  const rigidOverview = computeSpatialCanvasLayout(['1:3', 't1', 't2'], stageBox, stageInsets, rigidDimsMap, {
+    fixedHeaderHeight: SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+  });
+  for (const id of ['1:3', 't1', 't2']) {
+    const sCard = rigidStrip.cards.find((c) => c.tabId === id)!;
+    const oCard = rigidOverview.cards.find((c) => c.tabId === id)!;
+    assert.equal(oCard.width, sCard.width, `Card ${id} width must remain invariant`);
+    assert.equal(oCard.height, sCard.height, `Card ${id} height must remain invariant`);
+    assert.equal(oCard.headerHeight, 44, `Card ${id} headerHeight must remain rigid 44px`);
+    assert.equal(oCard.bodyWidth, sCard.bodyWidth);
+    assert.equal(oCard.bodyHeight, sCard.bodyHeight);
+  }
+  assert.match(unifiedOverviewHtml, /left:0px;top:0px;width:\d+px;height:\d+px;transform-origin:0 0;transform:translate3d\(/);
+  assert.match(terminalSpotlightHtml, /left:0px;top:0px;width:\d+px;height:\d+px;transform-origin:0 0;transform:translate3d\(/);
+
   resetSpatialDeliverableForTest();
 });

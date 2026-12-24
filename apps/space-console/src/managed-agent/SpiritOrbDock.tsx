@@ -38,6 +38,7 @@ import {
 import {
   extractHi0UiCodeFromDeliverableText,
   upsertSpatialDeliverableFromTurnText,
+  useSpatialDeliverables,
 } from './spatial-deliverable-store';
 import type {
   ManagedInputMode,
@@ -385,6 +386,77 @@ export function inferRunningInputMode(text: string): 'ask' | 'steer' {
   return 'steer';
 }
 
+export const LONG_PASTE_CHAR_THRESHOLD = 240;
+export const LONG_PASTE_LINE_THRESHOLD = 4;
+
+/**
+ * Collapses multi-paragraph or long plain-text pastes into a compact removable chip inside
+ * the single-row `Ask Hi0...` capsule so users can type a concise instruction alongside
+ * large pasted passages, then let the whole prompt evaporate cleanly upon Enter.
+ */
+export function shouldCollapsePastedTextToChip(rawText: string): boolean {
+  const normalized = rawText.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return false;
+  if (normalized.length >= LONG_PASTE_CHAR_THRESHOLD) return true;
+  return normalized.split('\n').length >= LONG_PASTE_LINE_THRESHOLD;
+}
+
+export type ManagedActivityMessageKey =
+  | 'managed.stage.thinking'
+  | 'managed.activity.craftingUi'
+  | 'managed.activity.searching'
+  | 'managed.activity.browsing'
+  | 'managed.activity.runningCommand'
+  | 'managed.activity.workingFiles'
+  | 'managed.activity.checkingTime'
+  | 'managed.activity.updatingWorkspace'
+  | 'managed.activity.checkingMemory'
+  | 'managed.activity.working';
+
+/**
+ * Translates internal agent/runtime tool names (e.g. `quick_web_search`, `synthesize_intelligent_ui`)
+ * into calm human-readable activity phrases so users never see raw snake_case identifiers.
+ */
+export function formatManagedActivityLabel(
+  toolName: string | null | undefined,
+  t: (key: ManagedActivityMessageKey) => string,
+): string {
+  const clean = (toolName ?? '').trim().toLowerCase();
+  if (!clean) return t('managed.stage.thinking');
+  if (/(?:synthesize_intelligent_ui|intelligent_ui|deliverable)/.test(clean)) {
+    return t('managed.activity.craftingUi');
+  }
+  if (/(?:web_search|quick_web_search|search_web|google_search|^search$)/.test(clean)) {
+    return t('managed.activity.searching');
+  }
+  if (/(?:open_url|browser|web_fetch|fetch_url|navigate|cdp|page)/.test(clean)) {
+    return t('managed.activity.browsing');
+  }
+  if (/(?:shell|bash|terminal|exec|command|process|code)/.test(clean)) {
+    return t('managed.activity.runningCommand');
+  }
+  if (/(?:workspace_files|read_file|write_file|edit_file|list_dir|glob|grep|file|output)/.test(clean)) {
+    return t('managed.activity.workingFiles');
+  }
+  if (/(?:current_time|clock|date)/.test(clean)) {
+    return t('managed.activity.checkingTime');
+  }
+  if (/(?:configure_system|desktop|wallpaper|widget|stage_control|subtitle|voice)/.test(clean)) {
+    return t('managed.activity.updatingWorkspace');
+  }
+  if (/(?:memory|profile|recall)/.test(clean)) {
+    return t('managed.activity.checkingMemory');
+  }
+  return t('managed.activity.working');
+}
+
+export function formatCompactElapsedClock(elapsedSeconds: number): string {
+  const safe = Math.max(0, Math.floor(elapsedSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = String(safe % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
 function readPersistedRail(): SpiritOrbRailPosition {
   try {
     if (typeof localStorage === 'undefined') return { ...DEFAULT_ORB_RAIL };
@@ -442,6 +514,12 @@ export interface SpiritOrbDockProps {
   configured: boolean;
   /** Whether a top banner (Needs You / Handoff / External MCP Dynamic Island) is currently occupying top-center. */
   topBannerVisible?: boolean;
+  /** Wallpaper luminance tone for frameless empty-desktop subtitle legibility. */
+  wallpaperTone?: 'light' | 'dark';
+  /** True when open windows, browser tabs, or panels sit behind the subtitle area. */
+  backdropOccluded?: boolean;
+  /** When true, suppresses the overhead thinking pill because the full Task Window is open on canvas. */
+  suppressOverheadThinkingPill?: boolean;
   orbStyle?: AgentOrbStyle | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
@@ -464,6 +542,7 @@ export interface SpiritOrbDockProps {
   subtitleStyle?: LiveSubtitleStyle;
   useSubtitlePortal?: boolean;
   onToggleLiveVoice?: () => void;
+  onLiveVoiceActiveChange?: (active: boolean) => void;
   onToggleLiveVoiceModel?: () => void;
   onClearLiveOutput?: () => void;
   onObstacleRectChange?: (rect: ViewportObstacleBox | null) => void;
@@ -489,6 +568,7 @@ export interface SpiritOrbDockProps {
   onCreateNewSession: () => Promise<unknown> | void;
   onOpenFullActivitySession: (sessionId: string) => void;
   onOpenAgentSettings: () => void;
+  onOpenSystemSettings?: () => void;
 }
 
 export function SpiritOrbDock({
@@ -496,6 +576,9 @@ export function SpiritOrbDock({
   suspendVoice = false,
   configured,
   topBannerVisible = false,
+  wallpaperTone,
+  backdropOccluded = false,
+  suppressOverheadThinkingPill = false,
   orbStyle,
   session,
   streaming,
@@ -513,6 +596,7 @@ export function SpiritOrbDock({
   subtitleStyle: controlledSubtitleStyle,
   useSubtitlePortal = true,
   onToggleLiveVoice,
+  onLiveVoiceActiveChange,
   onObstacleRectChange,
   initialStage = 'orb',
   requestedStage,
@@ -524,9 +608,12 @@ export function SpiritOrbDock({
   onCreateNewSession,
   onOpenFullActivitySession,
   onOpenAgentSettings,
+  onOpenSystemSettings,
 }: SpiritOrbDockProps) {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
+  const spatialDeliverables = useSpatialDeliverables();
+  const effectiveBackdropOccluded = backdropOccluded || spatialDeliverables.length > 0;
 
   const [stage, setStageState] = useState<SpiritOrbStage>(() =>
     normalizeStageInput(initialStage),
@@ -560,6 +647,10 @@ export function SpiritOrbDock({
   const [pendingFiles, setPendingFiles] = useState<
     Array<{ id: string; name: string; path: string; uploading?: boolean }>
   >([]);
+  const [pendingSnippets, setPendingSnippets] = useState<
+    Array<{ id: string; text: string; charCount: number; preview: string }>
+  >([]);
+  const [thinkingClockMs, setThinkingClockMs] = useState<number>(() => Date.now());
   const [fileDropActive, setFileDropActive] = useState(false);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number } | null>(null);
   const [sentBubble, setSentBubble] = useState<{
@@ -680,6 +771,10 @@ export function SpiritOrbDock({
   }, [liveVoice, suspendVoice]);
 
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
+
+  useEffect(() => {
+    onLiveVoiceActiveChange?.(effectiveLiveVoiceActive);
+  }, [effectiveLiveVoiceActive, onLiveVoiceActiveChange]);
   const effectiveVoiceLevel = controlledVoiceLevel ?? liveVoice.voiceLevel;
   const effectiveLiveVoiceStatus: LiveVoiceStatus =
     controlledLiveVoiceStatus ??
@@ -832,7 +927,11 @@ export function SpiritOrbDock({
 
   const isComposing =
     (stage === 'capsule' || stage === 'panel') &&
-    (draft.trim().length > 0 || pendingImages.length > 0 || composerFocused);
+    (draft.trim().length > 0 ||
+      pendingImages.length > 0 ||
+      pendingFiles.length > 0 ||
+      pendingSnippets.length > 0 ||
+      composerFocused);
 
   const needsYouActive =
     Boolean(pendingQuestion) ||
@@ -847,8 +946,21 @@ export function SpiritOrbDock({
 
   const liveReflexTool = liveVoice.recentToolCall;
   const liveReflexRunning =
-    Boolean(liveReflexTool && liveReflexTool.status === 'completed') &&
+    Boolean(liveReflexTool && liveReflexTool.status === 'started') &&
     session?.status !== 'running';
+  const liveCanvasActivityPhase = liveVoice.liveActivityPhase ?? 'idle';
+  const liveCanvasWorking =
+    effectiveLiveVoiceActive &&
+    (liveCanvasActivityPhase === 'browsing' || liveCanvasActivityPhase === 'synthesizing');
+  const liveVoiceWorking =
+    effectiveLiveVoiceActive && (liveReflexRunning || isRunning || liveCanvasWorking);
+  const liveEffectiveToolName = liveReflexRunning
+    ? liveReflexTool?.name ?? null
+    : liveCanvasActivityPhase === 'synthesizing'
+      ? 'synthesize_intelligent_ui'
+      : liveCanvasActivityPhase === 'browsing'
+        ? 'open_url_or_app'
+        : null;
   const effectiveTransientError =
     transientStepError ||
     Boolean(liveReflexTool && liveReflexTool.status === 'error') ||
@@ -860,8 +972,9 @@ export function SpiritOrbDock({
   const orbVisualState: ZeroOrbState = useMemo(
     () =>
       resolveZeroOrbState({
+        configured,
         sessionStatus: session?.status ?? null,
-        isRunning: session?.status === 'running' || liveReflexRunning,
+        isRunning: session?.status === 'running' || liveReflexRunning || liveCanvasWorking,
         hasError: Boolean(lastError && !isRunning),
         transientError: effectiveTransientError,
         needsYou: needsYouActive,
@@ -871,12 +984,17 @@ export function SpiritOrbDock({
         activeToolName:
           runningTool?.toolName ??
           heartbeat?.activeToolName ??
-          (liveReflexRunning ? liveReflexTool?.name : null) ??
+          liveEffectiveToolName ??
           null,
-        activeToolInputPreview: runningTool?.inputPreview ?? heartbeat?.detail ?? null,
+        activeToolInputPreview:
+          runningTool?.inputPreview ??
+          heartbeat?.detail ??
+          (liveReflexRunning ? liveReflexTool?.detail : null) ??
+          null,
         heartbeatPhase: heartbeat?.phase ?? null,
       }),
     [
+      configured,
       effectiveLiveVoiceActive,
       effectiveTransientError,
       heartbeat?.activeToolName,
@@ -886,8 +1004,10 @@ export function SpiritOrbDock({
       isLiveVoiceSpeaking,
       isRunning,
       lastError,
+      liveCanvasWorking,
+      liveEffectiveToolName,
       liveReflexRunning,
-      liveReflexTool?.name,
+      liveReflexTool?.detail,
       needsYouActive,
       runningTool?.inputPreview,
       runningTool?.toolName,
@@ -1221,13 +1341,17 @@ export function SpiritOrbDock({
       ) {
         if (document.querySelector('[role="dialog"]')) return;
         ev.preventDefault();
+        if (!configured) {
+          onOpenAgentSettings();
+          return;
+        }
         if (ev.shiftKey) {
           setStage((prev) => (prev === 'panel' ? 'orb' : 'panel'));
           return;
         }
         setStage((prev) => {
           if (prev === 'orb') return 'capsule';
-          if (prev === 'capsule' && !draft.trim()) return 'orb';
+          if (prev === 'capsule' && !draft.trim() && pendingSnippets.length === 0) return 'orb';
           return 'capsule';
         });
         return;
@@ -1235,10 +1359,13 @@ export function SpiritOrbDock({
       if (
         ev.key === 'Escape' &&
         !ev.defaultPrevented &&
-        (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply))
+        (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply) || orbHovered)
       ) {
         if (document.querySelector('[role="dialog"]')) return;
         ev.preventDefault();
+        if (orbHovered) {
+          setOrbHovered(false);
+        }
         if (ephemeralReply) {
           setDismissedReplyKey(ephemeralReply.key);
         }
@@ -1249,7 +1376,7 @@ export function SpiritOrbDock({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, ephemeralReply, setStage, stage, visible]);
+  }, [configured, draft, ephemeralReply, onOpenAgentSettings, orbHovered, pendingSnippets.length, setStage, stage, visible]);
 
   // Click outside on desktop collapses `capsule` -> `orb` cleanly (blurs input & arms voice cooldown guard)
   useEffect(() => {
@@ -1345,7 +1472,7 @@ export function SpiritOrbDock({
   );
 
   useEffect(() => {
-    if (!visible || typeof window === 'undefined') return;
+    if (!visible || !configured || typeof window === 'undefined') return;
     let dragDepth = 0;
     const hasDraggedFiles = (ev: DragEvent): boolean =>
       Boolean(ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files'));
@@ -1392,26 +1519,46 @@ export function SpiritOrbDock({
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [ingestIncomingFiles, visible]);
+  }, [configured, ingestIncomingFiles, visible]);
 
   const handlePaste = useCallback(
     (ev: React.ClipboardEvent) => {
       const items = ev.clipboardData?.items;
-      if (!items) return;
       const pastedFiles: File[] = [];
-      for (let i = 0; i < items.length; i += 1) {
-        const item = items[i];
-        if (item && item.kind === 'file') {
-          const f = item.getAsFile();
-          if (f) pastedFiles.push(f);
+      if (items) {
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (item && item.kind === 'file') {
+            const f = item.getAsFile();
+            if (f) pastedFiles.push(f);
+          }
         }
       }
       if (pastedFiles.length > 0) {
         ev.preventDefault();
         ingestIncomingFiles(pastedFiles);
+        return;
+      }
+      if (stage === 'capsule') {
+        const plainText = ev.clipboardData?.getData('text/plain') ?? '';
+        if (shouldCollapsePastedTextToChip(plainText)) {
+          ev.preventDefault();
+          const normalized = plainText.replace(/\r\n?/g, '\n').trim();
+          const snippetId = `paste_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          const preview = normalized.replace(/\s+/g, ' ').slice(0, 160);
+          setPendingSnippets((prev) => [
+            ...prev.slice(-3),
+            {
+              id: snippetId,
+              text: normalized,
+              charCount: normalized.length,
+              preview,
+            },
+          ]);
+        }
       }
     },
-    [ingestIncomingFiles],
+    [ingestIncomingFiles, stage],
   );
 
   const submitWithMode = useCallback(
@@ -1423,7 +1570,15 @@ export function SpiritOrbDock({
       const readyFiles = pendingFiles.filter((f) => !f.uploading);
       if (pendingFiles.some((f) => f.uploading)) return;
       const trimmed = draft.trim();
-      if (!trimmed && pendingImages.length === 0 && readyFiles.length === 0) return;
+      const snippets = pendingSnippets;
+      if (
+        !trimmed &&
+        pendingImages.length === 0 &&
+        readyFiles.length === 0 &&
+        snippets.length === 0
+      ) {
+        return;
+      }
 
       const imgs = pendingImages.map(({ mimeType, data }) => ({ mimeType, data }));
       const attachedPaths = [
@@ -1433,6 +1588,7 @@ export function SpiritOrbDock({
       setDraft('');
       setPendingImages([]);
       setPendingFiles([]);
+      setPendingSnippets([]);
 
       const resolvedMode: ManagedInputMode =
         overrideMode ??
@@ -1462,22 +1618,36 @@ export function SpiritOrbDock({
       }
       setDismissedSidecarId(null);
       setDismissedReplyKey(null);
+      const joinedSnippets =
+        snippets.length > 0
+          ? snippets
+              .map((s) => `<pasted_text chars="${s.charCount}">\n${s.text}\n</pasted_text>`)
+              .join('\n\n')
+          : '';
       const baseText =
-        trimmed ||
-        (imgs.length > 0 ? t('managed.orb.imagePromptFallback') : t('managed.orb.filePromptFallback'));
+        trimmed && joinedSnippets
+          ? `${trimmed}\n\n${joinedSnippets}`
+          : trimmed ||
+            joinedSnippets ||
+            (imgs.length > 0
+              ? t('managed.orb.imagePromptFallback')
+              : t('managed.orb.filePromptFallback'));
       const finalPromptText =
         attachedPaths.length > 0
           ? `${baseText}\n\n[Workspace input files: ${attachedPaths.join(', ')}]`
           : baseText;
 
-      // Launch upward-floating delivered bubble feedback right off the capsule/orb
+      // Launch brief upward-floating delivered bubble feedback right off the capsule/orb, then evaporate
       if (stage !== 'panel') {
         const bubbleId = `sent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const totalSnippetChars = snippets.reduce((sum, item) => sum + item.charCount, 0);
         const bubbleLabel =
           trimmed ||
-          (readyFiles.length > 0
-            ? readyFiles.map((f) => f.name).join(', ')
-            : t('managed.orb.imagePromptFallback'));
+          (snippets.length > 0
+            ? t('managed.orb.pastedTextChip', { count: totalSnippetChars.toLocaleString() })
+            : readyFiles.length > 0
+              ? readyFiles.map((f) => f.name).join(', ')
+              : t('managed.orb.imagePromptFallback'));
         if (typeof window !== 'undefined') {
           if (sentBubbleDeliveredTimerRef.current !== null) {
             window.clearTimeout(sentBubbleDeliveredTimerRef.current);
@@ -1489,7 +1659,7 @@ export function SpiritOrbDock({
         setSentBubble({
           id: bubbleId,
           text: bubbleLabel,
-          attachmentCount: imgs.length + readyFiles.length,
+          attachmentCount: imgs.length + readyFiles.length + (trimmed ? snippets.length : 0),
           delivered: false,
         });
         if (typeof window !== 'undefined') {
@@ -1498,11 +1668,11 @@ export function SpiritOrbDock({
             setSentBubble((prev) =>
               prev && prev.id === bubbleId ? { ...prev, delivered: true } : prev,
             );
-          }, 220);
+          }, 180);
           sentBubbleClearTimerRef.current = window.setTimeout(() => {
             sentBubbleClearTimerRef.current = null;
             setSentBubble((prev) => (prev && prev.id === bubbleId ? null : prev));
-          }, 1650);
+          }, 1050);
         }
       }
 
@@ -1520,6 +1690,7 @@ export function SpiritOrbDock({
       onSendPrompt,
       pendingFiles,
       pendingImages,
+      pendingSnippets,
       runningMode,
       session,
       stage,
@@ -1699,8 +1870,120 @@ export function SpiritOrbDock({
     handleToggleVoice();
   };
 
+  const showOverheadSidecarCard =
+    stage !== 'panel' &&
+    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId);
+
+  const showCapsuleAttachments =
+    stage === 'capsule' &&
+    (pendingImages.length > 0 || pendingFiles.length > 0 || pendingSnippets.length > 0);
+
+  const [liveWorkingStartedAt, setLiveWorkingStartedAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (!liveVoiceWorking) {
+      setLiveWorkingStartedAt(null);
+      return;
+    }
+    setLiveWorkingStartedAt((prev) => prev ?? liveReflexTool?.startedAt ?? Date.now());
+  }, [liveReflexTool?.startedAt, liveVoiceWorking]);
+
+  const showTextOverheadThinkingPill =
+    !effectiveLiveVoiceActive &&
+    !ephemeralReply &&
+    !sentBubble &&
+    !showOverheadSidecarCard &&
+    Boolean(activeTurnTrack || pendingLocalSubmit) &&
+    (isRunning || Boolean(pendingLocalSubmit));
+
+  const showLiveOverheadThinkingPill =
+    liveVoiceWorking && !ephemeralReply && !showOverheadSidecarCard;
+
+  const showOverheadThinkingPill =
+    visible &&
+    stage !== 'panel' &&
+    !suppressOverheadThinkingPill &&
+    (showTextOverheadThinkingPill || showLiveOverheadThinkingPill);
+
+  const thinkingStartedAt =
+    pendingLocalSubmit?.submittedAt ??
+    activeTurnTrack?.startedAt ??
+    (liveReflexRunning ? liveReflexTool?.startedAt : null) ??
+    liveWorkingStartedAt ??
+    null;
+
+  // Clear `sentBubble` early as soon as reply tokens begin streaming so output feels instantaneous
+  useEffect(() => {
+    if (!sentBubble) return;
+    if (ephemeralReply) {
+      if (typeof window !== 'undefined') {
+        if (sentBubbleDeliveredTimerRef.current !== null) {
+          window.clearTimeout(sentBubbleDeliveredTimerRef.current);
+          sentBubbleDeliveredTimerRef.current = null;
+        }
+        if (sentBubbleClearTimerRef.current !== null) {
+          window.clearTimeout(sentBubbleClearTimerRef.current);
+          sentBubbleClearTimerRef.current = null;
+        }
+      }
+      setSentBubble(null);
+    }
+  }, [ephemeralReply, sentBubble]);
+
+  // Lightweight 1Hz elapsed clock ONLY while the overhead thinking pill is visible
+  useEffect(() => {
+    if (!showOverheadThinkingPill || typeof window === 'undefined') return;
+    setThinkingClockMs(Date.now());
+    const timer = window.setInterval(() => setThinkingClockMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [showOverheadThinkingPill]);
+
   if (!visible) {
-    return null;
+    if (!effectiveLiveVoiceActive) {
+      return null;
+    }
+    return (
+      <>
+        <LiveSubtitleOverlay
+          active={effectiveLiveVoiceActive}
+          style={effectiveSubtitleStyle}
+          docTheme={docTheme}
+          wallpaperTone={wallpaperTone}
+          backdropOccluded={effectiveBackdropOccluded}
+          userCaption={effectiveUserCaption}
+          assistantCaption={effectiveAssistantCaption}
+          fallbackCaption={effectiveLiveCaption}
+          topBannerVisible={topBannerVisible}
+          orbAnchor={safePoint.anchor}
+          usePortal={useSubtitlePortal}
+        />
+        <div
+          className="hi0-voice-overlay-pill"
+          role="status"
+          aria-live="polite"
+          data-status={effectiveLiveVoiceStatus}
+        >
+          <span className="hi0-voice-overlay-pill__dot" aria-hidden="true" />
+          <span>
+            {effectiveLiveVoiceStatus === 'speaking'
+              ? t('managed.voice.speaking')
+              : effectiveLiveVoiceStatus === 'connecting'
+                ? t('managed.voice.connecting')
+                : t('managed.voice.listening')}
+          </span>
+          <button
+            type="button"
+            className="hi0-voice-overlay-pill__btn hi0-voice-overlay-pill__btn--end"
+            onClick={() => {
+              liveVoice.stop();
+            }}
+            aria-label={t('managed.voice.stopAria')}
+            title={t('managed.voice.stopAria')}
+          >
+            <Square size={11} aria-hidden="true" />
+          </button>
+        </div>
+      </>
+    );
   }
 
   const panelSide = safePoint.panelSide;
@@ -1751,26 +2034,27 @@ export function SpiritOrbDock({
         ? capsuleStyle
         : undefined;
 
-  const showOverheadSidecarCard =
-    stage !== 'panel' &&
-    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId);
-
-  const showCapsuleAttachments =
-    stage === 'capsule' && (pendingImages.length > 0 || pendingFiles.length > 0);
-
-  const showOverheadThinkingPill =
-    stage !== 'panel' &&
-    !effectiveLiveVoiceActive &&
-    !ephemeralReply &&
-    !sentBubble &&
-    !showOverheadSidecarCard &&
-    Boolean(activeTurnTrack || pendingLocalSubmit) &&
-    (isRunning || Boolean(pendingLocalSubmit));
+  const activeHumanToolName =
+    runningTool?.toolName || heartbeat?.activeToolName || liveEffectiveToolName;
+  const baseHumanActivityLabel = formatManagedActivityLabel(activeHumanToolName, t);
+  const liveActivityDetail =
+    liveReflexRunning && liveReflexTool?.detail ? liveReflexTool.detail : null;
+  const humanActivityLabel = liveActivityDetail
+    ? `${baseHumanActivityLabel} · ${liveActivityDetail}`
+    : baseHumanActivityLabel;
+  const thinkingElapsedSec =
+    showOverheadThinkingPill && thinkingStartedAt
+      ? Math.max(0, Math.floor((thinkingClockMs - thinkingStartedAt) / 1000))
+      : 0;
 
   const bubbleLiftDir = safePoint.verticalZone === 'top' ? -1 : 1;
 
   const microKeyboardSide: 'left' | 'right' =
     safePoint.horizontalAlign === 'right' ? 'left' : 'right';
+  const settingsSatelliteSide: 'left' | 'right' =
+    safePoint.horizontalAlign === 'center' ? 'left' : microKeyboardSide;
+  const settingsSatelliteSlot: '0' | '1' =
+    safePoint.horizontalAlign === 'center' || !configured ? '0' : '1';
 
   return (
     <>
@@ -1792,11 +2076,18 @@ export function SpiritOrbDock({
         active={effectiveLiveVoiceActive}
         style={effectiveSubtitleStyle}
         docTheme={docTheme}
+        wallpaperTone={wallpaperTone}
+        backdropOccluded={effectiveBackdropOccluded}
         userCaption={effectiveUserCaption}
         assistantCaption={effectiveAssistantCaption}
         fallbackCaption={effectiveLiveCaption}
         topBannerVisible={topBannerVisible}
         orbAnchor={safePoint.anchor}
+        extraBottomOffsetPx={
+          showOverheadThinkingPill && effectiveLiveVoiceActive && safePoint.verticalZone === 'bottom'
+            ? 40
+            : 0
+        }
         usePortal={useSubtitlePortal}
       />
 
@@ -1821,6 +2112,7 @@ export function SpiritOrbDock({
         ref={rootRef}
         className="hi0-spirit-dock"
         data-stage={stage}
+        data-configured={configured ? 'true' : 'false'}
         data-edge={rail.edge}
         data-anchor={safePoint.anchor}
         data-vzone={safePoint.verticalZone}
@@ -2026,11 +2318,12 @@ export function SpiritOrbDock({
                     <span />
                     <span />
                   </span>
-                  <span className="hi0-spirit-thinking-pill__label">
-                    {runningTool?.toolName ||
-                      heartbeat?.activeToolName ||
-                      t('managed.stage.thinking')}
-                  </span>
+                  <span className="hi0-spirit-thinking-pill__label">{humanActivityLabel}</span>
+                  {thinkingElapsedSec >= 2 ? (
+                    <span className="hi0-spirit-thinking-pill__clock tabular-nums">
+                      {formatCompactElapsedClock(thinkingElapsedSec)}
+                    </span>
+                  ) : null}
                 </motion.div>
               ) : null}
             </AnimatePresence>
@@ -2044,6 +2337,29 @@ export function SpiritOrbDock({
                       type="button"
                       onClick={() =>
                         setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      aria-label={t('common.close')}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                {pendingSnippets.map((snippet) => (
+                  <span
+                    key={snippet.id}
+                    className="hi0-spirit-file-chip hi0-spirit-file-chip--snippet"
+                    title={snippet.preview}
+                  >
+                    <FileText size={11.5} aria-hidden="true" />
+                    <span className="hi0-spirit-file-chip__name tabular-nums">
+                      {t('managed.orb.pastedTextChip', {
+                        count: snippet.charCount.toLocaleString(),
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingSnippets((prev) => prev.filter((item) => item.id !== snippet.id))
                       }
                       aria-label={t('common.close')}
                     >
@@ -2152,6 +2468,7 @@ export function SpiritOrbDock({
               <motion.div
                 key="spirit-orb-cluster"
                 className="hi0-spirit-orb-cluster"
+                data-dormant={!configured ? 'true' : undefined}
                 data-live-voice={effectiveLiveVoiceActive ? 'true' : undefined}
                 data-voice-status={effectiveLiveVoiceActive ? effectiveLiveVoiceStatus : undefined}
                 style={
@@ -2166,14 +2483,34 @@ export function SpiritOrbDock({
                 onPointerEnter={scheduleHoverOpen}
                 onPointerLeave={scheduleHoverClose}
               >
+                {!configured && orbHovered && !dragOffset && !visibleVoiceError ? (
+                  <div
+                    className="hi0-spirit-dock__hover-tip"
+                    role="tooltip"
+                    data-placement={safePoint.tooltipPlacement}
+                    data-halign={safePoint.horizontalAlign}
+                  >
+                    <span
+                      className="hi0-spirit-dock__hover-dot"
+                      data-state="dormant"
+                      aria-hidden="true"
+                    />
+                    <span className="hi0-spirit-dock__hover-text">
+                      {t('managed.orb.dormantHoverHint')}
+                    </span>
+                  </div>
+                ) : null}
+
                 <button
                   type="button"
                   className="hi0-spirit-orb-btn"
-                  aria-pressed={effectiveLiveVoiceActive}
+                  aria-pressed={configured ? effectiveLiveVoiceActive : undefined}
                   aria-label={
-                    effectiveLiveVoiceActive
-                      ? t('managed.orb.voiceToggleOffAria')
-                      : t('managed.orb.wakeAria')
+                    !configured
+                      ? t('managed.orb.dormantWakeAria')
+                      : effectiveLiveVoiceActive
+                        ? t('managed.orb.voiceToggleOffAria')
+                        : t('managed.orb.wakeAria')
                   }
                   onFocus={scheduleHoverOpen}
                   onBlur={scheduleHoverClose}
@@ -2193,12 +2530,14 @@ export function SpiritOrbDock({
                   />
                 </button>
 
-                {/* Q2 = Option A: Restrained hover-only micro-keyboard entry (`⌘K`) */}
-                {!dragOffset ? (
+                {/* Hover-only micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
+                {configured && !dragOffset ? (
                   <button
                     type="button"
                     className="hi0-spirit-orb-kbd-trigger"
+                    data-satellite="keyboard"
                     data-side={microKeyboardSide}
+                    data-slot="0"
                     data-visible={String(orbHovered)}
                     aria-label={t('managed.orb.typeTriggerAria')}
                     title={t('managed.orb.typeTriggerAria')}
@@ -2211,6 +2550,32 @@ export function SpiritOrbDock({
                     }}
                   >
                     <Keyboard size={13} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                ) : null}
+
+                {!dragOffset ? (
+                  <button
+                    type="button"
+                    className="hi0-spirit-orb-settings-trigger"
+                    data-satellite="settings"
+                    data-side={settingsSatelliteSide}
+                    data-slot={settingsSatelliteSlot}
+                    data-visible={String(orbHovered)}
+                    aria-label={t('managed.orb.settingsTriggerAria')}
+                    title={t('managed.orb.settingsTriggerAria')}
+                    onFocus={scheduleHoverOpen}
+                    onBlur={scheduleHoverClose}
+                    onPointerDown={(ev) => ev.stopPropagation()}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      if (onOpenSystemSettings) {
+                        onOpenSystemSettings();
+                      } else {
+                        onOpenAgentSettings();
+                      }
+                    }}
+                  >
+                    <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
                   </button>
                 ) : null}
               </motion.div>
@@ -2299,11 +2664,7 @@ export function SpiritOrbDock({
                       <span className="hi0-spirit-panel__status" data-busy={isRunning}>
                         <span className="hi0-spirit-panel__dot" aria-hidden="true" />
                         <span>
-                          {isRunning
-                            ? runningTool?.toolName ||
-                              heartbeat?.activeToolName ||
-                              t('managed.stage.thinking')
-                            : t('managed.orb.ready')}
+                          {isRunning ? humanActivityLabel : t('managed.orb.ready')}
                         </span>
                       </span>
                     </div>
@@ -2483,7 +2844,7 @@ export function SpiritOrbDock({
                     </div>
                   ) : null}
 
-                  {pendingImages.length > 0 || pendingFiles.length > 0 ? (
+                  {pendingImages.length > 0 || pendingFiles.length > 0 || pendingSnippets.length > 0 ? (
                     <div className="hi0-spirit-panel__imgs">
                       {pendingImages.map((img, idx) => (
                         <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
@@ -2492,6 +2853,31 @@ export function SpiritOrbDock({
                             type="button"
                             onClick={() =>
                               setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            aria-label={t('common.close')}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      ))}
+                      {pendingSnippets.map((snippet) => (
+                        <span
+                          key={snippet.id}
+                          className="hi0-spirit-file-chip hi0-spirit-file-chip--snippet"
+                          title={snippet.preview}
+                        >
+                          <FileText size={11.5} aria-hidden="true" />
+                          <span className="hi0-spirit-file-chip__name tabular-nums">
+                            {t('managed.orb.pastedTextChip', {
+                              count: snippet.charCount.toLocaleString(),
+                            })}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingSnippets((prev) =>
+                                prev.filter((item) => item.id !== snippet.id),
+                              )
                             }
                             aria-label={t('common.close')}
                           >

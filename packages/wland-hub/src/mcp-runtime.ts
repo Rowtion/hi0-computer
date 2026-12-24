@@ -4507,7 +4507,7 @@ export function createMcpRuntime(options: {
     cdpPort?: number;
     awaitPromise?: boolean;
   }): Promise<ToolResponse<unknown>> {
-    const blocked = arbiter.guardMcpTool('ui_observe', {});
+    const blocked = arbiter.guardMcpTool('ui_act', {});
     if (blocked) {
       return blocked;
     }

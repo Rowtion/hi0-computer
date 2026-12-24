@@ -47,6 +47,59 @@ export const HI0_UI_ALLOWED_INTENTS: readonly Hi0UiActionIntent[] = [
 
 const ALLOWED_INTENT_SET = new Set<string>(HI0_UI_ALLOWED_INTENTS);
 const ALLOWED_TONES = new Set<Hi0UiTone>(['neutral', 'info', 'success', 'warning', 'danger']);
+
+export type Hi0UiEditorialIcon =
+  | 'sun'
+  | 'partly-cloudy'
+  | 'cloud'
+  | 'rain'
+  | 'drizzle'
+  | 'storm'
+  | 'snow'
+  | 'fog'
+  | 'wind'
+  | 'moon'
+  | 'trend-up'
+  | 'trend-down'
+  | 'clock'
+  | 'globe'
+  | 'compass';
+
+const ALLOWED_EDITORIAL_ICONS = new Set<Hi0UiEditorialIcon>([
+  'sun',
+  'partly-cloudy',
+  'cloud',
+  'rain',
+  'drizzle',
+  'storm',
+  'snow',
+  'fog',
+  'wind',
+  'moon',
+  'trend-up',
+  'trend-down',
+  'clock',
+  'globe',
+  'compass',
+]);
+
+function cleanEditorialIcon(raw: unknown): Hi0UiEditorialIcon | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const k = raw.trim().toLowerCase().replace(/[_\s]+/g, '-');
+  if (ALLOWED_EDITORIAL_ICONS.has(k as Hi0UiEditorialIcon)) {
+    return k as Hi0UiEditorialIcon;
+  }
+  if (k === 'clear' || k === 'sunny') return 'sun';
+  if (k === 'cloudy' || k === 'overcast') return 'cloud';
+  if (k === 'partly' || k === 'sun-cloud' || k === 'cloud-sun') return 'partly-cloudy';
+  if (k === 'showers' || k === 'rainy' || k === 'heavy-rain') return 'rain';
+  if (k === 'thunder' || k === 'thunderstorm' || k === 'lightning') return 'storm';
+  if (k === 'snowy' || k === 'sleet') return 'snow';
+  if (k === 'mist' || k === 'haze' || k === 'foggy') return 'fog';
+  if (k === 'windy' || k === 'breeze') return 'wind';
+  if (k === 'night' || k === 'clear-night') return 'moon';
+  return undefined;
+}
 const ALLOWED_SLOTS = new Set<Hi0UiSlot>([
   'top-left',
   'middle-left',
@@ -155,6 +208,108 @@ export interface Hi0UiBarChartNode {
   max?: number;
   unit?: string;
   orientation?: 'vertical' | 'horizontal';
+}
+
+export interface Hi0UiHeroStatNode {
+  type: 'hero-stat';
+  id?: string;
+  icon?: Hi0UiEditorialIcon;
+  value?: string | number;
+  expression?: string;
+  format?: 'number' | 'currency' | 'percent' | 'integer';
+  decimals?: number;
+  prefix?: string;
+  unit?: string;
+  label?: string;
+  detail?: string;
+  delta?: string;
+  tone?: Hi0UiTone;
+}
+
+export interface Hi0UiRangeListItem {
+  label: string;
+  icon?: Hi0UiEditorialIcon;
+  badge?: string;
+  low: number;
+  high: number;
+  lowLabel?: string;
+  highLabel?: string;
+  current?: number;
+  tone?: Hi0UiTone;
+}
+
+export interface Hi0UiRangeListNode {
+  type: 'range-list';
+  id?: string;
+  title?: string;
+  unit?: string;
+  min?: number;
+  max?: number;
+  palette?: 'thermal' | 'cool' | 'editorial';
+  footnote?: string;
+  items: Hi0UiRangeListItem[];
+}
+
+export interface Hi0UiDonutItem {
+  label: string;
+  value?: number;
+  expression?: string;
+  displayValue?: string;
+  percent?: string;
+  tone?: Hi0UiTone;
+}
+
+export interface Hi0UiDonutNode {
+  type: 'donut';
+  id?: string;
+  title?: string;
+  subtitle?: string;
+  centerValue?: string | number;
+  centerLabel?: string;
+  unit?: string;
+  items: Hi0UiDonutItem[];
+}
+
+export interface Hi0UiCalloutNode {
+  type: 'callout';
+  id?: string;
+  title?: string;
+  content: string;
+  items?: string[];
+  tone?: Hi0UiTone;
+}
+
+export interface Hi0UiListItem {
+  title: string;
+  detail?: string;
+  index?: string;
+  icon?: Hi0UiEditorialIcon;
+  meta?: string;
+  tone?: Hi0UiTone;
+  sourceUrl?: string;
+}
+
+export interface Hi0UiListNode {
+  type: 'list';
+  id?: string;
+  title?: string;
+  ordered?: boolean;
+  items: Hi0UiListItem[];
+}
+
+export interface Hi0UiTimelineItem {
+  time?: string;
+  title: string;
+  detail?: string;
+  status?: 'done' | 'active' | 'upcoming';
+  tone?: Hi0UiTone;
+}
+
+export interface Hi0UiTimelineNode {
+  type: 'timeline';
+  id?: string;
+  title?: string;
+  items: Hi0UiTimelineItem[];
 }
 
 export interface Hi0UiProgressNode {
@@ -293,7 +448,7 @@ export interface Hi0UiActionButtonNode {
   includeState?: boolean;
 }
 
-export type Hi0UiNode =
+export type Hi0UiNode = (
   | Hi0UiCardNode
   | Hi0UiStackNode
   | Hi0UiRowNode
@@ -301,6 +456,12 @@ export type Hi0UiNode =
   | Hi0UiTabsNode
   | Hi0UiDividerNode
   | Hi0UiMetricNode
+  | Hi0UiHeroStatNode
+  | Hi0UiRangeListNode
+  | Hi0UiDonutNode
+  | Hi0UiCalloutNode
+  | Hi0UiListNode
+  | Hi0UiTimelineNode
   | Hi0UiSparklineNode
   | Hi0UiBarChartNode
   | Hi0UiProgressNode
@@ -314,7 +475,11 @@ export type Hi0UiNode =
   | Hi0UiSegmentedNode
   | Hi0UiSelectNode
   | Hi0UiChecklistNode
-  | Hi0UiActionButtonNode;
+  | Hi0UiActionButtonNode
+) & {
+  /** Optional relative flex weight (A2UI-style asymmetric row split, e.g. 2 vs 1). */
+  weight?: number;
+};
 
 export interface Hi0UiDocument {
   version: 1;
@@ -890,6 +1055,17 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
     return null;
   }
   const obj = raw as Record<string, unknown>;
+  const rawWeight = cleanFiniteNum(obj.weight);
+  const weight =
+    rawWeight !== undefined && rawWeight > 0
+      ? Math.max(0.25, Math.min(12, Number(rawWeight.toFixed(2))))
+      : undefined;
+  const parsed = normalizeHi0UiNodeCore(obj, depth);
+  if (!parsed) return null;
+  return weight !== undefined ? { ...parsed, weight } : parsed;
+}
+
+function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi0UiNode | null {
   const rawType =
     typeof obj.type === 'string'
       ? obj.type.trim().toLowerCase()
@@ -1119,6 +1295,263 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
         ...(max !== undefined && max > 0 ? { max } : {}),
         ...(unit ? { unit } : {}),
         ...(orientation ? { orientation } : {}),
+      };
+    }
+
+    case 'hero-stat':
+    case 'hero': {
+      const value =
+        typeof obj.value === 'number' && Number.isFinite(obj.value)
+          ? obj.value
+          : cleanStr(obj.value, 64);
+      const expression = cleanExpression(obj.expression ?? obj.formula);
+      if (value === undefined && !expression) return null;
+      const icon = cleanEditorialIcon(obj.icon ?? obj.condition);
+      const rawFmt = typeof obj.format === 'string' ? obj.format.trim().toLowerCase() : '';
+      const format =
+        rawFmt === 'number' || rawFmt === 'currency' || rawFmt === 'percent' || rawFmt === 'integer'
+          ? rawFmt
+          : undefined;
+      const rawDec = cleanFiniteNum(obj.decimals);
+      const decimals =
+        rawDec !== undefined ? Math.max(0, Math.min(6, Math.trunc(rawDec))) : undefined;
+      const prefix = cleanStr(obj.prefix, 16);
+      const unit = cleanStr(obj.unit ?? obj.suffix, 24);
+      const label = cleanStr(obj.label ?? obj.title, 100);
+      const detail = cleanStr(obj.detail ?? obj.subtitle ?? obj.description, 240);
+      const delta = cleanStr(obj.delta, 48);
+      const tone = cleanTone(obj.tone);
+      return {
+        type: 'hero-stat',
+        ...(id ? { id } : {}),
+        ...(icon ? { icon } : {}),
+        ...(value !== undefined ? { value } : {}),
+        ...(expression ? { expression } : {}),
+        ...(format ? { format } : {}),
+        ...(decimals !== undefined ? { decimals } : {}),
+        ...(prefix ? { prefix } : {}),
+        ...(unit ? { unit } : {}),
+        ...(label ? { label } : {}),
+        ...(detail ? { detail } : {}),
+        ...(delta ? { delta } : {}),
+        ...(tone ? { tone } : {}),
+      };
+    }
+
+    case 'range-list':
+    case 'range-bars': {
+      const rawItems = Array.isArray(obj.items)
+        ? obj.items
+        : Array.isArray(obj.rows)
+          ? obj.rows
+          : null;
+      if (!rawItems) return null;
+      const items: Hi0UiRangeListItem[] = [];
+      for (const entry of rawItems.slice(0, 20)) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, unknown>;
+        const label = cleanStr(rec.label ?? rec.day ?? rec.name, 48);
+        const low = cleanFiniteNum(rec.low ?? rec.min);
+        const high = cleanFiniteNum(rec.high ?? rec.max);
+        if (!label || low === undefined || high === undefined) continue;
+        const lo = Math.min(low, high);
+        const hi = Math.max(low, high);
+        const icon = cleanEditorialIcon(rec.icon ?? rec.condition);
+        const badge = cleanStr(rec.badge ?? rec.precip ?? rec.meta, 24);
+        const lowLabel = cleanStr(rec.lowLabel, 24);
+        const highLabel = cleanStr(rec.highLabel, 24);
+        const current = cleanFiniteNum(rec.current);
+        const tone = cleanTone(rec.tone);
+        items.push({
+          label,
+          ...(icon ? { icon } : {}),
+          ...(badge ? { badge } : {}),
+          low: lo,
+          high: hi,
+          ...(lowLabel ? { lowLabel } : {}),
+          ...(highLabel ? { highLabel } : {}),
+          ...(current !== undefined ? { current } : {}),
+          ...(tone ? { tone } : {}),
+        });
+      }
+      if (items.length === 0) return null;
+      const title = cleanStr(obj.title ?? obj.label, 120);
+      const unit = cleanStr(obj.unit, 16);
+      const min = cleanFiniteNum(obj.min);
+      const max = cleanFiniteNum(obj.max);
+      const rawPalette = typeof obj.palette === 'string' ? obj.palette.trim().toLowerCase() : '';
+      const palette =
+        rawPalette === 'thermal' || rawPalette === 'cool' || rawPalette === 'editorial'
+          ? rawPalette
+          : undefined;
+      const footnote = cleanStr(obj.footnote ?? obj.caption, 200);
+      return {
+        type: 'range-list',
+        ...(id ? { id } : {}),
+        ...(title ? { title } : {}),
+        ...(unit ? { unit } : {}),
+        ...(min !== undefined ? { min } : {}),
+        ...(max !== undefined ? { max } : {}),
+        ...(palette ? { palette } : {}),
+        ...(footnote ? { footnote } : {}),
+        items,
+      };
+    }
+
+    case 'donut':
+    case 'donut-chart': {
+      const rawItems = Array.isArray(obj.items)
+        ? obj.items
+        : Array.isArray(obj.segments)
+          ? obj.segments
+          : Array.isArray(obj.data)
+            ? obj.data
+            : null;
+      if (!rawItems) return null;
+      const items: Hi0UiDonutItem[] = [];
+      for (const entry of rawItems.slice(0, 12)) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, unknown>;
+        const label = cleanStr(rec.label ?? rec.name, 64);
+        if (!label) continue;
+        const value = cleanFiniteNum(rec.value);
+        const expression = cleanExpression(rec.expression);
+        if (value === undefined && !expression) continue;
+        const displayValue = cleanStr(rec.displayValue, 32);
+        const percent = cleanStr(rec.percent, 16);
+        const tone = cleanTone(rec.tone);
+        items.push({
+          label,
+          ...(value !== undefined ? { value } : {}),
+          ...(expression ? { expression } : {}),
+          ...(displayValue ? { displayValue } : {}),
+          ...(percent ? { percent } : {}),
+          ...(tone ? { tone } : {}),
+        });
+      }
+      if (items.length === 0) return null;
+      const title = cleanStr(obj.title ?? obj.label, 120);
+      const subtitle = cleanStr(obj.subtitle, 140);
+      const centerValue =
+        typeof obj.centerValue === 'number' && Number.isFinite(obj.centerValue)
+          ? obj.centerValue
+          : cleanStr(obj.centerValue, 32);
+      const centerLabel = cleanStr(obj.centerLabel, 32);
+      const unit = cleanStr(obj.unit, 24);
+      return {
+        type: 'donut',
+        ...(id ? { id } : {}),
+        ...(title ? { title } : {}),
+        ...(subtitle ? { subtitle } : {}),
+        ...(centerValue !== undefined ? { centerValue } : {}),
+        ...(centerLabel ? { centerLabel } : {}),
+        ...(unit ? { unit } : {}),
+        items,
+      };
+    }
+
+    case 'callout': {
+      const content = cleanStr(obj.content ?? obj.text ?? obj.body, 1600);
+      const title = cleanStr(obj.title ?? obj.label, 120);
+      const items: string[] = [];
+      if (Array.isArray(obj.items)) {
+        for (const it of obj.items.slice(0, 12)) {
+          const s = cleanStr(it, 260);
+          if (s) items.push(s);
+        }
+      }
+      if (!content && items.length === 0) return null;
+      const tone = cleanTone(obj.tone);
+      return {
+        type: 'callout',
+        ...(id ? { id } : {}),
+        ...(title ? { title } : {}),
+        content: content ?? '',
+        ...(items.length > 0 ? { items } : {}),
+        ...(tone ? { tone } : {}),
+      };
+    }
+
+    case 'list': {
+      const rawItems = Array.isArray(obj.items) ? obj.items : null;
+      if (!rawItems) return null;
+      const items: Hi0UiListItem[] = [];
+      for (const entry of rawItems.slice(0, 24)) {
+        if (typeof entry === 'string') {
+          const text = cleanStr(entry, 240);
+          if (text) items.push({ title: text });
+          continue;
+        }
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, unknown>;
+        const title = cleanStr(rec.title ?? rec.label ?? rec.name, 160);
+        if (!title) continue;
+        const detail = cleanStr(rec.detail ?? rec.description ?? rec.subtitle, 400);
+        const index = cleanStr(rec.index ?? rec.number, 12);
+        const icon = cleanEditorialIcon(rec.icon);
+        const meta = cleanStr(rec.meta ?? rec.value ?? rec.badge, 48);
+        const tone = cleanTone(rec.tone);
+        const rawUrl = rec.sourceUrl ?? rec.url;
+        const sourceUrl = isValidHi0UiActionUrl(rawUrl) ? rawUrl.trim() : undefined;
+        items.push({
+          title,
+          ...(detail ? { detail } : {}),
+          ...(index ? { index } : {}),
+          ...(icon ? { icon } : {}),
+          ...(meta ? { meta } : {}),
+          ...(tone ? { tone } : {}),
+          ...(sourceUrl ? { sourceUrl } : {}),
+        });
+      }
+      if (items.length === 0) return null;
+      const title = cleanStr(obj.title ?? obj.label, 120);
+      return {
+        type: 'list',
+        ...(id ? { id } : {}),
+        ...(title ? { title } : {}),
+        ...(obj.ordered === true ? { ordered: true } : {}),
+        items,
+      };
+    }
+
+    case 'timeline': {
+      const rawItems = Array.isArray(obj.items)
+        ? obj.items
+        : Array.isArray(obj.steps)
+          ? obj.steps
+          : Array.isArray(obj.events)
+            ? obj.events
+            : null;
+      if (!rawItems) return null;
+      const items: Hi0UiTimelineItem[] = [];
+      for (const entry of rawItems.slice(0, 20)) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, unknown>;
+        const title = cleanStr(rec.title ?? rec.label, 160);
+        if (!title) continue;
+        const time = cleanStr(rec.time ?? rec.date ?? rec.step, 48);
+        const detail = cleanStr(rec.detail ?? rec.description ?? rec.subtitle, 400);
+        const rawStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
+        const status =
+          rawStatus === 'done' || rawStatus === 'active' || rawStatus === 'upcoming'
+            ? rawStatus
+            : undefined;
+        const tone = cleanTone(rec.tone);
+        items.push({
+          ...(time ? { time } : {}),
+          title,
+          ...(detail ? { detail } : {}),
+          ...(status ? { status } : {}),
+          ...(tone ? { tone } : {}),
+        });
+      }
+      if (items.length === 0) return null;
+      const title = cleanStr(obj.title ?? obj.label, 120);
+      return {
+        type: 'timeline',
+        ...(id ? { id } : {}),
+        ...(title ? { title } : {}),
+        items,
       };
     }
 
@@ -2226,6 +2659,94 @@ export function interpolateHi0UiPrompt(
     .map(([k, v]) => `${k}=${Array.isArray(v) ? `[${v.join(', ')}]` : String(v)}`)
     .join(', ');
   return `${replaced} (${summary})`;
+}
+
+export type Hi0UiCardSize = 'compact' | 'editorial' | 'wide';
+
+/**
+ * Classifies a `Hi0UiDocument` into intrinsic Apple Editorial proportions so a crisp weather
+ * widget or quick snapshot floats naturally at ~480px wide instead of stretching into a giant
+ * 1280px empty billboard, while rich tables, tabbed briefs, and multi-column spreads expand wide.
+ */
+export function classifyHi0UiDocumentSize(
+  doc: Hi0UiDocument | null | undefined,
+): Hi0UiCardSize {
+  if (!doc?.root) return 'editorial';
+  let hasWidePrimitive = false;
+  let hasWeightedSpread = false;
+  let hasMultiColCards = false;
+  let chartOrTimelineCount = 0;
+  let maxGridCols = 1;
+  let cardCount = 0;
+  let topBlocks = 0;
+
+  const visit = (node: Hi0UiNode, depth: number) => {
+    if (depth <= 1 && node.type !== 'stack' && node.type !== 'divider') {
+      topBlocks += 1;
+    }
+    switch (node.type) {
+      case 'table':
+      case 'tabs':
+      case 'code':
+        hasWidePrimitive = true;
+        break;
+      case 'bar-chart':
+      case 'donut':
+      case 'sparkline':
+      case 'timeline':
+        chartOrTimelineCount += 1;
+        break;
+      case 'card':
+        cardCount += 1;
+        for (const child of node.children) visit(child, depth + 1);
+        break;
+      case 'row': {
+        const weighted = node.children.some(
+          (c) => typeof c.weight === 'number' && Number.isFinite(c.weight) && c.weight > 0,
+        );
+        const complexCount = node.children.filter(
+          (c) =>
+            c.type === 'card' ||
+            c.type === 'bar-chart' ||
+            c.type === 'donut' ||
+            c.type === 'range-list' ||
+            c.type === 'list' ||
+            c.type === 'timeline' ||
+            c.type === 'table',
+        ).length;
+        if (weighted || complexCount >= 2) {
+          hasWeightedSpread = true;
+        }
+        for (const child of node.children) visit(child, depth + 1);
+        break;
+      }
+      case 'grid': {
+        const cols = node.columns ?? 2;
+        if (cols > maxGridCols) maxGridCols = cols;
+        const cardChildren = node.children.filter((c) => c.type === 'card').length;
+        if (cols >= 2 && cardChildren >= 2) {
+          hasMultiColCards = true;
+        }
+        for (const child of node.children) visit(child, depth + 1);
+        break;
+      }
+      case 'stack':
+        for (const child of node.children) visit(child, depth + 1);
+        break;
+      default:
+        break;
+    }
+  };
+
+  visit(doc.root, 0);
+
+  if (hasWidePrimitive || hasWeightedSpread || (maxGridCols >= 3 && chartOrTimelineCount >= 1)) {
+    return 'wide';
+  }
+  if (!hasMultiColCards && cardCount <= 1 && chartOrTimelineCount <= 1 && topBlocks <= 6) {
+    return 'compact';
+  }
+  return 'editorial';
 }
 
 export function resetHi0UiStateStoreForTest(): void {

@@ -722,6 +722,7 @@ describe('Phase 2 Zero-Public-IP Agent-Identity Connectors (Telegram Long-Pollin
             state: 'open',
             body: 'Concurrent requests refresh token twice and invalidate the session.',
             html_url: 'https://github.com/acme/webapp/issues/42',
+            author_association: 'OWNER',
             user: { login: 'maintainer_dan', type: 'User' },
           }),
         );
@@ -737,6 +738,7 @@ describe('Phase 2 Zero-Public-IP Agent-Identity Connectors (Telegram Long-Pollin
             body: '@hi0-agent please reproduce this in the container, run unit tests, and open a PR!',
             html_url: 'https://github.com/acme/webapp/issues/42#issuecomment-9001',
             created_at: '2026-12-20T00:02:00Z',
+            author_association: 'OWNER',
             user: { login: 'maintainer_dan', type: 'User' },
           }),
         );

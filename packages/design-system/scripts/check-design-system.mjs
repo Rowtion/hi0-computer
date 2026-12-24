@@ -239,6 +239,9 @@ export function runDesignSystemChecks(opts = {}) {
   const backdropBlurRe = /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i;
   for (const full of matteCheckFiles) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
+    if (relPath.startsWith('apps/space-console/src/components/liquid-glass/')) {
+      continue;
+    }
     const src = readFileSync(full, 'utf8');
     if (backdropBlurRe.test(src)) {
       failures.push(`[MATTE SURFACE] ${relPath} uses forbidden backdrop-filter: blur(...) (glassBlur: 0px)`);

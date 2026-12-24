@@ -1,14 +1,16 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   Bot,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   CornerDownLeft,
   KeyRound,
   Plus,
   Send,
   Square,
-  Terminal,
   Trash2,
 } from 'lucide-react';
 import {
@@ -20,8 +22,16 @@ import {
   SegmentedControl,
   Textarea,
 } from '../ui';
+import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { useI18n } from '../i18n';
-import { formatClockTime } from '../native-apps/activity-helpers';
+import { buildOutputThumbUrl, isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
+import {
+  deliverableMicroBadge,
+  parseManagedToolTrace,
+  resolveTaskDisplayTitle,
+} from '../lib/task-history-model';
+import { formatByteSize, formatClockTime } from '../native-apps/activity-helpers';
+import type { LiveWorkspaceOutput } from '../types/activity';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import type {
@@ -38,10 +48,19 @@ export interface ManagedSessionDetailViewProps {
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
+  /** Deliverables strictly belonging to this task/session (matched by sessionId). */
+  taskOutputs?: readonly LiveWorkspaceOutput[];
+  /** Full workspace outputs map so per-step paths resolve to clickable Quick Look previews. */
+  outputsByRel?: ReadonlyMap<string, LiveWorkspaceOutput>;
   sending?: boolean;
   lastError?: string | null;
   onCreateSession: () => void | Promise<unknown>;
   onDeleteSession: (sessionId: string) => void | Promise<unknown>;
+  onOpenOutput?: (
+    path: string,
+    siblings?: LiveWorkspaceOutput[],
+    originRect?: QuickLookOriginRect | null,
+  ) => void;
   onSendPrompt: (
     text: string,
     mode?: ManagedInputMode,
@@ -65,59 +84,253 @@ function formatTraceDuration(trace: ManagedToolTrace): string {
   return `${(ms / 1000).toFixed(1)} s`;
 }
 
-function ToolTracesList({ traces }: { traces: readonly ManagedToolTrace[] }) {
+function cleanOutputTitle(item: LiveWorkspaceOutput): string {
+  const explicit = item.title?.trim();
+  if (explicit) return explicit;
+  return item.name.replace(/^\d{4}-\d{2}-\d{2}-/, '').replace(/\.[^.]+$/, '') || item.name;
+}
+
+function DeliverablePreviewChip({
+  item,
+  siblings,
+  compact = false,
+  onOpenOutput,
+}: {
+  item: LiveWorkspaceOutput;
+  siblings: LiveWorkspaceOutput[];
+  compact?: boolean;
+  onOpenOutput?: (
+    path: string,
+    siblings?: LiveWorkspaceOutput[],
+    originRect?: QuickLookOriginRect | null,
+  ) => void;
+}) {
+  const rel = normalizeWorkspaceRel(item.path);
+  const title = cleanOutputTitle(item);
+  const isImg = isImageOutputItem(item);
+  const badge = deliverableMicroBadge(item.name);
+
+  return (
+    <button
+      type="button"
+      className={compact ? 'hi0-msess__out-chip hi0-msess__out-chip--compact' : 'hi0-msess__out-chip'}
+      data-kind={badge.kind}
+      title={item.path}
+      onClick={(ev) => {
+        if (!onOpenOutput) return;
+        const rect = ev.currentTarget.getBoundingClientRect();
+        onOpenOutput(rel, siblings, {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        });
+      }}
+    >
+      {isImg ? (
+        <span className="hi0-msess__out-thumb" aria-hidden="true">
+          <img
+            src={buildOutputThumbUrl(item.previewPath || rel, item.mtimeMs, 160)}
+            alt=""
+            loading="lazy"
+            draggable={false}
+          />
+        </span>
+      ) : (
+        <span className="hi0-msess__out-ext" data-kind={badge.kind} aria-hidden="true">
+          {badge.ext}
+        </span>
+      )}
+
+      <span className="hi0-msess__out-info">
+        <span className="hi0-msess__out-name">{title}</span>
+        {!compact && item.size > 0 ? (
+          <span className="hi0-msess__out-size">{formatByteSize(item.size)}</span>
+        ) : null}
+      </span>
+
+      <ArrowUpRight size={12.5} className="hi0-msess__out-arrow" aria-hidden="true" />
+    </button>
+  );
+}
+
+function ToolTracesList({
+  traces,
+  outputsByRel,
+  taskOutputs,
+  onOpenOutput,
+}: {
+  traces: readonly ManagedToolTrace[];
+  outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>;
+  taskOutputs: LiveWorkspaceOutput[];
+  onOpenOutput?: (
+    path: string,
+    siblings?: LiveWorkspaceOutput[],
+    originRect?: QuickLookOriginRect | null,
+  ) => void;
+}) {
+  const { t, tp, locale } = useI18n();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   if (traces.length === 0) return null;
 
+  const handleCopy = (id: string, text: string) => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).catch(() => null);
+    setCopiedId(id);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1400);
+  };
+
   return (
-    <div className="hi0-msess__tools">
+    <div className="hi0-msess__steps" role="list">
       {traces.map((tr) => {
-        const hasDetails = Boolean(tr.inputPreview?.trim() || tr.outputPreview?.trim());
+        const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
+        const hasDetails = Boolean(
+          parsed.inputBlock || parsed.outputBlock || parsed.producedOutputs.length > 0,
+        );
         const isOpen = Boolean(expandedIds[tr.callId]);
         const dur = formatTraceDuration(tr);
-        const tone =
+        const statusKey =
           tr.status === 'running'
-            ? ('info' as const)
+            ? 'running'
             : tr.status === 'failed' || tr.isError
-              ? ('danger' as const)
-              : ('neutral' as const);
+              ? 'error'
+              : 'done';
+        const stepSiblings =
+          taskOutputs.length > 0 ? taskOutputs : parsed.producedOutputs;
 
         return (
-          <div key={tr.callId} className="hi0-msess__tool-item">
-            <div className="hi0-msess__tool-row">
-              <span className="hi0-msess__tool-left">
-                <Terminal size={12.5} aria-hidden="true" />
-                <span>{tr.toolName}</span>
-                <Badge size="sm" tone={tone}>
-                  {tr.status}
-                </Badge>
-                {dur ? <span className="hi0-msess__tool-dur">{dur}</span> : null}
-              </span>
-
-              {hasDetails ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    setExpandedIds((prev) => ({ ...prev, [tr.callId]: !isOpen }))
-                  }
-                >
-                  {isOpen ? (
-                    <ChevronDown size={12.5} aria-hidden="true" />
-                  ) : (
-                    <ChevronRight size={12.5} aria-hidden="true" />
-                  )}
-                </Button>
+          <div
+            key={tr.callId}
+            role="listitem"
+            className="hi0-msess__step"
+            data-status={statusKey}
+            data-open={isOpen ? 'true' : 'false'}
+          >
+            <button
+              type="button"
+              className="hi0-msess__step-bar"
+              disabled={!hasDetails}
+              aria-expanded={hasDetails ? isOpen : undefined}
+              onClick={() => {
+                if (!hasDetails) return;
+                setExpandedIds((prev) => ({ ...prev, [tr.callId]: !isOpen }));
+              }}
+            >
+              <span className="hi0-msess__step-dot" data-status={statusKey} aria-hidden="true" />
+              <span className="hi0-msess__step-action">{parsed.actionLabel}</span>
+              {parsed.summary ? (
+                <span className="hi0-msess__step-summary">{parsed.summary}</span>
               ) : null}
-            </div>
 
+              <span className="hi0-msess__step-right">
+                {parsed.producedOutputs.length > 0 ? (
+                  <span className="hi0-msess__step-files-pill">
+                    {tp('activity.run.deliverables', parsed.producedOutputs.length)}
+                  </span>
+                ) : null}
+                {dur ? <span className="hi0-msess__step-dur">{dur}</span> : null}
+                {hasDetails ? (
+                  isOpen ? (
+                    <ChevronDown size={13} className="hi0-msess__step-chev" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={13} className="hi0-msess__step-chev" aria-hidden="true" />
+                  )
+                ) : null}
+              </span>
+            </button>
+
+            {/* Quick-access step deliverables visible inline even while step details are collapsed */}
+            {!isOpen && parsed.producedOutputs.length > 0 ? (
+              <div className="hi0-msess__step-inline-outputs">
+                {parsed.producedOutputs.slice(0, 4).map((outItem) => (
+                  <DeliverablePreviewChip
+                    key={normalizeWorkspaceRel(outItem.path)}
+                    item={outItem}
+                    siblings={stepSiblings}
+                    compact
+                    onOpenOutput={onOpenOutput}
+                  />
+                ))}
+              </div>
+            ) : null}
+
+            {/* Structured Step Input / Output / Produced Files */}
             {hasDetails && isOpen ? (
-              <pre className="hi0-msess__tool-io">
-                {[tr.inputPreview?.trim(), tr.outputPreview?.trim()]
-                  .filter(Boolean)
-                  .join('\n\n')}
-              </pre>
+              <div className="hi0-msess__step-body">
+                {parsed.inputBlock ? (
+                  <div className="hi0-msess__io-section">
+                    <div className="hi0-msess__io-head">
+                      <span className="hi0-msess__io-label">
+                        {t('activity.historyPanel.stepInput')}
+                      </span>
+                      <button
+                        type="button"
+                        className="hi0-msess__io-copy"
+                        onClick={() => handleCopy(`in:${tr.callId}`, parsed.inputBlock)}
+                      >
+                        {copiedId === `in:${tr.callId}` ? (
+                          <Check size={11.5} aria-hidden="true" />
+                        ) : (
+                          <Copy size={11.5} aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                    <pre className="hi0-msess__io-pre">{parsed.inputBlock}</pre>
+                  </div>
+                ) : null}
+
+                {parsed.outputBlock ? (
+                  <div className="hi0-msess__io-section">
+                    <div className="hi0-msess__io-head">
+                      <span className="hi0-msess__io-label">
+                        {t('activity.historyPanel.stepOutput')}
+                      </span>
+                      <button
+                        type="button"
+                        className="hi0-msess__io-copy"
+                        onClick={() => handleCopy(`out:${tr.callId}`, parsed.outputBlock)}
+                      >
+                        {copiedId === `out:${tr.callId}` ? (
+                          <Check size={11.5} aria-hidden="true" />
+                        ) : (
+                          <Copy size={11.5} aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                    <pre className="hi0-msess__io-pre">{parsed.outputBlock}</pre>
+                  </div>
+                ) : null}
+
+                {parsed.producedOutputs.length > 0 ? (
+                  <div className="hi0-msess__io-section">
+                    <div className="hi0-msess__io-head">
+                      <span className="hi0-msess__io-label">
+                        {t('activity.historyPanel.stepOutputs')}
+                      </span>
+                    </div>
+                    <div className="hi0-msess__step-outputs">
+                      {parsed.producedOutputs.map((outItem) => (
+                        <DeliverablePreviewChip
+                          key={normalizeWorkspaceRel(outItem.path)}
+                          item={outItem}
+                          siblings={stepSiblings}
+                          onOpenOutput={onOpenOutput}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
             ) : null}
           </div>
         );
@@ -130,10 +343,13 @@ export function ManagedSessionDetailView({
   configured,
   session,
   streaming,
+  taskOutputs = [],
+  outputsByRel,
   sending = false,
   lastError = null,
   onCreateSession,
   onDeleteSession,
+  onOpenOutput,
   onSendPrompt,
   onSteer,
   onCancel,
@@ -154,12 +370,24 @@ export function ManagedSessionDetailView({
     [t],
   );
 
+  const resolvedOutputsMap = useMemo(() => {
+    if (outputsByRel) return outputsByRel;
+    const m = new Map<string, LiveWorkspaceOutput>();
+    for (const o of taskOutputs) {
+      if (!o.isDirectory) m.set(normalizeWorkspaceRel(o.path), o);
+    }
+    return m;
+  }, [outputsByRel, taskOutputs]);
+
+  const mutableTaskOutputs = useMemo(() => taskOutputs.slice(), [taskOutputs]);
+
   if (!session) {
     return (
       <div className="hi0-msess__empty-wrap">
         <EmptyState
           icon={<Bot size={20} />}
-          title={t('activity.managed.emptyTitle')}
+          title={t('activity.historyPanel.emptyTasks')}
+          description={t('activity.historyPanel.emptyTasksHint')}
         />
         {!configured && onOpenAgentSettings ? (
           <Button size="sm" variant="primary" onClick={onOpenAgentSettings}>
@@ -183,6 +411,11 @@ export function ManagedSessionDetailView({
 
   const messages = 'messages' in session && Array.isArray(session.messages) ? session.messages : [];
   const updatedClock = formatClockTime(session.updatedAt, false);
+  const displayTitle = resolveTaskDisplayTitle(
+    session,
+    taskOutputs,
+    t('activity.managed.untitled'),
+  );
 
   const statusTone =
     session.status === 'running'
@@ -231,9 +464,7 @@ export function ManagedSessionDetailView({
     <div className="hi0-msess">
       <header className="hi0-msess__header">
         <div className="hi0-msess__heading">
-          <h1 className="hi0-msess__title">
-            {session.title.trim() || t('activity.managed.untitled')}
-          </h1>
+          <h1 className="hi0-msess__title">{displayTitle}</h1>
           <div className="hi0-msess__meta">
             <Badge size="sm" tone={statusTone}>
               {statusLabel}
@@ -242,28 +473,50 @@ export function ManagedSessionDetailView({
               {session.model || session.provider}
             </Badge>
             {updatedClock ? <span>{updatedClock}</span> : null}
+            {mutableTaskOutputs.length > 0 ? (
+              <span>· {tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
+            ) : null}
           </div>
         </div>
 
         <div className="hi0-msess__actions">
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => void onCreateSession()}
-          >
+          <Button size="sm" variant="secondary" onClick={() => void onCreateSession()}>
             <Plus size={13} aria-hidden="true" />
             <span>{t('activity.managed.newSession')}</span>
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => void onDeleteSession(session.id)}
-          >
+          <Button size="sm" variant="ghost" onClick={() => void onDeleteSession(session.id)}>
             <Trash2 size={13} aria-hidden="true" />
             <span>{t('activity.managed.deleteAction')}</span>
           </Button>
         </div>
       </header>
+
+      {/* Task-scoped Deliverables Strip — Click any artifact for instant Quick Look preview */}
+      {mutableTaskOutputs.length > 0 ? (
+        <section
+          className="hi0-msess__deliverables-wrap"
+          aria-label={t('activity.historyPanel.deliverablesTitle')}
+        >
+          <div className="hi0-msess__deliverables-head">
+            <span className="hi0-msess__deliverables-title">
+              {t('activity.historyPanel.deliverablesTitle')}
+            </span>
+            <span className="hi0-msess__deliverables-count tabular-nums">
+              {mutableTaskOutputs.length}
+            </span>
+          </div>
+          <div className="hi0-msess__deliverables">
+            {mutableTaskOutputs.map((item) => (
+              <DeliverablePreviewChip
+                key={normalizeWorkspaceRel(item.path)}
+                item={item}
+                siblings={mutableTaskOutputs}
+                onOpenOutput={onOpenOutput}
+              />
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       <div className="hi0-msess__stream">
         {messages.map((msg) => {
@@ -320,7 +573,12 @@ export function ManagedSessionDetailView({
               ) : null}
 
               {msg.toolTraces && msg.toolTraces.length > 0 ? (
-                <ToolTracesList traces={msg.toolTraces} />
+                <ToolTracesList
+                  traces={msg.toolTraces}
+                  outputsByRel={resolvedOutputsMap}
+                  taskOutputs={mutableTaskOutputs}
+                  onOpenOutput={onOpenOutput}
+                />
               ) : null}
 
               {msg.text.trim() ? (
@@ -347,7 +605,14 @@ export function ManagedSessionDetailView({
             {streaming.thought.trim() ? (
               <pre className="hi0-msess__thought-pre">{streaming.thought.trim()}</pre>
             ) : null}
-            {streaming.tools.length > 0 ? <ToolTracesList traces={streaming.tools} /> : null}
+            {streaming.tools.length > 0 ? (
+              <ToolTracesList
+                traces={streaming.tools}
+                outputsByRel={resolvedOutputsMap}
+                taskOutputs={mutableTaskOutputs}
+                onOpenOutput={onOpenOutput}
+              />
+            ) : null}
             {streaming.text.trim() ? (
               <ManagedMarkdown text={streaming.text} className="hi0-msess__markdown" />
             ) : null}
@@ -417,11 +682,7 @@ export function ManagedSessionDetailView({
                 <CornerDownLeft size={13} aria-hidden="true" />
               </Button>
             ) : null}
-            <Button
-              size="sm"
-              variant="danger"
-              onClick={() => void onCancel(session.id)}
-            >
+            <Button size="sm" variant="danger" onClick={() => void onCancel(session.id)}>
               <Square size={11.5} aria-hidden="true" />
               <span>{t('managed.stopAction')}</span>
             </Button>
@@ -450,26 +711,15 @@ export function ManagedSessionDetailView({
               }}
             />
             <div className="hi0-msess__composer-row">
-              {!configured ? (
-                <span className="hi0-agset__field-label">{t('managed.noModelConfigured')}</span>
-              ) : (
-                <span />
-              )}
+              <span />
               <Button
                 size="sm"
                 variant="primary"
-                loading={sending}
-                disabled={configured ? !draft.trim() : false}
+                disabled={sending || !draft.trim()}
                 onClick={handleSubmit}
               >
-                {configured ? (
-                  <Send size={13} aria-hidden="true" />
-                ) : (
-                  <KeyRound size={13} aria-hidden="true" />
-                )}
-                <span>
-                  {configured ? t('managed.sendAction') : t('activity.managed.configureAction')}
-                </span>
+                <Send size={12.5} aria-hidden="true" />
+                <span>{t('managed.sendAction')}</span>
               </Button>
             </div>
           </>

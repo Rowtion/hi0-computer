@@ -14,6 +14,7 @@ import {
   getManagedProviderPreset,
   inferModelCapabilities,
   inferPrimarySpokenLanguage,
+  isGoogleAutoModelAlias,
   isNativeGoogleGeminiUrl,
   isValidManagedProviderId,
   MANAGED_PROVIDER_PRESETS,
@@ -87,13 +88,19 @@ function toDriverProviderConfig(
   creds: ResolvedProviderCredentials,
   modelOverride?: string,
 ): ManagedResolvedProviderConfig {
+  const effectiveModel = modelOverride?.trim() || creds.model;
+  const officialGoogleRouting =
+    creds.provider === 'gemini' &&
+    (isGoogleAutoModelAlias(effectiveModel) ||
+      process.env.HI0_OFFICIAL_GOOGLE_ROUTING === '1');
   return {
     providerId: creds.provider,
     ...(creds.protocol ? { protocol: creds.protocol } : {}),
     ...(creds.label ? { label: creds.label } : {}),
-    model: modelOverride?.trim() || creds.model,
+    model: effectiveModel,
     baseUrl: creds.baseUrl,
     effortMode: creds.effortMode,
+    ...(officialGoogleRouting ? { routingMode: 'official_google' } : {}),
     ...(creds.apiKey ? { apiKey: creds.apiKey } : {}),
     ...(creds.discoveredModels ? { discoveredModels: creds.discoveredModels } : {}),
     oauth: creds.oauth
@@ -105,6 +112,35 @@ function toDriverProviderConfig(
         }
       : null,
   };
+}
+
+function normalizeComparableProviderUrl(raw: string | null | undefined): string {
+  const cleaned = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  try {
+    const u = new URL(cleaned);
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return cleaned.toLowerCase();
+  }
+}
+
+function resolveProbeCredentialsForBaseUrl(input: {
+  requestedBaseUrl?: string;
+  savedBaseUrl: string;
+  requestedApiKey?: string;
+  savedApiKey?: string;
+}): { baseUrl: string; apiKey?: string; baseUrlOverridden: boolean } {
+  const trimmedReqUrl = typeof input.requestedBaseUrl === 'string' ? input.requestedBaseUrl.trim() : '';
+  const baseUrl = trimmedReqUrl || input.savedBaseUrl;
+  const baseUrlOverridden =
+    Boolean(trimmedReqUrl) &&
+    normalizeComparableProviderUrl(trimmedReqUrl) !==
+      normalizeComparableProviderUrl(input.savedBaseUrl);
+  const explicitKey = typeof input.requestedApiKey === 'string' ? input.requestedApiKey.trim() : '';
+  // Security Gate (P1-S1): Never attach saved secrets when probing an overridden/untrusted baseUrl
+  const apiKey = explicitKey || (baseUrlOverridden ? undefined : input.savedApiKey);
+  return { baseUrl, ...(apiKey ? { apiKey } : {}), baseUrlOverridden };
 }
 
 function deriveTurnTitle(rawText: string): string {
@@ -596,14 +632,17 @@ export function createDurableManagedAgentBackend(
   // Session-pinned user context snapshots so multi-turn libfx sessions never invalidate Prompt Prefix Caching
   const pinnedUserContextBySession = new Map<string, string>();
 
+  // Host-private directory for user profile memory (strictly isolated from guest-writable `/workspace`)
+  const resolvePrivateProfileDir = (): string | null => factoryCtx.baseDataDir?.trim() || null;
+
   const buildCurrentUserContextBlock = (fallbackLocale?: string | null): string => {
     const recentUserTexts = store.listRecentUserTexts(25);
     const primaryLanguage = inferPrimarySpokenLanguage(
       recentUserTexts,
       fallbackLocale ?? factoryCtx.getUiLanguage?.() ?? null,
     );
-    const spaceDir = factoryCtx.getSpaceDir();
-    const profileEntries = readUserProfileEntries(spaceDir);
+    const profileDir = resolvePrivateProfileDir();
+    const profileEntries = readUserProfileEntries(profileDir);
     return formatUserMemoryContextBlock({
       primaryLanguage,
       profileEntries,
@@ -814,14 +853,12 @@ export function createDurableManagedAgentBackend(
         input.protocol !== undefined
           ? normalizeRelayProtocol(input.protocol, targetProvider)
           : saved.protocol;
-      const baseUrl =
-        typeof input.baseUrl === 'string' && input.baseUrl.trim()
-          ? input.baseUrl.trim()
-          : saved.baseUrl;
-      const apiKey =
-        typeof input.apiKey === 'string' && input.apiKey.trim()
-          ? input.apiKey.trim()
-          : saved.apiKey;
+      const { baseUrl, apiKey } = resolveProbeCredentialsForBaseUrl({
+        requestedBaseUrl: input.baseUrl,
+        savedBaseUrl: saved.baseUrl,
+        requestedApiKey: input.apiKey,
+        savedApiKey: saved.apiKey,
+      });
 
       const fetched = await fetchUpstreamProviderModels({
         providerId: targetProvider,
@@ -904,14 +941,12 @@ export function createDurableManagedAgentBackend(
           : saved.protocol ?? preset.protocol;
       const model =
         typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
-      const baseUrl =
-        typeof input.baseUrl === 'string' && input.baseUrl.trim()
-          ? input.baseUrl.trim()
-          : saved.baseUrl;
-      const apiKey =
-        typeof input.apiKey === 'string' && input.apiKey.trim()
-          ? input.apiKey.trim()
-          : saved.apiKey;
+      const { baseUrl, apiKey, baseUrlOverridden } = resolveProbeCredentialsForBaseUrl({
+        requestedBaseUrl: input.baseUrl,
+        savedBaseUrl: saved.baseUrl,
+        requestedApiKey: input.apiKey,
+        savedApiKey: saved.apiKey,
+      });
 
       if (hooks?.probeProvider) {
         const probeRes = await hooks.probeProvider({
@@ -919,7 +954,7 @@ export function createDurableManagedAgentBackend(
           model,
           baseUrl,
           apiKey,
-          oauthConnected: Boolean(saved.oauth?.accessToken),
+          oauthConnected: !baseUrlOverridden && Boolean(saved.oauth?.accessToken),
         });
         const latencyMs = Math.max(1, Date.now() - started);
         const fallbackInfos = preset.suggestedModels.map((m) =>
@@ -957,14 +992,15 @@ export function createDurableManagedAgentBackend(
         ...(typeof input.verifyInference === 'boolean'
           ? { verifyInference: input.verifyInference }
           : {}),
-        oauthCredentials: saved.oauth
-          ? {
-              accessToken: saved.oauth.accessToken,
-              ...(saved.oauth.refreshToken ? { refreshToken: saved.oauth.refreshToken } : {}),
-              ...(saved.oauth.accountLabel ? { accountId: saved.oauth.accountLabel } : {}),
-              ...(saved.oauth.expiresAt !== undefined ? { expiresAt: saved.oauth.expiresAt } : {}),
-            }
-          : null,
+        oauthCredentials:
+          !baseUrlOverridden && saved.oauth
+            ? {
+                accessToken: saved.oauth.accessToken,
+                ...(saved.oauth.refreshToken ? { refreshToken: saved.oauth.refreshToken } : {}),
+                ...(saved.oauth.accountLabel ? { accountId: saved.oauth.accountLabel } : {}),
+                ...(saved.oauth.expiresAt !== undefined ? { expiresAt: saved.oauth.expiresAt } : {}),
+              }
+            : null,
         fetchImpl: options.fetchImpl,
       });
 
@@ -1475,8 +1511,8 @@ export function createDurableManagedAgentBackend(
       action: 'remember' | 'forget';
       fact: string;
     }): RememberUserProfileResult | ForgetUserProfileResult {
-      const spaceDir = factoryCtx.getSpaceDir();
-      if (!spaceDir) {
+      const profileDir = resolvePrivateProfileDir();
+      if (!profileDir) {
         return {
           ok: false,
           ...(input.action === 'forget' ? { removed: [] } : { added: false }),
@@ -1485,8 +1521,8 @@ export function createDurableManagedAgentBackend(
         };
       }
       return input.action === 'forget'
-        ? forgetUserProfileFact(spaceDir, input.fact)
-        : rememberUserProfileFact(spaceDir, input.fact);
+        ? forgetUserProfileFact(profileDir, input.fact)
+        : rememberUserProfileFact(profileDir, input.fact);
     },
 
     async close() {

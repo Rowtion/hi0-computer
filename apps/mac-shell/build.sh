@@ -136,9 +136,9 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   # Stage production dependencies in an external temp dir so pnpm deploy never creates phantom folders inside repo
   DEPLOY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/hi0-deploy.XXXXXX")"
   trap 'rm -rf "$DEPLOY_TMP"' EXIT
-  pnpm --filter @hi0/wland-hub --prod --legacy deploy "$DEPLOY_TMP/wland-hub" >/dev/null
+  pnpm --dir "$ROOT_DIR" --filter @hi0/wland-hub --prod --legacy deploy "$DEPLOY_TMP/wland-hub" >/dev/null
   cp -R "$ROOT_DIR/packages/wland-hub/dist" "$DEPLOY_TMP/wland-hub/"
-  pnpm --filter @hi0/mcp-server --prod --legacy deploy "$DEPLOY_TMP/mcp-server" >/dev/null
+  pnpm --dir "$ROOT_DIR" --filter @hi0/mcp-server --prod --legacy deploy "$DEPLOY_TMP/mcp-server" >/dev/null
   cp -R "$ROOT_DIR/packages/mcp-server/dist" "$DEPLOY_TMP/mcp-server/"
   mv "$DEPLOY_TMP/wland-hub" "$RUNTIME_DIR/packages/wland-hub"
   mv "$DEPLOY_TMP/mcp-server" "$RUNTIME_DIR/packages/mcp-server"
@@ -184,10 +184,54 @@ if unlinked:
     print(f"Decoupled {unlinked} pnpm hardlink(s) for full app-bundle isolation")
 PY
 
-  # Verify embedded standalone Node and bundled MCP stdio entry load cleanly
+  # Verify embedded standalone Node, syntax, real ESM dependency graph (@hi0/managed-agent + libfx + wland-hub + mcp-server),
+  # and Node --permission sandboxed HTML smoke test under the bundled binary.
   "$RUNTIME_DIR/node" --version >/dev/null
   "$RUNTIME_DIR/node" --check "$RUNTIME_DIR/packages/wland-hub/dist/cli.js"
+  "$RUNTIME_DIR/node" --check "$RUNTIME_DIR/packages/wland-hub/dist/hi0-cli.js"
   "$RUNTIME_DIR/node" --check "$RUNTIME_DIR/packages/mcp-server/dist/stdio.js"
+  "$RUNTIME_DIR/node" -e '
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const { pathToFileURL } = require("node:url");
+    (async () => {
+      const [srv, mcp, managed] = await Promise.all([
+        import(pathToFileURL(process.argv[1]).href),
+        import(pathToFileURL(process.argv[2]).href),
+        import(pathToFileURL(process.argv[3]).href),
+      ]);
+      if (typeof srv.createHubServer !== "function") throw new Error("missing createHubServer");
+      if (typeof mcp !== "object" || !mcp) throw new Error("missing mcp-server export");
+      const ok = managed.smokeTestInteractiveHtmlApp("<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>");
+      if (!ok || !ok.ok) throw new Error("bundled smokeTestInteractiveHtmlApp failed: " + JSON.stringify(ok));
+      // Boot a real ephemeral Hub on port:0 using the bundled Node binary to catch runtime incompatibilities (e.g. SQLite modules) at build time
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hi0-bundle-boot-"));
+      try {
+        const hub = await srv.createHubServer({
+          port: 0,
+          workspaceDir: path.join(tmpRoot, "workspace"),
+          baseDataDir: path.join(tmpRoot, "data"),
+          consoleDistDir: process.argv[4],
+        });
+        try {
+          const res = await fetch(hub.url + "/api/health");
+          if (!res.ok) throw new Error("bundled Hub /api/health returned " + res.status);
+        } finally {
+          await hub.close();
+        }
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    })().catch((err) => {
+      console.error("Bundled runtime boot verification failed:", err);
+      process.exit(1);
+    });
+  ' \
+    "$RUNTIME_DIR/packages/wland-hub/dist/server.js" \
+    "$RUNTIME_DIR/packages/mcp-server/dist/index.js" \
+    "$RUNTIME_DIR/packages/wland-hub/node_modules/@hi0/managed-agent/dist/index.js" \
+    "$RUNTIME_DIR/apps/space-console/dist"
   echo "Bundled self-contained runtime ($("$RUNTIME_DIR/node" --version)) into $RUNTIME_DIR"
 fi
 

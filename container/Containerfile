@@ -163,7 +163,10 @@ COPY configs/gtk-4.0-dark.css /etc/gtk-4.0/gtk.css
 COPY configs/gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css
 COPY configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh
 RUN printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/bash.bashrc \
- && chmod 0644 /etc/profile.d/hi0-tools.sh \
+ && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/skel/.bashrc \
+ && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /home/guiuser/.bashrc \
+ && chown guiuser:guiuser /home/guiuser/.bashrc \
+ && chmod 0644 /etc/profile.d/hi0-tools.sh /home/guiuser/.bashrc \
  && update-desktop-database /usr/share/applications || true
 RUN printf '%s\n' \
     'file:///workspace Workspace' \

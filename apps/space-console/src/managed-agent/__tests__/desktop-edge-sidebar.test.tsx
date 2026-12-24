@@ -406,13 +406,12 @@ test('Outputs tab renders Mini Whiteboard Gallery cards (lazy image thumbs, web/
   );
   assert.match(galleryHtml, /Revenue Chart/);
   assert.match(galleryHtml, /Live KPI Dashboard/);
-  assert.match(galleryHtml, /All regional targets exceeded plan\./);
-  assert.match(galleryHtml, /APAC/);
-  assert.match(galleryHtml, /data-kind="image"/);
-  assert.match(galleryHtml, /data-kind="web"/);
-  assert.match(galleryHtml, /data-kind="data"/);
-  assert.match(galleryHtml, /data-kind="doc"/);
-  assert.match(galleryHtml, /180 KB/);
+  assert.match(galleryHtml, /Metrics/);
+  assert.match(galleryHtml, /Executive Summary/);
+  assert.match(galleryHtml, /data-output-kind="image"/);
+  assert.match(galleryHtml, /data-output-kind="app"/);
+  assert.match(galleryHtml, /data-output-kind="data"/);
+  assert.match(galleryHtml, /data-output-kind="doc"/);
   assert.match(galleryHtml, /Just now/);
   assert.match(galleryHtml, /2m ago/);
   assert.doesNotMatch(
@@ -728,14 +727,15 @@ test('desktop-sidebar.css & DesktopEdgeSidebar.tsx strictly obey Cloud & Abyss v
   assert.doesNotMatch(sidebarTsx, /components\/arc|vendor\/arc/);
 });
 
-test('Default Unified 3-Section Linear/Arc + Kosmik Sidebar renders lightweight single-row Sessions, 2-column visual Outputs cards, and clean Apps + Settings bottom bar', async () => {
+test('Caelestia-inspired Top-Edge Morphing Notch & Centered Bento Workspace Dashboard render outputs bento grid, 1-click desktop preset cards, compact apps, and tuck cleanly during live voice', async () => {
   const { setLocale } = await import('../../i18n');
   const { DesktopEdgeSidebar } = await import('../DesktopEdgeSidebar');
+  const { DesktopWidgetLayer } = await import('../DesktopWidgetLayer');
 
   await setLocale('en', { persist: false, syncStorage: false });
   const now = Date.now();
 
-  const unifiedHtml = renderToStaticMarkup(
+  const bentoHtml = renderToStaticMarkup(
     React.createElement(DesktopEdgeSidebar, {
       ...baseSidebarProps(),
       apps: [
@@ -745,30 +745,18 @@ test('Default Unified 3-Section Linear/Arc + Kosmik Sidebar renders lightweight 
         { id: 'launchpad', title: 'Launchpad', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
         { id: 'wallpapers', title: 'Wallpapers', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
       ],
-      sessions: [
+      desktopWidgets: [
         {
-          id: 's_1',
-          agentId: 'default-operator',
-          title: 'Daily AI research digest',
-          status: 'running',
-          provider: 'anthropic',
-          model: 'claude-sonnet-5-5',
-          lastMessagePreview: 'Checking complementary sources…',
-          createdAt: now - 20_000,
-          updatedAt: now - 5_000,
-        },
-        {
-          id: 's_2',
-          agentId: 'default-operator',
-          title: 'Refactor sidebar layout',
-          status: 'idle',
-          provider: 'anthropic',
-          model: 'claude-sonnet-5-5',
-          createdAt: now - 3_600_000,
-          updatedAt: now - 1_800_000,
+          id: 'ambient-clock',
+          kind: 'clock-card',
+          slot: 'top-left',
+          tone: 'dark',
+          updatedAt: now,
         },
       ],
-      activeSessionId: 's_1',
+      widgetCount: 1,
+      onTogglePresetWidget: () => undefined,
+      onRequestCustomWidget: () => undefined,
       outputs: [
         {
           path: '/workspace/out/ai-digest.html',
@@ -792,45 +780,105 @@ test('Default Unified 3-Section Linear/Arc + Kosmik Sidebar renders lightweight 
     }),
   );
 
-  // Unified 3-section home mode (no top 3-tab SegmentedControl clutter)
-  assert.match(unifiedHtml, /data-view="home"/);
-  assert.match(unifiedHtml, /data-sidebar-layout="unified-three-section"/);
-  assert.doesNotMatch(unifiedHtml, /hi0-dsidebar__seg-wrap/);
-
-  // Section 1: Lightweight compact single-row Sessions + quiet '+' icon button (no bulky preview rows)
-  assert.match(unifiedHtml, /data-sidebar-section="sessions"/);
-  assert.match(unifiedHtml, /data-session-id="s_1"[^>]*data-compact="true"/);
-  assert.match(unifiedHtml, /Daily AI research digest/);
-  assert.doesNotMatch(unifiedHtml, /Checking complementary sources…/);
-  assert.match(unifiedHtml, /hi0-dsidebar__section-icon-btn" data-action="new-session"/);
-
-  // Section 2: 2-column visual Outputs cards matching SpaceOutputsBoard + Board link
-  assert.match(unifiedHtml, /data-sidebar-section="outputs"/);
-  assert.match(unifiedHtml, /hi0-dsidebar__gallery--grid/);
-  assert.match(unifiedHtml, /data-action="open-outputs-board"/);
-  assert.match(unifiedHtml, /AI Digest Report/);
-  assert.match(unifiedHtml, /\/api\/space\/thumb\?path=out%2Fchart\.png/);
-
-  // Section 3: Clean bottom bar with strictly 2 entries (Apps launcher + Settings; zero agent-settings 3rd icon, Launchpad, or Wallpapers)
-  assert.match(unifiedHtml, /data-sidebar-section="bottom-bar"/);
-  assert.match(unifiedHtml, /data-action="open-apps-launcher"/);
-  assert.match(unifiedHtml, /data-action="open-system-settings"/);
+  // Top-edge Waterfall Dynamic Island Notch & unified morphing sheet
+  assert.match(bentoHtml, /hi0-top-notch-shell/);
+  assert.match(bentoHtml, /hi0-top-notch/);
+  assert.match(bentoHtml, /hi0-bento-dash/);
+  assert.match(bentoHtml, /data-view="home"/);
+  assert.match(bentoHtml, /data-sidebar-layout="waterfall-island"/);
+  assert.doesNotMatch(bentoHtml, /hi0-dsidebar__seg-wrap/);
   assert.doesNotMatch(
-    unifiedHtml,
-    /data-action="open-agent-settings"/,
-    'Unified 3-section footer must render strictly 2 buttons (Apps + Settings)',
+    bentoHtml,
+    /hi0-dsidebar__brand|hi0-dsidebar__kbd/,
+    'Expanded Waterfall Dynamic Island must omit brand label, date, and ⌘B badge clutter',
   );
-  const footerMatch = /<footer[^>]*data-sidebar-section="bottom-bar"[^>]*>([\s\S]*?)<\/footer>/.exec(
-    unifiedHtml,
+  assert.doesNotMatch(
+    bentoHtml,
+    /data-sidebar-section="desktop-widgets"/,
+    'Desktop Cards clutter must be completely absent from Waterfall Dynamic Island',
   );
-  assert.ok(footerMatch, 'Expected bottom-bar footer in unified 3-section sidebar');
-  assert.equal(
-    (footerMatch[1].match(/<button\b/g) ?? []).length,
-    2,
-    'Bottom bar must contain exactly 2 button controls (Apps launcher + Settings)',
+  assert.doesNotMatch(
+    bentoHtml,
+    /data-sidebar-section="bottom-bar"/,
+    'Settings must be a quiet corner gear icon rather than a dedicated bottom row',
   );
-  assert.doesNotMatch(unifiedHtml, /Wallpapers/);
-  assert.doesNotMatch(unifiedHtml, /Launchpad/);
+
+  // Primary Outputs Grid + Board arrow + corner gear icon
+  assert.match(bentoHtml, /data-sidebar-section="outputs"/);
+  assert.match(bentoHtml, /hi0-bento-out-grid/);
+  assert.match(bentoHtml, /data-action="open-outputs-board"/);
+  assert.match(bentoHtml, /hi0-island-gear-btn"[^>]*data-action="open-system-settings"/);
+  assert.match(bentoHtml, /AI Digest Report/);
+  assert.match(bentoHtml, /\/api\/space\/thumb\?path=out%2Fchart\.png/);
+  assert.doesNotMatch(bentoHtml, /data-sidebar-section="sessions"/);
+
+  // Empty outputs renders a single quiet non-button caption (never two buttons)
+  const emptyIslandHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      ...baseSidebarProps(),
+      outputs: [],
+    }),
+  );
+  assert.match(emptyIslandHtml, /<p class="hi0-island-empty-caption">/);
+  assert.doesNotMatch(emptyIslandHtml, /hi0-dsidebar__empty-row/);
+
+  // Launchpad-style large app icon tiles deduplicate terminal/wallpapers/launchpad
+  assert.match(bentoHtml, /data-sidebar-section="apps"/);
+  assert.match(bentoHtml, /data-action="open-apps-launcher"/);
+  assert.match(bentoHtml, /hi0-island-app-grid/);
+  assert.match(bentoHtml, /hi0-island-app-tile/);
+  assert.doesNotMatch(bentoHtml, /data-action="open-agent-settings"/);
+  assert.doesNotMatch(bentoHtml, /Wallpapers/);
+  assert.doesNotMatch(bentoHtml, /Launchpad/);
+
+  // Collapsed Notch tucks upward cleanly when live voice subtitles or top banners occupy top-center
+  const tuckedNotchHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      ...baseSidebarProps(),
+      open: false,
+      notchTucked: true,
+    }),
+  );
+  assert.match(tuckedNotchHtml, /hi0-top-notch-shell"[^>]*data-tucked="true"/);
+
+  // DesktopWidgetLayer marks data-receded="true" when foreground tasks take the stage
+  const recededWidgetsHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [
+        {
+          id: 'ambient-clock',
+          kind: 'clock-card',
+          slot: 'top-left',
+          tone: 'dark',
+          updatedAt: now,
+        },
+      ],
+      receded: true,
+      waylandReady: true,
+      openWindowCount: 0,
+      outputsCount: 1,
+      onRemoveWidget: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.match(recededWidgetsHtml, /hi0-dwidget-layer" data-receded="true"/);
+
+  // Guard CSS cascade order: 2-column Bento grid rule must come after .hi0-dsidebar__out-list flex base
+  const sidebarCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/desktop-sidebar.css'), 'utf8');
+  const outListIdx = sidebarCss.indexOf('.hi0-dsidebar__out-list {');
+  const bentoGridIdx = sidebarCss.indexOf('.hi0-dsidebar__out-list.hi0-bento-out-grid {');
+  assert.ok(outListIdx >= 0 && bentoGridIdx > outListIdx, '2-column Bento grid rule must appear after .hi0-dsidebar__out-list');
+  assert.match(
+    sidebarCss.slice(bentoGridIdx, bentoGridIdx + 240),
+    /display:\s*grid;[\s\S]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/,
+  );
 });
 
 test('DesktopEdgeSidebar, Hi0BrowserWindow, and SpiritOrbDock obey React Rules of Hooks with zero hooks after early returns across visible=false -> visible=true transitions', async () => {
@@ -852,7 +900,7 @@ test('DesktopEdgeSidebar, Hi0BrowserWindow, and SpiritOrbDock obey React Rules o
       visible: true,
     }),
   );
-  assert.match(shownHtml, /data-sidebar-layout="unified-three-section"/);
+  assert.match(shownHtml, /data-sidebar-layout="waterfall-island"/);
 
   // 2. Parse AST of all overhauled components to guarantee zero top-level hook calls occur after an early return
   const componentFiles = [

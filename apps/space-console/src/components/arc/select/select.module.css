@@ -85,7 +85,7 @@
 .select:focus-visible {
   border-color: var(--hi0-accent, var(--accent));
   background: var(--hi0-card, var(--surface));
-  box-shadow: 0 0 0 2px var(--hi0-accent-soft, var(--accent-subtle));
+  box-shadow: 0 0 0 3px var(--hi0-accent-soft, var(--accent-subtle));
 }
 
 .select[aria-invalid="true"] {

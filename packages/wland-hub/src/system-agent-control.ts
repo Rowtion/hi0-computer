@@ -99,6 +99,16 @@ export interface Hi0SystemControlDeps {
     eyeStyle?: AgentOrbEyeStyle;
   }) => AgentOrbStyle | null;
   openSettingsRoute?: (route: Hi0SettingsRouteTarget, source: string) => void;
+  getSystemTelemetry?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
+  applyWallpaperFromWorkspacePath?: (rawPath: string) => Promise<{
+    url: string;
+    updatedAt: number;
+    state: SharedWallpaperState;
+  }>;
+  applyNetworkPolicy?: (input: {
+    mode: 'all' | 'allowlist' | 'none';
+    allowedDomains?: string[];
+  }) => Promise<Record<string, unknown>>;
 }
 
 export async function executeHi0SystemControl(
@@ -117,11 +127,19 @@ export async function executeHi0SystemControl(
     !patch.subtitles &&
     !patch.theme &&
     !patch.wallpaper &&
+    !patch.wallpaperPath &&
+    !patch.networkMode &&
+    !patch.allowedDomains &&
     !patch.language &&
     !patch.orbPreset &&
+    !patch.orbBodyColor &&
+    !patch.orbAccentColor &&
+    !patch.orbEyeColor &&
+    !patch.orbSilhouette &&
     !patch.orbEyeStyle &&
     !patch.openSettings
   ) {
+    const liveTelemetry = deps.getSystemTelemetry ? await deps.getSystemTelemetry() : {};
     return {
       ok: true,
       voice: prevLive.voice,
@@ -138,7 +156,12 @@ export async function executeHi0SystemControl(
       themePreference: initialPrefs.themePreference ?? 'system',
       wallpaper: initialPrefs.wallpaper?.selection ?? { kind: 'preset', id: 'alpine-mist' },
       language: initialPrefs.language === 'zh-Hans' ? 'zh-Hans' : 'en',
+      network: {
+        mode: initialPrefs.network.mode,
+        allowedDomains: initialPrefs.network.allowedDomains,
+      },
       ...(deps.getOrbStyle ? { orbStyle: deps.getOrbStyle() } : {}),
+      ...liveTelemetry,
     };
   }
 
@@ -195,9 +218,21 @@ export async function executeHi0SystemControl(
     };
   }
 
-  // 2. Wallpaper
+  // 2. Wallpaper (preset or workspace custom image file)
   let nextWallpaperState: SharedWallpaperState | null = null;
-  if (patch.wallpaper) {
+  let customWallpaperBroadcasted = false;
+  if (patch.wallpaperPath && deps.applyWallpaperFromWorkspacePath) {
+    const customWp = await deps.applyWallpaperFromWorkspacePath(patch.wallpaperPath);
+    nextWallpaperState = customWp.state;
+    customWallpaperBroadcasted = true;
+    nextPrefs = {
+      ...nextPrefs,
+      wallpaper: nextWallpaperState,
+    };
+    changed.push('wallpaper');
+    applied.wallpaper = 'custom';
+    applied.wallpaperUrl = customWp.url;
+  } else if (patch.wallpaper) {
     const currentPresetId =
       nextPrefs.wallpaper?.selection.kind === 'preset' ? nextPrefs.wallpaper.selection.id : null;
     const chosenId =
@@ -252,13 +287,42 @@ export async function executeHi0SystemControl(
     applied.themePreference = patch.theme;
   }
 
+  // 4b. Outbound Network Policy
+  let networkDirty = false;
+  if (patch.networkMode || patch.allowedDomains) {
+    const targetMode = patch.networkMode ?? nextPrefs.network.mode;
+    const targetDomains = patch.allowedDomains ?? nextPrefs.network.allowedDomains;
+    nextPrefs = {
+      ...nextPrefs,
+      network: {
+        ...nextPrefs.network,
+        mode: targetMode,
+        allowedDomains: targetDomains,
+      },
+    };
+    networkDirty = true;
+    changed.push('network');
+    applied.network = {
+      mode: targetMode,
+      allowedDomains: targetDomains,
+    };
+  }
+
   if (
     liveVoiceDirty ||
     nextWallpaperState !== null ||
+    networkDirty ||
     Boolean(patch.language) ||
     resolvedConcreteTheme !== null
   ) {
     deps.saveSystemPreferences(nextPrefs);
+  }
+
+  if (networkDirty && deps.applyNetworkPolicy) {
+    applied.egressStatus = await deps.applyNetworkPolicy({
+      mode: nextPrefs.network.mode,
+      allowedDomains: nextPrefs.network.allowedDomains,
+    });
   }
 
   if (liveVoiceDirty) {
@@ -270,7 +334,7 @@ export async function executeHi0SystemControl(
     });
   }
 
-  if (nextWallpaperState) {
+  if (nextWallpaperState && !customWallpaperBroadcasted) {
     deps.applyWallpaperState?.(nextWallpaperState);
   }
 
@@ -287,9 +351,21 @@ export async function executeHi0SystemControl(
   }
 
   // 5. Spirit Orb style
-  if ((patch.orbPreset || patch.orbEyeStyle) && deps.updateOrbStyle) {
+  if (
+    (patch.orbPreset ||
+      patch.orbBodyColor ||
+      patch.orbAccentColor ||
+      patch.orbEyeColor ||
+      patch.orbSilhouette ||
+      patch.orbEyeStyle) &&
+    deps.updateOrbStyle
+  ) {
     const nextOrb = deps.updateOrbStyle({
       ...(patch.orbPreset ? { preset: patch.orbPreset } : {}),
+      ...(patch.orbBodyColor ? { bodyColor: patch.orbBodyColor } : {}),
+      ...(patch.orbAccentColor ? { accentColor: patch.orbAccentColor } : {}),
+      ...(patch.orbEyeColor ? { eyeColor: patch.orbEyeColor } : {}),
+      ...(patch.orbSilhouette ? { silhouette: patch.orbSilhouette } : {}),
       ...(patch.orbEyeStyle ? { eyeStyle: patch.orbEyeStyle } : {}),
     });
     changed.push('orbStyle');
@@ -359,7 +435,22 @@ export function createHi0SystemSettingsTool(
         wallpaper: {
           type: 'string',
           description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", or "random").',
+            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", "random") or a /workspace image path.',
+        },
+        wallpaperPath: {
+          type: 'string',
+          description:
+            'Path to a PNG/JPEG/WebP/AVIF/GIF image inside /workspace (e.g. "/workspace/out/wallpaper.png" or "input/photo.jpg") to apply directly as the desktop wallpaper.',
+        },
+        networkMode: {
+          type: 'string',
+          enum: ['all', 'allowlist', 'none'],
+          description: 'Outbound network access mode ("all", "allowlist", "none").',
+        },
+        allowedDomains: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Allowed outbound domains when networkMode is "allowlist".',
         },
         language: {
           type: 'string',
@@ -368,8 +459,27 @@ export function createHi0SystemSettingsTool(
         },
         orbPreset: {
           type: 'string',
-          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber'],
-          description: 'Spirit Orb material preset.',
+          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber', 'custom'],
+          description:
+            'Spirit Orb style preset: "cloud" (pure white sphere), "ink" (black), "auto" (match theme), "nebula" (black with glowing ring), "slate" (gray), "cobalt" (deep blue), "jade" (pale green), "amber" (warm cream/gold), or "custom".',
+        },
+        orbBodyColor: {
+          type: 'string',
+          description:
+            'Custom Spirit Orb body color (hex "#RRGGBB" or color name like "white", "pink", "purple", "red", "blue", "green", "gold").',
+        },
+        orbAccentColor: {
+          type: 'string',
+          description: 'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
+        },
+        orbEyeColor: {
+          type: 'string',
+          description: 'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
+        },
+        orbSilhouette: {
+          type: 'string',
+          enum: ['sphere', 'nebula'],
+          description: 'Spirit Orb shape ("sphere" or "nebula" with glowing ring).',
         },
         orbEyeStyle: {
           type: 'string',

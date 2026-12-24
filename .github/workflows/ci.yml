@@ -46,7 +46,7 @@ jobs:
 
       - name: Typecheck macOS native shell (Swift)
         if: runner.os == 'macOS'
-        run: swiftc -typecheck -target arm64-apple-macosx15.0 -framework Cocoa -framework WebKit apps/mac-shell/Sources/main.swift
+        run: swiftc -typecheck -target arm64-apple-macosx15.0 -framework Cocoa -framework WebKit -framework AVFoundation apps/mac-shell/Sources/main.swift
 
       - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
         if: runner.os == 'Linux'
@@ -60,6 +60,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           pnpm --filter @hi0/protocol build
+          pnpm --filter @hi0/managed-agent build
           pnpm --filter @hi0/wland-hub build
           pnpm -r --filter '!@hi0/wland-hub' test
           pnpm --filter @hi0/wland-hub exec node --import tsx --test --test-concurrency=2 tests/*.test.ts

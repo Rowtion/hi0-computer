@@ -1,18 +1,13 @@
 import {
   AlertTriangle,
-  Bot,
   Check,
   ChevronLeft,
   ChevronRight,
-  Cpu,
-  FolderOpen,
-  Globe,
   Info,
   Link2,
   Moon,
   Palette,
   PlugZap,
-  RefreshCw,
   RotateCcw,
   Settings,
   Sun,
@@ -33,18 +28,17 @@ import {
   type Hi0UpdateInfo,
 } from '../lib/use-in-app-updater';
 import { useI18n, type LocaleId, type MessageKey } from '../i18n';
-import type { ThemePreference } from '../onboarding/Hi0Onboarding';
+import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
-import { McpSettingsSection } from './McpSettingsSection';
+import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
-import { OrbAppearanceSettingsSection } from './OrbAppearanceSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
 import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
 import './settings-macos.css';
 
-const HI0_OS_VERSION = '0.3.4';
+const HI0_OS_VERSION = '0.4.0';
 
 export type SettingsCategoryId =
   | 'general'
@@ -85,53 +79,65 @@ export interface RuntimeGpuInfo {
   reason?: string;
 }
 
+/**
+ * v0.4.0 AI-Native Settings Philosophy:
+ * All appearance, wallpaper, language, and network personalization is driven directly
+ * through the Agent (`configure_system` / `hi0_system_settings`), leaving Settings
+ * strictly to the 3 irreducible pillars: Account & Models, External Clients, and System Maintenance.
+ */
+const ENABLE_CONNECTORS_SETTINGS_TAB = false;
+const ENABLE_LEGACY_GUI_PREFS = false;
+
 interface NavCategoryItem {
-  id: SettingsCategoryId;
+  id: Exclude<SettingsCategoryId, 'resources'>;
   labelKey: MessageKey;
+  subKey: MessageKey;
   icon: ReactNode;
-  tint: 'gray' | 'blue' | 'purple' | 'teal';
+  dividerBefore?: boolean;
 }
 
-const CATEGORIES: NavCategoryItem[] = [
-  {
-    id: 'general',
-    labelKey: 'settings.cat.general',
-    icon: <Settings size={13} aria-hidden="true" />,
-    tint: 'gray',
-  },
-  {
-    id: 'appearance',
-    labelKey: 'settings.cat.appearance',
-    icon: <Palette size={13} aria-hidden="true" />,
-    tint: 'blue',
-  },
+const NAV_CATEGORIES: readonly NavCategoryItem[] = [
   {
     id: 'agent',
     labelKey: 'settings.cat.agent',
-    icon: <Bot size={13} aria-hidden="true" />,
-    tint: 'blue',
+    subKey: 'settings.sidebar.agentSub',
+    icon: <Hi0ComputerMark style={{ width: 20, height: 20 }} />,
   },
-  {
-    id: 'connectors',
-    labelKey: 'settings.cat.connectors',
-    icon: <Link2 size={13} aria-hidden="true" />,
-    tint: 'teal',
-  },
+  ...(ENABLE_LEGACY_GUI_PREFS
+    ? ([
+        {
+          id: 'appearance' as const,
+          labelKey: 'settings.cat.appearance' as const,
+          subKey: 'settings.appearance.mode' as const,
+          icon: <Palette size={16} aria-hidden="true" />,
+        },
+      ] satisfies readonly NavCategoryItem[])
+    : []),
+  ...(ENABLE_CONNECTORS_SETTINGS_TAB
+    ? ([
+        {
+          id: 'connectors' as const,
+          labelKey: 'settings.cat.connectors' as const,
+          subKey: 'settings.navGroup.ai' as const,
+          icon: <Link2 size={16} aria-hidden="true" />,
+        },
+      ] satisfies readonly NavCategoryItem[])
+    : []),
   {
     id: 'mcp',
     labelKey: 'settings.cat.mcp',
-    icon: <PlugZap size={13} aria-hidden="true" />,
-    tint: 'purple',
+    subKey: 'settings.sidebar.mcpSub',
+    icon: <PlugZap size={16} aria-hidden="true" />,
   },
   {
-    id: 'resources',
-    labelKey: 'settings.cat.resources',
-    icon: <Cpu size={13} aria-hidden="true" />,
-    tint: 'teal',
+    id: 'general',
+    labelKey: 'settings.cat.general',
+    subKey: 'settings.sidebar.systemSub',
+    icon: <Settings size={16} aria-hidden="true" />,
   },
 ];
 
-const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
+const ROUTE_TITLE_KEYS: Record<Exclude<SettingsRouteId, 'resources'>, MessageKey> = {
   general: 'settings.route.general',
   'general/about': 'settings.route.generalAbout',
   'general/licenses': 'settings.route.generalLicenses',
@@ -140,7 +146,6 @@ const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   agent: 'settings.route.agent',
   connectors: 'settings.route.connectors',
   mcp: 'settings.cat.mcp',
-  resources: 'settings.cat.resources',
 };
 
 function categoryOfRoute(route: SettingsRouteId): SettingsCategoryId {
@@ -165,6 +170,7 @@ export interface SettingsModalProps {
   vmResources?: RuntimeResourcesInfo | null;
   vmGpu?: RuntimeGpuInfo | null;
   onAgentChanged?: () => void;
+  onOpenOnboarding?: (step: OnboardingSetupStep) => void;
   onOpenSpaceFinder?: () => void;
   onChangeSpaceDir?: () => void;
   initialUpdateInfo?: Hi0UpdateInfo | null;
@@ -187,9 +193,8 @@ export function SettingsModal({
   resetting,
   onResetVm,
   workspaceDir = '',
-  vmResources = null,
-  vmGpu = null,
   onAgentChanged,
+  onOpenOnboarding,
   onOpenSpaceFinder,
   onChangeSpaceDir,
   initialUpdateInfo = null,
@@ -197,7 +202,7 @@ export function SettingsModal({
   onUninstalled,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales } = useI18n();
-  const [route, setRoute] = useState<SettingsRouteId>('general');
+  const [route, setRoute] = useState<Exclude<SettingsRouteId, 'resources'>>('agent');
   const [savingLang, setSavingLang] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
@@ -207,12 +212,29 @@ export function SettingsModal({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const reducedMotion = useReducedMotion() ?? false;
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!requestedRoute) return;
-    setRoute(requestedRoute.route);
+    const target = requestedRoute.route;
+    if (
+      target === 'resources' ||
+      (!ENABLE_CONNECTORS_SETTINGS_TAB && target === 'connectors') ||
+      (!ENABLE_LEGACY_GUI_PREFS &&
+        (target === 'appearance' || target === 'general/about' || target === 'general/language'))
+    ) {
+      setRoute('general');
+      return;
+    }
+    setRoute(target);
   }, [requestedRoute]);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [route, open]);
 
   useEffect(() => {
     if (initialUpdateInfo) {
@@ -225,7 +247,7 @@ export function SettingsModal({
     canSelfUpdate: hubSelfUpdate,
     startDownload: startInAppUpdate,
     applyAndRestart: applyInAppUpdate,
-  } = useInAppUpdater(open && route === 'general');
+  } = useInAppUpdater(open);
 
   const handleCheckUpdate = useCallback(
     async (force = false) => {
@@ -247,9 +269,9 @@ export function SettingsModal({
   );
 
   useEffect(() => {
-    if (!open || route !== 'general' || updateInfo) return;
+    if (!open || updateInfo) return;
     void handleCheckUpdate(false);
-  }, [open, route, updateInfo, handleCheckUpdate]);
+  }, [open, updateInfo, handleCheckUpdate]);
 
   useEffect(() => {
     if (!open) {
@@ -309,10 +331,21 @@ export function SettingsModal({
   const currentRoute = route;
   const activeCategory = categoryOfRoute(currentRoute);
   const isSubpage = currentRoute.includes('/');
-  const parentRoute: SettingsRouteId =
-    currentRoute === 'general/licenses' ? 'general/about' : (activeCategory as SettingsRouteId);
+  const parentRoute: Exclude<SettingsRouteId, 'resources'> =
+    ENABLE_LEGACY_GUI_PREFS && currentRoute === 'general/licenses'
+      ? 'general/about'
+      : (activeCategory as Exclude<SettingsRouteId, 'resources'>);
 
   const navigate = useCallback((next: SettingsRouteId) => {
+    if (
+      next === 'resources' ||
+      (!ENABLE_CONNECTORS_SETTINGS_TAB && next === 'connectors') ||
+      (!ENABLE_LEGACY_GUI_PREFS &&
+        (next === 'appearance' || next === 'general/about' || next === 'general/language'))
+    ) {
+      setRoute('general');
+      return;
+    }
     setRoute(next);
   }, []);
 
@@ -380,86 +413,142 @@ export function SettingsModal({
         className="hi0-macset-shell arc-ui"
       >
         <div className="hi0-macset">
-          {/* Left macOS Sidebar */}
-          <aside className="hi0-macset__sidebar" aria-label={t('settings.sidebarAria')}>
-            <nav className="hi0-macset__nav" aria-label={t('settings.categoriesAria')}>
-              {CATEGORIES.map((cat) => {
-                const selected = activeCategory === cat.id;
-                const showUpdateBadge =
-                  cat.id === 'general' &&
-                  Boolean(updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion);
-                return (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    className="hi0-macset__nav-item"
-                    data-active={selected}
-                    aria-current={selected ? 'page' : undefined}
-                    onClick={() => navigate(cat.id)}
-                  >
-                    <span className={`hi0-macset__cat-icon hi0-macset__cat-icon--${cat.tint}`}>
-                      {cat.icon}
-                    </span>
-                    <span>{t(cat.labelKey)}</span>
-                    {showUpdateBadge ? (
-                      <span className="hi0-macset__nav-badge hi0-macset__nav-badge--alert" aria-hidden="true">
-                        1
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </nav>
-          </aside>
+          {ENABLE_LEGACY_GUI_PREFS ? (
+            <aside className="hi0-macset__sidebar" aria-label={t('settings.sidebarAria')}>
+              <nav className="hi0-macset__nav" aria-label={t('settings.categoriesAria')}>
+                <div className="hi0-macset__nav-group-items">
+                  {NAV_CATEGORIES.map((cat) => {
+                    const selected = activeCategory === cat.id;
+                    return (
+                      <div key={cat.id} className="hi0-macset__nav-entry">
+                        <button
+                          type="button"
+                          className="hi0-macset__account-card"
+                          data-active={selected}
+                          onClick={() => navigate(cat.id)}
+                        >
+                          <span className="hi0-macset__account-mark" aria-hidden="true">
+                            {cat.icon}
+                          </span>
+                          <span className="hi0-macset__account-copy">
+                            <span className="hi0-macset__account-name">{t(cat.labelKey)}</span>
+                            <span className="hi0-macset__account-meta">{t(cat.subKey)}</span>
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </nav>
+            </aside>
+          ) : null}
 
-          {/* Right Content Pane */}
+          {/* Unified Single-Column Preferences Sheet */}
           <div className="hi0-macset__main">
             <header className="hi0-macset__topbar">
               {isSubpage ? (
                 <button
                   type="button"
                   className="hi0-macset__back-crumb"
-                  onClick={() => navigate(parentRoute)}
+                  onClick={() => setRoute('general')}
                 >
                   <ChevronLeft size={15} aria-hidden="true" />
-                  <span>{t(ROUTE_TITLE_KEYS[parentRoute])}</span>
+                  <span>{t('settings.unifiedTitle')}</span>
                 </button>
               ) : null}
-              <h2 className="hi0-macset__title">{t(ROUTE_TITLE_KEYS[currentRoute])}</h2>
+              <h2 className="hi0-macset__title">
+                {isSubpage ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')}
+              </h2>
               <button
                 type="button"
                 className="hi0-macset__close"
                 aria-label={t('settings.closeAria')}
                 onClick={() => onOpenChange(false)}
               >
-                <X size={16} aria-hidden="true" />
+                <X size={15} aria-hidden="true" />
               </button>
             </header>
 
-            <div className="hi0-macset__scroll">
-              <div className="hi0-macset__stack">
-                {/* ==================== General ==================== */}
-                {currentRoute === 'general' ? (
+            <div className="hi0-macset__scroll" ref={scrollRef}>
+              <div
+                key={isSubpage ? currentRoute : 'unified'}
+                className="hi0-macset__stack hi0-macset__stack--enter"
+              >
+                {!isSubpage ? (
                   <>
-                    <div className="hi0-macset__group">
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => navigate('general/about')}
-                      >
-                        <span className="hi0-macset__row-left">
-                          <span className="hi0-macset__cat-icon hi0-macset__cat-icon--gray">
-                            <Info size={13} aria-hidden="true" />
+                    {/* 1. Account & Built-in Models */}
+                    <section className="hi0-macset__section">
+                      <h3 className="hi0-macset__section-label">
+                        {t('settings.section.account')}
+                      </h3>
+                      <AgentModelsSettingsSection
+                        active={open && !isSubpage}
+                        onChanged={onAgentChanged}
+                        onOpenOnboarding={(step) => {
+                          onOpenChange(false);
+                          onOpenOnboarding?.(step);
+                        }}
+                      />
+                    </section>
+
+                    {/* 2. System (External Agent Access + Workspace + Updates + Licenses) */}
+                    <section className="hi0-macset__section">
+                      <h3 className="hi0-macset__section-label">
+                        {t('settings.section.system')}
+                      </h3>
+                      <div className="hi0-macset__group">
+                      <ExternalAgentAccessRow
+                        active={open && !isSubpage}
+                        onChanged={onAgentChanged}
+                      />
+
+                      {ENABLE_LEGACY_GUI_PREFS ? (
+                        <button
+                          type="button"
+                          className="hi0-macset__row hi0-macset__row--drill"
+                          onClick={() => navigate('general/about')}
+                        >
+                          <span className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title">
+                              {t('settings.general.about')}
+                            </span>
                           </span>
-                          <span className="hi0-macset__row-title">
-                            {t('settings.general.about')}
+                          <span className="hi0-macset__row-right">
+                            <span>Hi0</span>
+                            <ChevronRight size={14} aria-hidden="true" />
                           </span>
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <span>Hi0</span>
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </span>
-                      </button>
+                        </button>
+                      ) : null}
+
+                      {workspaceDir ? (
+                        <div className="hi0-macset__row">
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title">
+                              {t('settings.general.workspaceFolder')}
+                            </span>
+                            <span
+                              className="hi0-macset__row-sub hi0-macset__mono hi0-macset__workspace-path"
+                              title={workspaceDir}
+                            >
+                              {workspaceDir}
+                            </span>
+                          </div>
+                          <div className="hi0-macset__row-right">
+                            {onOpenSpaceFinder ? (
+                              <Button size="sm" variant="secondary" onClick={onOpenSpaceFinder}>
+                                {t('settings.general.openFolder')}
+                              </Button>
+                            ) : null}
+                            {onChangeSpaceDir &&
+                            typeof window !== 'undefined' &&
+                            typeof window.hi0Native?.pickFolder === 'function' ? (
+                              <Button size="sm" variant="secondary" onClick={onChangeSpaceDir}>
+                                {t('settings.general.changeFolder')}
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
 
                       {(() => {
                         const canSelf = Boolean(updateInfo?.canSelfUpdate || hubSelfUpdate);
@@ -506,23 +595,22 @@ export function SettingsModal({
                         return (
                           <div className="hi0-macset__row hi0-macset__row--update">
                             <div className="hi0-macset__update-main">
-                              <span className="hi0-macset__row-left">
-                                <span className="hi0-macset__cat-icon hi0-macset__cat-icon--blue">
-                                  <RefreshCw size={13} aria-hidden="true" />
+                              <div className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title-line">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.update.title')}
+                                  </span>
+                                  {hasAvail ? (
+                                    <Badge size="sm" tone="danger">
+                                      1
+                                    </Badge>
+                                  ) : null}
                                 </span>
-                                <span className="hi0-macset__row-title">
-                                  {t('settings.update.title')}
-                                </span>
-                                {hasAvail ? (
-                                  <Badge size="sm" tone="danger">
-                                    1
-                                  </Badge>
-                                ) : null}
-                              </span>
-                              <span className="hi0-macset__row-right" style={{ gap: 10 }}>
-                                <span className="hi0-macset__mono" style={{ fontSize: 12 }}>
+                                <span className="hi0-macset__row-sub hi0-macset__mono">
                                   {statusText}
                                 </span>
+                              </div>
+                              <div className="hi0-macset__row-right">
                                 {canSelf && upPhase === 'ready_to_restart' ? (
                                   <Button
                                     size="sm"
@@ -603,7 +691,7 @@ export function SettingsModal({
                                     {t('settings.update.checkAction')}
                                   </Button>
                                 )}
-                              </span>
+                              </div>
                             </div>
                             {hasAvail && updateInfo?.notes ? (
                               <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
@@ -615,89 +703,66 @@ export function SettingsModal({
                       <button
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => navigate('general/language')}
+                        onClick={() => setRoute('general/licenses')}
                       >
-                        <span className="hi0-macset__row-left">
-                          <span className="hi0-macset__cat-icon hi0-macset__cat-icon--blue">
-                            <Globe size={13} aria-hidden="true" />
-                          </span>
+                        <span className="hi0-macset__row-text">
                           <span className="hi0-macset__row-title">
-                            {t('settings.general.language')}
+                            {t('settings.about.openSourceLicenses')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.about.openSourceLicensesDesc')}
                           </span>
                         </span>
                         <span className="hi0-macset__row-right">
-                          <span lang={locale}>{activeLangLabel}</span>
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
                       </button>
-                    </div>
-
-                    {workspaceDir ? (
-                      <div className="hi0-macset__group">
-                        <div className="hi0-macset__row">
-                          <span className="hi0-macset__row-left" style={{ flex: 1, minWidth: 0 }}>
-                            <span className="hi0-macset__cat-icon hi0-macset__cat-icon--blue">
-                              <FolderOpen size={13} aria-hidden="true" />
-                            </span>
-                            <span className="hi0-macset__row-text" style={{ flex: 1, minWidth: 0 }}>
-                              <span className="hi0-macset__row-title">
-                                {t('settings.general.workspaceFolder')}
-                              </span>
-                              <span
-                                className="hi0-macset__row-sub hi0-macset__mono hi0-macset__workspace-path"
-                                title={workspaceDir}
-                              >
-                                {workspaceDir}
-                              </span>
-                            </span>
-                          </span>
-                          <span className="hi0-macset__row-right" style={{ gap: 6 }}>
-                            {onOpenSpaceFinder ? (
-                              <Button size="sm" variant="secondary" onClick={onOpenSpaceFinder}>
-                                {t('settings.general.openFolder')}
-                              </Button>
-                            ) : null}
-                            {onChangeSpaceDir &&
-                            typeof window !== 'undefined' &&
-                            typeof window.hi0Native?.pickFolder === 'function' ? (
-                              <Button size="sm" variant="secondary" onClick={onChangeSpaceDir}>
-                                {t('settings.general.changeFolder')}
-                              </Button>
-                            ) : null}
-                          </span>
-                        </div>
                       </div>
+                    </section>
+
+                    {ENABLE_LEGACY_GUI_PREFS ? (
+                      <ResourcesSettingsSection active={open && currentRoute === 'general'} />
                     ) : null}
 
-                    <div className="hi0-macset__group">
+                    {/* 3. Maintenance & Reset */}
+                    <section className="hi0-macset__section">
+                      <h3 className="hi0-macset__section-label">
+                        {t('settings.general.sectionMaintenance')}
+                      </h3>
+                      <div className="hi0-macset__group">
                       <div className="hi0-macset__row">
-                        <span className="hi0-macset__row-title">
-                          {t('settings.general.browserData')}
-                        </span>
-                        <Button
-                          size="sm"
-                          variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
-                          disabled={clearingBrowserData || resetting}
-                          onClick={() => {
-                            setBrowserClearStatus('idle');
-                            setClearBrowserConfirmOpen((prev) => !prev);
-                          }}
-                        >
-                          {browserClearStatus === 'done' ? (
-                            <Check size={13} aria-hidden="true" />
-                          ) : (
-                            <Trash2 size={13} aria-hidden="true" />
-                          )}
-                          <span>
-                            {clearingBrowserData
-                              ? t('settings.general.clearingBrowserData')
-                              : browserClearStatus === 'done'
-                                ? t('settings.general.browserDataCleared')
-                                : browserClearStatus === 'error'
-                                  ? t('settings.general.browserDataClearError')
-                                  : t('settings.general.clearBrowserDataButton')}
+                        <div className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.browserData')}
                           </span>
-                        </Button>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.general.browserDataDesc')}
+                          </span>
+                        </div>
+                        <div className="hi0-macset__row-right">
+                          <Button
+                            size="sm"
+                            variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
+                            disabled={clearingBrowserData || resetting}
+                            onClick={() => {
+                              setBrowserClearStatus('idle');
+                              setClearBrowserConfirmOpen((prev) => !prev);
+                            }}
+                          >
+                            {browserClearStatus === 'done' ? (
+                              <Check size={13} aria-hidden="true" />
+                            ) : null}
+                            <span>
+                              {clearingBrowserData
+                                ? t('settings.general.clearingBrowserData')
+                                : browserClearStatus === 'done'
+                                  ? t('settings.general.browserDataCleared')
+                                  : browserClearStatus === 'error'
+                                    ? t('settings.general.browserDataClearError')
+                                    : t('settings.general.clearBrowserDataButton')}
+                            </span>
+                          </Button>
+                        </div>
                       </div>
 
                       <AnimatePresence initial={false}>
@@ -765,22 +830,28 @@ export function SettingsModal({
                       </AnimatePresence>
 
                       <div className="hi0-macset__row">
-                        <span className="hi0-macset__row-title">
-                          {t('settings.general.resetContainer')}
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          disabled={resetting}
-                          onClick={() => setResetConfirmOpen((prev) => !prev)}
-                        >
-                          <RotateCcw size={13} aria-hidden="true" />
-                          <span>
-                            {resetting
-                              ? t('settings.general.resetting')
-                              : t('settings.general.resetButton')}
+                        <div className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.resetContainer')}
                           </span>
-                        </Button>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.general.resetContainerDesc')}
+                          </span>
+                        </div>
+                        <div className="hi0-macset__row-right">
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={resetting}
+                            onClick={() => setResetConfirmOpen((prev) => !prev)}
+                          >
+                            <span>
+                              {resetting
+                                ? t('settings.general.resetting')
+                                : t('settings.general.resetButton')}
+                            </span>
+                          </Button>
+                        </div>
                       </div>
 
                       <AnimatePresence initial={false}>
@@ -851,7 +922,8 @@ export function SettingsModal({
                       </AnimatePresence>
 
                       <UninstallSection disabled={resetting} onUninstalled={onUninstalled} />
-                    </div>
+                      </div>
+                    </section>
                   </>
                 ) : null}
 
@@ -921,8 +993,8 @@ export function SettingsModal({
                   </div>
                 ) : null}
 
-                {/* ==================== Appearance & Wallpaper ==================== */}
-                {currentRoute === 'appearance' ? (
+                {/* ==================== Appearance & Wallpaper (retired to Agent control in v0.4.0) ==================== */}
+                {ENABLE_LEGACY_GUI_PREFS && currentRoute === 'appearance' ? (
                   <>
                     <div>
                       <div className="hi0-macset__section-label">
@@ -1007,11 +1079,6 @@ export function SettingsModal({
                       </div>
                     </div>
 
-                    <OrbAppearanceSettingsSection
-                      active={open && currentRoute === 'appearance'}
-                      theme={theme}
-                    />
-
                     <WallpaperSettingsSection
                       active={open && currentRoute === 'appearance'}
                       customWallpaperUrl={customWallpaperUrl}
@@ -1022,38 +1089,11 @@ export function SettingsModal({
                   </>
                 ) : null}
 
-                {/* ==================== Built-in Agent & Models ==================== */}
-                {currentRoute === 'agent' ? (
-                  <AgentModelsSettingsSection
-                    active={open && currentRoute === 'agent'}
-                    onChanged={onAgentChanged}
-                  />
-                ) : null}
-
-                {/* ==================== Agent-Identity Connectors ==================== */}
-                {currentRoute === 'connectors' ? (
+                {/* ==================== Legacy Hidden Sections ==================== */}
+                {ENABLE_CONNECTORS_SETTINGS_TAB && currentRoute === 'connectors' ? (
                   <ConnectorsSettingsSection
                     active={open && currentRoute === 'connectors'}
                     onChanged={onAgentChanged}
-                  />
-                ) : null}
-
-                {/* ==================== AI Apps (MCP) ==================== */}
-                {currentRoute === 'mcp' ? (
-                  <McpSettingsSection
-                    settingsOpen={open && currentRoute === 'mcp'}
-                    onChanged={onAgentChanged}
-                  />
-                ) : null}
-
-                {/* ==================== Resources & Network ==================== */}
-                {currentRoute === 'resources' ? (
-                  <ResourcesSettingsSection
-                    active={open && currentRoute === 'resources'}
-                    resources={vmResources}
-                    gpu={vmGpu}
-                    resetting={resetting}
-                    onResetVm={onResetVm}
                   />
                 ) : null}
               </div>

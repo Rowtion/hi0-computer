@@ -391,3 +391,205 @@ test('custom-html desktop widgets enforce strict CSP, referrerPolicy=no-referrer
   );
   assert.match(pwCss, /text-overflow:\s*ellipsis;/);
 });
+
+test('Apple Editorial built-in primitives (hero-stat, range-list, donut, callout) compile and render crisply', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const { compileStreamingHi0Ui } = await import('../src/managed-agent/intelligent-ui-compiler');
+  const { IntelligentUiRenderer } = await import('../src/managed-agent/IntelligentUiRenderer');
+
+  await setLocale('zh-Hans', { persist: false, syncStorage: false });
+
+  const editorialWeatherAndSpendDoc = JSON.stringify({
+    version: 1,
+    id: 'apple-editorial-demo',
+    title: '纽约天气与消费画报',
+    subtitle: '°C，风速 km/h',
+    badge: 'APPLE EDITORIAL',
+    root: {
+      type: 'stack',
+      gap: 'md',
+      children: [
+        {
+          type: 'hero-stat',
+          icon: 'sun',
+          value: 10,
+          unit: '°',
+          label: '晴朗',
+          detail: '体感 7° · 微风 8 km/h · 湿度 61%',
+        },
+        {
+          type: 'range-list',
+          title: '未来七日气温',
+          unit: '°',
+          palette: 'thermal',
+          footnote: 'Data: Open-Meteo.com (CC BY 4.0)',
+          items: [
+            { label: '今天', icon: 'partly-cloudy', badge: '4%', low: 2, high: 11, current: 10 },
+            { label: '周五', icon: 'rain', badge: '35%', low: 3, high: 9 },
+            { label: '周六', icon: 'sun', badge: '0%', low: 1, high: 12 },
+          ],
+        },
+        {
+          type: 'donut',
+          title: '年度饮品消费结构',
+          subtitle: '$/person/yr',
+          centerValue: '$555',
+          centerLabel: '$/yr',
+          items: [
+            { label: '咖啡', value: 318, displayValue: '$318' },
+            { label: '功能饮品', value: 195, displayValue: '$195' },
+            { label: '精品茶饮', value: 40, displayValue: '$40' },
+            { label: '抹茶', value: 2, displayValue: '$2' },
+          ],
+        },
+        {
+          type: 'callout',
+          tone: 'warning',
+          title: '阅读说明',
+          content: '数据按美国 3.4 亿人口折算，用于结构比较参考。',
+          items: ['含线下与居家冲泡口径'],
+        },
+        {
+          type: 'row',
+          gap: 'md',
+          children: [
+            {
+              type: 'list',
+              weight: 2,
+              title: '核心亮点',
+              ordered: true,
+              items: [
+                {
+                  title: '低糖功能饮品领跑',
+                  detail: '适配高频日常消费习惯',
+                  meta: '+35%',
+                  tone: 'success',
+                  sourceUrl: 'https://example.com/beverage-report',
+                },
+                {
+                  title: '精品冷萃茶增速加快',
+                  detail: '小批量门店验证后扩量',
+                },
+              ],
+            },
+            {
+              type: 'timeline',
+              weight: 1,
+              title: '推进节奏',
+              items: [
+                { time: 'W1', title: '配方打样', status: 'done' },
+                { time: 'W2', title: '内部试饮', status: 'active', detail: '收集每日复购率' },
+                { time: 'W4', title: '规模上线', status: 'upcoming' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  const compiled = compileStreamingHi0Ui(editorialWeatherAndSpendDoc, { fenceClosed: true });
+  assert.equal(compiled.ok, true);
+  assert.ok(compiled.document);
+
+  const html = renderToStaticMarkup(
+    React.createElement(IntelligentUiRenderer, {
+      document: compiled.document!,
+      scopeKey: 'editorial-demo-scope',
+      surface: 'canvas',
+    }),
+  );
+
+  // Hero stat + sculpted sun vector icon
+  assert.match(html, /hi0-iui__hero-stat/);
+  assert.match(html, /hi0-iui__icon-sun/);
+  assert.match(html, /体感 7°/);
+
+  // Positioned Apple Weather thermal range bars + current-temp dot + attribution footnote
+  assert.match(html, /hi0-iui__rangelist" data-palette="thermal" data-has-meta="true"/);
+  assert.match(html, /hi0-iui__rangelist-marker/);
+  assert.match(html, /Open-Meteo\.com/);
+  assert.match(html, /35%/);
+
+  // SVG Donut ring with 5-color series indexing, center total, and <1% auto-format
+  assert.match(html, /hi0-iui__donut-svg/);
+  assert.match(html, /data-series="0"/);
+  assert.match(html, /data-series="3"/);
+  assert.match(html, /\$555/);
+  assert.match(html, /57%/);
+  assert.match(html, /&lt;1%|<1%/);
+
+  // Borderless tinted editorial callout
+  assert.match(html, /hi0-iui__callout" data-tone="warning"/);
+  assert.match(html, /阅读说明/);
+  assert.match(html, /含线下与居家冲泡口径/);
+
+  // A2UI-style weighted asymmetric row (2:1 magazine spread) + ordered list + timeline
+  assert.match(html, /data-weighted="true"/);
+  assert.match(html, /flex:2 1 0%/);
+  assert.match(html, /flex:1 1 0%/);
+  assert.match(html, /hi0-iui__list-index[^>]*>01</);
+  assert.match(html, /hi0-iui__list-index[^>]*>02</);
+  assert.match(html, /hi0-iui__list-btn[^>]*title="https:\/\/example\.com\/beverage-report"/);
+  assert.match(html, /hi0-iui__timeline-item" data-status="done"/);
+  assert.match(html, /hi0-iui__timeline-item" data-status="active"/);
+  assert.match(html, /收集每日复购率/);
+
+  // Intrinsic card size classification: compact weather card vs editorial multi-card vs wide spread/table
+  const { classifyHi0UiDocumentSize } = await import(
+    '../src/managed-agent/intelligent-ui-compiler'
+  );
+  assert.equal(classifyHi0UiDocumentSize(compiled.document), 'wide');
+
+  const compactWeather = compileStreamingHi0Ui(
+    JSON.stringify({
+      version: 1,
+      id: 'tokyo-weather-compact',
+      title: '东京今日天气',
+      root: {
+        type: 'stack',
+        children: [
+          { type: 'hero-stat', icon: 'partly-cloudy', value: '0–11°C', label: '晴间多云' },
+          {
+            type: 'grid',
+            columns: 3,
+            children: [
+              { type: 'metric', label: '最高', value: '11°C' },
+              { type: 'metric', label: '最低', value: '0°C' },
+              { type: 'metric', label: '降水', value: '15%' },
+            ],
+          },
+          { type: 'callout', tone: 'info', content: '早晚偏冷，建议穿羽绒服。' },
+        ],
+      },
+    }),
+    { fenceClosed: true },
+  );
+  assert.equal(classifyHi0UiDocumentSize(compactWeather.document), 'compact');
+
+  const editorialMultiCard = compileStreamingHi0Ui(
+    JSON.stringify({
+      version: 1,
+      id: 'two-card-compare',
+      title: '方案对比',
+      root: {
+        type: 'grid',
+        columns: 2,
+        children: [
+          { type: 'card', title: '方案 A', children: [{ type: 'text', content: '低延迟' }] },
+          { type: 'card', title: '方案 B', children: [{ type: 'text', content: '高吞吐' }] },
+        ],
+      },
+    }),
+    { fenceClosed: true },
+  );
+  assert.equal(classifyHi0UiDocumentSize(editorialMultiCard.document), 'editorial');
+
+  // Verify range-list subgrid layout CSS prevents column crushing on Chinese labels & bounds
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(stageCss, /\.hi0-iui__rangelist-row\s*\{[\s\S]*?grid-template-columns:\s*subgrid/);
+  assert.match(stageCss, /\.hi0-iui__rangelist-bound\s*\{[\s\S]*?white-space:\s*nowrap/);
+});

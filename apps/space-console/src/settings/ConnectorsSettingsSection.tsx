@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   Copy,
   ExternalLink,
   GitBranch,
   KeyRound,
   MessageSquare,
   Send,
-  ShieldCheck,
   X,
 } from 'lucide-react';
 import { isTrustedPhysicalEvent } from '../agent-island/NeedsYouTray';
@@ -15,7 +15,6 @@ import {
   Alert,
   Badge,
   Button,
-  EmptyState,
   Input,
   PasswordField,
   SegmentedControl,
@@ -165,7 +164,7 @@ const DEFAULT_TELEGRAM: TelegramConnectorStatus = {
 
 const DEFAULT_POLICY: ConnectorApprovalPolicy = {
   requireApprovalForMergePr: true,
-  requireApprovalForPushBranch: false,
+  requireApprovalForPushBranch: true,
   requireApprovalForUninvitedChannel: true,
   requireApprovalForAllWrites: false,
 };
@@ -228,6 +227,13 @@ export function ConnectorsSettingsSection({
   const copyResetTimerRef = useRef<number | null>(null);
 
   const [decidingId, setDecidingId] = useState<string | null>(null);
+  const [expandedConnector, setExpandedConnector] = useState<
+    'github' | 'slack' | 'telegram' | null
+  >(null);
+
+  const toggleConnector = (id: 'github' | 'slack' | 'telegram') => {
+    setExpandedConnector((prev) => (prev === id ? null : id));
+  };
 
   useEffect(() => {
     return () => {
@@ -240,6 +246,9 @@ export function ConnectorsSettingsSection({
   const loadStatus = useCallback(async () => {
     try {
       const res = await hubFetch('/api/connectors/status');
+      if (res.status === 401 || res.status === 403) {
+        return;
+      }
       if (!res.ok) {
         setErrorBanner(t('settings.connectors.loadError'));
         return;
@@ -767,9 +776,12 @@ export function ConnectorsSettingsSection({
   };
 
   const pairingValid = Boolean(tgPairingCode && tgPairingCode.expiresAt > Date.now());
+  const isGithubOpen = expandedConnector === 'github';
+  const isSlackOpen = expandedConnector === 'slack';
+  const isTelegramOpen = expandedConnector === 'telegram' || pairingValid;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       {errorBanner ? (
         <Alert
           tone="danger"
@@ -778,677 +790,743 @@ export function ConnectorsSettingsSection({
         />
       ) : null}
 
-      {/* ==================== 1. GitHub <slug>[bot] Identity ==================== */}
-      <div>
-        <div
-          className="hi0-macset__section-label"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <span>{t('settings.connectors.github.sectionTitle')}</span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Badge size="sm" tone="info">
-              {t('settings.connectors.agentPrincipalBadge')}
-            </Badge>
-            <Badge size="sm" tone={github.connected ? 'success' : 'neutral'}>
-              {github.connected && github.identityLabel
-                ? github.identityLabel
-                : t('settings.connectors.notConnected')}
-            </Badge>
-          </span>
-        </div>
-
-        <div className="hi0-macset__group">
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-left">
-              <span className="hi0-macset__cat-icon">
-                <GitBranch size={13} aria-hidden="true" />
+      {/* ==================== 1–3. Collapsible Agent-Identity Integrations ==================== */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {/* 1. GitHub <slug>[bot] */}
+        <div className="hi0-macset__group hi0-conn-card" data-connector="github">
+          <button
+            type="button"
+            className="hi0-conn-card__head"
+            aria-expanded={isGithubOpen}
+            onClick={() => toggleConnector('github')}
+          >
+            <span className="hi0-macset__row-left" style={{ flex: 1, minWidth: 0 }}>
+              <span
+                className="hi0-conn-card__ico"
+                data-connected={github.connected ? 'true' : undefined}
+                aria-hidden="true"
+              >
+                <GitBranch size={15} />
               </span>
               <span className="hi0-macset__row-text">
                 <span className="hi0-macset__row-title">
+                  {t('settings.connectors.github.sectionTitle')}
+                </span>
+                <span className="hi0-macset__row-sub">
                   {github.connected && github.identityLabel
                     ? github.identityLabel
-                    : 'GitHub App [bot]'}
+                    : t('settings.connectors.github.summary')}
                 </span>
-                {github.gitAuthor ? (
-                  <span className="hi0-macset__row-sub hi0-macset__mono">
-                    {t('settings.connectors.github.gitAuthorLabel')}: {github.gitAuthor.name} &lt;
-                    {github.gitAuthor.email}&gt;
-                  </span>
-                ) : null}
               </span>
             </span>
 
-            <span className="hi0-macset__row-right" style={{ gap: 8 }}>
-              {ghTestFeedback ? (
-                <Badge size="sm" tone={ghTestFeedback.ok ? 'success' : 'danger'}>
-                  {ghTestFeedback.ok
-                    ? t('settings.connectors.testPassed', { ms: ghTestFeedback.ms })
-                    : ghTestFeedback.error || t('settings.connectors.testFailed')}
-                </Badge>
+            <span className="hi0-conn-card__right">
+              <Badge size="sm" tone={github.connected ? 'success' : 'neutral'}>
+                {github.connected
+                  ? t('settings.connectors.connected')
+                  : t('settings.connectors.notConnected')}
+              </Badge>
+              <span className="hi0-conn-card__toggle">
+                <span>
+                  {isGithubOpen
+                    ? t('settings.connectors.collapseAction')
+                    : t('settings.connectors.configureAction')}
+                </span>
+                <ChevronDown size={13} className="hi0-conn-card__chev" aria-hidden="true" />
+              </span>
+            </span>
+          </button>
+
+          {isGithubOpen ? (
+            <div className="hi0-conn-card__body">
+              {github.connected || ghTestFeedback ? (
+                <div className="hi0-macset__row">
+                  <span className="hi0-macset__row-text">
+                    <span className="hi0-macset__row-title">
+                      {github.identityLabel ?? 'GitHub App [bot]'}
+                    </span>
+                    {github.gitAuthor ? (
+                      <span className="hi0-macset__row-sub hi0-macset__mono">
+                        {t('settings.connectors.github.gitAuthorLabel')}: {github.gitAuthor.name} &lt;
+                        {github.gitAuthor.email}&gt;
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="hi0-macset__row-right" style={{ gap: 8 }}>
+                    {ghTestFeedback ? (
+                      <Badge size="sm" tone={ghTestFeedback.ok ? 'success' : 'danger'}>
+                        {ghTestFeedback.ok
+                          ? t('settings.connectors.testPassed', { ms: ghTestFeedback.ms })
+                          : ghTestFeedback.error || t('settings.connectors.testFailed')}
+                      </Badge>
+                    ) : null}
+                    {github.connected ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={ghTesting}
+                          onClick={() => void handleTestGitHub()}
+                        >
+                          {ghTesting
+                            ? t('settings.connectors.testing')
+                            : t('settings.connectors.testAction')}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={ghBusy}
+                          onClick={() => void handleDisconnectGitHub()}
+                        >
+                          {t('settings.connectors.disconnectAction')}
+                        </Button>
+                      </>
+                    ) : null}
+                  </span>
+                </div>
               ) : null}
-              {github.connected ? (
+
+              {!github.connected ? (
                 <>
+                  <div className="hi0-macset__row">
+                    <span className="hi0-macset__row-title">
+                      {t('settings.connectors.github.modeLabel')}
+                    </span>
+                    <SegmentedControl
+                      label={t('settings.connectors.github.modeLabel')}
+                      value={ghSetupMode}
+                      options={[
+                        {
+                          value: 'manifest',
+                          label: t('settings.connectors.github.modeManifest'),
+                        },
+                        {
+                          value: 'manual',
+                          label: t('settings.connectors.github.modeManual'),
+                        },
+                      ]}
+                      onValueChange={(val) => setGhSetupMode(val as 'manifest' | 'manual')}
+                    />
+                  </div>
+
+                  {ghSetupMode === 'manifest' ? (
+                    <div className="hi0-macset__row hi0-macset__row--col">
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-end',
+                          gap: 8,
+                          width: '100%',
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <Input
+                            label={t('settings.connectors.github.appNameLabel')}
+                            value={ghAppNameDraft}
+                            placeholder={t('settings.connectors.github.appNamePlaceholder')}
+                            disabled={ghBusy}
+                            onChange={(ev) => setGhAppNameDraft(ev.currentTarget.value)}
+                          />
+                        </div>
+                        <Button
+                          size="md"
+                          variant="primary"
+                          loading={ghBusy}
+                          onClick={() => void handleLaunchGitHubManifest()}
+                        >
+                          <ExternalLink size={13} aria-hidden="true" />
+                          <span>{t('settings.connectors.github.createManifestAction')}</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
+                        <Input
+                          label={t('settings.connectors.github.appIdLabel')}
+                          value={ghManualAppId}
+                          placeholder="1049201"
+                          disabled={ghBusy}
+                          onChange={(ev) => setGhManualAppId(ev.currentTarget.value)}
+                        />
+                        <Input
+                          label={t('settings.connectors.github.appSlugLabel')}
+                          value={ghManualSlug}
+                          placeholder="acme-hi0"
+                          disabled={ghBusy}
+                          onChange={(ev) => setGhManualSlug(ev.currentTarget.value)}
+                        />
+                      </div>
+                      <div style={{ width: '100%' }}>
+                        <PasswordField
+                          label={t('settings.connectors.github.pemLabel')}
+                          value={ghManualPem}
+                          placeholder={t('settings.connectors.github.pemPlaceholder')}
+                          revealAriaLabel={t('settings.connectors.revealSecretAria')}
+                          concealAriaLabel={t('settings.connectors.concealSecretAria')}
+                          disabled={ghBusy}
+                          onChange={(ev) => setGhManualPem(ev.currentTarget.value)}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', width: '100%' }}>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          loading={ghBusy}
+                          disabled={!ghManualAppId.trim() || !ghManualSlug.trim() || !ghManualPem.trim()}
+                          onClick={() => void handleSaveManualGitHub()}
+                        >
+                          {t('settings.connectors.github.saveManualAction')}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : null}
+
+              {/* Per-Repo Allowlist Gatekeeper */}
+              <div className="hi0-macset__row hi0-macset__row--col">
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <Input
+                      label={t('settings.connectors.github.allowlistLabel')}
+                      value={repoDraft}
+                      placeholder={t('settings.connectors.github.allowlistPlaceholder')}
+                      disabled={ghBusy}
+                      onChange={(ev) => setRepoDraft(ev.currentTarget.value)}
+                      onKeyDown={(ev) => {
+                        if (ev.key === 'Enter') {
+                          ev.preventDefault();
+                          handleAddRepo();
+                        }
+                      }}
+                    />
+                  </div>
+                  <Badge
+                    size="sm"
+                    tone={github.allowedRepos.length > 0 ? 'info' : 'neutral'}
+                  >
+                    {github.allowedRepos.length > 0
+                      ? t('settings.connectors.github.reposCountBadge', {
+                          count: github.allowedRepos.length,
+                        })
+                      : t('settings.connectors.github.zeroReposBadge')}
+                  </Badge>
                   <Button
                     size="sm"
                     variant="secondary"
-                    loading={ghTesting}
-                    onClick={() => void handleTestGitHub()}
+                    disabled={ghBusy || !repoDraft.trim()}
+                    onClick={handleAddRepo}
                   >
-                    {ghTesting
-                      ? t('settings.connectors.testing')
-                      : t('settings.connectors.testAction')}
+                    {t('settings.connectors.github.addRepoAction')}
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    disabled={ghBusy}
-                    onClick={() => void handleDisconnectGitHub()}
-                  >
-                    {t('settings.connectors.disconnectAction')}
-                  </Button>
-                </>
-              ) : null}
-            </span>
-          </div>
+                </div>
 
-          {!github.connected ? (
-            <>
-              <div className="hi0-macset__row">
-                <span className="hi0-macset__row-title">
-                  {t('settings.connectors.github.modeLabel')}
-                </span>
-                <SegmentedControl
-                  label={t('settings.connectors.github.modeLabel')}
-                  value={ghSetupMode}
-                  options={[
-                    {
-                      value: 'manifest',
-                      label: t('settings.connectors.github.modeManifest'),
-                    },
-                    {
-                      value: 'manual',
-                      label: t('settings.connectors.github.modeManual'),
-                    },
-                  ]}
-                  onValueChange={(val) => setGhSetupMode(val as 'manifest' | 'manual')}
-                />
-              </div>
-
-              {ghSetupMode === 'manifest' ? (
-                <div className="hi0-macset__row hi0-macset__row--col">
+                {github.allowedRepos.length > 0 ? (
                   <div
                     style={{
                       display: 'flex',
-                      alignItems: 'flex-end',
-                      gap: 8,
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      marginTop: 8,
                       width: '100%',
                     }}
                   >
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <Input
-                        label={t('settings.connectors.github.appNameLabel')}
-                        value={ghAppNameDraft}
-                        placeholder={t('settings.connectors.github.appNamePlaceholder')}
-                        disabled={ghBusy}
-                        onChange={(ev) => setGhAppNameDraft(ev.currentTarget.value)}
-                      />
-                    </div>
-                    <Button
-                      size="md"
-                      variant="primary"
-                      loading={ghBusy}
-                      onClick={() => void handleLaunchGitHubManifest()}
-                    >
-                      <ExternalLink size={13} aria-hidden="true" />
-                      <span>{t('settings.connectors.github.createManifestAction')}</span>
-                    </Button>
+                    {github.allowedRepos.map((repo) => (
+                      <span
+                        key={repo}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+                      >
+                        <Badge size="sm" tone="neutral" className="hi0-macset__mono">
+                          {repo}
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={ghBusy}
+                          aria-label={t('settings.connectors.github.removeRepoAria', { repo })}
+                          onClick={() => handleRemoveRepo(repo)}
+                        >
+                          <X size={11} aria-hidden="true" />
+                        </Button>
+                      </span>
+                    ))}
                   </div>
-                </div>
-              ) : (
-                <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
-                    <Input
-                      label={t('settings.connectors.github.appIdLabel')}
-                      value={ghManualAppId}
-                      placeholder="1049201"
-                      disabled={ghBusy}
-                      onChange={(ev) => setGhManualAppId(ev.currentTarget.value)}
-                    />
-                    <Input
-                      label={t('settings.connectors.github.appSlugLabel')}
-                      value={ghManualSlug}
-                      placeholder="acme-hi0"
-                      disabled={ghBusy}
-                      onChange={(ev) => setGhManualSlug(ev.currentTarget.value)}
-                    />
-                  </div>
-                  <div style={{ width: '100%' }}>
-                    <PasswordField
-                      label={t('settings.connectors.github.pemLabel')}
-                      value={ghManualPem}
-                      placeholder={t('settings.connectors.github.pemPlaceholder')}
-                      revealAriaLabel={t('settings.connectors.revealSecretAria')}
-                      concealAriaLabel={t('settings.connectors.concealSecretAria')}
-                      disabled={ghBusy}
-                      onChange={(ev) => setGhManualPem(ev.currentTarget.value)}
-                    />
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', width: '100%' }}>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      loading={ghBusy}
-                      disabled={!ghManualAppId.trim() || !ghManualSlug.trim() || !ghManualPem.trim()}
-                      onClick={() => void handleSaveManualGitHub()}
-                    >
-                      {t('settings.connectors.github.saveManualAction')}
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </>
-          ) : null}
+                ) : null}
+              </div>
 
-          {/* Per-Repo Allowlist Gatekeeper */}
-          <div className="hi0-macset__row hi0-macset__row--col">
-            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <Input
-                  label={t('settings.connectors.github.allowlistLabel')}
-                  value={repoDraft}
-                  placeholder={t('settings.connectors.github.allowlistPlaceholder')}
+              <div className="hi0-macset__row">
+                <span className="hi0-macset__row-title">
+                  {t('settings.connectors.github.etagPollerLabel')}
+                </span>
+                <Switch
+                  checked={github.etagPollerEnabled}
+                  aria-label={t('settings.connectors.github.etagPollerLabel')}
                   disabled={ghBusy}
-                  onChange={(ev) => setRepoDraft(ev.currentTarget.value)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter') {
-                      ev.preventDefault();
-                      handleAddRepo();
-                    }
+                  onCheckedChange={(checked) => {
+                    void updateGitHubReposOrPoller({ etagPollerEnabled: checked });
                   }}
                 />
               </div>
-              <Badge
-                size="sm"
-                tone={github.allowedRepos.length > 0 ? 'info' : 'warning'}
-              >
-                {github.allowedRepos.length > 0
-                  ? t('settings.connectors.github.reposCountBadge', {
-                      count: github.allowedRepos.length,
-                    })
-                  : t('settings.connectors.github.zeroReposBadge')}
-              </Badge>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={ghBusy || !repoDraft.trim()}
-                onClick={handleAddRepo}
-              >
-                {t('settings.connectors.github.addRepoAction')}
-              </Button>
-            </div>
 
-            {github.allowedRepos.length > 0 ? (
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: 6,
-                  marginTop: 8,
-                  width: '100%',
-                }}
-              >
-                {github.allowedRepos.map((repo) => (
-                  <span
-                    key={repo}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
-                  >
-                    <Badge size="sm" tone="neutral" className="hi0-macset__mono">
-                      {repo}
-                    </Badge>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={ghBusy}
-                      aria-label={t('settings.connectors.github.removeRepoAria', { repo })}
-                      onClick={() => handleRemoveRepo(repo)}
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </Button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">
-              {t('settings.connectors.github.etagPollerLabel')}
-            </span>
-            <Switch
-              checked={github.etagPollerEnabled}
-              aria-label={t('settings.connectors.github.etagPollerLabel')}
-              disabled={ghBusy}
-              onCheckedChange={(checked) => {
-                void updateGitHubReposOrPoller({ etagPollerEnabled: checked });
-              }}
-            />
-          </div>
-
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">
-              {t('settings.connectors.github.autoTriageLabel')}
-            </span>
-            <Switch
-              checked={github.autoTriageMentions}
-              aria-label={t('settings.connectors.github.autoTriageLabel')}
-              disabled={ghBusy}
-              onCheckedChange={(checked) => {
-                void handleToggleGitHubAutonomy(checked);
-              }}
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* ==================== 2. Slack @Hi0 · Socket Mode ==================== */}
-      <div>
-        <div
-          className="hi0-macset__section-label"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <span>{t('settings.connectors.slack.sectionTitle')}</span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            {slack.connected ? (
-              <Badge size="sm" tone={slack.socketConnected ? 'success' : 'info'}>
-                {slack.socketConnected
-                  ? t('settings.connectors.slack.socketLiveBadge')
-                  : t('settings.connectors.slack.socketIdleBadge')}
-              </Badge>
-            ) : null}
-            <Badge size="sm" tone={slack.connected ? 'success' : 'neutral'}>
-              {slack.connected
-                ? `${slack.identityLabel ?? '@Hi0'} · Socket Mode`
-                : t('settings.connectors.notConnected')}
-            </Badge>
-          </span>
-        </div>
-
-        <div className="hi0-macset__group">
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-left">
-              <span className="hi0-macset__cat-icon">
-                <MessageSquare size={13} aria-hidden="true" />
-              </span>
-              <span className="hi0-macset__row-text">
+              <div className="hi0-macset__row">
                 <span className="hi0-macset__row-title">
-                  {slack.connected
-                    ? `${slack.identityLabel ?? '@Hi0'}${slack.teamName ? ` · ${slack.teamName}` : ''}`
-                    : '@Hi0 · Socket Mode'}
+                  {t('settings.connectors.github.autoTriageLabel')}
                 </span>
-              </span>
-            </span>
-
-            <span className="hi0-macset__row-right" style={{ gap: 8 }}>
-              {slackTestFeedback ? (
-                <Badge size="sm" tone={slackTestFeedback.ok ? 'success' : 'danger'}>
-                  {slackTestFeedback.ok
-                    ? t('settings.connectors.testPassed', { ms: slackTestFeedback.ms })
-                    : slackTestFeedback.error || t('settings.connectors.testFailed')}
-                </Badge>
-              ) : null}
-              <Button
-                size="sm"
-                variant={slack.connected ? 'secondary' : 'primary'}
-                onClick={() => void handleOpenSlackManifest()}
-              >
-                <ExternalLink size={13} aria-hidden="true" />
-                <span>{t('settings.connectors.slack.openManifestAction')}</span>
-              </Button>
-              {slack.connected ? (
-                <>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    loading={slackTesting}
-                    onClick={() => void handleTestSlack()}
-                  >
-                    {slackTesting
-                      ? t('settings.connectors.testing')
-                      : t('settings.connectors.testAction')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    disabled={slackBusy}
-                    onClick={() => void handleDisconnectSlack()}
-                  >
-                    {t('settings.connectors.disconnectAction')}
-                  </Button>
-                </>
-              ) : null}
-            </span>
-          </div>
-
-          <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
-              <PasswordField
-                label={t('settings.connectors.slack.xappLabel')}
-                value={slackXappDraft}
-                placeholder={
-                  slack.connected
-                    ? t('settings.connectors.slack.xappSavedPlaceholder')
-                    : t('settings.connectors.slack.xappPlaceholder')
-                }
-                revealAriaLabel={t('settings.connectors.revealSecretAria')}
-                concealAriaLabel={t('settings.connectors.concealSecretAria')}
-                disabled={slackBusy}
-                onChange={(ev) => setSlackXappDraft(ev.currentTarget.value)}
-              />
-              <PasswordField
-                label={t('settings.connectors.slack.xoxbLabel')}
-                value={slackXoxbDraft}
-                placeholder={
-                  slack.connected
-                    ? t('settings.connectors.slack.xoxbSavedPlaceholder')
-                    : t('settings.connectors.slack.xoxbPlaceholder')
-                }
-                revealAriaLabel={t('settings.connectors.revealSecretAria')}
-                concealAriaLabel={t('settings.connectors.concealSecretAria')}
-                disabled={slackBusy}
-                onChange={(ev) => setSlackXoxbDraft(ev.currentTarget.value)}
-              />
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <Input
-                  label={t('settings.connectors.slack.channelsLabel')}
-                  value={slackChannelsDraft}
-                  placeholder={t('settings.connectors.slack.channelsPlaceholder')}
-                  disabled={slackBusy}
-                  onChange={(ev) => setSlackChannelsDraft(ev.currentTarget.value)}
+                <Switch
+                  checked={github.autoTriageMentions}
+                  aria-label={t('settings.connectors.github.autoTriageLabel')}
+                  disabled={ghBusy}
+                  onCheckedChange={(checked) => {
+                    void handleToggleGitHubAutonomy(checked);
+                  }}
                 />
               </div>
-              <Button
-                size="sm"
-                variant="primary"
-                loading={slackBusy}
-                disabled={
-                  !slack.connected &&
-                  (!slackXappDraft.trim().startsWith('xapp-') ||
-                    !slackXoxbDraft.trim().startsWith('xoxb-'))
-                }
-                onClick={() => void handleSaveSlack()}
-              >
-                {t('settings.connectors.slack.saveConnectAction')}
-              </Button>
             </div>
-          </div>
-        </div>
-      </div>
-
-      {/* ==================== 3. Telegram Bot · Zero-IP Long-Polling ==================== */}
-      <div>
-        <div
-          className="hi0-macset__section-label"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <span>{t('settings.connectors.telegram.sectionTitle')}</span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            {telegram.connected ? (
-              <Badge size="sm" tone={telegram.pollingActive ? 'success' : 'info'}>
-                {telegram.pollingActive
-                  ? t('settings.connectors.telegram.pollingLiveBadge')
-                  : t('settings.connectors.telegram.pollingIdleBadge')}
-              </Badge>
-            ) : null}
-            <Badge size="sm" tone={telegram.connected ? 'success' : 'neutral'}>
-              {telegram.connected && telegram.identityLabel
-                ? telegram.identityLabel
-                : t('settings.connectors.notConnected')}
-            </Badge>
-          </span>
+          ) : null}
         </div>
 
-        <div className="hi0-macset__group">
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-left">
-              <span className="hi0-macset__cat-icon">
-                <Send size={13} aria-hidden="true" />
+        {/* 2. Slack @Hi0 · Socket Mode */}
+        <div className="hi0-macset__group hi0-conn-card" data-connector="slack">
+          <button
+            type="button"
+            className="hi0-conn-card__head"
+            aria-expanded={isSlackOpen}
+            onClick={() => toggleConnector('slack')}
+          >
+            <span className="hi0-macset__row-left" style={{ flex: 1, minWidth: 0 }}>
+              <span
+                className="hi0-conn-card__ico"
+                data-connected={slack.connected ? 'true' : undefined}
+                aria-hidden="true"
+              >
+                <MessageSquare size={15} />
               </span>
               <span className="hi0-macset__row-text">
-                <span className="hi0-macset__row-title">
-                  {telegram.connected && telegram.identityLabel
-                    ? telegram.identityLabel
-                    : 'Telegram Bot'}
-                </span>
-                {telegram.connected && telegram.botId ? (
-                  <span
-                    className="hi0-macset__row-sub hi0-macset__mono"
-                    style={{ fontVariantNumeric: 'tabular-nums' }}
-                  >
-                    ID: {telegram.botId}
-                  </span>
-                ) : null}
-              </span>
-            </span>
-
-            <span className="hi0-macset__row-right" style={{ gap: 8 }}>
-              {tgTestFeedback ? (
-                <Badge size="sm" tone={tgTestFeedback.ok ? 'success' : 'danger'}>
-                  {tgTestFeedback.ok
-                    ? t('settings.connectors.testPassed', { ms: tgTestFeedback.ms })
-                    : tgTestFeedback.error || t('settings.connectors.testFailed')}
-                </Badge>
-              ) : null}
-              {telegram.connected ? (
-                <>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    loading={tgTesting}
-                    onClick={() => void handleTestTelegram()}
-                  >
-                    {tgTesting
-                      ? t('settings.connectors.testing')
-                      : t('settings.connectors.testAction')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    disabled={tgBusy}
-                    onClick={() => void handleDisconnectTelegram()}
-                  >
-                    {t('settings.connectors.disconnectAction')}
-                  </Button>
-                </>
-              ) : null}
-            </span>
-          </div>
-
-          <div className="hi0-macset__row hi0-macset__row--col">
-            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <PasswordField
-                  label={t('settings.connectors.telegram.tokenLabel')}
-                  value={tgTokenDraft}
-                  placeholder={
-                    telegram.connected
-                      ? t('settings.connectors.telegram.tokenSavedPlaceholder')
-                      : t('settings.connectors.telegram.tokenPlaceholder')
-                  }
-                  revealAriaLabel={t('settings.connectors.revealSecretAria')}
-                  concealAriaLabel={t('settings.connectors.concealSecretAria')}
-                  disabled={tgBusy}
-                  onChange={(ev) => setTgTokenDraft(ev.currentTarget.value)}
-                />
-              </div>
-              <Button
-                size="sm"
-                variant="primary"
-                loading={tgBusy}
-                disabled={!telegram.connected && !tgTokenDraft.trim().includes(':')}
-                onClick={() => void handleConnectTelegram()}
-              >
-                {t('settings.connectors.telegram.saveConnectAction')}
-              </Button>
-            </div>
-          </div>
-
-          {/* 1-Click 6-Digit Pairing Flow */}
-          {telegram.connected ? (
-            <div className="hi0-macset__row">
-              <span className="hi0-macset__row-left">
-                <span className="hi0-macset__cat-icon">
-                  <KeyRound size={13} aria-hidden="true" />
-                </span>
-                <span className="hi0-macset__row-text">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span className="hi0-macset__row-title">
-                    {t('settings.connectors.telegram.pairLabel')}
+                    {t('settings.connectors.slack.sectionTitle')}
                   </span>
-                  {pairingValid && tgPairingCode ? (
-                    <span className="hi0-macset__row-sub">
-                      {t('settings.connectors.telegram.pairSendCommandHint', {
-                        bot: telegram.identityLabel ?? '@bot',
-                      })}
-                    </span>
+                  {slack.connected ? (
+                    <Badge size="sm" tone={slack.socketConnected ? 'success' : 'info'}>
+                      {slack.socketConnected
+                        ? t('settings.connectors.slack.socketLiveBadge')
+                        : t('settings.connectors.slack.socketIdleBadge')}
+                    </Badge>
                   ) : null}
                 </span>
+                <span className="hi0-macset__row-sub">
+                  {slack.connected
+                    ? `${slack.identityLabel ?? '@Hi0'}${slack.teamName ? ` · ${slack.teamName}` : ''}`
+                    : t('settings.connectors.slack.summary')}
+                </span>
               </span>
+            </span>
 
-              <span className="hi0-macset__row-right" style={{ gap: 8 }}>
-                {pairingValid && tgPairingCode ? (
-                  <>
-                    <Badge
-                      size="md"
-                      tone="info"
-                      className="hi0-macset__mono"
-                      style={{ fontVariantNumeric: 'tabular-nums' }}
-                    >
-                      /pair {tgPairingCode.code}
-                    </Badge>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => void handleCopyPairingCommand(tgPairingCode.code)}
-                    >
-                      {tgPairCopied ? (
-                        <Check size={12} aria-hidden="true" />
-                      ) : (
-                        <Copy size={12} aria-hidden="true" />
-                      )}
-                      <span>
-                        {tgPairCopied
-                          ? t('settings.connectors.telegram.copiedPairBadge')
-                          : t('settings.connectors.telegram.copyPairAction')}
-                      </span>
-                    </Button>
-                  </>
-                ) : null}
-                <Button
-                  size="sm"
-                  variant={pairingValid ? 'secondary' : 'primary'}
-                  disabled={tgBusy}
-                  onClick={() => void handleStartTelegramPairing()}
-                >
-                  {pairingValid
-                    ? t('settings.connectors.telegram.pairRefreshAction')
-                    : t('settings.connectors.telegram.pairAction')}
-                </Button>
+            <span className="hi0-conn-card__right">
+              <Badge size="sm" tone={slack.connected ? 'success' : 'neutral'}>
+                {slack.connected
+                  ? t('settings.connectors.connected')
+                  : t('settings.connectors.notConnected')}
+              </Badge>
+              <span className="hi0-conn-card__toggle">
+                <span>
+                  {isSlackOpen
+                    ? t('settings.connectors.collapseAction')
+                    : t('settings.connectors.configureAction')}
+                </span>
+                <ChevronDown size={13} className="hi0-conn-card__chev" aria-hidden="true" />
               </span>
+            </span>
+          </button>
+
+          {isSlackOpen ? (
+            <div className="hi0-conn-card__body">
+              <div className="hi0-macset__row">
+                <span className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {slack.connected
+                      ? `${slack.identityLabel ?? '@Hi0'}${slack.teamName ? ` · ${slack.teamName}` : ''}`
+                      : t('settings.connectors.slack.sectionTitle')}
+                  </span>
+                </span>
+
+                <span className="hi0-macset__row-right" style={{ gap: 8 }}>
+                  {slackTestFeedback ? (
+                    <Badge size="sm" tone={slackTestFeedback.ok ? 'success' : 'danger'}>
+                      {slackTestFeedback.ok
+                        ? t('settings.connectors.testPassed', { ms: slackTestFeedback.ms })
+                        : slackTestFeedback.error || t('settings.connectors.testFailed')}
+                    </Badge>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant={slack.connected ? 'secondary' : 'primary'}
+                    onClick={() => void handleOpenSlackManifest()}
+                  >
+                    <ExternalLink size={13} aria-hidden="true" />
+                    <span>{t('settings.connectors.slack.openManifestAction')}</span>
+                  </Button>
+                  {slack.connected ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={slackTesting}
+                        onClick={() => void handleTestSlack()}
+                      >
+                        {slackTesting
+                          ? t('settings.connectors.testing')
+                          : t('settings.connectors.testAction')}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={slackBusy}
+                        onClick={() => void handleDisconnectSlack()}
+                      >
+                        {t('settings.connectors.disconnectAction')}
+                      </Button>
+                    </>
+                  ) : null}
+                </span>
+              </div>
+
+              <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
+                  <PasswordField
+                    label={t('settings.connectors.slack.xappLabel')}
+                    value={slackXappDraft}
+                    placeholder={
+                      slack.connected
+                        ? t('settings.connectors.slack.xappSavedPlaceholder')
+                        : t('settings.connectors.slack.xappPlaceholder')
+                    }
+                    revealAriaLabel={t('settings.connectors.revealSecretAria')}
+                    concealAriaLabel={t('settings.connectors.concealSecretAria')}
+                    disabled={slackBusy}
+                    onChange={(ev) => setSlackXappDraft(ev.currentTarget.value)}
+                  />
+                  <PasswordField
+                    label={t('settings.connectors.slack.xoxbLabel')}
+                    value={slackXoxbDraft}
+                    placeholder={
+                      slack.connected
+                        ? t('settings.connectors.slack.xoxbSavedPlaceholder')
+                        : t('settings.connectors.slack.xoxbPlaceholder')
+                    }
+                    revealAriaLabel={t('settings.connectors.revealSecretAria')}
+                    concealAriaLabel={t('settings.connectors.concealSecretAria')}
+                    disabled={slackBusy}
+                    onChange={(ev) => setSlackXoxbDraft(ev.currentTarget.value)}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <Input
+                      label={t('settings.connectors.slack.channelsLabel')}
+                      value={slackChannelsDraft}
+                      placeholder={t('settings.connectors.slack.channelsPlaceholder')}
+                      disabled={slackBusy}
+                      onChange={(ev) => setSlackChannelsDraft(ev.currentTarget.value)}
+                    />
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={slackBusy}
+                    disabled={
+                      !slack.connected &&
+                      (!slackXappDraft.trim().startsWith('xapp-') ||
+                        !slackXoxbDraft.trim().startsWith('xoxb-'))
+                    }
+                    onClick={() => void handleSaveSlack()}
+                  >
+                    {t('settings.connectors.slack.saveConnectAction')}
+                  </Button>
+                </div>
+              </div>
             </div>
           ) : null}
+        </div>
 
-          {/* Fail-Closed Allowed Chat IDs Chips */}
-          <div className="hi0-macset__row hi0-macset__row--col">
-            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <Input
-                  label={t('settings.connectors.telegram.allowlistLabel')}
-                  value={tgChatDraft}
-                  placeholder={t('settings.connectors.telegram.allowlistPlaceholder')}
-                  disabled={tgBusy}
-                  onChange={(ev) => setTgChatDraft(ev.currentTarget.value)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter') {
-                      ev.preventDefault();
-                      handleAddTelegramChat();
-                    }
-                  }}
-                />
-              </div>
-              <Badge
-                size="sm"
-                tone={telegram.allowedChatIds.length > 0 ? 'info' : 'warning'}
+        {/* 3. Telegram Bot · Zero-IP Long-Polling */}
+        <div className="hi0-macset__group hi0-conn-card" data-connector="telegram">
+          <button
+            type="button"
+            className="hi0-conn-card__head"
+            aria-expanded={isTelegramOpen}
+            onClick={() => toggleConnector('telegram')}
+          >
+            <span className="hi0-macset__row-left" style={{ flex: 1, minWidth: 0 }}>
+              <span
+                className="hi0-conn-card__ico"
+                data-connected={telegram.connected ? 'true' : undefined}
+                aria-hidden="true"
               >
-                {telegram.allowedChatIds.length > 0
-                  ? t('settings.connectors.telegram.chatsCountBadge', {
-                      count: telegram.allowedChatIds.length,
-                    })
-                  : t('settings.connectors.telegram.zeroChatsBadge')}
-              </Badge>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={tgBusy || !tgChatDraft.trim()}
-                onClick={handleAddTelegramChat}
-              >
-                {t('settings.connectors.telegram.addChatAction')}
-              </Button>
-            </div>
-
-            {telegram.allowedChatIds.length > 0 ? (
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: 6,
-                  marginTop: 8,
-                  width: '100%',
-                }}
-              >
-                {telegram.allowedChatIds.map((chatId) => (
-                  <span
-                    key={chatId}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
-                  >
-                    <Badge
-                      size="sm"
-                      tone="neutral"
-                      className="hi0-macset__mono"
-                      style={{ fontVariantNumeric: 'tabular-nums' }}
-                    >
-                      {chatId}
+                <Send size={15} />
+              </span>
+              <span className="hi0-macset__row-text">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span className="hi0-macset__row-title">
+                    {t('settings.connectors.telegram.sectionTitle')}
+                  </span>
+                  {telegram.connected ? (
+                    <Badge size="sm" tone={telegram.pollingActive ? 'success' : 'info'}>
+                      {telegram.pollingActive
+                        ? t('settings.connectors.telegram.pollingLiveBadge')
+                        : t('settings.connectors.telegram.pollingIdleBadge')}
                     </Badge>
+                  ) : null}
+                </span>
+                <span className="hi0-macset__row-sub">
+                  {telegram.connected && telegram.identityLabel
+                    ? telegram.identityLabel
+                    : t('settings.connectors.telegram.summary')}
+                </span>
+              </span>
+            </span>
+
+            <span className="hi0-conn-card__right">
+              <Badge size="sm" tone={telegram.connected ? 'success' : 'neutral'}>
+                {telegram.connected
+                  ? t('settings.connectors.connected')
+                  : t('settings.connectors.notConnected')}
+              </Badge>
+              <span className="hi0-conn-card__toggle">
+                <span>
+                  {isTelegramOpen
+                    ? t('settings.connectors.collapseAction')
+                    : t('settings.connectors.configureAction')}
+                </span>
+                <ChevronDown size={13} className="hi0-conn-card__chev" aria-hidden="true" />
+              </span>
+            </span>
+          </button>
+
+          {isTelegramOpen ? (
+            <div className="hi0-conn-card__body">
+              {telegram.connected || tgTestFeedback ? (
+                <div className="hi0-macset__row">
+                  <span className="hi0-macset__row-text">
+                    <span className="hi0-macset__row-title">
+                      {telegram.identityLabel ?? 'Telegram Bot'}
+                    </span>
+                    {telegram.connected && telegram.botId ? (
+                      <span
+                        className="hi0-macset__row-sub hi0-macset__mono"
+                        style={{ fontVariantNumeric: 'tabular-nums' }}
+                      >
+                        ID: {telegram.botId}
+                      </span>
+                    ) : null}
+                  </span>
+
+                  <span className="hi0-macset__row-right" style={{ gap: 8 }}>
+                    {tgTestFeedback ? (
+                      <Badge size="sm" tone={tgTestFeedback.ok ? 'success' : 'danger'}>
+                        {tgTestFeedback.ok
+                          ? t('settings.connectors.testPassed', { ms: tgTestFeedback.ms })
+                          : tgTestFeedback.error || t('settings.connectors.testFailed')}
+                      </Badge>
+                    ) : null}
+                    {telegram.connected ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={tgTesting}
+                          onClick={() => void handleTestTelegram()}
+                        >
+                          {tgTesting
+                            ? t('settings.connectors.testing')
+                            : t('settings.connectors.testAction')}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={tgBusy}
+                          onClick={() => void handleDisconnectTelegram()}
+                        >
+                          {t('settings.connectors.disconnectAction')}
+                        </Button>
+                      </>
+                    ) : null}
+                  </span>
+                </div>
+              ) : null}
+
+              <div className="hi0-macset__row hi0-macset__row--col">
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <PasswordField
+                      label={t('settings.connectors.telegram.tokenLabel')}
+                      value={tgTokenDraft}
+                      placeholder={
+                        telegram.connected
+                          ? t('settings.connectors.telegram.tokenSavedPlaceholder')
+                          : t('settings.connectors.telegram.tokenPlaceholder')
+                      }
+                      revealAriaLabel={t('settings.connectors.revealSecretAria')}
+                      concealAriaLabel={t('settings.connectors.concealSecretAria')}
+                      disabled={tgBusy}
+                      onChange={(ev) => setTgTokenDraft(ev.currentTarget.value)}
+                    />
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={tgBusy}
+                    disabled={!telegram.connected && !tgTokenDraft.trim().includes(':')}
+                    onClick={() => void handleConnectTelegram()}
+                  >
+                    {t('settings.connectors.telegram.saveConnectAction')}
+                  </Button>
+                </div>
+              </div>
+
+              {/* 1-Click 6-Digit Pairing Flow */}
+              {telegram.connected ? (
+                <div className="hi0-macset__row">
+                  <span className="hi0-macset__row-left">
+                    <span className="hi0-macset__cat-icon">
+                      <KeyRound size={13} aria-hidden="true" />
+                    </span>
+                    <span className="hi0-macset__row-text">
+                      <span className="hi0-macset__row-title">
+                        {t('settings.connectors.telegram.pairLabel')}
+                      </span>
+                      {pairingValid && tgPairingCode ? (
+                        <span className="hi0-macset__row-sub">
+                          {t('settings.connectors.telegram.pairSendCommandHint', {
+                            bot: telegram.identityLabel ?? '@bot',
+                          })}
+                        </span>
+                      ) : null}
+                    </span>
+                  </span>
+
+                  <span className="hi0-macset__row-right" style={{ gap: 8 }}>
+                    {pairingValid && tgPairingCode ? (
+                      <>
+                        <Badge
+                          size="md"
+                          tone="info"
+                          className="hi0-macset__mono"
+                          style={{ fontVariantNumeric: 'tabular-nums' }}
+                        >
+                          /pair {tgPairingCode.code}
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => void handleCopyPairingCommand(tgPairingCode.code)}
+                        >
+                          {tgPairCopied ? (
+                            <Check size={12} aria-hidden="true" />
+                          ) : (
+                            <Copy size={12} aria-hidden="true" />
+                          )}
+                          <span>
+                            {tgPairCopied
+                              ? t('settings.connectors.telegram.copiedPairBadge')
+                              : t('settings.connectors.telegram.copyPairAction')}
+                          </span>
+                        </Button>
+                      </>
+                    ) : null}
                     <Button
                       size="sm"
-                      variant="ghost"
+                      variant={pairingValid ? 'secondary' : 'primary'}
                       disabled={tgBusy}
-                      aria-label={t('settings.connectors.telegram.removeChatAria', { chatId })}
-                      onClick={() => handleRemoveTelegramChat(chatId)}
+                      onClick={() => void handleStartTelegramPairing()}
                     >
-                      <X size={11} aria-hidden="true" />
+                      {pairingValid
+                        ? t('settings.connectors.telegram.pairRefreshAction')
+                        : t('settings.connectors.telegram.pairAction')}
                     </Button>
                   </span>
-                ))}
+                </div>
+              ) : null}
+
+              {/* Fail-Closed Allowed Chat IDs Chips */}
+              <div className="hi0-macset__row hi0-macset__row--col">
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <Input
+                      label={t('settings.connectors.telegram.allowlistLabel')}
+                      value={tgChatDraft}
+                      placeholder={t('settings.connectors.telegram.allowlistPlaceholder')}
+                      disabled={tgBusy}
+                      onChange={(ev) => setTgChatDraft(ev.currentTarget.value)}
+                      onKeyDown={(ev) => {
+                        if (ev.key === 'Enter') {
+                          ev.preventDefault();
+                          handleAddTelegramChat();
+                        }
+                      }}
+                    />
+                  </div>
+                  <Badge
+                    size="sm"
+                    tone={telegram.allowedChatIds.length > 0 ? 'info' : 'neutral'}
+                  >
+                    {telegram.allowedChatIds.length > 0
+                      ? t('settings.connectors.telegram.chatsCountBadge', {
+                          count: telegram.allowedChatIds.length,
+                        })
+                      : t('settings.connectors.telegram.zeroChatsBadge')}
+                  </Badge>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={tgBusy || !tgChatDraft.trim()}
+                    onClick={handleAddTelegramChat}
+                  >
+                    {t('settings.connectors.telegram.addChatAction')}
+                  </Button>
+                </div>
+
+                {telegram.allowedChatIds.length > 0 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      marginTop: 8,
+                      width: '100%',
+                    }}
+                  >
+                    {telegram.allowedChatIds.map((chatId) => (
+                      <span
+                        key={chatId}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+                      >
+                        <Badge
+                          size="sm"
+                          tone="neutral"
+                          className="hi0-macset__mono"
+                          style={{ fontVariantNumeric: 'tabular-nums' }}
+                        >
+                          {chatId}
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={tgBusy}
+                          aria-label={t('settings.connectors.telegram.removeChatAria', { chatId })}
+                          onClick={() => handleRemoveTelegramChat(chatId)}
+                        >
+                          <X size={11} aria-hidden="true" />
+                        </Button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
               </div>
-            ) : null}
-          </div>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -1497,37 +1575,29 @@ export function ConnectorsSettingsSection({
         </div>
       </div>
 
-      <div>
-        <div
-          className="hi0-macset__section-label"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <span>{t('settings.connectors.approvals.sectionTitle')}</span>
-          {pendingApprovalsCount > 0 ? (
-            <Badge size="sm" tone="warning">
-              {t('settings.connectors.approvals.pendingBadge', {
-                count: pendingApprovalsCount,
-              })}
-            </Badge>
-          ) : null}
-        </div>
+      {approvals.length > 0 ? (
+        <div>
+          <div
+            className="hi0-macset__section-label"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span>{t('settings.connectors.approvals.sectionTitle')}</span>
+            {pendingApprovalsCount > 0 ? (
+              <Badge size="sm" tone="warning">
+                {t('settings.connectors.approvals.pendingBadge', {
+                  count: pendingApprovalsCount,
+                })}
+              </Badge>
+            ) : null}
+          </div>
 
-        <div className="hi0-macset__group">
-          {approvals.length === 0 ? (
-            <div style={{ padding: 12 }}>
-              <EmptyState
-                icon={<ShieldCheck size={18} aria-hidden="true" />}
-                title={t('settings.connectors.approvals.emptyTitle')}
-                description={t('settings.connectors.approvals.emptyDesc')}
-              />
-            </div>
-          ) : (
-            approvals.slice(0, 12).map((item) => (
+          <div className="hi0-macset__group">
+            {approvals.slice(0, 12).map((item) => (
               <div key={item.id} className="hi0-macset__row">
                 <span className="hi0-macset__row-text" style={{ flex: 1, minWidth: 0 }}>
                   <span
@@ -1543,8 +1613,8 @@ export function ConnectorsSettingsSection({
                       {t(`settings.connectors.approvals.status.${item.status}`)}
                     </Badge>
                   </span>
-                  <span className="hi0-macset__row-sub hi0-macset__mono">
-                    {item.tool} · sha256:{(item.argHash || '').slice(0, 12)}
+                  <span className="hi0-macset__row-sub">
+                    {item.connector} · {item.tool}
                   </span>
                 </span>
 
@@ -1575,10 +1645,10 @@ export function ConnectorsSettingsSection({
                   </span>
                 ) : null}
               </div>
-            ))
-          )}
+            ))}
+          </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }

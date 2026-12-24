@@ -1,6 +1,19 @@
 import { execFile } from 'node:child_process';
 import { createSign, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redactSecretText } from '../redaction.js';
@@ -254,6 +267,7 @@ export interface GitHubIssueCommentSnapshot {
   body: string;
   author: string | null;
   authorType: string | null;
+  authorAssociation: string | null;
   htmlUrl: string | null;
   createdAt: string | null;
 }
@@ -269,6 +283,7 @@ export interface GitHubIssueThreadContext {
   isPullRequest: boolean;
   htmlUrl: string | null;
   author: string | null;
+  authorAssociation: string | null;
   latestComment: GitHubIssueCommentSnapshot | null;
 }
 
@@ -1172,6 +1187,8 @@ export class GitHubAppConnector {
                   body: typeof cObj.body === 'string' ? cObj.body : '',
                   author: typeof cUser?.login === 'string' ? cUser.login : null,
                   authorType: typeof cUser?.type === 'string' ? cUser.type : null,
+                  authorAssociation:
+                    typeof cObj.author_association === 'string' ? cObj.author_association : null,
                   htmlUrl: typeof cObj.html_url === 'string' ? cObj.html_url : null,
                   createdAt: typeof cObj.created_at === 'string' ? cObj.created_at : null,
                 };
@@ -1214,6 +1231,8 @@ export class GitHubAppConnector {
               body: typeof cObj.body === 'string' ? cObj.body : '',
               author: login,
               authorType: typeof cUser?.type === 'string' ? cUser.type : null,
+              authorAssociation:
+                typeof cObj.author_association === 'string' ? cObj.author_association : null,
               htmlUrl: typeof cObj.html_url === 'string' ? cObj.html_url : null,
               createdAt: typeof cObj.created_at === 'string' ? cObj.created_at : null,
             };
@@ -1234,6 +1253,8 @@ export class GitHubAppConnector {
       isPullRequest: Boolean(issueObj.pull_request),
       htmlUrl: typeof issueObj.html_url === 'string' ? issueObj.html_url : null,
       author: typeof issueUser?.login === 'string' ? issueUser.login : null,
+      authorAssociation:
+        typeof issueObj.author_association === 'string' ? issueObj.author_association : null,
       latestComment,
     };
   }
@@ -1313,6 +1334,16 @@ export class GitHubAppConnector {
         'Refusing git push: .git/commondir redirects are forbidden inside untrusted workspaces.',
       );
     }
+    const alternatesStat = lstatSync(join(dotGitPath, 'objects', 'info', 'alternates'), {
+      throwIfNoEntry: false,
+    });
+    if (alternatesStat) {
+      throw new ConnectorHttpError(
+        'UNSAFE_GIT_DIRECTORY',
+        403,
+        'Refusing git push: .git/objects/info/alternates redirects are forbidden inside untrusted workspaces.',
+      );
+    }
     const gitConfigStat = lstatSync(join(dotGitPath, 'config'), { throwIfNoEntry: false });
     if (gitConfigStat && gitConfigStat.isSymbolicLink()) {
       throw new ConnectorHttpError(
@@ -1339,6 +1370,126 @@ export class GitHubAppConnector {
       if (process.platform !== 'win32') {
         chmodSync(askPassDir, 0o700);
       }
+
+      // Security Gate (P0-2): Stage a host-private bare mirror of ONLY refs/HEAD/objects
+      // using O_NOFOLLOW (rejecting any symlink or TOCTOU swap) and write a fresh host-owned
+      // minimal `config`. Host `git` NEVER reads `/workspace/.git/config` or `/workspace/.git/hooks`,
+      // neutralizing URL-scoped `[credential "..."] helper = !...`, `url.*.pushInsteadOf`, and `http.*.proxy`.
+      const stagedGitDir = join(askPassDir, 'repo.git');
+      mkdirSync(stagedGitDir, { recursive: true, mode: 0o700 });
+      const MAX_STAGED_FILES = 50_000;
+      const MAX_STAGED_BYTES = 256 * 1024 * 1024;
+      let stagedFiles = 0;
+      let stagedBytes = 0;
+
+      const copySafeFileNoFollow = (srcFile: string, dstFile: string): void => {
+        const noFollowFlag =
+          typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+        let fd: number;
+        try {
+          fd = openSync(srcFile, fsConstants.O_RDONLY | noFollowFlag);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'ELOOP') {
+            throw new ConnectorHttpError(
+              'UNSAFE_GIT_DIRECTORY',
+              403,
+              'Refusing git push: symlink detected inside repository .git metadata.',
+            );
+          }
+          throw err;
+        }
+        try {
+          const st = fstatSync(fd);
+          if (!st.isFile()) {
+            throw new ConnectorHttpError(
+              'UNSAFE_GIT_DIRECTORY',
+              403,
+              'Refusing git push: non-regular file detected inside repository .git metadata.',
+            );
+          }
+          stagedFiles += 1;
+          stagedBytes += st.size;
+          if (stagedFiles > MAX_STAGED_FILES || stagedBytes > MAX_STAGED_BYTES) {
+            throw new ConnectorHttpError(
+              'UNSAFE_GIT_DIRECTORY',
+              413,
+              'Refusing git push: repository .git metadata exceeds safe host staging limit.',
+            );
+          }
+          const buf = readFileSync(fd);
+          writeFileSync(dstFile, buf, { mode: 0o600 });
+        } finally {
+          closeSync(fd);
+        }
+      };
+
+      const copySafeTreeNoFollow = (srcDir: string, dstDir: string, depth = 0): void => {
+        if (depth > 16) {
+          throw new ConnectorHttpError(
+            'UNSAFE_GIT_DIRECTORY',
+            403,
+            'Refusing git push: excessive nesting inside repository .git directory.',
+          );
+        }
+        const st = lstatSync(srcDir, { throwIfNoEntry: false });
+        if (!st) return;
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new ConnectorHttpError(
+            'UNSAFE_GIT_DIRECTORY',
+            403,
+            'Refusing git push: symlink or invalid entry detected inside repository .git directory.',
+          );
+        }
+        mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+        for (const entry of readdirSync(srcDir)) {
+          if (entry === 'alternates' && srcDir.endsWith(join('objects', 'info'))) {
+            throw new ConnectorHttpError(
+              'UNSAFE_GIT_DIRECTORY',
+              403,
+              'Refusing git push: .git/objects/info/alternates redirects are forbidden.',
+            );
+          }
+          const childSrc = join(srcDir, entry);
+          const childDst = join(dstDir, entry);
+          const childStat = lstatSync(childSrc, { throwIfNoEntry: false });
+          if (!childStat) continue;
+          if (childStat.isSymbolicLink()) {
+            throw new ConnectorHttpError(
+              'UNSAFE_GIT_DIRECTORY',
+              403,
+              'Refusing git push: symlink detected inside repository .git directory.',
+            );
+          }
+          if (childStat.isDirectory()) {
+            copySafeTreeNoFollow(childSrc, childDst, depth + 1);
+          } else if (childStat.isFile()) {
+            copySafeFileNoFollow(childSrc, childDst);
+          }
+        }
+      };
+
+      for (const topFile of ['HEAD', 'packed-refs']) {
+        const src = join(dotGitPath, topFile);
+        const st = lstatSync(src, { throwIfNoEntry: false });
+        if (!st) continue;
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new ConnectorHttpError(
+            'UNSAFE_GIT_DIRECTORY',
+            403,
+            `Refusing git push: invalid .git/${topFile} entry.`,
+          );
+        }
+        copySafeFileNoFollow(src, join(stagedGitDir, topFile));
+      }
+      copySafeTreeNoFollow(join(dotGitPath, 'refs'), join(stagedGitDir, 'refs'));
+      copySafeTreeNoFollow(join(dotGitPath, 'objects'), join(stagedGitDir, 'objects'));
+      writeFileSync(
+        join(stagedGitDir, 'config'),
+        '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n',
+        { mode: 0o600 },
+      );
+
       const isWin = process.platform === 'win32';
       const askPassScript = join(askPassDir, isWin ? 'askpass.cmd' : 'askpass.sh');
       if (isWin) {
@@ -1395,13 +1546,14 @@ export class GitHubAppConnector {
       ];
 
       const execRes = await this.gitExecImpl({
-        cwd: hostRepoDir,
+        cwd: askPassDir,
         args,
         env: {
           PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
           HOME: askPassDir,
           TMPDIR: askPassDir,
           LANG: process.env.LANG ?? 'C.UTF-8',
+          GIT_DIR: stagedGitDir,
           GIT_CONFIG_NOSYSTEM: '1',
           GIT_CONFIG_GLOBAL: '/dev/null',
           GIT_TERMINAL_PROMPT: '0',

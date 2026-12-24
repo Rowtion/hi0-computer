@@ -8,6 +8,7 @@ import {
 } from './orb-style';
 
 export type ZeroOrbState =
+  | 'dormant'
   | 'idle'
   | 'sleep'
   | 'composing'
@@ -21,6 +22,7 @@ export type ZeroOrbState =
 export type ZeroOrbVisualState = ZeroOrbState;
 
 export interface ResolveZeroOrbStateInput {
+  configured?: boolean;
   sessionStatus?: string | null;
   isRunning?: boolean;
   hasError?: boolean;
@@ -41,6 +43,8 @@ const SCANNING_TOOL_NAMES = new Set([
   'glob_files',
   'grep_files',
   'hi0_search',
+  'quick_web_search',
+  'open_url_or_app',
   'connector_search_tools',
   'get_live_stage_snapshot',
   'get_live_stage_status',
@@ -49,6 +53,9 @@ const SCANNING_TOOL_NAMES = new Set([
 const SCANNING_CODE_RE = /\b(observe|eval|screenshot|inspect|snapshot)\b/i;
 
 export function resolveZeroOrbState(input: ResolveZeroOrbStateInput): ZeroOrbState {
+  if (input.configured === false) {
+    return 'dormant';
+  }
   const running = Boolean(input.isRunning) || input.sessionStatus === 'running';
   if (
     input.sessionStatus === 'error' ||
@@ -167,6 +174,7 @@ const FRAG_SCENE = [
   'uniform float uCompose;',
   'uniform float uSpeak;',
   'uniform float uSleep;',
+  'uniform float uDormant;',
   'uniform float uVoice;',
   'uniform vec3 uBands;',
   '',
@@ -212,14 +220,14 @@ const FRAG_SCENE = [
   '  float nyBeat = (exp(-nb1 * nb1) + 0.65 * exp(-nb2 * nb2)) * uNeedsYou;',
   '',
   '  float specialBeat = 1.0 + nyBeat * 0.016 + uVoice * 0.024 + uSpeak * 0.018 * sin(t * 6.4);',
-  '  float pulse = (1.0 + sin(t * (1.05 + energy * 0.80)) * (0.009 + 0.006 * energy)) * specialBeat;',
+  '  float pulse = mix((1.0 + sin(t * (1.05 + energy * 0.80)) * (0.009 + 0.006 * energy)) * specialBeat, 1.0, uDormant);',
   '',
   '  vec2 bodyPivot = vec2(sin(uRot.x) * 0.044, -sin(uRot.y) * 0.034) * pulse;',
   '  vec2 qCenter = pr - bodyPivot;',
   '',
   '  float lowerMask = smoothstep(0.14, -0.56, qCenter.y);',
   '  float turbSpeed = 1.0 + 0.60 * uPrism + 0.55 * uAct + 0.70 * uSpeak + 0.85 * uError + 0.60 * uVoice - 0.55 * uSleep;',
-  '  float mistScale = (0.26 + 0.95 * uMist + 0.30 * uVoice) * (1.0 - 0.30 * uSleep);',
+  '  float mistScale = (0.26 + 0.95 * uMist + 0.30 * uVoice) * (1.0 - 0.30 * uSleep) * (1.0 - 0.92 * uDormant);',
   '',
   '  float breathX = (fbm(qCenter * 2.1 + vec2(t * 0.28 * turbSpeed, -t * 0.23 * turbSpeed)) - 0.5) * 0.042 * lowerMask * mistScale;',
   '  float breathY = (fbm(qCenter * 2.0 + vec2(-t * 0.20 * turbSpeed, t * 0.30 * turbSpeed) + 3.7) - 0.5) * 0.038 * lowerMask * mistScale;',
@@ -254,7 +262,13 @@ const FRAG_SCENE = [
   '    + mix(vec3(0.09, 0.105, 0.145), uAccentColor * 0.44, 0.55) * pow(max(0.0, diff), 2.1) * (0.72 + 0.28 * energy)',
   '    + mix(vec3(0.26, 0.30, 0.38), uAccentColor, 0.4 + uAura * 0.3) * fresnel * max(uDark, uAura) * 0.32;',
   '',
-  '  vec3 bodyCol = mix(darkShaded, lightShaded, isLight);',
+  '  vec3 dormDarkCol = vec3(0.156, 0.168, 0.190)',
+  '    + vec3(0.088, 0.094, 0.106) * pow(max(0.0, diff), 1.85)',
+  '    + vec3(0.145, 0.155, 0.175) * fresnel * 0.42;',
+  '  vec3 dormLightCol = mix(vec3(0.755, 0.778, 0.812), vec3(0.848, 0.864, 0.888), smoothstep(0.04, 0.85, diff))',
+  '    - vec3(0.055, 0.060, 0.070) * fresnel * 0.45;',
+  '  vec3 dormCol = mix(dormDarkCol, dormLightCol, isLight);',
+  '  vec3 bodyCol = mix(mix(darkShaded, lightShaded, isLight), dormCol, uDormant);',
   '',
   '  vec3 cCyan = vec3(0.16, 0.82, 0.96);',
   '  vec3 cBlue = vec3(0.24, 0.54, 0.98);',
@@ -289,7 +303,7 @@ const FRAG_SCENE = [
   '    frontRingBand = ringGlow * smoothstep(0.05, -0.07, qRing.y);',
   '  }',
   '',
-  '  float idleSuppression = (1.0 - 0.82 * uSleep) * (1.0 - uNeedsYou * 0.92) * (1.0 - uError * 0.92) * (1.0 - uCompose * 0.72) * (1.0 - uSpeak * 0.78) * (1.0 - uAct * 0.65);',
+  '  float idleSuppression = (1.0 - uDormant) * (1.0 - 0.82 * uSleep) * (1.0 - uNeedsYou * 0.92) * (1.0 - uError * 0.92) * (1.0 - uCompose * 0.72) * (1.0 - uSpeak * 0.78) * (1.0 - uAct * 0.65);',
   '  float lowerEnv = smoothstep(0.12, -0.44, qCenter.y);',
   '  vec2 dispAxis = rotCCW(vec2(-0.72, 0.48), sin(t * 0.34) * 0.45);',
   '  float dIdleCool = abs(sdfBody + dot(dispAxis, vec2(0.022, -0.018)) + (warp1 - 0.5) * 0.028) / 0.058;',
@@ -408,7 +422,12 @@ const FRAG_SCENE = [
   '    amberCol * (amberA * 0.86) +',
   '    errCol * (errA * 0.86);',
   '',
+  '  float dDormShadow = max(0.0, length((qCenter - vec2(0.0, -0.032)) * vec2(0.96, 1.10)) - R);',
+  '  float dormShadowN = dDormShadow / 0.082;',
+  '  float dormShadowA = exp(-dormShadowN * dormShadowN) * (0.24 + 0.10 * (1.0 - isLight)) * uDormant;',
+  '',
   '  float haloAlpha = clamp(',
+  '    dormShadowA +',
   '    idleCoolA * 0.55 + idleWarmA * 0.55 +',
   '    baseListenA * 0.66 + speakA * 0.72 + livingAlpha +',
   '    thinkA * 0.70 + scanA * 0.70 + actA * 0.68 +',
@@ -732,6 +751,14 @@ export function ZeroSpiritOrb({
     const reducedMotion = Boolean(
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
     );
+    let contextLost = false;
+    const onContextLost = (ev: Event) => {
+      ev.preventDefault();
+      contextLost = true;
+      setWebglReady(false);
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost, false);
+
     const gl = canvas.getContext('webgl', {
       alpha: true,
       antialias: true,
@@ -739,91 +766,104 @@ export function ZeroSpiritOrb({
       powerPreference: 'low-power',
     });
 
-    if (!gl) {
-      setWebglReady(false);
-      return;
-    }
-
-    const sceneProg = linkProgram(gl, VERT_QUAD, FRAG_SCENE);
-    const blurProg = linkProgram(gl, VERT_QUAD, FRAG_COMPOUND_BLUR);
-    if (!sceneProg || !blurProg) {
-      if (sceneProg) gl.deleteProgram(sceneProg);
-      if (blurProg) gl.deleteProgram(blurProg);
-      setWebglReady(false);
-      return;
-    }
+    let sceneProg: WebGLProgram | null = null;
+    let blurProg: WebGLProgram | null = null;
+    let fboTex: WebGLTexture | null = null;
+    let fbo: WebGLFramebuffer | null = null;
+    let quadBuf: WebGLBuffer | null = null;
+    let glReady = false;
 
     const FBO_SIZE = 248;
-    const fboTex = gl.createTexture();
-    const fbo = gl.createFramebuffer();
-    gl.bindTexture(gl.TEXTURE_2D, fboTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      FBO_SIZE,
-      FBO_SIZE,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      null,
-    );
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fboTex, 0);
-
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-      gl.deleteFramebuffer(fbo);
-      gl.deleteTexture(fboTex);
-      gl.deleteProgram(sceneProg);
-      gl.deleteProgram(blurProg);
-      setWebglReady(false);
-      return;
+    if (gl && !gl.isContextLost()) {
+      sceneProg = linkProgram(gl, VERT_QUAD, FRAG_SCENE);
+      blurProg = linkProgram(gl, VERT_QUAD, FRAG_COMPOUND_BLUR);
+      if (sceneProg && blurProg) {
+        fboTex = gl.createTexture();
+        fbo = gl.createFramebuffer();
+        gl.bindTexture(gl.TEXTURE_2D, fboTex);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          FBO_SIZE,
+          FBO_SIZE,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          null,
+        );
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fboTex, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          quadBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+          gl.bufferData(
+            gl.ARRAY_BUFFER,
+            new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+            gl.STATIC_DRAW,
+          );
+          glReady = true;
+        } else {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          if (fbo) gl.deleteFramebuffer(fbo);
+          if (fboTex) gl.deleteTexture(fboTex);
+          gl.deleteProgram(sceneProg);
+          gl.deleteProgram(blurProg);
+          fbo = null;
+          fboTex = null;
+          sceneProg = null;
+          blurProg = null;
+        }
+      } else {
+        if (sceneProg) gl.deleteProgram(sceneProg);
+        if (blurProg) gl.deleteProgram(blurProg);
+        sceneProg = null;
+        blurProg = null;
+      }
     }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    setWebglReady(glReady);
 
-    const quadBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-      gl.STATIC_DRAW,
-    );
+    const scenePosLoc = gl && sceneProg ? gl.getAttribLocation(sceneProg, 'aPos') : -1;
+    const blurPosLoc = gl && blurProg ? gl.getAttribLocation(blurProg, 'aPos') : -1;
 
-    const scenePosLoc = gl.getAttribLocation(sceneProg, 'aPos');
-    const blurPosLoc = gl.getAttribLocation(blurProg, 'aPos');
-
-    const sU = {
-      time: gl.getUniformLocation(sceneProg, 'uTime'),
-      rot: gl.getUniformLocation(sceneProg, 'uRot'),
-      energy: gl.getUniformLocation(sceneProg, 'uEnergy'),
-      error: gl.getUniformLocation(sceneProg, 'uError'),
-      dark: gl.getUniformLocation(sceneProg, 'uDark'),
-      bodyColor: gl.getUniformLocation(sceneProg, 'uBodyColor'),
-      accentColor: gl.getUniformLocation(sceneProg, 'uAccentColor'),
-      mist: gl.getUniformLocation(sceneProg, 'uMist'),
-      aura: gl.getUniformLocation(sceneProg, 'uAura'),
-      nebula: gl.getUniformLocation(sceneProg, 'uNebula'),
-      prism: gl.getUniformLocation(sceneProg, 'uPrism'),
-      scan: gl.getUniformLocation(sceneProg, 'uScan'),
-      act: gl.getUniformLocation(sceneProg, 'uAct'),
-      needsYou: gl.getUniformLocation(sceneProg, 'uNeedsYou'),
-      compose: gl.getUniformLocation(sceneProg, 'uCompose'),
-      speak: gl.getUniformLocation(sceneProg, 'uSpeak'),
-      sleep: gl.getUniformLocation(sceneProg, 'uSleep'),
-      voice: gl.getUniformLocation(sceneProg, 'uVoice'),
-      bands: gl.getUniformLocation(sceneProg, 'uBands'),
-    };
-    const bU = {
-      tex: gl.getUniformLocation(blurProg, 'uTex'),
-      time: gl.getUniformLocation(blurProg, 'uTime'),
-      roll: gl.getUniformLocation(blurProg, 'uRoll'),
-      energy: gl.getUniformLocation(blurProg, 'uEnergy'),
-      mist: gl.getUniformLocation(blurProg, 'uMist'),
-    };
+    const sU = gl && sceneProg
+      ? {
+          time: gl.getUniformLocation(sceneProg, 'uTime'),
+          rot: gl.getUniformLocation(sceneProg, 'uRot'),
+          energy: gl.getUniformLocation(sceneProg, 'uEnergy'),
+          error: gl.getUniformLocation(sceneProg, 'uError'),
+          dark: gl.getUniformLocation(sceneProg, 'uDark'),
+          bodyColor: gl.getUniformLocation(sceneProg, 'uBodyColor'),
+          accentColor: gl.getUniformLocation(sceneProg, 'uAccentColor'),
+          mist: gl.getUniformLocation(sceneProg, 'uMist'),
+          aura: gl.getUniformLocation(sceneProg, 'uAura'),
+          nebula: gl.getUniformLocation(sceneProg, 'uNebula'),
+          prism: gl.getUniformLocation(sceneProg, 'uPrism'),
+          scan: gl.getUniformLocation(sceneProg, 'uScan'),
+          act: gl.getUniformLocation(sceneProg, 'uAct'),
+          needsYou: gl.getUniformLocation(sceneProg, 'uNeedsYou'),
+          compose: gl.getUniformLocation(sceneProg, 'uCompose'),
+          speak: gl.getUniformLocation(sceneProg, 'uSpeak'),
+          sleep: gl.getUniformLocation(sceneProg, 'uSleep'),
+          dormant: gl.getUniformLocation(sceneProg, 'uDormant'),
+          voice: gl.getUniformLocation(sceneProg, 'uVoice'),
+          bands: gl.getUniformLocation(sceneProg, 'uBands'),
+        }
+      : null;
+    const bU = gl && blurProg
+      ? {
+          tex: gl.getUniformLocation(blurProg, 'uTex'),
+          time: gl.getUniformLocation(blurProg, 'uTime'),
+          roll: gl.getUniformLocation(blurProg, 'uRoll'),
+          energy: gl.getUniformLocation(blurProg, 'uEnergy'),
+          mist: gl.getUniformLocation(blurProg, 'uMist'),
+        }
+      : null;
 
     const syncCanvasBackingSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -864,6 +904,7 @@ export function ZeroSpiritOrb({
     let composeMix = 0;
     let speakMix = 0;
     let sleepMix = 0;
+    let dormantMix = visualStateRef.current === 'dormant' ? 1 : 0;
     let voiceMix = 0;
     let bandLow = 0.16;
     let bandMid = 0.18;
@@ -897,6 +938,7 @@ export function ZeroSpiritOrb({
       const curState = visualStateRef.current;
       const curStyle = styleRef.current;
       const isHovered = hoveredRef.current;
+      const isDormant = curState === 'dormant';
       const isSleep = curState === 'sleep';
       const isError = curState === 'error';
       const isCompose = curState === 'composing';
@@ -932,6 +974,7 @@ export function ZeroSpiritOrb({
 
       if (
         !reducedMotion &&
+        !isDormant &&
         !isSleep &&
         !isError &&
         curState !== 'thinking' &&
@@ -943,7 +986,7 @@ export function ZeroSpiritOrb({
 
       let blinkClose = 0;
       const blinkElapsed = now - blinkStartAt;
-      if (!reducedMotion && blinkElapsed >= 0 && blinkElapsed <= 150 && !isSleep && !isError) {
+      if (!reducedMotion && blinkElapsed >= 0 && blinkElapsed <= 150 && !isDormant && !isSleep && !isError) {
         blinkClose = Math.pow(Math.sin((blinkElapsed / 150) * Math.PI), 2);
       }
 
@@ -997,6 +1040,10 @@ export function ZeroSpiritOrb({
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.24 : 0;
         wantPitch = -0.05 - hop;
         wantRoll = NEEDS_YOU_TILT_RAD;
+      } else if (isDormant) {
+        wantYaw = 0;
+        wantPitch = 0;
+        wantRoll = 0;
       } else if (isSleep) {
         wantYaw = 0.12;
         wantPitch = 0.08 + (reducedMotion ? 0 : Math.sin(tSec * 0.95) * 0.025);
@@ -1068,44 +1115,48 @@ export function ZeroSpiritOrb({
       bandHigh += (rawHigh - bandHigh) * (snapImmediate ? 1 : Math.min(1, dt * 16.0));
 
       const baseE =
-        curState === 'scanning'
-          ? 0.86
-          : isSpeak
-            ? 0.78
-            : curState === 'acting'
-              ? 0.68
-              : curState === 'thinking'
-                ? 0.74
-                : curState === 'needs_you' || isCompose
-                  ? 0.56
-                  : isError
-                    ? 0.66
-                    : isHovered
-                      ? 0.64
-                      : isSleep
-                        ? 0.10
-                        : 0.24;
+        isDormant
+          ? 0.0
+          : curState === 'scanning'
+            ? 0.86
+            : isSpeak
+              ? 0.78
+              : curState === 'acting'
+                ? 0.68
+                : curState === 'thinking'
+                  ? 0.74
+                  : curState === 'needs_you' || isCompose
+                    ? 0.56
+                    : isError
+                      ? 0.66
+                      : isHovered
+                        ? 0.64
+                        : isSleep
+                          ? 0.10
+                          : 0.24;
       const targetEnergy =
-        voiceMix > 0.02 ? Math.max(baseE, 0.52 + voiceMix * 0.40) : baseE;
+        !isDormant && voiceMix > 0.02 ? Math.max(baseE, 0.52 + voiceMix * 0.40) : baseE;
 
       const stateMistFactor =
-        curState === 'thinking'
-          ? 0.74 / 0.58
-          : curState === 'acting'
-            ? 0.66 / 0.58
-            : isCompose
-              ? (0.58 + 0.18 * voiceMix) / 0.58
-              : isError
-                ? 0.66 / 0.58
-                : curState === 'needs_you'
-                  ? 0.60 / 0.58
-                  : curState === 'scanning'
-                    ? 0.45 / 0.58
-                    : isSleep
-                      ? 0.42 / 0.58
-                      : 1.0;
+        isDormant
+          ? 0.06 / 0.58
+          : curState === 'thinking'
+            ? 0.74 / 0.58
+            : curState === 'acting'
+              ? 0.66 / 0.58
+              : isCompose
+                ? (0.58 + 0.18 * voiceMix) / 0.58
+                : isError
+                  ? 0.66 / 0.58
+                  : curState === 'needs_you'
+                    ? 0.60 / 0.58
+                    : curState === 'scanning'
+                      ? 0.45 / 0.58
+                      : isSleep
+                        ? 0.42 / 0.58
+                        : 1.0;
       const targetMist = Math.max(0, Math.min(1, curStyle.mistSoftness * stateMistFactor));
-      const targetNebula = curStyle.silhouette === 'nebula' ? 1.0 : 0.0;
+      const targetNebula = !isDormant && curStyle.silhouette === 'nebula' ? 1.0 : 0.0;
 
       const lr = snapImmediate ? 1 : Math.min(1, dt * 5.8);
       const targetBody = hexToRgb01(curStyle.bodyColor);
@@ -1128,6 +1179,7 @@ export function ZeroSpiritOrb({
       composeMix += ((isCompose ? 1 : 0) - composeMix) * lr;
       speakMix += ((isSpeak ? 1 : 0) - speakMix) * lr;
       sleepMix += ((isSleep ? 1 : 0) - sleepMix) * lr;
+      dormantMix += ((isDormant ? 1 : 0) - dormantMix) * lr;
       nebulaMix += (targetNebula - nebulaMix) * lr;
 
       if (!reducedMotion) {
@@ -1137,53 +1189,56 @@ export function ZeroSpiritOrb({
       const isDark =
         document.documentElement.getAttribute('data-theme') === 'dark' ? 1.0 : 0.0;
 
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.viewport(0, 0, FBO_SIZE, FBO_SIZE);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.useProgram(sceneProg);
-      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-      gl.enableVertexAttribArray(scenePosLoc);
-      gl.vertexAttribPointer(scenePosLoc, 2, gl.FLOAT, false, 0, 0);
+      if (glReady && gl && !contextLost && !gl.isContextLost() && sceneProg && blurProg && fbo && fboTex && quadBuf && sU && bU) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.viewport(0, 0, FBO_SIZE, FBO_SIZE);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(sceneProg);
+        gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+        gl.enableVertexAttribArray(scenePosLoc);
+        gl.vertexAttribPointer(scenePosLoc, 2, gl.FLOAT, false, 0, 0);
 
-      gl.uniform1f(sU.time, simTime);
-      gl.uniform3f(sU.rot, yaw, pitch, roll);
-      gl.uniform1f(sU.energy, energy);
-      gl.uniform1f(sU.error, errorMix);
-      gl.uniform1f(sU.dark, isDark);
-      gl.uniform3f(sU.bodyColor, curBody[0], curBody[1], curBody[2]);
-      gl.uniform3f(sU.accentColor, curAccent[0], curAccent[1], curAccent[2]);
-      gl.uniform1f(sU.mist, curMist);
-      gl.uniform1f(sU.aura, curAura);
-      gl.uniform1f(sU.nebula, nebulaMix);
-      gl.uniform1f(sU.prism, prismMix);
-      gl.uniform1f(sU.scan, scanMix);
-      gl.uniform1f(sU.act, actMix);
-      gl.uniform1f(sU.needsYou, needsYouMix);
-      gl.uniform1f(sU.compose, composeMix);
-      gl.uniform1f(sU.speak, speakMix);
-      gl.uniform1f(sU.sleep, sleepMix);
-      gl.uniform1f(sU.voice, voiceMix);
-      gl.uniform3f(sU.bands, bandLow, bandMid, bandHigh);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.uniform1f(sU.time, simTime);
+        gl.uniform3f(sU.rot, yaw, pitch, roll);
+        gl.uniform1f(sU.energy, energy);
+        gl.uniform1f(sU.error, errorMix);
+        gl.uniform1f(sU.dark, isDark);
+        gl.uniform3f(sU.bodyColor, curBody[0], curBody[1], curBody[2]);
+        gl.uniform3f(sU.accentColor, curAccent[0], curAccent[1], curAccent[2]);
+        gl.uniform1f(sU.mist, curMist);
+        gl.uniform1f(sU.aura, curAura);
+        gl.uniform1f(sU.nebula, nebulaMix);
+        gl.uniform1f(sU.prism, prismMix);
+        gl.uniform1f(sU.scan, scanMix);
+        gl.uniform1f(sU.act, actMix);
+        gl.uniform1f(sU.needsYou, needsYouMix);
+        gl.uniform1f(sU.compose, composeMix);
+        gl.uniform1f(sU.speak, speakMix);
+        gl.uniform1f(sU.sleep, sleepMix);
+        gl.uniform1f(sU.dormant, dormantMix);
+        gl.uniform1f(sU.voice, voiceMix);
+        gl.uniform3f(sU.bands, bandLow, bandMid, bandHigh);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, canvasPx, canvasPx);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.useProgram(blurProg);
-      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-      gl.enableVertexAttribArray(blurPosLoc);
-      gl.vertexAttribPointer(blurPosLoc, 2, gl.FLOAT, false, 0, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, canvasPx, canvasPx);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(blurProg);
+        gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+        gl.enableVertexAttribArray(blurPosLoc);
+        gl.vertexAttribPointer(blurPosLoc, 2, gl.FLOAT, false, 0, 0);
 
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, fboTex);
-      gl.uniform1i(bU.tex, 0);
-      gl.uniform1f(bU.time, simTime);
-      gl.uniform1f(bU.roll, roll);
-      gl.uniform1f(bU.energy, energy);
-      gl.uniform1f(bU.mist, curMist);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, fboTex);
+        gl.uniform1i(bU.tex, 0);
+        gl.uniform1f(bU.time, simTime);
+        gl.uniform1f(bU.roll, roll);
+        gl.uniform1f(bU.energy, energy);
+        gl.uniform1f(bU.mist, curMist);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
 
       // Update 3D floating vector eyes + gaze-opposite cushion drop-shadow
       const cx = 50;
@@ -1203,11 +1258,28 @@ export function ZeroSpiritOrb({
       const shDx = (-yaw * 2.3 + 0.45) * FLOAT_DEPTH;
       const shDy = (-pitch * 1.8 + 1.65) * FLOAT_DEPTH;
       if (shadowGroupRef.current) {
-        shadowGroupRef.current.style.opacity = String(FLOAT_DEPTH);
+        shadowGroupRef.current.style.opacity = isDormant ? '0' : String(FLOAT_DEPTH);
       }
 
-      if (isSleep || isError) {
-        if (eyesOpenGRef.current) eyesOpenGRef.current.style.display = 'none';
+      if (isDormant) {
+        if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'none';
+        if (shPathLRef.current) shPathLRef.current.style.display = 'none';
+        if (shPathRRef.current) shPathRRef.current.style.display = 'none';
+        if (shRectLRef.current) shRectLRef.current.style.display = 'none';
+        if (shRectRRef.current) shRectRRef.current.style.display = 'none';
+        if (eyesOpenGRef.current) {
+          eyesOpenGRef.current.style.display = 'inline';
+          eyesOpenGRef.current.style.opacity = isHovered ? '0.46' : '0.26';
+        }
+        const dormRx = 3.25;
+        const dormRy = isHovered ? 1.04 : 0.88;
+        setRectCapsule(eyeLRef.current, lx, ly, dormRx * lScaleX, dormRy, 0);
+        setRectCapsule(eyeRRef.current, rx, ry, dormRx * rScaleX, dormRy, 0);
+      } else if (isSleep || isError) {
+        if (eyesOpenGRef.current) {
+          eyesOpenGRef.current.style.display = 'none';
+          eyesOpenGRef.current.style.opacity = '1';
+        }
         if (shRectLRef.current) shRectLRef.current.style.display = 'none';
         if (shRectRRef.current) shRectRRef.current.style.display = 'none';
         if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'inline';
@@ -1237,7 +1309,10 @@ export function ZeroSpiritOrb({
         if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'none';
         if (shPathLRef.current) shPathLRef.current.style.display = 'none';
         if (shPathRRef.current) shPathRRef.current.style.display = 'none';
-        if (eyesOpenGRef.current) eyesOpenGRef.current.style.display = 'inline';
+        if (eyesOpenGRef.current) {
+          eyesOpenGRef.current.style.display = 'inline';
+          eyesOpenGRef.current.style.opacity = '1';
+        }
 
         const boost =
           curState === 'needs_you'
@@ -1267,31 +1342,58 @@ export function ZeroSpiritOrb({
     };
 
     const tick = (now: number) => {
+      if (glReady && (contextLost || (gl && gl.isContextLost()))) {
+        glReady = false;
+        setWebglReady(false);
+      }
       stepFrame(now, false);
-      if (!reducedMotion) {
+      if (!reducedMotion && !document.hidden) {
         rafId = window.requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
       }
     };
 
-    renderOnceRef.current = () => {
-      stepFrame(performance.now(), true);
+    const onVisibilityChange = () => {
+      if (reducedMotion) return;
+      if (document.hidden) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        rafId = window.requestAnimationFrame(tick);
+      }
     };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    // P0-4 Fix: ONLY expose snapImmediate static re-render when `reducedMotion` is true;
+    // otherwise every 60Hz `voiceLevel` update would snap springs to zero and double-render WebGL.
+    renderOnceRef.current = reducedMotion
+      ? () => {
+          stepFrame(performance.now(), true);
+        }
+      : null;
 
     if (reducedMotion) {
       stepFrame(performance.now(), true);
-    } else {
+    } else if (!document.hidden) {
       rafId = window.requestAnimationFrame(tick);
     }
 
     return () => {
+      canvas.removeEventListener('webglcontextlost', onContextLost, false);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       renderOnceRef.current = null;
       resizeObs?.disconnect();
-      window.cancelAnimationFrame(rafId);
-      gl.deleteBuffer(quadBuf);
-      gl.deleteFramebuffer(fbo);
-      gl.deleteTexture(fboTex);
-      gl.deleteProgram(sceneProg);
-      gl.deleteProgram(blurProg);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (gl && !gl.isContextLost()) {
+        if (quadBuf) gl.deleteBuffer(quadBuf);
+        if (fbo) gl.deleteFramebuffer(fbo);
+        if (fboTex) gl.deleteTexture(fboTex);
+        if (sceneProg) gl.deleteProgram(sceneProg);
+        if (blurProg) gl.deleteProgram(blurProg);
+      }
     };
   }, [interactive]);
 
@@ -1315,6 +1417,7 @@ export function ZeroSpiritOrb({
   const shadowColor = isLightOrb
     ? 'rgba(13, 18, 30, 0.22)'
     : 'rgba(140, 210, 255, 0.30)';
+  const isDormantInitial = visualState === 'dormant';
   const isPathInitial = visualState === 'sleep' || visualState === 'error';
   const initPathL =
     visualState === 'error'
@@ -1365,7 +1468,7 @@ export function ZeroSpiritOrb({
           ref={shadowGroupRef}
           className="zero-orb__eyes-shadow"
           filter={`url(#${filterId})`}
-          style={{ opacity: FLOAT_DEPTH }}
+          style={{ opacity: isDormantInitial ? 0 : FLOAT_DEPTH }}
         >
           <rect
             ref={shRectLRef}
@@ -1376,7 +1479,7 @@ export function ZeroSpiritOrb({
             rx="3.24"
             ry="3.24"
             fill={shadowColor}
-            style={{ display: isPathInitial ? 'none' : 'inline' }}
+            style={{ display: isPathInitial || isDormantInitial ? 'none' : 'inline' }}
           />
           <rect
             ref={shRectRRef}
@@ -1387,7 +1490,7 @@ export function ZeroSpiritOrb({
             rx="3.24"
             ry="3.24"
             fill={shadowColor}
-            style={{ display: isPathInitial ? 'none' : 'inline' }}
+            style={{ display: isPathInitial || isDormantInitial ? 'none' : 'inline' }}
           />
           <path
             ref={shPathLRef}
@@ -1414,26 +1517,29 @@ export function ZeroSpiritOrb({
         <g
           ref={eyesOpenGRef}
           className="zero-orb__eyes"
-          style={{ display: isPathInitial ? 'none' : 'inline' }}
+          style={{
+            display: isPathInitial ? 'none' : 'inline',
+            ...(isDormantInitial ? { opacity: hovered ? 0.46 : 0.26 } : {}),
+          }}
         >
           <rect
             ref={eyeLRef}
-            x="39.99"
-            y="45.42"
-            width="6.12"
-            height="8.78"
-            rx="3.06"
-            ry="3.06"
+            x={isDormantInitial ? '39.88' : '39.99'}
+            y={isDormantInitial ? '48.93' : '45.42'}
+            width={isDormantInitial ? '6.34' : '6.12'}
+            height={isDormantInitial ? '1.76' : '8.78'}
+            rx={isDormantInitial ? '0.88' : '3.06'}
+            ry={isDormantInitial ? '0.88' : '3.06'}
             fill={style.eyeColor}
           />
           <rect
             ref={eyeRRef}
-            x="53.89"
-            y="45.42"
-            width="6.12"
-            height="8.78"
-            rx="3.06"
-            ry="3.06"
+            x={isDormantInitial ? '53.78' : '53.89'}
+            y={isDormantInitial ? '48.93' : '45.42'}
+            width={isDormantInitial ? '6.34' : '6.12'}
+            height={isDormantInitial ? '1.76' : '8.78'}
+            rx={isDormantInitial ? '0.88' : '3.06'}
+            ry={isDormantInitial ? '0.88' : '3.06'}
             fill={style.eyeColor}
           />
         </g>

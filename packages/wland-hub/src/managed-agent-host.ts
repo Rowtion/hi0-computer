@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { extname, join, posix } from 'node:path';
 import {
   BUILTIN_DEC_2026_CATALOG_MODELS,
   classifyRunningInputIntent,
+  createCoreSharedCapabilities,
   createDesktopCustomizationTools,
   createSandboxKernelTools,
   DesktopCustomizationStore,
@@ -40,6 +41,7 @@ import {
   type SandboxExecutionBackend,
   type SandboxImageAttachment,
   type SandboxToolActivityEvent,
+  type SharedCapabilityRegistry,
 } from '@hi0/managed-agent';
 import type {
   HubServerEvent,
@@ -488,11 +490,27 @@ export interface ManagedAgentHostDeps {
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
+  /** Mints an isolated separate-origin preview URL for `/workspace/out/*` HTML & image deliverables. */
+  issueFilePreviewUrl?: (spaceDir: string, relPath: string) => string | null;
+  /** Broadcasts a presented HTML report or image directly onto Hi0's Spatial Canvas window strip. */
+  broadcastSpatialDeliverable?: (payload: {
+    sessionId: string;
+    outputId: string;
+    kind: 'hi0-ui' | 'html' | 'image';
+    title?: string;
+    status: 'synthesizing' | 'streaming' | 'completed';
+    previewUrl?: string;
+    savedOutputPath?: string;
+    final: boolean;
+    timestamp: number;
+  }) => void;
   backend?:
     | ManagedAgentBackend
     | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   defaultBackendHooks?: DefaultManagedBackendHooks;
   extraTools?: readonly FxAgentHostTool[];
+  /** Unified SharedCapabilityRegistry shared with Live Voice (single source of truth). */
+  sharedCapabilities?: SharedCapabilityRegistry;
   getUiLanguage?: () => string | null | undefined;
 }
 
@@ -615,13 +633,14 @@ export interface ManagedAgentHost {
 const HI0_PRESENT_SCHEMA: McpToolSchemaDescriptor = {
   name: 'hi0_present',
   description:
-    'Publish one or more final user-facing deliverables from /workspace (or linked /projects/<name>) into Hi0 Outputs Board, and optionally open/showcase the primary deliverable on the live stage.',
+    'Publish one or more final user-facing deliverables from /workspace (or linked /projects/<name>) into Hi0 Outputs Board and directly showcase HTML reports (supporting relative ./figure.png sibling images & inline JS/SVG/Canvas) or featured plots as a live window on Hi0’s Spatial Canvas.',
   inputSchema: {
     type: 'object',
     properties: {
       path: {
         type: 'string',
-        description: 'Primary deliverable path inside /workspace/out/... or /projects/<name>/...',
+        description:
+          'Primary deliverable path inside /workspace/out/... (e.g. a rich self-contained /workspace/out/report.html) or /projects/<name>/...',
       },
       title: {
         type: 'string',
@@ -629,7 +648,7 @@ const HI0_PRESENT_SCHEMA: McpToolSchemaDescriptor = {
       },
       outputs: {
         type: 'array',
-        description: 'Optional batch of deliverables [{ path, title }] to publish together.',
+        description: 'Optional batch of deliverables [{ path, title }] to publish together (e.g. companion PNG figures and CSV tables).',
         items: {
           type: 'object',
           properties: {
@@ -642,7 +661,8 @@ const HI0_PRESENT_SCHEMA: McpToolSchemaDescriptor = {
       },
       openOnStage: {
         type: 'boolean',
-        description: 'Open the primary deliverable on the Hi0 desktop stage when true (default false).',
+        description:
+          'Showcase the primary deliverable directly on the Spatial Canvas (defaults to true for .html reports; set true for standalone image plots or other files you want opened on stage).',
       },
     },
     additionalProperties: false,
@@ -1461,14 +1481,15 @@ function createDefaultInMemoryBackend(
         input.protocol ??
         saved?.protocol ??
         resolvePresetSafe(targetProvider).protocol;
-      const baseUrl =
-        typeof input.baseUrl === 'string' && input.baseUrl.trim()
-          ? input.baseUrl.trim()
-          : saved?.baseUrl ?? resolvePresetSafe(targetProvider).defaultBaseUrl;
-      const apiKey =
-        typeof input.apiKey === 'string' && input.apiKey.trim()
-          ? input.apiKey.trim()
-          : saved?.apiKey;
+      const savedBaseUrl = saved?.baseUrl ?? resolvePresetSafe(targetProvider).defaultBaseUrl;
+      const requestedBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
+      const baseUrl = requestedBaseUrl || savedBaseUrl;
+      const baseUrlOverridden =
+        Boolean(requestedBaseUrl) &&
+        requestedBaseUrl.replace(/\/+$/, '').toLowerCase() !==
+          savedBaseUrl.replace(/\/+$/, '').toLowerCase();
+      const explicitApiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+      const apiKey = explicitApiKey || (baseUrlOverridden ? undefined : saved?.apiKey);
       const fetched = await fetchUpstreamProviderModels({
         providerId: targetProvider,
         protocol,
@@ -1537,14 +1558,14 @@ function createDefaultInMemoryBackend(
       const protocol = input.protocol ?? saved.protocol ?? preset.protocol;
       const model =
         typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
-      const baseUrl =
-        typeof input.baseUrl === 'string' && input.baseUrl.trim()
-          ? input.baseUrl.trim()
-          : saved.baseUrl;
-      const apiKey =
-        typeof input.apiKey === 'string' && input.apiKey.trim()
-          ? input.apiKey.trim()
-          : saved.apiKey;
+      const requestedBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
+      const baseUrl = requestedBaseUrl || saved.baseUrl;
+      const baseUrlOverridden =
+        Boolean(requestedBaseUrl) &&
+        requestedBaseUrl.replace(/\/+$/, '').toLowerCase() !==
+          saved.baseUrl.replace(/\/+$/, '').toLowerCase();
+      const explicitApiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+      const apiKey = explicitApiKey || (baseUrlOverridden ? undefined : saved.apiKey);
 
       if (hooks?.probeProvider) {
         const probeRes = await hooks.probeProvider({
@@ -1552,7 +1573,7 @@ function createDefaultInMemoryBackend(
           model,
           baseUrl,
           apiKey: apiKey || undefined,
-          oauthConnected: saved.oauthConnected,
+          oauthConnected: !baseUrlOverridden && saved.oauthConnected,
         });
         const latencyMs = Math.max(1, Date.now() - started);
         const fallbackInfos =
@@ -1587,9 +1608,10 @@ function createDefaultInMemoryBackend(
         baseUrl,
         ...(apiKey ? { apiKey } : {}),
         verifyInference: input.verifyInference,
-        oauthCredentials: saved.oauthConnected
-          ? { accessToken: 'in_memory_oauth_token', accountId: saved.oauthAccountLabel }
-          : null,
+        oauthCredentials:
+          !baseUrlOverridden && saved.oauthConnected
+            ? { accessToken: 'in_memory_oauth_token', accountId: saved.oauthAccountLabel }
+            : null,
       });
 
       if (probe.models.length > 0) {
@@ -2578,7 +2600,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   let latestCachedStageFrame: { frame: ManagedStageFrame; capturedAt: number } | null = null;
   const codeModeByName = new Map(CODE_MODE_MCP_TOOL_DEFINITIONS.map((d) => [d.name, d]));
   const BUILTIN_HI0_SEARCH_DESCRIPTION =
-    'On-demand Hi0 Computer inspector: query currently open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or specialized Code Mode recipes when unknown. Built-in Managed Agent sessions are already active and core `hi0` Python SDK signatures are already in your system instructions — do NOT call `hi0_search` routinely at task start; jump directly to `/workspace` primitives or `hi0_execute` unless you specifically need to discover unknown open windows/ports or the user explicitly asks for `hi0_search`.';
+    'On-demand Hi0 Computer inspector: query open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or recipes when unknown. Do NOT call routinely at task start; jump directly to file/shell tools or `hi0_execute` unless you specifically need to discover unknown windows/ports.';
+  const BUILTIN_HI0_EXECUTE_SDK_HINT =
+    ' Pre-imported `hi0` Python SDK: `hi0.phase`, `hi0.deliver`, `hi0.result`, `hi0.out_path`, `hi0.app.{launch,open_sources,list,window,expose,unexpose}`, `hi0.ui.{snapshot,observe,click,click_text,fill,type,press,pointer,console,network,wait,screenshot,eval}`, `hi0.desktop.{list,pin_ui,pin_widget,remove,clear}`.';
 
   const resolveHi0SessionId = (context: FxToolContext): string => {
     if (
@@ -2600,7 +2624,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     const def = codeModeByName.get(name)!;
     return {
       name,
-      description: name === 'hi0_search' ? BUILTIN_HI0_SEARCH_DESCRIPTION : def.description,
+      description:
+        name === 'hi0_search'
+          ? BUILTIN_HI0_SEARCH_DESCRIPTION
+          : name === 'hi0_execute'
+            ? `${def.description}${BUILTIN_HI0_EXECUTE_SDK_HINT}`
+            : def.description,
       inputSchema: def.inputSchema,
       idempotent: flags.idempotent,
       writes: flags.writes,
@@ -2785,20 +2814,65 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
 
       let openedOnStage = false;
-      if (input.openOnStage === true && declared[0]) {
-        try {
-          const openTarget = resolveWorkspaceOpenTarget(declared[0].path, false);
-          const hostRes = deps.tryLaunchHostBrowser
-            ? await deps.tryLaunchHostBrowser(openTarget.app, openTarget.args)
-            : null;
-          if (hostRes) {
-            openedOnStage = Boolean(hostRes.ok);
-          } else if (deps.vm?.launchApp) {
-            const launchRes = await deps.vm.launchApp(openTarget.app, openTarget.args);
-            openedOnStage = Boolean(launchRes.ok);
+      const primaryDeclared = declared[0];
+      if (primaryDeclared) {
+        const primaryRel = primaryDeclared.path.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
+        const primaryExt = extname(primaryRel).toLowerCase();
+        const isPrimaryHtml = primaryExt === '.html' || primaryExt === '.htm';
+        const isPrimaryImage =
+          primaryExt === '.png' ||
+          primaryExt === '.jpg' ||
+          primaryExt === '.jpeg' ||
+          primaryExt === '.webp' ||
+          primaryExt === '.gif' ||
+          primaryExt === '.svg';
+        const shouldShowcaseOnCanvas =
+          (isPrimaryHtml && input.openOnStage !== false) ||
+          (isPrimaryImage && input.openOnStage === true);
+
+        if (
+          shouldShowcaseOnCanvas &&
+          wsRoot &&
+          deps.issueFilePreviewUrl &&
+          deps.broadcastSpatialDeliverable
+        ) {
+          const previewUrl = deps.issueFilePreviewUrl(wsRoot, primaryRel);
+          if (previewUrl) {
+            const stableSlug = primaryRel
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '_')
+              .replace(/^_+|_+$/g, '')
+              .slice(0, 44);
+            deps.broadcastSpatialDeliverable({
+              sessionId: hi0SessionId,
+              outputId: `pres_${stableSlug || randomUUID().slice(0, 8)}`,
+              kind: isPrimaryImage ? 'image' : 'html',
+              title: primaryDeclared.title || primaryRel.split('/').pop() || 'Report',
+              status: 'completed',
+              previewUrl,
+              savedOutputPath: primaryRel,
+              final: true,
+              timestamp: Date.now(),
+            });
+            openedOnStage = true;
           }
-        } catch {
-          openedOnStage = false;
+        }
+
+        if (!openedOnStage && input.openOnStage === true) {
+          try {
+            const openTarget = resolveWorkspaceOpenTarget(primaryDeclared.path, false);
+            const hostRes = deps.tryLaunchHostBrowser
+              ? await deps.tryLaunchHostBrowser(openTarget.app, openTarget.args)
+              : null;
+            if (hostRes) {
+              openedOnStage = Boolean(hostRes.ok);
+            } else if (deps.vm?.launchApp) {
+              const launchRes = await deps.vm.launchApp(openTarget.app, openTarget.args);
+              openedOnStage = Boolean(launchRes.ok);
+            }
+          } catch {
+            openedOnStage = false;
+          }
         }
       }
 
@@ -2845,92 +2919,55 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
   };
 
+  // Host-private data directory for desktop state & user profile (isolated from guest-writable `/workspace`)
+  const resolvePrivateHostDataDir = (): string | null => deps.baseDataDir?.trim() || null;
+
   const desktopStore = new DesktopCustomizationStore({
-    resolveRootDir: () =>
-      deps.getCurrentSpaceState().spaceDir || deps.workspaceDir || deps.baseDataDir || null,
+    resolveRootDir: () => resolvePrivateHostDataDir(),
   });
   const desktopCustomizationTools = createDesktopCustomizationTools(desktopStore);
 
-  const recallHistoryTool: FxAgentHostTool = {
-    name: 'recall_history',
-    description:
-      'Search past voice and text conversations by keyword or recent timeline when the user asks about something discussed earlier.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Optional search keywords (omit to list recent turns).' },
-        days: { type: 'number', description: 'Optional lookback window in days.' },
-        limit: { type: 'number', description: 'Max results (1–15, default 8).' },
-      },
-    },
-    idempotent: true,
-    writes: false,
-    async execute(rawInput) {
-      const input =
-        rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
-      const query = typeof input.query === 'string' ? input.query.trim() : undefined;
-      const days =
-        typeof input.days === 'number' && Number.isFinite(input.days) && input.days > 0
-          ? input.days
-          : undefined;
-      const limit =
-        typeof input.limit === 'number' && Number.isFinite(input.limit)
-          ? Math.max(1, Math.min(15, Math.round(input.limit)))
-          : 8;
-      const items =
+  const sharedRegistry =
+    deps.sharedCapabilities ??
+    createCoreSharedCapabilities({
+      getPrivateDataDir: () => resolvePrivateHostDataDir(),
+      recallHistory: ({ query, days, limit }) =>
         backendRef?.searchHistory?.({
           ...(query ? { query } : {}),
           ...(days !== undefined ? { days } : {}),
-          limit,
-        }) ?? [];
-      return {
-        ok: true,
-        count: items.length,
-        items,
-      };
-    },
-  };
-
-  const rememberPreferenceTool: FxAgentHostTool = {
-    name: 'remember_preference',
-    description:
-      'Save or forget a lasting user preference in `.hi0/USER_PROFILE.md`. Call ONLY when the user explicitly asks to remember or forget something.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['remember', 'forget'],
-          description: '"remember" to save a lasting preference, or "forget" to remove matching entries.',
-        },
-        fact: {
-          type: 'string',
-          description: 'Concise preference/fact to save or keyword to forget.',
-        },
+          ...(limit !== undefined ? { limit } : {}),
+        }) ?? [],
+      rememberPreference: ({ action, fact }) => {
+        if (backendRef?.updateUserProfile) {
+          return backendRef.updateUserProfile({ action, fact });
+        }
+        const privateDir = resolvePrivateHostDataDir();
+        if (!privateDir) {
+          return { ok: false, error: 'private_data_dir_unavailable' };
+        }
+        return action === 'forget'
+          ? forgetUserProfileFact(privateDir, fact)
+          : rememberUserProfileFact(privateDir, fact);
       },
-      required: ['action', 'fact'],
-    },
-    idempotent: false,
-    writes: true,
-    async execute(rawInput) {
-      const input =
-        rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
-      const action: 'remember' | 'forget' = input.action === 'forget' ? 'forget' : 'remember';
-      const fact = typeof input.fact === 'string' ? input.fact.trim() : '';
-      if (!fact) {
-        return { ok: false, error: 'missing_preference_fact' };
-      }
-      if (backendRef?.updateUserProfile) {
-        return backendRef.updateUserProfile({ action, fact });
-      }
-      const spaceDir = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
-      if (!spaceDir) {
-        return { ok: false, error: 'workspace_unavailable' };
-      }
-      return action === 'forget'
-        ? forgetUserProfileFact(spaceDir, fact)
-        : rememberUserProfileFact(spaceDir, fact);
-    },
+    });
+
+  const guardMutatingHostTool = (tool: FxAgentHostTool): FxAgentHostTool => {
+    if (!tool.writes) return tool;
+    return {
+      ...tool,
+      execute: async (input, context) => {
+        const gate = checkSandboxControlGate();
+        if (!gate.allowed) {
+          return {
+            type: 'libfx.tool-result',
+            text: `[HUMAN_IN_CONTROL] ${gate.message}`,
+            images: [],
+            isError: true,
+          };
+        }
+        return tool.execute(input, context);
+      },
+    };
   };
 
   const hybridTools: FxAgentHostTool[] = [
@@ -2940,9 +2977,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     makeWholeComputerTool('hi0_screenshot', { idempotent: true, writes: false }),
     makeWholeComputerTool('human_takeover', { idempotent: false, writes: true }),
     hi0PresentTool,
-    recallHistoryTool,
-    rememberPreferenceTool,
-    ...desktopCustomizationTools,
+    ...sharedRegistry.toFxHostTools().map(guardMutatingHostTool),
+    ...desktopCustomizationTools.map(guardMutatingHostTool),
     ...(deps.extraTools ?? []),
   ];
 
@@ -3351,8 +3387,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       if (backend.updateUserProfile) {
         return backend.updateUserProfile(input);
       }
-      const spaceDir = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
-      if (!spaceDir) {
+      const privateDir = resolvePrivateHostDataDir();
+      if (!privateDir) {
         return {
           ok: false,
           ...(input.action === 'forget' ? { removed: [] } : { added: false }),
@@ -3361,8 +3397,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         };
       }
       return input.action === 'forget'
-        ? forgetUserProfileFact(spaceDir, input.fact)
-        : rememberUserProfileFact(spaceDir, input.fact);
+        ? forgetUserProfileFact(privateDir, input.fact)
+        : rememberUserProfileFact(privateDir, input.fact);
     },
     async close() {
       await backend.close();

@@ -25,11 +25,11 @@ export interface LiveSubtitleStylePatch {
   reset?: boolean;
 }
 
-export const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v1';
+export const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v3';
 export const MIN_SUBTITLE_FONT_SIZE_PX = 16;
 export const MAX_SUBTITLE_FONT_SIZE_PX = 64;
-export const DEFAULT_SUBTITLE_FONT_SIZE_PX = 28;
-export const SUBTITLE_FONT_STEP_PX = 6;
+export const DEFAULT_SUBTITLE_FONT_SIZE_PX = 24;
+export const SUBTITLE_FONT_STEP_PX = 4;
 
 export const DEFAULT_LIVE_SUBTITLE_STYLE: Readonly<LiveSubtitleStyle> = Object.freeze({
   visible: true,
@@ -86,23 +86,23 @@ const NAMED_SUBTITLE_COLORS: Readonly<Record<string, string>> = {
 
 const SIZE_PRESET_MAP: Readonly<Record<string, number>> = {
   xs: 18,
-  sm: 22,
-  small: 22,
-  小: 22,
-  md: 28,
-  medium: 28,
-  normal: 28,
-  中: 28,
-  默认: 28,
-  lg: 34,
-  large: 34,
-  大: 34,
-  xl: 42,
-  xlarge: 42,
-  超大: 42,
-  xxl: 52,
-  huge: 52,
-  特大: 52,
+  sm: 20,
+  small: 20,
+  小: 20,
+  md: 24,
+  medium: 24,
+  normal: 24,
+  中: 24,
+  默认: 24,
+  lg: 28,
+  large: 28,
+  大: 28,
+  xl: 34,
+  xlarge: 34,
+  超大: 34,
+  xxl: 42,
+  huge: 42,
+  特大: 42,
 };
 
 export function clampSubtitleFontSizePx(raw: number): number {
@@ -347,48 +347,58 @@ export interface SubtitleDisplayPalette {
   primaryColor: string;
   secondaryColor: string;
   textShadow: string;
-  textStroke: string;
+  scrimTone: 'none' | 'light' | 'dark';
+}
+
+export interface SubtitleDisplayContext {
+  /** Luminance tone of the active desktop wallpaper (`'light'` or `'dark'`). */
+  wallpaperTone?: 'light' | 'dark';
+  /** True when an open window, browser tab, or spatial card sits behind the subtitle strip. */
+  backdropOccluded?: boolean;
 }
 
 export function resolveSubtitleDisplayPalette(
   style: LiveSubtitleStyle,
   docTheme: 'light' | 'dark',
+  context?: SubtitleDisplayContext,
 ): SubtitleDisplayPalette {
-  const darkHalo =
-    '0 1px 2px rgb(0 0 0 / 0.92), 0 0 1px rgb(0 0 0 / 0.95), 0 4px 18px rgb(0 0 0 / 0.72)';
-  const lightHalo =
-    '0 1px 2px rgb(255 255 255 / 0.96), 0 0 1px rgb(255 255 255 / 0.98), 0 4px 16px rgb(255 255 255 / 0.88)';
-  const dualContrastHalo =
-    docTheme === 'dark'
-      ? '0 1px 2px rgb(0 0 0 / 0.94), 0 0 2px rgb(0 0 0 / 0.96), 0 4px 18px rgb(0 0 0 / 0.78)'
-      : '0 1px 2px rgb(0 0 0 / 0.42), 0 0 1px rgb(255 255 255 / 0.92), 0 3px 14px rgb(255 255 255 / 0.84)';
-  const darkStroke = '3px rgb(5 7 10 / 0.86)';
-  const lightStroke = '3px rgb(255 255 255 / 0.92)';
-  const midStroke = docTheme === 'dark' ? '2.5px rgb(5 7 10 / 0.84)' : '2.5px rgb(255 255 255 / 0.9)';
+  const occluded = Boolean(context?.backdropOccluded);
+  const surfaceTone: 'light' | 'dark' = occluded
+    ? docTheme
+    : context?.wallpaperTone ?? docTheme;
+
+  // Refined cinema drop-shadow (Netflix / Apple TV+ style — crisp, whisper-thin, ZERO chunky stroke)
+  const cinemaDarkShadow =
+    '0 1px 3px rgb(0 0 0 / 0.36), 0 2px 14px rgb(0 0 0 / 0.2)';
+  const occludedDarkShadow =
+    '0 1px 3px rgb(0 0 0 / 0.44), 0 2px 12px rgb(0 0 0 / 0.24)';
+  const airLightLift = '0 1px 10px rgb(255 255 255 / 0.46)';
+  const occludedLightLift = '0 1px 8px rgb(255 255 255 / 0.6)';
 
   if (!style.color || style.color === 'auto') {
-    if (docTheme === 'dark') {
+    if (surfaceTone === 'dark') {
       return {
-        primaryColor: 'var(--hi0-ink-strong)',
-        secondaryColor: 'var(--hi0-ink-secondary)',
-        textShadow: darkHalo,
-        textStroke: darkStroke,
+        primaryColor: occluded ? 'rgb(255 255 255 / 0.98)' : 'rgb(255 255 255 / 0.96)',
+        secondaryColor: 'rgb(255 255 255 / 0.6)',
+        textShadow: occluded ? occludedDarkShadow : cinemaDarkShadow,
+        scrimTone: occluded ? 'dark' : 'none',
       };
     }
     return {
-      primaryColor: 'var(--hi0-ink-strong)',
-      secondaryColor: 'var(--hi0-ink-secondary)',
-      textShadow: lightHalo,
-      textStroke: lightStroke,
+      primaryColor: occluded ? 'rgb(12 15 22 / 0.98)' : 'rgb(14 17 24 / 0.96)',
+      secondaryColor: 'rgb(14 17 24 / 0.54)',
+      textShadow: occluded ? occludedLightLift : airLightLift,
+      scrimTone: occluded ? 'light' : 'none',
     };
   }
 
   const luma = perceivedLuma(style.color);
+  const isLightInk = luma > 0.48;
   return {
     primaryColor: style.color,
-    secondaryColor: 'var(--hi0-ink-secondary)',
-    textShadow: luma > 0.62 ? darkHalo : luma < 0.14 ? lightHalo : dualContrastHalo,
-    textStroke: luma > 0.62 ? darkStroke : luma < 0.14 ? lightStroke : midStroke,
+    secondaryColor: surfaceTone === 'dark' ? 'rgb(255 255 255 / 0.62)' : 'rgb(18 22 30 / 0.56)',
+    textShadow: isLightInk ? occludedDarkShadow : occludedLightLift,
+    scrimTone: occluded ? (isLightInk ? 'dark' : 'light') : 'none',
   };
 }
 

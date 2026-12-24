@@ -179,7 +179,6 @@ const VERT_SPARKS = [
   'uniform float uVoice;',
   'uniform float uSpeaking;',
   'uniform float uDark;',
-  'uniform float uDpr;',
   'varying vec3 vColor;',
   'varying float vAlpha;',
   '',
@@ -370,7 +369,7 @@ export function LiveVoiceAmbientOverlay({
       preserveDrawingBuffer: false,
       powerPreference: 'default',
     });
-    if (!gl) {
+    if (!gl || gl.isContextLost()) {
       setWebglReady(false);
       return;
     }
@@ -541,7 +540,7 @@ export function LiveVoiceAmbientOverlay({
         gl.drawArrays(gl.POINTS, 0, SPARK_COUNT);
       }
 
-      if (isActive || presence > 0.008) {
+      if ((isActive || presence > 0.008) && !isReduced) {
         rafId = window.requestAnimationFrame(renderFrame);
       } else {
         rafId = 0;
@@ -555,10 +554,12 @@ export function LiveVoiceAmbientOverlay({
       if (rafId) {
         window.cancelAnimationFrame(rafId);
       }
-      gl.deleteBuffer(quadBuf);
-      if (sparkBuf) gl.deleteBuffer(sparkBuf);
-      gl.deleteProgram(horizonProg);
-      if (sparkProg) gl.deleteProgram(sparkProg);
+      if (!gl.isContextLost()) {
+        gl.deleteBuffer(quadBuf);
+        if (sparkBuf) gl.deleteBuffer(sparkBuf);
+        gl.deleteProgram(horizonProg);
+        if (sparkProg) gl.deleteProgram(sparkProg);
+      }
     };
   }, [mounted]);
 

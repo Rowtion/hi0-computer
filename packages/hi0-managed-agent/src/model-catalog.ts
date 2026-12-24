@@ -220,17 +220,6 @@ export const BUILTIN_DEC_2026_CATALOG_MODELS: readonly ManagedModelInfo[] = [
     source: 'catalog',
   },
   {
-    id: 'gemini-4-argon',
-    name: 'Gemini 4 Argon',
-    provider: 'google',
-    contextWindow: 1_000_000,
-    maxOutputTokens: 128_000,
-    reasoning: true,
-    vision: true,
-    toolUse: true,
-    source: 'catalog',
-  },
-  {
     id: 'gemini-3.8-flash',
     name: 'Gemini 3.8 Flash',
     provider: 'google',
@@ -675,8 +664,25 @@ export function inferModelCapabilities(
     };
   }
 
-  // 2. Google Gemini (Gemini 3.x / 4.x / Helium)
+  // 2. Google Gemini (Gemini 3.x / 4.x / Helium / Official Auto Router)
   if (providerId === 'gemini' || low.includes('gemini')) {
+    if (
+      low === 'auto' ||
+      low === 'hi0-auto' ||
+      low === 'hi0-google-auto' ||
+      low === 'gemini-auto'
+    ) {
+      return {
+        id: trimmed,
+        name: 'Gemini Auto (Helium · Neon · Carbon)',
+        contextWindow: 1_000_000,
+        maxOutputTokens: 128_000,
+        reasoning: true,
+        vision: true,
+        toolUse: true,
+        source,
+      };
+    }
     const isFlash3 = /gemini-3/.test(low);
     return {
       id: trimmed,

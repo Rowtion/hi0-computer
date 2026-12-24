@@ -183,7 +183,7 @@ function createDefaultTelegramStatus(): TelegramConnectorPublicStatus {
 function createDefaultApprovalPolicy(): ConnectorApprovalPolicy {
   return {
     requireApprovalForMergePr: true,
-    requireApprovalForPushBranch: false,
+    requireApprovalForPushBranch: true,
     requireApprovalForUninvitedChannel: true,
     requireApprovalForAllWrites: false,
   };

@@ -1787,8 +1787,49 @@ export async function sendManagedPrompt(
   const fetchImpl = opts?.fetchImpl;
 
   setSnapshot((prev) => ({ ...prev, sending: true, lastError: null }));
+  let targetId: string | null = null;
+  const rollbackOptimisticRun = (errText: string) => {
+    setSnapshot((prev) => {
+      if (!targetId) {
+        return {
+          ...prev,
+          sending: false,
+          lastError: errText,
+        };
+      }
+      const nextStreaming = { ...prev.streamingBySession };
+      delete nextStreaming[targetId];
+      const summary = prev.sessions.find((s) => s.id === targetId);
+      const nextSummary = summary
+        ? { ...summary, status: 'error' as const, updatedAt: Date.now() }
+        : null;
+      const existingDetail = prev.sessionDetails[targetId];
+      const nextSessionDetails = existingDetail
+        ? {
+            ...prev.sessionDetails,
+            [targetId]: {
+              ...existingDetail,
+              status: 'error' as const,
+              updatedAt: nextSummary?.updatedAt ?? Date.now(),
+            },
+          }
+        : prev.sessionDetails;
+      return {
+        ...prev,
+        sending: false,
+        lastError: errText,
+        streamingBySession: nextStreaming,
+        sessions: nextSummary ? upsertSessionSummary(prev.sessions, nextSummary) : prev.sessions,
+        activeSession:
+          prev.activeSession?.id === targetId && nextSummary
+            ? nextSummary
+            : prev.activeSession,
+        sessionDetails: nextSessionDetails,
+      };
+    });
+  };
   try {
-    let targetId = opts?.forceNewSession
+    targetId = opts?.forceNewSession
       ? null
       : (opts?.sessionId ?? snapshot.stageSessionId ?? snapshot.selectedSessionId);
 
@@ -1914,20 +1955,7 @@ export async function sendManagedPrompt(
 
     if (!res.ok || payload.ok === false) {
       const errText = payload.error || `HTTP ${res.status}`;
-      setSnapshot((prev) => {
-        const nextStreaming = { ...prev.streamingBySession };
-        delete nextStreaming[targetId!];
-        const summary = prev.sessions.find((s) => s.id === targetId);
-        return {
-          ...prev,
-          sending: false,
-          lastError: errText,
-          streamingBySession: nextStreaming,
-          sessions: summary
-            ? upsertSessionSummary(prev.sessions, { ...summary, status: 'error' })
-            : prev.sessions,
-        };
-      });
+      rollbackOptimisticRun(errText);
       return null;
     }
 
@@ -1957,11 +1985,7 @@ export async function sendManagedPrompt(
     return fetched;
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err);
-    setSnapshot((prev) => ({
-      ...prev,
-      sending: false,
-      lastError: errText,
-    }));
+    rollbackOptimisticRun(errText);
     return null;
   }
 }
@@ -2050,12 +2074,25 @@ export async function cancelManagedSession(
             updatedAt: Date.now(),
           }
         : null;
+      const existingDetail = prev.sessionDetails[targetId];
+      const nextSessionDetails = existingDetail
+        ? {
+            ...prev.sessionDetails,
+            [targetId]: {
+              ...existingDetail,
+              status: 'cancelled' as const,
+              pendingQuestion: null,
+              updatedAt: updated?.updatedAt ?? Date.now(),
+            },
+          }
+        : prev.sessionDetails;
       return {
         ...prev,
         streamingBySession: nextStreaming,
         sessions: updated ? upsertSessionSummary(prev.sessions, updated) : prev.sessions,
         activeSession:
           prev.activeSession?.id === targetId && updated ? updated : prev.activeSession,
+        sessionDetails: nextSessionDetails,
       };
     });
     return true;
@@ -2200,14 +2237,10 @@ function startManagedSseStream(): void {
 
       if (res.status === 401) {
         requestMcpViewerTokenRefresh();
-        sseAbortController = null;
-        scheduleSseReconnect();
         return;
       }
 
       if (!res.ok || !res.body) {
-        sseAbortController = null;
-        scheduleSseReconnect();
         return;
       }
 

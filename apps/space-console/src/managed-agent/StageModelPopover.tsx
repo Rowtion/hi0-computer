@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -86,9 +86,14 @@ export function StageModelPopover({
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const groupsRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState('');
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const [resolvedPlacement, setResolvedPlacement] = useState<'bottom' | 'top'>(placement);
+  const [hAlign, setHAlign] = useState<'left' | 'right'>('left');
   const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
@@ -106,6 +111,29 @@ export function StageModelPopover({
     [t],
   );
 
+  useLayoutEffect(() => {
+    if (!open || typeof window === 'undefined' || !rootRef.current) {
+      setResolvedPlacement(placement);
+      setHAlign('left');
+      return;
+    }
+    const rect = rootRef.current.getBoundingClientRect();
+    const estHeight = 360;
+    const estWidth = Math.min(364, window.innerWidth - 36);
+    const spaceBelow = window.innerHeight - rect.bottom - 16;
+    const spaceAbove = rect.top - 16;
+
+    if (placement === 'bottom' && spaceBelow < estHeight && spaceAbove > spaceBelow) {
+      setResolvedPlacement('top');
+    } else if (placement === 'top' && spaceAbove < estHeight && spaceBelow > spaceAbove) {
+      setResolvedPlacement('bottom');
+    } else {
+      setResolvedPlacement(placement);
+    }
+
+    setHAlign(rect.left + estWidth > window.innerWidth - 16 ? 'right' : 'left');
+  }, [open, placement]);
+
   useEffect(() => {
     if (!open) return;
     const raf =
@@ -122,6 +150,7 @@ export function StageModelPopover({
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
     if (typeof document !== 'undefined') {
@@ -166,6 +195,32 @@ export function StageModelPopover({
       .filter((g) => g.models.length > 0);
   }, [connectedCards, query, t]);
 
+  const flatVisibleItems = useMemo(() => {
+    const items: Array<{ card: ConnectedManagedProviderCard; modelId: string }> = [];
+    for (const { card, models } of filteredGroups) {
+      const shouldCompactGroup =
+        connectedCards.length > 1 &&
+        !query.trim() &&
+        !expandedGroups[card.id] &&
+        models.length > 3;
+      const visibleModels = shouldCompactGroup ? models.slice(0, 3) : models;
+      for (const m of visibleModels) {
+        items.push({ card, modelId: m.id });
+      }
+    }
+    return items;
+  }, [filteredGroups, connectedCards.length, query, expandedGroups]);
+
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [query, open]);
+
+  useEffect(() => {
+    if (!open || !groupsRef.current) return;
+    const el = groupsRef.current.querySelector<HTMLElement>('[data-highlighted="true"]');
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [highlightIdx, open]);
+
   const activeCard = useMemo(
     () => connectedCards.find((c) => c.isActive) ?? connectedCards[0],
     [connectedCards],
@@ -180,6 +235,7 @@ export function StageModelPopover({
   const handleSelectModel = (card: ConnectedManagedProviderCard, nextModel: string) => {
     setOpen(false);
     setQuery('');
+    triggerRef.current?.focus({ preventScroll: true });
     void quickSwitchManagedModel({
       providerId: card.id,
       model: nextModel,
@@ -202,12 +258,15 @@ export function StageModelPopover({
     }
   };
 
+  let runningItemIndex = 0;
+
   return (
     <div
       className={compact ? 'hi0-stmp hi0-stmp--compact' : 'hi0-stmp'}
       ref={rootRef}
     >
       <button
+        ref={triggerRef}
         type="button"
         className="hi0-stmp__pill"
         data-action="stage-model-trigger"
@@ -230,7 +289,8 @@ export function StageModelPopover({
       {open ? (
         <div
           className="hi0-stmp__popover"
-          data-placement={placement}
+          data-placement={resolvedPlacement}
+          data-halign={hAlign}
           role="dialog"
           aria-label={t('managed.switcher.dialogAria')}
         >
@@ -251,14 +311,42 @@ export function StageModelPopover({
                   ev.preventDefault();
                   ev.stopPropagation();
                   setOpen(false);
+                  triggerRef.current?.focus({ preventScroll: true });
+                  return;
+                }
+                if (ev.key === 'ArrowDown') {
+                  ev.preventDefault();
+                  if (flatVisibleItems.length > 0) {
+                    setHighlightIdx((idx) => (idx + 1) % flatVisibleItems.length);
+                  }
+                  return;
+                }
+                if (ev.key === 'ArrowUp') {
+                  ev.preventDefault();
+                  if (flatVisibleItems.length > 0) {
+                    setHighlightIdx(
+                      (idx) => (idx - 1 + flatVisibleItems.length) % flatVisibleItems.length,
+                    );
+                  }
+                  return;
+                }
+                if (ev.key === 'Home') {
+                  ev.preventDefault();
+                  setHighlightIdx(0);
+                  return;
+                }
+                if (ev.key === 'End') {
+                  ev.preventDefault();
+                  if (flatVisibleItems.length > 0) {
+                    setHighlightIdx(flatVisibleItems.length - 1);
+                  }
                   return;
                 }
                 if (ev.key === 'Enter' && !ev.nativeEvent.isComposing) {
-                  const firstGroup = filteredGroups[0];
-                  const firstModel = firstGroup?.models[0];
-                  if (firstGroup && firstModel) {
+                  const picked = flatVisibleItems[highlightIdx] ?? flatVisibleItems[0];
+                  if (picked) {
                     ev.preventDefault();
-                    handleSelectModel(firstGroup.card, firstModel.id);
+                    handleSelectModel(picked.card, picked.modelId);
                   }
                 }
               }}
@@ -278,7 +366,7 @@ export function StageModelPopover({
             ) : null}
           </div>
 
-          <div className="hi0-stmp__groups">
+          <div className="hi0-stmp__groups" ref={groupsRef}>
             {filteredGroups.length === 0 ? (
               <div className="hi0-stmp__empty">{t('managed.switcher.noMatch')}</div>
             ) : (
@@ -292,108 +380,112 @@ export function StageModelPopover({
                 const hiddenCount = models.length - visibleModels.length;
 
                 return (
-                <div
-                  key={card.id}
-                  className="hi0-stmp__group"
-                  data-provider-group={card.id as ManagedProviderId}
-                >
-                  <div className="hi0-stmp__group-head">
-                    <span className="hi0-stmp__group-title">
-                      <span className="hi0-stmp__mono" aria-hidden="true">
-                        <ProviderBrandIcon
-                          providerId={card.id}
-                          protocol={card.protocol}
-                          size={12.5}
-                        />
-                      </span>
-                      <span>{providerTitle}</span>
-                      {typeof card.lastLatencyMs === 'number' ? (
-                        <Badge
-                          size="sm"
-                          tone={classifyLatencyTone(card.lastLatencyMs)}
-                          className="hi0-stmp__tabular"
-                        >
-                          {t('settings.agent.latencyPill', { ms: card.lastLatencyMs })}
-                        </Badge>
-                      ) : null}
-                    </span>
-
-                    <span className="hi0-stmp__group-actions">
-                      {hiddenCount > 0 ? (
-                        <button
-                          type="button"
-                          className="hi0-stmp__more hi0-stmp__tabular"
-                          onClick={() =>
-                            setExpandedGroups((prev) => ({ ...prev, [card.id]: true }))
-                          }
-                        >
-                          +{hiddenCount}
-                        </button>
-                      ) : null}
-
-                      {card.authKind !== 'oauth' ? (
-                        <button
-                          type="button"
-                          className="hi0-stmp__refresh"
-                          data-action="refresh-provider-models"
-                          disabled={refreshingProviderId === card.id}
-                          aria-label={t('settings.agent.fetchModels')}
-                          title={t('settings.agent.fetchModels')}
-                          onClick={() => void handleRefreshGroupModels(card)}
-                        >
-                          <RefreshCw
-                            size={11.5}
-                            className={
-                              refreshingProviderId === card.id ? 'hi0-stmp__spin' : undefined
-                            }
-                            aria-hidden="true"
+                  <div
+                    key={card.id}
+                    className="hi0-stmp__group"
+                    data-provider-group={card.id as ManagedProviderId}
+                  >
+                    <div className="hi0-stmp__group-head">
+                      <span className="hi0-stmp__group-title">
+                        <span className="hi0-stmp__mono" aria-hidden="true">
+                          <ProviderBrandIcon
+                            providerId={card.id}
+                            protocol={card.protocol}
+                            size={12.5}
                           />
-                        </button>
-                      ) : null}
-                    </span>
-                  </div>
+                        </span>
+                        <span>{providerTitle}</span>
+                        {typeof card.lastLatencyMs === 'number' ? (
+                          <Badge
+                            size="sm"
+                            tone={classifyLatencyTone(card.lastLatencyMs)}
+                            className="hi0-stmp__tabular"
+                          >
+                            {t('settings.agent.latencyPill', { ms: card.lastLatencyMs })}
+                          </Badge>
+                        ) : null}
+                      </span>
 
-                  <div className="hi0-stmp__items">
-                    {visibleModels.map((m) => {
-                      const isSelected = card.isActive && m.id === config.model;
-                      const ctxTag = formatContextWindowTag(m.contextWindow);
+                      <span className="hi0-stmp__group-actions">
+                        {hiddenCount > 0 ? (
+                          <button
+                            type="button"
+                            className="hi0-stmp__more hi0-stmp__tabular"
+                            onClick={() =>
+                              setExpandedGroups((prev) => ({ ...prev, [card.id]: true }))
+                            }
+                          >
+                            +{hiddenCount}
+                          </button>
+                        ) : null}
 
-                      return (
-                        <button
-                          key={`${card.id}:${m.id}`}
-                          type="button"
-                          className="hi0-stmp__item"
-                          data-selected={isSelected ? 'true' : 'false'}
-                          data-model-id={m.id}
-                          onClick={() => handleSelectModel(card, m.id)}
-                        >
-                          <span className="hi0-stmp__item-left">
-                            <span className="hi0-stmp__check" aria-hidden="true">
-                              {isSelected ? <Check size={12.5} strokeWidth={2.4} /> : null}
+                        {card.authKind !== 'oauth' ? (
+                          <button
+                            type="button"
+                            className="hi0-stmp__refresh"
+                            data-action="refresh-provider-models"
+                            disabled={refreshingProviderId === card.id}
+                            aria-label={t('settings.agent.fetchModels')}
+                            title={t('settings.agent.fetchModels')}
+                            onClick={() => void handleRefreshGroupModels(card)}
+                          >
+                            <RefreshCw
+                              size={11.5}
+                              className={
+                                refreshingProviderId === card.id ? 'hi0-stmp__spin' : undefined
+                              }
+                              aria-hidden="true"
+                            />
+                          </button>
+                        ) : null}
+                      </span>
+                    </div>
+
+                    <div className="hi0-stmp__items">
+                      {visibleModels.map((m) => {
+                        const itemIdx = runningItemIndex++;
+                        const isSelected = card.isActive && m.id === config.model;
+                        const isHighlighted = itemIdx === highlightIdx;
+                        const ctxTag = formatContextWindowTag(m.contextWindow);
+
+                        return (
+                          <button
+                            key={`${card.id}:${m.id}`}
+                            type="button"
+                            className="hi0-stmp__item"
+                            data-selected={isSelected ? 'true' : 'false'}
+                            data-highlighted={isHighlighted ? 'true' : 'false'}
+                            data-model-id={m.id}
+                            onMouseEnter={() => setHighlightIdx(itemIdx)}
+                            onClick={() => handleSelectModel(card, m.id)}
+                          >
+                            <span className="hi0-stmp__item-left">
+                              <span className="hi0-stmp__check" aria-hidden="true">
+                                {isSelected ? <Check size={12.5} strokeWidth={2.4} /> : null}
+                              </span>
+                              <span className="hi0-stmp__model-id">{m.id}</span>
                             </span>
-                            <span className="hi0-stmp__model-id">{m.id}</span>
-                          </span>
 
-                          <span className="hi0-stmp__item-caps">
-                            {ctxTag ? (
-                              <span className="hi0-stmp__cap hi0-stmp__tabular">{ctxTag}</span>
-                            ) : null}
-                            {m.reasoning ? (
-                              <span className="hi0-stmp__cap">
-                                {t('settings.agent.capThinking')}
-                              </span>
-                            ) : null}
-                            {m.vision ? (
-                              <span className="hi0-stmp__cap">
-                                {t('settings.agent.capVision')}
-                              </span>
-                            ) : null}
-                          </span>
-                        </button>
-                      );
-                    })}
+                            <span className="hi0-stmp__item-caps">
+                              {ctxTag ? (
+                                <span className="hi0-stmp__cap hi0-stmp__tabular">{ctxTag}</span>
+                              ) : null}
+                              {m.reasoning ? (
+                                <span className="hi0-stmp__cap">
+                                  {t('settings.agent.capThinking')}
+                                </span>
+                              ) : null}
+                              {m.vision ? (
+                                <span className="hi0-stmp__cap">
+                                  {t('settings.agent.capVision')}
+                                </span>
+                              ) : null}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
                 );
               })
             )}

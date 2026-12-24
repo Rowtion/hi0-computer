@@ -403,7 +403,7 @@ test('space-console source has zero legacy store, capability-pack, or on-demand 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   const iconSrc = readFileSync(resolve(consoleRoot, 'src/AppIcon.tsx'), 'utf8');
   const catalogSrc = readFileSync(resolve(consoleRoot, 'src/app-catalog.ts'), 'utf8');
-  const mcpSrc = readFileSync(resolve(consoleRoot, 'src/settings/McpSettingsSection.tsx'), 'utf8');
+  const extAccessSrc = readFileSync(resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'), 'utf8');
 
   assert.doesNotMatch(appSrc, /\/api\/apps\/install/);
   assert.doesNotMatch(appSrc, /\/api\/store/);
@@ -414,5 +414,5 @@ test('space-console source has zero legacy store, capability-pack, or on-demand 
 
   assert.doesNotMatch(iconSrc, /__hi0_store__|SystemStoreIcon|StoreVectorIcon/);
   assert.doesNotMatch(catalogSrc, /__hi0_store__|LAUNCHER_TABS|getLocalizedLauncherTabLabel/);
-  assert.doesNotMatch(mcpSrc, /\binstallApps\b/);
+  assert.doesNotMatch(extAccessSrc, /\binstallApps\b/);
 });

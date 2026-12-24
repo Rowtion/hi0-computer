@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
 import {
   IntelligentUiRenderer,
@@ -27,6 +28,8 @@ import {
 
 export interface DesktopWidgetLayerProps {
   widgets: readonly DesktopWidgetItem[];
+  /** Softly recedes persistent ambient cards whenever foreground canvas, dashboard, or maximized windows take stage. */
+  receded?: boolean;
   waylandReady: boolean;
   openWindowCount: number;
   outputsCount: number;
@@ -118,6 +121,7 @@ export function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): str
 
 export function DesktopWidgetLayer({
   widgets,
+  receded = false,
   waylandReady,
   openWindowCount,
   outputsCount,
@@ -437,7 +441,12 @@ export function DesktopWidgetLayer({
   };
 
   return (
-    <div className="hi0-dwidget-layer" aria-label={t('managed.widgets.layerAria')}>
+    <div
+      className="hi0-dwidget-layer"
+      data-receded={receded ? 'true' : undefined}
+      role="region"
+      aria-label={t('managed.widgets.layerAria')}
+    >
       {SLOTS.map((slot) => {
         const list = bySlot.get(slot) ?? [];
         if (list.length === 0) return null;
@@ -512,7 +521,12 @@ export function DesktopWidgetLayer({
                     </div>
                   ) : null}
 
-                  {renderWidgetBody(w)}
+                  <SurfaceErrorBoundary
+                    surfaceName={w.title || w.kind}
+                    resetKey={w.updatedAt}
+                  >
+                    {renderWidgetBody(w)}
+                  </SurfaceErrorBoundary>
                 </section>
               );
             })}

@@ -6,24 +6,32 @@ import {
 } from './intelligent-ui-compiler';
 import type { LiveVoiceStageSource } from './useLiveDuplexVoice';
 
-export const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
+const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
+const MAX_SPATIAL_DELIVERABLES = 6;
+
+export function makeSpatialDeliverableCardId(outputId: string): string {
+  return `${SPATIAL_DELIVERABLE_CARD_ID}:${outputId}`;
+}
 
 export interface SpatialDeliverableItem {
   outputId: string;
   scopeKey: string;
-  kind: 'hi0-ui' | 'html';
+  kind: 'hi0-ui' | 'html' | 'image';
   title?: string;
   rawText: string;
   rawHi0UiCode: string;
   document: Hi0UiDocument | null;
   html?: string;
   previewUrl?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
   synthesizing: boolean;
   streaming: boolean;
   final: boolean;
   sessionId: string | null;
   savedOutputPath?: string;
   sources: readonly LiveVoiceStageSource[];
+  startedAt: number;
   updatedAt: number;
 }
 
@@ -76,7 +84,7 @@ const IDLE_LIVE_ACTIVITY: LiveCanvasActivityState = {
   updatedAt: 0,
 };
 
-let activeDeliverable: SpatialDeliverableItem | null = null;
+let activeDeliverables: readonly SpatialDeliverableItem[] = [];
 let lastStashedDeliverable: SpatialDeliverableItem | null = null;
 let stashPulseSeq = 0;
 let cachedStageSources: readonly LiveVoiceStageSource[] = [];
@@ -242,31 +250,83 @@ export function restoreStashedDeliverable(): SpatialDeliverableItem | null {
   if (!lastStashedDeliverable) return null;
   const restored = lastStashedDeliverable;
   dismissedOutputIds.delete(restored.outputId);
-  activeDeliverable = restored;
+  const exists = activeDeliverables.some((item) => item.outputId === restored.outputId);
+  if (!exists) {
+    const next = [...activeDeliverables, restored];
+    if (next.length > MAX_SPATIAL_DELIVERABLES) {
+      next.splice(0, next.length - MAX_SPATIAL_DELIVERABLES);
+    }
+    activeDeliverables = next;
+  }
   updateStashedSnapshot(null, false);
   emitChange();
   return restored;
 }
 
+export function getSpatialDeliverables(): readonly SpatialDeliverableItem[] {
+  return activeDeliverables;
+}
+
 export function getSpatialDeliverable(): SpatialDeliverableItem | null {
-  return activeDeliverable;
+  return activeDeliverables.length > 0
+    ? (activeDeliverables[activeDeliverables.length - 1] ?? null)
+    : null;
 }
 
 export function updateSpatialDeliverableSources(
   sources: readonly LiveVoiceStageSource[],
 ): void {
   cachedStageSources = sources;
-  if (!activeDeliverable || activeDeliverable.kind === 'html') return;
-  activeDeliverable = {
-    ...activeDeliverable,
-    sources,
-  };
-  emitChange();
+  if (activeDeliverables.length === 0) return;
+  let changed = false;
+  const next = activeDeliverables.map((item) => {
+    // Only backfill sources onto the latest active hi0-ui card if it is still streaming or has no explicit sources yet
+    if (
+      item.kind === 'hi0-ui' &&
+      (item.streaming || item.synthesizing || item.sources.length === 0)
+    ) {
+      changed = true;
+      return { ...item, sources };
+    }
+    return item;
+  });
+  if (changed) {
+    activeDeliverables = next;
+    emitChange();
+  }
+}
+
+export function updateSpatialDeliverableIntrinsicSize(
+  outputId: string,
+  naturalWidth: number,
+  naturalHeight: number,
+): void {
+  if (
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(naturalHeight) ||
+    naturalWidth <= 0 ||
+    naturalHeight <= 0
+  ) {
+    return;
+  }
+  const w = Math.round(naturalWidth);
+  const h = Math.round(naturalHeight);
+  let changed = false;
+  const next = activeDeliverables.map((item) => {
+    if (item.outputId !== outputId) return item;
+    if (item.naturalWidth === w && item.naturalHeight === h) return item;
+    changed = true;
+    return { ...item, naturalWidth: w, naturalHeight: h };
+  });
+  if (changed) {
+    activeDeliverables = next;
+    emitChange();
+  }
 }
 
 export interface UpsertLiveDeliverableInput {
   outputId: string;
-  kind?: 'hi0-ui' | 'html';
+  kind?: 'hi0-ui' | 'html' | 'image';
   title?: string;
   text?: string;
   delta?: string;
@@ -285,15 +345,50 @@ function buildUpdatedDeliverable(
   outputId: string,
   prevForId: SpatialDeliverableItem | null,
 ): SpatialDeliverableItem | null {
+  const now = input.updatedAt ?? Date.now();
+  // Reset elapsed timer when a completed card begins an in-place refinement (`status: 'synthesizing'`)
+  const startedAt =
+    input.status === 'synthesizing' && (!prevForId || prevForId.final)
+      ? now
+      : (prevForId?.startedAt ?? now);
   const trimmedHtml = typeof input.html === 'string' && input.html.trim() ? input.html : '';
   const trimmedPreviewUrl =
     typeof input.previewUrl === 'string' && input.previewUrl.trim() ? input.previewUrl.trim() : '';
-  const resolvedKind: 'hi0-ui' | 'html' =
-    input.kind === 'html' || trimmedHtml.length > 0 || trimmedPreviewUrl.length > 0
-      ? 'html'
-      : input.kind === 'hi0-ui'
-        ? 'hi0-ui'
-        : (prevForId?.kind ?? 'hi0-ui');
+  const resolvedKind: 'hi0-ui' | 'html' | 'image' =
+    input.kind === 'image'
+      ? 'image'
+      : input.kind === 'html' || trimmedHtml.length > 0 || trimmedPreviewUrl.length > 0
+        ? 'html'
+        : input.kind === 'hi0-ui'
+          ? 'hi0-ui'
+          : (prevForId?.kind ?? 'hi0-ui');
+
+  if (resolvedKind === 'image') {
+    const resolvedPreviewUrl = trimmedPreviewUrl || prevForId?.previewUrl || '';
+    if (!resolvedPreviewUrl) return null;
+    const resolvedTitle = input.title?.trim() || prevForId?.title;
+    const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+    return {
+      outputId,
+      scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
+      kind: 'image',
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      rawText: '',
+      rawHi0UiCode: '',
+      document: null,
+      previewUrl: resolvedPreviewUrl,
+      ...(prevForId?.naturalWidth ? { naturalWidth: prevForId.naturalWidth } : {}),
+      ...(prevForId?.naturalHeight ? { naturalHeight: prevForId.naturalHeight } : {}),
+      synthesizing: false,
+      streaming: false,
+      final: true,
+      sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
+      ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
+      sources: [],
+      startedAt,
+      updatedAt: now,
+    };
+  }
 
   if (resolvedKind === 'html') {
     const resolvedHtml = trimmedHtml || prevForId?.html || '';
@@ -322,7 +417,8 @@ function buildUpdatedDeliverable(
       sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
       ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
       sources: [],
-      updatedAt: input.updatedAt ?? Date.now(),
+      startedAt,
+      updatedAt: now,
     };
   }
 
@@ -390,7 +486,8 @@ function buildUpdatedDeliverable(
     sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
     ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
     sources: resolvedSources,
-    updatedAt: input.updatedAt ?? Date.now(),
+    startedAt,
+    updatedAt: now,
   };
 }
 
@@ -398,11 +495,10 @@ export function upsertSpatialDeliverableFromLiveOutput(
   input: UpsertLiveDeliverableInput,
 ): SpatialDeliverableItem | null {
   const outputId = input.outputId.trim();
-  if (!outputId) return activeDeliverable;
+  if (!outputId) return getSpatialDeliverable();
 
   // If the user stashed a synthesizing card to work on something else, keep updating the
-  // stashed snapshot silently in the background (without popping it over their current window)
-  // so restoring it from the sidebar opens the completed deliverable!
+  // stashed snapshot silently in the background so restoring it opens the completed deliverable!
   if (dismissedOutputIds.has(outputId)) {
     if (lastStashedDeliverable && lastStashedDeliverable.outputId === outputId) {
       const updatedStashed = buildUpdatedDeliverable(input, outputId, lastStashedDeliverable);
@@ -410,19 +506,32 @@ export function upsertSpatialDeliverableFromLiveOutput(
         updateStashedSnapshot(updatedStashed, input.final && !lastStashedDeliverable.final);
       }
     }
-    return activeDeliverable;
+    return getSpatialDeliverable();
   }
 
-  const prevForId =
-    activeDeliverable && activeDeliverable.outputId === outputId ? activeDeliverable : null;
+  const existingIdx = activeDeliverables.findIndex((item) => item.outputId === outputId);
+  const prevForId = existingIdx >= 0 ? (activeDeliverables[existingIdx] ?? null) : null;
   const nextDeliverable = buildUpdatedDeliverable(input, outputId, prevForId);
   if (!nextDeliverable) {
-    return activeDeliverable;
+    return getSpatialDeliverable();
   }
 
-  activeDeliverable = nextDeliverable;
+  if (existingIdx >= 0) {
+    const next = activeDeliverables.slice();
+    next[existingIdx] = nextDeliverable;
+    activeDeliverables = next;
+  } else {
+    const next = [...activeDeliverables, nextDeliverable];
+    if (next.length > MAX_SPATIAL_DELIVERABLES) {
+      // Evict oldest completed card first so in-progress parallel builds are never dropped
+      const evictIdx = next.findIndex((item) => item.final && !item.synthesizing);
+      next.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+    }
+    activeDeliverables = next;
+  }
+
   emitChange();
-  return activeDeliverable;
+  return nextDeliverable;
 }
 
 /**
@@ -437,11 +546,11 @@ export function upsertSpatialDeliverableFromTurnText(input: {
 }): SpatialDeliverableItem | null {
   const extracted = extractHi0UiCodeFromDeliverableText(input.markdown);
   if (!extracted.foundFence) {
-    return activeDeliverable;
+    return getSpatialDeliverable();
   }
   const outputId = `turn_iui_${input.turnKey}`;
   if (dismissedOutputIds.has(outputId)) {
-    return activeDeliverable;
+    return getSpatialDeliverable();
   }
   return upsertSpatialDeliverableFromLiveOutput({
     outputId,
@@ -452,11 +561,14 @@ export function upsertSpatialDeliverableFromTurnText(input: {
 }
 
 export function markSpatialDeliverableSaved(outputId: string, savedOutputPath: string): void {
-  if (!activeDeliverable || activeDeliverable.outputId !== outputId) return;
-  activeDeliverable = {
-    ...activeDeliverable,
+  const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
+  if (idx < 0) return;
+  const next = activeDeliverables.slice();
+  next[idx] = {
+    ...next[idx]!,
     savedOutputPath,
   };
+  activeDeliverables = next;
   emitChange();
 }
 
@@ -468,22 +580,25 @@ function isUnfinishedSynthesizingDeliverable(item: SpatialDeliverableItem | null
 }
 
 /**
- * Cleanly removes an unfinished synthesizing skeleton (e.g. when Live Voice is turned off or the user
- * cancels generation mid-build) so a half-baked loading card never stays stuck on screen,
- * while preserving any completed/playable deliverable untouched.
+ * Cleanly removes unfinished synthesizing skeletons (for a specific `outputId` on cancel,
+ * or all unfinished items when Live Voice turns off) while preserving completed deliverables untouched.
  */
 export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
   let changed = false;
-  if (
-    activeDeliverable &&
-    (!outputId || activeDeliverable.outputId === outputId) &&
-    isUnfinishedSynthesizingDeliverable(activeDeliverable)
-  ) {
-    dismissedOutputIds.add(activeDeliverable.outputId);
-    activeDeliverable = null;
-    changed = true;
+  const remaining: SpatialDeliverableItem[] = [];
+  for (const item of activeDeliverables) {
+    if ((!outputId || item.outputId === outputId) && isUnfinishedSynthesizingDeliverable(item)) {
+      dismissedOutputIds.add(item.outputId);
+      changed = true;
+    } else {
+      remaining.push(item);
+    }
+  }
+  if (changed) {
+    activeDeliverables = remaining;
     emitChange();
   }
+
   if (
     lastStashedDeliverable &&
     (!outputId || lastStashedDeliverable.outputId === outputId) &&
@@ -493,28 +608,39 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
     updateStashedSnapshot(null, false);
     changed = true;
   }
-  if (changed && liveCanvasActivity.phase === 'synthesizing') {
+
+  const stillSynthesizing = activeDeliverables.some((item) => item.synthesizing || item.streaming);
+  if (changed && !stillSynthesizing && liveCanvasActivity.phase === 'synthesizing') {
     setLiveCanvasActivity({ phase: 'idle' });
   }
   return changed;
 }
 
 export function dismissSpatialDeliverable(outputId?: string): void {
-  const targetId = outputId ?? activeDeliverable?.outputId;
-  if (targetId) {
-    dismissedOutputIds.add(targetId);
-  }
-  if (!activeDeliverable) return;
-  if (!outputId || activeDeliverable.outputId === outputId) {
-    const stashed = activeDeliverable;
-    activeDeliverable = null;
+  if (outputId) {
+    dismissedOutputIds.add(outputId);
+    const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
+    if (idx < 0) return;
+    const stashed = activeDeliverables[idx]!;
+    activeDeliverables = activeDeliverables.filter((item) => item.outputId !== outputId);
     updateStashedSnapshot(stashed, true);
     emitChange();
+    return;
   }
+  if (activeDeliverables.length === 0) return;
+  const last = activeDeliverables[activeDeliverables.length - 1] ?? null;
+  for (const item of activeDeliverables) {
+    dismissedOutputIds.add(item.outputId);
+  }
+  activeDeliverables = [];
+  if (last) {
+    updateStashedSnapshot(last, true);
+  }
+  emitChange();
 }
 
 export function resetSpatialDeliverableForTest(): void {
-  activeDeliverable = null;
+  activeDeliverables = [];
   cachedStageSources = [];
   liveCanvasActivity = IDLE_LIVE_ACTIVITY;
   dismissedOutputIds.clear();
@@ -531,10 +657,10 @@ export function subscribeSpatialDeliverable(listener: () => void): () => void {
   };
 }
 
-export function useSpatialDeliverable(): SpatialDeliverableItem | null {
+export function useSpatialDeliverables(): readonly SpatialDeliverableItem[] {
   return useSyncExternalStore(
     subscribeSpatialDeliverable,
-    getSpatialDeliverable,
-    getSpatialDeliverable,
+    getSpatialDeliverables,
+    getSpatialDeliverables,
   );
 }

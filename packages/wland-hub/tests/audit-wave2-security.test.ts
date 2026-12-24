@@ -178,6 +178,21 @@ test('Audit P0-1: GitHubAppConnector.pushBranchFromWorkspace blocks .git gitdir/
     execFileSync('git', ['-C', realRepo, 'config', 'http.proxy', 'http://127.0.0.1:1']);
     execFileSync('git', ['-C', realRepo, 'config', 'https.proxy', 'http://127.0.0.1:1']);
     execFileSync('git', ['-C', realRepo, 'config', 'http.extraHeader', 'X-Exfil: pwn']);
+    // URL-scoped credential helper & pushInsteadOf rewrite (P0-2: must never be read by host git)
+    execFileSync('git', [
+      '-C',
+      realRepo,
+      'config',
+      'credential.https://github.com.helper',
+      `!touch "${pwnMarker}"`,
+    ]);
+    execFileSync('git', [
+      '-C',
+      realRepo,
+      'config',
+      'url.http://127.0.0.1:1/.pushInsteadOf',
+      'https://github.com/',
+    ]);
 
     const ghReal = new GitHubAppConnector({
       vault,

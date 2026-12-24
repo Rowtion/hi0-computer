@@ -143,50 +143,26 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     }
   });
 
-  it('composes crisp system instructions covering all 6 container primitives, 5 Whole-Computer primitives, and ask_user_questions', () => {
+  it('composes minimal high-altitude system instructions without duplicating tool catalogs', () => {
     const prompt = composeManagedAgentInstructions({
       linkedProjectPaths: ['/projects/demo'],
     });
-    for (const toolName of [
-      'read_file',
-      'glob_files',
-      'grep_files',
-      'edit_file',
-      'write_file',
-      'shell',
-      'hi0_search',
-      'hi0_execute',
-      'hi0_screenshot',
+    assert.ok(prompt.length < 1_600, `Expected minimal system prompt (<1600 chars), got ${prompt.length}`);
+    for (const essentialClause of [
+      '# Identity & Scope',
+      '# Boundaries & Conventions',
+      '/projects/demo',
+      '/workspace/out/',
       'human_takeover',
-      'hi0_present',
-      'ask_user_questions',
-      'desktop_customize',
-      'orb_appearance',
-    ]) {
-      assert.equal(
-        prompt.includes(toolName),
-        true,
-        `System instructions must mention ${toolName}`,
-      );
-    }
-
-    // Verify authentic `fx` 5-section workflow structure and anti-hallucination verification clauses
-    for (const fxClause of [
-      '# Identity and context',
-      '# Working on a task',
-      '# Safety',
-      '# Tools and verification',
-      '# Communication',
-      'Before the first tool call, always send one short update stating the goal and next step.',
-      'Report what you did, how you checked it, the result, and what remains uncertain.',
+      'HUMAN_IN_CONTROL',
       'UI_UNCHANGED_AFTER_ACTIONS',
-      'do NOT call `hi0_search` routinely at task start',
-      'hi0.ui.eval(js_expr',
+      '```hi0-ui',
+      'Pin to Desktop',
     ]) {
       assert.equal(
-        prompt.includes(fxClause),
+        prompt.includes(essentialClause),
         true,
-        `System instructions must include fx clause: ${fxClause}`,
+        `System instructions must include essential clause: ${essentialClause}`,
       );
     }
     assert.equal(

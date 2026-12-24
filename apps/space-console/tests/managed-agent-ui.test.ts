@@ -784,7 +784,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(popoverOpenHtml, /claude-sonnet-5-5/);
   assert.match(popoverOpenHtml, /gemini-4-carbon/);
   assert.match(popoverOpenHtml, /138 ms/);
-  assert.match(popoverOpenHtml, /Auto \(Dynamic\)/);
+  assert.match(popoverOpenHtml, />Auto</);
   assert.match(popoverOpenHtml, /Manage Providers…/);
 
   // 4. Unified Searchable ModelPickerCombobox renders capability badges + Fetch Models button + live model list
@@ -837,10 +837,37 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     }),
   );
   assert.match(restingOrbHtml, /data-stage="orb"/);
+  assert.match(restingOrbHtml, /data-configured="true"/);
   assert.match(restingOrbHtml, /data-edge="bottom"/);
   assert.match(restingOrbHtml, /data-panel-side="right"/);
   assert.match(restingOrbHtml, /class="zero-orb"/);
   assert.match(restingOrbHtml, /data-silhouette="sphere"/);
+  assert.match(restingOrbHtml, /hi0-spirit-orb-kbd-trigger/);
+
+  const dormantDockHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: false,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(dormantDockHtml, /data-configured="false"/);
+  assert.match(dormantDockHtml, /data-dormant="true"/);
+  assert.match(dormantDockHtml, /data-visual="dormant"/);
+  assert.match(dormantDockHtml, /Built-in Agent inactive, click to configure model/);
+  assert.doesNotMatch(
+    dormantDockHtml,
+    /hi0-spirit-orb-kbd-trigger/,
+    'Deactivated Spirit Orb must not render floating ⌘K keyboard trigger button',
+  );
 
   const runningOrbHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
@@ -886,45 +913,131 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   );
   assert.match(runningOrbHtml, /data-visual="acting"/);
 
-  // 7. AgentModelsSettingsSection (unconfigured) lists all 13 grouped catalog providers + Add Relay + single ModelPickerCombobox (zero duplicate Recommended Model + Model ID)
+  // 7. AgentModelsSettingsSection (unconfigured) renders a single minimal status row with zero marketing banners or Anthropic drawers,
+  // while Hi0Onboarding renders the Account-first Login Hero ("Bring your own agent, bring your own key") & clean 3-step wizard
   const settingsUnconfHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
       active: false,
     }),
   );
   for (const label of [
-    'Add Relay / Custom Endpoint',
-    'Subscription OAuth',
-    'ChatGPT Plan',
-    'Grok Plan',
-    'Official Cloud',
-    'Anthropic',
-    'Google Gemini',
-    'OpenAI',
-    'Vercel AI Gateway',
-    'OpenRouter',
-    'DeepSeek',
-    'Z.AI GLM',
-    'Moonshot Kimi',
-    'Alibaba Qwen',
-    'Local Engines',
-    'Ollama',
-    'LM Studio',
-    'Auto (Dynamic)',
-    'Medium',
-    'High',
-    'Test',
-    'Save &amp; Use',
+    'Hi0 Account &amp; Built-in Agent',
+    'Inactive',
+    'Set Up',
   ]) {
     assert.ok(settingsUnconfHtml.includes(label), `AgentModelsSettingsSection missing "${label}"`);
   }
+  assert.match(settingsUnconfHtml, /data-action="open-onboarding-login"/);
   assert.doesNotMatch(
     settingsUnconfHtml,
-    /Recommended Model|Model ID/,
-    'Dual Recommended Model + Model ID double inputs must stay completely deleted',
+    /Save &amp; Use|data-drawer-provider|Recommended Model|Model ID/,
+    'Settings Account & Models must not render inline configuration drawers or auto-expand Anthropic',
   );
 
-  // 8. AgentModelsSettingsSection (multi-provider configured) renders CC Switch Connected Provider Cards with Active / 1-click Use, Latency pills, Protocol badge, Configure, and Remove
+  const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
+  const obLoginHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'login',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  for (const label of [
+    'Sign in to Hi0',
+    'Continue with Google',
+    'Continue with GitHub',
+    'Bring your own agent, bring your own key',
+    'Back to Desktop',
+  ]) {
+    assert.ok(obLoginHtml.includes(label), `Hi0Onboarding login step missing "${label}"`);
+  }
+  assert.match(obLoginHtml, /data-action="open-byo-flow"/);
+  assert.match(obLoginHtml, /data-action="close-onboarding"/);
+
+  const obChooseHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'choose',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  assert.match(obChooseHtml, /Connect External Agent/);
+  assert.match(obChooseHtml, /Use Own Key or Subscription/);
+
+  const obBrainHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'byok-brain',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  for (const label of [
+    'Gemini',
+    'Anthropic',
+    'OpenAI',
+    'ChatGPT',
+    'More…',
+    'Verify &amp; Continue',
+  ]) {
+    assert.ok(obBrainHtml.includes(label), `Hi0Onboarding brain step missing "${label}"`);
+  }
+  assert.doesNotMatch(obBrainHtml, /Recommended Model|Model ID|Search or type any model/);
+
+  const obModelSysHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'byok-models',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  for (const label of [
+    'Decision &amp; Routing',
+    'Execution &amp; Canvas',
+    'Live Duplex Voice',
+    'Finish &amp; Enter Desktop',
+  ]) {
+    assert.ok(
+      obModelSysHtml.includes(label),
+      `Hi0Onboarding model-system step missing "${label}"`,
+    );
+  }
+
+  const obVoiceHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'byok-voice',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  assert.match(obVoiceHtml, /Live Duplex Voice/);
+  assert.match(obVoiceHtml, /Skip, text only/);
+
+  // 8. AgentModelsSettingsSection (multi-provider BYOK configured) renders clean Brain + Voice rows + Saved Credentials
   await refreshManagedStatus(async () =>
     new Response(
       JSON.stringify({
@@ -942,11 +1055,14 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       active: false,
     }),
   );
+  assert.match(settingsCardsHtml, /Live Duplex Voice/);
   assert.match(settingsCardsHtml, /Active/);
+  assert.match(settingsCardsHtml, /Change/);
+  assert.match(settingsCardsHtml, /data-action="open-onboarding-byok"/);
   assert.match(settingsCardsHtml, /data-action="use-provider"/);
   assert.match(settingsCardsHtml, /data-action="test-provider"/);
-  assert.match(settingsCardsHtml, /data-action="configure-provider"/);
   assert.match(settingsCardsHtml, /data-action="remove-provider"/);
+  assert.doesNotMatch(settingsCardsHtml, /data-action="configure-provider"/);
   assert.match(settingsCardsHtml, /138 ms/);
   assert.match(settingsCardsHtml, /620 ms/);
   assert.match(settingsCardsHtml, /1180 ms/);
@@ -1229,15 +1345,15 @@ test('ProviderBrandIcon renders authentic SVG brand marks for every builtin prov
   );
   assert.match(relayHtml, /^<svg\b/);
 
-  // Regression guard: auto-fetch useEffects in AgentModelsSettingsSection must never depend on
+  // Regression guard: auto-fetch useEffects in OnboardingByokBrainForm must never depend on
   // handleFetchModels or fetchingModels state (which previously caused a 650ms infinite fetch loop).
-  const settingsSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
+  const brainFormSrc = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'),
     'utf8',
   );
-  assert.match(settingsSrc, /autoFetchedDraftSigRef/);
+  assert.match(brainFormSrc, /autoFetchedDraftSigRef/);
   assert.doesNotMatch(
-    settingsSrc,
+    brainFormSrc,
     /useEffect\([\s\S]*?,\s*\[[^\]]*\bhandleFetchModels\b[^\]]*\]\)/,
   );
 });
@@ -1399,6 +1515,72 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
   );
   assert.match(openSidebarHtml, /data-open="true"/);
   assert.match(openSidebarHtml, /report\.md/);
+  assert.doesNotMatch(openSidebarHtml, /hi0-dsidebar__out-web/, 'Sidebar must never render fake wireframe web placeholders');
+
+  // 4. Floating matte rail deduplicates repeated deliverables, classifies HTML apps properly, and keeps greeting Sessions off Home
+  const { collapseSidebarOutputs } = await import('../src/managed-agent/DesktopEdgeSidebar');
+  const repeatedOutputs = [
+    { path: 'out/iui_1.html', name: 'iui_1.html', title: '中国象棋', area: 'out' as const, size: 800, mtimeMs: 3000, isDirectory: false },
+    { path: 'out/iui_2.html', name: 'iui_2.html', title: '中国象棋', area: 'out' as const, size: 790, mtimeMs: 2000, isDirectory: false },
+    { path: 'out/iui_3.html', name: 'iui_3.html', title: '中国象棋', area: 'out' as const, size: 780, mtimeMs: 1000, isDirectory: false },
+    { path: 'out/2026-12-22-nvda.md', name: '2026-12-22-nvda.md', title: '英伟达财报', area: 'out' as const, size: 512, mtimeMs: 4000, isDirectory: false },
+  ];
+  const collapsed = collapseSidebarOutputs(repeatedOutputs);
+  assert.equal(collapsed.length, 2, 'Identical title + kind deliverables should fold into a single clean row');
+  assert.equal(collapsed[0]?.kind, 'app');
+  assert.equal(collapsed[0]?.duplicateCount, 3);
+  assert.equal(collapsed[1]?.kind, 'doc');
+
+  const homeRailHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      visible: true,
+      open: true,
+      onOpenChange: () => undefined,
+      outputs: repeatedOutputs,
+      unseenOutputsCount: 0,
+      apps: [
+        {
+          id: 'foot',
+          title: 'Terminal',
+          kind: 'builtin',
+          category: 'system',
+          installed: true,
+          preinstalled: true,
+          running: true,
+          pid: 101,
+        },
+      ],
+      sessions: [
+        {
+          id: 's_hi',
+          agentId: 'default',
+          title: '哈喽哈喽。',
+          status: 'idle',
+          provider: 'gemini',
+          model: 'gemini-live-1',
+          createdAt: 1000,
+          updatedAt: 2000,
+        },
+      ],
+      activeSessionId: 's_hi',
+      widgetCount: 0,
+      onOpenOutputsBoard: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onLaunchApp: () => undefined,
+      onClearWidgets: () => undefined,
+      onSelectSession: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
+    }),
+  );
+  assert.match(homeRailHtml, /×3/, 'Folded duplicate outputs must show compact ×3 badge');
+  assert.match(homeRailHtml, /data-output-kind="app"/, 'HTML apps must be classified as app, not Web Pages');
+  assert.match(homeRailHtml, /data-app-id="foot"/, 'Apps micro-pills must be directly accessible on Home');
+  assert.doesNotMatch(homeRailHtml, /哈喽哈喽。/, 'Home rail must not dump noisy greeting Sessions on the main surface');
+  assert.doesNotMatch(homeRailHtml, /data-action="drill-sessions"/, 'Home rail omits unnecessary History entry');
+  assert.doesNotMatch(homeRailHtml, /data-action="new-session"/, 'Home rail omits unnecessary New Chat button');
+  assert.doesNotMatch(homeRailHtml, />Board</, 'Home rail omits redundant Board button next to clickable Outputs header');
 });
 
 test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D floating capsule eyes, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
@@ -1436,6 +1618,8 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
 
   // 2. All 8 data-driven states (including Live Voice listening & transient step error wince) resolve deterministically
   assert.equal(resolveZeroOrbState({}), 'idle');
+  assert.equal(resolveZeroOrbState({ configured: false }), 'dormant');
+  assert.equal(resolveZeroOrbState({ configured: false, isComposing: true }), 'dormant');
   assert.equal(resolveZeroOrbState({ isComposing: true }), 'composing');
   assert.equal(resolveZeroOrbState({ liveVoiceActive: true }), 'composing');
   assert.equal(resolveZeroOrbState({ isRunning: true }), 'thinking');
@@ -1474,6 +1658,7 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
   assert.equal(resolveZeroOrbState({ sessionStatus: 'error' }), 'error');
 
   for (const st of [
+    'dormant',
     'idle',
     'sleep',
     'composing',
@@ -2400,4 +2585,111 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   assert.equal(abortUnfinishedSpatialDeliverable(), false, 'completed playable app must remain untouched on voice stop');
   assert.equal(getSpatialDeliverable()?.outputId, 'iui_chess_done');
   resetSpatialDeliverableForTest();
+
+  // 7. Humanized text-channel activity labels & pre-send long-paste collapsing helpers
+  const {
+    formatCompactElapsedClock,
+    formatManagedActivityLabel,
+    shouldCollapsePastedTextToChip,
+  } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const mockT = (key: string) => key;
+  assert.equal(formatManagedActivityLabel('quick_web_search', mockT), 'managed.activity.searching');
+  assert.equal(
+    formatManagedActivityLabel('synthesize_intelligent_ui', mockT),
+    'managed.activity.craftingUi',
+  );
+  assert.equal(formatManagedActivityLabel('open_url_or_app', mockT), 'managed.activity.browsing');
+  assert.equal(formatManagedActivityLabel('shell_exec', mockT), 'managed.activity.runningCommand');
+  assert.equal(formatManagedActivityLabel('unknown_internal_tool', mockT), 'managed.activity.working');
+  assert.equal(formatManagedActivityLabel(null, mockT), 'managed.stage.thinking');
+
+  assert.equal(shouldCollapsePastedTextToChip('https://example.com/brief'), false);
+  assert.equal(shouldCollapsePastedTextToChip('东京今天天气怎么样'), false);
+  assert.equal(shouldCollapsePastedTextToChip('Line 1\nLine 2\nLine 3\nLine 4'), true);
+  assert.equal(shouldCollapsePastedTextToChip('a'.repeat(240)), true);
+
+  assert.equal(formatCompactElapsedClock(2), '0:02');
+  assert.equal(formatCompactElapsedClock(65), '1:05');
+});
+
+test('2-stage BYOK auth -> model system flow filters non-chat models, fixes password mask font, and presents full 3-layer architecture', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS, mergeProviderModelInfos } = await import(
+    '../src/managed-agent/types'
+  );
+  const { OnboardingByokBrainForm } = await import('../src/onboarding/OnboardingByokBrainForm');
+  const { OnboardingModelSystemStep } = await import('../src/onboarding/OnboardingModelSystemStep');
+
+  // 1. Non-chat models (antigravity-*, *-computer-use*, *-image, *-live*) are filtered out and flagship models rank ahead of legacy 2.5
+  const geminiPreset = DEFAULT_MANAGED_PROVIDER_PRESETS.find((p) => p.id === 'gemini');
+  assert.ok(geminiPreset);
+  const merged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    liveIds: [
+      'antigravity-preview-05-2026',
+      'gemini-2.5-computer-use-preview-10-2025',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-image',
+      'gemini-2.5-pro',
+      'gemini-4-neon',
+      'gemini-helium',
+      'gemini-live-1',
+    ],
+  });
+  const mergedIds = merged.map((m) => m.id);
+  assert.ok(!mergedIds.includes('antigravity-preview-05-2026'));
+  assert.ok(!mergedIds.includes('gemini-2.5-computer-use-preview-10-2025'));
+  assert.ok(!mergedIds.includes('gemini-2.5-flash-image'));
+  assert.ok(!mergedIds.includes('gemini-live-1'));
+  assert.equal(mergedIds[0], 'auto');
+  assert.ok(mergedIds.indexOf('gemini-helium') < mergedIds.indexOf('gemini-2.5-flash'));
+  assert.ok(mergedIds.indexOf('gemini-4-neon') < mergedIds.indexOf('gemini-2.5-pro'));
+
+  // 2. Step 1 (Auth page) renders zero model picker dropdown
+  const authHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingByokBrainForm, {
+        active: false,
+        onSavedBrain: () => undefined,
+      }),
+    ),
+  );
+  assert.doesNotMatch(authHtml, /hi0-mpc__trigger/);
+  assert.match(authHtml, /Verify &amp; Continue|验证并继续/);
+
+  // 3. Step 2 (Model System page) renders Decision & Routing, Task Execution & Canvas tiers, and Live Duplex Voice
+  const geminiSystemHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingModelSystemStep, {
+        active: false,
+        savedBrain: {
+          providerId: 'gemini',
+          providerLabel: 'Gemini',
+          model: 'auto',
+          includesLiveVoice: true,
+          supportsFullGoogleStack: true,
+        },
+        geminiVoiceConfigured: true,
+        onFinish: () => undefined,
+      }),
+    ),
+  );
+  assert.match(geminiSystemHtml, /gemini-decision-2/);
+  assert.match(geminiSystemHtml, /gemini-helium/);
+  assert.match(geminiSystemHtml, /gemini-4-neon/);
+  assert.match(geminiSystemHtml, /gemini-4-carbon/);
+  assert.match(geminiSystemHtml, /gemini-live-1/);
+
+  // 4. Password fields use system UI font fallback so WKWebView never renders JetBrains Mono U+25CF tofu boxes
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const onboardingCss = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/onboarding.css'),
+    'utf8',
+  );
+  assert.match(consoleCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
+  assert.match(onboardingCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
 });

@@ -537,7 +537,33 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     // Confirm no extra token was minted for `secret-infra`
     assert.equal(mintedTokenRequests.length, 1);
 
-    // Host-side `github_push_branch` leaves `/workspace/.git/config` untouched and cleans up ephemeral askpass
+    // Host-side `github_push_branch` requires approval by default (P0-2 hardening);
+    // once approved via policy (or Needs You grant), it leaves `/workspace/.git/config` untouched and cleans up ephemeral askpass
+    const pushNeedsApprovalRes = await fetch(`${hub.url}/api/connectors/tools/call`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        tool: 'github_push_branch',
+        args: { repo: 'acme/webapp', branch: 'hi0/fix-42' },
+      }),
+    });
+    assert.equal(pushNeedsApprovalRes.status, 202);
+    const pushNeedsApprovalData = (await pushNeedsApprovalRes.json()) as {
+      ok: boolean;
+      code: string;
+      approval: { id: string };
+    };
+    assert.equal(pushNeedsApprovalData.code, 'APPROVAL_REQUIRED');
+    const approvePushRes = await fetch(
+      `${hub.url}/api/connectors/approvals/${encodeURIComponent(pushNeedsApprovalData.approval.id)}/decide`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ decision: 'approve' }),
+      },
+    );
+    assert.equal(approvePushRes.status, 200);
+
     const pushRes = await fetch(`${hub.url}/api/connectors/tools/call`, {
       method: 'POST',
       headers: authHeaders,

@@ -1,4 +1,9 @@
-import type { AgentOrbEyeStyle, AgentOrbPreset } from './desktop-customization.js';
+import {
+  normalizeHexColor,
+  type AgentOrbEyeStyle,
+  type AgentOrbPreset,
+  type AgentOrbSilhouette,
+} from './desktop-customization.js';
 import {
   normalizeSubtitleStylePatch,
   type LiveSubtitleStylePatch,
@@ -204,8 +209,15 @@ export interface Hi0SystemControlPatch {
   subtitles?: LiveSubtitleStylePatch;
   theme?: 'light' | 'dark' | 'system';
   wallpaper?: string;
+  wallpaperPath?: string;
   language?: 'zh-Hans' | 'en';
+  networkMode?: 'all' | 'allowlist' | 'none';
+  allowedDomains?: string[];
   orbPreset?: AgentOrbPreset;
+  orbBodyColor?: string;
+  orbAccentColor?: string;
+  orbEyeColor?: string;
+  orbSilhouette?: AgentOrbSilhouette;
   orbEyeStyle?: AgentOrbEyeStyle;
   openSettings?: Hi0SettingsRouteTarget;
 }
@@ -223,15 +235,53 @@ const WALLPAPER_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; id: string }> = [
 ];
 
 const ORB_PRESET_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; preset: AgentOrbPreset }> = [
-  { pattern: /^ink$|sumi|black|墨黑|水墨|黑色/i, preset: 'ink' },
-  { pattern: /^cloud$|white|porcelain|云白|瓷白|白色/i, preset: 'cloud' },
+  { pattern: /^ink$|sumi|black|墨黑|水墨|纯黑|黑色/i, preset: 'ink' },
+  { pattern: /^cloud$|white|porcelain|snow|云白|瓷白|纯白|白色|雪白/i, preset: 'cloud' },
   { pattern: /^auto$|match|system|自动|随主题|跟随/i, preset: 'auto' },
-  { pattern: /^nebula$|ring|galaxy|星环|星云/i, preset: 'nebula' },
-  { pattern: /^slate$|charcoal|岩灰|灰石/i, preset: 'slate' },
-  { pattern: /^cobalt$|blue|indigo|钴蓝|深蓝|蓝色/i, preset: 'cobalt' },
-  { pattern: /^jade$|celadon|green|青玉|青瓷|玉色|绿色/i, preset: 'jade' },
-  { pattern: /^amber$|gold|ivory|琥珀|暖金|金色/i, preset: 'amber' },
+  { pattern: /^nebula$|ring|galaxy|星环|星云|光环/i, preset: 'nebula' },
+  { pattern: /^slate$|charcoal|gray|grey|岩灰|灰石|灰色/i, preset: 'slate' },
+  { pattern: /^cobalt$|blue|indigo|navy|钴蓝|深蓝|蓝色/i, preset: 'cobalt' },
+  { pattern: /^jade$|celadon|green|mint|青玉|青瓷|玉色|绿色|翠绿/i, preset: 'jade' },
+  { pattern: /^amber$|gold|ivory|yellow|琥珀|暖金|金色|黄色/i, preset: 'amber' },
+  { pattern: /^custom$/i, preset: 'custom' },
 ];
+
+const NAMED_ORB_COLORS: ReadonlyArray<{ pattern: RegExp; hex: string }> = [
+  { pattern: /^white$|pure[-_\s]?white|纯白|白色|雪白|乳白/i, hex: '#ffffff' },
+  { pattern: /^black$|pure[-_\s]?black|纯黑|黑色|墨黑/i, hex: '#07080d' },
+  { pattern: /^pink$|rose|sakura|粉色|粉红|樱花粉|浅粉/i, hex: '#f8b4d9' },
+  { pattern: /^red$|crimson|scarlet|红色|大红|深红|绯红/i, hex: '#dc2626' },
+  { pattern: /^orange$|coral|tangerine|橙色|橘色|珊瑚橙/i, hex: '#f97316' },
+  { pattern: /^yellow$|lemon|sun|黄色|明黄|鹅黄/i, hex: '#facc15' },
+  { pattern: /^gold$|amber|金色|琥珀/i, hex: '#f59e0b' },
+  { pattern: /^green$|emerald|mint|绿色|翠绿|薄荷绿/i, hex: '#22c55e' },
+  { pattern: /^cyan$|teal|aqua|青色|天青|水蓝/i, hex: '#06b6d4' },
+  { pattern: /^blue$|sky|azure|蓝色|天蓝|浅蓝/i, hex: '#3b82f6' },
+  { pattern: /^purple$|violet|lavender|紫色|淡紫|薰衣草/i, hex: '#8b5cf6' },
+  { pattern: /^gray$|grey$|silver|灰色|银灰|银色/i, hex: '#94a3b8' },
+];
+
+function normalizeOrbColorChoice(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const directHex = normalizeHexColor(trimmed);
+  if (directHex) return directHex;
+  for (const item of NAMED_ORB_COLORS) {
+    if (item.pattern.test(trimmed)) return item.hex;
+  }
+  return undefined;
+}
+
+function autoContrastingOrbEyeColor(bodyHex: string): string {
+  const clean = bodyHex.replace(/^#/, '');
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return '#ffffff';
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luma >= 0.52 ? '#0d1017' : '#ffffff';
+}
 
 const VALID_ORB_EYES = new Set<AgentOrbEyeStyle>([
   'capsule',
@@ -281,6 +331,31 @@ function normalizeOrbPresetChoice(raw: unknown): AgentOrbPreset | undefined {
   return undefined;
 }
 
+function normalizeNetworkModeChoice(raw: unknown): 'all' | 'allowlist' | 'none' | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return undefined;
+  if (/^all$|^open$|^standard$|自由联网|全部允许/.test(clean)) return 'all';
+  if (/^allowlist$|^whitelist$|白名单/.test(clean)) return 'allowlist';
+  if (/^none$|^offline$|完全离线|离线/.test(clean)) return 'none';
+  return undefined;
+}
+
+function normalizeWallpaperFilePathChoice(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim();
+  if (!clean) return undefined;
+  if (
+    /\.(?:png|jpe?g|webp|avif|heic|gif)$/i.test(clean) ||
+    clean.startsWith('/workspace/') ||
+    clean.startsWith('out/') ||
+    clean.startsWith('input/')
+  ) {
+    return clean;
+  }
+  return undefined;
+}
+
 function normalizeSettingsRouteChoice(raw: unknown): Hi0SettingsRouteTarget | undefined {
   if (typeof raw !== 'string') return undefined;
   const clean = raw.trim().toLowerCase();
@@ -306,7 +381,12 @@ export function normalizeHi0SystemControlPatch(
   const patch: Hi0SystemControlPatch = {};
   let hasField = false;
 
-  if (args.inspect === true || args.action === 'get' || args.action === 'status') {
+  if (
+    args.inspect === true ||
+    args.action === 'get' ||
+    args.action === 'status' ||
+    args.action === 'inspect'
+  ) {
     patch.inspect = true;
     hasField = true;
   }
@@ -361,9 +441,38 @@ export function normalizeHi0SystemControlPatch(
     hasField = true;
   }
 
-  const wallpaper = normalizeWallpaperChoice(args.wallpaper);
-  if (wallpaper) {
-    patch.wallpaper = wallpaper;
+  const wallpaperFile =
+    normalizeWallpaperFilePathChoice(args.wallpaperPath) ??
+    normalizeWallpaperFilePathChoice(args.wallpaper);
+  if (wallpaperFile) {
+    patch.wallpaperPath = wallpaperFile;
+    hasField = true;
+  } else {
+    const wallpaper = normalizeWallpaperChoice(args.wallpaper);
+    if (wallpaper) {
+      patch.wallpaper = wallpaper;
+      hasField = true;
+    }
+  }
+
+  const networkMode = normalizeNetworkModeChoice(args.networkMode ?? args.egressMode);
+  if (networkMode) {
+    patch.networkMode = networkMode;
+    hasField = true;
+  }
+  if (Array.isArray(args.allowedDomains)) {
+    const domains = args.allowedDomains
+      .filter((d): d is string => typeof d === 'string')
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean);
+    patch.allowedDomains = Array.from(new Set(domains));
+    hasField = true;
+  } else if (typeof args.allowedDomains === 'string' && args.allowedDomains.trim()) {
+    const domains = args.allowedDomains
+      .split(/[\s,;]+/)
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean);
+    patch.allowedDomains = Array.from(new Set(domains));
     hasField = true;
   }
 
@@ -376,6 +485,36 @@ export function normalizeHi0SystemControlPatch(
   const orbPreset = normalizeOrbPresetChoice(args.orbPreset ?? args.orb);
   if (orbPreset) {
     patch.orbPreset = orbPreset;
+    hasField = true;
+  }
+
+  const orbBodyColor = normalizeOrbColorChoice(args.orbBodyColor ?? args.orbColor);
+  if (orbBodyColor) {
+    patch.orbBodyColor = orbBodyColor;
+    if (!patch.orbPreset) {
+      patch.orbPreset = orbBodyColor === '#ffffff' ? 'cloud' : orbBodyColor === '#07080d' ? 'ink' : 'custom';
+    }
+    hasField = true;
+  }
+
+  const orbAccentColor = normalizeOrbColorChoice(args.orbAccentColor);
+  if (orbAccentColor) {
+    patch.orbAccentColor = orbAccentColor;
+    hasField = true;
+  }
+
+  const orbEyeColor = normalizeOrbColorChoice(args.orbEyeColor);
+  if (orbEyeColor) {
+    patch.orbEyeColor = orbEyeColor;
+    hasField = true;
+  } else if (patch.orbBodyColor) {
+    patch.orbEyeColor = autoContrastingOrbEyeColor(patch.orbBodyColor);
+  }
+
+  const rawOrbSilhouette =
+    typeof args.orbSilhouette === 'string' ? args.orbSilhouette.trim().toLowerCase() : '';
+  if (rawOrbSilhouette === 'sphere' || rawOrbSilhouette === 'nebula') {
+    patch.orbSilhouette = rawOrbSilhouette;
     hasField = true;
   }
 

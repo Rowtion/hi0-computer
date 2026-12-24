@@ -9,6 +9,7 @@ export * from './model-catalog.js';
 export * from './providers.js';
 export * from './oauth.js';
 export * from './adaptive-effort.js';
+export * from './gemini-decision-router.js';
 export * from './prompts.js';
 export * from './intelligent-ui-spec.js';
 export * from './live-output.js';
@@ -17,6 +18,7 @@ export * from './system-voice.js';
 export * from './ui-synthesizer.js';
 export * from './desktop-customization.js';
 export * from './user-memory.js';
+export * from './shared-capabilities.js';
 export * from './fx-driver.js';
 export * from './duplex-sidecar.js';
 export * from './gemini-live-duplex.js';
@@ -24,6 +26,7 @@ export type {
   ManagedDriverEvent,
   ManagedEventEnvelope,
   ManagedInputImage,
+  ManagedModelRoutingMode,
   ManagedOAuthCredentials,
   ManagedQuestionAnswerPayload,
   ManagedQuestionAnswerValue,

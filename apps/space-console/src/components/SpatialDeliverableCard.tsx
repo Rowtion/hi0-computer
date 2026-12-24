@@ -1,26 +1,28 @@
 import {
+  ArrowLeft,
   ArrowUpRight,
   Check,
   Copy,
   FolderDown,
   FolderOpen,
   Globe,
-  Layers,
-  LayoutGrid,
   Maximize2,
+  MoreHorizontal,
   Pin,
   X,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { openInFinder } from '../settings/space-types';
 import {
+  classifyHi0UiDocumentSize,
   collectDefaultHi0UiState,
   getHi0UiScopeState,
   setHi0UiScopeValue,
   snapshotHi0UiDocumentWithState,
+  type Hi0UiCardSize,
   type Hi0UiDocument,
 } from '../managed-agent/intelligent-ui-compiler';
 import {
@@ -32,24 +34,72 @@ import {
   markSpatialDeliverableSaved,
   publishSpatialAppEvent,
   requestCancelSpatialDeliverable,
+  updateSpatialDeliverableIntrinsicSize,
   type SpatialDeliverableItem,
 } from '../managed-agent/spatial-deliverable-store';
 import {
   patchDesktopCustomization,
   type DesktopWidgetSlot,
 } from '../managed-agent/useDesktopCustomization';
-import {
-  SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
-  type SpatialWindowPlacement,
-} from './spatial-browser-canvas';
+import { type SpatialWindowPlacement } from './spatial-browser-canvas';
 import { isIsolatedPreviewOriginUrl } from './SpaceQuickLookOverlay';
+
+export type DeliverableCardSize = Hi0UiCardSize;
+
+export interface DeliverableCardDimensions {
+  size: DeliverableCardSize;
+  width: number;
+  height: number;
+}
+
+export function classifyDeliverableCardSize(
+  deliverable: Pick<SpatialDeliverableItem, 'kind' | 'document'>,
+): DeliverableCardSize {
+  if (deliverable.kind === 'html' || deliverable.kind === 'image') return 'wide';
+  if (!deliverable.document) return 'editorial';
+  return classifyHi0UiDocumentSize(deliverable.document);
+}
+
+export function resolveDeliverableCardDimensions(
+  deliverable: Pick<SpatialDeliverableItem, 'kind' | 'document' | 'naturalWidth' | 'naturalHeight'>,
+): DeliverableCardDimensions {
+  if (
+    deliverable.kind === 'image' &&
+    deliverable.naturalWidth &&
+    deliverable.naturalHeight
+  ) {
+    return {
+      size: 'wide',
+      width: deliverable.naturalWidth,
+      height: deliverable.naturalHeight,
+    };
+  }
+  const size = classifyDeliverableCardSize(deliverable);
+  if (size === 'compact') {
+    return { size, width: 480, height: 600 };
+  }
+  if (size === 'editorial') {
+    return { size, width: 760, height: 740 };
+  }
+  return { size, width: 1200, height: 780 };
+}
 
 export interface SpatialDeliverableCardProps {
   deliverable: SpatialDeliverableItem;
   mode: 'tile' | 'focused';
+  /** True on the Unified Niri Spatial Stage: uses the exact same 44px window header & unified window geometry as Chromium/Wayland windows. */
+  stripWindowed?: boolean;
+  /** True when this card is the active focused card in the Niri Strip (allows direct in-place scrolling & interaction without an expand cover). */
+  stripFocused?: boolean;
+  /** True when the Niri Strip is currently expanded wide. */
+  stripExpandedWide?: boolean;
+  /** Called when clicking the wide/expand button on a strip-windowed card. */
+  onToggleWide?: () => void;
   placement?: SpatialWindowPlacement | null;
+  /** Optional single-layer screen-space GPU transform (`translate3d(...) scale(...)`) on Unified Spatial Stage. */
+  screenTransform?: string | null;
   headerCounterScale?: number;
-  /** Optional list of currently open browser tab URLs to keep source citations strictly synced with alive pages. */
+  /** Optional list of currently open browser tab URLs (used to mark sources already open on stage). */
   liveTabUrls?: readonly string[];
   onToggleFocus: () => void;
   onDismiss: () => void;
@@ -60,6 +110,9 @@ export interface SpatialDeliverableCardProps {
 const SEARCH_ENGINE_HOST_RE =
   /(?:^|\.)(?:duckduckgo\.com|google\.[a-z.]+|bing\.com|yahoo\.com|yandex\.[a-z.]+|baidu\.com)$/i;
 
+const GROUNDING_REDIRECT_HOST_RE =
+  /(?:^|\.)(?:vertexaisearch\.cloud\.google\.com|grounding\.googleapis\.com)$/i;
+
 function normalizeSourceKey(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -69,6 +122,30 @@ function normalizeSourceKey(rawUrl: string): string {
     return `${host}${cleanPath}${parsed.search}`.toLowerCase();
   } catch {
     return rawUrl.trim().toLowerCase();
+  }
+}
+
+function isGroundingRedirectUrl(rawUrl: string): boolean {
+  try {
+    return GROUNDING_REDIRECT_HOST_RE.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function formatSourceDisplayName(src: { domain: string; label: string; url: string }): string {
+  const cleanDomain = src.domain.trim();
+  const cleanLabel = src.label.trim();
+  if (cleanDomain && !GROUNDING_REDIRECT_HOST_RE.test(cleanDomain)) {
+    return cleanDomain;
+  }
+  if (cleanLabel && !GROUNDING_REDIRECT_HOST_RE.test(cleanLabel)) {
+    return cleanLabel.replace(/^https?:\/\//i, '').replace(/^www\./i, '').slice(0, 42);
+  }
+  try {
+    return new URL(src.url).hostname.replace(/^www\./, '');
+  } catch {
+    return cleanLabel || cleanDomain || 'Source';
   }
 }
 
@@ -91,10 +168,31 @@ function serializeHi0UiDocumentAsMarkdown(doc: Hi0UiDocument, title?: string): s
   return heading ? `# ${heading}\n\n${fence}\n` : `${fence}\n`;
 }
 
+function formatElapsedClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = String(safe % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+function mapDocBadgeTone(
+  tone?: string,
+): 'neutral' | 'info' | 'success' | 'warning' | 'danger' {
+  if (tone === 'info' || tone === 'success' || tone === 'warning' || tone === 'danger') {
+    return tone;
+  }
+  return 'neutral';
+}
+
 export function SpatialDeliverableCard({
   deliverable,
   mode,
+  stripWindowed = false,
+  stripFocused = false,
+  stripExpandedWide = false,
+  onToggleWide,
   placement = null,
+  screenTransform = null,
   headerCounterScale = 1,
   liveTabUrls,
   onToggleFocus,
@@ -104,12 +202,17 @@ export function SpatialDeliverableCard({
 }: SpatialDeliverableCardProps) {
   const { t } = useI18n();
   const actions = useIntelligentUiActions();
+  const menuId = useId();
+  const menuTriggerId = `${menuId}-trigger`;
   const [saving, setSaving] = useState(false);
   const [pinnedFeedback, setPinnedFeedback] = useState(false);
   const [copiedFeedback, setCopiedFeedback] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [fetchedPreviewUrl, setFetchedPreviewUrl] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const appFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuPanelRef = useRef<HTMLDivElement | null>(null);
   const pinTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -127,14 +230,29 @@ export function SpatialDeliverableCard({
   }, []);
 
   const isHtmlApp = deliverable.kind === 'html';
+  const isImageCard = deliverable.kind === 'image';
   const directIsolatedPreviewUrl =
-    isHtmlApp && deliverable.previewUrl && isIsolatedPreviewOriginUrl(deliverable.previewUrl)
+    isHtmlApp &&
+    deliverable.previewUrl &&
+    isIsolatedPreviewOriginUrl(deliverable.previewUrl)
       ? deliverable.previewUrl
       : null;
+  const resolvedImageSrc = useMemo(() => {
+    if (!isImageCard) return null;
+    if (deliverable.savedOutputPath) {
+      const rel = normalizeWorkspaceRel(deliverable.savedOutputPath);
+      if (rel) {
+        return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(rel)}`);
+      }
+    }
+    return deliverable.previewUrl || null;
+  }, [deliverable.previewUrl, deliverable.savedOutputPath, isImageCard]);
   const resolvedIsolatedPreviewUrl = directIsolatedPreviewUrl ?? fetchedPreviewUrl;
-  const hasReadyContent = isHtmlApp
-    ? Boolean(resolvedIsolatedPreviewUrl || deliverable.html)
-    : Boolean(deliverable.document);
+  const hasReadyContent = isImageCard
+    ? Boolean(resolvedImageSrc)
+    : isHtmlApp
+      ? Boolean(resolvedIsolatedPreviewUrl || deliverable.html)
+      : Boolean(deliverable.document);
   const hasExportableContent = hasReadyContent || Boolean(deliverable.rawText.trim());
 
   // Always load interactive HTML apps from Hub's dedicated isolated preview origin (`http://127.0.0.1:<previewPort>`)
@@ -171,7 +289,7 @@ export function SpatialDeliverableCard({
     return () => {
       cancelled = true;
     };
-  }, [deliverable.outputId, deliverable.savedOutputPath, directIsolatedPreviewUrl, isHtmlApp]);
+  }, [deliverable.outputId, deliverable.savedOutputPath, directIsolatedPreviewUrl, isHtmlApp, isImageCard]);
 
   const resolvedTitle =
     deliverable.document?.title ||
@@ -186,7 +304,11 @@ export function SpatialDeliverableCard({
       const frameWin = appFrameRef.current?.contentWindow;
       if (!frameWin || ev.source !== frameWin) return;
       const data = ev.data;
-      if (!data || typeof data !== 'object' || (data as Record<string, unknown>).type !== 'hi0-app-event') {
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        (data as Record<string, unknown>).type !== 'hi0-app-event'
+      ) {
         return;
       }
       const rec = data as Record<string, unknown>;
@@ -211,6 +333,93 @@ export function SpatialDeliverableCard({
       window.removeEventListener('message', onMessage);
     };
   }, [deliverable.outputId, isHtmlApp, resolvedTitle]);
+
+  const isTile = mode === 'tile';
+  const isStripWindowedTile = isTile && stripWindowed;
+  const isDirectInteractiveInStrip = isStripWindowedTile && stripFocused;
+  const isSpotlightHero = isTile && !stripWindowed && placement?.spotlightRole === 'hero';
+  const cardSize = useMemo(() => classifyDeliverableCardSize(deliverable), [deliverable]);
+  const counterScale = isTile ? Math.max(0.32, headerCounterScale) : 1;
+
+  const closeOverflowMenu = useCallback((restoreFocus = false) => {
+    setMenuOpen(false);
+    if (restoreFocus) {
+      menuTriggerRef.current?.focus();
+    }
+  }, []);
+
+  // Dismiss overflow menu on outside click / focus loss / Escape; Escape when menu is closed exits focused view
+  useEffect(() => {
+    if (isTile || typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      if (menuOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeOverflowMenu(true);
+        return;
+      }
+      // Avoid hijacking Escape if user is typing in a table filter input
+      const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
+      if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') return;
+      ev.preventDefault();
+      onToggleFocus();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [closeOverflowMenu, isTile, menuOpen, onToggleFocus]);
+
+  useEffect(() => {
+    if (!menuOpen || typeof document === 'undefined') return;
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null;
+      if (!target) return;
+      if (menuPanelRef.current?.contains(target) || menuTriggerRef.current?.contains(target)) {
+        return;
+      }
+      setMenuOpen(false);
+    };
+    const onFocusIn = (ev: FocusEvent) => {
+      const target = ev.target as Node | null;
+      if (!target) return;
+      if (menuPanelRef.current?.contains(target) || menuTriggerRef.current?.contains(target)) {
+        return;
+      }
+      setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, [menuOpen]);
+
+  const handleMenuKeyDown = useCallback(
+    (ev: React.KeyboardEvent<HTMLDivElement>) => {
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Tab'].includes(ev.key)) return;
+      if (ev.key === 'Tab') {
+        setMenuOpen(false);
+        return;
+      }
+      const panel = menuPanelRef.current;
+      if (!panel) return;
+      const items = Array.from(
+        panel.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'),
+      );
+      if (items.length === 0) return;
+      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIdx = 0;
+      if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = items.length - 1;
+      else if (ev.key === 'ArrowDown') nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+      else if (ev.key === 'ArrowUp')
+        nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
+      ev.preventDefault();
+      items[nextIdx]?.focus({ preventScroll: true });
+    },
+    [],
+  );
 
   const handleHoverUrl = useCallback(
     (url: string | null) => {
@@ -281,6 +490,7 @@ export function SpatialDeliverableCard({
   const handleSaveToOutputs = useCallback(
     async (ev: React.MouseEvent) => {
       ev.stopPropagation();
+      closeOverflowMenu();
       if (saving) return;
       if (deliverable.savedOutputPath) {
         actions?.onOpenOutputs?.();
@@ -296,12 +506,13 @@ export function SpatialDeliverableCard({
         setSaving(false);
       }
     },
-    [actions, deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
+    [actions, closeOverflowMenu, deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
   );
 
   const handleCopyToMacClipboard = useCallback(
     async (ev: React.MouseEvent) => {
       ev.stopPropagation();
+      closeOverflowMenu();
       const doc = deliverable.document;
       const text =
         deliverable.kind === 'html' && deliverable.html
@@ -329,12 +540,21 @@ export function SpatialDeliverableCard({
         // Clipboard permission unavailable
       }
     },
-    [deliverable.document, deliverable.html, deliverable.kind, deliverable.rawText, deliverable.scopeKey, resolvedTitle],
+    [
+      closeOverflowMenu,
+      deliverable.document,
+      deliverable.html,
+      deliverable.kind,
+      deliverable.rawText,
+      deliverable.scopeKey,
+      resolvedTitle,
+    ],
   );
 
   const handleRevealInFinder = useCallback(
     async (ev: React.MouseEvent) => {
       ev.stopPropagation();
+      closeOverflowMenu();
       if (saving) return;
       try {
         let targetPath = deliverable.savedOutputPath ?? null;
@@ -351,7 +571,7 @@ export function SpatialDeliverableCard({
         setSaving(false);
       }
     },
-    [deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
+    [closeOverflowMenu, deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
   );
 
   const isSynthesizingUnfinished = Boolean(deliverable.synthesizing && !hasReadyContent);
@@ -362,18 +582,19 @@ export function SpatialDeliverableCard({
       setSynthElapsedSec(0);
       return;
     }
-    const startedAt = deliverable.updatedAt || Date.now();
+    const startedAt = deliverable.startedAt || deliverable.updatedAt || Date.now();
     const updateElapsed = () => {
       setSynthElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
     };
     updateElapsed();
     const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
-  }, [deliverable.outputId, deliverable.updatedAt, isSynthesizingUnfinished]);
+  }, [deliverable.outputId, deliverable.startedAt, deliverable.updatedAt, isSynthesizingUnfinished]);
 
   const handleStashToOutputs = useCallback(
     (ev: React.MouseEvent) => {
       ev.stopPropagation();
+      closeOverflowMenu();
       if (isSynthesizingUnfinished) {
         requestCancelSpatialDeliverable(deliverable.outputId);
         abortUnfinishedSpatialDeliverable(deliverable.outputId);
@@ -386,6 +607,7 @@ export function SpatialDeliverableCard({
       onDismiss();
     },
     [
+      closeOverflowMenu,
       deliverable.outputId,
       deliverable.savedOutputPath,
       hasExportableContent,
@@ -398,6 +620,7 @@ export function SpatialDeliverableCard({
   const handlePinToDesktop = useCallback(
     (ev: React.MouseEvent) => {
       ev.stopPropagation();
+      closeOverflowMenu();
       const doc = deliverable.document;
       if (!doc) return;
       const snapDoc = snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey);
@@ -442,48 +665,58 @@ export function SpatialDeliverableCard({
         }, 1800);
       }
     },
-    [actions, deliverable.document, deliverable.scopeKey, resolvedTitle],
+    [actions, closeOverflowMenu, deliverable.document, deliverable.scopeKey, resolvedTitle],
   );
 
-  const isTile = mode === 'tile';
-  const isSpotlightHero = isTile && placement?.spotlightRole === 'hero';
-  const counterScale = isTile ? headerCounterScale : 1;
-  const cardWidth = isTile && placement ? placement.width : undefined;
+  const liveKeySet = useMemo(() => {
+    if (!liveTabUrls || liveTabUrls.length === 0) return null;
+    return new Set(liveTabUrls.map((u) => normalizeSourceKey(u)).filter(Boolean));
+  }, [liveTabUrls]);
 
-  const visibleSources = (() => {
+  const visibleSources = useMemo(() => {
     if (isHtmlApp) return [];
     const raw = deliverable.sources ?? [];
     if (raw.length === 0) return [];
-    const liveKeySet =
-      liveTabUrls && liveTabUrls.length > 0
-        ? new Set(liveTabUrls.map((u) => normalizeSourceKey(u)).filter(Boolean))
-        : null;
-    const deduped: typeof raw[number][] = [];
+    const deduped: Array<typeof raw[number] & { displayHost: string; isOpenTab: boolean }> = [];
     const seenKeys = new Set<string>();
     for (const src of raw) {
       const key = normalizeSourceKey(src.url);
       if (!key || seenKeys.has(key)) continue;
       seenKeys.add(key);
-      deduped.push(src);
+      const displayHost = formatSourceDisplayName(src);
+      deduped.push({
+        ...src,
+        displayHost,
+        isOpenTab: Boolean(liveKeySet?.has(key)),
+      });
     }
-    const nonSearch = deduped.filter((s) => !SEARCH_ENGINE_HOST_RE.test(s.domain));
-    const filtered = nonSearch.length > 0 ? nonSearch : deduped;
-    if (liveKeySet && liveKeySet.size > 0) {
-      const aliveOnly = filtered.filter((s) => liveKeySet.has(normalizeSourceKey(s.url)));
-      if (aliveOnly.length > 0) return aliveOnly;
-    }
-    return filtered;
-  })();
+    const nonSearch = deduped.filter((s) => !SEARCH_ENGINE_HOST_RE.test(s.displayHost));
+    return (nonSearch.length > 0 ? nonSearch : deduped).slice(0, 6);
+  }, [deliverable.sources, isHtmlApp, liveKeySet]);
 
-  const headerContent = (
+  const elapsedLabel = formatElapsedClock(synthElapsedSec);
+
+  const focusedHeaderContent = (
     <>
-      <span className="hi0-spatial-deliverable__icon" aria-hidden="true">
-        <Layers size={13.5} strokeWidth={2} />
-      </span>
-      <span className="hi0-browser-niri-col__host">{resolvedTitle}</span>
-      {deliverable.document?.subtitle ? (
-        <span className="hi0-browser-niri-col__title">{deliverable.document.subtitle}</span>
-      ) : null}
+      <button
+        type="button"
+        className="hi0-spatial-deliverable__back-btn"
+        onPointerDown={(ev) => ev.stopPropagation()}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          onToggleFocus();
+        }}
+        title={t('managed.deliverable.backToCanvas')}
+        aria-label={t('managed.deliverable.backToCanvas')}
+      >
+        <ArrowLeft size={13.5} strokeWidth={2} aria-hidden="true" />
+        <span>{t('managed.deliverable.backShort')}</span>
+      </button>
+
+      <span className="hi0-spatial-deliverable__bar-sep" aria-hidden="true" />
+
+      <span className="hi0-spatial-deliverable__bar-title">{resolvedTitle}</span>
+
       <span className="hi0-browser-niri-col__spacer" />
 
       {deliverable.synthesizing || deliverable.streaming ? (
@@ -497,106 +730,130 @@ export function SpatialDeliverableCard({
         </span>
       ) : null}
 
-      {!isTile && hasExportableContent ? (
-        <>
+      {copiedFeedback || pinnedFeedback ? (
+        <span className="hi0-spatial-deliverable__status-toast" role="status" aria-live="polite">
+          <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+          <span>
+            {copiedFeedback ? t('managed.deliverable.copied') : t('managed.iui.pinned')}
+          </span>
+        </span>
+      ) : null}
+
+      {hasExportableContent ? (
+        <div className="hi0-spatial-deliverable__menu-wrap">
           <button
+            ref={menuTriggerRef}
+            id={menuTriggerId}
             type="button"
             className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-            data-saved={copiedFeedback ? 'true' : undefined}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-controls={menuOpen ? menuId : undefined}
+            aria-label={t('managed.deliverable.moreActions')}
+            title={t('managed.deliverable.moreActions')}
             onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => void handleCopyToMacClipboard(ev)}
-            title={
-              copiedFeedback
-                ? t('managed.deliverable.copied')
-                : t('managed.deliverable.copyContent')
-            }
-            aria-label={
-              copiedFeedback
-                ? t('managed.deliverable.copied')
-                : t('managed.deliverable.copyContent')
-            }
+            onKeyDown={(ev) => {
+              if (ev.key === 'ArrowDown') {
+                ev.preventDefault();
+                setMenuOpen(true);
+                window.requestAnimationFrame(() => {
+                  menuPanelRef.current
+                    ?.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
+                    ?.focus({ preventScroll: true });
+                });
+              }
+            }}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              setMenuOpen((prev) => !prev);
+            }}
           >
-            {copiedFeedback ? (
-              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
-            ) : (
-              <Copy size={12.5} strokeWidth={1.9} aria-hidden="true" />
-            )}
+            <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
           </button>
 
-          <button
-            type="button"
-            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-            disabled={saving}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => void handleRevealInFinder(ev)}
-            title={t('managed.deliverable.revealInFinder')}
-            aria-label={t('managed.deliverable.revealInFinder')}
-          >
-            <FolderOpen size={12.5} strokeWidth={1.9} aria-hidden="true" />
-          </button>
-        </>
-      ) : null}
+          {menuOpen ? (
+            <div
+              ref={menuPanelRef}
+              id={menuId}
+              role="menu"
+              aria-labelledby={menuTriggerId}
+              className="hi0-spatial-deliverable__menu"
+              onKeyDown={handleMenuKeyDown}
+              onPointerDown={(ev) => ev.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="hi0-spatial-deliverable__menu-item"
+                onClick={(ev) => void handleCopyToMacClipboard(ev)}
+              >
+                <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                  {copiedFeedback ? (
+                    <Check size={13} strokeWidth={2.1} />
+                  ) : (
+                    <Copy size={13} strokeWidth={1.9} />
+                  )}
+                </span>
+                <span>
+                  {copiedFeedback
+                    ? t('managed.deliverable.copied')
+                    : t('managed.deliverable.copyContent')}
+                </span>
+              </button>
 
-      {hasReadyContent && !deliverable.savedOutputPath ? (
-        <button
-          type="button"
-          className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-          disabled={saving}
-          onPointerDown={(ev) => ev.stopPropagation()}
-          onClick={(ev) => void handleSaveToOutputs(ev)}
-          title={t('managed.voice.saveToOutputsHint')}
-          aria-label={t('managed.voice.saveToOutputs')}
-        >
-          <FolderDown size={12.5} strokeWidth={1.9} aria-hidden="true" />
-        </button>
-      ) : null}
+              {deliverable.document ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="hi0-spatial-deliverable__menu-item"
+                  onClick={handlePinToDesktop}
+                >
+                  <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                    {pinnedFeedback ? (
+                      <Check size={13} strokeWidth={2.1} />
+                    ) : (
+                      <Pin size={13} strokeWidth={1.9} />
+                    )}
+                  </span>
+                  <span>
+                    {pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
+                  </span>
+                </button>
+              ) : null}
 
-      {deliverable.document ? (
-        <button
-          type="button"
-          className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-          data-pinned={pinnedFeedback ? 'true' : undefined}
-          onPointerDown={(ev) => ev.stopPropagation()}
-          onClick={handlePinToDesktop}
-          title={pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
-          aria-label={pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
-        >
-          {pinnedFeedback ? (
-            <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
-          ) : (
-            <Pin size={12.5} strokeWidth={1.9} aria-hidden="true" />
-          )}
-        </button>
-      ) : null}
+              {hasReadyContent && !deliverable.savedOutputPath ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="hi0-spatial-deliverable__menu-item"
+                  disabled={saving}
+                  onClick={(ev) => void handleSaveToOutputs(ev)}
+                >
+                  <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                    <FolderDown size={13} strokeWidth={1.9} />
+                  </span>
+                  <span>{t('managed.voice.saveToOutputs')}</span>
+                </button>
+              ) : null}
 
-      <button
-        type="button"
-        className={`hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--focus${isTile ? ' hi0-spatial-deliverable__head-btn--icon' : ''}`}
-        onPointerDown={(ev) => ev.stopPropagation()}
-        onClick={(ev) => {
-          ev.stopPropagation();
-          onToggleFocus();
-        }}
-        title={
-          isTile
-            ? t('managed.deliverable.focusCard')
-            : t('managed.deliverable.backToCanvas')
-        }
-        aria-label={
-          isTile
-            ? t('managed.deliverable.focusCard')
-            : t('managed.deliverable.backToCanvas')
-        }
-      >
-        {isTile ? (
-          <Maximize2 size={12} strokeWidth={1.95} aria-hidden="true" />
-        ) : (
-          <>
-            <LayoutGrid size={12.5} strokeWidth={1.95} aria-hidden="true" />
-            <span>{t('managed.deliverable.backToCanvas')}</span>
-          </>
-        )}
-      </button>
+              <hr className="hi0-spatial-deliverable__menu-sep" aria-hidden="true" />
+
+              <button
+                type="button"
+                role="menuitem"
+                className="hi0-spatial-deliverable__menu-item"
+                disabled={saving}
+                onClick={(ev) => void handleRevealInFinder(ev)}
+              >
+                <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                  <FolderOpen size={13} strokeWidth={1.9} />
+                </span>
+                <span>{t('managed.deliverable.revealInFinder')}</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <button
         type="button"
@@ -604,7 +861,7 @@ export function SpatialDeliverableCard({
         aria-label={
           isSynthesizingUnfinished
             ? t('managed.deliverable.cancelSynthesis')
-            : t('managed.deliverable.stashToOutputs')
+            : t('managed.deliverable.closeCard')
         }
         title={
           isSynthesizingUnfinished
@@ -614,26 +871,82 @@ export function SpatialDeliverableCard({
         onPointerDown={(ev) => ev.stopPropagation()}
         onClick={handleStashToOutputs}
       >
-        <X size={12} strokeWidth={2} />
+        <X size={13} strokeWidth={2} />
       </button>
     </>
   );
 
+  const sourceProvenanceStrip =
+    visibleSources.length > 0 ? (
+      <div
+        className="hi0-spatial-deliverable__sources"
+        role="group"
+        aria-label={t('managed.deliverable.sourcesLabel')}
+      >
+        <span className="hi0-spatial-deliverable__sources-label">
+          {t('managed.deliverable.sourcesLabel')}
+        </span>
+        <div className="hi0-spatial-deliverable__source-list">
+          {visibleSources.map((src, idx) => (
+            <button
+              key={src.url}
+              type="button"
+              className="hi0-spatial-deliverable__source-pill"
+              data-open-tab={src.isOpenTab ? 'true' : undefined}
+              title={
+                src.label !== src.displayHost
+                  ? `${src.label} — ${src.displayHost}`
+                  : isGroundingRedirectUrl(src.url)
+                    ? src.displayHost
+                    : src.url
+              }
+              onPointerEnter={() => handleHoverUrl(src.url)}
+              onPointerLeave={() => handleHoverUrl(null)}
+              onFocus={() => handleHoverUrl(src.url)}
+              onBlur={() => handleHoverUrl(null)}
+              onClick={() => handleOpenUrl(src.url)}
+            >
+              <span
+                className="hi0-spatial-deliverable__source-idx tabular-nums"
+                aria-hidden="true"
+              >
+                {idx + 1}
+              </span>
+              <span className="hi0-spatial-deliverable__source-host">{src.displayHost}</span>
+              <ArrowUpRight size={11.5} strokeWidth={2} aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      </div>
+    ) : null;
+
   return (
     <article
-      className={`hi0-browser-spatial-card hi0-spatial-deliverable hi0-spatial-deliverable--${mode}`}
+      className={`hi0-browser-spatial-card hi0-spatial-deliverable hi0-spatial-deliverable--${mode}${isTile && !isStripWindowedTile ? ' hi0-spatial-deliverable--windowless' : ''}${isStripWindowedTile ? ' hi0-spatial-deliverable--strip-window' : ''}`}
       data-deliverable-card="true"
+      data-spatial-card-id={`__hi0_deliverable__:${deliverable.outputId}`}
+      data-card-size={cardSize}
+      data-strip-focused={isDirectInteractiveInStrip ? 'true' : undefined}
       data-spotlight-hero={isSpotlightHero ? 'true' : undefined}
       data-output-id={deliverable.outputId}
       data-streaming={String(deliverable.streaming || deliverable.synthesizing)}
       style={
         isTile && placement
-          ? {
-              left: `${placement.x}px`,
-              top: `${placement.y}px`,
-              width: `${placement.width}px`,
-              height: `${placement.height}px`,
-            }
+          ? screenTransform
+            ? {
+                left: '0px',
+                top: '0px',
+                width: `${placement.width}px`,
+                height: `${placement.height}px`,
+                transformOrigin: '0 0',
+                transform: screenTransform,
+              }
+            : {
+                left: `${placement.x}px`,
+                top: `${placement.y}px`,
+                width: `${placement.width}px`,
+                height: `${placement.height}px`,
+              }
           : undefined
       }
       onPointerDown={(ev) => {
@@ -642,65 +955,235 @@ export function SpatialDeliverableCard({
         }
       }}
     >
-      {isTile && placement ? (
-        <div
-          className="hi0-browser-spatial-card__head-slot hi0-spatial-deliverable__head-slot"
-          style={{ height: `${placement.headerHeight}px` }}
-        >
-          <header
-            className="hi0-browser-spatial-card__head hi0-spatial-deliverable__head"
-            style={{
-              width: `${Math.round((cardWidth ?? 1280) * counterScale)}px`,
-              height: `${SPATIAL_WINDOW_BASE_HEADER_HEIGHT}px`,
-              transform: `scale(${(1 / counterScale).toFixed(4)})`,
-            }}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onToggleFocus();
-            }}
+      {!isTile ? (
+        <header className="hi0-spatial-deliverable__focused-bar">{focusedHeaderContent}</header>
+      ) : isStripWindowedTile ? (
+        <header className="hi0-spatial-deliverable__focused-bar hi0-spatial-deliverable__strip-bar">
+          <span className="hi0-spatial-deliverable__bar-title">{resolvedTitle}</span>
+          <span className="hi0-browser-niri-col__spacer" />
+          {deliverable.synthesizing || deliverable.streaming ? (
+            <span className="hi0-spatial-deliverable__live-pill" data-streaming="true">
+              <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
+              <span className="tabular-nums">
+                {isSynthesizingUnfinished
+                  ? `${t('managed.deliverable.synthesizing')}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
+                  : t('managed.iui.streaming')}
+              </span>
+            </span>
+          ) : null}
+          {copiedFeedback || pinnedFeedback ? (
+            <span className="hi0-spatial-deliverable__status-toast" role="status" aria-live="polite">
+              <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+              <span>
+                {copiedFeedback ? t('managed.deliverable.copied') : t('managed.iui.pinned')}
+              </span>
+            </span>
+          ) : null}
+          {hasExportableContent ? (
+            <div className="hi0-spatial-deliverable__menu-wrap">
+              <button
+                ref={menuTriggerRef}
+                id={menuTriggerId}
+                type="button"
+                className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-controls={menuOpen ? menuId : undefined}
+                aria-label={t('managed.deliverable.moreActions')}
+                title={t('managed.deliverable.moreActions')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  setMenuOpen((prev) => !prev);
+                }}
+              >
+                <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
+              </button>
+              {menuOpen ? (
+                <div
+                  ref={menuPanelRef}
+                  id={menuId}
+                  role="menu"
+                  aria-labelledby={menuTriggerId}
+                  className="hi0-spatial-deliverable__menu"
+                  onKeyDown={handleMenuKeyDown}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="hi0-spatial-deliverable__menu-item"
+                    onClick={(ev) => void handleCopyToMacClipboard(ev)}
+                  >
+                    <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                      {copiedFeedback ? <Check size={13} strokeWidth={2.1} /> : <Copy size={13} strokeWidth={1.9} />}
+                    </span>
+                    <span>
+                      {copiedFeedback
+                        ? t('managed.deliverable.copied')
+                        : t('managed.deliverable.copyContent')}
+                    </span>
+                  </button>
+                  {deliverable.document ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="hi0-spatial-deliverable__menu-item"
+                      onClick={handlePinToDesktop}
+                    >
+                      <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                        {pinnedFeedback ? <Check size={13} strokeWidth={2.1} /> : <Pin size={13} strokeWidth={1.9} />}
+                      </span>
+                      <span>
+                        {pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
+                      </span>
+                    </button>
+                  ) : null}
+                  {hasReadyContent && !deliverable.savedOutputPath ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="hi0-spatial-deliverable__menu-item"
+                      disabled={saving}
+                      onClick={(ev) => void handleSaveToOutputs(ev)}
+                    >
+                      <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                        <FolderDown size={13} strokeWidth={1.9} />
+                      </span>
+                      <span>{t('managed.voice.saveToOutputs')}</span>
+                    </button>
+                  ) : null}
+                  <hr className="hi0-spatial-deliverable__menu-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="hi0-spatial-deliverable__menu-item"
+                    disabled={saving}
+                    onClick={(ev) => void handleRevealInFinder(ev)}
+                  >
+                    <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+                      <FolderOpen size={13} strokeWidth={1.9} />
+                    </span>
+                    <span>{t('managed.deliverable.revealInFinder')}</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {onToggleWide ? (
+            <button
+              type="button"
+              className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+              aria-label={t('managed.deliverable.focusCard')}
+              title={t('managed.deliverable.focusCard')}
+              aria-pressed={stripExpandedWide}
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onToggleWide();
+              }}
+            >
+              <Maximize2 size={13} strokeWidth={2} aria-hidden="true" />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="hi0-browser-niri-col__close"
+            aria-label={
+              isSynthesizingUnfinished
+                ? t('managed.deliverable.cancelSynthesis')
+                : t('managed.deliverable.closeCard')
+            }
+            title={
+              isSynthesizingUnfinished
+                ? t('managed.deliverable.cancelSynthesis')
+                : t('managed.deliverable.stashToOutputs')
+            }
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={handleStashToOutputs}
           >
-            {headerContent}
-          </header>
-        </div>
+            <X size={13} strokeWidth={2} />
+          </button>
+        </header>
       ) : (
-        <header className="hi0-spatial-deliverable__focused-bar">{headerContent}</header>
+        /* Windowless editorial tile: whisper-quiet floating top-right expand & close actions (Thinking Machines style) */
+        <div
+          className="hi0-spatial-deliverable__tile-corner"
+          style={{
+            transform: `scale(${(1 / counterScale).toFixed(4)})`,
+          }}
+        >
+          {deliverable.streaming && !isSynthesizingUnfinished ? (
+            <span className="hi0-spatial-deliverable__tile-live-tag tabular-nums">
+              <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
+              <span>{t('managed.iui.streaming')}</span>
+            </span>
+          ) : null}
+          {!isSynthesizingUnfinished ? (
+            <button
+              type="button"
+              className="hi0-spatial-deliverable__corner-btn"
+              aria-label={t('managed.deliverable.focusCard')}
+              title={t('managed.deliverable.focusCard')}
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onToggleFocus();
+              }}
+            >
+              <Maximize2 size={13} strokeWidth={2} aria-hidden="true" />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="hi0-spatial-deliverable__corner-btn"
+            aria-label={
+              isSynthesizingUnfinished
+                ? t('managed.deliverable.cancelSynthesis')
+                : t('managed.deliverable.closeCard')
+            }
+            title={
+              isSynthesizingUnfinished
+                ? t('managed.deliverable.cancelSynthesis')
+                : t('managed.deliverable.stashToOutputs')
+            }
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={handleStashToOutputs}
+          >
+            <X size={13.5} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </div>
       )}
 
-      <div
-        className="hi0-spatial-deliverable__body"
-        style={
-          isTile && placement
-            ? {
-                width: `${placement.bodyWidth}px`,
-                height: `${placement.bodyHeight}px`,
-              }
-            : undefined
-        }
-      >
+      <div className="hi0-spatial-deliverable__body">
         {saveError ? (
           <div className="hi0-spatial-deliverable__error" role="alert">
             {saveError}
           </div>
         ) : null}
 
-        {isHtmlApp && (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
-          <div className="hi0-spatial-deliverable__app-stage">
-            <iframe
-              ref={appFrameRef}
-              className={`hi0-spatial-deliverable__app-frame${isTile ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
-              title={resolvedTitle}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              {...(resolvedIsolatedPreviewUrl
-                ? { src: resolvedIsolatedPreviewUrl }
-                : { srcDoc: deliverable.html })}
+        {isImageCard && resolvedImageSrc ? (
+          <div className="hi0-spatial-deliverable__image-stage">
+            <img
+              className="hi0-spatial-deliverable__image"
+              src={resolvedImageSrc}
+              alt={resolvedTitle}
+              onLoad={(ev) => {
+                const img = ev.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  updateSpatialDeliverableIntrinsicSize(
+                    deliverable.outputId,
+                    img.naturalWidth,
+                    img.naturalHeight,
+                  );
+                }
+              }}
             />
-            {isTile ? (
+            {isTile && !isDirectInteractiveInStrip ? (
               <button
                 type="button"
-                className="hi0-spatial-deliverable__tile-focus-cover"
+                className="hi0-wayland-spatial-card__activate"
                 aria-label={t('managed.deliverable.focusCard')}
-                title={t('managed.deliverable.focusCard')}
                 onPointerDown={(ev) => ev.stopPropagation()}
                 onClick={(ev) => {
                   ev.stopPropagation();
@@ -709,75 +1192,171 @@ export function SpatialDeliverableCard({
               />
             ) : null}
           </div>
-        ) : (
-          <div className="hi0-spatial-deliverable__scroll">
-            {deliverable.document ? (
-              <IntelligentUiRenderer
-                document={deliverable.document}
-                scopeKey={deliverable.scopeKey}
-                surface="canvas"
-                streaming={deliverable.streaming}
-                hidePinAction
-                hideDocumentHeader
-                onAction={{
-                  onHoverUrl: handleHoverUrl,
-                  onOpenUrl: handleOpenUrl,
-                }}
-              />
-            ) : (
-              <div className="hi0-spatial-deliverable__skeleton" aria-busy="true">
-                <div className="hi0-spatial-deliverable__skeleton-status">
-                  <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
-                  <span className="tabular-nums">
-                    {t('managed.deliverable.synthesizingHint', {
-                      seconds: synthElapsedSec,
-                    })}
+        ) : isHtmlApp && (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
+          <div className="hi0-spatial-deliverable__app-stage">
+            <iframe
+              ref={appFrameRef}
+              className={`hi0-spatial-deliverable__app-frame${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
+              title={resolvedTitle}
+              sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
+              {...(resolvedIsolatedPreviewUrl
+                ? { src: resolvedIsolatedPreviewUrl }
+                : { srcDoc: deliverable.html })}
+            />
+            {isTile && !isDirectInteractiveInStrip ? (
+              isStripWindowedTile ? (
+                <button
+                  type="button"
+                  className="hi0-wayland-spatial-card__activate"
+                  aria-label={t('managed.deliverable.focusCard')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onToggleFocus();
+                  }}
+                />
+              ) : (
+                <>
+                  <span
+                    className="hi0-spatial-deliverable__tile-app-pill"
+                    style={{ transform: `scale(${(1 / counterScale).toFixed(4)})` }}
+                    aria-hidden="true"
+                  >
+                    {resolvedTitle}
                   </span>
-                </div>
-                <div className="hi0-spatial-deliverable__skeleton-grid">
-                  <div className="hi0-spatial-deliverable__skeleton-card" />
-                  <div className="hi0-spatial-deliverable__skeleton-card" />
-                  <div className="hi0-spatial-deliverable__skeleton-card" />
-                </div>
-                <div className="hi0-spatial-deliverable__skeleton-panel" />
-                <div className="hi0-spatial-deliverable__skeleton-rows">
-                  <span className="hi0-spatial-deliverable__skeleton-line hi0-spatial-deliverable__skeleton-line--wide" />
-                  <span className="hi0-spatial-deliverable__skeleton-line" />
-                  <span className="hi0-spatial-deliverable__skeleton-line hi0-spatial-deliverable__skeleton-line--mid" />
-                </div>
+                  <button
+                    type="button"
+                    className="hi0-spatial-deliverable__tile-focus-cover"
+                    aria-label={t('managed.deliverable.focusCard')}
+                    onPointerDown={(ev) => ev.stopPropagation()}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onToggleFocus();
+                    }}
+                  >
+                    <span
+                      className="hi0-spatial-deliverable__tile-cta"
+                      style={{ transform: `scale(${(1 / counterScale).toFixed(4)})` }}
+                      aria-hidden="true"
+                    >
+                      <Maximize2 size={13} strokeWidth={2} />
+                      <span>{t('managed.deliverable.openToRead')}</span>
+                    </span>
+                  </button>
+                </>
+              )
+            ) : null}
+          </div>
+        ) : (
+          <div
+            className={`hi0-spatial-deliverable__doc-stage${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__doc-stage--tile' : ''}`}
+          >
+            <div className="hi0-spatial-deliverable__scroll">
+              <div className="hi0-spatial-deliverable__sheet">
+                {deliverable.document ? (
+                  <>
+                    <div className="hi0-spatial-deliverable__doc-head">
+                      {deliverable.document.badge ? (
+                        <div
+                          className="hi0-spatial-deliverable__doc-kicker"
+                          data-tone={mapDocBadgeTone(deliverable.document.badgeTone)}
+                        >
+                          {deliverable.document.badge}
+                        </div>
+                      ) : null}
+                      <div className="hi0-spatial-deliverable__doc-title-row">
+                        <h2 className="hi0-spatial-deliverable__doc-title">{resolvedTitle}</h2>
+                        {isTile && visibleSources.length > 0 ? (
+                          <span className="hi0-spatial-deliverable__source-count tabular-nums">
+                            <Globe size={11} strokeWidth={1.9} aria-hidden="true" />
+                            <span>
+                              {t('managed.deliverable.sourcesCount', {
+                                count: visibleSources.length,
+                              })}
+                            </span>
+                          </span>
+                        ) : null}
+                      </div>
+                      {deliverable.document.subtitle ? (
+                        <p className="hi0-spatial-deliverable__doc-subtitle">
+                          {deliverable.document.subtitle}
+                        </p>
+                      ) : null}
+                      {!isTile || isDirectInteractiveInStrip ? sourceProvenanceStrip : null}
+                    </div>
+
+                    <IntelligentUiRenderer
+                      document={deliverable.document}
+                      scopeKey={deliverable.scopeKey}
+                      surface="canvas"
+                      streaming={deliverable.streaming}
+                      hidePinAction
+                      hideDocumentHeader
+                      hideVoicePromptButtons
+                      onAction={{
+                        onHoverUrl: handleHoverUrl,
+                        onOpenUrl: handleOpenUrl,
+                      }}
+                    />
+                  </>
+                ) : (
+                  <div className="hi0-spatial-deliverable__building" aria-busy="true">
+                    <div className="hi0-spatial-deliverable__building-title">{resolvedTitle}</div>
+                    <div className="hi0-spatial-deliverable__building-center">
+                      <div className="hi0-spatial-deliverable__building-status tabular-nums">
+                        {t('managed.deliverable.startingTimer', { time: elapsedLabel })}
+                      </div>
+                      <div className="hi0-spatial-deliverable__building-track" aria-hidden="true">
+                        <span className="hi0-spatial-deliverable__building-bar" />
+                      </div>
+                      <p className="hi0-spatial-deliverable__building-hint">
+                        {t('managed.deliverable.keepTalkingHint')}
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
+
+            {isTile && !isDirectInteractiveInStrip ? (
+              isStripWindowedTile ? (
+                <button
+                  type="button"
+                  className="hi0-wayland-spatial-card__activate"
+                  aria-label={t('managed.deliverable.focusCard')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onToggleFocus();
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="hi0-spatial-deliverable__tile-focus-cover"
+                  aria-label={t('managed.deliverable.focusCard')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onToggleFocus();
+                  }}
+                >
+                  {!isSynthesizingUnfinished ? (
+                    <span
+                      className="hi0-spatial-deliverable__tile-cta"
+                      style={{ transform: `scale(${(1 / counterScale).toFixed(4)})` }}
+                      aria-hidden="true"
+                    >
+                      <Maximize2 size={13} strokeWidth={2} />
+                      <span>{t('managed.deliverable.openToRead')}</span>
+                    </span>
+                  ) : null}
+                </button>
+              )
+            ) : null}
           </div>
         )}
-
-        {visibleSources.length > 0 ? (
-          <footer
-            className="hi0-spatial-deliverable__sources"
-            role="group"
-            aria-label={t('managed.voice.stagePagesAria')}
-          >
-            {visibleSources.map((src, idx) => (
-              <button
-                key={src.url}
-                type="button"
-                className="hi0-spatial-deliverable__source-pill"
-                title={src.label !== src.domain ? `${src.label} (${src.domain})` : src.url}
-                onPointerEnter={() => handleHoverUrl(src.url)}
-                onPointerLeave={() => handleHoverUrl(null)}
-                onFocus={() => handleHoverUrl(src.url)}
-                onBlur={() => handleHoverUrl(null)}
-                onClick={() => handleOpenUrl(src.url)}
-              >
-                <span className="hi0-spatial-deliverable__source-idx tabular-nums" aria-hidden="true">
-                  {idx + 1}
-                </span>
-                <Globe size={12} strokeWidth={1.85} aria-hidden="true" />
-                <span className="hi0-spatial-deliverable__source-host">{src.domain}</span>
-                <ArrowUpRight size={11.5} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-            ))}
-          </footer>
-        ) : null}
       </div>
     </article>
   );

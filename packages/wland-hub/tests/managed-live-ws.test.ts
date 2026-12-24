@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -16,6 +16,7 @@ import {
 } from '../src/managed-live-reflex.js';
 import {
   attachManagedLiveWebSocketUpgrade,
+  createManagedLiveWebSocketController,
   isAllowedLiveWebSocketOrigin,
 } from '../src/managed-live-ws.js';
 import { createHubServer } from '../src/server.js';
@@ -2265,7 +2266,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     clientWs.close();
   });
 
-  it('cleanly aborts in-flight synthesize_intelligent_ui #1 on rapid consecutive voice synthesis #2 without flashing a fallback card', async () => {
+  it('runs distinct synthesize_intelligent_ui #1 and #2 in parallel and cleanly aborts only #1 on targeted ui.cancel without flashing a fallback card', async () => {
     const baseDir = makeTempDir('hub-synth-cancel');
     const workspaceDir = makeTempDir('ws-synth-cancel');
 
@@ -2331,8 +2332,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                 ],
               })}\n\n`,
             );
-            req.on('close', () => {
-              firstReqClosedByAbort = true;
+            res.on('close', () => {
+              if (!res.writableEnded) {
+                firstReqClosedByAbort = true;
+              }
             });
             return;
           }
@@ -2479,7 +2482,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       3_000,
       'Synthesis #2 final live.output frame',
     );
-    await waitForCondition(() => firstReqClosedByAbort, 1_500, 'Synthesis #1 upstream SSE aborted');
+    // Distinct parallel Synthesis #2 must NOT have aborted Synthesis #1!
+    assert.equal(
+      firstReqClosedByAbort,
+      false,
+      'Distinct parallel synthesis #2 must run alongside synthesis #1 without aborting #1',
+    );
+
+    // Now send targeted ui.cancel for ONLY Synthesis #1
+    clientWs.send(JSON.stringify({ type: 'ui.cancel', outputId: firstOutputId }));
+    await waitForCondition(() => firstReqClosedByAbort, 1_500, 'Targeted ui.cancel aborts Synthesis #1');
 
     const firstFinalFrames = browserMsgs.filter(
       (m) => m.type === 'live.output' && m.outputId === firstOutputId && m.final === true,
@@ -2487,7 +2499,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(
       firstFinalFrames.length,
       0,
-      'Aborted Synthesis #1 must never emit a fallback card or final frame after Synthesis #2 begins',
+      'Cancelled Synthesis #1 must never emit a fallback card or final frame',
     );
 
     const finalSecond = browserMsgs.find(
@@ -3008,9 +3020,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     // Default initial voice is Aoede on gemini-live-1; after `configure_system`, upstream hot-swapped to Puck!
     assert.equal(upstreamCreates[0]?.model, 'gemini-live-1');
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Puck' }],
     });
 
@@ -3025,7 +3039,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       '/ws/control system broadcasts delivered',
     );
 
-    // Persisted in GET /api/system/preferences (and deduplicated: 28 -> 34 once, NOT double-incremented to 40!)
+    // Persisted in GET /api/system/preferences (and deduplicated: 24 -> 28 once, NOT double-incremented to 32!)
     const prefsRes = await fetch(`http://127.0.0.1:${hub.port}/api/system/preferences`, {
       headers: { Authorization: `Bearer ${hub.sessionToken}` },
     });
@@ -3038,7 +3052,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(prefsBody.preferences.theme, 'dark');
     const persistedLv = normalizePersistedLiveVoicePreferences(prefsBody.preferences.liveVoice);
     assert.equal(persistedLv.voice, 'Puck');
-    assert.equal(persistedLv.subtitles.fontSizePx, 34);
+    assert.equal(persistedLv.subtitles.fontSizePx, 28);
 
     // Interrupted assistant utterance was persisted into SQLite session history!
     const readyEv = liveEvents.find((e) => e.type === 'live.ready')!;
@@ -3193,9 +3207,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'blind same-voice tool call auto-rotated Aoede -> Charon and prompted new voice',
     );
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Charon' }],
     });
     assert.match(String(upstreamCreates[1]?.system_instruction), /current_voice: Charon/);
@@ -3226,6 +3242,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'PUT /api/system/preferences hot-swapped active Live Voice to Fenrir',
     );
     assert.deepEqual(upstreamCreates[2]?.generation_config, {
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Fenrir' }],
     });
 
@@ -3239,6 +3256,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'WS voice.switch hot-swapped active Live Voice to Kore',
     );
     assert.deepEqual(upstreamCreates[3]?.generation_config, {
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Kore' }],
     });
   });
@@ -3335,7 +3353,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       const res = await fetch(`http://127.0.0.1:${sidecarPort}/v1beta/interactions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ goal: opts.goal, kind: opts.kind, theme: opts.theme }),
+        body: JSON.stringify({
+          goal: opts.goal,
+          kind: opts.kind,
+          theme: opts.theme,
+          ...(opts.previousContent ? { previousContent: opts.previousContent } : {}),
+        }),
         signal: opts.signal,
       });
       await res.text();
@@ -3464,6 +3487,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const renderedHtml = String(finalFrame.html ?? '');
     assert.match(renderedHtml, /Content-Security-Policy/);
     assert.match(renderedHtml, /connect-src 'none'/);
+    assert.match(renderedHtml, /<style data-hi0-tokens>/, 'Sandboxed HTML app must receive pre-injected Hi0 editorial CSS tokens');
+    assert.match(renderedHtml, /--hi0-font-display:/);
     assert.doesNotMatch(renderedHtml, /evil\.invalid/);
     assert.match(renderedHtml, /id="chess-board"/);
 
@@ -3536,7 +3561,399 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(stageStatusResult.openWindows?.[0]?.appId, 'hi0-interactive-app');
     assert.equal(stageStatusResult.openWindows?.[0]?.active, true);
     assert.match(String(stageStatusResult.openWindows?.[0]?.title ?? ''), /e2-e4/);
+    assert.match(
+      String(stageStatusResult.openWindows?.[0]?.title ?? ''),
+      new RegExp(`\\[id=${String(finalFrame.outputId)}\\]`),
+      'Stage openWindows must expose canvas card outputId so voice model can refine it in place',
+    );
 
+    // 4. A2UI-style in-place card refinement via `targetOutputId`: reuses same outputId and passes previous HTML
+    const refineTargetId = String(finalFrame.outputId);
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_refine_chess_app',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: '给棋盘加上悔棋按钮和棋谱记录',
+          targetOutputId: refineTargetId,
+          title: '国际象棋对弈',
+        },
+      }),
+    );
+    await waitForCondition(
+      () =>
+        browserMsgs.filter(
+          (m) => m.type === 'live.output' && m.outputId === refineTargetId && m.final === true,
+        ).length >= 2,
+      3_000,
+      'in-place targetOutputId refinement completion on same outputId',
+    );
+    const refineAck = JSON.parse(
+      String(
+        upstreamWsMessages.find(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_refine_chess_app',
+        )!.result,
+      ),
+    ) as { outputId?: string; inPlaceUpdate?: boolean };
+    assert.equal(refineAck.outputId, refineTargetId);
+    assert.equal(refineAck.inPlaceUpdate, true);
+    assert.equal(capturedSidecarBodies.length, 2);
+    assert.match(
+      capturedSidecarBodies[1] ?? '',
+      /"previousContent":"[\s\S]*chess-board/,
+      'In-place refinement must pass previous card content into Engine 2',
+    );
+
+    clientWs.close();
+  });
+
+  it('negotiates Google Live Interactions native WebRTC (:webrtc SDP + DataChannel tools/transcripts + voice renegotiation) and falls back cleanly to WebSocket on webrtc.fallback', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-webrtc-'));
+    const workspaceDir = join(baseDir, 'workspace');
+    mkdirSync(workspaceDir, { recursive: true });
+    closers.push(async () => rmSync(baseDir, { recursive: true, force: true }));
+
+    let createInteractionSeq = 0;
+    const restCalls: Array<{ path: string; body: Record<string, unknown>; apiKey: string | null }> = [];
+    const upstreamWsServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        } catch {
+          parsed = {};
+        }
+        const path = req.url ?? '';
+        restCalls.push({
+          path,
+          body: parsed,
+          apiKey: typeof req.headers['x-goog-api-key'] === 'string' ? req.headers['x-goog-api-key'] : null,
+        });
+
+        if (req.method === 'POST' && path === '/v1beta/interactions') {
+          createInteractionSeq += 1;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: `int_live_webrtc_${createInteractionSeq}`,
+              status: 'idle',
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && /^\/v1beta\/interactions\/[^/]+:webrtc$/.test(path)) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\ns=google-gemini-live\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'not found' } }));
+      });
+    });
+
+    const fallbackWss = new WebSocketServer({ server: upstreamWsServer });
+    fallbackWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: 'int_ws_fallback_1',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => upstreamWsServer.listen(0, '127.0.0.1', resolve));
+    closers.push(
+      async () =>
+        new Promise<void>((resolve) => {
+          fallbackWss.close(() => upstreamWsServer.close(() => resolve()));
+        }),
+    );
+    const upstreamPort = (upstreamWsServer.address() as AddressInfo).port;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+      vm: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyWebRtcPrimaryTestKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // 1. Native WebRTC path (?transport=webrtc)
+    const webrtcMsgs: Record<string, unknown>[] = [];
+    const webrtcWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (webrtcWs.readyState === WebSocket.OPEN) webrtcWs.close();
+    });
+    webrtcWs.on('message', (d) => {
+      webrtcMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await new Promise<void>((resolve) => webrtcWs.once('open', () => resolve()));
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=browser-offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+
+    await waitForCondition(
+      () => webrtcMsgs.some((m) => m.type === 'webrtc.answer'),
+      2_500,
+      'webrtc.answer from Hub',
+    );
+    const answerMsg = webrtcMsgs.find((m) => m.type === 'webrtc.answer')!;
+    assert.equal(answerMsg.interactionId, 'int_live_webrtc_1');
+    assert.match(String(answerMsg.answerSdp ?? ''), /google-gemini-live/);
+    assert.equal(restCalls[0]?.path, '/v1beta/interactions');
+    assert.equal(restCalls[0]?.body.store, false);
+    assert.equal(restCalls[0]?.body.model, 'gemini-live-1');
+    assert.equal(restCalls[0]?.apiKey, 'AIzaSyWebRtcPrimaryTestKey_01');
+    assert.equal(restCalls[1]?.path, '/v1beta/interactions/int_live_webrtc_1:webrtc');
+    assert.match(String(restCalls[1]?.body.offer_sdp ?? ''), /browser-offer/);
+
+    // Browser notifies DataChannel open -> Hub emits live.ready with transport='webrtc'
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        interactionId: 'int_live_webrtc_1',
+      }),
+    );
+    await waitForCondition(
+      () => webrtcMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'live.ready on webrtc',
+    );
+    const readyMsg = webrtcMsgs.find((m) => m.type === 'live.ready')!;
+    assert.equal(readyMsg.transport, 'webrtc');
+    assert.equal(readyMsg.model, 'gemini-live-1');
+
+    // DataChannel transcript + function_call -> Hub executes local tool & relays function_result via webrtc.dc_send
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: {
+          event_type: 'output.transcript.start',
+          transcript_id: 'tr_u1',
+          source: 'user',
+        },
+      }),
+    );
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: {
+          event_type: 'output.transcript.delta',
+          transcript_id: 'tr_u1',
+          source: 'user',
+          text: '现在几点了？',
+        },
+      }),
+    );
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: {
+          event_type: 'output.transcript.stop',
+          transcript_id: 'tr_u1',
+        },
+      }),
+    );
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: {
+          event_type: 'function_call',
+          call_id: 'fc_webrtc_time',
+          name: 'get_current_time',
+          arguments: {},
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        webrtcMsgs.some(
+          (m) =>
+            m.type === 'webrtc.dc_send' &&
+            (m.payload as Record<string, unknown> | undefined)?.event_type === 'function_result' &&
+            (m.payload as Record<string, unknown> | undefined)?.call_id === 'fc_webrtc_time',
+        ),
+      2_000,
+      'function_result relayed via webrtc.dc_send',
+    );
+    assert.ok(
+      webrtcMsgs.some(
+        (m) => m.type === 'transcript.input' && m.text === '现在几点了？' && m.final === true,
+      ),
+    );
+
+    // Mid-call voice.switch over WebRTC prepares new interaction and emits webrtc.renegotiate
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'voice.switch',
+        voice: 'Puck',
+        announce: true,
+      }),
+    );
+    await waitForCondition(
+      () => webrtcMsgs.some((m) => m.type === 'webrtc.renegotiate'),
+      2_000,
+      'webrtc.renegotiate on voice.switch',
+    );
+    const renegotiateMsg = webrtcMsgs.find((m) => m.type === 'webrtc.renegotiate')!;
+    assert.equal(renegotiateMsg.interactionId, 'int_live_webrtc_2');
+    assert.equal(renegotiateMsg.voice, 'Puck');
+    assert.ok(typeof renegotiateMsg.announcePrompt === 'string' && renegotiateMsg.announcePrompt.length > 0);
+    webrtcWs.close();
+
+    // 2. Seamless WebSocket fallback on same WS when browser reports webrtc.fallback
+    const fbMsgs: Record<string, unknown>[] = [];
+    const fbWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (fbWs.readyState === WebSocket.OPEN) fbWs.close();
+    });
+    fbWs.on('message', (d) => {
+      fbMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => fbWs.once('open', () => resolve()));
+    fbWs.send(JSON.stringify({ type: 'webrtc.fallback', reason: 'ice_timeout' }));
+
+    await waitForCondition(
+      () => fbMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready after webrtc.fallback',
+    );
+    const fbReady = fbMsgs.find((m) => m.type === 'live.ready')!;
+    assert.equal(fbReady.transport, 'websocket');
+    fbWs.close();
+  });
+
+  it('never streams pitch-black Wayland frames to Gemini Live when zero visible windows and no Host Browser are open', async () => {
+    const tmpDir = makeTempDir('idle-black');
+
+    const upstreamMessages: Array<Record<string, unknown>> = [];
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMessages.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_idle_0' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyIdleBlackGuardTest00000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let shadowScreenshotCalls = 0;
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      stageVisionIntervalMs: 250,
+      getShadow: () =>
+        ({
+          screenshotEncoded: async () => {
+            shadowScreenshotCalls += 1;
+            return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), mimeType: 'image/jpeg', width: 640, height: 400 };
+          },
+          windows: () => [],
+        }) as never,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      clientWs.on('message', (raw) => {
+        const m = JSON.parse(String(raw)) as { type?: string; error?: string };
+        if (m.type === 'live.ready') resolveReady();
+        if (m.type === 'live.error') rejectReady(new Error(m.error));
+      });
+      clientWs.once('error', rejectReady);
+    });
+
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(shadowScreenshotCalls, 0, 'idle Wayland canvas must never be screenshotted');
+    assert.equal(
+      upstreamMessages.filter((m) => m.event_type === 'input.video.append').length,
+      0,
+      'idle desktop must send zero pitch-black video frames to Gemini Live',
+    );
     clientWs.close();
   });
 });

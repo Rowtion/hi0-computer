@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
   createFxAgent,
@@ -12,6 +13,12 @@ import {
 import { isUnsupportedModelCapabilityCode } from './adaptive-effort.js';
 import { createAnthropicMessagesFetch } from './anthropic-messages-fetch.js';
 import type { ManagedActiveTurnTelemetry } from './fx-driver.js';
+import {
+  GOOGLE_ROUTED_FAST_MODEL,
+  GOOGLE_ROUTED_FRONTIER_MODEL,
+  isGoogleIntelligentRoutingEnabled,
+  resolveEffectiveGoogleFallbackModel,
+} from './gemini-decision-router.js';
 import {
   createGoogleInteractionsFetch,
   GoogleToolImageRegistry,
@@ -428,6 +435,11 @@ export class ManagedDuplexSidecar {
   private readonly createAgentFn: (options: FxNodeAgentOptions) => FxAgent;
   private readonly sidecarDurability = memory();
   private readonly googleToolImages = new GoogleToolImageRegistry();
+  private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
+  private readonly activeGoogleWireModels = new Map<
+    string,
+    { model: string; startedAt: number }
+  >();
   private readonly unsupportedLowEffort = new Set<string>();
   private readonly activeQueries = new Map<string, AbortController>();
 
@@ -554,15 +566,32 @@ export class ManagedDuplexSidecar {
       if (!apiKey) {
         throw new Error('Google Gemini API key is not configured.');
       }
-      const libfxModel = resolveLibfxGoogleModelId(model);
+      const effectiveDefaultModel = resolveEffectiveGoogleFallbackModel(
+        model,
+        GOOGLE_ROUTED_FAST_MODEL,
+      );
+      const libfxModel = resolveLibfxGoogleModelId(effectiveDefaultModel);
       const googleFetch = createGoogleInteractionsFetch({
         registry: this.googleToolImages,
         upstreamFetch,
-        resolveRequestedModel: () =>
-          (this.latestConfig?.providerId === 'gemini'
-            ? this.latestConfig.model
-            : config.model
-          )?.trim() || model,
+        resolveRequestedModel: () => {
+          const fromCtx = this.googleWireModelStorage.getStore();
+          if (fromCtx) return fromCtx;
+          if (this.activeGoogleWireModels.size > 0) {
+            let latest = '';
+            let latestTs = -1;
+            for (const item of this.activeGoogleWireModels.values()) {
+              if (item.startedAt >= latestTs) {
+                latestTs = item.startedAt;
+                latest = item.model;
+              }
+            }
+            if (latest) return latest;
+          }
+          const rawCfg =
+            this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : config.model;
+          return resolveEffectiveGoogleFallbackModel(rawCfg, effectiveDefaultModel);
+        },
       });
       return {
         signature: 'sidecar::google::native',
@@ -720,10 +749,14 @@ export class ManagedDuplexSidecar {
 
       const config = await this.options.resolveProviderConfig(input.sessionId);
       const preset = getManagedProviderPreset(config.providerId);
-      const activeModel = config.model.trim() || preset.defaultModel;
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
       const isNativeGoogle =
         config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+      const activeModel = isNativeGoogle
+        ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
+          ? GOOGLE_ROUTED_FAST_MODEL
+          : resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+        : config.model.trim() || preset.defaultModel;
       const effectiveProtocol = config.protocol ?? preset.protocol;
       const modelCaps = inferModelCapabilities(activeModel, config.providerId, effectiveProtocol);
       const supportsVision = modelCaps.vision !== false;
@@ -761,30 +794,38 @@ export class ManagedDuplexSidecar {
           : { id: baseModelId };
 
         try {
-          const fxSession = sidecarAgent.session(ephemeralSessionId, {
-            model: modelOpts,
-            instructions: SIDECAR_SYSTEM_INSTRUCTIONS,
-            context: { hi0SessionId: input.sessionId, sidecarQueryId: queryId },
-          });
-          const promptPayload = buildSidecarPromptInput(snapshotBlock, question, candidateImages);
-          const turn = fxSession.prompt(promptPayload, {
-            messageId: `smsg_${randomUUID().replace(/-/g, '')}`,
-            signal: abortController.signal,
-          });
-
-          for await (const ev of turn) {
-            if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
-              emittedDelta = true;
-              answer += ev.delta;
-              await this.emit(input.sessionId, {
-                type: 'sidecar.delta',
-                queryId,
-                delta: ev.delta,
-              });
-            }
+          if (isNativeGoogle) {
+            this.activeGoogleWireModels.set(queryId, {
+              model: activeModel,
+              startedAt: Date.now(),
+            });
           }
+          const result = await this.googleWireModelStorage.run(activeModel, async () => {
+            const fxSession = sidecarAgent.session(ephemeralSessionId, {
+              model: modelOpts,
+              instructions: SIDECAR_SYSTEM_INSTRUCTIONS,
+              context: { hi0SessionId: input.sessionId, sidecarQueryId: queryId },
+            });
+            const promptPayload = buildSidecarPromptInput(snapshotBlock, question, candidateImages);
+            const turn = fxSession.prompt(promptPayload, {
+              messageId: `smsg_${randomUUID().replace(/-/g, '')}`,
+              signal: abortController.signal,
+            });
 
-          const result = await turn.result;
+            for await (const ev of turn) {
+              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+                emittedDelta = true;
+                answer += ev.delta;
+                await this.emit(input.sessionId, {
+                  type: 'sidecar.delta',
+                  queryId,
+                  delta: ev.delta,
+                });
+              }
+            }
+
+            return await turn.result;
+          });
           if (result.stopReason === 'error') {
             const errCode = result.error?.code;
             const errMsg = result.error?.message || 'Sidecar query failed.';
@@ -873,6 +914,7 @@ export class ManagedDuplexSidecar {
       }
       throw err;
     } finally {
+      this.activeGoogleWireModels.delete(queryId);
       this.activeQueries.delete(queryId);
       if (input.signal) {
         input.signal.removeEventListener('abort', onParentAbort);
@@ -911,10 +953,14 @@ export class ManagedDuplexSidecar {
         input.providerConfigOverride ??
         (await this.options.resolveProviderConfig(input.sessionId));
       const preset = getManagedProviderPreset(config.providerId);
-      const activeModel = config.model.trim() || preset.defaultModel;
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
       const isNativeGoogle =
         config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+      const activeModel = isNativeGoogle
+        ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
+          ? GOOGLE_ROUTED_FRONTIER_MODEL
+          : resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FRONTIER_MODEL)
+        : config.model.trim() || preset.defaultModel;
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
       const synthesisMode = inferIntelligentUiSynthesisMode(input);
@@ -943,25 +989,33 @@ export class ManagedDuplexSidecar {
           : { id: baseModelId };
 
         try {
-          const fxSession = sidecarAgent.session(ephemeralSessionId, {
-            model: modelOpts,
-            instructions: synthesisInstructions,
-            context: { hi0SessionId: input.sessionId, uiSynthesisId: outputId },
-          });
-          const turn = fxSession.prompt(promptPayload, {
-            messageId: `uimsg_${randomUUID().replace(/-/g, '')}`,
-            signal: abortController.signal,
-          });
-
-          for await (const ev of turn) {
-            if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
-              emittedDelta = true;
-              rawText += ev.delta;
-              await input.onDelta?.(ev.delta, rawText);
-            }
+          if (isNativeGoogle) {
+            this.activeGoogleWireModels.set(outputId, {
+              model: activeModel,
+              startedAt: Date.now(),
+            });
           }
+          const result = await this.googleWireModelStorage.run(activeModel, async () => {
+            const fxSession = sidecarAgent.session(ephemeralSessionId, {
+              model: modelOpts,
+              instructions: synthesisInstructions,
+              context: { hi0SessionId: input.sessionId, uiSynthesisId: outputId },
+            });
+            const turn = fxSession.prompt(promptPayload, {
+              messageId: `uimsg_${randomUUID().replace(/-/g, '')}`,
+              signal: abortController.signal,
+            });
 
-          const result = await turn.result;
+            for await (const ev of turn) {
+              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+                emittedDelta = true;
+                rawText += ev.delta;
+                await input.onDelta?.(ev.delta, rawText);
+              }
+            }
+
+            return await turn.result;
+          });
           if (result.stopReason === 'error') {
             const errCode = result.error?.code;
             const errMsg = result.error?.message || 'Intelligent UI synthesis failed.';
@@ -1057,6 +1111,7 @@ export class ManagedDuplexSidecar {
         model: activeModel,
       };
     } finally {
+      this.activeGoogleWireModels.delete(outputId);
       this.activeQueries.delete(outputId);
       if (input.signal) {
         input.signal.removeEventListener('abort', onParentAbort);

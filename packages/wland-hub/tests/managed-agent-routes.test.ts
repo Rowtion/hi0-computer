@@ -386,7 +386,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       modelInfos: Array<{ id: string; contextWindow?: number; reasoning?: boolean }>;
     };
     assert.equal(modelsJson.ok, true);
-    assert.deepEqual(modelsJson.models, ['claude-fable-5-2', 'claude-sonnet-5-5']);
+    assert.deepEqual(modelsJson.models, ['claude-sonnet-5-5', 'claude-fable-5-2']);
     assert.equal(modelsJson.modelInfos[0]?.contextWindow, 1_000_000);
 
     const testRes = await fetch(`${hub.url}/api/managed/providers/test`, {
@@ -415,8 +415,8 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.ok(receivedMessagesCount >= 1);
     assert.ok((testJson.config.configuredProviders.anthropic?.lastLatencyMs ?? 0) >= 1);
     assert.deepEqual(testJson.config.configuredProviders.anthropic?.models, [
-      'claude-fable-5-2',
       'claude-sonnet-5-5',
+      'claude-fable-5-2',
     ]);
 
     // 3b. CC Switch Multi-Relay Custom Profiles (`POST /api/managed/providers/profiles` + `DELETE /api/managed/providers/:id`)
@@ -827,7 +827,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     });
     closers.push(() => hub.close());
 
-    // Verify all 15 (6+5+2+2) tools are registered on ManagedAgentHost
+    // Verify all hybrid tools (6 kernel + 5 whole-computer + shared capabilities + desktop/connectors/settings) are registered on ManagedAgentHost
     assert.deepEqual(
       hub.managedAgentHost.tools.map((t) => t.name),
       [
@@ -842,10 +842,21 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         'hi0_screenshot',
         'human_takeover',
         'hi0_present',
+        'get_current_time',
+        'calculate',
+        'quick_web_search',
+        'timer_and_reminder',
+        'stage_control',
+        'clipboard',
+        'notes_and_todos',
+        'recall_history',
+        'remember_preference',
+        'synthesize_intelligent_ui',
         'orb_appearance',
         'desktop_customize',
         'connector_search_tools',
         'connector_call',
+        'hi0_system_settings',
       ],
     );
 

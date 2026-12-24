@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
   createFxAgent,
@@ -18,6 +19,14 @@ import {
   isUnsupportedModelCapabilityCode,
 } from './adaptive-effort.js';
 import { createAnthropicMessagesFetch } from './anthropic-messages-fetch.js';
+import {
+  GeminiDecisionRouter,
+  GOOGLE_ROUTED_DEEP_MODEL,
+  GOOGLE_ROUTED_FAST_MODEL,
+  isGoogleIntelligentRoutingEnabled,
+  resolveEffectiveGoogleFallbackModel,
+  type GeminiRoutingDecision,
+} from './gemini-decision-router.js';
 import {
   createGoogleInteractionsFetch,
   GoogleToolImageRegistry,
@@ -193,6 +202,8 @@ export interface ManagedFxDriverOptions {
   fetchImpl?: typeof fetch | FxFetch;
   /** Optional shared `AdaptiveEffortPolicy` instance. */
   effortPolicy?: AdaptiveEffortPolicy;
+  /** Optional shared `GeminiDecisionRouter` instance for Official Google auto-routing. */
+  decisionRouter?: GeminiDecisionRouter;
   /** Optional external event sink / sequence allocator (e.g. `SessionStore.appendEvent`). */
   emitEvent?: (
     sessionId: string,
@@ -349,6 +360,7 @@ export class ManagedFxDriver {
   private readonly baseAgentName: string;
   private readonly options: ManagedFxDriverOptions;
   private readonly effortPolicy: AdaptiveEffortPolicy;
+  private readonly decisionRouter: GeminiDecisionRouter;
   private readonly createAgentFn: (options: FxNodeAgentOptions) => FxAgent;
 
   private fxAgent: FxAgent | null = null;
@@ -363,6 +375,11 @@ export class ManagedFxDriver {
   private readonly pendingQuestions = new Map<string, PendingQuestionState>();
   private readonly activeTurnIds = new Map<string, string>();
   private readonly googleToolImages = new GoogleToolImageRegistry();
+  private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
+  private readonly activeGoogleWireModels = new Map<
+    string,
+    { model: string; startedAt: number }
+  >();
   private readonly listeners = new Set<(event: ManagedSessionEvent) => void>();
   private localSeq = 0;
 
@@ -371,7 +388,36 @@ export class ManagedFxDriver {
     this.durability = options.durability ?? memory();
     this.baseAgentName = options.agentName?.trim() || 'hi0-managed';
     this.effortPolicy = options.effortPolicy ?? new AdaptiveEffortPolicy();
+    this.decisionRouter =
+      options.decisionRouter ?? new GeminiDecisionRouter({ fetchImpl: options.fetchImpl });
     this.createAgentFn = options.createAgent ?? ((opts) => createFxAgent(opts));
+  }
+
+  getDecisionRouter(): GeminiDecisionRouter {
+    return this.decisionRouter;
+  }
+
+  private resolveActiveGoogleWireModel(fallbackModel: string): string {
+    const fromContext = this.googleWireModelStorage.getStore();
+    if (fromContext) {
+      return fromContext;
+    }
+    if (this.activeGoogleWireModels.size > 0) {
+      let latestModel = '';
+      let latestTs = -1;
+      for (const entry of this.activeGoogleWireModels.values()) {
+        if (entry.startedAt >= latestTs) {
+          latestTs = entry.startedAt;
+          latestModel = entry.model;
+        }
+      }
+      if (latestModel) {
+        return latestModel;
+      }
+    }
+    const rawConfigured =
+      this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : fallbackModel;
+    return resolveEffectiveGoogleFallbackModel(rawConfigured, GOOGLE_ROUTED_FAST_MODEL);
   }
 
   getEffortPolicy(): AdaptiveEffortPolicy {
@@ -819,15 +865,15 @@ export class ManagedFxDriver {
       if (!apiKey) {
         throw new Error('Google Gemini API key is not configured.');
       }
-      const libfxModel = resolveLibfxGoogleModelId(model);
+      const effectiveDefaultModel = resolveEffectiveGoogleFallbackModel(
+        model,
+        GOOGLE_ROUTED_FAST_MODEL,
+      );
+      const libfxModel = resolveLibfxGoogleModelId(effectiveDefaultModel);
       const googleFetch = createGoogleInteractionsFetch({
         registry: this.googleToolImages,
         upstreamFetch,
-        resolveRequestedModel: () =>
-          (this.latestConfig?.providerId === 'gemini'
-            ? this.latestConfig.model
-            : config.model
-          )?.trim() || model,
+        resolveRequestedModel: () => this.resolveActiveGoogleWireModel(effectiveDefaultModel),
       });
       return {
         signature: `google::native::${toolKey}`,
@@ -1270,15 +1316,44 @@ export class ManagedFxDriver {
     }
 
     const preset = getManagedProviderPreset(config.providerId);
-    const activeModel = config.model.trim() || preset.defaultModel;
     const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
     const isNativeGoogle =
       config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+    const useGoogleRouter = isGoogleIntelligentRoutingEnabled(config, isNativeGoogle);
+
+    let activeModel = isNativeGoogle
+      ? resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+      : config.model.trim() || preset.defaultModel;
+    let routingDecision: GeminiRoutingDecision | null = null;
+
+    if (useGoogleRouter) {
+      const sessionEffortState = this.effortPolicy.getSessionState(sessionId);
+      routingDecision = await this.decisionRouter.routeTurn({
+        sessionId,
+        apiKey: config.apiKey ?? '',
+        baseUrl: rawBaseUrl,
+        promptText: params.text,
+        imageCount: params.images?.length ?? 0,
+        background: params.background,
+        consecutiveToolErrors: sessionEffortState.consecutiveToolErrors,
+        signal: runRecord.abortController.signal,
+      });
+      activeModel = routingDecision.targetModel;
+    }
+
+    const effectiveEffortMode =
+      routingDecision &&
+      config.effortMode !== 'low' &&
+      config.effortMode !== 'medium' &&
+      config.effortMode !== 'high'
+        ? routingDecision.effort
+        : config.effortMode;
+
     let modelOptions: FxModelOptions = this.effortPolicy.resolveModelOptions({
       sessionId,
       providerId: config.providerId,
       model: activeModel,
-      effortMode: config.effortMode,
+      effortMode: effectiveEffortMode,
       promptText: params.text,
       background: params.background,
     });
@@ -1296,6 +1371,12 @@ export class ManagedFxDriver {
       model: activeModel,
       ...(modelOptions.effort ? { effort: modelOptions.effort } : {}),
       ...(modelOptions.fast !== undefined ? { fast: modelOptions.fast } : {}),
+      ...(routingDecision
+        ? {
+            routingSource: routingDecision.source,
+            routingReason: routingDecision.reason,
+          }
+        : {}),
     });
 
     const promptInput = buildPromptInput(params.text, params.images);
@@ -1420,6 +1501,12 @@ export class ManagedFxDriver {
       }
 
       try {
+        if (isNativeGoogle) {
+          this.activeGoogleWireModels.set(turnId, {
+            model: activeModel,
+            startedAt: Date.now(),
+          });
+        }
         const sessionModelOptions: FxModelOptions = isNativeGoogle
           ? {
               ...modelOptions,
@@ -1433,131 +1520,135 @@ export class ManagedFxDriver {
         });
         runRecord.fxSession = fxSession;
 
-        const fxTurn = fxSession.prompt(promptInput, {
-          messageId: currentMessageId,
-          signal: runRecord.abortController.signal,
-        });
+        const result = await this.googleWireModelStorage.run(activeModel, async () => {
+          const fxTurn = fxSession.prompt(promptInput, {
+            messageId: currentMessageId,
+            signal: runRecord.abortController.signal,
+          });
 
-        // Flush any steers that arrived during the brief async setup window.
-        for (const buffered of drainBufferedSteers()) {
-          fxSession
-            .steer(
-              buffered.text,
-              buffered.messageId ? { messageId: buffered.messageId } : undefined,
-            )
-            .then(buffered.resolve, buffered.reject);
-        }
-
-        for await (const ev of fxTurn) {
-          if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
-            emittedStreamActivity = true;
-            runRecord.liveState.lastStreamActivityAt = Date.now();
-            runRecord.liveState.hadTextSinceBoundary = true;
-            let effectiveDelta = ev.delta;
-            if (hadToolSinceLastText && effectiveDelta.length > 0) {
-              if (
-                accumulatedText.trim().length > 0 &&
-                !accumulatedText.endsWith('\n\n') &&
-                !effectiveDelta.startsWith('\n\n')
-              ) {
-                const sep =
-                  accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n') ? '\n' : '\n\n';
-                effectiveDelta = sep + effectiveDelta;
-              }
-              hadToolSinceLastText = false;
-            }
-            accumulatedText += effectiveDelta;
-            runRecord.liveState.accumulatedText = accumulatedText;
-            await this.emit(sessionId, {
-              type: 'text.delta',
-              turnId,
-              messageId: currentMessageId,
-              delta: effectiveDelta,
-              text: accumulatedText,
-            });
-          } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
-            emittedStreamActivity = true;
-            runRecord.liveState.lastStreamActivityAt = Date.now();
-            let effectiveThoughtDelta = ev.delta;
-            if (hadToolSinceLastThought && effectiveThoughtDelta.length > 0) {
-              if (
-                accumulatedThought.trim().length > 0 &&
-                !accumulatedThought.endsWith('\n\n') &&
-                !effectiveThoughtDelta.startsWith('\n\n')
-              ) {
-                const sep =
-                  accumulatedThought.endsWith('\n') || effectiveThoughtDelta.startsWith('\n')
-                    ? '\n'
-                    : '\n\n';
-                effectiveThoughtDelta = sep + effectiveThoughtDelta;
-              }
-              hadToolSinceLastThought = false;
-            }
-            accumulatedThought += effectiveThoughtDelta;
-            runRecord.liveState.accumulatedThought = accumulatedThought;
-            await this.emit(sessionId, {
-              type: 'thought.delta',
-              turnId,
-              messageId: currentMessageId,
-              delta: effectiveThoughtDelta,
-              thought: accumulatedThought,
-            });
-          } else if (ev.type === 'tool_start') {
-            emittedStreamActivity = true;
-            hadToolSinceLastText = true;
-            hadToolSinceLastThought = true;
-            const startedAtNow = Date.now();
-            runRecord.liveState.lastStreamActivityAt = startedAtNow;
-            runRecord.liveState.hadTextSinceBoundary = false;
-            toolStartTimes.set(ev.id, startedAtNow);
-            const inputPreview = ev.inputTruncated
-              ? truncatePreview(ev.inputPreview)
-              : truncatePreview(ev.input);
-            runRecord.liveState.activeTools.set(ev.id, {
-              callId: ev.id,
-              toolName: ev.name,
-              ...(inputPreview ? { inputPreview } : {}),
-              startedAt: startedAtNow,
-            });
-            await this.emit(sessionId, {
-              type: 'tool.started',
-              turnId,
-              callId: ev.id,
-              toolName: ev.name,
-              ...(inputPreview ? { inputPreview } : {}),
-            });
-          } else if (ev.type === 'tool_end') {
-            emittedStreamActivity = true;
-            const endedAtNow = Date.now();
-            runRecord.liveState.lastStreamActivityAt = endedAtNow;
-            runRecord.liveState.hadTextSinceBoundary = false;
-            runRecord.liveState.activeTools.delete(ev.id);
-            const startedAt = toolStartTimes.get(ev.id) ?? endedAtNow;
-            toolStartTimes.delete(ev.id);
-            const durationMs = Math.max(0, endedAtNow - startedAt);
-            this.effortPolicy.recordToolOutcome(sessionId, ev.isError);
-            if (ev.isError) hadToolError = true;
-            const outputPreview = truncatePreview(ev.content);
-            runRecord.liveState.completedTools.push({
-              callId: ev.id,
-              toolName: ev.name,
-              isError: ev.isError,
-              durationMs,
-              ...(outputPreview ? { outputPreview } : {}),
-            });
-            await this.emit(sessionId, {
-              type: 'tool.completed',
-              turnId,
-              callId: ev.id,
-              toolName: ev.name,
-              isError: ev.isError,
-              ...(outputPreview ? { outputPreview } : {}),
-              durationMs,
-            });
+          // Flush any steers that arrived during the brief async setup window.
+          for (const buffered of drainBufferedSteers()) {
+            fxSession
+              .steer(
+                buffered.text,
+                buffered.messageId ? { messageId: buffered.messageId } : undefined,
+              )
+              .then(buffered.resolve, buffered.reject);
           }
-        }
 
-        const result = await fxTurn.result;
+          for await (const ev of fxTurn) {
+            if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
+              emittedStreamActivity = true;
+              runRecord.liveState.lastStreamActivityAt = Date.now();
+              runRecord.liveState.hadTextSinceBoundary = true;
+              let effectiveDelta = ev.delta;
+              if (hadToolSinceLastText && effectiveDelta.length > 0) {
+                if (
+                  accumulatedText.trim().length > 0 &&
+                  !accumulatedText.endsWith('\n\n') &&
+                  !effectiveDelta.startsWith('\n\n')
+                ) {
+                  const sep =
+                    accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n')
+                      ? '\n'
+                      : '\n\n';
+                  effectiveDelta = sep + effectiveDelta;
+                }
+                hadToolSinceLastText = false;
+              }
+              accumulatedText += effectiveDelta;
+              runRecord.liveState.accumulatedText = accumulatedText;
+              await this.emit(sessionId, {
+                type: 'text.delta',
+                turnId,
+                messageId: currentMessageId,
+                delta: effectiveDelta,
+                text: accumulatedText,
+              });
+            } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
+              emittedStreamActivity = true;
+              runRecord.liveState.lastStreamActivityAt = Date.now();
+              let effectiveThoughtDelta = ev.delta;
+              if (hadToolSinceLastThought && effectiveThoughtDelta.length > 0) {
+                if (
+                  accumulatedThought.trim().length > 0 &&
+                  !accumulatedThought.endsWith('\n\n') &&
+                  !effectiveThoughtDelta.startsWith('\n\n')
+                ) {
+                  const sep =
+                    accumulatedThought.endsWith('\n') || effectiveThoughtDelta.startsWith('\n')
+                      ? '\n'
+                      : '\n\n';
+                  effectiveThoughtDelta = sep + effectiveThoughtDelta;
+                }
+                hadToolSinceLastThought = false;
+              }
+              accumulatedThought += effectiveThoughtDelta;
+              runRecord.liveState.accumulatedThought = accumulatedThought;
+              await this.emit(sessionId, {
+                type: 'thought.delta',
+                turnId,
+                messageId: currentMessageId,
+                delta: effectiveThoughtDelta,
+                thought: accumulatedThought,
+              });
+            } else if (ev.type === 'tool_start') {
+              emittedStreamActivity = true;
+              hadToolSinceLastText = true;
+              hadToolSinceLastThought = true;
+              const startedAtNow = Date.now();
+              runRecord.liveState.lastStreamActivityAt = startedAtNow;
+              runRecord.liveState.hadTextSinceBoundary = false;
+              toolStartTimes.set(ev.id, startedAtNow);
+              const inputPreview = ev.inputTruncated
+                ? truncatePreview(ev.inputPreview)
+                : truncatePreview(ev.input);
+              runRecord.liveState.activeTools.set(ev.id, {
+                callId: ev.id,
+                toolName: ev.name,
+                ...(inputPreview ? { inputPreview } : {}),
+                startedAt: startedAtNow,
+              });
+              await this.emit(sessionId, {
+                type: 'tool.started',
+                turnId,
+                callId: ev.id,
+                toolName: ev.name,
+                ...(inputPreview ? { inputPreview } : {}),
+              });
+            } else if (ev.type === 'tool_end') {
+              emittedStreamActivity = true;
+              const endedAtNow = Date.now();
+              runRecord.liveState.lastStreamActivityAt = endedAtNow;
+              runRecord.liveState.hadTextSinceBoundary = false;
+              runRecord.liveState.activeTools.delete(ev.id);
+              const startedAt = toolStartTimes.get(ev.id) ?? endedAtNow;
+              toolStartTimes.delete(ev.id);
+              const durationMs = Math.max(0, endedAtNow - startedAt);
+              this.effortPolicy.recordToolOutcome(sessionId, ev.isError);
+              if (ev.isError) hadToolError = true;
+              const outputPreview = truncatePreview(ev.content);
+              runRecord.liveState.completedTools.push({
+                callId: ev.id,
+                toolName: ev.name,
+                isError: ev.isError,
+                durationMs,
+                ...(outputPreview ? { outputPreview } : {}),
+              });
+              await this.emit(sessionId, {
+                type: 'tool.completed',
+                turnId,
+                callId: ev.id,
+                toolName: ev.name,
+                isError: ev.isError,
+                ...(outputPreview ? { outputPreview } : {}),
+                durationMs,
+              });
+            }
+          }
+
+          return await fxTurn.result;
+        });
 
         // Transparent capability downgrade retry for `LIBFX_MODEL_UNSUPPORTED_FAST` / `LIBFX_MODEL_UNSUPPORTED_EFFORT`
         if (
@@ -1579,10 +1670,50 @@ export class ManagedFxDriver {
           }
         }
 
+        // Cascading tier escalation (`gemini-helium -> gemini-4-neon -> gemini-4-carbon`) when an
+        // Official Google routed turn fails before delivering text (excluding auth/permission errors).
+        if (
+          useGoogleRouter &&
+          result.stopReason === 'error' &&
+          attempt < 2 &&
+          accumulatedText.length === 0 &&
+          !runRecord.cancelled &&
+          !runRecord.abortController.signal.aborted &&
+          !/api\s*key|unauthorized|unauthenticated|permission|401|403/i.test(
+            result.error?.message ?? '',
+          )
+        ) {
+          const escalatedModel = this.decisionRouter.tryEscalateToModel(activeModel);
+          if (escalatedModel) {
+            activeModel = escalatedModel;
+            modelOptions = this.effortPolicy.resolveModelOptions({
+              sessionId,
+              providerId: config.providerId,
+              model: activeModel,
+              effortMode: activeModel === GOOGLE_ROUTED_DEEP_MODEL ? 'high' : 'medium',
+              promptText: params.text,
+              background: params.background,
+            });
+            currentMessageId = `msg_${randomUUID().replace(/-/g, '')}`;
+            runRecord.messageId = currentMessageId;
+            continue;
+          }
+        }
+
         this.effortPolicy.recordTurnCompleted(sessionId, {
           hadToolError,
           usedEffort: modelOptions.effort,
         });
+        if (useGoogleRouter) {
+          this.decisionRouter.recordTurnOutcome(sessionId, {
+            userPrompt: params.text,
+            assistantReply: accumulatedText,
+            model: activeModel,
+            effort: modelOptions.effort,
+            toolCallsCount: runRecord.liveState.completedTools.length,
+            hadToolError: hadToolError || result.stopReason === 'error',
+          });
+        }
 
         if (result.stopReason === 'error') {
           const errMessage = result.error?.message || 'Agent turn failed.';
@@ -1706,6 +1837,7 @@ export class ManagedFxDriver {
           ...(errCode !== undefined ? { errorCode: String(errCode) } : {}),
         };
       } finally {
+        this.activeGoogleWireModels.delete(turnId);
         attemptActive = false;
         if (heartbeatTimer) {
           clearInterval(heartbeatTimer);

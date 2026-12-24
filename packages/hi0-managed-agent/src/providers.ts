@@ -23,6 +23,7 @@ import {
   inferModelCapabilities,
   parseFxCodingAgentCatalog,
 } from './model-catalog.js';
+import { isGoogleAutoModelAlias } from './gemini-decision-router.js';
 import type { ManagedOAuthCredentials } from './types.js';
 
 function definePreset(
@@ -85,11 +86,11 @@ export const MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] = [
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     defaultModel: 'gemini-4-carbon',
     suggestedModels: [
-      'gemini-4-carbon',
-      'gemini-4-neon',
+      'auto',
       'gemini-helium',
+      'gemini-4-neon',
+      'gemini-4-carbon',
       'gemini-4-hydrogen',
-      'gemini-4-argon',
       'gemini-3.8-flash',
       'gemini-3.5-flash-lite',
     ],
@@ -565,16 +566,47 @@ function mapHttpProbeError(status: number, bodyText: string): string {
 function isNonChatModelId(cleanId: string): boolean {
   const low = cleanId.toLowerCase();
   if (
-    /^(?:text-embedding|embedding|imagen|veo|aqa|tts-|whisper|dall-e|moderation|omni-moderation|babbage|davinci)/.test(
+    /^(?:text-embedding|embedding|imagen|veo|aqa|tts-|whisper|dall-e|moderation|omni-moderation|babbage|davinci|antigravity-|deep-research-|learnlm-|lyria|genie)/.test(
       low,
     )
   ) {
     return true;
   }
-  if (/(?:^|[-/:])(?:embedding|embeddings|rerank|reranker|tts|transcribe|realtime-audio)(?:$|[-/:])/.test(low)) {
+  if (
+    /(?:^|[-/:])(?:embedding|embeddings|rerank|reranker|tts|transcribe|realtime-audio|image|imagen|computer-use|robotics|nano-banana|lyria|genie|veo|aqa|bison|gecko|live|native-audio)(?:$|[-/:])/.test(
+      low,
+    )
+  ) {
     return true;
   }
   return false;
+}
+
+function scoreChatModelPriority(modelId: string, suggestedOrder?: readonly string[]): number {
+  const low = modelId.trim().toLowerCase();
+  if (suggestedOrder) {
+    const idx = suggestedOrder.findIndex((s) => s.toLowerCase() === low);
+    if (idx >= 0) {
+      return idx;
+    }
+  }
+  if (low === 'auto' || low === 'hi0-auto' || low === 'gemini-auto') return 0;
+  if (/^gemini-helium\b/.test(low)) return 10;
+  if (/^gemini-4-neon\b/.test(low)) return 11;
+  if (/^gemini-4-carbon\b/.test(low)) return 12;
+  if (/^gemini-4-/.test(low)) return 15;
+  if (/^gemini-3\.[86]/.test(low)) return 20;
+  if (/^gemini-3\./.test(low)) return 25;
+  if (/claude-(?:sonnet|opus|haiku)-5/.test(low)) return 12;
+  if (/claude-(?:sonnet|opus|haiku)-4/.test(low)) return 22;
+  if (/(?:^|\/)gpt-6/.test(low)) return 12;
+  if (/(?:^|\/)gpt-5/.test(low)) return 22;
+  if (/deepseek-v4|qwen4|glm-5|kimi-k3|grok-4/.test(low)) return 20;
+  // Deprioritize legacy / deprecated generations so they never jump above modern models
+  if (/gemini-(?:2\.5|2\.0|1\.5|1\.0)|claude-[123]\b|gpt-(?:3\.5|4-0|4-turbo)/.test(low)) {
+    return 500;
+  }
+  return 100;
 }
 
 /**
@@ -748,7 +780,14 @@ export function extractModelInfosFromPayload(
     }
   }
 
-  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const preset = PRESET_MAP.get(providerId);
+  const suggested = preset?.suggestedModels;
+  return [...byId.values()].sort((a, b) => {
+    const pa = scoreChatModelPriority(a.id, suggested);
+    const pb = scoreChatModelPriority(b.id, suggested);
+    if (pa !== pb) return pa - pb;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 function buildPresetFallbackInfos(
@@ -1251,10 +1290,24 @@ export async function probeProviderConnection(
         };
       }
 
-      const gatewayBase = ((options.baseUrl ?? '').trim() || preset.defaultBaseUrl).replace(
+      const rawGatewayBase = ((options.baseUrl ?? '').trim() || preset.defaultBaseUrl).replace(
         /\/+$/,
         '',
       );
+      const gatewayUrlCheck = validateProviderBaseUrl(rawGatewayBase);
+      if (!gatewayUrlCheck.ok) {
+        return {
+          ok: false,
+          providerId: 'gateway',
+          verifiedModel: targetModel,
+          models: discoveredInfos.map((m) => m.id),
+          modelInfos: discoveredInfos,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          stage: 'inference',
+          error: gatewayUrlCheck.error,
+        };
+      }
+      const gatewayBase = gatewayUrlCheck.url;
       const infStart = Date.now();
       const infRes = await fetchFn(`${gatewayBase}/chat/completions`, {
         method: 'POST',
@@ -1396,22 +1449,33 @@ export async function probeProviderConnection(
         discoveredInfos[0]?.id ||
         preset.defaultModel
       ).replace(/^models\//, '');
+      const isAutoAlias = isGoogleAutoModelAlias(cleanModel);
+      const mergedDiscovered = isAutoAlias
+        ? ensureTargetModelInList(cleanModel, discoveredInfos, 'gemini', protocol).modelInfos
+        : discoveredInfos;
 
       if (!verifyInference) {
         return {
           ok: true,
           providerId: 'gemini',
           verifiedModel: cleanModel,
-          models: discoveredInfos.map((m) => m.id),
-          modelInfos: discoveredInfos,
+          models: mergedDiscovered.map((m) => m.id),
+          modelInfos: mergedDiscovered,
           latencyMs: Math.max(1, Date.now() - startedAt),
           stage: 'models',
         };
       }
 
+      const probeModelId = isAutoAlias
+        ? discoveredInfos.find((m) => !isGoogleAutoModelAlias(m.id) && m.id === 'gemini-helium')
+            ?.id ||
+          discoveredInfos.find((m) => !isGoogleAutoModelAlias(m.id))?.id ||
+          'gemini-helium'
+        : cleanModel;
+
       const infStart = Date.now();
       const genRes = await fetchFn(
-        `${geminiBase}/models/${encodeURIComponent(cleanModel)}:generateContent`,
+        `${geminiBase}/models/${encodeURIComponent(probeModelId)}:generateContent`,
         {
           method: 'POST',
           headers: {

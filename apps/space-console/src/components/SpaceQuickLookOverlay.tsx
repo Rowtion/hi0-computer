@@ -24,6 +24,11 @@ import {
   parseDelimitedRows,
 } from '../native-apps/activity-helpers';
 import { ManagedMarkdown } from '../managed-agent/ManagedMarkdown';
+import {
+  classifyHi0UiDocumentSize,
+  compileStreamingHi0Ui,
+} from '../managed-agent/intelligent-ui-compiler';
+import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button } from '../ui';
 import './space-quick-look.css';
@@ -308,6 +313,7 @@ export function SpaceQuickLookOverlay({
   });
   const [docRetrySeq, setDocRetrySeq] = useState(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const normRel = filePath ? normalizeWorkspaceRel(filePath) : null;
@@ -347,6 +353,10 @@ export function SpaceQuickLookOverlay({
     };
   }, [normRel, browsableList, currentIdx]);
 
+  const activeRel = activeMeta?.rel ?? null;
+  const activeKind = activeMeta?.kind ?? null;
+  const activeMtimeMs = activeMeta?.mtimeMs ?? 0;
+
   // Reset active sheet index whenever target file changes
   useEffect(() => {
     setActiveSheetIdx(0);
@@ -355,10 +365,10 @@ export function SpaceQuickLookOverlay({
   // Request an isolated separate-origin URL from Hub's workspace-preview server for HTML files.
   // Never renders untrusted HTML on Hub's console origin; falls back cleanly to plain source/download.
   useEffect(() => {
-    if (!activeMeta || activeMeta.kind !== 'html') return;
+    if (!activeRel || activeKind !== 'html') return;
     let cancelled = false;
     setHtmlPreview({
-      path: activeMeta.rel,
+      path: activeRel,
       loading: true,
       url: null,
       fallbackText: null,
@@ -370,7 +380,7 @@ export function SpaceQuickLookOverlay({
         const res = await hubFetch('/api/space/preview-url', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: activeMeta.rel }),
+          body: JSON.stringify({ path: activeRel }),
         });
         const body = (await res.json().catch(() => null)) as {
           ok?: boolean;
@@ -380,7 +390,7 @@ export function SpaceQuickLookOverlay({
         if (cancelled) return;
         if (res.ok && body?.ok && typeof body.url === 'string' && isIsolatedPreviewOriginUrl(body.url)) {
           setHtmlPreview({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             url: body.url,
             fallbackText: null,
@@ -394,7 +404,7 @@ export function SpaceQuickLookOverlay({
 
       // Safe fallback: fetch HTML source as plain text (never render on Hub same-origin)
       try {
-        const txtRes = await hubFetch(`/api/space/text?path=${encodeURIComponent(activeMeta.rel)}`);
+        const txtRes = await hubFetch(`/api/space/text?path=${encodeURIComponent(activeRel)}`);
         const txtBody = (await txtRes.json().catch(() => null)) as {
           ok?: boolean;
           content?: string;
@@ -403,7 +413,7 @@ export function SpaceQuickLookOverlay({
         if (cancelled) return;
         if (txtRes.ok && txtBody?.ok && typeof txtBody.content === 'string') {
           setHtmlPreview({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             url: null,
             fallbackText: txtBody.content,
@@ -416,7 +426,7 @@ export function SpaceQuickLookOverlay({
       }
       if (!cancelled) {
         setHtmlPreview({
-          path: activeMeta.rel,
+          path: activeRel,
           loading: false,
           url: null,
           fallbackText: null,
@@ -429,14 +439,14 @@ export function SpaceQuickLookOverlay({
     return () => {
       cancelled = true;
     };
-  }, [activeMeta, docRetrySeq, t]);
+  }, [activeRel, activeKind, activeMtimeMs, docRetrySeq]);
 
   // Load OOXML spreadsheet sheets (.xlsx / .xlsm) via Hub's bounded parser endpoint
   useEffect(() => {
-    if (!activeMeta || activeMeta.kind !== 'spreadsheet') return;
+    if (!activeRel || activeKind !== 'spreadsheet') return;
     let cancelled = false;
-    setSheetState({ path: activeMeta.rel, loading: true, sheets: null, error: null });
-    void hubFetch(`/api/space/spreadsheet?path=${encodeURIComponent(activeMeta.rel)}`)
+    setSheetState({ path: activeRel, loading: true, sheets: null, error: null });
+    void hubFetch(`/api/space/spreadsheet?path=${encodeURIComponent(activeRel)}`)
       .then(async (r) => {
         const body = (await r.json().catch(() => null)) as {
           ok?: boolean;
@@ -448,7 +458,7 @@ export function SpaceQuickLookOverlay({
         if (cancelled) return;
         if (r.ok && body?.ok && Array.isArray(body.sheets)) {
           setSheetState({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             sheets: body.sheets,
             size: body.size,
@@ -457,7 +467,7 @@ export function SpaceQuickLookOverlay({
           });
         } else {
           setSheetState({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             sheets: null,
             error: body?.error || t('quickLook.loadFailed'),
@@ -467,7 +477,7 @@ export function SpaceQuickLookOverlay({
       .catch(() => {
         if (!cancelled) {
           setSheetState({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             sheets: null,
             error: t('quickLook.loadFailed'),
@@ -477,22 +487,22 @@ export function SpaceQuickLookOverlay({
     return () => {
       cancelled = true;
     };
-  }, [activeMeta, docRetrySeq, t]);
+  }, [activeRel, activeKind, activeMtimeMs, docRetrySeq]);
 
   // Load text content for text/markdown/csv/code files
   useEffect(() => {
-    if (!activeMeta) return;
+    if (!activeRel || !activeKind) return;
     if (
-      activeMeta.kind === 'image' ||
-      activeMeta.kind === 'pdf' ||
-      activeMeta.kind === 'html' ||
-      activeMeta.kind === 'spreadsheet'
+      activeKind === 'image' ||
+      activeKind === 'pdf' ||
+      activeKind === 'html' ||
+      activeKind === 'spreadsheet'
     ) {
       return;
     }
     let cancelled = false;
-    setDocState({ path: activeMeta.rel, loading: true, text: null, error: null });
-    void hubFetch(`/api/space/text?path=${encodeURIComponent(activeMeta.rel)}`)
+    setDocState({ path: activeRel, loading: true, text: null, error: null });
+    void hubFetch(`/api/space/text?path=${encodeURIComponent(activeRel)}`)
       .then(async (r) => {
         const body = (await r.json().catch(() => null)) as {
           ok?: boolean;
@@ -504,7 +514,7 @@ export function SpaceQuickLookOverlay({
         if (cancelled) return;
         if (r.ok && body?.ok && typeof body.content === 'string') {
           setDocState({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             text: body.content,
             size: body.size,
@@ -513,7 +523,7 @@ export function SpaceQuickLookOverlay({
           });
         } else {
           setDocState({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             text: null,
             error: body?.error || t('quickLook.loadFailed'),
@@ -523,7 +533,7 @@ export function SpaceQuickLookOverlay({
       .catch(() => {
         if (!cancelled) {
           setDocState({
-            path: activeMeta.rel,
+            path: activeRel,
             loading: false,
             text: null,
             error: t('quickLook.loadFailed'),
@@ -533,7 +543,7 @@ export function SpaceQuickLookOverlay({
     return () => {
       cancelled = true;
     };
-  }, [activeMeta, docRetrySeq, t]);
+  }, [activeRel, activeKind, activeMtimeMs, docRetrySeq]);
 
   const canStepPrev = currentIdx > 0 && Boolean(onSelectPath);
   const canStepNext =
@@ -608,6 +618,12 @@ export function SpaceQuickLookOverlay({
     window.addEventListener('keydown', onKeyDown, true);
     const onMessage = (ev: MessageEvent) => {
       if (
+        htmlIframeRef.current?.contentWindow &&
+        ev.source !== htmlIframeRef.current.contentWindow
+      ) {
+        return;
+      }
+      if (
         ev.data &&
         typeof ev.data === 'object' &&
         (ev.data as { type?: unknown }).type === 'hi0-quicklook-escape'
@@ -638,6 +654,19 @@ export function SpaceQuickLookOverlay({
       return htmlPreview.url;
     }
   }, [activeMeta, htmlPreview.path, htmlPreview.url]);
+
+  const inlineHi0UiCardSize = useMemo(() => {
+    if (activeMeta?.kind !== 'markdown' || docState.path !== activeMeta.rel || !docState.text) {
+      return undefined;
+    }
+    if (!hasInlineHi0UiDeliverableFence(docState.text)) return undefined;
+    const extracted = extractHi0UiCodeFromDeliverableText(docState.text);
+    if (!extracted.foundFence || !extracted.rawCode) return undefined;
+    const compiled = compileStreamingHi0Ui(extracted.rawCode, {
+      fenceClosed: extracted.fenceClosed,
+    });
+    return compiled.document ? classifyHi0UiDocumentSize(compiled.document) : undefined;
+  }, [activeMeta, docState.path, docState.text]);
 
   const resolvedSize =
     activeMeta?.size ||
@@ -833,9 +862,10 @@ export function SpaceQuickLookOverlay({
                     <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
                   ) : isolatedHtmlUrl ? (
                     <iframe
+                      ref={htmlIframeRef}
                       src={isolatedHtmlUrl}
                       title={activeMeta.name}
-                      sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
+                      sandbox="allow-scripts allow-forms allow-popups"
                       className="hi0-ql-iframe"
                     />
                   ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
@@ -958,6 +988,7 @@ export function SpaceQuickLookOverlay({
                       ? 'hi0-ql-card hi0-ql-card--sheet'
                       : 'hi0-ql-card'
                   }
+                  data-iui-size={inlineHi0UiCardSize}
                   initial={stageInitial}
                   animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
                   exit={stageInitial}

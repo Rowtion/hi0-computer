@@ -180,6 +180,40 @@ export type HubServerEvent =
       seq: number;
       route: 'general' | 'appearance' | 'agent' | 'connectors' | 'mcp' | 'resources' | 'close';
       source?: string;
+    }
+  | {
+      type: 'ui.stage_control';
+      seq: number;
+      action: 'dismiss_deliverable' | 'clear_deliverables' | 'set_volume' | 'end_voice';
+      volume?: number;
+      muted?: boolean;
+      source?: string;
+    }
+  | {
+      type: 'ui.timer_fired';
+      seq: number;
+      timerId: string;
+      label: string;
+      firedAt: number;
+      durationSeconds?: number;
+    }
+  | {
+      type: 'ui.spatial_deliverable';
+      seq: number;
+      sessionId?: string;
+      outputId: string;
+      kind: 'hi0-ui' | 'html' | 'image';
+      title?: string;
+      status: 'synthesizing' | 'streaming' | 'completed';
+      delta?: string;
+      text?: string;
+      html?: string;
+      previewUrl?: string;
+      savedOutputPath?: string;
+      sources?: Array<{ label: string; url: string; domain: string }>;
+      final: boolean;
+      timestamp: number;
+      source?: string;
     };
 
 export const HubClientCommandSchema = z.discriminatedUnion('type', [
@@ -204,6 +238,10 @@ export const HubClientCommandSchema = z.discriminatedUnion('type', [
     z: z.number().int(),
   }),
   z.object({ type: z.literal('session.reset'), clientId: z.string().min(1) }),
+  z.object({
+    type: z.literal('ui.cancel_deliverable'),
+    outputId: z.string().min(1).max(64).optional(),
+  }),
 ]);
 export type HubClientCommand = z.infer<typeof HubClientCommandSchema>;
 

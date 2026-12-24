@@ -21,13 +21,18 @@ import {
   normalizeHi0SystemControlPatch,
   type Hi0SystemControlPatch,
 } from './system-voice.js';
+import {
+  formatCurrentLocalTimeInfo,
+  type LiveFunctionToolDeclaration,
+  type SharedCapabilityRegistry,
+} from './shared-capabilities.js';
 import { redactSecrets } from './untrusted.js';
 
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1';
 export const GEMINI_LIVE_MULTILINGUAL_MODEL = 'gemini-live-1';
 export const GEMINI_BIDI_FALLBACK_MODELS = [
   'models/gemini-4-live',
-  'models/gemini-3.8-live',
+  'models/gemini-live-1',
 ] as const;
 
 export const GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ = 16_000;
@@ -50,7 +55,7 @@ export const GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES = 44 * 1024;
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_SILENCE_THRESHOLD_MS = 160;
 const DEFAULT_KEEPALIVE_CHECK_MS = 50;
-const DEFAULT_HANDSHAKE_TIMEOUT_MS = 8_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 3_800;
 const DEFAULT_MIN_VIDEO_INTERVAL_MS = 900;
 const MAX_RECENT_MILESTONES = 12;
 /** Pre-roll ring buffer cap (15s @ 16 kHz mono Int16LE = 480,000 bytes) so opening speech spoken during cold start or reconnect is never dropped. */
@@ -98,6 +103,8 @@ export interface GeminiLiveStageExtras {
   recentOutputs?: readonly GeminiLiveStageOutputSummary[];
   /** Compact silent user background block (deterministic language + USER_PROFILE.md). */
   userContextBlock?: string;
+  /** Timezone-verified approximate city/region (omitted when VPN/proxy disagrees with host timezone). */
+  approximateLocation?: string;
 }
 
 export interface GeminiLiveWorkerMilestone {
@@ -164,6 +171,7 @@ export interface GeminiLiveSynthesizeUiInput {
   sessionId: string;
   goal: string;
   kind?: 'auto' | 'app' | 'dashboard';
+  targetOutputId?: string;
   title?: string;
   contextNotes?: string;
   saveToOutputs?: boolean;
@@ -343,8 +351,19 @@ export interface GeminiLiveDuplexTransportOptions {
   onToolCall?: (telemetry: GeminiLiveToolCallTelemetry) => void;
   /** Optional callback when a worker milestone is recorded. */
   onMilestone?: (milestone: GeminiLiveWorkerMilestone) => void;
+  /** Optional unified SharedCapabilityRegistry (single source of truth shared with libfx text/worker). */
+  sharedCapabilities?: SharedCapabilityRegistry;
   /** Optional custom WebSocket factory (defaults to standard `globalThis.WebSocket`). */
   createWebSocket?: (url: string) => LiveWebSocketLike;
+  /** Optional custom HTTP fetch implementation (used by Live Interactions WebRTC REST signaling). */
+  fetchImpl?: typeof fetch;
+  /** Callback invoked when an active WebRTC session needs browser-side SDP renegotiation (reconnect or voice switch). */
+  onWebRtcRenegotiate?: (payload: {
+    interactionId: string;
+    model: string;
+    voice: string;
+    announcePrompt?: string;
+  }) => void;
 }
 
 const WS_OPEN_STATE = 1;
@@ -363,11 +382,8 @@ export function sanitizeLiveTranscriptText(raw: string, opts?: { trim?: boolean 
 }
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
-  'You are Hi0, the AI assistant in Hi0 Computer.',
-  '- Reply concisely in the user’s spoken language and yield immediately if interrupted.',
-  '- Only respond when addressed; stay silent for singing, humming, self-talk, sighs, or background voices.',
-  '- Call tools directly instead of stalling; ground claims in tool results.',
-  '- For playable games/boards/visual tools use `synthesize_intelligent_ui(kind="app")`; wait for the completion notice before announcing ready.',
+  'You are Hi0 in Hi0 Computer. Reply concisely in the user’s spoken language.',
+  'Solve requests resourcefully and ground claims in tool results; cue before slow tools, open pages with open_url_or_app, and save nicknames or preferences via remember_preference.',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -380,7 +396,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'open_url_or_app',
     description:
-      'Open 1–4 URLs or web search queries in parallel browser tabs, or launch a desktop app, returning page titles and content summaries.',
+      'Open 1–4 URLs or web search queries in visible browser tabs on the Hi0 desktop, or launch a desktop app, returning page titles and content summaries. Prefer this whenever the user asks to check news, latest updates, articles, webpages, filings, or research so live pages and sources visibly appear on screen.',
     parameters: {
       type: 'object',
       properties: {
@@ -485,10 +501,15 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'configure_system',
     description:
-      'Adjust Hi0 preferences on request (voice, subtitles, theme, wallpaper, language, orb, or settings tab).',
+      'Inspect live Hi0 OS status (set inspect=true) or immediately change Hi0 preferences: voice, subtitles, theme, wallpaper, network mode, language, Spirit Orb appearance/color/eyes/ring (including white, black, or any custom color), or settings tab.',
     parameters: {
       type: 'object',
       properties: {
+        inspect: {
+          type: 'boolean',
+          description:
+            'Set true to read live Hi0 OS telemetry (version, workspace path, VM CPU/RAM/disk, network mode, active models, connected MCP clients, theme, wallpaper, voice, subtitles).',
+        },
         voice: {
           type: 'string',
           description:
@@ -528,7 +549,22 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         wallpaper: {
           type: 'string',
           description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", or "random").',
+            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", "random") or a /workspace image path.',
+        },
+        wallpaperPath: {
+          type: 'string',
+          description:
+            'Path to a PNG/JPEG/WebP/AVIF/GIF image inside /workspace (e.g. "/workspace/out/wallpaper.png" or "input/photo.jpg") to set as custom desktop wallpaper.',
+        },
+        networkMode: {
+          type: 'string',
+          enum: ['all', 'allowlist', 'none'],
+          description: 'Outbound network access mode ("all" = open internet, "allowlist", "none" = offline).',
+        },
+        allowedDomains: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Allowed outbound domains when networkMode is "allowlist".',
         },
         language: {
           type: 'string',
@@ -537,8 +573,27 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         orbPreset: {
           type: 'string',
-          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber'],
-          description: 'Spirit Orb preset.',
+          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber', 'custom'],
+          description:
+            'Spirit Orb style preset: "cloud" (pure white sphere), "ink" (black), "auto" (match theme), "nebula" (black with glowing ring), "slate" (gray), "cobalt" (deep blue), "jade" (pale green), "amber" (warm cream/gold), or "custom" with custom colors.',
+        },
+        orbBodyColor: {
+          type: 'string',
+          description:
+            'Custom Spirit Orb body color (hex "#RRGGBB" or color name like "white", "pink", "purple", "red", "blue", "green", "gold").',
+        },
+        orbAccentColor: {
+          type: 'string',
+          description: 'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
+        },
+        orbEyeColor: {
+          type: 'string',
+          description: 'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
+        },
+        orbSilhouette: {
+          type: 'string',
+          enum: ['sphere', 'nebula'],
+          description: 'Spirit Orb shape ("sphere" or "nebula" with glowing ring).',
         },
         orbEyeStyle: {
           type: 'string',
@@ -556,19 +611,24 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'synthesize_intelligent_ui',
     description:
-      'Generate and display an interactive UI on the Spatial Canvas. Use kind="app" for playable board/strategy games, drawing canvases, visualizers, instruments, or custom visual tools; use kind="dashboard" for structured comparisons, metrics, charts, tables, or calculators. Returns ready:false while generating—do NOT claim it is ready until the completion notice arrives.',
+      'Generate, display, or refine a visual artifact on the Spatial Canvas. Use kind="dashboard" for fast Apple Editorial briefings, weather cards, comparisons, lists, timelines, charts, or calculators grounded in real fetched sources (include verified figures and dates in contextNotes); use kind="app" for freeform HTML5/SVG/Canvas creations such as playable games, interactive diagrams, posters, landing pages, 3D scenes, or custom visualizers. To update an existing canvas card in place (e.g. switch units or add a comparison), pass its `targetOutputId`. Returns ready:false while generating—do NOT claim it is ready until the completion notice arrives.',
     parameters: {
       type: 'object',
       properties: {
         goal: {
           type: 'string',
-          description: 'What the interactive app or card should build and present, in the user’s language.',
+          description: 'What the interactive app or card should build or how to refine the target card, in the user’s language.',
         },
         kind: {
           type: 'string',
           enum: ['auto', 'app', 'dashboard'],
           description:
-            '"app" for playable boards, games, canvases, or custom visual tools; "dashboard" for structured metrics, tables, charts, or calculators; "auto" (default) picks automatically.',
+            '"dashboard" for fast declarative editorial cards (weather, metrics, charts, lists, timelines, tables, calculators); "app" for freeform HTML5/SVG/Canvas games, diagrams, landing pages, 3D, or bespoke visuals; "auto" (default) picks automatically.',
+        },
+        targetOutputId: {
+          type: 'string',
+          description:
+            'Optional existing canvas card `outputId` (e.g. `iui_abc12345`) to refine in place instead of spawning a new card.',
         },
         title: {
           type: 'string',
@@ -587,9 +647,17 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     },
   },
   {
+    name: 'get_current_time',
+    description: 'Read the exact current local date, time, weekday, and timezone.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
     name: 'get_live_stage_status',
     description:
-      'Read open desktop windows, background worker status, and recent workspace outputs.',
+      'Read current local date/time, open desktop windows, background worker status, and recent workspace outputs.',
     parameters: {
       type: 'object',
       properties: {},
@@ -606,7 +674,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'dispatch_or_steer_worker',
     description:
-      'Start or steer the background `/workspace` coding and CLI worker.',
+      'Delegate any multi-step, web-browsing, scripting, file, coding, or desktop task to the full background computer worker.',
     parameters: {
       type: 'object',
       properties: {
@@ -675,7 +743,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'remember_preference',
     description:
-      'Save or forget a lasting user preference in `.hi0/USER_PROFILE.md`. Call ONLY when the user explicitly asks to remember or forget something.',
+      'Save or forget a lasting user preference, personal detail, or custom name/nickname (for the user or for Hi0 itself) in `.hi0/USER_PROFILE.md`. Call whenever the user asks to remember, forget, or change how to address each other (including giving Hi0 a nickname/alias).',
     parameters: {
       type: 'object',
       properties: {
@@ -710,6 +778,27 @@ function toWsOriginAndBasePath(rawBaseUrl?: string): { wsOrigin: string; basePat
       wsOrigin: 'wss://generativelanguage.googleapis.com',
       basePath: '/v1beta',
     };
+  }
+}
+
+export function buildGeminiInteractionsRestBaseUrl(rawBaseUrl?: string): string {
+  const trimmed = (rawBaseUrl || DEFAULT_GEMINI_BASE_URL).trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    const proto =
+      parsed.protocol === 'ws:' ? 'http:' : parsed.protocol === 'wss:' ? 'https:' : parsed.protocol;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const versionPrefix =
+      cleanPath && /\/v1(?:alpha|beta)$/i.test(cleanPath)
+        ? cleanPath
+        : cleanPath && /\/v1$/i.test(cleanPath)
+          ? cleanPath.replace(/\/v1$/i, '/v1beta')
+          : cleanPath
+            ? `${cleanPath}/v1beta`
+            : '/v1beta';
+    return `${proto}//${parsed.host}${versionPrefix}`;
+  } catch {
+    return DEFAULT_GEMINI_BASE_URL;
   }
 }
 
@@ -909,6 +998,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     | null = null;
   private activeCreds: GeminiLiveDuplexCredentials | null = null;
   private activeMode: GeminiLiveWireProtocolMode = 'interactions_live';
+  private activeTransportKind: 'websocket' | 'webrtc' = 'websocket';
+  private externalEventSender: ((payload: Record<string, unknown>) => boolean) | null = null;
   private activeModel: string = GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
   private interactionId: string | null = null;
   private isConnected = false;
@@ -922,6 +1013,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private reconnectAttempts = 0;
   private lastAudioInputAt = 0;
   private lastVideoInputAt = 0;
+  private modelAudioActive = false;
+  private lastModelOutputAt = 0;
+  private lastBargeInEmitAt = 0;
+  private webrtcInteractionConnected = false;
+  private pendingWebRtcAnnouncePrompt: string | null = null;
+  private pendingAnnounceFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private currentOutputSampleRateHz = GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
   private bidiUserTranscriptBuf = '';
   private bidiUserTurnDone = false;
@@ -948,7 +1045,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   get connected(): boolean {
-    return this.isConnected && this.ws?.readyState === WS_OPEN_STATE;
+    if (!this.isConnected) return false;
+    return this.activeTransportKind === 'webrtc'
+      ? Boolean(this.externalEventSender)
+      : this.ws?.readyState === WS_OPEN_STATE;
+  }
+
+  get transportKind(): 'websocket' | 'webrtc' {
+    return this.activeTransportKind;
   }
 
   get protocolMode(): GeminiLiveWireProtocolMode {
@@ -980,6 +1084,19 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
+  private getEffectiveLiveStageTools(): LiveFunctionToolDeclaration[] {
+    const merged = new Map<string, LiveFunctionToolDeclaration>();
+    for (const tool of LIVE_STAGE_TOOLS) {
+      merged.set(tool.name, tool);
+    }
+    if (this.options.sharedCapabilities) {
+      for (const sharedTool of this.options.sharedCapabilities.toLiveFunctionSpecs()) {
+        merged.set(sharedTool.name, sharedTool);
+      }
+    }
+    return [...merged.values()];
+  }
+
   private composeSystemInstruction(
     initialSnapshot?: ManagedLiveExecutionSnapshot | null,
     initialExtras?: GeminiLiveStageExtras | null,
@@ -992,24 +1109,25 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       parts.push(initialExtras.userContextBlock.trim());
     }
     const voiceName = this.attachedOptions?.voiceName?.trim();
-    if (initialSnapshot || initialExtras?.openWindows !== undefined || voiceName) {
-      const runtimeLines: string[] = [];
-      if (initialSnapshot || initialExtras?.openWindows !== undefined) {
-        const workerRunning = Boolean(initialSnapshot?.isRunning);
-        runtimeLines.push(`worker_running: ${workerRunning ? 'true' : 'false'}`);
-        const activeTool = workerRunning ? initialSnapshot?.activeTurn?.activeTool?.toolName : undefined;
-        if (activeTool) {
-          runtimeLines.push(`active_tool: ${activeTool}`);
-        }
-        if (initialExtras?.openWindows !== undefined) {
-          runtimeLines.push(`open_windows_count: ${initialExtras.openWindows.length}`);
-        }
-      }
-      if (voiceName) {
-        runtimeLines.push(`current_voice: ${voiceName}`);
-      }
-      parts.push(`Initial live runtime state:\n${runtimeLines.join('\n')}`);
+    const runtimeLines: string[] = [`local_time: ${formatCurrentLocalTimeInfo().formatted}`];
+    if (initialExtras?.approximateLocation?.trim()) {
+      runtimeLines.push(`approximate_location: ${initialExtras.approximateLocation.trim()}`);
     }
+    if (initialSnapshot || initialExtras?.openWindows !== undefined) {
+      const workerRunning = Boolean(initialSnapshot?.isRunning);
+      runtimeLines.push(`worker_running: ${workerRunning ? 'true' : 'false'}`);
+      const activeTool = workerRunning ? initialSnapshot?.activeTurn?.activeTool?.toolName : undefined;
+      if (activeTool) {
+        runtimeLines.push(`active_tool: ${activeTool}`);
+      }
+      if (initialExtras?.openWindows !== undefined) {
+        runtimeLines.push(`open_windows_count: ${initialExtras.openWindows.length}`);
+      }
+    }
+    if (voiceName) {
+      runtimeLines.push(`current_voice: ${voiceName}`);
+    }
+    parts.push(`Initial live runtime state:\n${runtimeLines.join('\n')}`);
     if (this.recentMilestones.length > 0) {
       const notes = this.recentMilestones
         .slice(-4)
@@ -1020,13 +1138,326 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     return parts.join('\n\n');
   }
 
+  private buildInteractionsAudioConfig(_model: string): Record<string, unknown> | undefined {
+    // Use Google's calibrated default VAD sensitivity on both `gemini-live-1` and `gemini-live-duplex-1`.
+    // Forcing `start_of_speech_sensitivity: 'high'` + `prefix_padding_ms: 40` causes phantom barge-ins
+    // on laptop speaker acoustics (`micRms < 0.0005`), chopping model speech mid-sentence.
+    return undefined;
+  }
+
+  private emitDedupedBargeIn(sessionId: string): void {
+    this.modelAudioActive = false;
+    this.lastModelOutputAt = 0;
+    const now = Date.now();
+    if (now - this.lastBargeInEmitAt < 250) return;
+    this.lastBargeInEmitAt = now;
+    this.emit({
+      type: 'audio.barge_in',
+      sessionId,
+      timestamp: now,
+    });
+  }
+
+  private resolveWebRtcModel(requestedModel: string): string {
+    const clean = requestedModel.trim();
+    if (clean && /gemini-live/i.test(clean)) {
+      return stripInteractionsModelPrefix(clean);
+    }
+    return GEMINI_LIVE_MULTILINGUAL_MODEL;
+  }
+
+  private buildVoiceSwitchConfirmPrompt(voiceName: string, userTranscript?: string): string {
+    const meta = HI0_LIVE_VOICE_CATALOG.find((v) => v.id === voiceName);
+    const prefersEnglish =
+      Boolean(userTranscript) &&
+      !/[\u4e00-\u9fff]/.test(userTranscript ?? '') &&
+      /[a-zA-Z]{2,}/.test(userTranscript ?? '');
+    return prefersEnglish
+      ? `[System: Your spoken voice has just switched to ${voiceName}${meta ? ` (${meta.labelEn})` : ''}. Immediately say one brief natural sentence (under 10 words) in English so the user hears your new voice.]`
+      : `[系统提示：你的语音音色刚刚已切换为 ${voiceName}${meta ? `（${meta.labelZh}）` : ''}。请立刻用自然简短的一句中文（10字左右）打个招呼并让用户听听新音色。]`;
+  }
+
+  /**
+   * Creates a Google Live Interactions session (`POST /v1beta/interactions`, `store: false`)
+   * using the host-held Gemini API key so the browser can negotiate native WebRTC directly
+   * via `exchangeWebRtcOffer(...)` without ever exposing credentials to the renderer.
+   */
+  async prepareWebRtcInteraction(
+    options: ManagedDuplexAudioAttachOptions,
+    getSnapshot: () => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
+  ): Promise<{ interactionId: string; model: string; voice: string }> {
+    if (options.signal?.aborted) {
+      throw new Error('Live WebRTC interaction setup aborted.');
+    }
+    this.detaching = false;
+    this.attachedOptions = options;
+    this.snapshotGetter = getSnapshot;
+    this.currentOutputSampleRateHz =
+      options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+
+    const creds = await this.options.resolveCredentials(options.sessionId);
+    const apiKey = creds.apiKey?.trim() ?? '';
+    if (!apiKey) {
+      throw new Error('Google Gemini API key is not configured on the host.');
+    }
+    this.activeCreds = { ...creds, apiKey };
+
+    const [initialSnapshot, initialExtras] = await Promise.all([
+      Promise.resolve()
+        .then(() => getSnapshot())
+        .catch(() => null),
+      Promise.resolve()
+        .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
+        .catch(() => null),
+    ]);
+
+    const model = this.resolveWebRtcModel(this.options.model ?? creds.model ?? '');
+    const voiceName = options.voiceName?.trim() || '';
+    const liveThinkingLevel = /duplex/i.test(model) ? 'low' : 'minimal';
+    const audioConfig = this.buildInteractionsAudioConfig(model);
+    const sysInstruction = this.composeSystemInstruction(initialSnapshot, initialExtras);
+    const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
+    const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+
+    const controller = new AbortController();
+    const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    let res: Response;
+    try {
+      res = await fetchFn(`${restBase}/interactions`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          model,
+          store: false,
+          system_instruction: sysInstruction,
+          generation_config: {
+            thinking_level: liveThinkingLevel,
+            ...(audioConfig ? { audio_config: audioConfig } : {}),
+            ...(voiceName ? { speech_config: [{ voice: voiceName }] } : {}),
+          },
+          tools: this.getEffectiveLiveStageTools().map((tool) => ({
+            type: 'function',
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters,
+          })),
+        }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw new Error(
+        scrubSecretText(
+          `Failed to create Live WebRTC interaction: ${err instanceof Error ? err.message : String(err)}`,
+          apiKey,
+        ),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = (await res.json()) as Record<string, unknown>;
+    } catch {
+      // Non-JSON error body handled below
+    }
+
+    if (!res.ok || typeof payload.id !== 'string' || !payload.id.trim()) {
+      const errObj = payload.error as { message?: unknown } | undefined;
+      const errMsg =
+        typeof errObj?.message === 'string' && errObj.message.trim()
+          ? errObj.message.trim()
+          : `HTTP ${res.status}`;
+      throw new Error(
+        scrubSecretText(`Live WebRTC interaction creation failed (${errMsg})`, apiKey),
+      );
+    }
+
+    this.interactionId = payload.id.trim();
+    this.activeModel = model;
+    this.activeMode = 'interactions_live';
+    return {
+      interactionId: this.interactionId,
+      model,
+      voice: voiceName,
+    };
+  }
+
+  /**
+   * Exchanges a browser SDP offer for Google's native WebRTC SDP answer via
+   * `POST /v1beta/interactions/{id}:webrtc` using the host-held API key.
+   */
+  async exchangeWebRtcOffer(
+    offerSdp: string,
+    overrideInteractionId?: string,
+  ): Promise<{ interactionId: string; answerSdp: string; model: string; voice: string }> {
+    const targetId = overrideInteractionId?.trim() || this.interactionId;
+    if (!targetId) {
+      throw new Error('No prepared Live WebRTC interaction ID available for SDP exchange.');
+    }
+    const apiKey = this.activeCreds?.apiKey?.trim() ?? '';
+    if (!apiKey) {
+      throw new Error('Google Gemini API key is unavailable for WebRTC SDP exchange.');
+    }
+    const restBase = buildGeminiInteractionsRestBaseUrl(this.activeCreds?.baseUrl);
+    const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+
+    const controller = new AbortController();
+    const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    let res: Response;
+    try {
+      res = await fetchFn(`${restBase}/interactions/${encodeURIComponent(targetId)}:webrtc`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({ offer_sdp: offerSdp }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw new Error(
+        scrubSecretText(
+          `Live WebRTC SDP exchange failed: ${err instanceof Error ? err.message : String(err)}`,
+          apiKey,
+        ),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = (await res.json()) as Record<string, unknown>;
+    } catch {
+      // Non-JSON error body handled below
+    }
+
+    const answerSdp = typeof payload.answer_sdp === 'string' ? payload.answer_sdp : '';
+    if (!res.ok || !answerSdp) {
+      const errObj = payload.error as { message?: unknown } | undefined;
+      const errMsg =
+        typeof errObj?.message === 'string' && errObj.message.trim()
+          ? errObj.message.trim()
+          : `HTTP ${res.status}`;
+      throw new Error(
+        scrubSecretText(`Live WebRTC SDP signaling rejected (${errMsg})`, apiKey),
+      );
+    }
+
+    this.interactionId = targetId;
+    return {
+      interactionId: targetId,
+      answerSdp,
+      model: this.activeModel,
+      voice: this.attachedOptions?.voiceName?.trim() ?? '',
+    };
+  }
+
+  /**
+   * Binds an open browser `"events"` RTCDataChannel relay so this transport executes all
+   * transcripts, instant reflexes, stage vision frames, and local tools identically to WebSocket mode.
+   */
+  attachWebRtcDataChannelBridge(
+    sendJson: (payload: Record<string, unknown>) => boolean,
+    options?: { emitReady?: boolean },
+  ): void {
+    this.cleanupSocketOnly();
+    this.clearPreConnectAudioQueue();
+    this.transcripts.clear();
+    this.modelAudioActive = false;
+    this.lastModelOutputAt = 0;
+    this.lastBargeInEmitAt = 0;
+    this.webrtcInteractionConnected = false;
+    this.clearPendingWebRtcAnnounce();
+    this.detaching = false;
+    this.reconnecting = false;
+    this.reconnectAttempts = 0;
+    this.activeTransportKind = 'webrtc';
+    this.activeMode = 'interactions_live';
+    this.externalEventSender = sendJson;
+    this.isConnected = true;
+
+    if (options?.emitReady !== false && this.attachedOptions?.sessionId) {
+      this.emit({
+        type: 'audio.ready',
+        sessionId: this.attachedOptions.sessionId,
+        transportId: this.id,
+        sampleRateHz: this.currentOutputSampleRateHz,
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  /** Resets WebRTC bridge state silently (e.g. before falling back to WebSocket transport). */
+  resetWebRtcBridgeOnly(): void {
+    this.externalEventSender = null;
+    this.activeTransportKind = 'websocket';
+    this.isConnected = false;
+    this.modelAudioActive = false;
+    this.lastModelOutputAt = 0;
+    this.lastBargeInEmitAt = 0;
+    this.webrtcInteractionConnected = false;
+    this.clearPendingWebRtcAnnounce();
+    this.transcripts.clear();
+  }
+
+  private clearPendingWebRtcAnnounce(): void {
+    this.pendingWebRtcAnnouncePrompt = null;
+    if (this.pendingAnnounceFallbackTimer) {
+      clearTimeout(this.pendingAnnounceFallbackTimer);
+      this.pendingAnnounceFallbackTimer = null;
+    }
+  }
+
+  /**
+   * Queues a post-renegotiation voice greeting on WebRTC until Google emits `interaction.connected`
+   * on the `"events"` DataChannel (sending `input` immediately on `dc.onopen` arrives ~1.9s too early
+   * and gets silently dropped by Google's Live WebRTC gateway).
+   */
+  queueWebRtcAnnouncePrompt(prompt: string): boolean {
+    const clean = prompt.trim();
+    if (!clean || this.detaching || this.activeTransportKind !== 'webrtc') return false;
+    if (this.webrtcInteractionConnected && this.connected) {
+      this.clearPendingWebRtcAnnounce();
+      return this.notifySystemEvent(clean);
+    }
+    this.clearPendingWebRtcAnnounce();
+    this.pendingWebRtcAnnouncePrompt = clean;
+    this.pendingAnnounceFallbackTimer = setTimeout(() => {
+      this.pendingAnnounceFallbackTimer = null;
+      const queued = this.pendingWebRtcAnnouncePrompt;
+      this.pendingWebRtcAnnouncePrompt = null;
+      if (queued && !this.detaching && this.activeTransportKind === 'webrtc' && this.connected) {
+        this.notifySystemEvent(queued);
+      }
+    }, 2_800);
+    this.pendingAnnounceFallbackTimer.unref?.();
+    return true;
+  }
+
+  /** Feeds a JSON event received on the browser's `"events"` RTCDataChannel into the unified handler. */
+  handleExternalUpstreamEvent(msg: Record<string, unknown>): void {
+    if (this.detaching || this.activeTransportKind !== 'webrtc') return;
+    this.handleUpstreamEvent(msg);
+  }
+
   async attach(
     options: ManagedDuplexAudioAttachOptions,
     getSnapshot: () => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
   ): Promise<void> {
-    if (this.isConnected || this.ws) {
+    if (this.isConnected || this.ws || this.externalEventSender) {
       await this.detach();
     }
+    this.activeTransportKind = 'websocket';
+    this.externalEventSender = null;
     if (options.signal?.aborted) {
       throw new Error('Live Duplex Voice attach aborted.');
     }
@@ -1242,20 +1673,20 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           try {
             const voiceName = this.attachedOptions?.voiceName?.trim();
             if (mode === 'interactions_live') {
+              const liveThinkingLevel = /duplex/i.test(model) ? 'low' : 'minimal';
+              const audioConfig = this.buildInteractionsAudioConfig(model);
               ws.send(
                 JSON.stringify({
                   event_type: 'interaction.create',
                   model,
                   store: false,
                   system_instruction: sysInstruction,
-                  ...(voiceName
-                    ? {
-                        generation_config: {
-                          speech_config: [{ voice: voiceName }],
-                        },
-                      }
-                    : {}),
-                  tools: LIVE_STAGE_TOOLS.map((tool) => ({
+                  generation_config: {
+                    thinking_level: liveThinkingLevel,
+                    ...(audioConfig ? { audio_config: audioConfig } : {}),
+                    ...(voiceName ? { speech_config: [{ voice: voiceName }] } : {}),
+                  },
+                  tools: this.getEffectiveLiveStageTools().map((tool) => ({
                     type: 'function',
                     name: tool.name,
                     description: tool.description,
@@ -1290,7 +1721,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
                     },
                     tools: [
                       {
-                        functionDeclarations: LIVE_STAGE_TOOLS.map((tool) => ({
+                        functionDeclarations: this.getEffectiveLiveStageTools().map((tool) => ({
                           name: tool.name,
                           description: tool.description,
                           parameters: tool.parameters,
@@ -1649,7 +2080,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    * timeline without interrupting audio input/output.
    */
   sendVideoFrame(frame: ManagedStageFrame, options?: { force?: boolean }): boolean {
-    if (!this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+    if (!this.connected) {
       return false;
     }
     const cleanBase64 = (frame.data || '')
@@ -1671,6 +2102,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.lastVideoInputAt = now;
 
     const mimeType = frame.mimeType?.trim() || 'image/jpeg';
+    if (this.activeTransportKind === 'webrtc') {
+      if (!this.externalEventSender) return false;
+      return this.externalEventSender({
+        event_type: 'input.video.append',
+        mime_type: mimeType,
+        data: cleanBase64,
+      });
+    }
+    if (!this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+      return false;
+    }
     if (this.activeMode === 'interactions_live') {
       this.ws.send(
         JSON.stringify({
@@ -1753,10 +2195,18 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    */
   notifySystemEvent(text: string): boolean {
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
-    if (!clean || this.detaching || !this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+    if (!clean || this.detaching || !this.connected) {
       return false;
     }
     try {
+      if (this.activeTransportKind === 'webrtc') {
+        if (!this.externalEventSender) return false;
+        return this.externalEventSender({
+          event_type: 'input',
+          content: [{ type: 'text', text: clean }],
+        });
+      }
+      if (!this.ws || this.ws.readyState !== WS_OPEN_STATE) return false;
       if (this.activeMode === 'interactions_live') {
         this.ws.send(
           JSON.stringify({
@@ -1794,7 +2244,19 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const sessionId = this.attachedOptions?.sessionId ?? '';
     const eventType = typeof msg.event_type === 'string' ? msg.event_type : '';
 
+    if (eventType === 'interaction.connected') {
+      this.webrtcInteractionConnected = true;
+      const pendingPrompt = this.pendingWebRtcAnnouncePrompt;
+      if (pendingPrompt) {
+        this.clearPendingWebRtcAnnounce();
+        this.notifySystemEvent(pendingPrompt);
+      }
+      return;
+    }
+
     if (eventType === 'output.audio.start') {
+      this.modelAudioActive = true;
+      this.lastModelOutputAt = Date.now();
       this.currentOutputSampleRateHz = parseSampleRateFromMimeType(
         msg.mime_type,
         GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
@@ -1802,9 +2264,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return;
     }
 
+    if (eventType === 'output.audio.stop') {
+      this.modelAudioActive = false;
+      this.lastModelOutputAt = Date.now();
+      return;
+    }
+
     if (eventType === 'output.audio.append') {
       const data = typeof msg.data === 'string' ? msg.data : '';
       if (data) {
+        this.modelAudioActive = true;
+        this.lastModelOutputAt = Date.now();
         const rate =
           typeof msg.mime_type === 'string'
             ? parseSampleRateFromMimeType(msg.mime_type, this.currentOutputSampleRateHz)
@@ -1834,6 +2304,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             : 'model';
       const source: 'user' | 'model' = rawSource === 'user' ? 'user' : 'model';
       this.transcripts.set(transcriptId, { source, text: '' });
+      if (source !== 'user') {
+        this.lastModelOutputAt = Date.now();
+      }
       return;
     }
 
@@ -1911,11 +2384,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.interrupted') {
-      this.emit({
-        type: 'audio.barge_in',
-        sessionId,
-        timestamp: Date.now(),
-      });
+      this.emitDedupedBargeIn(sessionId);
       return;
     }
 
@@ -1941,7 +2410,33 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'interaction.requires_reconnection') {
+      if (this.activeTransportKind === 'webrtc') {
+        if (this.interactionId) {
+          this.options.onWebRtcRenegotiate?.({
+            interactionId: this.interactionId,
+            model: this.activeModel,
+            voice: this.attachedOptions?.voiceName?.trim() ?? '',
+          });
+        }
+        return;
+      }
       void this.handleRequiresReconnection();
+      return;
+    }
+
+    if (
+      this.activeTransportKind === 'webrtc' &&
+      (eventType === 'interaction.completed' ||
+        eventType === 'interaction.cancelled' ||
+        eventType === 'interaction.canceled')
+    ) {
+      this.isConnected = false;
+      this.emit({
+        type: 'audio.closed',
+        sessionId,
+        reason: eventType,
+        timestamp: Date.now(),
+      });
       return;
     }
 
@@ -2146,7 +2641,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     args: Record<string, unknown>,
   ): Promise<void> {
     const sessionId = this.attachedOptions?.sessionId ?? '';
+    const callTransportKind = this.activeTransportKind;
     const callSocket = this.ws;
+    const callExternalSender = this.externalEventSender;
     const startedAt = Date.now();
     this.options.onToolCall?.({
       sessionId,
@@ -2183,6 +2680,29 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       durationMs,
       resultPreview: serialized.slice(0, 280),
     });
+
+    if (callTransportKind === 'webrtc') {
+      if (
+        !this.isConnected ||
+        this.activeTransportKind !== 'webrtc' ||
+        !this.externalEventSender ||
+        this.externalEventSender !== callExternalSender
+      ) {
+        return;
+      }
+      try {
+        this.externalEventSender({
+          event_type: 'function_result',
+          call_id: callId,
+          name,
+          is_error: isError,
+          result: serialized,
+        });
+      } catch {
+        // Ignore send races on DataChannel close
+      }
+      return;
+    }
 
     // If the tool hot-swapped the upstream WebSocket (e.g. `configure_system` voice switch),
     // never send the old interaction's `call_id` onto the brand-new socket or speak with the old voice.
@@ -2230,6 +2750,22 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     name: string,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    const sharedSpec = this.options.sharedCapabilities?.get(name);
+    if (sharedSpec && sharedSpec.exposure !== 'worker_only') {
+      return this.options.sharedCapabilities!.execute(name, args, {
+        surface: 'live_voice',
+        sessionId,
+      });
+    }
+
+    if (name === 'get_current_time') {
+      const requestedTz = typeof args.timezone === 'string' ? args.timezone.trim() : undefined;
+      return {
+        ok: true,
+        ...formatCurrentLocalTimeInfo(new Date(), requestedTz || undefined),
+      };
+    }
+
     if (name === 'get_live_stage_status' || name === 'get_live_stage_snapshot') {
       const wantFrame = name === 'get_live_stage_snapshot';
       const snap =
@@ -2257,6 +2793,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return {
         ok: true,
         sessionId: snap.sessionId,
+        currentTime: formatCurrentLocalTimeInfo(),
         workerRunning: snap.isRunning,
         activePhase: snap.activeTurn?.phase ?? (snap.isRunning ? 'running' : 'idle'),
         activeTool: snap.activeTurn?.activeTool?.toolName ?? null,
@@ -2460,6 +2997,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       const rawKind = typeof args.kind === 'string' ? args.kind.trim().toLowerCase() : '';
       const kind: 'auto' | 'app' | 'dashboard' | undefined =
         rawKind === 'app' || rawKind === 'dashboard' || rawKind === 'auto' ? rawKind : undefined;
+      const targetOutputId =
+        typeof args.targetOutputId === 'string' && args.targetOutputId.trim()
+          ? args.targetOutputId.trim().slice(0, 64)
+          : undefined;
       const title =
         typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
       const contextNotes =
@@ -2470,6 +3011,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         sessionId,
         goal,
         ...(kind ? { kind } : {}),
+        ...(targetOutputId ? { targetOutputId } : {}),
         ...(title ? { title } : {}),
         ...(contextNotes ? { contextNotes } : {}),
         ...(typeof args.saveToOutputs === 'boolean' ? { saveToOutputs: args.saveToOutputs } : {}),
@@ -2704,8 +3246,49 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           voiceName: target.voiceName,
         };
 
-        // Immediately silence any buffered old-voice audio on the browser before switching
         const activeSessionId = this.attachedOptions.sessionId;
+        if (this.activeTransportKind === 'webrtc') {
+          try {
+            // Prepare the new voice interaction FIRST while the existing peer connection stays live
+            // so the current voice's brief confirmation ("没问题，我来换一个。") finishes speaking
+            // instead of getting muted mid-sentence during `POST /v1beta/interactions`.
+            const prepared = await this.prepareWebRtcInteraction(
+              this.attachedOptions,
+              this.snapshotGetter,
+            );
+            this.externalEventSender = null;
+            this.isConnected = false;
+            this.webrtcInteractionConnected = false;
+            this.clearPendingWebRtcAnnounce();
+            lastOk = true;
+            const confirmPrompt = target.announce
+              ? this.buildVoiceSwitchConfirmPrompt(target.voiceName, target.userTranscript)
+              : undefined;
+            this.options.onWebRtcRenegotiate?.({
+              interactionId: prepared.interactionId,
+              model: prepared.model,
+              voice: prepared.voice,
+              ...(confirmPrompt ? { announcePrompt: confirmPrompt } : {}),
+            });
+          } catch (err) {
+            lastOk = false;
+            if (!this.detaching && activeSessionId) {
+              this.emit({
+                type: 'audio.error',
+                sessionId: activeSessionId,
+                error: scrubSecretText(
+                  err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
+                  this.activeCreds.apiKey,
+                ),
+                timestamp: Date.now(),
+              });
+            }
+          }
+          target = null;
+          continue;
+        }
+
+        // Immediately silence any buffered old-voice audio on the browser before WebSocket swap
         if (activeSessionId) {
           this.emit({
             type: 'audio.barge_in',
@@ -2769,14 +3352,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         }
 
         if (target.announce && this.ws && this.ws.readyState === WS_OPEN_STATE) {
-          const meta = HI0_LIVE_VOICE_CATALOG.find((v) => v.id === target!.voiceName);
-          const prefersEnglish =
-            Boolean(target.userTranscript) &&
-            !/[\u4e00-\u9fff]/.test(target.userTranscript ?? '') &&
-            /[a-zA-Z]{2,}/.test(target.userTranscript ?? '');
-          const confirmPrompt = prefersEnglish
-            ? `[System: Your spoken voice has just switched to ${target.voiceName}${meta ? ` (${meta.labelEn})` : ''}. Immediately say one brief natural sentence (under 10 words) in English so the user hears your new voice.]`
-            : `[系统提示：你的语音音色刚刚已切换为 ${target.voiceName}${meta ? `（${meta.labelZh}）` : ''}。请立刻用自然简短的一句中文（10字左右）打个招呼并让用户听听新音色。]`;
+          const confirmPrompt = this.buildVoiceSwitchConfirmPrompt(
+            target.voiceName,
+            target.userTranscript,
+          );
           try {
             if (this.activeMode === 'interactions_live') {
               this.ws.send(
@@ -2882,6 +3461,15 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.detaching = true;
     const prevSessionId = this.attachedOptions?.sessionId;
     const wasConnected = this.isConnected;
+    if (this.externalEventSender) {
+      try {
+        this.externalEventSender({ event_type: 'interaction.complete' });
+      } catch {
+        // Ignore DataChannel teardown race
+      }
+      this.externalEventSender = null;
+    }
+    this.activeTransportKind = 'websocket';
     if (this.abortCleanup) {
       this.abortCleanup();
       this.abortCleanup = null;

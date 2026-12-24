@@ -76,6 +76,21 @@ function resolveSizeBucket(fontSizePx: number): '22' | '28' | '34' | '42' {
   return '42';
 }
 
+function splitVoiceLabel(raw: string): { name: string; tone: string } {
+  const parts = raw.split(/\s*·\s*/);
+  if (parts.length >= 2) {
+    return { name: parts[0]!, tone: parts.slice(1).join(' · ') };
+  }
+  return { name: raw, tone: '' };
+}
+
+function previewSubtitleFontPx(fontSizePx: number): number {
+  if (fontSizePx <= 24) return 12;
+  if (fontSizePx <= 31) return 14;
+  if (fontSizePx <= 38) return 16.5;
+  return 19;
+}
+
 export function OrbAppearanceSettingsSection({
   active,
   theme,
@@ -186,68 +201,67 @@ export function OrbAppearanceSettingsSection({
           {t('settings.appearance.voiceAndSubtitlesTitle')}
         </div>
         <div className="hi0-macset__group">
-          <div
-            className="hi0-macset__row"
-            style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="hi0-macset__row hi0-macset__row--col hi0-macset__voice-section">
+            <div className="hi0-macset__voice-head">
               <span className="hi0-macset__row-title">{t('settings.appearance.voiceLabel')}</span>
-              <span className="hi0-macset__row-sub">{t(VOICE_LABEL_KEYS[preferredVoice])}</span>
+              <span className="hi0-macset__voice-active-pill">
+                {t(VOICE_LABEL_KEYS[preferredVoice])}
+              </span>
             </div>
             <div
               role="radiogroup"
               aria-label={t('settings.appearance.voiceLabel')}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
-                gap: 6,
-              }}
+              className="hi0-macset__voice-grid"
             >
               {CLIENT_LIVE_VOICE_IDS.map((voiceId) => {
                 const selected = preferredVoice === voiceId;
+                const voiceLabel = t(VOICE_LABEL_KEYS[voiceId]);
+                const { name, tone } = splitVoiceLabel(voiceLabel);
                 return (
                   <button
                     key={voiceId}
                     type="button"
                     role="radio"
                     aria-checked={selected}
-                    className="hi0-macset__theme-card"
+                    title={voiceLabel}
+                    className="hi0-macset__voice-card"
                     data-selected={selected}
-                    style={{ padding: '6px 8px' }}
                     onClick={() => handleSelectVoice(voiceId)}
                   >
-                    <span
-                      className="hi0-macset__theme-label"
-                      style={{
-                        width: '100%',
-                        justifyContent: 'space-between',
-                        gap: 4,
-                        fontSize: 12,
-                      }}
-                    >
-                      <span
-                        style={{
-                          minWidth: 0,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {t(VOICE_LABEL_KEYS[voiceId])}
-                      </span>
+                    <span className="hi0-macset__voice-card-top">
+                      <span className="hi0-macset__voice-name">{name}</span>
                       {selected ? (
-                        <span
-                          className="hi0-macset__theme-check"
-                          style={{ flexShrink: 0 }}
-                          aria-hidden="true"
-                        >
-                          <Check size={10} strokeWidth={2.6} />
+                        <span className="hi0-macset__theme-check" aria-hidden="true">
+                          <Check size={9.5} strokeWidth={2.7} />
                         </span>
                       ) : null}
                     </span>
+                    {tone ? <span className="hi0-macset__voice-tone">{tone}</span> : null}
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          <div className="hi0-macset__subtitle-stage-wrap">
+            <div
+              className="hi0-macset__subtitle-stage"
+              data-placement={subtitleStyle.placement}
+              data-hidden={!subtitleStyle.visible || undefined}
+              aria-hidden="true"
+            >
+              {subtitleStyle.visible ? (
+                <span
+                  className="hi0-macset__subtitle-sample"
+                  style={{ fontSize: `${previewSubtitleFontPx(subtitleStyle.fontSizePx)}px` }}
+                >
+                  {t('settings.appearance.subtitlePreviewSample')}
+                </span>
+              ) : (
+                <span className="hi0-macset__subtitle-muted">
+                  {t('settings.appearance.subtitlePreviewHidden')}
+                </span>
+              )}
             </div>
           </div>
 

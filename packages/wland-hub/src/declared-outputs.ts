@@ -365,6 +365,7 @@ export class DeclaredOutputsStore {
         ownerUserId: freshOwner?.userId ?? rec.ownerUserId,
         ownerDisplayName: freshOwner?.displayName ?? rec.ownerDisplayName,
         ownerColor: freshOwner?.color ?? rec.ownerColor,
+        ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
       });
     }
 

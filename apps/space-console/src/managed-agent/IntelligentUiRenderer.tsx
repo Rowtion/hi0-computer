@@ -38,18 +38,25 @@ import {
   syncHi0UiScopeDefaults,
   type Hi0UiActionButtonNode,
   type Hi0UiBarChartNode,
+  type Hi0UiCalloutNode,
   type Hi0UiChecklistNode,
   type Hi0UiDocument,
+  type Hi0UiDonutNode,
+  type Hi0UiEditorialIcon,
   type Hi0UiGap,
+  type Hi0UiHeroStatNode,
+  type Hi0UiListNode,
   type Hi0UiMetricNode,
   type Hi0UiNode,
   type Hi0UiProgressNode,
+  type Hi0UiRangeListNode,
   type Hi0UiSliderNode,
   type Hi0UiSparklineNode,
   type Hi0UiStateMap,
   type Hi0UiStateValue,
   type Hi0UiTableNode,
   type Hi0UiTabsNode,
+  type Hi0UiTimelineNode,
   type Hi0UiTone,
 } from './intelligent-ui-compiler';
 import {
@@ -99,6 +106,8 @@ export interface IntelligentUiRendererProps {
   streaming?: boolean;
   hidePinAction?: boolean;
   hideDocumentHeader?: boolean;
+  /** Suppresses chatbot-style `send_prompt` filler buttons on voice-first Spatial Canvas briefings. */
+  hideVoicePromptButtons?: boolean;
   titleOverride?: string;
   subtitleOverride?: string;
   badgeOverride?: string;
@@ -159,6 +168,484 @@ function mapBadgeTone(tone?: Hi0UiTone): 'neutral' | 'info' | 'success' | 'warni
     return tone;
   }
   return 'neutral';
+}
+
+function renderEditorialIcon(icon: Hi0UiEditorialIcon, size = 24): ReactNode {
+  const commonProps = {
+    width: size,
+    height: size,
+    viewBox: '0 0 32 32',
+    fill: 'none',
+    className: 'hi0-iui__editorial-icon',
+    'aria-hidden': true as const,
+  };
+  switch (icon) {
+    case 'sun':
+      return (
+        <svg {...commonProps}>
+          <circle cx="16" cy="16" r="11.5" className="hi0-iui__icon-sun-halo" />
+          <circle cx="16" cy="16" r="6.8" className="hi0-iui__icon-sun" />
+          <g className="hi0-iui__icon-sun-ray" strokeWidth="1.9" strokeLinecap="round">
+            <line x1="16" y1="3.2" x2="16" y2="5.6" />
+            <line x1="16" y1="26.4" x2="16" y2="28.8" />
+            <line x1="3.2" y1="16" x2="5.6" y2="16" />
+            <line x1="26.4" y1="16" x2="28.8" y2="16" />
+            <line x1="6.95" y1="6.95" x2="8.65" y2="8.65" />
+            <line x1="23.35" y1="23.35" x2="25.05" y2="25.05" />
+            <line x1="25.05" y1="6.95" x2="23.35" y2="8.65" />
+            <line x1="8.65" y1="23.35" x2="6.95" y2="25.05" />
+          </g>
+        </svg>
+      );
+    case 'partly-cloudy':
+      return (
+        <svg {...commonProps}>
+          <circle cx="20.5" cy="11.5" r="5.5" className="hi0-iui__icon-sun" />
+          <path
+            d="M9.5 24.5h12.2a4.3 4.3 0 0 0 .4-8.58 6.2 6.2 0 0 0-11.82-1.2A4.8 4.8 0 0 0 9.5 24.5Z"
+            className="hi0-iui__icon-cloud"
+          />
+        </svg>
+      );
+    case 'cloud':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M8.8 23.8h14.1a4.6 4.6 0 0 0 .5-9.17 6.8 6.8 0 0 0-13.06-1.38A5.2 5.2 0 0 0 8.8 23.8Z"
+            className="hi0-iui__icon-cloud"
+          />
+        </svg>
+      );
+    case 'rain':
+    case 'drizzle':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M8.6 19.8h14.4a4.2 4.2 0 0 0 .45-8.38 6.2 6.2 0 0 0-11.95-1.26A4.7 4.7 0 0 0 8.6 19.8Z"
+            className="hi0-iui__icon-cloud"
+          />
+          <g className="hi0-iui__icon-rain" strokeWidth="2" strokeLinecap="round">
+            <line x1="11.5" y1="23" x2="10.2" y2="27.2" />
+            <line x1="16.5" y1="23" x2="15.2" y2={icon === 'drizzle' ? '26.2' : '27.8'} />
+            <line x1="21.5" y1="23" x2="20.2" y2="27.2" />
+          </g>
+        </svg>
+      );
+    case 'storm':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M8.6 19.2h14.4a4.1 4.1 0 0 0 .45-8.18 6 6 0 0 0-11.85-1.22A4.6 4.6 0 0 0 8.6 19.2Z"
+            className="hi0-iui__icon-cloud"
+          />
+          <path
+            d="M17.2 19.5 13.6 24.4h3.1l-1.3 4.4 5.2-5.8h-3.1l1.2-3.5Z"
+            className="hi0-iui__icon-sun"
+          />
+        </svg>
+      );
+    case 'snow':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M8.6 19.5h14.4a4.2 4.2 0 0 0 .45-8.38 6.2 6.2 0 0 0-11.95-1.26A4.7 4.7 0 0 0 8.6 19.5Z"
+            className="hi0-iui__icon-cloud"
+          />
+          <circle cx="11.5" cy="24.2" r="1.4" className="hi0-iui__icon-rain" />
+          <circle cx="16.2" cy="26.4" r="1.4" className="hi0-iui__icon-rain" />
+          <circle cx="21" cy="24.2" r="1.4" className="hi0-iui__icon-rain" />
+        </svg>
+      );
+    case 'fog':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M9 17.5h13.8a3.8 3.8 0 0 0 .4-7.58 5.6 5.6 0 0 0-10.9-1.12A4.2 4.2 0 0 0 9 17.5Z"
+            className="hi0-iui__icon-cloud"
+          />
+          <g className="hi0-iui__icon-mist" strokeWidth="2" strokeLinecap="round">
+            <line x1="7.5" y1="21.5" x2="24.5" y2="21.5" />
+            <line x1="10" y1="25.5" x2="22" y2="25.5" />
+          </g>
+        </svg>
+      );
+    case 'wind':
+      return (
+        <svg {...commonProps}>
+          <g className="hi0-iui__icon-rain" strokeWidth="2.1" strokeLinecap="round">
+            <path d="M5 13h14.5a2.8 2.8 0 1 0-2.8-2.8" />
+            <path d="M5 18h18.5a2.5 2.5 0 1 1-2.5 2.5" />
+            <path d="M8 23h7.5" />
+          </g>
+        </svg>
+      );
+    case 'moon':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M21.4 20.6A8.8 8.8 0 0 1 11.4 10.6a8.8 8.8 0 1 0 10 10Z"
+            className="hi0-iui__icon-moon"
+          />
+        </svg>
+      );
+    case 'trend-up':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M6 22 13 15l4.2 4.2L26 10.4M20.5 10.4H26v5.5"
+            className="hi0-iui__icon-success"
+            strokeWidth="2.3"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'trend-down':
+      return (
+        <svg {...commonProps}>
+          <path
+            d="M6 10.4 13 17.4l4.2-4.2L26 22M20.5 22H26v-5.5"
+            className="hi0-iui__icon-danger"
+            strokeWidth="2.3"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'clock':
+      return (
+        <svg {...commonProps}>
+          <circle cx="16" cy="16" r="10.2" className="hi0-iui__icon-accent-stroke" strokeWidth="2.1" />
+          <path
+            d="M16 10.5V16l4 2.5"
+            className="hi0-iui__icon-accent-stroke"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'globe':
+      return (
+        <svg {...commonProps}>
+          <circle cx="16" cy="16" r="10.2" className="hi0-iui__icon-accent-stroke" strokeWidth="1.9" />
+          <ellipse cx="16" cy="16" rx="4.6" ry="10.2" className="hi0-iui__icon-accent-stroke" strokeWidth="1.7" />
+          <line x1="6" y1="16" x2="26" y2="16" className="hi0-iui__icon-accent-stroke" strokeWidth="1.7" />
+        </svg>
+      );
+    case 'compass':
+      return (
+        <svg {...commonProps}>
+          <circle cx="16" cy="16" r="10.2" className="hi0-iui__icon-accent-stroke" strokeWidth="1.9" />
+          <polygon points="19.8,12.2 17.4,17.4 12.2,19.8 14.6,14.6" className="hi0-iui__icon-sun" />
+        </svg>
+      );
+  }
+}
+
+function renderHeroStatNode(
+  node: Hi0UiHeroStatNode,
+  state: Hi0UiStateMap,
+  key: string,
+): ReactNode {
+  const evaluated = node.expression
+    ? evaluateHi0UiExpression(node.expression, state)
+    : null;
+  let displayValue = '—';
+  if (evaluated !== null) {
+    displayValue = formatHi0UiNumber(evaluated, {
+      format: node.format,
+      decimals: node.decimals,
+      prefix: node.prefix,
+    });
+  } else if (typeof node.value === 'number') {
+    displayValue = formatHi0UiNumber(node.value, {
+      format: node.format,
+      decimals: node.decimals,
+      prefix: node.prefix,
+    });
+  } else if (typeof node.value === 'string') {
+    displayValue = `${node.prefix ?? ''}${node.value}`;
+  }
+
+  return (
+    <div key={key} className="hi0-iui__hero-stat" data-tone={node.tone}>
+      <div className="hi0-iui__hero-main">
+        {node.icon ? (
+          <span className="hi0-iui__hero-icon">
+            {renderEditorialIcon(node.icon, 46)}
+          </span>
+        ) : null}
+        <span className="hi0-iui__hero-value tabular-nums">
+          {displayValue}
+          {node.unit ? <span className="hi0-iui__hero-unit">{node.unit}</span> : null}
+        </span>
+      </div>
+      {node.label || node.detail || node.delta ? (
+        <div className="hi0-iui__hero-copy">
+          <div className="hi0-iui__hero-label-row">
+            {node.label ? <span className="hi0-iui__hero-label">{node.label}</span> : null}
+            {node.delta ? (
+              <span className="hi0-iui__hero-delta tabular-nums" data-tone={node.tone ?? 'info'}>
+                {node.delta}
+              </span>
+            ) : null}
+          </div>
+          {node.detail ? <p className="hi0-iui__hero-detail">{node.detail}</p> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function renderRangeListNode(node: Hi0UiRangeListNode, key: string): ReactNode {
+  const allLows = node.items.map((it) => it.low);
+  const allHighs = node.items.map((it) => it.high);
+  const allCurrents = node.items
+    .map((it) => it.current)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const domainMin = node.min ?? Math.min(...allLows, ...allCurrents);
+  const domainMax = node.max ?? Math.max(...allHighs, ...allCurrents);
+  const span = Math.max(0.001, domainMax - domainMin);
+  const hasMeta = node.items.some((it) => Boolean(it.icon || it.badge));
+  const unit = node.unit ?? '';
+  const palette =
+    node.palette ??
+    (unit.includes('°') || node.items.some((it) => Boolean(it.icon)) ? 'thermal' : 'editorial');
+
+  return (
+    <div
+      key={key}
+      className="hi0-iui__rangelist"
+      data-palette={palette}
+      data-has-meta={hasMeta ? 'true' : undefined}
+    >
+      {node.title ? <div className="hi0-iui__section-title">{node.title}</div> : null}
+      <div className="hi0-iui__rangelist-rows">
+        {node.items.map((item, idx) => {
+          const rawLeft = ((item.low - domainMin) / span) * 100;
+          const rawRight = ((item.high - domainMin) / span) * 100;
+          const leftPct = Math.max(0, Math.min(92, rawLeft));
+          const widthPct = Math.max(8, Math.min(100 - leftPct, rawRight - leftPct));
+          const bgScalePct = (100 / widthPct) * 100;
+          const bgPosPct = widthPct >= 99.5 ? 0 : (leftPct / (100 - widthPct)) * 100;
+          const currentPct =
+            typeof item.current === 'number' && Number.isFinite(item.current)
+              ? Math.max(2, Math.min(98, ((item.current - domainMin) / span) * 100))
+              : null;
+          const lowText = item.lowLabel ?? `${formatHi0UiNumber(item.low)}${unit}`;
+          const highText = item.highLabel ?? `${formatHi0UiNumber(item.high)}${unit}`;
+
+          return (
+            <div key={`${idx}-${item.label}`} className="hi0-iui__rangelist-row">
+              <span className="hi0-iui__rangelist-label">{item.label}</span>
+              {hasMeta ? (
+                <span className="hi0-iui__rangelist-meta">
+                  {item.icon ? renderEditorialIcon(item.icon, 19) : null}
+                  {item.badge ? (
+                    <span className="hi0-iui__rangelist-badge tabular-nums">{item.badge}</span>
+                  ) : null}
+                </span>
+              ) : null}
+              <span className="hi0-iui__rangelist-bound hi0-iui__rangelist-bound--low tabular-nums">
+                {lowText}
+              </span>
+              <div className="hi0-iui__rangelist-track" aria-hidden="true">
+                <span
+                  className="hi0-iui__rangelist-fill"
+                  data-tone={item.tone}
+                  style={{
+                    left: `${leftPct.toFixed(2)}%`,
+                    width: `${widthPct.toFixed(2)}%`,
+                    backgroundSize: `${bgScalePct.toFixed(1)}% 100%`,
+                    backgroundPosition: `${bgPosPct.toFixed(2)}% 0%`,
+                  }}
+                />
+                {currentPct !== null ? (
+                  <span
+                    className="hi0-iui__rangelist-marker"
+                    style={{ left: `${currentPct.toFixed(2)}%` }}
+                  />
+                ) : null}
+              </div>
+              <span className="hi0-iui__rangelist-bound hi0-iui__rangelist-bound--high tabular-nums">
+                {highText}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      {node.footnote ? <div className="hi0-iui__rangelist-footnote">{node.footnote}</div> : null}
+    </div>
+  );
+}
+
+function renderDonutNode(
+  node: Hi0UiDonutNode,
+  state: Hi0UiStateMap,
+  key: string,
+): ReactNode {
+  const computed = node.items.map((it) => {
+    const rawVal = it.expression
+      ? (evaluateHi0UiExpression(it.expression, state) ?? it.value ?? 0)
+      : (it.value ?? 0);
+    const val = Number.isFinite(rawVal) ? Math.max(0, rawVal) : 0;
+    return { ...it, numericValue: val };
+  });
+  const total = computed.reduce((acc, item) => acc + item.numericValue, 0);
+  const positiveCount = computed.filter((it) => it.numericValue > 0).length;
+  const radius = 50;
+  const circumference = 2 * Math.PI * radius;
+  const gapLen = positiveCount > 1 ? 3 : 0;
+
+  let runningOffset = 0;
+  const slices = computed.map((item, idx) => {
+    const share = total > 0 ? item.numericValue / total : 0;
+    const rawArc = share * circumference;
+    const segLen = rawArc > 0 ? Math.max(2, rawArc - gapLen) : 0;
+    const offset = runningOffset;
+    runningOffset += rawArc;
+    const pctNum = share * 100;
+    const pctLabel =
+      item.percent ??
+      (pctNum > 0 && pctNum < 1 ? '<1%' : `${Math.round(pctNum)}%`);
+    const valLabel =
+      item.displayValue ??
+      `${formatHi0UiNumber(item.numericValue)}${node.unit ? node.unit : ''}`;
+    return {
+      ...item,
+      idx,
+      segLen,
+      offset,
+      pctLabel,
+      valLabel,
+    };
+  });
+
+  const centerMain =
+    node.centerValue !== undefined
+      ? typeof node.centerValue === 'number'
+        ? formatHi0UiNumber(node.centerValue)
+        : node.centerValue
+      : formatHi0UiNumber(total);
+  const centerSub = node.centerLabel ?? node.unit ?? '';
+
+  return (
+    <div key={key} className="hi0-iui__donut">
+      {node.title || node.subtitle ? (
+        <div className="hi0-iui__donut-head">
+          {node.title ? <div className="hi0-iui__section-title">{node.title}</div> : null}
+          {node.subtitle ? <div className="hi0-iui__donut-sub">{node.subtitle}</div> : null}
+        </div>
+      ) : null}
+      <div className="hi0-iui__donut-layout">
+        <div className="hi0-iui__donut-ring">
+          <svg
+            className="hi0-iui__donut-svg"
+            viewBox="0 0 136 136"
+            role="img"
+            aria-label={node.title || 'Distribution chart'}
+          >
+            <circle
+              cx="68"
+              cy="68"
+              r={radius}
+              fill="none"
+              strokeWidth="14"
+              className="hi0-iui__donut-track"
+            />
+            <g transform="rotate(-90 68 68)">
+              {slices.map((s) =>
+                s.segLen > 0 ? (
+                  <circle
+                    key={`${s.idx}-${s.label}`}
+                    cx="68"
+                    cy="68"
+                    r={radius}
+                    fill="none"
+                    strokeWidth="14"
+                    strokeDasharray={`${s.segLen.toFixed(2)} ${(circumference - s.segLen).toFixed(2)}`}
+                    strokeDashoffset={(-s.offset).toFixed(2)}
+                    className="hi0-iui__donut-slice"
+                    data-series={s.idx % 5}
+                    data-tone={s.tone}
+                  />
+                ) : null,
+              )}
+            </g>
+          </svg>
+          <div className="hi0-iui__donut-center">
+            <span className="hi0-iui__donut-center-val tabular-nums">{centerMain}</span>
+            {centerSub ? <span className="hi0-iui__donut-center-label">{centerSub}</span> : null}
+          </div>
+        </div>
+        <div className="hi0-iui__donut-legend">
+          {slices.map((s) => (
+            <div key={`${s.idx}-${s.label}`} className="hi0-iui__donut-row">
+              <span
+                className="hi0-iui__donut-dot"
+                data-series={s.idx % 5}
+                data-tone={s.tone}
+                aria-hidden="true"
+              />
+              <span className="hi0-iui__donut-label">{s.label}</span>
+              <span className="hi0-iui__donut-val tabular-nums">{s.valLabel}</span>
+              <span className="hi0-iui__donut-pct tabular-nums">{s.pctLabel}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function renderCalloutNode(node: Hi0UiCalloutNode, key: string): ReactNode {
+  return (
+    <aside key={key} className="hi0-iui__callout" data-tone={node.tone ?? 'neutral'}>
+      {node.title ? <div className="hi0-iui__callout-title">{node.title}</div> : null}
+      {node.content ? <p className="hi0-iui__callout-body">{node.content}</p> : null}
+      {node.items && node.items.length > 0 ? (
+        <ul className="hi0-iui__callout-list">
+          {node.items.map((item, idx) => (
+            <li key={idx}>{item}</li>
+          ))}
+        </ul>
+      ) : null}
+    </aside>
+  );
+}
+
+function renderTimelineNode(node: Hi0UiTimelineNode, key: string): ReactNode {
+  return (
+    <div key={key} className="hi0-iui__timeline">
+      {node.title ? <div className="hi0-iui__section-title">{node.title}</div> : null}
+      <ol className="hi0-iui__timeline-list">
+        {node.items.map((item, idx) => {
+          const status = item.status ?? 'upcoming';
+          return (
+            <li
+              key={`${idx}-${item.title}`}
+              className="hi0-iui__timeline-item"
+              data-status={status}
+              data-tone={item.tone}
+            >
+              <span className="hi0-iui__timeline-rail" aria-hidden="true">
+                <span className="hi0-iui__timeline-dot" />
+                {idx < node.items.length - 1 ? <span className="hi0-iui__timeline-line" /> : null}
+              </span>
+              <div className="hi0-iui__timeline-body">
+                {item.time ? (
+                  <div className="hi0-iui__timeline-time tabular-nums">{item.time}</div>
+                ) : null}
+                <div className="hi0-iui__timeline-title">{item.title}</div>
+                {item.detail ? <p className="hi0-iui__timeline-detail">{item.detail}</p> : null}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
 }
 
 function renderSparklineNode(node: Hi0UiSparklineNode, key: string): ReactNode {
@@ -255,12 +742,14 @@ function renderBarChartNode(
       : Math.max(1, ...computed.map((c) => Math.abs(c.numericValue)));
 
   if (node.orientation === 'vertical') {
-    const svgW = 240;
-    const svgH = 92;
-    const barAreaH = 68;
+    const svgW = 280;
+    const svgH = 122;
+    const topLabelH = 18;
+    const bottomLabelH = 22;
+    const barAreaH = svgH - topLabelH - bottomLabelH;
     const count = Math.max(1, computed.length);
     const slotW = svgW / count;
-    const barW = Math.max(10, Math.min(34, slotW * 0.62));
+    const barW = Math.max(14, Math.min(40, slotW * 0.56));
 
     return (
       <div key={key} className="hi0-iui__barchart hi0-iui__barchart--vertical">
@@ -273,18 +762,25 @@ function renderBarChartNode(
         >
           {computed.map((item, idx) => {
             const ratio = Math.max(0, Math.min(1, Math.abs(item.numericValue) / maxVal));
-            const h = Math.max(3, ratio * barAreaH);
+            const h = Math.max(4, ratio * barAreaH);
             const x = idx * slotW + (slotW - barW) / 2;
-            const y = 4 + (barAreaH - h);
+            const y = topLabelH + (barAreaH - h);
+            const valLabel =
+              item.displayValue ??
+              `${formatHi0UiNumber(item.numericValue)}${node.unit ? node.unit : ''}`;
             return (
-              <g key={`${idx}-${item.label}`} data-tone={item.tone ?? 'info'}>
+              <g
+                key={`${idx}-${item.label}`}
+                data-series={idx % 5}
+                data-tone={item.tone}
+              >
                 <rect
                   className="hi0-iui__barchart-vtrack"
                   x={x}
-                  y={4}
+                  y={topLabelH}
                   width={barW}
                   height={barAreaH}
-                  rx={4}
+                  rx={5}
                 />
                 <rect
                   className="hi0-iui__barchart-vfill"
@@ -292,15 +788,23 @@ function renderBarChartNode(
                   y={y}
                   width={barW}
                   height={h}
-                  rx={4}
+                  rx={5}
                 />
+                <text
+                  className="hi0-iui__barchart-vval"
+                  x={idx * slotW + slotW / 2}
+                  y={Math.max(11, y - 5)}
+                  textAnchor="middle"
+                >
+                  {valLabel.slice(0, 12)}
+                </text>
                 <text
                   className="hi0-iui__barchart-vlabel"
                   x={idx * slotW + slotW / 2}
-                  y={svgH - 4}
+                  y={svgH - 5}
                   textAnchor="middle"
                 >
-                  {item.label.slice(0, 8)}
+                  {item.label.slice(0, 14)}
                 </text>
               </g>
             );
@@ -323,7 +827,8 @@ function renderBarChartNode(
             <div
               key={`${idx}-${item.label}`}
               className="hi0-iui__barchart-row"
-              data-tone={item.tone ?? 'info'}
+              data-series={idx % 5}
+              data-tone={item.tone}
             >
               <div className="hi0-iui__barchart-meta">
                 <span className="hi0-iui__barchart-label">{item.label}</span>
@@ -331,18 +836,18 @@ function renderBarChartNode(
               </div>
               <svg
                 className="hi0-iui__barchart-hbar"
-                viewBox="0 0 200 7"
+                viewBox="0 0 240 6"
                 preserveAspectRatio="none"
                 aria-hidden="true"
               >
-                <rect className="hi0-iui__barchart-htrack" x={0} y={0} width={200} height={7} rx={3.5} />
+                <rect className="hi0-iui__barchart-htrack" x={0} y={0} width={240} height={6} rx={3} />
                 <rect
                   className="hi0-iui__barchart-hfill"
                   x={0}
                   y={0}
-                  width={Math.max(3, (pct / 100) * 200)}
-                  height={7}
-                  rx={3.5}
+                  width={Math.max(4, (pct / 100) * 240)}
+                  height={6}
+                  rx={3}
                 />
               </svg>
             </div>
@@ -360,6 +865,7 @@ export function IntelligentUiRenderer({
   streaming = false,
   hidePinAction = false,
   hideDocumentHeader = false,
+  hideVoicePromptButtons,
   titleOverride,
   subtitleOverride,
   badgeOverride,
@@ -368,6 +874,9 @@ export function IntelligentUiRenderer({
 }: IntelligentUiRendererProps) {
   const { t } = useI18n();
   const baseId = useId();
+  const suppressSendPrompt = hideVoicePromptButtons ?? surface === 'canvas';
+  const [sentButtonKeys, setSentButtonKeys] = useState<Record<string, boolean>>({});
+  const sentTimersRef = useRef<Map<string, number>>(new Map());
   const ctxHandlers = useIntelligentUiActions();
   const handlers: Hi0UiHostActionHandlers = useMemo(
     () => ({ ...ctxHandlers, ...onAction }),
@@ -395,10 +904,17 @@ export function IntelligentUiRenderer({
   const pinTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    const timers = sentTimersRef.current;
     return () => {
       if (pinTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(pinTimerRef.current);
         pinTimerRef.current = null;
+      }
+      if (typeof window !== 'undefined') {
+        for (const tid of timers.values()) {
+          window.clearTimeout(tid);
+        }
+        timers.clear();
       }
     };
   }, []);
@@ -448,7 +964,7 @@ export function IntelligentUiRenderer({
   }, [document, handlers, scopeKey]);
 
   const handleActionButton = useCallback(
-    (node: Hi0UiActionButtonNode) => {
+    (node: Hi0UiActionButtonNode, pathKey: string) => {
       switch (node.intent) {
         case 'send_prompt': {
           const text = interpolateHi0UiPrompt(
@@ -457,6 +973,21 @@ export function IntelligentUiRenderer({
             node.includeState,
           );
           handlers.onSendPrompt?.(text);
+          setSentButtonKeys((prev) => ({ ...prev, [pathKey]: true }));
+          if (typeof window !== 'undefined') {
+            const existing = sentTimersRef.current.get(pathKey);
+            if (existing !== undefined) window.clearTimeout(existing);
+            const tid = window.setTimeout(() => {
+              sentTimersRef.current.delete(pathKey);
+              setSentButtonKeys((prev) => {
+                if (!prev[pathKey]) return prev;
+                const next = { ...prev };
+                delete next[pathKey];
+                return next;
+              });
+            }, 1800);
+            sentTimersRef.current.set(pathKey, tid);
+          }
           break;
         }
         case 'launch_app': {
@@ -487,6 +1018,93 @@ export function IntelligentUiRenderer({
     },
     [handlers, state],
   );
+
+  const renderList = (node: Hi0UiListNode, key: string): ReactNode => {
+    const ListTag = node.ordered ? 'ol' : 'ul';
+    return (
+      <div key={key} className="hi0-iui__list">
+        {node.title ? <div className="hi0-iui__section-title">{node.title}</div> : null}
+        <ListTag className="hi0-iui__list-items" data-ordered={node.ordered ? 'true' : undefined}>
+          {node.items.map((item, idx) => {
+            const indexLabel =
+              item.index ?? (node.ordered ? String(idx + 1).padStart(2, '0') : undefined);
+            const url = isValidHi0UiActionUrl(item.sourceUrl) ? item.sourceUrl : null;
+            const inner = (
+              <>
+                {indexLabel ? (
+                  <span className="hi0-iui__list-index tabular-nums" aria-hidden="true">
+                    {indexLabel}
+                  </span>
+                ) : item.icon ? (
+                  <span className="hi0-iui__list-icon">
+                    {renderEditorialIcon(item.icon, 20)}
+                  </span>
+                ) : (
+                  <span className="hi0-iui__list-bullet" data-tone={item.tone} aria-hidden="true" />
+                )}
+                <div className="hi0-iui__list-copy">
+                  <div className="hi0-iui__list-title">{item.title}</div>
+                  {item.detail ? <p className="hi0-iui__list-detail">{item.detail}</p> : null}
+                </div>
+                {item.meta || url ? (
+                  <div className="hi0-iui__list-tail">
+                    {item.meta ? (
+                      <span
+                        className="hi0-iui__list-meta tabular-nums"
+                        data-tone={item.tone}
+                      >
+                        {item.meta}
+                      </span>
+                    ) : null}
+                    {url ? (
+                      <ArrowUpRight
+                        size={13}
+                        strokeWidth={2}
+                        className="hi0-iui__list-link-icon"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
+            );
+            return (
+              <li
+                key={`${idx}-${item.title}`}
+                className="hi0-iui__list-row"
+                data-has-source={url ? 'true' : undefined}
+                data-tone={item.tone}
+              >
+                {url ? (
+                  <button
+                    type="button"
+                    className="hi0-iui__list-btn"
+                    title={url}
+                    onPointerEnter={() => handlers.onHoverUrl?.(url)}
+                    onPointerLeave={() => handlers.onHoverUrl?.(null)}
+                    onFocus={() => handlers.onHoverUrl?.(url)}
+                    onBlur={() => handlers.onHoverUrl?.(null)}
+                    onClick={() => {
+                      handlers.onHoverUrl?.(null);
+                      if (handlers.onOpenUrl) {
+                        handlers.onOpenUrl(url);
+                      } else if (typeof window !== 'undefined') {
+                        window.open(url, '_blank', 'noopener,noreferrer');
+                      }
+                    }}
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div className="hi0-iui__list-static">{inner}</div>
+                )}
+              </li>
+            );
+          })}
+        </ListTag>
+      </div>
+    );
+  };
 
   const renderMetric = (node: Hi0UiMetricNode, key: string): ReactNode => {
     const evaluated = node.expression
@@ -520,6 +1138,13 @@ export function IntelligentUiRenderer({
           resolvedTone = deltaNum > 0 ? 'success' : deltaNum < 0 ? 'danger' : 'neutral';
         }
       }
+    } else if (deltaLabel && !resolvedTone) {
+      const trimmedDelta = deltaLabel.trim();
+      if (/^\+/.test(trimmedDelta)) {
+        resolvedTone = 'success';
+      } else if (/^[-−]/.test(trimmedDelta)) {
+        resolvedTone = 'danger';
+      }
     }
 
     return (
@@ -531,9 +1156,12 @@ export function IntelligentUiRenderer({
             {node.unit ? <span className="hi0-iui__metric-unit">{node.unit}</span> : null}
           </span>
           {deltaLabel ? (
-            <Badge size="sm" tone={mapBadgeTone(resolvedTone)}>
+            <span
+              className="hi0-iui__metric-delta tabular-nums"
+              data-tone={resolvedTone ?? 'neutral'}
+            >
               {deltaLabel}
-            </Badge>
+            </span>
           ) : null}
         </div>
       </div>
@@ -732,13 +1360,19 @@ export function IntelligentUiRenderer({
             />
           </div>
         ) : null}
-        <div className="hi0-iui__table-wrap">
+        <div
+          className="hi0-iui__table-wrap"
+          tabIndex={0}
+          role="region"
+          aria-label={node.columns.map((c) => c.label).join(' · ') || 'Data table'}
+        >
           <table className="hi0-iui__table">
             <thead>
               <tr>
                 {node.columns.map((col) => (
                   <th
                     key={col.key}
+                    scope="col"
                     style={{ textAlign: col.align ?? (col.numeric ? 'right' : 'left') }}
                   >
                     {col.label}
@@ -782,9 +1416,10 @@ export function IntelligentUiRenderer({
                           : undefined
                       }
                     >
-                      {node.columns.map((col) => {
+                      {node.columns.map((col, colIdx) => {
                         const rawCell = row[col.key];
                         const isNumeric = col.numeric || typeof rawCell === 'number';
+                        const isLastCol = colIdx === node.columns.length - 1;
                         const text =
                           typeof rawCell === 'number'
                             ? formatHi0UiNumber(rawCell)
@@ -800,6 +1435,14 @@ export function IntelligentUiRenderer({
                             style={{ textAlign: col.align ?? (isNumeric ? 'right' : 'left') }}
                           >
                             {text}
+                            {rowSourceUrl && isLastCol ? (
+                              <ArrowUpRight
+                                size={11.5}
+                                strokeWidth={2}
+                                className="hi0-iui__table-link-icon"
+                                aria-hidden="true"
+                              />
+                            ) : null}
                           </td>
                         );
                       })}
@@ -822,7 +1465,10 @@ export function IntelligentUiRenderer({
         let cardSourceHost = '';
         if (cardSourceUrl) {
           try {
-            cardSourceHost = new URL(cardSourceUrl).hostname.replace(/^www\./, '');
+            const parsedHost = new URL(cardSourceUrl).hostname.replace(/^www\./, '');
+            if (!/(?:^|\.)(?:vertexaisearch\.cloud\.google\.com|grounding\.googleapis\.com)$/i.test(parsedHost)) {
+              cardSourceHost = parsedHost;
+            }
           } catch {
             cardSourceHost = '';
           }
@@ -882,31 +1528,61 @@ export function IntelligentUiRenderer({
         );
       }
 
-      case 'stack':
+      case 'stack': {
+        const rendered = node.children
+          .map((child, idx) => renderNode(child, `${pathKey}.${idx}`))
+          .filter((item) => item !== null && item !== undefined);
+        if (rendered.length === 0) return null;
         return (
           <div
             key={pathKey}
             className="hi0-iui__stack"
             style={{ gap: `${resolveGapPx(node.gap, 10)}px` }}
           >
-            {node.children.map((child, idx) => renderNode(child, `${pathKey}.${idx}`))}
+            {rendered}
           </div>
         );
+      }
 
-      case 'row':
+      case 'row': {
+        const hasWeightedChild = node.children.some((child) => typeof child.weight === 'number');
+        const rendered = node.children
+          .map((child, idx) => {
+            const el = renderNode(child, `${pathKey}.${idx}`);
+            if (el === null || el === undefined) return null;
+            if (!hasWeightedChild) return el;
+            const weight = typeof child.weight === 'number' ? child.weight : 1;
+            return (
+              <div
+                key={`${pathKey}.${idx}.w`}
+                className="hi0-iui__row-slot"
+                style={{ flex: `${weight} 1 0%` }}
+              >
+                {el}
+              </div>
+            );
+          })
+          .filter((item) => item !== null && item !== undefined);
+        if (rendered.length === 0) return null;
         return (
           <div
             key={pathKey}
             className="hi0-iui__row"
-            data-align={node.align ?? 'center'}
-            data-wrap={node.wrap !== false ? 'true' : undefined}
-            style={{ gap: `${resolveGapPx(node.gap, 8)}px` }}
+            data-align={node.align ?? (hasWeightedChild ? 'stretch' : 'center')}
+            data-wrap={!hasWeightedChild && node.wrap !== false ? 'true' : undefined}
+            data-weighted={hasWeightedChild ? 'true' : undefined}
+            style={{ gap: `${resolveGapPx(node.gap, hasWeightedChild ? 16 : 8)}px` }}
           >
-            {node.children.map((child, idx) => renderNode(child, `${pathKey}.${idx}`))}
+            {rendered}
           </div>
         );
+      }
 
-      case 'grid':
+      case 'grid': {
+        const rendered = node.children
+          .map((child, idx) => renderNode(child, `${pathKey}.${idx}`))
+          .filter((item) => item !== null && item !== undefined);
+        if (rendered.length === 0) return null;
         return (
           <div
             key={pathKey}
@@ -918,9 +1594,10 @@ export function IntelligentUiRenderer({
               } as CSSProperties
             }
           >
-            {node.children.map((child, idx) => renderNode(child, `${pathKey}.${idx}`))}
+            {rendered}
           </div>
         );
+      }
 
       case 'tabs':
         return renderTabs(node, pathKey);
@@ -934,6 +1611,24 @@ export function IntelligentUiRenderer({
 
       case 'metric':
         return renderMetric(node, pathKey);
+
+      case 'hero-stat':
+        return renderHeroStatNode(node, state, pathKey);
+
+      case 'range-list':
+        return renderRangeListNode(node, pathKey);
+
+      case 'donut':
+        return renderDonutNode(node, state, pathKey);
+
+      case 'callout':
+        return renderCalloutNode(node, pathKey);
+
+      case 'list':
+        return renderList(node, pathKey);
+
+      case 'timeline':
+        return renderTimelineNode(node, pathKey);
 
       case 'sparkline':
         return renderSparklineNode(node, pathKey);
@@ -1081,8 +1776,12 @@ export function IntelligentUiRenderer({
         return renderChecklist(node, pathKey);
 
       case 'action-button': {
+        if (suppressSendPrompt && node.intent === 'send_prompt') {
+          return null;
+        }
         const hoverUrl =
           node.intent === 'open_url' && isValidHi0UiActionUrl(node.url) ? node.url : null;
+        const isSent = Boolean(sentButtonKeys[pathKey]);
         return (
           <Button
             key={pathKey}
@@ -1095,10 +1794,20 @@ export function IntelligentUiRenderer({
             onBlur={hoverUrl ? () => handlers.onHoverUrl?.(null) : undefined}
             onClick={() => {
               if (hoverUrl) handlers.onHoverUrl?.(null);
-              handleActionButton(node);
+              handleActionButton(node, pathKey);
             }}
           >
-            {node.label}
+            {isSent ? (
+              <>
+                <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                <span>{t('managed.iui.promptSent')}</span>
+              </>
+            ) : (
+              <>
+                <span>{node.label}</span>
+                {hoverUrl ? <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" /> : null}
+              </>
+            )}
           </Button>
         );
       }

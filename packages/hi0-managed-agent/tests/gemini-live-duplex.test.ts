@@ -425,9 +425,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       `Expected concise system_instruction (<950 chars), got ${sysInst.length} chars`,
     );
     assert.ok(
-      sysInst.includes('yield immediately') &&
+      sysInst.includes('resourcefully') &&
         sysInst.includes('ground claims in tool results'),
-      'system_instruction must preserve concise yielding and grounded tool honesty',
+      'system_instruction must stay minimal, resourceful, and grounded in tool results',
     );
     assert.ok(sysInst.includes('worker_running: false'));
     assert.ok(sysInst.includes('open_windows_count: 1'));
@@ -450,9 +450,15 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'open_url_or_app'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'browser_action'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'desktop_input'));
+    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'get_current_time'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'get_live_stage_status'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'dispatch_or_steer_worker'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'stop_active_worker'));
+    assert.match(
+      sysInst,
+      /local_time:\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\(/,
+      'system_instruction must include current local date, time, weekday, and timezone',
+    );
     assert.ok(
       sysInst.includes('spoken language'),
       'system_instruction must match the user spoken language concisely without rule bloat',
@@ -661,6 +667,41 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(openReflexRes.pageTitle, 'Hacker News');
     assert.equal('note' in openReflexRes, false);
 
+    // Query `get_current_time` (zero-latency local clock)
+    activePeer.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_time_01',
+      name: 'get_current_time',
+      arguments: {},
+    });
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_time_01',
+        ),
+      1_500,
+      'get_current_time function_result',
+    );
+    const timeResultMsg = receivedWireMessages.find(
+      (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_time_01',
+    )!.msg;
+    const parsedTimeResult = JSON.parse(String(timeResultMsg.result)) as {
+      ok: boolean;
+      date: string;
+      time: string;
+      weekday: string;
+      timezone: string;
+      utcOffset: string;
+      formatted: string;
+    };
+    assert.equal(parsedTimeResult.ok, true);
+    assert.match(parsedTimeResult.date, /^\d{4}-\d{2}-\d{2}$/);
+    assert.match(parsedTimeResult.time, /^\d{2}:\d{2}:\d{2}$/);
+    assert.ok(parsedTimeResult.weekday.length > 0);
+    assert.ok(parsedTimeResult.timezone.length > 0);
+    assert.match(parsedTimeResult.utcOffset, /^UTC[+-]\d{2}:\d{2}$/);
+    assert.ok(parsedTimeResult.formatted.includes(parsedTimeResult.date));
+
     // Push worker milestone & query `get_live_stage_status`
     transport.pushWorkerMilestone({
       kind: 'turn.completed',
@@ -688,12 +729,15 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_status_01',
     )!.msg;
     const parsedStatusResult = JSON.parse(String(statusResultMsg.result)) as {
+      currentTime?: { date: string; time: string; timezone: string; formatted: string };
       workerRunning: boolean;
       openWindows: Array<{ title: string }>;
       openWindowsCount: number;
       recentMilestones: Array<{ summary: string }>;
       snapshot: string;
     };
+    assert.match(parsedStatusResult.currentTime?.date ?? '', /^\d{4}-\d{2}-\d{2}$/);
+    assert.match(parsedStatusResult.currentTime?.time ?? '', /^\d{2}:\d{2}:\d{2}$/);
     assert.equal(parsedStatusResult.workerRunning, true);
     assert.equal(parsedStatusResult.openWindowsCount, 1);
     assert.equal(parsedStatusResult.openWindows[0]?.title, 'Hi0 Stage Dashboard');
@@ -1029,8 +1073,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         `System instructions and tool schemas must contain zero single-scenario anchor ${anchor}`,
       );
     }
-    assert.match(managedPrompt, /open_sources/);
-    assert.match(managedPrompt, /queries=/);
+    assert.ok(managedPrompt.length < 1_600, `managedPrompt must stay minimal (<1600 chars), got ${managedPrompt.length}`);
+    assert.match(managedPrompt, /resourcefully/);
     assert.equal(capturedOpenInputs.length, 2);
     assert.deepEqual(capturedOpenInputs[0]?.urls, [
       'https://example.com/ai-report',
@@ -1342,7 +1386,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(normalizeSubtitleStylePatch({}), null);
 
     let style = { ...DEFAULT_LIVE_SUBTITLE_STYLE };
-    assert.equal(style.fontSizePx, 28);
+    assert.equal(style.fontSizePx, 24);
     assert.equal(style.color, 'auto');
     assert.equal(style.placement, 'top');
     assert.equal(style.visible, true);
@@ -1358,7 +1402,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       placement: 'bottom',
     });
     style = applySubtitleStylePatch(style, biggerRedBottom!);
-    assert.equal(style.fontSizePx, 34);
+    assert.equal(style.fontSizePx, 28);
     assert.equal(style.color, '#EF4444');
     assert.equal(style.placement, 'bottom');
 
@@ -1371,11 +1415,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     // Relative `scale` compounds across consecutive "make it bigger again" commands + `fontSizeDelta`
     style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ reset: true })!);
     style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ scale: 1.25 })!);
-    assert.equal(style.fontSizePx, 35);
+    assert.equal(style.fontSizePx, 30);
     style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ scale: 1.25 })!);
-    assert.equal(style.fontSizePx, 44);
+    assert.equal(style.fontSizePx, 38);
     style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ fontSizeDelta: -10 })!);
-    assert.equal(style.fontSizePx, 34);
+    assert.equal(style.fontSizePx, 28);
 
     // Hide & reset
     style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ visible: false })!);
@@ -1839,7 +1883,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     });
 
     // Concise system instruction: under 500 chars, zero RULE: bloat, no awkward "system settings" self-advertisement
-    assert.ok(LIVE_VOICE_SYSTEM_INSTRUCTION.length < 500);
+    assert.ok(LIVE_VOICE_SYSTEM_INSTRUCTION.length < 300);
     assert.doesNotMatch(LIVE_VOICE_SYSTEM_INSTRUCTION, /RULE:|System Settings|configure_system/i);
 
     const createPayloads: Array<Record<string, unknown>> = [];
@@ -1906,6 +1950,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     }));
     assert.equal(transport.currentVoiceName, 'Aoede');
     assert.deepEqual(createPayloads[0]?.generation_config, {
+      thinking_level: 'low',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.match(String(createPayloads[0]?.system_instruction), /current_voice: Aoede/);
@@ -1927,6 +1972,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.currentVoiceName, 'Puck');
     assert.equal(createPayloads.length, 2);
     assert.deepEqual(createPayloads[1]?.generation_config, {
+      thinking_level: 'low',
       speech_config: [{ voice: 'Puck' }],
     });
     assert.match(String(createPayloads[1]?.system_instruction), /current_voice: Puck/);
@@ -2238,6 +2284,183 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.match(promptsSeen[1] ?? '', /<startup_error>/);
     assert.match(promptsSeen[1] ?? '', /TypeError/);
     assert.equal(smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark')).ok, true);
+
+    // P0-1 Security Regression: isolated child-process smoke test must block VM constructor escape
+    // and terminate infinite loops in DOMContentLoaded / rAF callbacks without hanging host.
+    const escapeHtml =
+      '<!DOCTYPE html><html><body><script>const p = document.constructor.constructor("return process")(); p.exit(0);</script></body></html>';
+    const escapeCheck = smokeTestInteractiveHtmlApp(escapeHtml);
+    assert.equal(escapeCheck.ok, false);
+
+    const infiniteLoopHtml =
+      '<!DOCTYPE html><html><body><script>document.addEventListener("DOMContentLoaded", () => { while (true) {} });</script></body></html>';
+    const loopCheck = smokeTestInteractiveHtmlApp(infiniteLoopHtml);
+    assert.equal(loopCheck.ok, false);
+
     await sidecar.close();
+  });
+
+  it('configures high-sensitivity auto VAD on gemini-live-1 WebRTC and emits deduped barge-in on post-stop user speech start', async () => {
+    const createBodies: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      createBodies.push(parsed);
+      return new Response(
+        JSON.stringify({ id: `int_test_${createBodies.length}`, status: 'idle' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const liveTransport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcKey_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    const events: ManagedDuplexAudioEvent[] = [];
+    liveTransport.subscribe((ev) => events.push(ev));
+
+    await liveTransport.prepareWebRtcInteraction(
+      { sessionId: 'msess_barge', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_barge', isRunning: false, recentMessages: [] }),
+    );
+    liveTransport.attachWebRtcDataChannelBridge(() => true);
+
+    const genCfg = createBodies[0]?.generation_config as Record<string, unknown>;
+    assert.equal(
+      'audio_config' in (genCfg ?? {}),
+      false,
+      'Must use Google calibrated default VAD (omitting aggressive start_of_speech_sensitivity: high that triggers phantom barge-ins on laptop acoustics)',
+    );
+
+    // Normal user follow-up after `output.audio.stop` must NOT emit spurious `audio.barge_in`
+    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.audio.start' });
+    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.audio.stop' });
+    liveTransport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_u1',
+      source: 'user',
+    });
+    assert.equal(events.filter((e) => e.type === 'audio.barge_in').length, 0);
+
+    // Authoritative `output.interrupted` emits exactly one deduped `audio.barge_in`
+    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.interrupted' });
+    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.interrupted' });
+
+    const bargeIns = events.filter((e) => e.type === 'audio.barge_in');
+    assert.equal(bargeIns.length, 1, 'Expected exactly one deduped audio.barge_in event');
+
+    // Verify gemini-live-duplex-1 omits custom VAD audio_config and does NOT force turn-based cut-off
+    const duplexTransport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcKey_02',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    const duplexEvents: ManagedDuplexAudioEvent[] = [];
+    duplexTransport.subscribe((ev) => duplexEvents.push(ev));
+
+    await duplexTransport.prepareWebRtcInteraction(
+      { sessionId: 'msess_duplex', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_duplex', isRunning: false, recentMessages: [] }),
+    );
+    duplexTransport.attachWebRtcDataChannelBridge(() => true);
+    const duplexGenCfg = createBodies[1]?.generation_config as Record<string, unknown>;
+    assert.equal('audio_config' in (duplexGenCfg ?? {}), false);
+
+    duplexTransport.handleExternalUpstreamEvent({ event_type: 'output.audio.start' });
+    duplexTransport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_du1',
+      source: 'user',
+    });
+    assert.equal(
+      duplexEvents.filter((e) => e.type === 'audio.barge_in').length,
+      0,
+      'Duplex 1 full-duplex overlapping speech must not hard-cut on user transcript start',
+    );
+  });
+
+  it('holds WebRTC voice-switch announce prompt until interaction.connected and does not prematurely mute old voice during prepareWebRtcInteraction', async () => {
+    let resolveSecondCreate: (() => void) | null = null;
+    let createCalls = 0;
+    const fetchMock: typeof fetch = async () => {
+      createCalls += 1;
+      if (createCalls === 2) {
+        await new Promise<void>((r) => {
+          resolveSecondCreate = r;
+        });
+      }
+      return new Response(
+        JSON.stringify({ id: `int_voice_${createCalls}`, status: 'idle' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const renegotiates: Array<{ interactionId: string; announcePrompt?: string }> = [];
+    const sentDcPayloads: Array<Record<string, unknown>> = [];
+    const events: ManagedDuplexAudioEvent[] = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeVoiceSwitchKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (info) => renegotiates.push(info),
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_vs', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_vs', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge((p) => {
+      sentDcPayloads.push(p);
+      return true;
+    });
+
+    // Kick off WebRTC voice switch while old voice is finishing its confirmation sentence
+    const switchPromise = transport.switchVoice('Puck', {
+      announce: true,
+      userTranscript: '换个音色吧',
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      events.filter((e) => e.type === 'audio.barge_in').length,
+      0,
+      'Must NOT prematurely emit audio.barge_in while prepareWebRtcInteraction is still in flight',
+    );
+
+    resolveSecondCreate!();
+    assert.equal(await switchPromise, true);
+    assert.equal(renegotiates.length, 1);
+    assert.ok(renegotiates[0]?.announcePrompt);
+
+    // Simulate new DataChannel opening BEFORE `interaction.connected` arrives
+    transport.attachWebRtcDataChannelBridge(
+      (p) => {
+        sentDcPayloads.push(p);
+        return true;
+      },
+      { emitReady: false },
+    );
+    transport.queueWebRtcAnnouncePrompt(renegotiates[0]!.announcePrompt!);
+    assert.equal(
+      sentDcPayloads.length,
+      0,
+      'Announce prompt must wait for interaction.connected so Google does not drop it',
+    );
+
+    // The exact moment Google emits `interaction.connected`, announce prompt fires cleanly
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
+    assert.equal(sentDcPayloads.length, 1);
+    assert.equal(sentDcPayloads[0]?.event_type, 'input');
+    await transport.detach();
   });
 });

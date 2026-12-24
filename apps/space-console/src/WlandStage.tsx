@@ -15,6 +15,7 @@ import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
 import {
+  findMatchingWindows,
   resolveWindowAppBadge,
   type GuestAppInfo,
 } from './app-catalog';
@@ -30,6 +31,7 @@ import {
 import {
   Hi0BrowserWindow,
   isNewTabBrowserUrl,
+  makeSpatialWaylandCardId,
   matchBrowserTabBySourceUrl,
   resolveEffectiveBrowserLayoutMode,
   resolveOptimalSafeInsetsForObstacle,
@@ -38,8 +40,11 @@ import {
   type BrowserRect,
   type BrowserStageLayoutMode,
   type BrowserTabItem,
+  type SpatialWaylandCardItem,
   type ViewportObstacleBox,
+  type WaylandCanvasProjection,
 } from './components/Hi0BrowserWindow';
+import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import {
   computeContainedRect,
   createHostBrowserWindowEntry,
@@ -62,7 +67,7 @@ import {
 } from './lib/hub-auth';
 import {
   dismissSpatialDeliverable,
-  useSpatialDeliverable,
+  useSpatialDeliverables,
 } from './managed-agent/spatial-deliverable-store';
 
 export type RuntimeAppId = string;
@@ -121,6 +126,8 @@ export interface WlandStageProps {
   onBrowserCanvasSummaryChange?: (summary: ActiveBrowserCanvasSummary) => void;
   floatingObstacleRect?: ViewportObstacleBox | null;
   highlightedSourceUrl?: string | null;
+  /** Optional live window-level Agent Task Card sharing the Unified Spatial Canvas strip. */
+  spatialTaskWindow?: SpatialTaskWindowData | null;
 }
 
 type DragSnapZone = 'left' | 'right' | 'maximize' | null;
@@ -322,7 +329,7 @@ function attachWindowDecorations(
   el.dataset.maximized = String(viewWin.maximized);
   el.dataset.fullscreen = String(viewWin.fullscreen);
 
-  if (!isAgentReadOnly) {
+  if (!isAgentReadOnly && el.dataset.spatialCard !== 'true') {
     if (hasChrome && viewWin.maximized) {
       wl.engine.setWindowPosition(
         viewWin.conn,
@@ -658,6 +665,7 @@ function syncAllWindows(
   onDragSnapChange: (zone: DragSnapZone) => void,
   zCoord: WindowZCoordinator,
   onWaylandStageSync?: WaylandStageSyncCallback,
+  isUnifiedSpatialStage = false,
 ): WindowEntry[] {
   const entries = wl.windows();
   const activeKeys = new Set(entries.map((e) => e.key));
@@ -701,7 +709,7 @@ function syncAllWindows(
     }
   }
 
-  if (initializedKnownKeys.current && controlState !== 'AGENT_CONTROL') {
+  if (initializedKnownKeys.current && controlState !== 'AGENT_CONTROL' && !isUnifiedSpatialStage) {
     const visibleEntries = entries.filter((e) => !e.minimized && !hiddenKeys.has(e.key));
     const newlyAppeared = visibleEntries.filter((e) => !knownKeys.has(e.key));
     const existingVisible = visibleEntries.filter((e) => knownKeys.has(e.key));
@@ -822,8 +830,12 @@ function syncAllWindows(
       onDragSnapChange,
       isAgentReadOnly,
     );
-    vw.element.style.zIndex = String(effectiveZ);
-    vw.element.style.display = isHidden ? 'none' : '';
+    if (isUnifiedSpatialStage) {
+      vw.element.dataset.spatialCard = 'true';
+    } else {
+      vw.element.style.zIndex = String(effectiveZ);
+      vw.element.style.display = isHidden ? 'none' : '';
+    }
     vw.element.dataset.minimized = String(isHidden);
     vw.element.dataset.focused = String(isFocused);
     vw.element.dataset.controlState = controlState;
@@ -834,37 +846,39 @@ function syncAllWindows(
 
   // Uniformly fit all visible standalone Wayland windows during read-only AGENT_CONTROL
   // using their combined visual bounding box so split-screen left/right layouts never collapse.
-  if (isAgentReadOnly && stageVp) {
-    const fitInputs: AgentStageWindowInput[] = [];
-    for (const item of standaloneWindows) {
-      if (item.isHidden) continue;
-      const surfW = item.vw.element.offsetWidth;
-      const surfH = item.vw.element.offsetHeight;
-      if (surfW <= 0 || surfH <= 0) continue;
-      fitInputs.push({
-        key: item.vw.key,
-        x: item.vw.element.offsetLeft,
-        y: item.vw.element.offsetTop,
-        width: surfW,
-        height: surfH,
-        titlebarHeight: item.vw.fullscreen ? 0 : TITLEBAR_HEIGHT,
-      });
-    }
-    const fits = computeAgentStageWindowFits(fitInputs, stageVp);
-    for (const item of standaloneWindows) {
-      const fit = item.isHidden ? undefined : fits.get(item.vw.key);
-      if (fit && fit.needsTransform) {
-        item.vw.element.style.transformOrigin = 'top left';
-        item.vw.element.style.transform = `translate3d(${fit.translateX}px, ${fit.translateY}px, 0) scale(${fit.scale})`;
-      } else {
+  if (!isUnifiedSpatialStage) {
+    if (isAgentReadOnly && stageVp) {
+      const fitInputs: AgentStageWindowInput[] = [];
+      for (const item of standaloneWindows) {
+        if (item.isHidden) continue;
+        const surfW = item.vw.element.offsetWidth;
+        const surfH = item.vw.element.offsetHeight;
+        if (surfW <= 0 || surfH <= 0) continue;
+        fitInputs.push({
+          key: item.vw.key,
+          x: item.vw.element.offsetLeft,
+          y: item.vw.element.offsetTop,
+          width: surfW,
+          height: surfH,
+          titlebarHeight: item.vw.fullscreen ? 0 : TITLEBAR_HEIGHT,
+        });
+      }
+      const fits = computeAgentStageWindowFits(fitInputs, stageVp);
+      for (const item of standaloneWindows) {
+        const fit = item.isHidden ? undefined : fits.get(item.vw.key);
+        if (fit && fit.needsTransform) {
+          item.vw.element.style.transformOrigin = 'top left';
+          item.vw.element.style.transform = `translate3d(${fit.translateX}px, ${fit.translateY}px, 0) scale(${fit.scale})`;
+        } else {
+          item.vw.element.style.transform = '';
+          item.vw.element.style.transformOrigin = '';
+        }
+      }
+    } else {
+      for (const item of standaloneWindows) {
         item.vw.element.style.transform = '';
         item.vw.element.style.transformOrigin = '';
       }
-    }
-  } else {
-    for (const item of standaloneWindows) {
-      item.vw.element.style.transform = '';
-      item.vw.element.style.transformOrigin = '';
     }
   }
 
@@ -928,6 +942,7 @@ export function WlandStage({
   onBrowserCanvasSummaryChange,
   floatingObstacleRect = null,
   highlightedSourceUrl = null,
+  spatialTaskWindow = null,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
   const [stageAppleInst, setStageAppleInst] = useState<{
@@ -1110,6 +1125,7 @@ export function WlandStage({
   const userPickedBrowserTabRef = useRef(false);
   const isAgentControlRef = useRef(false);
   const [browserMinimized, setBrowserMinimized] = useState<boolean>(() => {
+    if (clientId !== 'mcp-console') return false;
     try {
       return sessionStorage.getItem('hi0.browser.minimized') === '1';
     } catch {
@@ -1121,19 +1137,35 @@ export function WlandStage({
   const [browserZIndex, setBrowserZIndex] = useState(100);
   const [browserPreferredLayout, setBrowserPreferredLayout] =
     useState<BrowserStageLayoutMode | null>(null);
-  const spatialDeliverable = useSpatialDeliverable();
-  const hasSpatialDeliverable = Boolean(spatialDeliverable);
+  const spatialDeliverables = useSpatialDeliverables();
+  const spatialDeliverable =
+    spatialDeliverables.length > 0
+      ? (spatialDeliverables[spatialDeliverables.length - 1] ?? null)
+      : null;
+  const hasSpatialDeliverable = spatialDeliverables.length > 0;
   const browserPreferredLayoutRef = useRef<BrowserStageLayoutMode | null>(browserPreferredLayout);
   browserPreferredLayoutRef.current = browserPreferredLayout;
   const hasSpatialDeliverableRef = useRef(hasSpatialDeliverable);
   hasSpatialDeliverableRef.current = hasSpatialDeliverable;
-  const lastDeliverableIdForRevealRef = useRef<string | null>(
-    spatialDeliverable?.outputId ?? null,
+  const knownDeliverableIdsForRevealRef = useRef<Set<string>>(
+    new Set(spatialDeliverables.map((item) => item.outputId)),
   );
   const [waylandWindowSummary, setWaylandWindowSummary] = useState<{
     count: number;
     titles: string[];
   }>({ count: 0, titles: [] });
+  const unifiedSpatialStage = clientId !== 'mcp-console';
+  const unifiedSpatialStageRef = useRef(unifiedSpatialStage);
+  unifiedSpatialStageRef.current = unifiedSpatialStage;
+  const [waylandSpatialCards, setWaylandSpatialCards] = useState<SpatialWaylandCardItem[]>([]);
+  const waylandSpatialCardsRef = useRef<SpatialWaylandCardItem[]>([]);
+  const [focusedWaylandKey, setFocusedWaylandKey] = useState<string | null>(null);
+  const focusedWaylandKeyRef = useRef<string | null>(null);
+  focusedWaylandKeyRef.current = focusedWaylandKey;
+  const knownWaylandKeysForFocusRef = useRef<Set<string>>(new Set());
+  const waylandProjectionRef = useRef<WaylandCanvasProjection>({ mode: 'hidden' });
+  const lastRequestedWaylandSizeRef = useRef<Map<string, string>>(new Map());
+  const animatedWaylandKeysRef = useRef<Set<string>>(new Set());
   const userPositionedBrowserRef = useRef(false);
   const computeDefaultBrowserRect = (
     vw: number,
@@ -1328,39 +1360,47 @@ export function WlandStage({
 
     let changedAny = false;
     if (decision.action === 'lower' || decision.action === 'yield') {
-      const inFullscreenOverview =
-        !showBrowserInstallGuideRef.current &&
-        resolveEffectiveBrowserLayoutMode(
-          apiBrowserTabsRef.current.length,
-          browserPreferredLayoutRef.current,
-          hasSpatialDeliverableRef.current,
-        ) === 'overview';
-      // Fullscreen 100vw×100vh Spatial Overview acts like Mission Control / Niri Overview:
-      // when a Wayland desktop app takes focus, stash the fullscreen tiled overlay cleanly so
-      // Wayland windows float over the real desktop wallpaper instead of a 4-card Chrome wall.
-      if (inFullscreenOverview && !browserMinimizedRef.current) {
-        browserMinimizedRef.current = true;
-        setBrowserMinimized(true);
-        try {
-          sessionStorage.setItem('hi0.browser.minimized', '1');
-        } catch {
-          // Ignore
+      if (unifiedSpatialStageRef.current) {
+        if (browserFocusedRef.current !== decision.nextFocused) {
+          browserFocusedRef.current = decision.nextFocused;
+          setBrowserFocused(decision.nextFocused);
+          changedAny = true;
         }
-        changedAny = true;
-      }
-      if (browserFocusedRef.current !== decision.nextFocused) {
-        browserFocusedRef.current = decision.nextFocused;
-        setBrowserFocused(decision.nextFocused);
-        changedAny = true;
-      }
-      if (
-        decision.loweredZIndex !== undefined &&
-        browserZIndexRef.current > decision.loweredZIndex
-      ) {
-        windowZMapRef.current.set(HOST_BROWSER_WINDOW_KEY, decision.loweredZIndex);
-        browserZIndexRef.current = decision.loweredZIndex;
-        setBrowserZIndex(decision.loweredZIndex);
-        changedAny = true;
+      } else {
+        const inFullscreenOverview =
+          !showBrowserInstallGuideRef.current &&
+          resolveEffectiveBrowserLayoutMode(
+            apiBrowserTabsRef.current.length,
+            browserPreferredLayoutRef.current,
+            hasSpatialDeliverableRef.current,
+          ) === 'overview';
+        // Fullscreen 100vw×100vh Spatial Overview acts like Mission Control / Niri Overview:
+        // when a Wayland desktop app takes focus, stash the fullscreen tiled overlay cleanly so
+        // Wayland windows float over the real desktop wallpaper instead of a 4-card Chrome wall.
+        if (inFullscreenOverview && !browserMinimizedRef.current) {
+          browserMinimizedRef.current = true;
+          setBrowserMinimized(true);
+          try {
+            sessionStorage.setItem('hi0.browser.minimized', '1');
+          } catch {
+            // Ignore
+          }
+          changedAny = true;
+        }
+        if (browserFocusedRef.current !== decision.nextFocused) {
+          browserFocusedRef.current = decision.nextFocused;
+          setBrowserFocused(decision.nextFocused);
+          changedAny = true;
+        }
+        if (
+          decision.loweredZIndex !== undefined &&
+          browserZIndexRef.current > decision.loweredZIndex
+        ) {
+          windowZMapRef.current.set(HOST_BROWSER_WINDOW_KEY, decision.loweredZIndex);
+          browserZIndexRef.current = decision.loweredZIndex;
+          setBrowserZIndex(decision.loweredZIndex);
+          changedAny = true;
+        }
       }
     } else if (decision.action === 'raise') {
       if (!decision.nextMinimized && browserMinimizedRef.current) {
@@ -1460,7 +1500,15 @@ export function WlandStage({
     } catch {
       // Ignore
     }
-    if (preferOverview && apiBrowserTabsRef.current.length >= 2) {
+    if (unifiedSpatialStageRef.current) {
+      setFocusedWaylandKey(null);
+      focusedWaylandKeyRef.current = null;
+      if (preferOverview) {
+        setBrowserPreferredLayout('overview');
+      } else {
+        setBrowserPreferredLayout('single');
+      }
+    } else if (preferOverview && apiBrowserTabsRef.current.length >= 2) {
       setBrowserPreferredLayout('overview');
     }
     focusActiveBrowserSurface();
@@ -1468,6 +1516,21 @@ export function WlandStage({
   };
 
   const minimizeHostBrowser = () => {
+    if (unifiedSpatialStageRef.current) {
+      const totalCards =
+        apiBrowserTabsRef.current.length +
+        waylandSpatialCardsRef.current.length +
+        (hasSpatialDeliverableRef.current ? 1 : 0);
+      if (totalCards >= 2) {
+        setFocusedWaylandKey(null);
+        focusedWaylandKeyRef.current = null;
+        setBrowserPreferredLayout('overview');
+        wlandRef.current?.input.blur();
+        requestAnimationFrame(() => publishCurrent());
+        return;
+      }
+      return;
+    }
     setBrowserMinimized(true);
     browserMinimizedRef.current = true;
     try {
@@ -1481,6 +1544,20 @@ export function WlandStage({
   };
 
   const switchToWaylandDesktop = () => {
+    if (unifiedSpatialStageRef.current) {
+      const targetCard = waylandSpatialCardsRef.current[0];
+      if (targetCard) {
+        setBrowserMinimized(false);
+        browserMinimizedRef.current = false;
+        setFocusedWaylandKey(targetCard.key);
+        focusedWaylandKeyRef.current = targetCard.key;
+        setBrowserPreferredLayout('single');
+        const wlNow = wlandRef.current;
+        wlNow?.windows().find((w) => w.key === targetCard.key)?.raise();
+        requestAnimationFrame(() => publishCurrent());
+      }
+      return;
+    }
     const inFullscreenOverview =
       !showBrowserInstallGuideRef.current &&
       resolveEffectiveBrowserLayoutMode(
@@ -1635,6 +1712,94 @@ export function WlandStage({
     setDragSnapZone(zone);
   }).current;
 
+  const applyWaylandCanvasProjection = (proj: WaylandCanvasProjection) => {
+    waylandProjectionRef.current = proj;
+    if (!unifiedSpatialStageRef.current) return;
+    const wl = wlandRef.current;
+    if (!wl) return;
+    const viewWins = wl.view.windows();
+    const requestSizeIfChanged = (vw: ViewWindow, targetW: number, targetH: number) => {
+      const w = Math.max(240, Math.round(targetW));
+      const h = Math.max(160, Math.round(targetH));
+      const sig = `${w}x${h}`;
+      if (lastRequestedWaylandSizeRef.current.get(vw.key) === sig) return;
+      lastRequestedWaylandSizeRef.current.set(vw.key, sig);
+      wl.engine.requestResize(vw.conn, vw.surface, w, h);
+    };
+
+    const overlayZ = Math.max(121, browserZIndexRef.current + 1);
+    for (const vw of viewWins) {
+      vw.element.dataset.spatialCard = 'true';
+      if (proj.mode === 'hidden') {
+        vw.element.dataset.spatialOverview = 'true';
+        vw.element.dataset.spatialNeighbor = 'false';
+        vw.element.dataset.spatialAnimating = 'false';
+        vw.element.style.display = 'none';
+        vw.element.style.pointerEvents = 'none';
+        continue;
+      }
+
+      const slot = proj.placements.get(vw.key);
+      if (!slot) {
+        vw.element.dataset.spatialOverview = 'true';
+        vw.element.dataset.spatialNeighbor = 'false';
+        vw.element.dataset.spatialAnimating = 'false';
+        vw.element.style.display = 'none';
+        vw.element.style.pointerEvents = 'none';
+        continue;
+      }
+
+      const isInteractive = slot.interactive && !isAgentControlRef.current;
+      vw.element.dataset.spatialOverview = isInteractive ? 'false' : 'true';
+      vw.element.dataset.spatialNeighbor = slot.stripNeighbor ? 'true' : 'false';
+      vw.element.dataset.spatialPanning = proj.panning ? 'true' : 'false';
+      vw.element.style.display = '';
+      vw.element.style.zIndex = String(isInteractive ? overlayZ + 1 : overlayZ);
+      vw.element.style.pointerEvents = isInteractive ? 'auto' : 'none';
+      vw.element.style.left = '0px';
+      vw.element.style.top = '0px';
+      vw.element.style.transformOrigin = '0 0';
+
+      if (Math.abs(slot.scale - 1) < 0.01 || !lastRequestedWaylandSizeRef.current.has(vw.key)) {
+        requestSizeIfChanged(vw, slot.bodyWidth, slot.bodyHeight);
+      }
+      if (isInteractive) {
+        wl.engine.setWindowPosition(
+          vw.conn,
+          vw.surface,
+          Math.round(slot.screenX),
+          Math.round(slot.screenY),
+        );
+      }
+
+      const targetTransform = `translate3d(${slot.screenX.toFixed(2)}px, ${slot.screenY.toFixed(2)}px, 0) scale(${slot.scale.toFixed(5)}, ${slot.scale.toFixed(5)})`;
+
+      if (!animatedWaylandKeysRef.current.has(vw.key)) {
+        animatedWaylandKeysRef.current.add(vw.key);
+        if (
+          slot.enterFromScreenX !== undefined &&
+          slot.enterFromScreenY !== undefined &&
+          !proj.panning
+        ) {
+          vw.element.dataset.spatialAnimating = 'false';
+          vw.element.style.transform = `translate3d(${slot.enterFromScreenX.toFixed(2)}px, ${slot.enterFromScreenY.toFixed(2)}px, 0) scale(${slot.scale.toFixed(5)}, ${slot.scale.toFixed(5)})`;
+          void vw.element.offsetWidth;
+          vw.element.dataset.spatialAnimating = 'true';
+          vw.element.style.transform = targetTransform;
+        } else {
+          vw.element.dataset.spatialAnimating = 'false';
+          vw.element.style.transform = targetTransform;
+          requestAnimationFrame(() => {
+            vw.element.dataset.spatialAnimating = 'true';
+          });
+        }
+      } else {
+        vw.element.dataset.spatialAnimating = 'true';
+        vw.element.style.transform = targetTransform;
+      }
+    }
+  };
+
   const withHostBrowserWindowEntry = (entries: WindowEntry[]): WindowEntry[] => {
     const hasTabs = hostBrowser.isHostBrowserModeRef.current && apiBrowserTabsRef.current.length > 0;
     const hasGuide = showBrowserInstallGuideRef.current && !hostBrowser.isHostBrowserModeRef.current;
@@ -1648,12 +1813,23 @@ export function WlandStage({
       apiBrowserTabsRef.current.find((tab) => tab.id === browserActiveTabIdRef.current) ??
       apiBrowserTabsRef.current[0];
     const hidden = browserMinimizedRef.current;
+    const isBrowserSpotlightFocused = unifiedSpatialStageRef.current
+      ? !hidden &&
+        !nativeFocusedRef.current &&
+        focusedWaylandKeyRef.current === null &&
+        resolveEffectiveBrowserLayoutMode(
+          apiBrowserTabsRef.current.length,
+          browserPreferredLayoutRef.current,
+          hasSpatialDeliverableRef.current,
+          waylandSpatialCardsRef.current.length,
+        ) === 'single'
+      : !hidden && browserFocusedRef.current && !nativeFocusedRef.current;
     return [
       ...entries,
       createHostBrowserWindowEntry({
         key: HOST_BROWSER_WINDOW_KEY,
         title: activeTab?.title || 'Chromium',
-        focused: !hidden && browserFocusedRef.current && !nativeFocusedRef.current,
+        focused: isBrowserSpotlightFocused,
         maximized: browserMaximizedRef.current,
         minimized: hidden,
         onRestore: () => restoreHostBrowser(),
@@ -1666,8 +1842,8 @@ export function WlandStage({
 
   const syncWaylandSummaryFromList = (list: readonly WindowEntry[]) => {
     const waylandWins = list.filter((w) => w.key !== HOST_BROWSER_WINDOW_KEY);
-    // If a Wayland window explicitly holds focus while Fullscreen Web Overview is open, stash the overview
     if (
+      !unifiedSpatialStageRef.current &&
       !browserMinimizedRef.current &&
       !showBrowserInstallGuideRef.current &&
       waylandWins.some((w) => !w.minimized && w.focused) &&
@@ -1681,6 +1857,75 @@ export function WlandStage({
       browserMinimizedRef.current = true;
       setBrowserMinimized(true);
     }
+
+    if (unifiedSpatialStageRef.current) {
+      const visibleWayland = waylandWins.filter((w) => !w.minimized);
+      const nextCards: SpatialWaylandCardItem[] = visibleWayland.map((w) => {
+        const badge = resolveWindowAppBadge(w.appId, appsRef.current, w.title);
+        const matchedApp =
+          appsRef.current.find((a) => findMatchingWindows([w], a).length > 0) ?? null;
+        return {
+          key: w.key,
+          cardId: makeSpatialWaylandCardId(w.key),
+          appId: matchedApp?.id || w.appId || 'desktop',
+          title: (badge.label || w.title || w.appId || 'Application').trim(),
+          app: matchedApp,
+          bodyWidth: 1040,
+          bodyHeight: 660,
+        };
+      });
+
+      const prevKnown = knownWaylandKeysForFocusRef.current;
+      let newestKey: string | null = null;
+      for (const c of nextCards) {
+        if (!prevKnown.has(c.key)) {
+          newestKey = c.key;
+        }
+      }
+      knownWaylandKeysForFocusRef.current = new Set(nextCards.map((c) => c.key));
+      for (const k of Array.from(lastRequestedWaylandSizeRef.current.keys())) {
+        if (!knownWaylandKeysForFocusRef.current.has(k)) {
+          lastRequestedWaylandSizeRef.current.delete(k);
+        }
+      }
+      for (const k of Array.from(animatedWaylandKeysRef.current)) {
+        if (!knownWaylandKeysForFocusRef.current.has(k)) {
+          animatedWaylandKeysRef.current.delete(k);
+        }
+      }
+
+      const prevCards = waylandSpatialCardsRef.current;
+      const cardsChanged =
+        prevCards.length !== nextCards.length ||
+        prevCards.some(
+          (item, idx) =>
+            item.key !== nextCards[idx]?.key ||
+            item.title !== nextCards[idx]?.title ||
+            item.appId !== nextCards[idx]?.appId,
+        );
+      if (cardsChanged) {
+        waylandSpatialCardsRef.current = nextCards;
+        setWaylandSpatialCards(nextCards);
+      }
+
+      if (newestKey && !isAgentControlRef.current) {
+        setBrowserMinimized(false);
+        browserMinimizedRef.current = false;
+        focusedWaylandKeyRef.current = newestKey;
+        setFocusedWaylandKey(newestKey);
+        browserPreferredLayoutRef.current = 'single';
+        setBrowserPreferredLayout('single');
+      } else if (
+        focusedWaylandKeyRef.current &&
+        !nextCards.some((c) => c.key === focusedWaylandKeyRef.current)
+      ) {
+        const fallbackWayland =
+          apiBrowserTabsRef.current.length === 0 ? (nextCards[nextCards.length - 1] ?? null) : null;
+        focusedWaylandKeyRef.current = fallbackWayland ? fallbackWayland.key : null;
+        setFocusedWaylandKey(focusedWaylandKeyRef.current);
+      }
+    }
+
     const nextTitles = waylandWins
       .map((w) => {
         const badge = resolveWindowAppBadge(w.appId, appsRef.current, w.title);
@@ -1700,34 +1945,94 @@ export function WlandStage({
     });
   };
 
+  const decorateUnifiedSpatialEntries = (rawList: WindowEntry[]): WindowEntry[] => {
+    if (!unifiedSpatialStageRef.current) return rawList;
+    const isSingleMode =
+      resolveEffectiveBrowserLayoutMode(
+        apiBrowserTabsRef.current.length,
+        browserPreferredLayoutRef.current,
+        hasSpatialDeliverableRef.current,
+        waylandSpatialCardsRef.current.length,
+      ) === 'single';
+    return rawList.map((entry) => {
+      if (entry.key === HOST_BROWSER_WINDOW_KEY) return entry;
+      const isFocused =
+        !entry.minimized &&
+        !nativeFocusedRef.current &&
+        isSingleMode &&
+        focusedWaylandKeyRef.current === entry.key;
+      return {
+        ...entry,
+        focused: isFocused,
+        raise() {
+          hiddenKeysRef.current.delete(entry.key);
+          setBrowserMinimized(false);
+          browserMinimizedRef.current = false;
+          focusedWaylandKeyRef.current = entry.key;
+          setFocusedWaylandKey(entry.key);
+          browserPreferredLayoutRef.current = 'single';
+          setBrowserPreferredLayout('single');
+          const wlNow = wlandRef.current;
+          const live = wlNow?.windows().find((w) => w.key === entry.key);
+          if (live) {
+            live.setVisible(true);
+            if (live.minimized) live.restore();
+            live.raise();
+          }
+          requestAnimationFrame(() => publishCurrent());
+        },
+        restore() {
+          this.raise();
+        },
+        minimize() {
+          const totalCards =
+            apiBrowserTabsRef.current.length +
+            waylandSpatialCardsRef.current.length +
+            (hasSpatialDeliverableRef.current ? 1 : 0);
+          if (totalCards >= 2) {
+            focusedWaylandKeyRef.current = null;
+            setFocusedWaylandKey(null);
+            browserPreferredLayoutRef.current = 'overview';
+            setBrowserPreferredLayout('overview');
+            wlandRef.current?.input.blur();
+            requestAnimationFrame(() => publishCurrent());
+          }
+        },
+      };
+    });
+  };
+
   const publishCurrent = () => {
     const wl = wlandRef.current;
     if (!wl) {
-      const list = withHostBrowserWindowEntry([]);
+      const list = decorateUnifiedSpatialEntries(withHostBrowserWindowEntry([]));
       syncWaylandSummaryFromList(list);
       setLiveSurfaceCount(list.length);
       onWindowsChangeRef.current?.(list, { webgl: 0, canvas2d: 0 });
       reportWindowsToHub(list);
       return;
     }
-    const list = withHostBrowserWindowEntry(
-      syncAllWindows(
-        wl,
-        appsRef.current,
-        controlStateRef.current,
-        hiddenKeysRef.current,
-        knownKeysRef.current,
-        initializedKnownKeysRef,
-        lastFocusedRef,
-        pendingSnapsRef.current,
-        containerRef.current,
-        publishCurrent,
-        setDragSnapStable,
-        buildZCoordinator(),
-        handleWaylandStageSync,
-      ),
+    const rawSync = syncAllWindows(
+      wl,
+      appsRef.current,
+      controlStateRef.current,
+      hiddenKeysRef.current,
+      knownKeysRef.current,
+      initializedKnownKeysRef,
+      lastFocusedRef,
+      pendingSnapsRef.current,
+      containerRef.current,
+      publishCurrent,
+      setDragSnapStable,
+      buildZCoordinator(),
+      handleWaylandStageSync,
+      unifiedSpatialStageRef.current,
     );
-    syncWaylandSummaryFromList(list);
+    syncWaylandSummaryFromList(rawSync);
+    const list = decorateUnifiedSpatialEntries(withHostBrowserWindowEntry(rawSync));
+    if (unifiedSpatialStageRef.current) {
+      applyWaylandCanvasProjection(waylandProjectionRef.current);
+    }
     setLiveSurfaceCount(list.length);
     onWindowsChangeRef.current?.(list, wl.view.stats);
     reportWindowsToHub(list);
@@ -1781,13 +2086,49 @@ export function WlandStage({
     };
   }, []);
 
-  // Keep Hi0 Browser window comfortably sized & centered until user manually drags/resizes,
-  // and always clamp inside narrow viewports so it never clips off-screen or gets stuck tiny after 0x0 mount.
+  // Keep Unified Spatial Spotlight card (or MCP browser window) comfortably centered inside
+  // the unobstructed stage work area (clearing Top Dynamic Island & Spirit Orb).
   useEffect(() => {
-    if (browserMaximized) return;
     const vw = stageViewport.width;
     const vh = stageViewport.height;
     if (vw < 320 || vh < 260) return;
+
+    if (unifiedSpatialStage) {
+      const obsInsets = resolveOptimalSafeInsetsForObstacle(
+        { left: 0, top: 0, right: vw, bottom: vh },
+        floatingObstacleRect,
+        16,
+      );
+      const safeLeft = Math.max(20, obsInsets.left + 20);
+      const safeTop = Math.max(58, obsInsets.top + 14);
+      const safeRight = Math.max(safeLeft + 320, vw - Math.max(20, obsInsets.right + 20));
+      const safeBottom = Math.max(safeTop + 260, vh - Math.max(24, obsInsets.bottom + 20));
+      const availW = safeRight - safeLeft;
+      const availH = safeBottom - safeTop;
+      const next: BrowserRect = browserMaximized
+        ? { x: safeLeft, y: safeTop, width: availW, height: availH }
+        : (() => {
+            const w = Math.min(availW, Math.max(680, Math.round(availW * 0.86)), 1180);
+            const h = Math.min(availH, Math.max(440, Math.round(availH * 0.88)), 760);
+            return {
+              x: Math.round(safeLeft + (availW - w) / 2),
+              y: Math.round(safeTop + (availH - h) / 2),
+              width: w,
+              height: h,
+            };
+          })();
+      setBrowserRect((prev) =>
+        prev.x === next.x &&
+        prev.y === next.y &&
+        prev.width === next.width &&
+        prev.height === next.height
+          ? prev
+          : next,
+      );
+      return;
+    }
+
+    if (browserMaximized) return;
     if (!userPositionedBrowserRef.current) {
       const next = computeDefaultBrowserRect(
         vw,
@@ -1820,7 +2161,15 @@ export function WlandStage({
       }
       return { x: nextX, y: nextY, width: nextW, height: nextH };
     });
-  }, [stageViewport.width, stageViewport.height, browserMaximized, clientId, apiBrowserTabs.length]);
+  }, [
+    stageViewport.width,
+    stageViewport.height,
+    browserMaximized,
+    clientId,
+    apiBrowserTabs.length,
+    unifiedSpatialStage,
+    floatingObstacleRect,
+  ]);
 
   // Continuous 120 FPS /ws/display across AGENT_CONTROL <-> AWAITING_HUMAN <-> HUMAN_TAKEOVER
   // Keep the Agent Stage layout undisturbed during in-place AWAITING_HUMAN takeover; only run
@@ -1927,7 +2276,7 @@ export function WlandStage({
   }, [isAgentControl, actionHighlight?.windowKey, actionHighlight?.actionId]);
 
   useEffect(() => {
-    if (isAgentControl || !hasEverBeenReady) return;
+    if (unifiedSpatialStage || isAgentControl || !hasEverBeenReady) return;
 
     const swallowedCodes = new Set<string>();
     const isEditableTarget = (node: EventTarget | null, host: HTMLElement | null): boolean => {
@@ -2190,24 +2539,27 @@ export function WlandStage({
 
     const publish = (wl: Wland) => {
       if (cancelled) return;
-      const list = withHostBrowserWindowEntry(
-        syncAllWindows(
-          wl,
-          appsRef.current,
-          controlStateRef.current,
-          hiddenKeysRef.current,
-          knownKeysRef.current,
-          initializedKnownKeysRef,
-          lastFocusedRef,
-          pendingSnapsRef.current,
-          el,
-          () => publish(wl),
-          setDragSnapStable,
-          buildZCoordinator(),
-          handleWaylandStageSync,
-        ),
+      const rawSync = syncAllWindows(
+        wl,
+        appsRef.current,
+        controlStateRef.current,
+        hiddenKeysRef.current,
+        knownKeysRef.current,
+        initializedKnownKeysRef,
+        lastFocusedRef,
+        pendingSnapsRef.current,
+        el,
+        () => publish(wl),
+        setDragSnapStable,
+        buildZCoordinator(),
+        handleWaylandStageSync,
+        unifiedSpatialStageRef.current,
       );
-      syncWaylandSummaryFromList(list);
+      syncWaylandSummaryFromList(rawSync);
+      const list = decorateUnifiedSpatialEntries(withHostBrowserWindowEntry(rawSync));
+      if (unifiedSpatialStageRef.current) {
+        applyWaylandCanvasProjection(waylandProjectionRef.current);
+      }
       setLiveSurfaceCount(list.length);
       onWindowsChangeRef.current?.(list, wl.view.stats);
       reportWindowsToHub(list);
@@ -2448,31 +2800,65 @@ export function WlandStage({
     browserMinimized,
     browserMaximized,
     browserFocused,
+    browserPreferredLayout,
+    focusedWaylandKey,
+    waylandSpatialCards.length,
     showBrowserInstallGuide,
   ]);
 
   useEffect(() => {
-    const nextDelivId = spatialDeliverable?.outputId ?? null;
-    if (nextDelivId && nextDelivId !== lastDeliverableIdForRevealRef.current) {
-      lastDeliverableIdForRevealRef.current = nextDelivId;
-      if (browserMinimizedRef.current) {
-        setBrowserMinimized(false);
-        browserMinimizedRef.current = false;
+    const prevKnown = knownDeliverableIdsForRevealRef.current;
+    const nextIds = new Set(spatialDeliverables.map((item) => item.outputId));
+    let hasNewDeliverable = false;
+    for (const id of nextIds) {
+      if (!prevKnown.has(id)) {
+        hasNewDeliverable = true;
+        break;
       }
-    } else if (!nextDelivId) {
-      lastDeliverableIdForRevealRef.current = null;
     }
-  }, [spatialDeliverable?.outputId]);
+    knownDeliverableIdsForRevealRef.current = nextIds;
+    if (hasNewDeliverable && browserMinimizedRef.current) {
+      setBrowserMinimized(false);
+      browserMinimizedRef.current = false;
+    }
+  }, [spatialDeliverables]);
+
+  const hasTaskWindow = Boolean(spatialTaskWindow);
+  const lastRevealedTaskRunIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!spatialTaskWindow) {
+      lastRevealedTaskRunIdRef.current = null;
+      return;
+    }
+    if (
+      spatialTaskWindow.runId !== lastRevealedTaskRunIdRef.current &&
+      browserMinimizedRef.current
+    ) {
+      lastRevealedTaskRunIdRef.current = spatialTaskWindow.runId;
+      setBrowserMinimized(false);
+      browserMinimizedRef.current = false;
+    }
+  }, [spatialTaskWindow]);
 
   const effectiveBrowserLayout = resolveEffectiveBrowserLayoutMode(
     apiBrowserTabs.length,
     browserPreferredLayout,
-    hasSpatialDeliverable,
+    hasSpatialDeliverable || hasTaskWindow,
+    unifiedSpatialStage ? waylandSpatialCards.length : 0,
   );
   const isFullscreenCanvasOverview =
     effectiveBrowserLayout === 'overview' && !showBrowserInstallGuide;
   const shouldRenderBrowserWindow =
-    !browserMinimized && (hasBrowserWindow || hasSpatialDeliverable);
+    !browserMinimized &&
+    (hasBrowserWindow ||
+      hasSpatialDeliverable ||
+      hasTaskWindow ||
+      (unifiedSpatialStage && waylandSpatialCards.length > 0));
+  const totalUnifiedCanvasCards =
+    apiBrowserTabs.length +
+    (unifiedSpatialStage ? waylandSpatialCards.length : 0) +
+    spatialDeliverables.length +
+    (hasTaskWindow ? 1 : 0);
 
   useEffect(() => {
     const tabCount = hostBrowser.isHostBrowserMode ? apiBrowserTabs.length : 0;
@@ -2503,6 +2889,10 @@ export function WlandStage({
   const handleBrowserSelectTab = (tabId: string) => {
     userPickedBrowserTabRef.current = true;
     lastServerActiveTabIdRef.current = tabId;
+    if (unifiedSpatialStageRef.current) {
+      focusedWaylandKeyRef.current = null;
+      setFocusedWaylandKey(null);
+    }
     setBrowserActiveTabId(tabId);
     browserActiveTabIdRef.current = tabId;
     setBrowserNavError(null);
@@ -2577,6 +2967,12 @@ export function WlandStage({
         if (nextActiveId) {
           userPickedBrowserTabRef.current = true;
           lastServerActiveTabIdRef.current = nextActiveId;
+        }
+        if (unifiedSpatialStageRef.current && !isAgentControlRef.current) {
+          focusedWaylandKeyRef.current = null;
+          setFocusedWaylandKey(null);
+          browserPreferredLayoutRef.current = 'single';
+          setBrowserPreferredLayout('single');
         }
         applyHostBrowserTabs(nextTabs, nextActiveId, true);
         focusActiveBrowserSurface();
@@ -2884,7 +3280,10 @@ export function WlandStage({
       </div>
     ) : null;
 
-  const browserOuterBounds: ViewportObstacleBox = isFullscreenCanvasOverview
+  const isFullscreenSpatialStage =
+    (unifiedSpatialStage && !showBrowserInstallGuide) || isFullscreenCanvasOverview;
+
+  const browserOuterBounds: ViewportObstacleBox = isFullscreenSpatialStage
     ? {
         left: 0,
         top: 0,
@@ -2904,7 +3303,7 @@ export function WlandStage({
           right: browserRect.x + browserRect.width,
           bottom: browserRect.y + browserRect.height,
         };
-  const browserChromeHeight = isFullscreenCanvasOverview ? 0 : 44;
+  const browserChromeHeight = isFullscreenSpatialStage ? 0 : 44;
   const obstacleSafeInsets = resolveOptimalSafeInsetsForObstacle(
     {
       left: browserOuterBounds.left,
@@ -2914,11 +3313,11 @@ export function WlandStage({
     },
     floatingObstacleRect,
   );
-  const browserCanvasSafeInsets = isFullscreenCanvasOverview
+  const browserCanvasSafeInsets = isFullscreenSpatialStage
     ? {
         ...obstacleSafeInsets,
         top: Math.max(obstacleSafeInsets.top, 56),
-        bottom: Math.max(obstacleSafeInsets.bottom, 16),
+        bottom: Math.max(obstacleSafeInsets.bottom, 18),
       }
     : obstacleSafeInsets;
 
@@ -2929,7 +3328,7 @@ export function WlandStage({
       clientId={clientId}
       remoteViewport={hostBrowser.viewport}
       reconnectWakeKey={controlState}
-      preserveDesktopLayout={effectiveBrowserLayout !== 'single'}
+      preserveDesktopLayout={!unifiedSpatialStage && effectiveBrowserLayout !== 'single'}
       onStateChange={hostBrowser.handleStateChange}
       onAgentCursor={hostBrowser.handleAgentCursor}
       onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
@@ -2953,7 +3352,30 @@ export function WlandStage({
   });
 
   return (
-    <div className="hi0-live-stage" ref={stageRef}>
+    <div
+      className="hi0-live-stage"
+      ref={stageRef}
+      onPointerDown={(ev) => {
+        if (
+          !unifiedSpatialStage ||
+          !shouldRenderBrowserWindow ||
+          effectiveBrowserLayout !== 'single' ||
+          totalUnifiedCanvasCards < 2 ||
+          ev.button !== 0
+        ) {
+          return;
+        }
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest('.hi0-browser-win, .hi0-window')) {
+          return;
+        }
+        focusedWaylandKeyRef.current = null;
+        setFocusedWaylandKey(null);
+        browserPreferredLayoutRef.current = 'overview';
+        setBrowserPreferredLayout('overview');
+        wlandRef.current?.input.blur();
+      }}
+    >
       <div
         className="hi0-wland-canvas-host"
         ref={containerRef}
@@ -2985,7 +3407,7 @@ export function WlandStage({
               activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
               rect={browserRect}
               maximized={browserMaximized}
-              focused={browserFocused || (hasSpatialDeliverable && !nativeFocused)}
+              focused={browserFocused || ((hasSpatialDeliverable || hasTaskWindow) && !nativeFocused)}
               agentControlActive={isAgentControl}
               zIndex={browserZIndex}
               lastDownload={hostBrowser.lastDownload}
@@ -3032,12 +3454,41 @@ export function WlandStage({
               canvasSafeInsets={browserCanvasSafeInsets}
               highlightedSourceUrl={highlightedSourceUrl}
               spatialDeliverable={spatialDeliverable}
+              spatialDeliverables={spatialDeliverables}
+              spatialTaskWindow={spatialTaskWindow}
               onDismissSpatialDeliverable={(outputId) => {
                 dismissSpatialDeliverable(outputId);
               }}
               onOpenDeliverableSourceUrl={(url) => {
                 void openHostBrowserRef.current(url);
               }}
+              waylandCards={unifiedSpatialStage ? waylandSpatialCards : []}
+              focusedWaylandKey={unifiedSpatialStage ? focusedWaylandKey : null}
+              spatialStageMode={unifiedSpatialStage}
+              onFocusWaylandCard={(key) => {
+                focusedWaylandKeyRef.current = key;
+                setFocusedWaylandKey(key);
+                browserPreferredLayoutRef.current = 'single';
+                setBrowserPreferredLayout('single');
+                const wlNow = wlandRef.current;
+                const live = wlNow?.windows().find((w) => w.key === key);
+                if (live) {
+                  live.setVisible(true);
+                  if (live.minimized) live.restore();
+                  live.raise();
+                }
+                requestAnimationFrame(() => publishCurrent());
+              }}
+              onCloseWaylandCard={(key) => {
+                const wlNow = wlandRef.current;
+                wlNow?.windows().find((w) => w.key === key)?.close();
+              }}
+              onExitWaylandFocusToOverview={() => {
+                focusedWaylandKeyRef.current = null;
+                setFocusedWaylandKey(null);
+                wlandRef.current?.input.blur();
+              }}
+              onWaylandProjectionChange={applyWaylandCanvasProjection}
             />,
             containerRef.current,
           )

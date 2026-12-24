@@ -208,8 +208,10 @@ export class GitHubAutonomyWorkflow {
           latestCommentUrl: item.latestCommentUrl,
         });
 
+        const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
         let triggerText = '';
         let triggerAuthor: string | null = null;
+        let triggerAssociation: string | null = null;
         let mentionKey = '';
 
         if (
@@ -219,6 +221,7 @@ export class GitHubAutonomyWorkflow {
         ) {
           triggerText = context.latestComment.body;
           triggerAuthor = context.latestComment.author;
+          triggerAssociation = context.latestComment.authorAssociation;
           mentionKey = `comment:${context.repo}#${context.number}:${context.latestComment.id}`;
         } else if (
           !this.isBotSelfAuthor(context.author, cleanSlug) &&
@@ -226,8 +229,17 @@ export class GitHubAutonomyWorkflow {
         ) {
           triggerText = context.body || context.title;
           triggerAuthor = context.author;
+          triggerAssociation = context.authorAssociation;
           mentionKey = `issue:${context.repo}#${context.number}`;
         } else {
+          skippedCount += 1;
+          continue;
+        }
+
+        // Security Gate (P1-S8): Fail closed on mentions from untrusted external GitHub authors
+        // so public repo passersby cannot remotely prompt-inject the autonomous Managed Agent.
+        if (!triggerAssociation || !TRUSTED_AUTHOR_ASSOCIATIONS.has(triggerAssociation.toUpperCase())) {
+          this.vault.recordProcessedGitHubMention([notifKey, mentionKey]);
           skippedCount += 1;
           continue;
         }

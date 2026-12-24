@@ -6,13 +6,20 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { FxToolContext } from 'libfx/node';
 import {
+  buildIntelligentUiSynthesisPrompt,
   compileStreamingHi0Ui,
+  composeIntelligentUiSynthesisInstructions,
   composeManagedAgentInstructions,
   createDesktopCustomizationTools,
   DesktopCustomizationStore,
   evaluateHi0UiExpression,
+  inferIntelligentUiSynthesisMode,
   isValidHi0UiActionUrl,
   normalizeHi0UiNode,
+  sanitizeInteractiveHtmlApp,
+  shouldAutoGroundDashboardGoal,
+  stripVoiceChatbotButtons,
+  type Hi0UiDocument,
 } from '../src/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -297,9 +304,117 @@ test('DesktopCustomizationStore & desktop_customize validate, persist, and reloa
   }
 });
 
-test('composeManagedAgentInstructions includes concise hi0-ui and hi0.desktop guidance', () => {
+test('composeManagedAgentInstructions includes concise hi0-ui guidance', () => {
   const prompt = composeManagedAgentInstructions();
   assert.match(prompt, /```hi0-ui/);
   assert.match(prompt, /Pin to Desktop/);
-  assert.match(prompt, /hi0\.desktop\.pin_ui/);
+});
+
+test('voice-first UI synthesis bans send_prompt filler buttons, strips them cleanly, and auto-grounds factual reports', () => {
+  const synthPrompt = composeIntelligentUiSynthesisInstructions();
+  assert.match(synthPrompt, /NEVER emit `send_prompt`/i);
+  assert.match(synthPrompt, /NEVER add hypothetical sliders/i);
+
+  assert.equal(shouldAutoGroundDashboardGoal('分析一下英伟达最新一年的财报'), true);
+  assert.equal(shouldAutoGroundDashboardGoal('NVIDIA FY2026 earnings comparison'), true);
+  assert.equal(shouldAutoGroundDashboardGoal('房贷计算器'), false);
+  assert.equal(shouldAutoGroundDashboardGoal('Pomodoro timer checklist template'), false);
+
+  const rawDoc: Hi0UiDocument = {
+    version: 1,
+    id: 'nvda-fy26',
+    title: 'NVIDIA FY2026 Earnings',
+    root: {
+      type: 'stack',
+      children: [
+        { type: 'metric', label: 'Revenue', value: '$215.94B', delta: '+65%' },
+        {
+          type: 'row',
+          children: [
+            { type: 'action-button', label: '深入解读 Blackwell', intent: 'send_prompt', prompt: '解读 Blackwell' },
+            { type: 'action-button', label: '估值分析', intent: 'send_prompt', prompt: '估值分析' },
+          ],
+        },
+        {
+          type: 'row',
+          children: [
+            { type: 'action-button', label: 'SEC 10-K', intent: 'open_url', url: 'https://www.sec.gov/nvda' },
+            { type: 'action-button', label: '死按钮', intent: 'send_prompt', prompt: 'x' },
+          ],
+        },
+      ],
+    },
+  };
+
+  const cleaned = stripVoiceChatbotButtons(rawDoc);
+  assert.equal(cleaned.root.type, 'stack');
+  if (cleaned.root.type === 'stack') {
+    assert.equal(cleaned.root.children.length, 2, 'Empty send_prompt-only row must be pruned');
+    assert.equal(cleaned.root.children[0]?.type, 'metric');
+    const second = cleaned.root.children[1];
+    assert.equal(second?.type, 'row');
+    if (second?.type === 'row') {
+      assert.equal(second.children.length, 1);
+      assert.equal(second.children[0]?.type, 'action-button');
+      if (second.children[0]?.type === 'action-button') {
+        assert.equal(second.children[0].intent, 'open_url');
+      }
+    }
+  }
+});
+
+test('freeform HTML track unlocks creative visual intents, injects Hi0 editorial CSS tokens idempotently, and embeds previousContent for in-place refinement', () => {
+  // Explicit model choice always wins
+  assert.equal(inferIntelligentUiSynthesisMode({ goal: 'Revenue summary', kind: 'app' }), 'app');
+  assert.equal(inferIntelligentUiSynthesisMode({ goal: 'Chess board', kind: 'dashboard' }), 'dashboard');
+
+  // Auto-routing opens freeform HTML track for diagrams, landing pages, posters, 3D scenes, and games
+  assert.equal(inferIntelligentUiSynthesisMode({ goal: '画一张微服务架构图展示请求流' }), 'app');
+  assert.equal(inferIntelligentUiSynthesisMode({ goal: 'Build a fancy single-page website for a coffee corner' }), 'app');
+  assert.equal(inferIntelligentUiSynthesisMode({ goal: '做一个 3D 模型咖啡角展示' }), 'app');
+  // Fast declarative Apple Editorial track stays default for weather, financial briefings, and comparisons
+  assert.equal(inferIntelligentUiSynthesisMode({ goal: '查一下东京未来一周天气' }), 'dashboard');
+  assert.equal(inferIntelligentUiSynthesisMode({ goal: '分析英伟达最新年度财报' }), 'dashboard');
+  assert.equal(shouldAutoGroundDashboardGoal('Tokyo 7-day weather forecast'), true);
+
+  // Sandboxed HTML sanitization injects Hi0 editorial CSS variables once (dark & light)
+  const rawHtml = '<!DOCTYPE html><html><head><title>Studio</title></head><body><main>Hi</main></body></html>';
+  const darkHardened = sanitizeInteractiveHtmlApp(rawHtml, 'dark');
+  assert.match(darkHardened, /<style data-hi0-tokens>/);
+  assert.match(darkHardened, /color-scheme:\s*dark;/);
+  assert.match(darkHardened, /--hi0-font-display:/);
+  assert.match(darkHardened, /--hi0-canvas:\s*#0E1218;/);
+
+  const lightHardened = sanitizeInteractiveHtmlApp(rawHtml, 'light');
+  assert.match(lightHardened, /color-scheme:\s*light;/);
+  assert.match(lightHardened, /--hi0-canvas:\s*#F9F9FA;/);
+
+  // Double-sanitizing must not duplicate the token style block
+  const twiceHardened = sanitizeInteractiveHtmlApp(darkHardened, 'dark');
+  assert.equal((twiceHardened.match(/data-hi0-tokens/g) ?? []).length, 1);
+
+  // In-place refinement embeds previous card content cleanly in prompt
+  const refinePrompt = buildIntelligentUiSynthesisPrompt({
+    goal: '把气温全部换成摄氏度',
+    previousContent: '```hi0-ui\n{"version":1,"id":"w1","title":"New York","root":{"type":"hero-stat","value":50,"unit":"°F"}}\n```',
+  });
+  assert.match(refinePrompt, /<existing_card_to_refine>[\s\S]*°F[\s\S]*<\/existing_card_to_refine>/);
+
+  // New orthogonal primitives normalize cleanly with A2UI layout weights
+  const weightedList = normalizeHi0UiNode({
+    type: 'list',
+    weight: 2,
+    ordered: true,
+    items: [{ title: 'Item 1', detail: 'Detail', meta: '$10', sourceUrl: 'https://example.com' }],
+  });
+  assert.equal(weightedList?.type, 'list');
+  assert.equal(weightedList?.weight, 2);
+
+  const timeline = normalizeHi0UiNode({
+    type: 'timeline',
+    weight: 1,
+    items: [{ time: 'Day 1', title: 'Arrive', status: 'active' }],
+  });
+  assert.equal(timeline?.type, 'timeline');
+  assert.equal(timeline?.weight, 1);
 });

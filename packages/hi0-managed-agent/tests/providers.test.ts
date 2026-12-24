@@ -368,7 +368,7 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
     assert.equal(antOk.ok, true);
     assert.equal(antOk.stage, 'inference');
     assert.equal(antOk.verifiedModel, 'claude-sonnet-5-5');
-    assert.deepEqual(antOk.models, ['claude-haiku-5-5', 'claude-sonnet-5-5']);
+    assert.deepEqual(antOk.models, ['claude-sonnet-5-5', 'claude-haiku-5-5']);
 
     // Stage 1 succeeds (`/models`), Stage 2 fails (`nonexistent-claude` -> 404)
     const antInvalidModel = await probeProviderConnection({
@@ -380,7 +380,7 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
     assert.equal(antInvalidModel.ok, false);
     assert.equal(antInvalidModel.stage, 'inference');
     assert.match(antInvalidModel.error ?? '', /nonexistent-claude/);
-    assert.deepEqual(antInvalidModel.models, ['claude-haiku-5-5', 'claude-sonnet-5-5']);
+    assert.deepEqual(antInvalidModel.models, ['claude-sonnet-5-5', 'claude-haiku-5-5']);
 
     // Custom Anthropic-protocol relay (`custom:hk-relay`, `protocol: 'anthropic-messages'`) when `/models` returns 404
     anthropicModels404 = true;
@@ -441,7 +441,7 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
       baseUrl: `${origin}/oai/v1`,
     });
     assert.equal(ollamaTags.ok, true);
-    assert.deepEqual(ollamaTags.models, ['glm-5.4:latest', 'qwen4:35b-a3b']);
+    assert.deepEqual(ollamaTags.models, ['qwen4:35b-a3b', 'glm-5.4:latest']);
 
     const ollamaProbe = await probeProviderConnection({
       providerId: 'ollama',

@@ -473,6 +473,103 @@ fn classify_new_window_request(uri: &str, hub_port: u16) -> NewWindowPolicy {
     NewWindowPolicy::OpenExternal
 }
 
+fn is_trusted_media_permission_uri(uri: &str, hub_port: u16, hub_loaded: bool) -> bool {
+    if !hub_loaded {
+        return false;
+    }
+    let trimmed = uri.trim();
+    if let Some(path) = match_local_hub_path(trimmed, hub_port) {
+        return !is_untrusted_subframe_hub_path(path);
+    }
+    false
+}
+
+#[cfg(windows)]
+fn attach_webview2_permission_handler(
+    webview: &wry::WebView,
+    hub_state: Arc<Mutex<HubState>>,
+) {
+    use webview2_com::{
+        take_pwstr,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION,
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            COREWEBVIEW2_PERMISSION_STATE_DENY,
+        },
+        PermissionRequestedEventHandler,
+    };
+    use windows::{
+        core::PWSTR,
+        Win32::System::WinRT::EventRegistrationToken,
+    };
+    use wry::WebViewExtWindows;
+
+    let controller = webview.controller();
+    let core = match unsafe { controller.CoreWebView2() } {
+        Ok(c) => c,
+        Err(err) => {
+            log_shell(&format!(
+                "failed to access CoreWebView2 for PermissionRequested handler: {err}"
+            ));
+            return;
+        }
+    };
+    let mut token = EventRegistrationToken::default();
+    let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+        let Some(ref args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+        let _ = unsafe { args.PermissionKind(&mut kind) };
+        let mut raw_uri = PWSTR::null();
+        let uri = if unsafe { args.Uri(&mut raw_uri) }.is_ok() && !raw_uri.is_null() {
+            take_pwstr(raw_uri)
+        } else {
+            String::new()
+        };
+        let (port, loaded) = {
+            let g = hub_state.lock().unwrap();
+            (g.port, g.loaded)
+        };
+        if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+            if is_trusted_media_permission_uri(&uri, port, loaded) {
+                log_shell("granted WebView2 microphone permission for trusted local Hub");
+                let _ = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW) };
+            } else {
+                log_shell(&format!(
+                    "blocked WebView2 microphone permission for untrusted uri={uri}"
+                ));
+                let _ = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+            }
+            return Ok(());
+        }
+        if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+            || !is_trusted_media_permission_uri(&uri, port, loaded)
+        {
+            log_shell(&format!(
+                "blocked WebView2 permission kind={} for uri={uri}",
+                kind.0
+            ));
+            let _ = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+        }
+        Ok(())
+    }));
+    if let Err(err) = unsafe { core.add_PermissionRequested(&handler, &mut token) } {
+        log_shell(&format!(
+            "failed to attach WebView2 PermissionRequested handler: {err}"
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_webview2_permission_handler(
+    _webview: &wry::WebView,
+    _hub_state: Arc<Mutex<HubState>>,
+) {
+}
+
 #[cfg(windows)]
 fn attach_webview2_crash_handler(
     webview: &wry::WebView,
@@ -1329,6 +1426,7 @@ fn main() {
     };
 
     attach_webview2_crash_handler(&webview, proxy.clone(), Arc::clone(&terminating));
+    attach_webview2_permission_handler(&webview, Arc::clone(&hub_state));
 
     // Build native Windows system tray menu
     let s = ShellStrings::for_locale(initial_locale);
@@ -1875,10 +1973,11 @@ mod tests {
 
     use super::{
         boot_html, classify_main_frame_navigation, classify_new_window_request,
-        is_trusted_ipc_sender_uri, plan_hub_crash_recovery, should_apply_shell_wake,
-        should_label_hide, should_reclaim_existing_hub, should_show_window_on_launch,
-        startup_error_html, HideUnloadScheduler, HubCrashAction, MainFrameNavPolicy,
-        NewWindowPolicy, WebViewCrashTracker, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
+        is_trusted_ipc_sender_uri, is_trusted_media_permission_uri, plan_hub_crash_recovery,
+        should_apply_shell_wake, should_label_hide, should_reclaim_existing_hub,
+        should_show_window_on_launch, startup_error_html, HideUnloadScheduler, HubCrashAction,
+        MainFrameNavPolicy, NewWindowPolicy, WebViewCrashTracker, HIDE_UNLOAD_GRACE,
+        NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
@@ -2286,6 +2385,13 @@ mod tests {
             classify_new_window_request("file:///C:/Windows/win.ini", 1108),
             NewWindowPolicy::Block
         );
+
+        assert!(is_trusted_media_permission_uri("http://127.0.0.1:1108/", 1108, true));
+        assert!(is_trusted_media_permission_uri("http://localhost:1108/?sessionToken=abc", 1108, true));
+        assert!(!is_trusted_media_permission_uri("http://127.0.0.1:1108/", 1108, false));
+        assert!(!is_trusted_media_permission_uri("http://127.0.0.1:1108/api/space/file", 1108, true));
+        assert!(!is_trusted_media_permission_uri("http://127.0.0.1:51234/", 1108, true));
+        assert!(!is_trusted_media_permission_uri("https://evil.example.com/", 1108, true));
 
         let mut tracker = WebViewCrashTracker::new();
         let t0 = Instant::now();

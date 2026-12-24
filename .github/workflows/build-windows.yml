@@ -48,6 +48,7 @@ jobs:
           HI0_VAULT_KEYFILE_ONLY: '0'
         run: |
           pnpm --filter @hi0/protocol build
+          pnpm --filter @hi0/managed-agent build
           pnpm --filter @hi0/wland-hub build
           pnpm -r --filter '!@hi0/wland-hub' test
           pnpm --filter @hi0/wland-hub exec node --import tsx --test --test-concurrency=2 "tests/*.test.ts"

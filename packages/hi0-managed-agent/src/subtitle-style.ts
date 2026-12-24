@@ -24,8 +24,8 @@ export interface LiveSubtitleStylePatch {
 
 export const MIN_SUBTITLE_FONT_SIZE_PX = 16;
 export const MAX_SUBTITLE_FONT_SIZE_PX = 64;
-export const DEFAULT_SUBTITLE_FONT_SIZE_PX = 28;
-export const SUBTITLE_FONT_STEP_PX = 6;
+export const DEFAULT_SUBTITLE_FONT_SIZE_PX = 24;
+export const SUBTITLE_FONT_STEP_PX = 4;
 
 export const DEFAULT_LIVE_SUBTITLE_STYLE: Readonly<LiveSubtitleStyle> = Object.freeze({
   visible: true,
@@ -82,23 +82,23 @@ const NAMED_SUBTITLE_COLORS: Readonly<Record<string, string>> = {
 
 const SIZE_PRESET_MAP: Readonly<Record<string, number>> = {
   xs: 18,
-  sm: 22,
-  small: 22,
-  小: 22,
-  md: 28,
-  medium: 28,
-  normal: 28,
-  中: 28,
-  默认: 28,
-  lg: 34,
-  large: 34,
-  大: 34,
-  xl: 42,
-  xlarge: 42,
-  超大: 42,
-  xxl: 52,
-  huge: 52,
-  特大: 52,
+  sm: 20,
+  small: 20,
+  小: 20,
+  md: 24,
+  medium: 24,
+  normal: 24,
+  中: 24,
+  默认: 24,
+  lg: 28,
+  large: 28,
+  大: 28,
+  xl: 34,
+  xlarge: 34,
+  超大: 34,
+  xxl: 42,
+  huge: 42,
+  特大: 42,
 };
 
 export function clampSubtitleFontSizePx(raw: number): number {

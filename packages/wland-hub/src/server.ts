@@ -49,7 +49,9 @@ import {
 } from './egress-proxy.js';
 import {
   installHi0Skill,
+  removeHi0Skills,
   resolveBundledSkillSourceDir,
+  resolveSkillInstallTargets,
   resolveStdioScriptPath,
 } from './hi0-cli.js';
 import { reapOrphanedHostBrowser } from './host-browser-launcher.js';
@@ -129,6 +131,7 @@ import {
   normalizePersistedLiveVoicePreferences,
   type Hi0SystemControlDeps,
 } from './system-agent-control.js';
+import { createHubSharedCapabilities } from './shared-runtime-capabilities.js';
 import {
   MAX_WORKSPACE_INPUT_UPLOAD_BYTES,
   saveLiveAudioClipToWorkspaceInput,
@@ -140,6 +143,8 @@ import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/sp
 import {
   createSystemRouteHandler,
   normalizeSharedWallpaperState,
+  saveCustomWallpaperFromBuffer,
+  type ExternalAgentAccessStatus,
   type OnboardingSceneId,
   type SystemPreferences,
 } from './routes/system-routes.js';
@@ -172,7 +177,7 @@ import {
   toPublicOsUser,
   type OsUserTrustLevel,
 } from './users.js';
-import type { GuestAppInfo } from './vm-driver.js';
+import { computeDynamicResourceQuota, type GuestAppInfo } from './vm-driver.js';
 import { WslRuntimeInstaller } from './wsl-runtime-installer.js';
 
 export { computeExternalAgentIdleYieldMs, type ExternalAgentIdleYieldContext };
@@ -929,12 +934,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
 
   function loadSystemPreferences(): SystemPreferences {
-    const defaultCpu = Math.min(hostCpuCores, options.vm?.cpus ?? 4);
-    const parsedMem = options.vm?.memory ? parseInt(options.vm.memory, 10) : 4;
-    const defaultMem = Math.min(Math.max(4, Math.floor(hostMemoryGb * 0.75)), Number.isFinite(parsedMem) ? parsedMem : 4);
+    const dynamicQuota = computeDynamicResourceQuota(hostCpuCores, hostMemoryGb);
     const fallback: SystemPreferences = {
       language: 'en',
-      resourceQuota: { cpuCores: defaultCpu, memoryGb: defaultMem },
+      externalAgentAccess: true,
+      resourceQuotaMode: 'auto',
+      resourceQuota: {
+        cpuCores: dynamicQuota.cpuCores,
+        memoryGb: dynamicQuota.memoryGb,
+      },
       network: {
         mode: 'all',
         allowedDomains: [],
@@ -947,13 +955,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
     try {
       const raw = JSON.parse(readFileSync(preferencesStorePath, 'utf8')) as Partial<SystemPreferences>;
       const lang = normalizeLanguage(raw.language, fallback.language);
+      const isManualQuota = raw.resourceQuotaMode === 'manual';
       const cpu =
-        typeof raw.resourceQuota?.cpuCores === 'number' && Number.isFinite(raw.resourceQuota.cpuCores)
+        isManualQuota &&
+        typeof raw.resourceQuota?.cpuCores === 'number' &&
+        Number.isFinite(raw.resourceQuota.cpuCores)
           ? Math.max(1, Math.min(hostCpuCores, Math.round(raw.resourceQuota.cpuCores)))
           : fallback.resourceQuota.cpuCores;
       const mem =
-        typeof raw.resourceQuota?.memoryGb === 'number' && Number.isFinite(raw.resourceQuota.memoryGb)
-          ? Math.max(2, Math.min(Math.max(4, Math.floor(hostMemoryGb * 0.75)), Math.round(raw.resourceQuota.memoryGb)))
+        isManualQuota &&
+        typeof raw.resourceQuota?.memoryGb === 'number' &&
+        Number.isFinite(raw.resourceQuota.memoryGb)
+          ? Math.max(
+              2,
+              Math.min(
+                Math.max(4, Math.floor(hostMemoryGb * 0.75)),
+                Math.round(raw.resourceQuota.memoryGb),
+              ),
+            )
           : fallback.resourceQuota.memoryGb;
       const network = normalizeNetworkPrefs(raw.network, fallback.network);
       const scenes = normalizeScenes(raw.scenes, fallback.scenes);
@@ -969,8 +988,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const savedLiveVoice = raw.liveVoice
         ? normalizePersistedLiveVoicePreferences(raw.liveVoice)
         : undefined;
+      const externalAgentAccess =
+        typeof raw.externalAgentAccess === 'boolean' ? raw.externalAgentAccess : true;
       return {
         language: lang,
+        externalAgentAccess,
+        resourceQuotaMode: isManualQuota ? 'manual' : 'auto',
         resourceQuota: { cpuCores: cpu, memoryGb: mem },
         network,
         scenes,
@@ -1198,6 +1221,93 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
     }
     return clients;
+  }
+
+  function getHostExternalSyncSkipReason(): string | null {
+    // Explicit hostHomeDir (e.g. isolated unit tests) always syncs into that directory.
+    if (options.hostHomeDir) return null;
+    if (process.env.HI0_DISABLE_MCP_AUTOSYNC === '1') return 'disabled_by_env';
+    const effectivePort = actualPort ?? port;
+    if (
+      effectivePort !== DEFAULT_HI0_HUB_PORT &&
+      process.env.HI0_ALLOW_NONDEFAULT_PORT_MCP_SYNC !== '1'
+    ) {
+      return 'non_default_port';
+    }
+    return null;
+  }
+
+  function collectExternalAgentAccessSnapshot(extra?: {
+    removedClients?: string[];
+    removedSkills?: string[];
+  }): ExternalAgentAccessStatus {
+    const enabled = systemPreferences.externalAgentAccess !== false;
+    const hubBase = `http://${host}:${actualPort ?? port}`;
+    const homeDir = options.hostHomeDir ?? osHomedir();
+    const clients = getHostMcpRegistry().listClients();
+    const detectedClients = clients.filter((c) => c.detected).map((c) => c.id);
+    const provisionedClients = clients.filter((c) => c.connected).map((c) => c.id);
+    const skillTargets = resolveSkillInstallTargets(homeDir);
+    const installedSkills = skillTargets.filter((dir) => existsSync(join(dir, 'SKILL.md')));
+    return {
+      enabled,
+      endpoint: `${hubBase}/mcp`,
+      cliAvailable: true,
+      provisionedClients,
+      detectedClients,
+      installedSkills,
+      ...(extra?.removedClients ? { removedClients: extra.removedClients } : {}),
+      ...(extra?.removedSkills ? { removedSkills: extra.removedSkills } : {}),
+      hostSyncSkippedReason: getHostExternalSyncSkipReason(),
+    };
+  }
+
+  function syncExternalAgentAccess(enabledOverride?: boolean): ExternalAgentAccessStatus {
+    const nextEnabled =
+      typeof enabledOverride === 'boolean'
+        ? enabledOverride
+        : systemPreferences.externalAgentAccess !== false;
+    if (
+      typeof enabledOverride === 'boolean' &&
+      (systemPreferences.externalAgentAccess !== false) !== nextEnabled
+    ) {
+      saveSystemPreferences({
+        ...systemPreferences,
+        externalAgentAccess: nextEnabled,
+      });
+    }
+    const skipReason = getHostExternalSyncSkipReason();
+    if (skipReason) {
+      if (!nextEnabled) {
+        recentMcpClients.clear();
+      }
+      return collectExternalAgentAccessSnapshot();
+    }
+
+    const registry = getHostMcpRegistry();
+    const homeDir = options.hostHomeDir ?? osHomedir();
+    if (nextEnabled) {
+      registry.provisionDetectedClients({
+        getOrCreateToken: (id) => osUsers.resolveOrCreate(id, 'mcp-host').token,
+      });
+      try {
+        installHi0Skill({
+          sourceDir: resolveBundledSkillSourceDir(),
+          homeDir,
+        });
+      } catch {
+        // Non-fatal if skill directory is temporarily unwritable
+      }
+      return collectExternalAgentAccessSnapshot();
+    }
+
+    const revoked = registry.revokeAllLocalClients();
+    const skillRemoval = removeHi0Skills(homeDir);
+    recentMcpClients.clear();
+    return collectExternalAgentAccessSnapshot({
+      removedClients: revoked.removed,
+      removedSkills: skillRemoval.removed,
+    });
   }
 
   function syncStaleMcpClients(): {
@@ -1984,6 +2094,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const mcpHttpRoutes = createMcpHttpRouteHandler({
     requireBearerToken: options.requireMcpBearerToken,
+    isExternalAgentAccessEnabled: () => systemPreferences.externalAgentAccess !== false,
     isTrustedHubSession: (req) => hasValidHubSession(req),
     getActivePort: () => actualPort ?? port,
     mcpApp: {
@@ -2083,6 +2194,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     vm: options.vm,
     getSystemPreferences: () => systemPreferences,
     saveSystemPreferences,
+    getExternalAgentAccessStatus: () => collectExternalAgentAccessSnapshot(),
+    setExternalAgentAccess: (enabled) => syncExternalAgentAccess(enabled),
     getThemeState: () => ({
       theme: currentTheme,
       preference: currentThemePreference,
@@ -2236,8 +2349,197 @@ export async function createHubServer(options: HubServerOptions = {}) {
         source,
       });
     },
+    applyWallpaperFromWorkspacePath: async (rawPath: string) => {
+      const wpDir = options.wallpaperDir;
+      if (!wpDir) {
+        throw new Error('Wallpaper storage directory is not configured');
+      }
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      if (!wsRoot) {
+        throw new Error('Workspace directory is not configured');
+      }
+      const relClean = rawPath
+        .trim()
+        .replace(/^\/workspace\/?/, '')
+        .replace(/^\/+/, '');
+      const resolvedFile = resolveSafeSpacePath(wsRoot, relClean, getEffectiveSpaceRoots());
+      if (!resolvedFile || !existsSync(resolvedFile) || !statSync(resolvedFile).isFile()) {
+        throw new Error(`Wallpaper image not found in workspace: ${rawPath}`);
+      }
+      const imgBuf = readFileSync(resolvedFile);
+      const saved = await saveCustomWallpaperFromBuffer(wpDir, imgBuf);
+      seq += 1;
+      broadcastControlEvent({
+        type: 'wallpaper.changed',
+        seq,
+        hasCustom: true,
+        url: saved.urlPath,
+        updatedAt: saved.updatedAt,
+        state: saved.state,
+      });
+      return {
+        url: saved.urlPath,
+        updatedAt: saved.updatedAt,
+        state: saved.state,
+      };
+    },
+    applyNetworkPolicy: async ({ mode, allowedDomains }) => {
+      const status = await applyAndRecordEgressPolicy({
+        mode,
+        allowedDomains: allowedDomains ?? systemPreferences.network.allowedDomains,
+      });
+      return status as unknown as Record<string, unknown>;
+    },
+    getSystemTelemetry: async () => {
+      const vmSnap = options.vm ? await options.vm.status().catch(() => null) : null;
+      const agentSnap = managedAgentHostRef?.getStatus() ?? null;
+      const desktopSnap = desktopBridgeRef?.getDesktopCustomization() ?? null;
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir || null;
+      return {
+        system: {
+          version: '0.4.0',
+          platform: process.platform,
+          hostCpuCores,
+          hostMemoryGb,
+          workspaceDir: wsRoot,
+          linkedFolders: currentSpaceState.linkedFolders.map((f) => ({
+            hostPath: f.hostPath,
+            containerPath: `/projects/${f.mountName}`,
+          })),
+        },
+        runtime: {
+          vmRunning: vmSnap?.vmRunning ?? false,
+          waylandReady: vmSnap?.waylandReady ?? false,
+          dynamicQuota: appliedQuota,
+          resources: vmSnap?.resources ?? null,
+        },
+        network: {
+          mode: systemPreferences.network.mode,
+          allowedDomains: systemPreferences.network.allowedDomains,
+          firewallActive: lastEgressStatus.firewallActive,
+        },
+        agent: {
+          configured: agentSnap?.configured ?? false,
+          activeProvider: agentSnap?.config.activeProvider ?? null,
+          activeModel: agentSnap?.config.model ?? null,
+          externalMcpClients: listRecentClients().map((c) => ({
+            name: c.name,
+            lastSeenAt: c.lastSeenAt,
+          })),
+        },
+        desktop: {
+          widgetsCount: desktopSnap?.widgets.length ?? 0,
+        },
+      };
+    },
   };
   const hi0SystemSettingsTool = createHi0SystemSettingsTool(systemControlDeps);
+
+  let livePlaybackVolume = 1.0;
+  let managedAgentHostRef: ReturnType<typeof createManagedAgentHost> | null = null;
+  const saveCanvasOutput = async ({
+    title,
+    content,
+    filename,
+    sessionId,
+  }: {
+    title?: string;
+    content: string;
+    filename?: string;
+    sessionId?: string;
+  }) => {
+    const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+    const saved = saveTextDeliverableToOutputs({
+      wsRoot,
+      extraRoots: getEffectiveSpaceRoots(),
+      declaredOutputs,
+      title,
+      content,
+      filename,
+      sessionId,
+    });
+    if (!saved.ok) return null;
+    const updatedOutputs = listOutputsWithOwners(wsRoot);
+    broadcastActivityEvent({
+      type: 'activity.snapshot',
+      entries: activityLog,
+      recentOutputs: updatedOutputs,
+      recentClients: listRecentClients(),
+      liveHierarchies: sessionTracker.getLiveHierarchies(),
+      shellRuns: shellRuns.listRuns(),
+    });
+    const previewUrl =
+      wsRoot && saved.relPath.toLowerCase().endsWith('.html')
+        ? (workspacePreview.issueFilePreviewUrl(wsRoot, saved.relPath) ?? undefined)
+        : undefined;
+    return {
+      path: saved.path,
+      relPath: saved.relPath,
+      title: saved.title,
+      ...(previewUrl ? { previewUrl } : {}),
+    };
+  };
+  const hubSharedCapabilities = createHubSharedCapabilities({
+    dataDir: options.baseDataDir,
+    getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+    resolveGeminiCredentials: (sid) =>
+      managedAgentHostRef?.resolveLiveVoiceCredentials(sid) ?? null,
+    getHostBrowser: () => hostBrowserRoutes.getRuntimeBridge(),
+    getShadow: () => shadow,
+    getPlaybackVolume: () => livePlaybackVolume,
+    setPlaybackVolume: (volume) => {
+      livePlaybackVolume = volume;
+    },
+    getCurrentTheme: () => currentTheme ?? 'dark',
+    synthesizeIntelligentUi: (sid, synthOpts) => {
+      if (!managedAgentHostRef) {
+        return Promise.reject(new Error('managed_agent_host_unavailable'));
+      }
+      return managedAgentHostRef.synthesizeIntelligentUi(sid, synthOpts);
+    },
+    saveCanvasOutput,
+    broadcastSpatialDeliverable: (payload) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'ui.spatial_deliverable',
+        seq,
+        ...payload,
+      });
+    },
+    broadcastStageControl: (payload) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'ui.stage_control',
+        seq,
+        action: payload.action,
+        ...(payload.volume !== undefined ? { volume: payload.volume } : {}),
+        ...(payload.muted !== undefined ? { muted: payload.muted } : {}),
+        ...(payload.source ? { source: payload.source } : {}),
+      });
+    },
+    sendLiveStageControl: (payload, sessionId) =>
+      managedLiveWsRef?.sendStageControl(payload, sessionId) ?? 0,
+    onTimerFired: (timer) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'ui.timer_fired',
+        seq,
+        timerId: timer.id,
+        label: timer.label,
+        firedAt: timer.firedAtMs,
+        durationSeconds: timer.durationSeconds,
+      });
+      managedLiveWsRef?.notifyActiveSessions(
+        `[Timer Fired] The timer/reminder "${timer.label}" just went off! Briefly announce it to the user right now.`,
+      );
+    },
+    recallHistory: (input) => managedAgentHostRef?.searchHistory?.(input) ?? [],
+    rememberPreference: (input) =>
+      managedAgentHostRef?.updateUserProfile?.(input) ?? {
+        ok: false,
+        error: 'user_memory_unavailable',
+      },
+  });
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -2265,9 +2567,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getCurrentSpaceState: () => currentSpaceState, getEffectiveSpaceRoots, listOutputsWithOwners,
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
     nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
+    issueFilePreviewUrl: (spaceDir, relPath) => workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
+    broadcastSpatialDeliverable: (payload) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'ui.spatial_deliverable',
+        seq,
+        ...payload,
+      });
+    },
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
+    sharedCapabilities: hubSharedCapabilities.registry,
     extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });
+  managedAgentHostRef = managedAgentHost;
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
@@ -2425,7 +2738,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.4',
+        appVersion: process.env.HI0_APP_VERSION || '0.4.0',
       });
       return;
     }
@@ -2496,7 +2809,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.4',
+        appVersion: process.env.HI0_APP_VERSION || '0.4.0',
         spaceInitialized: Boolean(currentSpaceState.initialized),
         hostPlatform,
         hostArch: process.arch,
@@ -3879,10 +4192,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
   });
 
-  const controlWss = new WebSocketServer({ noServer: true });
-  const displayWss = new WebSocketServer({ noServer: true });
-  const activityWss = new WebSocketServer({ noServer: true });
-  const hostBrowserWss = new WebSocketServer({ noServer: true });
+  const controlWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const displayWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
   activityWss.on('connection', (ws) => {
     ws.on('error', () => {
@@ -3907,6 +4220,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
 
   const controlSocketReadOnly = new WeakMap<WebSocket, boolean>();
+  const controlSocketSessionAuth = new WeakMap<WebSocket, boolean>();
   const displaySocketReadOnly = new WeakMap<WebSocket, boolean>();
 
   controlWss.on('connection', (ws) => {
@@ -3941,7 +4255,31 @@ export async function createHubServer(options: HubServerOptions = {}) {
           performPause();
         } else if (parsed.type === 'control.resume') {
           performResume();
+        } else if (parsed.type === 'ui.cancel_deliverable') {
+          if (!controlSocketSessionAuth.get(ws)) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'error',
+                  message: 'Full Hub session auth required for ui.cancel_deliverable.',
+                }),
+              );
+            }
+            return;
+          }
+          hubSharedCapabilities.cancelCanvasSynthesis(parsed.outputId);
         } else if (parsed.type === 'session.reset' && options.vm) {
+          if (!controlSocketSessionAuth.get(ws)) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'error',
+                  message: 'Full Hub session auth required for session.reset.',
+                }),
+              );
+            }
+            return;
+          }
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
@@ -4013,40 +4351,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
         currentVoice,
         source: 'live-voice',
       }),
+    sharedCapabilities: hubSharedCapabilities.registry,
+    sharedCanvasArtifacts: hubSharedCapabilities.canvasArtifacts,
+    getApproximateLocation: () => hubSharedCapabilities.getVerifiedLocation(),
+    getRecentWebSearches: (sid, maxAgeMs) =>
+      hubSharedCapabilities.getRecentWebSearches(sid, maxAgeMs),
+    runWebSearch: (query, sid, maxResults) =>
+      hubSharedCapabilities.runWebSearch(query, sid, maxResults),
     listRecentOutputs: () =>
       listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
-    saveLiveOutput: async ({ title, content, filename, sessionId }) => {
-      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-      const saved = saveTextDeliverableToOutputs({
-        wsRoot,
-        extraRoots: getEffectiveSpaceRoots(),
-        declaredOutputs,
-        title,
-        content,
-        filename,
-        sessionId,
-      });
-      if (!saved.ok) return null;
-      const updatedOutputs = listOutputsWithOwners(wsRoot);
-      broadcastActivityEvent({
-        type: 'activity.snapshot',
-        entries: activityLog,
-        recentOutputs: updatedOutputs,
-        recentClients: listRecentClients(),
-        liveHierarchies: sessionTracker.getLiveHierarchies(),
-        shellRuns: shellRuns.listRuns(),
-      });
-      const previewUrl =
-        wsRoot && saved.relPath.toLowerCase().endsWith('.html')
-          ? (workspacePreview.issueFilePreviewUrl(wsRoot, saved.relPath) ?? undefined)
-          : undefined;
-      return {
-        path: saved.path,
-        relPath: saved.relPath,
-        title: saved.title,
-        ...(previewUrl ? { previewUrl } : {}),
-      };
-    },
+    saveLiveOutput: saveCanvasOutput,
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       return saveLiveAudioClipToWorkspaceInput({
@@ -4124,6 +4438,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         if (isReadOnlyViewer) {
           controlSocketReadOnly.set(ws, true);
         }
+        if (wsAuth.kind === 'session') {
+          controlSocketSessionAuth.set(ws, true);
+        }
         if (isMcpConsole) {
           activeMcpConsoleSockets.add(ws);
           const detachMcpConsole = () => {
@@ -4147,6 +4464,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
     if (url.pathname === '/ws/activity') {
+      if (wsAuth.kind !== 'session') {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       console.log(`[hi0-hub] WS upgrade /ws/activity origin=${String(req.headers.origin)}`);
       activityWss.handleUpgrade(req, socket, head, (ws) => {
         activityWss.emit('connection', ws, req);
@@ -4221,7 +4543,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     managedAgentHost,
     connectors: connectorSubsystem,
     syncStaleMcpClients,
+    syncExternalAgentAccess,
     async close() {
+      hubSharedCapabilities.timerManager.dispose();
       await managedLiveWs.close();
       await connectorSubsystem.close();
       managedAgentRoutes.close();

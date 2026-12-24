@@ -482,6 +482,10 @@ export function inferModelCapabilities(
     contextWindow ??= 400_000;
     reasoning ??= true;
     vision ??= true;
+  } else if (lower === 'auto' || lower === 'hi0-auto' || lower === 'gemini-auto') {
+    contextWindow ??= 1_000_000;
+    reasoning ??= true;
+    vision ??= true;
   } else if (/gemini-(?:4|3\.[58]|helium)/.test(lower)) {
     contextWindow ??= 1_000_000;
     reasoning ??= !/flash-lite/.test(lower);
@@ -516,9 +520,14 @@ export function inferModelCapabilities(
     vision ??= /vl|max/.test(lower);
   }
 
+  const autoDisplayName =
+    !existing?.name && (lower === 'auto' || lower === 'hi0-auto' || lower === 'gemini-auto')
+      ? 'Gemini Auto (Helium · Neon · Carbon)'
+      : existing?.name;
+
   return {
     id: cleanId,
-    ...(existing?.name ? { name: existing.name } : {}),
+    ...(autoDisplayName ? { name: autoDisplayName } : {}),
     ...(existing?.provider ? { provider: existing.provider } : {}),
     ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
     ...(typeof existing?.maxOutputTokens === 'number'
@@ -528,6 +537,40 @@ export function inferModelCapabilities(
     ...(typeof vision === 'boolean' ? { vision } : {}),
     source: existing?.source ?? 'preset',
   };
+}
+
+function isExcludedNonChatFrontendModelId(rawId: string): boolean {
+  const low = rawId.trim().toLowerCase();
+  if (
+    /^(?:text-embedding|embedding|imagen|veo|aqa|tts-|whisper|dall-e|moderation|omni-moderation|antigravity-|deep-research-|learnlm-|lyria|genie)/.test(
+      low,
+    )
+  ) {
+    return true;
+  }
+  return /(?:^|[-/:])(?:embedding|embeddings|rerank|reranker|tts|transcribe|realtime-audio|image|imagen|computer-use|robotics|nano-banana|lyria|genie|veo|aqa|bison|gecko|live|native-audio)(?:$|[-/:])/.test(
+    low,
+  );
+}
+
+function frontendModelRank(modelId: string, presetOrder: readonly string[]): number {
+  const low = modelId.trim().toLowerCase();
+  const presetIdx = presetOrder.findIndex((p) => p.toLowerCase() === low);
+  if (presetIdx >= 0) return presetIdx;
+  if (low === 'auto' || low === 'hi0-auto' || low === 'gemini-auto') return 0;
+  if (/^gemini-helium\b/.test(low)) return 10;
+  if (/^gemini-4-neon\b/.test(low)) return 11;
+  if (/^gemini-4-carbon\b/.test(low)) return 12;
+  if (/^gemini-4-/.test(low)) return 15;
+  if (/^gemini-3\.[86]/.test(low)) return 20;
+  if (/^gemini-3\./.test(low)) return 25;
+  if (/claude-(?:sonnet|opus|haiku)-5|(?:^|\/)gpt-6|deepseek-v4|qwen4|glm-5|kimi-k3|grok-4/.test(low)) {
+    return 15;
+  }
+  if (/gemini-(?:2\.5|2\.0|1\.5|1\.0)|claude-[123]\b/.test(low)) {
+    return 500;
+  }
+  return 100;
 }
 
 export function mergeProviderModelInfos(sources: {
@@ -540,10 +583,16 @@ export function mergeProviderModelInfos(sources: {
   currentModel?: string;
 }): ManagedModelInfo[] {
   const byId = new Map<string, ManagedModelInfo>();
+  const currentClean = sources.currentModel?.trim() ?? '';
 
-  const upsert = (info: Partial<ManagedModelInfo> & { id: string }, fallbackSource: ManagedModelInfo['source']) => {
+  const upsert = (
+    info: Partial<ManagedModelInfo> & { id: string },
+    fallbackSource: ManagedModelInfo['source'],
+    allowExcluded = false,
+  ) => {
     const id = info.id.trim();
     if (!id) return;
+    if (!allowExcluded && isExcludedNonChatFrontendModelId(id)) return;
     const prev = byId.get(id);
     const merged = inferModelCapabilities(id, {
       ...prev,
@@ -553,8 +602,11 @@ export function mergeProviderModelInfos(sources: {
     byId.set(id, merged);
   };
 
-  if (sources.currentModel?.trim()) {
-    upsert({ id: sources.currentModel.trim() }, 'preset');
+  for (const item of sources.presetInfos ?? []) {
+    upsert(item, item.source ?? 'catalog');
+  }
+  for (const id of sources.presetIds ?? []) {
+    upsert({ id }, 'preset');
   }
   for (const item of sources.liveInfos ?? []) {
     upsert(item, 'live');
@@ -568,14 +620,28 @@ export function mergeProviderModelInfos(sources: {
   for (const id of sources.entryIds ?? []) {
     upsert({ id }, 'live');
   }
-  for (const item of sources.presetInfos ?? []) {
-    upsert(item, item.source ?? 'catalog');
-  }
-  for (const id of sources.presetIds ?? []) {
-    upsert({ id }, 'preset');
+  if (currentClean && !isExcludedNonChatFrontendModelId(currentClean)) {
+    upsert({ id: currentClean }, 'preset', true);
   }
 
-  return Array.from(byId.values());
+  const presetOrder = [
+    ...(sources.presetIds ?? []),
+    ...(sources.presetInfos?.map((m) => m.id) ?? []),
+  ];
+
+  const currentLow = currentClean.toLowerCase();
+
+  return Array.from(byId.values()).sort((a, b) => {
+    if (currentLow) {
+      const aIsCurrent = a.id.toLowerCase() === currentLow;
+      const bIsCurrent = b.id.toLowerCase() === currentLow;
+      if (aIsCurrent !== bIsCurrent) return aIsCurrent ? -1 : 1;
+    }
+    const ra = frontendModelRank(a.id, presetOrder);
+    const rb = frontendModelRank(b.id, presetOrder);
+    if (ra !== rb) return ra - rb;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 export function slugifyRelayProfileId(
@@ -651,11 +717,11 @@ export const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] 
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     defaultModel: 'gemini-4-carbon',
     suggestedModels: [
-      'gemini-4-carbon',
-      'gemini-4-neon',
+      'auto',
       'gemini-helium',
+      'gemini-4-neon',
+      'gemini-4-carbon',
       'gemini-4-hydrogen',
-      'gemini-4-argon',
       'gemini-3.8-flash',
       'gemini-3.5-flash-lite',
     ],

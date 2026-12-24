@@ -251,8 +251,22 @@ export function normalizeSharedWallpaperState(raw: unknown): SharedWallpaperStat
   };
 }
 
+export interface ExternalAgentAccessStatus {
+  enabled: boolean;
+  endpoint: string;
+  cliAvailable: boolean;
+  provisionedClients: string[];
+  detectedClients: string[];
+  installedSkills: string[];
+  removedClients?: string[];
+  removedSkills?: string[];
+  hostSyncSkippedReason?: string | null;
+}
+
 export interface SystemPreferences {
   language: string;
+  externalAgentAccess?: boolean;
+  resourceQuotaMode?: 'auto' | 'manual';
   resourceQuota: {
     cpuCores: number;
     memoryGb: number;
@@ -279,6 +293,58 @@ export interface SystemPreferences {
   } | null;
 }
 
+export async function saveCustomWallpaperFromBuffer(
+  wallpaperDir: string,
+  body: Buffer,
+): Promise<{
+  urlPath: string;
+  updatedAt: number;
+  state: SharedWallpaperState;
+  detectedMime: string;
+}> {
+  if (body.length === 0) {
+    throw new Error('Empty image payload');
+  }
+  if (body.length > MAX_WALLPAPER_BYTES) {
+    throw new PayloadTooLargeError();
+  }
+  const detectedMime = detectWallpaperImageMime(body);
+  if (!detectedMime) {
+    throw new Error('Invalid image payload: file signature does not match a supported image format');
+  }
+  const safeExt = WALLPAPER_EXT_BY_MIME[detectedMime] ?? '.png';
+  mkdirSync(wallpaperDir, { recursive: true });
+  clearWallpapers(wallpaperDir);
+  let finalDest = join(wallpaperDir, `current${safeExt}`);
+  writeFileSync(finalDest, body);
+
+  if (safeExt === '.heic') {
+    const jpgDest = join(wallpaperDir, 'current.jpg');
+    try {
+      await execFileAsync(
+        'sips',
+        ['-s', 'format', 'jpeg', '-s', 'formatOptions', '90', '-Z', '3200', finalDest, '--out', jpgDest],
+        { timeout: 15_000 },
+      );
+      if (existsSync(jpgDest)) {
+        unlinkSync(finalDest);
+        finalDest = jpgDest;
+      }
+    } catch {
+      // Fall back to keeping original HEIC if sips is unavailable
+    }
+  }
+
+  const updatedAt = Math.round(statSync(finalDest).mtimeMs);
+  const urlPath = `/api/wallpaper/current?v=${updatedAt}`;
+  const state: SharedWallpaperState = {
+    selection: { kind: 'custom' },
+    activePhoto: null,
+    updatedAt,
+  };
+  return { urlPath, updatedAt, state, detectedMime };
+}
+
 export function createSystemRouteHandler(deps: {
   wallpaperDir: string | null;
   preferencesStorePath: string | null;
@@ -299,6 +365,8 @@ export function createSystemRouteHandler(deps: {
   };
   getSystemPreferences: () => SystemPreferences;
   saveSystemPreferences: (next: SystemPreferences) => void;
+  getExternalAgentAccessStatus?: () => ExternalAgentAccessStatus;
+  setExternalAgentAccess?: (enabled: boolean) => ExternalAgentAccessStatus;
   getThemeState?: () => {
     theme: 'light' | 'dark' | null;
     preference: 'light' | 'dark' | 'system' | null;
@@ -835,6 +903,36 @@ export function createSystemRouteHandler(deps: {
       return true;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/system/external-agent-access') {
+      if (!deps.getExternalAgentAccessStatus) {
+        deps.sendJson(res, 501, { ok: false, error: 'External Agent Access management not configured' });
+        return true;
+      }
+      deps.sendJson(res, 200, {
+        ok: true,
+        ...deps.getExternalAgentAccessStatus(),
+      });
+      return true;
+    }
+
+    if (req.method === 'PUT' && url.pathname === '/api/system/external-agent-access') {
+      if (!deps.setExternalAgentAccess) {
+        deps.sendJson(res, 501, { ok: false, error: 'External Agent Access management not configured' });
+        return true;
+      }
+      const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+      if (typeof body.enabled !== 'boolean') {
+        deps.sendJson(res, 400, { ok: false, error: 'Body must include boolean "enabled"' });
+        return true;
+      }
+      const result = deps.setExternalAgentAccess(body.enabled);
+      deps.sendJson(res, 200, {
+        ok: true,
+        ...result,
+      });
+      return true;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/system/preferences') {
       deps.sendJson(res, 200, {
         ok: true,
@@ -857,6 +955,14 @@ export function createSystemRouteHandler(deps: {
       const currentPrefs = deps.getSystemPreferences();
       const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const nextLang = deps.normalizeLanguage(body.language, currentPrefs.language);
+      const hasExplicitQuota =
+        Boolean(
+          body.resourceQuota &&
+            typeof body.resourceQuota === 'object' &&
+            !Array.isArray(body.resourceQuota) &&
+            (typeof (body.resourceQuota as Record<string, unknown>).cpuCores === 'number' ||
+              typeof (body.resourceQuota as Record<string, unknown>).memoryGb === 'number'),
+        );
       const quotaIn = (body.resourceQuota && typeof body.resourceQuota === 'object'
         ? body.resourceQuota
         : {}) as Record<string, unknown>;
@@ -887,14 +993,27 @@ export function createSystemRouteHandler(deps: {
           ? deps.normalizeLiveVoicePrefs(body.liveVoice, currentPrefs.liveVoice)
           : currentPrefs.liveVoice;
 
+      const hasExternalAccessBody = typeof body.externalAgentAccess === 'boolean';
+      const nextExternalAccess = hasExternalAccessBody
+        ? (body.externalAgentAccess as boolean)
+        : (currentPrefs.externalAgentAccess !== false);
+      const externalAccessChanged =
+        hasExternalAccessBody && nextExternalAccess !== (currentPrefs.externalAgentAccess !== false);
+
       deps.saveSystemPreferences({
         ...currentPrefs,
         language: nextLang,
+        externalAgentAccess: nextExternalAccess,
+        resourceQuotaMode: hasExplicitQuota ? 'manual' : (currentPrefs.resourceQuotaMode ?? 'auto'),
         resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
         network: nextNetwork,
         scenes: nextScenes,
         ...(nextLiveVoice ? { liveVoice: nextLiveVoice } : {}),
       });
+
+      if (externalAccessChanged) {
+        deps.setExternalAgentAccess?.(nextExternalAccess);
+      }
 
       if (localeChanged) {
         deps.onLocaleChanged?.({ locale: nextLang, source: 'preferences' });

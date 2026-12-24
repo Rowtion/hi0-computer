@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { GuestAppInfo } from '../src/app-catalog';
+import type { ManagedSessionSummary } from '../src/managed-agent/types';
+import type { LiveWorkspaceOutput } from '../src/types/activity';
+
+(globalThis as { React?: unknown }).React = React;
+
+const assetLoaderSource = `
+export async function load(url, context, nextLoad) {
+  if (/\\.(svg|png|webp|jpg|jpeg|ico)(\\?.*)?$/i.test(url)) {
+    return { format: 'module', shortCircuit: true, source: 'export default ' + JSON.stringify(url) + ';' };
+  }
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return { format: 'module', shortCircuit: true, source: 'export default {};' };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
+
+const here = dirname(fileURLToPath(import.meta.url));
+const consoleRoot = resolve(here, '..');
+
+test('DesktopEntryLayer Scheme A renders Historical Tasks card with smart titles, inline preview thumbs, draggable layout, and task-history-model parsing', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const {
+    DesktopEntryLayer,
+    clampDesktopCardPosition,
+    resolveDesktopCardOverlap,
+    selectDesktopClusterApps,
+    selectDesktopRecentTasks,
+    snapDesktopCardPosition,
+  } = await import('../src/managed-agent/DesktopEntryLayer');
+  const {
+    isSubstantiveTask,
+    isTrivialVoiceGreetingTitle,
+    parseManagedToolTrace,
+    resolveTaskDisplayTitle,
+  } = await import('../src/lib/task-history-model');
+
+  await setLocale('zh-Hans', { persist: false, syncStorage: false });
+
+  assert.equal(isTrivialVoiceGreetingTitle('你好。'), true);
+  assert.equal(isTrivialVoiceGreetingTitle('Hello hello.'), true);
+  assert.equal(isTrivialVoiceGreetingTitle('Live Voice'), true);
+  assert.equal(isTrivialVoiceGreetingTitle('你会跑生物信息学分析吗?'), false);
+
+  const apps: GuestAppInfo[] = [
+    {
+      id: 'chromium',
+      title: 'Chromium',
+      kind: 'builtin',
+      category: 'browser',
+      installed: true,
+      preinstalled: true,
+      running: true,
+      pid: 12,
+    },
+    {
+      id: 'foot',
+      title: 'Terminal',
+      kind: 'builtin',
+      category: 'system',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'org.codeberg.dnkl.foot',
+      title: 'Foot',
+      kind: 'desktop',
+      category: 'system',
+      installed: true,
+      preinstalled: false,
+      running: false,
+      pid: null,
+    },
+  ];
+
+  assert.deepEqual(
+    selectDesktopClusterApps(apps).map((a) => a.id),
+    ['chromium', 'foot'],
+  );
+
+  const sessions: ManagedSessionSummary[] = [
+    {
+      id: 'wrun_noise',
+      agentId: 'default',
+      title: 'Hello hello.',
+      status: 'idle',
+      provider: 'gemini',
+      model: 'auto',
+      createdAt: 10000,
+      updatedAt: 10000,
+    },
+    {
+      id: 'wrun_luad',
+      agentId: 'default',
+      title: '你好。',
+      status: 'idle',
+      provider: 'gemini',
+      model: 'gemini-4-neon',
+      createdAt: 9000,
+      updatedAt: 9000,
+    },
+    {
+      id: 'wrun_brca',
+      agentId: 'default',
+      title: '你会跑生物信息学分析吗?',
+      status: 'idle',
+      provider: 'gemini',
+      model: 'gemini-4-neon',
+      createdAt: 8000,
+      updatedAt: 8000,
+    },
+  ];
+
+  const outputs: LiveWorkspaceOutput[] = [
+    {
+      path: 'out/LUAD_report.html',
+      name: 'LUAD_report.html',
+      title: '肺腺癌 (LUAD) 差异分析报告',
+      area: 'out',
+      size: 55000,
+      mtimeMs: 9000,
+      isDirectory: false,
+      sessionId: 'wrun_luad',
+    },
+    {
+      path: 'out/fig1_volcano.png',
+      name: 'fig1_volcano.png',
+      title: 'GSE15852 火山图',
+      area: 'out',
+      size: 128000,
+      mtimeMs: 8000,
+      isDirectory: false,
+      sessionId: 'wrun_brca',
+    },
+    {
+      path: 'out/fig2_heatmap.png',
+      name: 'fig2_heatmap.png',
+      title: 'GSE15852 热图',
+      area: 'out',
+      size: 140000,
+      mtimeMs: 7900,
+      isDirectory: false,
+      sessionId: 'wrun_brca',
+    },
+  ];
+
+  // Noise session is filtered out; greeting session with outputs gets smart title from primary deliverable
+  assert.equal(isSubstantiveTask(sessions[0], []), false);
+  assert.equal(
+    resolveTaskDisplayTitle(sessions[1], [outputs[0]], '新会话'),
+    '肺腺癌 (LUAD) 差异分析报告',
+  );
+
+  const recentTasks = selectDesktopRecentTasks(sessions, outputs, [], '新会话', 3);
+  assert.equal(recentTasks.length, 2);
+  assert.equal(recentTasks[0].title, '肺腺癌 (LUAD) 差异分析报告');
+  assert.equal(recentTasks[1].title, '你会跑生物信息学分析吗?');
+  assert.equal(recentTasks[1].outputs.length, 2);
+
+  // Per-step tool trace parsing extracts readable command, stdout, and clickable produced files
+  const outMap = new Map(outputs.map((o) => [o.path, o]));
+  const parsed = parseManagedToolTrace(
+    {
+      callId: 'c1',
+      toolName: 'shell',
+      status: 'completed',
+      startedAt: 1000,
+      endedAt: 2400,
+      inputPreview: JSON.stringify({ command: 'python3 plot_volcano.py --out /workspace/out/fig1_volcano.png' }),
+      outputPreview: JSON.stringify({ stdout: 'Saved /workspace/out/fig1_volcano.png', exitCode: 0 }),
+    },
+    outMap,
+    'zh-Hans',
+  );
+  assert.equal(parsed.actionLabel, '运行命令');
+  assert.match(parsed.inputBlock, /^\$ python3 plot_volcano\.py/);
+  assert.match(parsed.outputBlock, /Saved \/workspace\/out\/fig1_volcano\.png/);
+  assert.equal(parsed.producedOutputs.length, 1);
+  assert.equal(parsed.producedOutputs[0].name, 'fig1_volcano.png');
+
+  // Draggable card clamp & magnetic snap
+  assert.deepEqual(
+    clampDesktopCardPosition({ x: -100, y: 10 }, { w: 296, h: 214 }, { w: 1440, h: 900 }),
+    { x: 16, y: 48 },
+  );
+  assert.deepEqual(
+    snapDesktopCardPosition(
+      { x: 30, y: 280 },
+      { w: 296, h: 132 },
+      { x: 26, y: 52 },
+      { w: 296, h: 214 },
+      { w: 1440, h: 900 },
+    ),
+    { x: 26, y: 278 },
+  );
+
+  // Stale saved layout from shorter card must auto-separate with zero overlap
+  const resolved = resolveDesktopCardOverlap(
+    { tasks: { x: 26, y: 52 }, apps: { x: 26, y: 256 } },
+    { tasks: { w: 296, h: 310 }, apps: { w: 296, h: 132 } },
+    { w: 1440, h: 900 },
+    'tasks',
+  );
+  assert.deepEqual(resolved.apps, { x: 26, y: 374 }, 'Apps card must shift cleanly below taller Tasks card');
+
+  const html = renderToStaticMarkup(
+    React.createElement(DesktopEntryLayer, {
+      visible: true,
+      wallpaperTone: 'dark',
+      sessions,
+      outputs,
+      unseenOutputsCount: 2,
+      apps,
+      onOpenTaskHistory: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onOpenLaunchpad: () => undefined,
+      onLaunchApp: () => undefined,
+    }),
+  );
+
+  assert.match(html, /data-glass-host=""/);
+  assert.match(html, /data-card-id="tasks"/);
+  assert.match(html, /data-card-id="apps"/);
+  assert.match(html, />历史任务</);
+  assert.match(html, /肺腺癌 \(LUAD\) 差异分析报告/);
+  assert.match(html, /你会跑生物信息学分析吗\?/);
+  assert.match(html, /\/api\/space\/thumb/);
+  assert.match(html, /hi0-dcard__app-pip/);
+
+  const emptyLightHtml = renderToStaticMarkup(
+    React.createElement(DesktopEntryLayer, {
+      visible: true,
+      receded: true,
+      wallpaperTone: 'light',
+      sessions: [],
+      outputs: [],
+      unseenOutputsCount: 0,
+      apps: [],
+      onOpenTaskHistory: () => undefined,
+      onOpenLaunchpad: () => undefined,
+    }),
+  );
+  assert.match(emptyLightHtml, /data-wallpaper-tone="light"/);
+  assert.match(emptyLightHtml, /data-receded="true"/);
+  assert.match(emptyLightHtml, /暂无历史任务/);
+});
+
+test('App.tsx cuts SpaceOutputsBoard, keeps Quick Look + Historical Tasks panel, and wires Spirit Orb Settings satellite dot', async () => {
+  const css = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/desktop-entries.css'),
+    'utf8',
+  );
+  assert.match(css, /hi0-dcard-slot/);
+  assert.match(css, /hi0-dcard__tasks/);
+  assert.match(css, /prefers-reduced-motion:\s*reduce/);
+  assert.match(css, /:focus-visible/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /<DesktopEntryLayer\b/);
+  assert.doesNotMatch(appSrc, /<DesktopEdgeSidebar\b/, 'Top-center Dynamic Island notch dropdown must be removed');
+  assert.doesNotMatch(appSrc, /<SpaceOutputsBoard\b/, 'Decorative Outputs Moodboard must be cut');
+  assert.match(appSrc, /<SpaceQuickLookOverlay\b/, 'Native Quick Look preview must be preserved');
+  assert.match(appSrc, /onOpenSystemSettings=\{\(\) => setSettingsOpen\(true\)\}/);
+
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+  const orbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
+    }),
+  );
+  assert.match(orbHtml, /hi0-spirit-orb-kbd-trigger[^>]*data-satellite="keyboard"[^>]*data-side="right"/);
+  assert.match(orbHtml, /hi0-spirit-orb-settings-trigger[^>]*data-satellite="settings"[^>]*data-side="left"/);
+});
