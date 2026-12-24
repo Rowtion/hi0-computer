@@ -2236,11 +2236,11 @@ export function Hi0BrowserWindow({
             <div className="hi0-browser-nav-group">
               <span className="hi0-browser-brand" aria-hidden="true">
                 <AppIcon
-                  app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
+                  app={{ id: 'chromium', title: t('catalog.app.browser'), kind: 'builtin', installed: true }}
                   size={16}
                 />
               </span>
-              <span className="hi0-browser-guide-bar-title">Chromium</span>
+              <span className="hi0-browser-guide-bar-title">{t('catalog.app.browser')}</span>
             </div>
           ) : isWaylandSpotlight && focusedWaylandCard ? (
             <div className="hi0-browser-nav-group">

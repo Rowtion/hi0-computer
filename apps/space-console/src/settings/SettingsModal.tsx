@@ -780,10 +780,22 @@ export function SettingsModal({
                                         }
                                       >
                                         {upPhase === 'downloading' ? (
-                                          <>
-                                            {t('settings.update.updatingPrefix')}
-                                            <RollingNumber value={`${inAppUpdater?.percent ?? 0}%`} />
-                                          </>
+                                          (() => {
+                                            const slot = '__HI0_PERCENT__';
+                                            const [prefix, suffix = ''] = t(
+                                              'settings.update.updatingProgress',
+                                              { percent: slot },
+                                            ).split(slot);
+                                            return (
+                                              <>
+                                                {prefix}
+                                                <RollingNumber
+                                                  value={`${inAppUpdater?.percent ?? 0}%`}
+                                                />
+                                                {suffix}
+                                              </>
+                                            );
+                                          })()
                                         ) : upBusy ? (
                                           t('settings.update.verifying')
                                         ) : (

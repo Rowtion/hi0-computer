@@ -451,5 +451,10 @@
   "feedback.wallpaperRemoveFailed": "Couldn’t remove custom wallpaper",
   "feedback.updateCheckFailed": "Couldn’t check for updates",
   "feedback.languageSaveFailed": "Couldn’t save language preference",
-  "feedback.allowDomainFailed": "Couldn’t allow blocked domain"
+  "feedback.allowDomainFailed": "Couldn’t allow blocked domain",
+  "catalog.app.browser": "Chromium",
+  "desktop.launcher.keywords.activity": "activity stream outputs monitor board island",
+  "desktop.launcher.keywords.settings": "settings system preferences config",
+  "desktop.timer.dueTitle": "Reminder Due",
+  "desktop.timer.defaultLabel": "Timer"
 }

@@ -129,7 +129,7 @@ import {
   isPinnedDockApp,
   type GuestAppInfo,
 } from './app-catalog';
-import { applyHostSuggestedLocale, setLocale, useI18n } from './i18n';
+import { applyHostSuggestedLocale, formatTime, setLocale, t as i18nT, useI18n } from './i18n';
 import { useActionFeedback } from './lib/action-feedback';
 import {
   appendViewerTokenToUrl,
@@ -1166,21 +1166,20 @@ export function App() {
               }
             } else if (ext.type === 'ui.timer_fired' && !mcpEmbedMode) {
               const timerLabel =
-                typeof ext.label === 'string' && ext.label.trim() ? ext.label.trim() : 'Timer';
+                typeof ext.label === 'string' && ext.label.trim()
+                  ? ext.label.trim()
+                  : i18nT('desktop.timer.defaultLabel');
               const timerId =
                 typeof ext.timerId === 'string' && ext.timerId.trim()
                   ? ext.timerId.trim()
                   : String(Date.now());
-              const isZh =
-                typeof document !== 'undefined' &&
-                document.documentElement.lang.toLowerCase().startsWith('zh');
               pushDesktopToast(
                 {
                   id: `timer_${timerId}`,
-                  title: isZh ? '提醒时间到了' : 'Reminder Due',
+                  title: i18nT('desktop.timer.dueTitle'),
                   body: timerLabel,
                   tone: 'info',
-                  createdAt: new Date().toLocaleTimeString([], {
+                  createdAt: formatTime(Date.now(), {
                     hour: '2-digit',
                     minute: '2-digit',
                   }),
@@ -2736,7 +2735,7 @@ export function App() {
     if (
       !q ||
       activityTitle.toLowerCase().includes(q) ||
-      'activity 活动 执行流 产物 监控 board 灵动岛'.includes(q)
+      t('desktop.launcher.keywords.activity').toLowerCase().includes(q)
     ) {
       systemEntries.push({
         id: '__hi0_activity__',
@@ -2751,7 +2750,11 @@ export function App() {
       });
     }
     const settingsTitle = t('catalog.app.settings');
-    if (!q || settingsTitle.toLowerCase().includes(q) || '设置 系统设置 settings 偏好 preferences'.includes(q)) {
+    if (
+      !q ||
+      settingsTitle.toLowerCase().includes(q) ||
+      t('desktop.launcher.keywords.settings').toLowerCase().includes(q)
+    ) {
       systemEntries.push({
         id: '__hi0_settings__',
         title: settingsTitle,

@@ -872,7 +872,7 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     'utf8',
   );
   assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
-  assert.match(errBoundarySrc, /getLocale\(\)/, 'AppErrorBoundary must read Hi0 locale via getLocale()');
+  assert.match(errBoundarySrc, /useI18n\(\)/, 'AppErrorBoundary must subscribe to Hi0 locale via useI18n()');
 
   // P0-5: Settings <= 720px media query sets width: auto on nav-item and symmetric margin on main
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
