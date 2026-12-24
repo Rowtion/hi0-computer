@@ -1,6 +1,7 @@
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useI18n } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
 import { Button } from '../ui';
 import './technical-details.css';
 
@@ -44,7 +45,7 @@ export function TechnicalDetailsDisclosure({
 }: TechnicalDetailsDisclosureProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(1600);
 
   const entries = useMemo(() => normalizeEntries(details), [details]);
   const copyText = useMemo(
@@ -58,9 +59,7 @@ export function TechnicalDetailsDisclosure({
   if (entries.length === 0) return null;
 
   const handleCopy = () => {
-    void navigator.clipboard?.writeText(copyText).catch(() => null);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    void copy(copyText);
   };
 
   return (

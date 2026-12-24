@@ -124,7 +124,7 @@
   "settings.update.availableVersion": "v{{version}} available",
   "settings.update.upToDateVersion": "Up to date · v{{version}}",
   "settings.update.restartAction": "Restart to Update",
-  "settings.update.updatingPrefix": "Updating ",
+  "settings.update.updatingProgress": "Updating {{percent}}",
   "settings.update.updateNow": "Update Now",
   "settings.update.downloadAction": "Download",
   "settings.update.checkAction": "Check",

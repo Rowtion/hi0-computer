@@ -1,5 +1,5 @@
 import type { WindowEntry } from 'wland/client';
-import { t, tDynamic, type LocaleId, type MessageKey } from './i18n';
+import { t, type LocaleId, type MessageKey } from './i18n';
 
 export type GuestAppKind =
   | 'builtin'
@@ -30,29 +30,29 @@ export type UnifiedAppCategory = 'create' | 'work' | 'game' | 'dev' | 'utility' 
 
 export const CORE_APP_CATEGORIES: ReadonlyArray<{
   id: Exclude<UnifiedAppCategory, 'other'>;
-  label: string;
+  labelKey: MessageKey;
 }> = [
-  { id: 'create', label: '创作' },
-  { id: 'work', label: '工作' },
-  { id: 'game', label: '游戏' },
-  { id: 'dev', label: '开发' },
-  { id: 'utility', label: '工具' },
+  { id: 'create', labelKey: 'catalog.category.create' },
+  { id: 'work', labelKey: 'catalog.category.work' },
+  { id: 'game', labelKey: 'catalog.category.game' },
+  { id: 'dev', labelKey: 'catalog.category.dev' },
+  { id: 'utility', labelKey: 'catalog.category.utility' },
 ];
 
-export const UNIFIED_CATEGORY_LABELS: Record<UnifiedAppCategory, string> = {
-  create: '创作',
-  work: '工作',
-  game: '游戏',
-  dev: '开发',
-  utility: '工具',
-  other: '其他',
+export const UNIFIED_CATEGORY_LABELS: Record<UnifiedAppCategory, MessageKey> = {
+  create: 'catalog.category.create',
+  work: 'catalog.category.work',
+  game: 'catalog.category.game',
+  dev: 'catalog.category.dev',
+  utility: 'catalog.category.utility',
+  other: 'catalog.category.other',
 };
 
 export function getLocalizedCategoryLabel(
   category: UnifiedAppCategory,
   localeOverride?: LocaleId,
 ): string {
-  return tDynamic(`catalog.category.${category}`, UNIFIED_CATEGORY_LABELS[category], undefined, localeOverride);
+  return t(UNIFIED_CATEGORY_LABELS[category], undefined, localeOverride);
 }
 
 const CATEGORY_ALIAS_MAP: Record<string, UnifiedAppCategory> = {
@@ -129,7 +129,6 @@ const HIDDEN_DESKTOP_IDS = new Set([
 export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
   {
     id: 'chromium',
-    title: 'Chromium',
     kind: 'builtin',
     installed: true,
     preinstalled: true,
@@ -139,7 +138,6 @@ export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
   },
   {
     id: 'foot',
-    title: '终端',
     kind: 'builtin',
     installed: true,
     preinstalled: true,
@@ -176,7 +174,7 @@ export function formatAppTitle(
   if (app.id === '__hi0_settings__') return t('catalog.app.settings', undefined, localeOverride);
   const raw = app.title?.trim();
   if (raw) return raw;
-  if (app.id === 'chromium') return 'Chromium';
+  if (app.id === 'chromium') return t('catalog.app.browser', undefined, localeOverride);
   return app.id;
 }
 
@@ -363,8 +361,8 @@ export interface WindowAppBadge {
 }
 
 const KNOWN_WINDOW_APP_LABELS: Record<string, { id: string; label?: string; labelKey?: MessageKey }> = {
-  chromium: { id: 'chromium', label: 'Chromium' },
-  'chromium-browser': { id: 'chromium', label: 'Chromium' },
+  chromium: { id: 'chromium', labelKey: 'catalog.app.browser' },
+  'chromium-browser': { id: 'chromium', labelKey: 'catalog.app.browser' },
   foot: { id: 'foot', labelKey: 'catalog.app.terminal' },
   'libreoffice-startcenter': { id: 'libreoffice-startcenter', label: 'LibreOffice' },
   'libreoffice-writer': { id: 'libreoffice-writer', label: 'LibreOffice Writer' },
@@ -485,7 +483,7 @@ export function resolveWindowAppBadge(
     const chromiumApp = guiApps.find((a) => a.id === 'chromium');
     return {
       id: 'chromium',
-      label: chromiumApp ? formatAppTitle(chromiumApp, localeOverride) : 'Chromium',
+      label: chromiumApp ? formatAppTitle(chromiumApp, localeOverride) : t('catalog.app.browser', undefined, localeOverride),
       iconUrl: '/api/apps/chromium/icon',
     };
   }

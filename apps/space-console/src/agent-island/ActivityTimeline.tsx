@@ -13,8 +13,9 @@ import type {
   LiveActivityHierarchy,
   LiveTracePhase,
 } from '../types/activity';
-import { useI18n } from '../i18n';
+import { formatDuration, useI18n, type LocaleId } from '../i18n';
 import { formatActivitySummary, formatMcpToolName } from '../lib/activity-summary';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
 import { MorphingLabel, RollingNumber } from './MotionPrimitives';
 import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
@@ -135,17 +136,12 @@ export function formatClockElapsed(ms: number): string {
   return `${min}:${String(sec).padStart(2, '0')}`;
 }
 
-export function formatDurationMs(ms?: number, running = false): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms)) return running ? '0.0s' : '';
-  if (running && ms < 100) return '0.0s';
-  if (ms < 1000) {
-    return running ? `${(ms / 1000).toFixed(1)}s` : `${Math.max(1, Math.round(ms))}ms`;
-  }
-  const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  const min = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return `${min}m ${rem}s`;
+export function formatDurationMs(
+  ms?: number,
+  running = false,
+  localeOverride?: LocaleId,
+): string {
+  return formatDuration(ms, { running }, localeOverride);
 }
 
 export function computeRingSegments(
@@ -316,16 +312,9 @@ function CompactActivityTimeline({
 }: CompactActivityTimelineProps) {
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
-  const copyTimerRef = useRef<number | null>(null);
   const [expandedPhaseId, setExpandedPhaseId] = useState<string | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const { copiedKeys: copiedCmds, copyKey: copyCmd } = useKeyedCopyFeedback(1400);
   const [nowTick, setNowTick] = useState(() => Date.now());
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    };
-  }, []);
 
   const active = hierarchies[0] ?? null;
   const isRunning = active?.turnStatus === 'running';
@@ -385,13 +374,7 @@ function CompactActivityTimeline({
   );
 
   const handleCopy = (cmd: string) => {
-    void navigator.clipboard?.writeText(cmd).catch(() => null);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    setCopiedCmd(cmd);
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedCmd((cur) => (cur === cmd ? null : cur));
-      copyTimerRef.current = null;
-    }, 1400);
+    void copyCmd(cmd, cmd);
   };
 
   return (
@@ -579,7 +562,7 @@ function CompactActivityTimeline({
                                       handleCopy(step.command!);
                                     }}
                                   >
-                                    {copiedCmd === step.command ? (
+                                    {copiedCmds[step.command] ? (
                                       <Check size={11} aria-hidden="true" />
                                     ) : (
                                       <Copy size={11} aria-hidden="true" />

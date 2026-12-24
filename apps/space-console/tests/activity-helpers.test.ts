@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { setLocale } from '../src/i18n';
+import { formatDate, formatTime, getLocale, setLocale } from '../src/i18n';
 import {
   formatClockTime,
   formatFullTimestamp,
@@ -12,20 +12,77 @@ import {
 } from '../src/native-apps/activity-helpers';
 import type { LiveActivityEntry, LiveWorkspaceOutput } from '../src/types/activity';
 
-test('formatClockTime formats same-day, yesterday, same-year, and prior-year timestamps clearly', async () => {
-  await setLocale('zh-Hans', { persist: false });
+test('formatClockTime and formatFullTimestamp format locale-specific Intl timestamps for zh-Hans and en', async () => {
+  const originalLocale = getLocale();
   const now = new Date(2026, 11, 1, 21, 30, 0).getTime(); // 2026-12-01 21:30:00 local
   const sameDay = new Date(2026, 11, 1, 9, 5, 42).getTime();
   const yesterday = new Date(2026, 10, 30, 23, 14, 0).getTime();
   const earlierYear = new Date(2026, 4, 3, 14, 22, 0).getTime();
   const lastYear = new Date(2025, 11, 25, 8, 0, 0).getTime();
 
-  assert.equal(formatClockTime(sameDay, false, now), '09:05');
-  assert.equal(formatClockTime(sameDay, true, now), '09:05:42');
-  assert.equal(formatClockTime(yesterday, false, now), '昨天 23:14');
-  assert.equal(formatClockTime(earlierYear, false, now), '05-03 14:22');
-  assert.equal(formatClockTime(lastYear, false, now), '2025-12-25 08:00');
-  assert.equal(formatFullTimestamp(sameDay), '2026-12-01 09:05:42');
+  try {
+    await setLocale('zh-Hans', { persist: false });
+    assert.equal(
+      formatClockTime(sameDay, false, now),
+      formatTime(sameDay, { hour: '2-digit', minute: '2-digit' }, 'zh-Hans'),
+    );
+    assert.equal(
+      formatClockTime(sameDay, true, now),
+      formatTime(sameDay, { hour: '2-digit', minute: '2-digit', second: '2-digit' }, 'zh-Hans'),
+    );
+    assert.equal(
+      formatClockTime(yesterday, false, now),
+      `昨天 ${formatTime(yesterday, { hour: '2-digit', minute: '2-digit' }, 'zh-Hans')}`,
+    );
+    assert.equal(
+      formatClockTime(earlierYear, false, now),
+      formatDate(earlierYear, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }, 'zh-Hans'),
+    );
+    assert.equal(
+      formatClockTime(lastYear, false, now),
+      formatDate(lastYear, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }, 'zh-Hans'),
+    );
+    assert.equal(
+      formatFullTimestamp(sameDay),
+      formatDate(
+        sameDay,
+        { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' },
+        'zh-Hans',
+      ),
+    );
+
+    await setLocale('en', { persist: false });
+    assert.equal(
+      formatClockTime(sameDay, false, now),
+      formatTime(sameDay, { hour: '2-digit', minute: '2-digit' }, 'en'),
+    );
+    assert.equal(
+      formatClockTime(sameDay, true, now),
+      formatTime(sameDay, { hour: '2-digit', minute: '2-digit', second: '2-digit' }, 'en'),
+    );
+    assert.equal(
+      formatClockTime(yesterday, false, now),
+      `Yesterday ${formatTime(yesterday, { hour: '2-digit', minute: '2-digit' }, 'en')}`,
+    );
+    assert.equal(
+      formatClockTime(earlierYear, false, now),
+      formatDate(earlierYear, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }, 'en'),
+    );
+    assert.equal(
+      formatClockTime(lastYear, false, now),
+      formatDate(lastYear, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }, 'en'),
+    );
+    assert.equal(
+      formatFullTimestamp(sameDay),
+      formatDate(
+        sameDay,
+        { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' },
+        'en',
+      ),
+    );
+  } finally {
+    await setLocale(originalLocale, { persist: false });
+  }
 });
 
 test('galleryCategoryOf routes images, docs, data, and code accurately', () => {

@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { t, tDynamic, type LocaleId } from './i18n';
+import { t, type LocaleId, type MessageKey } from './i18n';
 import { hubFetch } from './lib/hub-auth';
 
 export const PICSUM_ORIGIN = 'https://picsum.photos';
@@ -27,7 +27,7 @@ export type BuiltinWallpaperId =
 
 export interface WallpaperPreset {
   id: BuiltinWallpaperId;
-  name: string;
+  nameKey: MessageKey;
   tone: 'dark' | 'light';
   /** Local zero-network studio wallpaper asset served from /wallpapers/ (omitted for matte solids). */
   image?: string;
@@ -106,7 +106,7 @@ export interface WallpaperState {
 export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   {
     id: 'abyss-sea',
-    name: '深海暮云',
+    nameKey: 'wallpaper.preset.abyss-sea',
     tone: 'dark',
     image: '/wallpapers/abyss-sea.webp',
     luma: 0.08,
@@ -117,7 +117,7 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
   {
     id: 'alpine-mist',
-    name: '雪线晨雾',
+    nameKey: 'wallpaper.preset.alpine-mist',
     tone: 'dark',
     image: '/wallpapers/alpine-mist.webp',
     luma: 0.14,
@@ -128,7 +128,7 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
   {
     id: 'amber-dusk',
-    name: '余晖沙丘',
+    nameKey: 'wallpaper.preset.amber-dusk',
     tone: 'dark',
     image: '/wallpapers/amber-dusk.webp',
     luma: 0.07,
@@ -139,7 +139,7 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
   {
     id: 'forest-veil',
-    name: '松林夜幕',
+    nameKey: 'wallpaper.preset.forest-veil',
     tone: 'dark',
     image: '/wallpapers/forest-veil.webp',
     luma: 0.08,
@@ -150,7 +150,7 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
   {
     id: 'paper-morning',
-    name: '暖白晨光',
+    nameKey: 'wallpaper.preset.paper-morning',
     tone: 'light',
     image: '/wallpapers/paper-morning.webp',
     luma: 0.92,
@@ -161,7 +161,7 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
   {
     id: 'glacier-silk',
-    name: '冰川微光',
+    nameKey: 'wallpaper.preset.glacier-silk',
     tone: 'light',
     image: '/wallpapers/glacier-silk.webp',
     luma: 0.89,
@@ -172,7 +172,7 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
   {
     id: 'solid-light',
-    name: '云白纯色',
+    nameKey: 'wallpaper.preset.solid-light',
     tone: 'light',
     luma: 0.96,
     bottomLuma: 0.96,
@@ -182,7 +182,7 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
   {
     id: 'solid-dark',
-    name: '深渊纯色',
+    nameKey: 'wallpaper.preset.solid-dark',
     tone: 'dark',
     luma: 0.03,
     bottomLuma: 0.03,
@@ -305,7 +305,7 @@ export function getLocalizedWallpaperName(
   localeOverride?: LocaleId,
 ): string {
   const preset = typeof presetOrId === 'string' ? findWallpaperPreset(presetOrId) : presetOrId;
-  return tDynamic(`wallpaper.preset.${preset.id}`, preset.name, undefined, localeOverride);
+  return t(preset.nameKey, undefined, localeOverride);
 }
 
 export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {

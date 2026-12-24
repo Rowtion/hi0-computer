@@ -59,6 +59,30 @@ test('main.tsx stamps dataset.theme and dataset.hi0Theme synchronously before cr
   const stampIdx = mainSrc.indexOf('applyInitialTheme');
   const rootIdx = mainSrc.indexOf('createRoot(');
   assert.ok(stampIdx !== -1 && stampIdx < rootIdx, 'main.tsx must stamp theme synchronously before createRoot');
+  assert.ok(
+    mainSrc.includes('window.hi0Native?.setTheme?.(pref)'),
+    'main.tsx must forward theme preference (light | dark | system) to native shell',
+  );
+});
+
+test('App.tsx forwards themePreference (including system) to window.hi0Native.setTheme', () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.ok(
+    appSrc.includes('window.hi0Native?.setTheme?.(themePreference)'),
+    'App.tsx must forward themePreference (light | dark | system) to native shell',
+  );
+});
+
+test('index.html defines CSP-safe early light/dark canvas styles without loosening script-src', () => {
+  const html = readFileSync(resolve(consoleRoot, 'index.html'), 'utf8');
+  assert.ok(
+    html.includes("script-src 'self' 'wasm-unsafe-eval'"),
+    'index.html must preserve strict script-src without unsafe-inline',
+  );
+  assert.ok(html.includes('<style>'), 'index.html must include an inline style block for early canvas paint');
+  assert.ok(html.includes('color-scheme: light dark'), 'inline style must set color-scheme: light dark');
+  assert.ok(html.includes('#F9F9FA'), 'inline style must define canonical light canvas #F9F9FA');
+  assert.ok(html.includes('#05070A'), 'inline style must define canonical dark canvas #05070A');
 });
 
 test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progress exists', async () => {
@@ -848,7 +872,7 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     'utf8',
   );
   assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
-  assert.match(errBoundarySrc, /getLocale\(\)/, 'AppErrorBoundary must read Hi0 locale via getLocale()');
+  assert.match(errBoundarySrc, /useI18n\(\)/, 'AppErrorBoundary must subscribe to Hi0 locale via useI18n()');
 
   // P0-5: Settings <= 720px media query sets width: auto on nav-item and symmetric margin on main
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
@@ -1348,4 +1372,60 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(blockedHtml, /api\.anthropic\.com/);
   assert.match(blockedHtml, /data-action="manage-firewall"/);
   assert.match(blockedHtml, /data-action="allow-domain"/);
+});
+
+test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const dynamicIslandCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
+  );
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+
+  // Shared Windows caption safe-area tokens defined on :root and overridden on Windows
+  assert.match(
+    consoleCss,
+    /:root\s*\{[^}]*--hi0-win-caption-height:\s*0px;[^}]*--hi0-win-caption-width:\s*0px;/s,
+  );
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s*\{[^}]*--hi0-win-caption-height:\s*36px;[^}]*--hi0-win-caption-width:\s*138px;/s,
+  );
+
+  // Caption drag strip and window controls reuse the shared tokens as a single source of truth
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-shell-drag-strip\s*\{[^}]*right:\s*var\(--hi0-win-caption-width\);/s,
+  );
+  assert.match(
+    consoleCss,
+    /\.hi0-shell-win-controls\s*\{[^}]*height:\s*var\(--hi0-win-caption-height\);/s,
+  );
+
+  // All three top-pinned overlays define :root[data-hi0-shell='windows'] top clearance
+  assert.match(
+    dynamicIslandCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-di-anchor\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*6px\);/s,
+  );
+  assert.match(
+    dynamicIslandCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-di-anchor\[data-handoff-active='true'\]\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*58px\);/s,
+  );
+  assert.match(
+    handoffCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-handoff-cluster\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*6px\);/s,
+  );
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-fs-exit-zone\s*\{[^}]*top:\s*var\(--hi0-win-caption-height\);/s,
+  );
+});
+
+test('mac-shell hi0SetTheme resets NSWindow.appearance to nil for system theme', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  assert.match(
+    swiftSrc,
+    /if message\.name == "hi0SetTheme"[\s\S]*?case "dark":\s*self\.window\.appearance = NSAppearance\(named: \.darkAqua\)\s*case "light":\s*self\.window\.appearance = NSAppearance\(named: \.aqua\)\s*default:\s*self\.window\.appearance = nil/,
+    'mac-shell hi0SetTheme must pin darkAqua/aqua only for explicit dark/light and reset appearance to nil otherwise',
+  );
 });

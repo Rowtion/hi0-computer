@@ -41,6 +41,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
 
       - name: Cache Cargo registry and win-shell target
         uses: actions/cache@v4
@@ -64,16 +65,24 @@ jobs:
           pnpm --filter @hi0/wland-hub build
           pnpm --filter @hi0/mcp-server build
 
+      - name: Check Rust win-shell formatting
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust win-shell with clippy
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+
       - name: Run Rust win-shell tests and Windows compile check
         shell: pwsh
+        working-directory: apps/win-shell
         run: |
-          Push-Location apps/win-shell
-          try {
-            cargo test --target x86_64-pc-windows-msvc
-            cargo check --release --target x86_64-pc-windows-msvc
-          } finally {
-            Pop-Location
-          }
+          cargo test --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Windows platform, MCP Apps, stdio, and live Edge Host Browser smoke tests
         shell: pwsh

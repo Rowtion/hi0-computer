@@ -342,6 +342,10 @@ const onSurfaceWake = () => {
 document.addEventListener('visibilitychange', onSurfaceWake);
 window.addEventListener('focus', onSurfaceWake);
 
+function isEmbedActive(): boolean {
+  return embedState === 'ready' || embedState === 'loading';
+}
+
 async function bootstrap(): Promise<void> {
   renderStatus(false);
   try {
@@ -352,10 +356,10 @@ async function bootstrap(): Promise<void> {
     canOpenLinks = Boolean(caps?.openLinks !== undefined);
 
     window.setTimeout(async () => {
-      if (embedState === 'ready' || embedState === 'loading') return;
+      if (isEmbedActive()) return;
       if (currentGrant && mountConsoleIframe(currentGrant)) return;
       const ok = await refreshViewerGrant();
-      if (!ok && embedState !== 'ready' && embedState !== 'loading') {
+      if (!ok && !isEmbedActive()) {
         setOffline();
       }
     }, 120);

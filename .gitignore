@@ -21,6 +21,8 @@ coverage/
 /.cloud-stage/
 __pycache__/
 *.py[cod]
+.ruff_cache/
+.mypy_cache/
 
 # Environment & secrets
 .env*
