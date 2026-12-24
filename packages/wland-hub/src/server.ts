@@ -359,6 +359,9 @@ export type VmController = McpVmController & {
     options?: GuestPythonSpawnOptions,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  invalidateStatusCache?: () => void;
+  resetShellDispatcher?: () => void;
+  closeShellDispatcher?: () => void;
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
 };
 
@@ -2078,6 +2081,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const healGuestRelaysAfterVmRestart = () => {
     codeModeDispatcher?.reset();
     void getOrCreateCodeModeDispatcher()?.warmup();
+    options.vm?.invalidateStatusCache?.();
+    options.vm?.resetShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -4676,6 +4681,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await egressProxy.stop();
       abortActiveCodeModeRuns();
       codeModeDispatcher?.close();
+      options.vm?.closeShellDispatcher?.();
       controlCoordinator.dispose();
       cancelAllPendingFolderLinkRequests('Hub server closing', false);
       shellRuns.dispose();
