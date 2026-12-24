@@ -1654,3 +1654,465 @@ test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFa
   assert.deepEqual(replacedTracks, [rawTrack], 'replaceTrack must hot-swap raw hardware mic at 0ms');
   bridge.dispose();
 });
+
+async function loadWorkletProcessor(relativePath: string, sampleRateHz: number) {
+  const { readFileSync } = await import('node:fs');
+  const vm = await import('node:vm');
+  const fileUrl = new URL(relativePath, import.meta.url);
+  const code = readFileSync(fileUrl, 'utf8');
+  const registered = new Map<string, new () => unknown>();
+  const posted: unknown[] = [];
+
+  class MockAudioWorkletProcessor {
+    port = {
+      onmessage: null as ((ev: { data: unknown }) => void) | null,
+      postMessage: (msg: unknown) => {
+        posted.push(msg);
+      },
+    };
+  }
+
+  const context = vm.createContext({
+    AudioWorkletProcessor: MockAudioWorkletProcessor,
+    registerProcessor: (name: string, ctor: new () => unknown) => {
+      registered.set(name, ctor);
+    },
+    sampleRate: sampleRateHz,
+    Float32Array,
+    Int16Array,
+    Math,
+  });
+  vm.runInContext(code, context);
+  return { registered, posted };
+}
+
+test('live-mic-capture worklet: 8kHz upsampling, 48kHz downsampling, and full-frame 320-sample RMS', async () => {
+  // 1. 8 kHz Bluetooth HFP upsampling -> 2:1 linear interpolation across quanta (no 2x-speed audio)
+  {
+    const { registered, posted } = await loadWorkletProcessor(
+      '../public/worklets/live-mic-capture.js',
+      8_000,
+    );
+    const Ctor = registered.get('hi0-live-mic-capture') as new () => {
+      process: (inputs: Float32Array[][]) => boolean;
+    };
+    assert.ok(Ctor, 'hi0-live-mic-capture processor must register');
+    const proc = new Ctor();
+
+    // Feed 10 quanta (1280 samples @ 8 kHz = 160 ms) of a 400 Hz sine wave -> expect ~2560 samples @ 16 kHz = 7-8 frames
+    const totalInputSamples = 128 * 10;
+    const allInput = new Float32Array(totalInputSamples);
+    for (let i = 0; i < totalInputSamples; i += 1) {
+      allInput[i] = Math.sin((2 * Math.PI * 400 * i) / 8_000) * 0.5;
+    }
+    for (let offset = 0; offset < totalInputSamples; offset += 128) {
+      proc.process([[allInput.subarray(offset, offset + 128)]]);
+    }
+    const frames = posted as Array<{ pcmBuffer: ArrayBuffer; rms: number }>;
+    // 1280 input samples @ 8kHz = 2559 output samples @ 16kHz -> floor(2559 / 320) = 7 full 320-sample frames
+    // (old broken worklet emitted at most 1280 samples = 4 frames, playing at 2x speed)
+    assert.equal(frames.length, 7);
+    for (const f of frames) {
+      assert.equal(f.pcmBuffer.byteLength, 640);
+    }
+
+    // Verify 400 Hz sine periodicity at 16 kHz (period = 40 samples) and smooth interpolation at quantum boundary
+    const firstFrame = new Int16Array(frames[0]!.pcmBuffer);
+    // Sample 1 should be interpolated midpoint between input[0] (0) and input[1] (sin(2*pi*400/8000)*0.5)
+    const expectedMid = Math.round(((allInput[0]! + allInput[1]!) / 2) * 32767);
+    assert.ok(
+      Math.abs((firstFrame[1] ?? 0) - expectedMid) <= 2,
+      `Expected linear midpoint ${expectedMid}, got ${firstFrame[1]}`,
+    );
+    // Check quantum boundary interpolation (index 255 in first frame = midpoint between input[127] and input[128])
+    const expectedSeam = Math.round(((allInput[127]! + allInput[128]!) / 2) * 32767);
+    assert.ok(
+      Math.abs((firstFrame[255] ?? 0) - expectedSeam) <= 2,
+      `Expected smooth quantum-boundary interpolation ${expectedSeam}, got ${firstFrame[255]}`,
+    );
+  }
+
+  // 2. 48 kHz downsampling -> exact 3:1 rate (960 input samples -> 320 output samples = 1 frame)
+  {
+    const { registered, posted } = await loadWorkletProcessor(
+      '../public/worklets/live-mic-capture.js',
+      48_000,
+    );
+    const Ctor = registered.get('hi0-live-mic-capture') as new () => {
+      process: (inputs: Float32Array[][]) => boolean;
+    };
+    const proc = new Ctor();
+
+    // Feed 15 quanta (1920 samples @ 48 kHz = 40 ms) -> exact 640 output samples = 2 frames
+    for (let q = 0; q < 15; q += 1) {
+      const quantum = new Float32Array(128);
+      for (let i = 0; i < 128; i += 1) {
+        const idx = q * 128 + i;
+        quantum[i] = Math.sin((2 * Math.PI * 440 * idx) / 48_000) * 0.5;
+      }
+      proc.process([[quantum]]);
+    }
+    const frames = posted as Array<{ pcmBuffer: ArrayBuffer; rms: number }>;
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0]!.pcmBuffer.byteLength, 640);
+    assert.equal(frames[1]!.pcmBuffer.byteLength, 640);
+    // RMS of 0.5-amplitude sine wave is ~0.3535
+    assert.ok(
+      frames[0]!.rms > 0.33 && frames[0]!.rms < 0.38,
+      `Expected 48kHz sine RMS ~0.3535, got ${frames[0]!.rms}`,
+    );
+  }
+
+  // 3. Full-frame RMS accumulates across all 320 output samples (not reset per 128-sample quantum)
+  {
+    const { registered, posted } = await loadWorkletProcessor(
+      '../public/worklets/live-mic-capture.js',
+      16_000,
+    );
+    const Ctor = registered.get('hi0-live-mic-capture') as new () => {
+      process: (inputs: Float32Array[][]) => boolean;
+    };
+    const proc = new Ctor();
+
+    // Quantum 1 (128 samples): loud 0.5 DC
+    // Quantum 2 (128 samples): loud 0.5 DC
+    // Quantum 3 (128 samples): silence 0.0 (first 64 samples finish frame 1, remaining 64 start frame 2)
+    proc.process([[new Float32Array(128).fill(0.5)]]);
+    proc.process([[new Float32Array(128).fill(0.5)]]);
+    proc.process([[new Float32Array(128).fill(0.0)]]);
+
+    const frames = posted as Array<{ pcmBuffer: ArrayBuffer; rms: number }>;
+    assert.equal(frames.length, 1);
+    // Expected full-frame RMS = sqrt((256 * 0.5^2 + 64 * 0) / 320) = sqrt(0.2) ~= 0.4472
+    // (old broken worklet reset sumSq per quantum and would have reported 0!)
+    const expectedRms = Math.sqrt((256 * 0.25) / 320);
+    assert.ok(
+      Math.abs(frames[0]!.rms - expectedRms) < 1e-4,
+      `Expected full-frame RMS ${expectedRms.toFixed(4)}, got ${frames[0]!.rms.toFixed(4)}`,
+    );
+
+    // Next frame should have sumSq cleanly reset (320 silent samples -> RMS = 0)
+    proc.process([[new Float32Array(128).fill(0.0)]]);
+    proc.process([[new Float32Array(128).fill(0.0)]]);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1]!.rms, 0);
+  }
+});
+
+test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and instant barge-in flush', async () => {
+  const { registered, posted } = await loadWorkletProcessor(
+    '../public/worklets/live-pcm-player.js',
+    48_000,
+  );
+  const Ctor = registered.get('hi0-live-pcm-player') as new () => {
+    port: { onmessage: ((ev: { data: unknown }) => void) | null };
+    process: (_inputs: Float32Array[][], outputs: Float32Array[][]) => boolean;
+  };
+  assert.ok(Ctor, 'hi0-live-pcm-player processor must register');
+  const proc = new Ctor();
+  const stateEvents = () =>
+    (posted as Array<{ type?: string; playing?: boolean }>)
+      .filter((m) => m.type === 'state')
+      .map((m) => ({ type: m.type, playing: m.playing }));
+
+  // 1. Enqueue 30ms @ 48 kHz (1440 samples > 1200 start threshold) -> starts playing
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(1440).fill(0.4), sampleRateHz: 48_000 },
+  });
+  const out = new Float32Array(128);
+  for (let q = 0; q < 12; q += 1) {
+    proc.process([], [[out]]);
+  }
+  assert.deepEqual(stateEvents(), [{ type: 'state', playing: true }]);
+
+  // 2. Brief underrun (5 empty quanta < 15 grace quanta) must NOT emit playing: false
+  for (let q = 0; q < 5; q += 1) {
+    proc.process([], [[out]]);
+  }
+  assert.deepEqual(
+    stateEvents(),
+    [{ type: 'state', playing: true }],
+    'Brief underrun inside grace window must keep playing=true',
+  );
+
+  // 3. Tiny 5ms tail (240 samples < 1200 startThreshold) arrives during grace window -> drains immediately!
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(240).fill(0.3), sampleRateHz: 48_000 },
+  });
+  let tailEnergy = 0;
+  for (let q = 0; q < 2; q += 1) {
+    proc.process([], [[out]]);
+    for (let i = 0; i < out.length; i += 1) tailEnergy += Math.abs(out[i] ?? 0);
+  }
+  assert.ok(tailEnergy > 50, 'Tail audio arriving during grace window must drain instead of being stranded');
+
+  // 4. Sustained silence past grace window eventually emits playing: false
+  for (let q = 0; q < 20; q += 1) {
+    proc.process([], [[out]]);
+  }
+  assert.deepEqual(stateEvents(), [
+    { type: 'state', playing: true },
+    { type: 'state', playing: false },
+  ]);
+
+  // 5. Short <25ms ending arriving while stopped drains after short wait instead of staying trapped
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(300).fill(0.25), sampleRateHz: 48_000 },
+  });
+  let shortTailEnergy = 0;
+  for (let q = 0; q < 20; q += 1) {
+    proc.process([], [[out]]);
+    for (let i = 0; i < out.length; i += 1) shortTailEnergy += Math.abs(out[i] ?? 0);
+  }
+  assert.ok(shortTailEnergy > 10, 'Short <25ms tail must drain instead of remaining stranded');
+
+  // 6. Instant 0ms barge-in flush still stops playback immediately
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(2400).fill(0.5), sampleRateHz: 48_000 },
+  });
+  proc.process([], [[out]]);
+  const beforeFlushCount = stateEvents().length;
+  proc.port.onmessage?.({ data: { type: 'flush' } });
+  const afterFlush = stateEvents();
+  assert.equal(afterFlush.length, beforeFlushCount + 1);
+  assert.equal(afterFlush[afterFlush.length - 1]?.playing, false);
+});
+
+test('useLiveDuplexVoice recovery helpers: mic disconnect/devicechange, AudioContext suspended/interrupted resume, and graceful hangup cancellation', async () => {
+  const {
+    attachAudioContextResumeGuard,
+    attachMicDisconnectRecovery,
+    isResumableAudioContextState,
+    syncGracefulHangupOnPlaybackTransition,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  // 1. AudioContext resume guard handles both 'suspended' and 'interrupted' states
+  assert.equal(isResumableAudioContextState('suspended'), true);
+  assert.equal(isResumableAudioContextState('interrupted'), true);
+  assert.equal(isResumableAudioContextState('running'), false);
+  assert.equal(isResumableAudioContextState('closed'), false);
+
+  let resumeCount = 0;
+  let guardActive = true;
+  const observedStates: string[] = [];
+  const fakeCtx = {
+    state: 'suspended' as string,
+    onstatechange: null as (() => void) | null,
+    resume: async () => {
+      resumeCount += 1;
+      fakeCtx.state = 'running';
+    },
+  };
+  const detachGuard = attachAudioContextResumeGuard(fakeCtx as unknown as AudioContext, {
+    isActive: () => guardActive,
+    onStateChange: (s) => observedStates.push(s),
+  });
+  assert.equal(resumeCount, 1, 'Initial suspended state triggers resume');
+
+  fakeCtx.state = 'interrupted';
+  fakeCtx.onstatechange?.();
+  assert.equal(resumeCount, 2, 'Interrupted state triggers resume via onstatechange');
+  assert.deepEqual(observedStates, ['interrupted']);
+
+  guardActive = false;
+  fakeCtx.state = 'suspended';
+  fakeCtx.onstatechange?.();
+  assert.equal(resumeCount, 2, 'Stale/inactive guard must not resume');
+  detachGuard();
+  assert.equal(fakeCtx.onstatechange, null);
+
+  // 2. Mic disconnect recovery: track.onended + debounced devicechange + failure without infinite retries + stale epoch abort
+  const makeMockTrack = (id: string, deviceId: string) => {
+    const track = {
+      id,
+      kind: 'audio',
+      readyState: 'live' as 'live' | 'ended',
+      onended: null as (() => void) | null,
+      stopped: false,
+      getSettings: () => ({ deviceId }),
+      stop: () => {
+        track.stopped = true;
+        track.readyState = 'ended';
+      },
+    };
+    return track;
+  };
+  const makeMockStream = (track: ReturnType<typeof makeMockTrack>) =>
+    ({
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+    }) as unknown as MediaStream;
+
+  const track1 = makeMockTrack('t1', 'dev-1');
+  const stream1 = makeMockStream(track1);
+  const track2 = makeMockTrack('t2', 'dev-2');
+  const stream2 = makeMockStream(track2);
+  const track3 = makeMockTrack('t3', 'dev-3');
+  const stream3 = makeMockStream(track3);
+
+  const listeners = new Map<string, Set<() => void>>();
+  const gumQueue: Array<() => Promise<MediaStream>> = [
+    async () => stream2,
+    async () => stream3,
+    async () => {
+      throw new Error('No microphone found');
+    },
+  ];
+  let gumCalls = 0;
+  const mockMediaDevices = {
+    getUserMedia: async () => {
+      gumCalls += 1;
+      const next = gumQueue.shift();
+      if (!next) throw new Error('Unexpected getUserMedia call');
+      return next();
+    },
+    addEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn as () => void);
+    },
+    removeEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+      listeners.get(type)?.delete(fn as () => void);
+    },
+  };
+
+  let epochActive = true;
+  const replaced: Array<{ nextId: string; reason: string }> = [];
+  const failures: Array<{ msg: string; reason: string }> = [];
+  const cleanupMic = attachMicDisconnectRecovery({
+    initialStream: stream1,
+    mediaDevices: mockMediaDevices as unknown as MediaDevices,
+    isActive: () => epochActive,
+    deviceChangeDebounceMs: 20,
+    onStreamReplaced: (nextStream, _prevStream, reason) => {
+      replaced.push({ nextId: nextStream.getAudioTracks()[0]?.id ?? '', reason });
+    },
+    onRecoveryFailed: (err, reason) => {
+      failures.push({ msg: err instanceof Error ? err.message : String(err), reason });
+    },
+  });
+
+  // Trigger track.onended -> recovers to stream2 & stops old track1
+  track1.readyState = 'ended';
+  track1.onended?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(replaced, [{ nextId: 't2', reason: 'track_ended' }]);
+  assert.equal(track1.stopped, true);
+
+  // Trigger rapid devicechange burst -> debounced into single recovery to stream3
+  for (const fn of listeners.get('devicechange') ?? []) fn();
+  for (const fn of listeners.get('devicechange') ?? []) fn();
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(replaced, [
+    { nextId: 't2', reason: 'track_ended' },
+    { nextId: 't3', reason: 'devicechange' },
+  ]);
+  assert.equal(gumCalls, 2);
+  assert.equal(track2.stopped, true);
+
+  // Hardware disconnect where getUserMedia fails -> surfaces failure once and removes listeners (no infinite retries)
+  track3.readyState = 'ended';
+  track3.onended?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(failures, [{ msg: 'No microphone found', reason: 'track_ended' }]);
+  assert.equal(listeners.get('devicechange')?.size ?? 0, 0, 'devicechange listener removed after failure');
+  cleanupMic();
+
+  // Stale epoch cancels pending debounced devicechange recovery
+  const trackStale = makeMockTrack('t_stale', 'dev-stale');
+  let staleGumCalls = 0;
+  const cleanupStale = attachMicDisconnectRecovery({
+    initialStream: makeMockStream(trackStale),
+    mediaDevices: {
+      getUserMedia: async () => {
+        staleGumCalls += 1;
+        return makeMockStream(makeMockTrack('t_new', 'dev-new'));
+      },
+      addEventListener: mockMediaDevices.addEventListener,
+      removeEventListener: mockMediaDevices.removeEventListener,
+    } as unknown as MediaDevices,
+    isActive: () => epochActive,
+    deviceChangeDebounceMs: 25,
+    onStreamReplaced: () => undefined,
+    onRecoveryFailed: () => undefined,
+  });
+  for (const fn of listeners.get('devicechange') ?? []) fn();
+  epochActive = false; // Simulate startEpochRef advancing before debounce fires
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(staleGumCalls, 0, 'Stale epoch must abort pending devicechange recovery');
+  cleanupStale();
+
+  // 3. Graceful hangup timer is cancelled when playback resumes (isActive becomes true)
+  const hangupState: { pending: boolean; timer: ReturnType<typeof setTimeout> | null } = {
+    pending: true,
+    timer: null,
+  };
+  let hangupCalls = 0;
+  syncGracefulHangupOnPlaybackTransition(hangupState, false, () => {
+    hangupCalls += 1;
+  }, 40);
+  assert.ok(hangupState.timer !== null, 'Pause with pending graceful hangup schedules timer');
+
+  // Playback resumes after brief underrun -> timer must be cancelled
+  syncGracefulHangupOnPlaybackTransition(hangupState, true, () => {
+    hangupCalls += 1;
+  }, 40);
+  assert.equal(hangupState.timer, null, 'Resuming playback must clear gracefulHangupTimerRef');
+  await new Promise((r) => setTimeout(r, 65));
+  assert.equal(hangupCalls, 0, 'Cancelled graceful hangup must not fire mid-sentence');
+
+  // Final pause without resume -> fires hangup cleanly
+  syncGracefulHangupOnPlaybackTransition(hangupState, false, () => {
+    hangupCalls += 1;
+  }, 25);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hangupCalls, 1);
+  assert.equal(hangupState.pending, false);
+
+  // 4. GeminiLiveWebRtcClient.replaceLocalMediaStream swaps active WebRTC sender track via replaceTrack
+  const { GeminiLiveWebRtcClient } = await import('../src/managed-agent/gemini-live-webrtc-client');
+  const { WebRtcAudioPlaybackSink } = await import('../src/managed-agent/live-audio-output');
+  const swappedTracks: unknown[] = [];
+  const rtcClient = new GeminiLiveWebRtcClient({
+    mediaStream: makeMockStream(makeMockTrack('rtc_t1', 'dev-rtc-1')),
+    audioSink: new WebRtcAudioPlaybackSink(1.0),
+    sendSignaling: () => true,
+    peerConnectionFactory: () =>
+      ({
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        localDescription: null,
+        sctp: { maxMessageSize: 65_536 },
+        ontrack: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        addTrack: () => ({
+          replaceTrack: async (trk: unknown) => {
+            swappedTracks.push(trk);
+          },
+        }),
+        addTransceiver: () => ({}),
+        createDataChannel: (label: string) => ({
+          label,
+          readyState: 'open',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: () => undefined,
+          close: () => undefined,
+        }),
+        createOffer: async () => ({ type: 'offer', sdp: 'v=0\r\nm=audio 9\r\n' }),
+        setLocalDescription: async () => undefined,
+        setRemoteDescription: async () => undefined,
+        close: () => undefined,
+      }) as unknown as RTCPeerConnection,
+  });
+  await rtcClient.start();
+  const replacementTrack = makeMockTrack('rtc_t2', 'dev-rtc-2');
+  const didSwap = await rtcClient.replaceLocalMediaStream(makeMockStream(replacementTrack));
+  assert.equal(didSwap, true);
+  assert.deepEqual(swappedTracks, [replacementTrack]);
+  rtcClient.close();
+});
+
