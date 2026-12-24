@@ -20,6 +20,30 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://hi0.app https://picsum.photos https://fastly.picsum.photos; media-src 'self' blob: https://hi0.app; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:* ws://localhost:* http://localhost:* ws://hi0.localhost:* http://hi0.localhost:* https://picsum.photos https://fastly.picsum.photos; frame-src 'self' http://127.0.0.1:* http://localhost:* http://hi0.localhost:* http://*.hi0.localhost:*; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
     />
+    <style>
+      :where(:root) {
+        color-scheme: light dark;
+        background-color: #F9F9FA;
+      }
+      :where(html, body) {
+        margin: 0;
+        background-color: #F9F9FA;
+      }
+      @media (prefers-color-scheme: dark) {
+        :where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) body) {
+          color-scheme: dark;
+          background-color: #05070A;
+        }
+      }
+      :where(:root[data-theme="dark"], :root[data-theme="dark"] body) {
+        color-scheme: dark;
+        background-color: #05070A;
+      }
+      :where(:root[data-theme="light"], :root[data-theme="light"] body) {
+        color-scheme: light;
+        background-color: #F9F9FA;
+      }
+    </style>
     <title>Hi0 Computer</title>
   </head>
   <body>

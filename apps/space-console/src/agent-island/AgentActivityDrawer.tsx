@@ -16,7 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import { MacScrollArea } from '../components/MacScrollArea';
-import { useI18n } from '../i18n';
+import { t as i18nT, useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { hubFetch } from '../lib/hub-auth';
 import { useHubStatusSelector } from '../stores/hub-status-store';
@@ -171,9 +172,10 @@ export async function allowBlockedEgressDomainViaApi(
 
 function resolveUserMeta(
   entry: Pick<LiveActivityEntry, 'userId' | 'userDisplayName' | 'userColor' | 'client'>,
+  defaultAdminLabel = i18nT('activity.adminName'),
 ): { id: string; label: string; color: string } {
   const id = entry.userId || entry.client || 'admin';
-  const label = entry.userDisplayName || entry.client || 'Hi0 Admin';
+  const label = entry.userDisplayName || entry.client || defaultAdminLabel;
   const color = entry.userColor || '#64748b';
   return { id, label, color };
 }
@@ -256,6 +258,7 @@ export function AgentActivityDrawer({
   onDismissToast,
 }: AgentActivityDrawerProps) {
   const { t, locale } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const egressMode = useHubStatusSelector((s) => s.egressMode);
   const [expandedView, setExpandedView] = useState<'activity' | 'connect'>('activity');
   const [userFilter, setUserFilter] = useState<string>('all');
@@ -343,9 +346,11 @@ export function AgentActivityDrawer({
       if (ok) {
         setDismissedBlockedDomain(domain);
         setPolledBlockedDomain(null);
+      } else {
+        notifyWarning(t('feedback.allowDomainFailed'), domain);
       }
     } catch {
-      // Keep blocked domain pill visible if allow fails
+      notifyWarning(t('feedback.allowDomainFailed'), domain);
     } finally {
       setAllowingDomain(false);
     }
@@ -563,10 +568,10 @@ export function AgentActivityDrawer({
   }, [liveHierarchies, userFilter]);
 
   const pillUser = runningEntry
-    ? resolveUserMeta(runningEntry)
+    ? resolveUserMeta(runningEntry, t('activity.adminName'))
     : entries[0]
-      ? resolveUserMeta(entries[0])
-      : { id: 'admin', label: recentClientCount > 0 ? 'Agent' : 'Hi0', color: '#14b8a6' };
+      ? resolveUserMeta(entries[0], t('activity.adminName'))
+      : { id: 'admin', label: recentClientCount > 0 ? t('activity.defaultAgentName') : 'Hi0', color: '#14b8a6' };
 
   const reducedMotion = useReducedMotion() ?? false;
   const diSpring = reducedMotion
@@ -689,14 +694,7 @@ export function AgentActivityDrawer({
   }, [rawCompactTitle, compactTitle, isVisuallyWorking, runningCodeModeEntry?.phaseTitle, latestPhaseTitle]);
 
   const compactBadge =
-    managedStepBadge ??
-    (runningEntry?.planStepIndex && runningEntry?.planTotalSteps
-      ? `${runningEntry.planStepIndex}/${runningEntry.planTotalSteps}`
-      : liveHierarchies[0]?.plan
-        ? `${liveHierarchies[0].plan.currentStepIndex}/${liveHierarchies[0].plan.totalSteps}`
-        : entries.length > 0
-          ? String(entries.length)
-          : null);
+    managedStepBadge ?? (entries.length > 0 ? String(entries.length) : null);
 
   const stopActionHandler =
     managedRunning && onStopManaged ? onStopManaged : onPauseAgent;

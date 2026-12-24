@@ -4,7 +4,8 @@
     "pwsh",
     "reg.exe",
     "say",
-    "espeak-ng"
+    "espeak-ng",
+    "uvx"
   ],
   "workspaces": {
     "apps/space-console": {

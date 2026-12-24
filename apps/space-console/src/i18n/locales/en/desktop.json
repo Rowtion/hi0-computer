@@ -444,5 +444,19 @@
   "managed.sidebar.widgetPresetClock": "Clock & Date",
   "managed.sidebar.widgetPresetStats": "System Stats",
   "managed.sidebar.widgetPresetQuickApps": "Quick Launch",
-  "managed.sidebar.widgetPresetCustom": "Custom Card"
+  "managed.sidebar.widgetPresetCustom": "Custom Card",
+  "feedback.copyFailedTitle": "Couldn’t copy to clipboard",
+  "feedback.copyFailedBody": "Clipboard access was blocked. Copy the text manually.",
+  "feedback.finderOpenFailed": "Couldn’t open in Finder",
+  "feedback.agentControlFailed": "Couldn’t update agent control",
+  "feedback.wallpaperUploadFailed": "Couldn’t upload wallpaper",
+  "feedback.wallpaperRemoveFailed": "Couldn’t remove custom wallpaper",
+  "feedback.updateCheckFailed": "Couldn’t check for updates",
+  "feedback.languageSaveFailed": "Couldn’t save language preference",
+  "feedback.allowDomainFailed": "Couldn’t allow blocked domain",
+  "catalog.app.browser": "Chromium",
+  "desktop.launcher.keywords.activity": "activity stream outputs monitor board island",
+  "desktop.launcher.keywords.settings": "settings system preferences config",
+  "desktop.timer.dueTitle": "Reminder Due",
+  "desktop.timer.defaultLabel": "Timer"
 }

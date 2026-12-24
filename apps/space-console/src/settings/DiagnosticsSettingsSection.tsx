@@ -9,11 +9,11 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { Badge, Button } from '../ui';
 import {
-  copyTextSafely,
   extractAdviceCommands,
   formatDoctorReportText,
   HI0_DOCS_URL,
@@ -38,28 +38,8 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
-  const copyTimerRef = useRef<number | null>(null);
-
-  const flashCopied = useCallback((key: string) => {
-    setCopiedKey(key);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedKey((curr) => (curr === key ? null : curr));
-      copyTimerRef.current = null;
-    }, 2000);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
 
   const runDiagnostics = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -93,10 +73,9 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
 
   const handleCopyText = useCallback(
     async (key: string, text: string) => {
-      const ok = await copyTextSafely(text);
-      if (ok) flashCopied(key);
+      await copyKey(key, text);
     },
-    [flashCopied],
+    [copyKey],
   );
 
   const canOpenNativeLogs =
@@ -121,13 +100,13 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
                 variant="secondary"
                 onClick={() => void handleCopyText('full-report', formatDoctorReportText(report))}
               >
-                {copiedKey === 'full-report' ? (
+                {copiedKeys['full-report'] ? (
                   <Check size={13} aria-hidden="true" />
                 ) : (
                   <Copy size={13} aria-hidden="true" />
                 )}
                 <span>
-                  {copiedKey === 'full-report'
+                  {copiedKeys['full-report']
                     ? t('settings.diagnostics.copied')
                     : t('settings.diagnostics.copyFullReport')}
                 </span>
@@ -209,7 +188,7 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
                       <div className="hi0-macset__diag-cmd-list">
                         {commands.map((cmd, idx) => {
                           const key = `cmd:${item.id}:${idx}`;
-                          const isCopied = copiedKey === key;
+                          const isCopied = Boolean(copiedKeys[key]);
                           return (
                             <div key={key} className="hi0-macset__diag-cmd">
                               <code className="hi0-macset__diag-cmd-code">{cmd}</code>
@@ -272,13 +251,13 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
                   variant="secondary"
                   onClick={() => void handleCopyText('log-path', fallbackLogPath)}
                 >
-                  {copiedKey === 'log-path' ? (
+                  {copiedKeys['log-path'] ? (
                     <Check size={13} aria-hidden="true" />
                   ) : (
                     <Copy size={13} aria-hidden="true" />
                   )}
                   <span>
-                    {copiedKey === 'log-path'
+                    {copiedKeys['log-path']
                       ? t('settings.diagnostics.copied')
                       : t('settings.diagnostics.copyLogPath')}
                   </span>

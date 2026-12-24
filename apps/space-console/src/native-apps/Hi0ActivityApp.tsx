@@ -35,6 +35,7 @@ import {
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { classifyWorkspaceFile, type DeliverableKind } from '../lib/file-types';
 import { buildOutputThumbUrl, normalizeWorkspaceRel } from '../lib/outputs-model';
 import {
@@ -201,7 +202,6 @@ export function Hi0ActivityApp({
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const copyTimersRef = useRef<Record<string, number>>({});
   const autoSelectedOnceRef = useRef(false);
 
   const mcpStore = useMcpClientsLease(true);
@@ -217,7 +217,7 @@ export function Hi0ActivityApp({
 
   const [expandedHistoryRuns, setExpandedHistoryRuns] = useState<Record<string, boolean>>({});
   const [expandedDeliverableRuns, setExpandedDeliverableRuns] = useState<Record<string, boolean>>({});
-  const [copiedKeys, setCopiedKeys] = useState<Record<string, boolean>>({});
+  const { copiedKeys, copyKey } = useKeyedCopyFeedback(1500);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   const railCollapsed = manualCollapsed ?? autoNarrow;
@@ -240,14 +240,6 @@ export function Hi0ActivityApp({
       searchInputRef.current?.select();
     });
   }, [searchFocusSignal, railCollapsed]);
-
-  useEffect(() => {
-    return () => {
-      for (const timerId of Object.values(copyTimersRef.current)) {
-        window.clearTimeout(timerId);
-      }
-    };
-  }, []);
 
   useEffect(() => {
     const el = shellRef.current;
@@ -557,18 +549,7 @@ export function Hi0ActivityApp({
 
   function triggerCopy(key: string, text: string) {
     if (!text) return;
-    void navigator.clipboard?.writeText(text).catch(() => null);
-    if (copyTimersRef.current[key]) window.clearTimeout(copyTimersRef.current[key]);
-    setCopiedKeys((prev) => ({ ...prev, [key]: true }));
-    copyTimersRef.current[key] = window.setTimeout(() => {
-      setCopiedKeys((prev) => {
-        if (!prev[key]) return prev;
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-      delete copyTimersRef.current[key];
-    }, 1500);
+    void copyKey(key, text);
   }
 
   function buildRunCopyPayload(story: RunStory): string {

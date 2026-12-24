@@ -2,6 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type Chang
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';
 import { lazyWithReload } from '../lib/lazy-with-reload';
@@ -212,38 +213,44 @@ export function NativeAppManager({
           </header>
 
           <div className="hi0-act-fullscreen__body">
-            <Suspense
-              fallback={
-                <div
-                  role="status"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    width: '100%',
-                    height: '100%',
-                    fontSize: 13,
-                    color: 'var(--hi0-ink-secondary)',
-                    background: 'var(--hi0-chrome)',
-                  }}
-                >
-                  {t('quickLook.loading')}
-                </div>
-              }
+            <SurfaceErrorBoundary
+              surfaceName={t('activity.historyPanel.title')}
+              resetKey={initialManagedSessionId ?? ''}
+              onClose={() => onClose('activity')}
             >
-              <Hi0ActivityApp
-                entries={activityEntries}
-                liveHierarchies={liveHierarchies}
-                recentOutputs={recentOutputs}
-                initialManagedSessionId={initialManagedSessionId}
-                searchFocusSignal={searchSignal}
-                onOpenOutput={(p, siblings, originRect) => onOpenQuickLook(p, siblings, originRect)}
-                onUploadFiles={handleOpenUploadPicker}
-                uploadingFiles={uploadProgress !== null}
-                onOpenMcpSettings={onOpenMcpSettings}
-                onOpenAgentSettings={onOpenAgentSettings}
-              />
-            </Suspense>
+              <Suspense
+                fallback={
+                  <div
+                    role="status"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: '100%',
+                      height: '100%',
+                      fontSize: 13,
+                      color: 'var(--hi0-ink-secondary)',
+                      background: 'var(--hi0-chrome)',
+                    }}
+                  >
+                    {t('quickLook.loading')}
+                  </div>
+                }
+              >
+                <Hi0ActivityApp
+                  entries={activityEntries}
+                  liveHierarchies={liveHierarchies}
+                  recentOutputs={recentOutputs}
+                  initialManagedSessionId={initialManagedSessionId}
+                  searchFocusSignal={searchSignal}
+                  onOpenOutput={(p, siblings, originRect) => onOpenQuickLook(p, siblings, originRect)}
+                  onUploadFiles={handleOpenUploadPicker}
+                  uploadingFiles={uploadProgress !== null}
+                  onOpenMcpSettings={onOpenMcpSettings}
+                  onOpenAgentSettings={onOpenAgentSettings}
+                />
+              </Suspense>
+            </SurfaceErrorBoundary>
           </div>
         </motion.div>
       ) : null}

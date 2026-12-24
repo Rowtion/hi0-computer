@@ -306,7 +306,6 @@ test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.
       hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: '/usr/local/bin/node',
       stdioScriptPath: '/opt/hi0/stdio.js',
-      platform: 'darwin',
       pathExists: (p) => p === '/Applications/ChatGPT.app',
     });
     assert.equal(chatgptOnlyReg.getClient('codex')?.detected, true);
@@ -348,7 +347,7 @@ test('Hub /api/mcp/clients 1-click install provisions Bearer token, enforces Cod
       return { ok: true, app, pid: 1 };
     },
     async execShell(command, opts) {
-      return { ok: true, exitCode: 0, stdout: `ran:${command}`, stderr: '', cwd: opts?.cwd ?? '' };
+      return { exitCode: 0, stdout: `ran:${command}`, stderr: '', cwd: opts?.cwd ?? '', user: 'guiuser' };
     },
   };
 
@@ -821,8 +820,8 @@ test('HostMcpRegistry detects token drift & broken stdio paths as needsUpgrade, 
       port: 0,
       host: '127.0.0.1',
       hostHomeDir: hubHome,
-      userStorePath: join(tmp, 'users.json'),
-      spaceStorePath: join(tmp, 'spaces.json'),
+      usersStorePath: join(tmp, 'users.json'),
+      baseDataDir: tmp,
       hostBrowser: null,
     });
     try {
@@ -877,8 +876,8 @@ test('HostMcpRegistry writes 0600 host MCP config files and 0700 parent director
     port: 0,
     host: '127.0.0.1',
     hostHomeDir: fakeHome,
-    userStorePath: join(tmp, 'users.json'),
-    spaceStorePath: join(tmp, 'spaces.json'),
+    usersStorePath: join(tmp, 'users.json'),
+    baseDataDir: tmp,
     hostBrowser: null,
   });
   try {
@@ -1038,8 +1037,8 @@ test('Hub /api/mcp/clients separates static configured status from liveHandshake
       port: 0,
       host: '127.0.0.1',
       hostHomeDir: hubHome,
-      userStorePath: join(tmp, 'users.json'),
-      spaceStorePath: join(tmp, 'spaces.json'),
+      usersStorePath: join(tmp, 'users.json'),
+      baseDataDir: tmp,
       hostBrowser: null,
     });
     try {

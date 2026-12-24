@@ -395,7 +395,6 @@ test(
       await hub.requestHumanHandoff({
         reason: 'Please solve CAPTCHA',
         app: 'chromium',
-        url: 'https://gist.github.com/login',
       });
       const snap = hub.arbiter.getSnapshot();
       assert.equal(snap.state, 'AWAITING_HUMAN');
