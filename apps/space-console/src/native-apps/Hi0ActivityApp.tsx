@@ -7,6 +7,7 @@ import {
   PlugZap,
   Plus,
   Search,
+  Upload,
   X,
 } from 'lucide-react';
 import { Tooltip } from '../ui';
@@ -60,6 +61,8 @@ export interface Hi0ActivityAppProps {
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onUploadFiles?: () => void;
+  uploadingFiles?: boolean;
   onOpenMcpSettings?: () => void;
   onOpenAgentSettings?: () => void;
 }
@@ -183,6 +186,8 @@ export function Hi0ActivityApp({
   initialManagedSessionId = null,
   searchFocusSignal = 0,
   onOpenOutput,
+  onUploadFiles,
+  uploadingFiles = false,
   onOpenMcpSettings,
   onOpenAgentSettings,
 }: Hi0ActivityAppProps) {
@@ -1137,16 +1142,29 @@ export function Hi0ActivityApp({
               ) : (
                 <div className="hi0-act-empty">
                   <p className="hi0-act-empty__title">{t('activity.historyPanel.emptyTasks')}</p>
-                  {mcpStore.connectedCount === 0 && onOpenMcpSettings ? (
-                    <button
-                      type="button"
-                      className="hi0-act-empty__action"
-                      onClick={onOpenMcpSettings}
-                    >
-                      <PlugZap size={14} aria-hidden="true" />
-                      <span>{t('settings.cat.mcp')}</span>
-                    </button>
-                  ) : null}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
+                    {onUploadFiles ? (
+                      <button
+                        type="button"
+                        className="hi0-act-empty__action"
+                        disabled={uploadingFiles}
+                        onClick={onUploadFiles}
+                      >
+                        <Upload size={14} aria-hidden="true" />
+                        <span>{t('outputs.upload.button')}</span>
+                      </button>
+                    ) : null}
+                    {mcpStore.connectedCount === 0 && onOpenMcpSettings ? (
+                      <button
+                        type="button"
+                        className="hi0-act-empty__action"
+                        onClick={onOpenMcpSettings}
+                      >
+                        <PlugZap size={14} aria-hidden="true" />
+                        <span>{t('settings.cat.mcp')}</span>
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               )}
             </motion.div>

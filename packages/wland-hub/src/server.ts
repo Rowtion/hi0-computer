@@ -228,6 +228,9 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/space/preview-url') {
     return true;
   }
+  if (m === 'POST' && pathname === '/api/space/upload') {
+    return canControl;
+  }
   if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
     return true;
   }
@@ -422,6 +425,8 @@ export interface HubServerOptions {
   managedAgentBackend?: ManagedAgentBackend | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   managedAgentHooks?: DefaultManagedBackendHooks;
   managedSseHeartbeatMs?: number;
+  /** Maximum per-file upload size in bytes for `POST /api/space/upload` (defaults to 50 MiB). */
+  maxUploadBytes?: number;
   connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
   /** Optional GeminiKeyVault overrides (e.g. native helper path or masterKey in tests). */
   geminiKeyVaultOptions?: Omit<GeminiKeyVaultOptions, 'baseDataDir'>;
@@ -2207,6 +2212,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     broadcastActivityEvent,
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
+    maxUploadBytes: options.maxUploadBytes,
   });
 
   let managedLiveWsRef: ManagedLiveWebSocketController | null = null;
