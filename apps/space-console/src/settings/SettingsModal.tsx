@@ -17,11 +17,14 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
-import { Badge, Button, RadioGroup, SegmentedControl } from '../ui';
+import { Badge, Button, Dialog, DialogContent, RadioGroup, SegmentedControl } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import {
   formatUpdateSpeed,
@@ -253,9 +256,7 @@ export function SettingsModal({
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const reducedMotion = useReducedMotion() ?? false;
-  const dialogRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!requestedRoute) return;
@@ -309,60 +310,25 @@ export function SettingsModal({
     void handleCheckUpdate(false);
   }, [open, updateInfo, handleCheckUpdate]);
 
+  useEscapeLayer(
+    open && clearBrowserConfirmOpen,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => setClearBrowserConfirmOpen(false),
+  );
+  useEscapeLayer(
+    open && resetConfirmOpen,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => setResetConfirmOpen(false),
+  );
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => onOpenChange(false));
+
   useEffect(() => {
     if (!open) {
       setResetConfirmOpen(false);
       setClearBrowserConfirmOpen(false);
       setBrowserClearStatus('idle');
-      return;
     }
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const rafId = window.requestAnimationFrame(() => {
-      const container = dialogRef.current;
-      if (container && !container.contains(document.activeElement)) {
-        container.focus({ preventScroll: true });
-      }
-    });
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        onOpenChange(false);
-        return;
-      }
-      if (ev.key === 'Tab') {
-        const container = dialogRef.current;
-        if (!container) return;
-        const focusables = Array.from(
-          container.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        ).filter((el) => el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const current = document.activeElement as HTMLElement | null;
-        if (ev.shiftKey) {
-          if (!current || current === first || !container.contains(current)) {
-            ev.preventDefault();
-            last.focus();
-          }
-        } else if (!current || current === last || !container.contains(current)) {
-          ev.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      window.removeEventListener('keydown', onKey);
-      const prev = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (prev && prev.isConnected) {
-        prev.focus({ preventScroll: true });
-      }
-    };
-  }, [open, onOpenChange]);
+  }, [open]);
 
   const currentRoute = route;
   const activeCategory = categoryOfRoute(currentRoute);
@@ -430,19 +396,26 @@ export function SettingsModal({
   if (!open) return null;
 
   return (
-    <div
-      className="hi0-macset-backdrop"
-      onMouseDown={(ev) => {
-        if (ev.target === ev.currentTarget) onOpenChange(false);
-      }}
-    >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      {typeof document !== 'undefined' ? (
+        createPortal(<OverlayDragStrip zIndex={5002} />, document.body)
+      ) : (
+        <OverlayDragStrip zIndex={5002} />
+      )}
+      <DialogContent
+        layout="sheet"
+        hideHeader
+        title={t('settings.dialogAria')}
         aria-label={t('settings.dialogAria')}
-        tabIndex={-1}
-        className="hi0-macset-shell arc-ui"
+        overlayClassName="hi0-macset-backdrop"
+        className="hi0-macset-shell"
+        onEscapeKeyDown={(ev) => ev.preventDefault()}
+        onPointerDownOutside={(ev) => {
+          const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
+          if (target?.closest?.('.hi0-overlay-drag-strip')) {
+            ev.preventDefault();
+          }
+        }}
       >
         <div className="hi0-macset">
           {ENABLE_LEGACY_GUI_PREFS ? (
@@ -479,26 +452,31 @@ export function SettingsModal({
           <div className="hi0-macset__main">
             <header className="hi0-macset__topbar">
               {isDetailRoute ? (
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   className="hi0-macset__back-crumb"
                   onClick={() => setRoute('general')}
                 >
                   <ChevronLeft size={15} aria-hidden="true" />
                   <span>{t('settings.unifiedTitle')}</span>
-                </button>
+                </Button>
               ) : null}
               <h2 className="hi0-macset__title">
                 {isDetailRoute ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')}
               </h2>
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="sm"
+                iconOnly
                 className="hi0-macset__close"
                 aria-label={t('settings.closeAria')}
                 onClick={() => onOpenChange(false)}
               >
                 <X size={15} aria-hidden="true" />
-              </button>
+              </Button>
             </header>
 
             <div className="hi0-macset__scroll" ref={scrollRef}>
@@ -1322,7 +1300,7 @@ export function SettingsModal({
             </div>
           </div>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

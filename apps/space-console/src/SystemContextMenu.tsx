@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useI18n } from './i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
 import { DropdownMenu } from './ui';
 
 export type ContextMenuEntry =
@@ -34,6 +35,8 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
   const contentRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const selectedRef = useRef(false);
+
+  useEscapeLayer(Boolean(menu), ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, onClose);
 
   useEffect(() => {
     if (!menu) return;

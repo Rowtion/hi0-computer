@@ -1,7 +1,7 @@
 "use client";
 
-import { forwardRef, useId } from "react";
-import type { ComponentPropsWithoutRef, ElementRef, SelectHTMLAttributes } from "react";
+import { useId } from "react";
+import type { ComponentProps, Ref, SelectHTMLAttributes } from "react";
 import { Select as SelectPrimitive } from "radix-ui";
 import { ChevronDown } from "lucide-react";
 import styles from "./select.module.css";
@@ -22,24 +22,23 @@ export interface SelectProps
   size?: "sm" | "md" | "lg";
   description?: string;
   error?: string;
+  ref?: Ref<HTMLSelectElement>;
 }
 
-const SelectField = forwardRef<HTMLSelectElement, SelectProps>(function Select(
-  {
-    label,
-    hideLabel = false,
-    options,
-    value,
-    onValueChange,
-    size = "md",
-    description,
-    error,
-    id,
-    className,
-    ...props
-  },
+function SelectField({
+  label,
+  hideLabel = false,
+  options,
+  value,
+  onValueChange,
+  size = "md",
+  description,
+  error,
+  id,
+  className,
   ref,
-) {
+  ...props
+}: SelectProps) {
   const generatedId = useId();
   const controlId = id ?? generatedId;
 
@@ -86,57 +85,34 @@ const SelectField = forwardRef<HTMLSelectElement, SelectProps>(function Select(
       ) : null}
     </div>
   );
-});
+}
 
-SelectField.displayName = "Select";
+function SelectTrigger(props: ComponentProps<typeof SelectPrimitive.Trigger>) {
+  return <SelectPrimitive.Trigger {...props} />;
+}
 
-const SelectTrigger = forwardRef<
-  ElementRef<typeof SelectPrimitive.Trigger>,
-  ComponentPropsWithoutRef<typeof SelectPrimitive.Trigger>
->(function SelectTrigger(props, ref) {
-  return <SelectPrimitive.Trigger ref={ref} {...props} />;
-});
-SelectTrigger.displayName = "Select.Trigger";
+function SelectContent({
+  position = "popper",
+  ...props
+}: ComponentProps<typeof SelectPrimitive.Content>) {
+  return <SelectPrimitive.Content position={position} {...props} />;
+}
 
-const SelectContent = forwardRef<
-  ElementRef<typeof SelectPrimitive.Content>,
-  ComponentPropsWithoutRef<typeof SelectPrimitive.Content>
->(function SelectContent({ position = "popper", ...props }, ref) {
-  return <SelectPrimitive.Content ref={ref} position={position} {...props} />;
-});
-SelectContent.displayName = "Select.Content";
+function SelectViewport(props: ComponentProps<typeof SelectPrimitive.Viewport>) {
+  return <SelectPrimitive.Viewport {...props} />;
+}
 
-const SelectViewport = forwardRef<
-  ElementRef<typeof SelectPrimitive.Viewport>,
-  ComponentPropsWithoutRef<typeof SelectPrimitive.Viewport>
->(function SelectViewport(props, ref) {
-  return <SelectPrimitive.Viewport ref={ref} {...props} />;
-});
-SelectViewport.displayName = "Select.Viewport";
+function SelectItem(props: ComponentProps<typeof SelectPrimitive.Item>) {
+  return <SelectPrimitive.Item {...props} />;
+}
 
-const SelectItem = forwardRef<
-  ElementRef<typeof SelectPrimitive.Item>,
-  ComponentPropsWithoutRef<typeof SelectPrimitive.Item>
->(function SelectItem(props, ref) {
-  return <SelectPrimitive.Item ref={ref} {...props} />;
-});
-SelectItem.displayName = "Select.Item";
+function SelectItemText(props: ComponentProps<typeof SelectPrimitive.ItemText>) {
+  return <SelectPrimitive.ItemText {...props} />;
+}
 
-const SelectItemText = forwardRef<
-  ElementRef<typeof SelectPrimitive.ItemText>,
-  ComponentPropsWithoutRef<typeof SelectPrimitive.ItemText>
->(function SelectItemText(props, ref) {
-  return <SelectPrimitive.ItemText ref={ref} {...props} />;
-});
-SelectItemText.displayName = "Select.ItemText";
-
-const SelectItemIndicator = forwardRef<
-  ElementRef<typeof SelectPrimitive.ItemIndicator>,
-  ComponentPropsWithoutRef<typeof SelectPrimitive.ItemIndicator>
->(function SelectItemIndicator(props, ref) {
-  return <SelectPrimitive.ItemIndicator ref={ref} {...props} />;
-});
-SelectItemIndicator.displayName = "Select.ItemIndicator";
+function SelectItemIndicator(props: ComponentProps<typeof SelectPrimitive.ItemIndicator>) {
+  return <SelectPrimitive.ItemIndicator {...props} />;
+}
 
 export const Select = Object.assign(SelectField, {
   Root: SelectPrimitive.Root,

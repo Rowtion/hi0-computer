@@ -1241,6 +1241,170 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(macShellSwift, /windowDidExitFullScreen/);
 });
 
+test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi0-fs-exit-zone stays below and gated by overlays', async () => {
+  // 1. Shared z-index tokens exist in tokens.css with strict layering order below onboarding (6000) and Windows controls (6200)
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const readTokenNum = (name: string): number => {
+    const m = tokensCss.match(new RegExp(`${name}:\\s*(\\d+)\\s*;`));
+    assert.ok(m, `tokens.css must define ${name}`);
+    return Number(m[1]);
+  };
+  const zIsland = readTokenNum('--z-island');
+  const zFsExit = readTokenNum('--z-fullscreen-exit');
+  const zActivity = readTokenNum('--z-overlay-activity');
+  const zMoodboard = readTokenNum('--z-overlay-moodboard');
+  const zQuickLook = readTokenNum('--z-overlay-quicklook');
+  const zSettings = readTokenNum('--z-overlay-settings');
+  const zLauncher = readTokenNum('--z-overlay-launcher');
+  const zHandoff = readTokenNum('--z-overlay-handoff');
+  const zDialog = readTokenNum('--z-dialog');
+  const zToast = readTokenNum('--z-toast');
+
+  assert.equal(zIsland, 4340);
+  assert.equal(zFsExit, 4270);
+  assert.equal(zDialog, 5000);
+  assert.equal(zToast, 5500);
+  assert.ok(
+    zFsExit < zActivity &&
+      zActivity < zMoodboard &&
+      zMoodboard < zQuickLook &&
+      zQuickLook < zIsland &&
+      zIsland < zSettings &&
+      zSettings < zLauncher &&
+      zLauncher < zHandoff &&
+      zHandoff < zDialog &&
+      zDialog < zToast &&
+      zToast < 6000,
+    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < settings/launcher/handoff < dialog < toast < onboarding (6000)',
+  );
+
+  // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
+  const { DesktopToastLayer, AgentActivityDrawer, shouldShowFullscreenExitZone } = await import(
+    '../src/agent-island'
+  );
+  const toastHtml = renderToStaticMarkup(
+    React.createElement(DesktopToastLayer, {
+      topBarOffset: 'handoff',
+      toasts: [
+        {
+          id: 'toast-1',
+          title: 'Workspace synced',
+          body: 'Updated 3 files',
+          tone: 'success',
+        },
+      ],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(toastHtml, /class="hi0-di-toast-tray arc-ui"/);
+  assert.match(toastHtml, /data-offset="handoff"/);
+  assert.match(toastHtml, /aria-live="polite"/);
+  assert.match(toastHtml, /Workspace synced/);
+  assert.match(toastHtml, /Updated 3 files/);
+  assert.match(toastHtml, /class="[^"]*\bhi0-di-micro-btn\b[^"]*"/);
+
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 0,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.doesNotMatch(
+    drawerHtml,
+    /hi0-di-toast-tray/,
+    'AgentActivityDrawer must not embed .hi0-di-toast-tray inside .hi0-di-anchor',
+  );
+
+  // 3. CSS layering rules: toast tray uses --z-toast with pointer-events: none; toasts keep pointer-events: auto;
+  //    .hi0-fs-exit-zone uses --z-fullscreen-exit below all overlays; onboarding & win controls remain untouched
+  const diCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
+  );
+  assert.match(
+    diCss,
+    /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island,\s*var\(--z-island,\s*4340\)\);/s,
+  );
+  assert.match(
+    diCss,
+    /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*5500\);[^}]*pointer-events:\s*none;/s,
+  );
+  assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='island'\]\s*\{[^}]*top:\s*\d+px;/s);
+  assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='handoff'\]\s*\{[^}]*top:\s*\d+px;/s);
+  assert.match(diCss, /\.hi0-di-toast\s*\{[^}]*pointer-events:\s*auto;/s);
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-fs-exit-zone\s*\{[^}]*z-index:\s*var\(--z-fullscreen-exit,\s*4270\);/s,
+  );
+  assert.match(consoleCss, /\.hi0-shell-win-controls\s*\{[^}]*z-index:\s*6200;/s);
+  const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
+  assert.match(onboardingCss, /z-index:\s*6000;/);
+
+  // 4. App.tsx mounts DesktopToastLayer outside the AgentActivityDrawer conditional guard, defers startup toasts
+  //    while setupModalOpen is true, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const drawerGuardIdx = appSrc.indexOf(
+    '{!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (',
+  );
+  const toastLayerIdx = appSrc.indexOf('<DesktopToastLayer');
+  assert.ok(drawerGuardIdx > 0 && toastLayerIdx > drawerGuardIdx);
+  const betweenDrawerAndToast = appSrc.slice(drawerGuardIdx, toastLayerIdx);
+  assert.match(
+    betweenDrawerAndToast,
+    /<AgentActivityDrawer[\s\S]*?\/>\s*<\/>\s*\)\s*:\s*null\}/,
+    'DesktopToastLayer must mount outside the AgentActivityDrawer conditional guard',
+  );
+  assert.match(appSrc, /pendingSetupToastsRef/);
+  assert.match(appSrc, /if \(!fsExitZoneVisible\) \{\s*setFsBarPeek\(false\);\s*\}/);
+  assert.match(appSrc, /\{fsExitZoneVisible \? \(\s*<div\s+className="hi0-fs-exit-zone"/);
+
+  // 5. shouldShowFullscreenExitZone respects fullscreenWindow and every overlay/dialog state
+  const baseFsGuard = {
+    hasFullscreenWindow: true,
+    settingsOpen: false,
+    launcherOpen: false,
+    moodboardOpen: false,
+    quickLookOpen: false,
+    activityOpen: false,
+    handoffVisible: false,
+    folderApprovalVisible: false,
+    setupModalOpen: false,
+    confirmUninstallOpen: false,
+  };
+  assert.equal(shouldShowFullscreenExitZone(baseFsGuard), true);
+  assert.equal(shouldShowFullscreenExitZone({ ...baseFsGuard, hasFullscreenWindow: false }), false);
+  for (const overlayKey of [
+    'settingsOpen',
+    'launcherOpen',
+    'moodboardOpen',
+    'quickLookOpen',
+    'activityOpen',
+    'handoffVisible',
+    'folderApprovalVisible',
+    'setupModalOpen',
+    'confirmUninstallOpen',
+  ] as const) {
+    assert.equal(
+      shouldShowFullscreenExitZone({ ...baseFsGuard, [overlayKey]: true }),
+      false,
+      `.hi0-fs-exit-zone must unmount when ${overlayKey} is active`,
+    );
+  }
+});
+
 test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without Apple Container fallback', async () => {
   const {
     resolveOnboardingEngineState,
@@ -1372,6 +1536,92 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(blockedHtml, /api\.anthropic\.com/);
   assert.match(blockedHtml, /data-action="manage-firewall"/);
   assert.match(blockedHtml, /data-action="allow-domain"/);
+});
+
+test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays and portal DockOutputsStack peek to document.body', async () => {
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
+  const quickLookCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+  const islandCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/components/DockOutputsStack.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+
+  const readToken = (name: string): number => {
+    const match = tokensCss.match(new RegExp(`${name}\\s*:\\s*(\\d+)\\s*;`));
+    assert.ok(match, `tokens.css must define ${name}`);
+    return Number(match[1]);
+  };
+
+  const zDock = readToken('--hi0-z-dock');
+  const zDockPeek = readToken('--hi0-z-dock-peek');
+  const zActivity = readToken('--hi0-z-fullscreen-activity');
+  const zOutputs = readToken('--hi0-z-fullscreen-outputs');
+  const zQuickLook = readToken('--hi0-z-fullscreen-quicklook');
+  const zIsland = readToken('--hi0-z-dynamic-island');
+  const handoffMatch = handoffCss.match(/z-index\s*:\s*(\d+)\s*;/);
+  assert.ok(handoffMatch, 'handoff.css must keep its security handoff z-index');
+  const zHandoff = Number(handoffMatch[1]);
+
+  assert.ok(zDock < zDockPeek, 'dock peek must stack above dock');
+  assert.ok(zDockPeek < zActivity, 'Activity fullscreen must stack above dock peek');
+  assert.ok(zActivity < zOutputs, 'Outputs fullscreen token must sit above Activity');
+  assert.ok(zOutputs < zQuickLook, 'Quick Look must stack above Outputs');
+  assert.ok(zQuickLook < zIsland, 'Dynamic Island must stack above Quick Look and all fullscreen panels');
+  assert.ok(zIsland < zHandoff, 'Dynamic Island must stay below security handoff modal');
+
+  // CSS rules consume centralized tokens rather than hardcoded z-index literals
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*z-index:\s*var\(--hi0-z-dock\b/s);
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*transform:\s*translateX\(-50%\)/s);
+  assert.match(consoleCss, /\.hi0-dock-stack-peek\s*\{[^}]*position:\s*fixed\b[^}]*z-index:\s*var\(--hi0-z-dock-peek\b/s);
+  assert.match(activityCss, /\.hi0-act-fullscreen\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-activity\b/s);
+  assert.match(quickLookCss, /\.hi0-ql-backdrop\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-quicklook\b/s);
+  assert.match(islandCss, /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island\b/s);
+  assert.match(islandCss, /\.hi0-di-anchor\[data-fullscreen-overlay='true'\]\s*\{[^}]*top:\s*64px/s);
+  assert.match(islandCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.hi0-di-anchor\s*\{[^}]*transition:\s*none/s);
+
+  // DockOutputsStack portals .hi0-dock-stack-peek into document.body with resize/scroll/hide cleanup
+  assert.match(dockSrc, /createPortal\(/);
+  assert.match(dockSrc, /document\.body/);
+  assert.match(dockSrc, /window\.addEventListener\('resize'/);
+  assert.match(dockSrc, /window\.addEventListener\('scroll'/);
+  assert.match(dockSrc, /data-hidden/);
+
+  // App.tsx passes fullscreenOverlayActive to AgentActivityDrawer and dockHidden to DockOutputsStack
+  assert.match(appSrc, /fullscreenOverlayActive=\{activityFullscreenOpen \|\| Boolean\(quickLookPath\)\}/);
+  assert.match(appSrc, /dockHidden=\{dockHidden\}/);
+
+  // AgentActivityDrawer stamps data-fullscreen-overlay="true" while DesktopToastLayer carries hi0-di-toast-tray
+  const { AgentActivityDrawer } = await import('../src/agent-island/AgentActivityDrawer');
+  const { DesktopToastLayer } = await import('../src/agent-island/DesktopToastLayer');
+  const overlayHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      fullscreenOverlayActive: true,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onPauseAgent: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(overlayHtml, /class="hi0-di-anchor arc-ui"[^>]*data-fullscreen-overlay="true"/);
+  const toastOverlayHtml = renderToStaticMarkup(
+    React.createElement(DesktopToastLayer, {
+      topBarOffset: 'island',
+      toasts: [{ id: 't-1', title: 'Agent alert', tone: 'warning' }],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(toastOverlayHtml, /hi0-di-toast-tray/);
+  assert.match(toastOverlayHtml, /Agent alert/);
 });
 
 test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {
@@ -1508,4 +1758,43 @@ test('mac-shell stops managed Hub on terminate, readiness timeout, and hi0Retry 
     /if message\.name == "hi0Retry"[\s\S]*?if self\.isExternalHubMode \{\s*self\.ensureHubAndLoad\(\)\s*return\s*\}[\s\S]*?self\.stopManagedHubProcess\(reason:\s*"user retry"\)[\s\S]*?!self\.isLocalPortAvailable\(self\.hubPort\)[\s\S]*?self\.pickNonReservedFreeLocalPort\(\)[\s\S]*?self\.ensureHubAndLoad\(\)/,
     'hi0Retry must stop managed Hub, switch to a free port when occupied, and call ensureHubAndLoad without stopping external Hubs',
   );
+});
+
+test('Dark-mode Quick Look preserves readable preview canvases and rim-lit floating elevation parity', () => {
+  const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+
+  // Strictly matte (glassBlur: 0px)
+  assert.doesNotMatch(qlCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
+
+  // HTML/PDF iframe preview uses explicit #ffffff paper canvas (not dark --hi0-card)
+  const iframeBlock = qlCss.match(/\.hi0-ql-iframe\s*\{([^}]*)\}/);
+  assert.ok(iframeBlock, 'space-quick-look.css must define .hi0-ql-iframe');
+  assert.match(iframeBlock[1], /background:\s*#ffffff\s*;/i);
+
+  // Dark-mode photo preview uses a light-neutral matte checkerboard so transparent dark-ink diagrams stay legible
+  const darkPhotoBlock = qlCss.match(/:root\[data-theme='dark'\]\s+\.hi0-ql-photo\s*\{([^}]*)\}/);
+  assert.ok(darkPhotoBlock, "space-quick-look.css must define :root[data-theme='dark'] .hi0-ql-photo");
+  assert.match(darkPhotoBlock[1], /background-color:\s*#f3f5f8\s*;/i);
+  assert.match(darkPhotoBlock[1], /background-image:\s*[\s\S]*linear-gradient\(/i);
+
+  // All floating Quick Look chrome and preview surfaces define dark rim-lit box-shadow overrides
+  for (const selector of [
+    '.hi0-ql-close',
+    '.hi0-ql-nav',
+    '.hi0-ql-meta-card',
+    '.hi0-ql-photo',
+    '.hi0-ql-card',
+    '.hi0-ql-toolbar',
+  ]) {
+    const escaped = selector.replace('.', '\\.');
+    const darkBlock = qlCss.match(
+      new RegExp(`:root\\[data-theme='dark'\\]\\s+${escaped}\\s*\\{([^}]*)\\}`),
+    );
+    assert.ok(darkBlock, `Missing :root[data-theme='dark'] ${selector} elevation override`);
+    assert.match(
+      darkBlock[1],
+      /box-shadow:[\s\S]*inset\s+0\s+1px\s+0\s+rgba\(\s*196\s*,\s*226\s*,\s*248\s*,/i,
+      `:root[data-theme='dark'] ${selector} must include Cloud & Abyss rim-light inset highlight`,
+    );
+  }
 });

@@ -96,6 +96,7 @@
   "stage.status.retry": "重试",
   "stage.status.takenOver": "显示画面已在其他标签打开",
   "stage.status.disconnected": "显示连接已断开",
+  "stage.status.connecting": "正在连接画面…",
   "stage.status.reconnect": "重新连接画面",
   "stage.status.reconnecting": "正在重连画面…",
   "hub.offline.title": "Hi0 Computer 未启动",
