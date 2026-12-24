@@ -201,10 +201,10 @@ test('WslVmDriver: restart() terminates and re-enters without unregistering VHDX
   let running = true;
 
   try {
-    const driver = new WslVmDriver({
+    const driver: WslVmDriver = new WslVmDriver({
       baseDataDir: dir,
       launcherPort: launcher.port,
-      execWsl: async (args) => {
+      execWsl: async (args): Promise<{ stdout: string; stderr: string }> => {
         wslCalls.push([...args]);
         if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
         if (args[0] === '--list' && args[1] === '--running') {
@@ -229,7 +229,9 @@ test('WslVmDriver: restart() terminates and re-enters without unregistering VHDX
           stderr: new EventEmitter(),
           kill: () => true,
         });
-        return fakeProc as unknown as ReturnType<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]['spawnWsl']>>;
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
       },
     });
     driver.applyNetworkEgressPolicy = async (policy) => ({

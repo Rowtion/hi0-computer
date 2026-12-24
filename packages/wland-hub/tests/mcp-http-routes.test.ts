@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import test from 'node:test';
 import type { ToolResponse } from '@hi0/protocol';
 import { createMcpHttpRouteHandler, type McpHttpRouteDeps } from '../src/routes/mcp-http-routes.js';
+import type { OsUser } from '../src/users.js';
 
 function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
   const endedSessions: string[] = [];
@@ -32,10 +33,9 @@ function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
     maxSessions: 2,
     osUsers: {
       resolveByToken: (tok) => (tok === 'valid-tok' ? registeredUser : null),
-      resolveOrCreate: () => registeredUser,
       resolveExisting: (id) => (id === 'codex' ? registeredUser : null),
-      touch: () => {},
-      get: (id) => (id === 'codex' ? registeredUser : undefined),
+      touch: () => registeredUser,
+      get: (id) => (id === 'codex' ? registeredUser : null),
     },
     sessionTracker: {
       endSessionBucket: (sid) => {
@@ -316,12 +316,12 @@ test('DELETE /mcp requires authentication and enforces session ownership', async
     tokenPreview: 'admin-tok',
     permissions: { desktopControl: true, shellExec: true, systemAdmin: true },
   };
-  const usersById = new Map([
+  const usersById = new Map<string, OsUser>([
     [victimUser.id, victimUser],
     [attackerUser.id, attackerUser],
     [adminUser.id, adminUser],
   ]);
-  const usersByToken = new Map([
+  const usersByToken = new Map<string, OsUser>([
     [victimUser.token, victimUser],
     [attackerUser.token, attackerUser],
     [adminUser.token, adminUser],
@@ -347,8 +347,8 @@ test('DELETE /mcp requires authentication and enforces session ownership', async
     osUsers: {
       resolveByToken: (tok) => usersByToken.get(tok) ?? null,
       resolveExisting: (id) => usersById.get(id) ?? null,
-      touch: () => {},
-      get: (id) => usersById.get(id),
+      touch: () => null,
+      get: (id) => usersById.get(id) ?? null,
     },
   });
 
@@ -385,8 +385,8 @@ test('DELETE /mcp requires authentication and enforces session ownership', async
     });
     assert.equal(unauthDel.status, 401);
     assert.equal(handler.sessionCount(), 1);
-    assert.deepEqual(revokedSessions, []);
-    assert.deepEqual(endedSessions, []);
+    assert.deepEqual<string[]>(revokedSessions, []);
+    assert.deepEqual<string[]>(endedSessions, []);
 
     // Invalid token DELETE /mcp -> 403 and preserves session
     const badTokDel = await fetch(`${baseUrl}/mcp`, {
@@ -395,7 +395,7 @@ test('DELETE /mcp requires authentication and enforces session ownership', async
     });
     assert.equal(badTokDel.status, 403);
     assert.equal(handler.sessionCount(), 1);
-    assert.deepEqual(revokedSessions, []);
+    assert.deepEqual<string[]>(revokedSessions, []);
 
     // Cross-user DELETE /mcp targeting victim's active session -> 403 and preserves session
     const crossUserDel = await fetch(`${baseUrl}/mcp`, {
@@ -404,8 +404,8 @@ test('DELETE /mcp requires authentication and enforces session ownership', async
     });
     assert.equal(crossUserDel.status, 403);
     assert.equal(handler.sessionCount(), 1);
-    assert.deepEqual(revokedSessions, []);
-    assert.deepEqual(endedSessions, []);
+    assert.deepEqual<string[]>(revokedSessions, []);
+    assert.deepEqual<string[]>(endedSessions, []);
 
     // Cross-user DELETE /mcp targeting victim's sessionless viewer key -> 403 and does not revoke
     const crossUserSessionlessDel = await fetch(`${baseUrl}/mcp`, {
@@ -413,8 +413,8 @@ test('DELETE /mcp requires authentication and enforces session ownership', async
       headers: { 'Mcp-Session-Id': 'victim', Authorization: 'Bearer attacker-tok' },
     });
     assert.equal(crossUserSessionlessDel.status, 403);
-    assert.deepEqual(revokedSessions, []);
-    assert.deepEqual(endedSessions, []);
+    assert.deepEqual<string[]>(revokedSessions, []);
+    assert.deepEqual<string[]>(endedSessions, []);
 
     // Authenticated DELETE /mcp for unknown/expired session ID -> idempotent 204 without revoking
     const unknownDel = await fetch(`${baseUrl}/mcp`, {
@@ -422,8 +422,8 @@ test('DELETE /mcp requires authentication and enforces session ownership', async
       headers: { 'Mcp-Session-Id': 'expired-unknown-sid', Authorization: 'Bearer attacker-tok' },
     });
     assert.equal(unknownDel.status, 204);
-    assert.deepEqual(revokedSessions, []);
-    assert.deepEqual(endedSessions, []);
+    assert.deepEqual<string[]>(revokedSessions, []);
+    assert.deepEqual<string[]>(endedSessions, []);
 
     // Owner DELETE /mcp for own sessionless viewer key -> 204 and revokes
     const ownSessionlessDel = await fetch(`${baseUrl}/mcp`, {
@@ -516,8 +516,8 @@ test('POST /mcp notifications/cancelled requires auth, enforces session ownershi
     osUsers: {
       resolveByToken: (tok) => usersByToken.get(tok) ?? null,
       resolveExisting: (id) => usersById.get(id) ?? null,
-      touch: () => {},
-      get: (id) => usersById.get(id),
+      touch: () => null,
+      get: (id) => usersById.get(id) ?? null,
     },
     runMcpTool: async (_tool, args, ctx) => {
       const tag = String(args.tag ?? 'default');
