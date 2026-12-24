@@ -51,7 +51,7 @@ import {
 import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
-import { redactSecretText } from './redaction.js';
+import { redactSecretText, redactStructuredValue } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
 import type { ShellWakeTrigger } from './shell-wake.js';
@@ -175,22 +175,6 @@ export function createMcpActionRunner(deps: {
 }) {
   let actionSeq = 0;
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
-
-  function redactArbitraryValue(value: unknown, depth = 0): unknown {
-    if (depth > 8 || value === null || value === undefined) return value;
-    if (typeof value === 'string') return redactSecretText(value);
-    if (Array.isArray(value)) {
-      return value.map((item) => redactArbitraryValue(item, depth + 1));
-    }
-    if (typeof value === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = redactArbitraryValue(v, depth + 1);
-      }
-      return out;
-    }
-    return value;
-  }
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
     '__hi0_browser_console__',
@@ -912,12 +896,29 @@ export function createMcpActionRunner(deps: {
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+              type DesktopFrameCheckpoint =
+                | { source: 'signature'; commitSeq: number; hash: string }
+                | { source: 'screenshot'; hash: string };
+
               const UI_MUTATING_RPC_METHODS = new Set<string>(['ui_act', 'ui_pointer', 'ui_type']);
               let uiInputActionCount = 0;
-              let preFirstUiHash: string | null = null;
+              let preFirstUiCheckpoint: DesktopFrameCheckpoint | null = null;
               let preFirstUiCaptured = false;
-              let midLoopUiHash: string | null = null;
+              let midLoopUiCheckpoint: DesktopFrameCheckpoint | null = null;
               let midLoopUiCaptured = false;
+
+              const isSameDesktopFrame = (
+                before: DesktopFrameCheckpoint,
+                after: DesktopFrameCheckpoint,
+              ): boolean => {
+                if (before.source === 'signature' && after.source === 'signature') {
+                  return before.commitSeq === after.commitSeq || before.hash === after.hash;
+                }
+                if (before.source === 'screenshot' && after.source === 'screenshot') {
+                  return before.hash === after.hash;
+                }
+                return false;
+              };
 
               const captureDesktopFrameSample = async (): Promise<{
                 hash: string;
@@ -926,6 +927,9 @@ export function createMcpActionRunner(deps: {
                 width?: number;
                 height?: number;
               } | null> => {
+                if (deps.arbiter.guardMcpTool('ui_screenshot')) {
+                  return null;
+                }
                 const shotRes = await mcpRuntime
                   .executeTool(
                     'ui_screenshot',
@@ -951,6 +955,23 @@ export function createMcpActionRunner(deps: {
                   ...(typeof shotData.width === 'number' ? { width: shotData.width } : {}),
                   ...(typeof shotData.height === 'number' ? { height: shotData.height } : {}),
                 };
+              };
+
+              const captureDesktopFrameCheckpoint = async (): Promise<DesktopFrameCheckpoint | null> => {
+                if (deps.arbiter.guardMcpTool('ui_screenshot')) {
+                  return null;
+                }
+                if (typeof mcpRuntime.getDesktopFrameSignature === 'function') {
+                  const sig = mcpRuntime.getDesktopFrameSignature();
+                  if (sig.status === 'blocked') {
+                    return null;
+                  }
+                  if (sig.status === 'ok') {
+                    return { source: 'signature', commitSeq: sig.commitSeq, hash: sig.hash };
+                  }
+                }
+                const sample = await captureDesktopFrameSample();
+                return sample ? { source: 'screenshot', hash: sample.hash } : null;
               };
 
               const execRes = await dispatcher.execute({
@@ -1864,7 +1885,9 @@ export function createMcpActionRunner(deps: {
                     return {
                       id: rpcReq.id,
                       ok: true,
-                      data: redactArbitraryValue(cdpRes.result?.result?.value ?? null),
+                      data: redactStructuredValue(cdpRes.result?.result?.value ?? null, {
+                        maxDepth: 8,
+                      }),
                     };
                   }
 
@@ -2118,12 +2141,10 @@ export function createMcpActionRunner(deps: {
                   if (UI_MUTATING_RPC_METHODS.has(rpcReq.method)) {
                     if (!preFirstUiCaptured) {
                       preFirstUiCaptured = true;
-                      const sample = await captureDesktopFrameSample();
-                      preFirstUiHash = sample?.hash ?? null;
+                      preFirstUiCheckpoint = await captureDesktopFrameCheckpoint();
                     } else if (uiInputActionCount === 4 && !midLoopUiCaptured) {
                       midLoopUiCaptured = true;
-                      const sample = await captureDesktopFrameSample();
-                      midLoopUiHash = sample?.hash ?? null;
+                      midLoopUiCheckpoint = await captureDesktopFrameCheckpoint();
                     }
                     uiInputActionCount += 1;
                   }
@@ -2173,21 +2194,26 @@ export function createMcpActionRunner(deps: {
 
               let screenshotPayload: Record<string, unknown> = {};
               let uiVerificationPayload: Record<string, unknown> = {};
+              const preCheckpoint = preFirstUiCheckpoint as DesktopFrameCheckpoint | null;
+              const midCheckpoint = midLoopUiCheckpoint as DesktopFrameCheckpoint | null;
               const shouldCapturePostFrame =
                 execRes.ok &&
                 (effectiveInput.includeScreenshot === true ||
-                  (uiInputActionCount >= 5 && (preFirstUiHash !== null || midLoopUiHash !== null)));
+                  (uiInputActionCount >= 5 && (preCheckpoint !== null || midCheckpoint !== null)));
 
-              if (shouldCapturePostFrame) {
-                const postSample = await captureDesktopFrameSample();
-                if (postSample) {
+              if (shouldCapturePostFrame && !deps.arbiter.guardMcpTool('ui_screenshot')) {
+                const applyUiVerification = (postCheckpoint: DesktopFrameCheckpoint): number => {
                   let unchangedCount = 0;
-                  if (uiInputActionCount >= 1 && preFirstUiHash && postSample.hash === preFirstUiHash) {
+                  if (
+                    uiInputActionCount >= 1 &&
+                    preCheckpoint &&
+                    isSameDesktopFrame(preCheckpoint, postCheckpoint)
+                  ) {
                     unchangedCount = uiInputActionCount;
                   } else if (
                     uiInputActionCount >= 8 &&
-                    midLoopUiHash &&
-                    postSample.hash === midLoopUiHash
+                    midCheckpoint &&
+                    isSameDesktopFrame(midCheckpoint, postCheckpoint)
                   ) {
                     unchangedCount = uiInputActionCount - 4;
                   }
@@ -2202,25 +2228,75 @@ export function createMcpActionRunner(deps: {
                           ? `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels did not change at all after ${uiInputActionCount} UI input action(s). Inputs were ignored or blocked by a modal, unfocused element, or terminal screen state. Inspect the screenshot/DOM directly and do NOT assume your actions succeeded or extrapolate from loop counters.`
                           : `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels stopped changing for the last ${unchangedCount} of ${uiInputActionCount} UI input actions (likely blocked by a confirmation modal, game-over overlay, or lost focus). Inspect the attached screenshot and report strictly what is visible on screen.`,
                     };
-                  } else if (uiInputActionCount > 0 && preFirstUiHash) {
+                  } else if (uiInputActionCount > 0 && preCheckpoint) {
                     uiVerificationPayload = {
                       uiActionCount: uiInputActionCount,
                       uiChanged: true,
                     };
                   }
+                  return unchangedCount;
+                };
 
-                  // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
-                  if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
-                    screenshotPayload = {
-                      screenshotBase64: postSample.dataBase64,
-                      screenshotMimeType: postSample.mimeType,
-                      ...(postSample.width !== undefined
-                        ? { screenshotWidth: postSample.width }
-                        : {}),
-                      ...(postSample.height !== undefined
-                        ? { screenshotHeight: postSample.height }
-                        : {}),
-                    };
+                const attachScreenshotPayload = (postSample: {
+                  dataBase64: string;
+                  mimeType: string;
+                  width?: number;
+                  height?: number;
+                }): void => {
+                  screenshotPayload = {
+                    screenshotBase64: postSample.dataBase64,
+                    screenshotMimeType: postSample.mimeType,
+                    ...(postSample.width !== undefined ? { screenshotWidth: postSample.width } : {}),
+                    ...(postSample.height !== undefined
+                      ? { screenshotHeight: postSample.height }
+                      : {}),
+                  };
+                };
+
+                const hasSignatureCheckpoint =
+                  preCheckpoint?.source === 'signature' || midCheckpoint?.source === 'signature';
+
+                let handledViaSignature = false;
+                if (
+                  hasSignatureCheckpoint &&
+                  typeof mcpRuntime.getDesktopFrameSignature === 'function'
+                ) {
+                  const postSig = mcpRuntime.getDesktopFrameSignature();
+                  if (postSig.status === 'blocked') {
+                    handledViaSignature = true;
+                  } else if (postSig.status === 'ok') {
+                    handledViaSignature = true;
+                    const unchangedCount = applyUiVerification({
+                      source: 'signature',
+                      commitSeq: postSig.commitSeq,
+                      hash: postSig.hash,
+                    });
+                    // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
+                    if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
+                      const postSample = await captureDesktopFrameSample();
+                      if (postSample) {
+                        attachScreenshotPayload(postSample);
+                      }
+                    }
+                  }
+                }
+
+                if (
+                  !handledViaSignature &&
+                  (effectiveInput.includeScreenshot === true ||
+                    preCheckpoint?.source === 'screenshot' ||
+                    midCheckpoint?.source === 'screenshot')
+                ) {
+                  const postSample = await captureDesktopFrameSample();
+                  if (postSample) {
+                    const unchangedCount = applyUiVerification({
+                      source: 'screenshot',
+                      hash: postSample.hash,
+                    });
+                    // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
+                    if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
+                      attachScreenshotPayload(postSample);
+                    }
                   }
                 }
               }

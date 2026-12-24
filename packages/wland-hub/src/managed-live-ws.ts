@@ -19,8 +19,9 @@ import {
   sanitizeLiveTranscriptText,
   shouldAutoGroundDashboardGoal,
   splitProgressiveOutputDeltas,
+  StreamingHi0UiFenceExtractor,
+  StreamingLiveTranscriptSanitizer,
   stripVoiceChatbotButtons,
-  wrapCanonicalHi0UiMarkdownFence,
   type GeminiLiveStageExtras,
   type Hi0SystemControlPatch,
   type IntelligentUiSynthesisRequest,
@@ -34,6 +35,11 @@ import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
+import {
+  createStageVisionLeaseRunner,
+  raceWithTimeout,
+  withTimeoutOrNull,
+} from './async-timeout.js';
 import { attachServerErrorGuard, guardProxySocket } from './emitter-lifecycle.js';
 import type { ManagedAgentHost } from './managed-agent-host.js';
 import {
@@ -46,18 +52,26 @@ import {
   type LiveReflexVmLike,
   type RawDomPageSummary,
 } from './managed-live-reflex.js';
-import { redactSecretText } from './redaction.js';
+import { redactSecretText, StreamingSecretRedactor } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import {
   resolveCleanSearchSourceDomain,
   type CachedWebSearchRecord,
   type SharedCanvasArtifactStore,
 } from './shared-runtime-capabilities.js';
-import type { VmStatus } from './vm-driver.js';
+import type { CdpTarget, VmStatus } from './vm-driver.js';
 
 export const MANAGED_LIVE_WS_PATH = '/api/managed/live';
 const STAGE_VISION_INTERVAL_MS = 1_000;
+const STAGE_VISION_CDP_TIMEOUT_MS = 1_500;
+const STAGE_VISION_SHADOW_TIMEOUT_MS = 1_500;
+const STAGE_VISION_SNAPSHOT_TIMEOUT_MS = 1_500;
+const STAGE_VISION_MIN_LEASE_WATCHDOG_MS = 5_000;
 const MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
+const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 15_000;
+const DEFAULT_WS_HEARTBEAT_MAX_MISSED_PONGS = 2;
+const DEFAULT_WS_BACKPRESSURE_SOFT_BYTES = 256 * 1024;
+const DEFAULT_WS_BACKPRESSURE_HARD_BYTES = 2 * 1024 * 1024;
 const MAX_PREROLL_WAV_BASE64_CHARS = 600_000;
 const GEMINI_PREROLL_TRANSCRIBE_MODEL = 'gemini-transcribe-1';
 /** Rolling 30s @ 16 kHz mono Int16LE in-memory ring buffer (`960,000 bytes`) for on-demand `capture_live_audio_clip` DSP inspection. */
@@ -161,6 +175,18 @@ export interface ManagedLiveWebSocketDeps {
   >;
   outputStreamIntervalMs?: number;
   stageVisionIntervalMs?: number;
+  stageVisionCdpTimeoutMs?: number;
+  stageVisionShadowTimeoutMs?: number;
+  stageVisionSnapshotTimeoutMs?: number;
+  stageVisionLeaseTimeoutMs?: number;
+  /** Protocol WebSocket ping/pong heartbeat interval in ms (0 disables heartbeat; default 15_000). */
+  heartbeatIntervalMs?: number;
+  /** Consecutive missed WS pong intervals before terminating a half-open client (default 2). */
+  heartbeatMaxMissedPongs?: number;
+  /** Soft `bufferedAmount` watermark in bytes above which droppable frames are shed (default 256 KiB). */
+  wsBackpressureSoftBytes?: number;
+  /** Hard `bufferedAmount` limit in bytes above which stalled clients are closed with code 1008 (default 2 MiB). */
+  wsBackpressureHardBytes?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
   /** Optional custom HTTP fetch implementation (used for Gemini Live WebRTC signaling & tests). */
   fetchImpl?: typeof fetch;
@@ -301,12 +327,86 @@ function isSessionBusyStatus(status: ManagedSessionStatus | string | undefined):
   );
 }
 
-function sendSafeJson(ws: WebSocket, payload: Record<string, unknown>): void {
-  if (ws.readyState !== WebSocket.OPEN) return;
+type OutboundFramePriority = 'droppable' | 'critical';
+
+interface ClientBridge {
+  readonly ws: WebSocket;
+  sessionId: string;
+  missedPongs: number;
+  readonly teardown: (closeOptions?: { code: number; reason: string }) => Promise<void>;
+}
+
+function classifyOutboundJsonPriority(payload: Record<string, unknown>): OutboundFramePriority {
+  const type = payload.type;
+  if (type === 'audio.output') {
+    return 'droppable';
+  }
+  if (type === 'live.output' && payload.final !== true) {
+    return 'droppable';
+  }
+  return 'critical';
+}
+
+function sendGuardedWsPayload(
+  ws: WebSocket,
+  data: string | Buffer,
+  options: {
+    binary?: boolean;
+    priority: OutboundFramePriority;
+    softLimitBytes: number;
+    hardLimitBytes: number;
+    sessionId: string;
+    isCleanedUp: () => boolean;
+    onTeardown: () => void;
+  },
+): boolean {
+  if (options.isCleanedUp() || ws.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  const buffered = ws.bufferedAmount ?? 0;
+  if (buffered > options.hardLimitBytes) {
+    console.warn(
+      `[hi0-live] client_stalled session=${options.sessionId} bufferedAmount=${buffered} hardLimit=${options.hardLimitBytes}`,
+    );
+    try {
+      ws.close(1008, 'Client bufferedAmount exceeded backpressure limit');
+    } catch {
+      // Ignore close errors
+    }
+    options.onTeardown();
+    return false;
+  }
+  if (options.priority === 'droppable' && buffered > options.softLimitBytes) {
+    return false;
+  }
+
+  const handleSendError = (err: unknown): void => {
+    if (
+      !options.isCleanedUp() &&
+      ws.readyState !== WebSocket.CLOSING &&
+      ws.readyState !== WebSocket.CLOSED
+    ) {
+      console.warn(
+        `[hi0-live] send_error session=${options.sessionId} err=${redactSecretText(err instanceof Error ? err.message : String(err))}`,
+      );
+      options.onTeardown();
+    }
+  };
+
   try {
-    ws.send(JSON.stringify(payload));
-  } catch {
-    // Ignore transient send errors on closing sockets
+    if (options.binary) {
+      ws.send(data, { binary: true }, (err) => {
+        if (err) handleSendError(err);
+      });
+    } else {
+      ws.send(data, (err) => {
+        if (err) handleSendError(err);
+      });
+    }
+    return true;
+  } catch (err) {
+    handleSendError(err);
+    return false;
   }
 }
 
@@ -332,6 +432,34 @@ export function createManagedLiveWebSocketController(
     operation: 'wss',
   });
 
+  const heartbeatIntervalMs =
+    typeof deps.heartbeatIntervalMs === 'number' &&
+    Number.isFinite(deps.heartbeatIntervalMs) &&
+    deps.heartbeatIntervalMs >= 0
+      ? deps.heartbeatIntervalMs
+      : DEFAULT_WS_HEARTBEAT_INTERVAL_MS;
+  const heartbeatMaxMissedPongs =
+    typeof deps.heartbeatMaxMissedPongs === 'number' &&
+    Number.isFinite(deps.heartbeatMaxMissedPongs) &&
+    deps.heartbeatMaxMissedPongs >= 1
+      ? Math.floor(deps.heartbeatMaxMissedPongs)
+      : DEFAULT_WS_HEARTBEAT_MAX_MISSED_PONGS;
+  const backpressureSoftBytes =
+    typeof deps.wsBackpressureSoftBytes === 'number' &&
+    Number.isFinite(deps.wsBackpressureSoftBytes) &&
+    deps.wsBackpressureSoftBytes >= 0
+      ? deps.wsBackpressureSoftBytes
+      : DEFAULT_WS_BACKPRESSURE_SOFT_BYTES;
+  const rawBackpressureHardBytes =
+    typeof deps.wsBackpressureHardBytes === 'number' &&
+    Number.isFinite(deps.wsBackpressureHardBytes) &&
+    deps.wsBackpressureHardBytes >= 0
+      ? deps.wsBackpressureHardBytes
+      : DEFAULT_WS_BACKPRESSURE_HARD_BYTES;
+  const backpressureHardBytes = Math.max(backpressureSoftBytes, rawBackpressureHardBytes);
+
+  const activeBridges = new Set<ClientBridge>();
+  const activeBridgesBySessionId = new Map<string, ClientBridge>();
   const activeClientCleanups = new Set<() => Promise<void>>();
   const activeVoiceSwitchers = new Set<
     (nextVoice: string, options?: { announce?: boolean }) => Promise<boolean>
@@ -344,6 +472,79 @@ export function createManagedLiveWebSocketController(
     ) => boolean
   >();
   let closed = false;
+
+  const stageVisionCdpTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageVisionCdpTimeoutMs ?? STAGE_VISION_CDP_TIMEOUT_MS),
+  );
+  const stageVisionShadowTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageVisionShadowTimeoutMs ?? STAGE_VISION_SHADOW_TIMEOUT_MS),
+  );
+  const stageVisionSnapshotTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageVisionSnapshotTimeoutMs ?? STAGE_VISION_SNAPSHOT_TIMEOUT_MS),
+  );
+
+  const bindBridgeToSession = async (
+    bridge: ClientBridge,
+    nextSessionId: string,
+  ): Promise<void> => {
+    const prevSessionId = bridge.sessionId;
+    if (prevSessionId && prevSessionId !== nextSessionId) {
+      if (activeBridgesBySessionId.get(prevSessionId) === bridge) {
+        activeBridgesBySessionId.delete(prevSessionId);
+      }
+    }
+    const existing = activeBridgesBySessionId.get(nextSessionId);
+    bridge.sessionId = nextSessionId;
+    activeBridgesBySessionId.set(nextSessionId, bridge);
+    if (existing && existing !== bridge) {
+      await existing.teardown({
+        code: 4409,
+        reason: 'Superseded by a newer live voice connection for this session',
+      });
+    }
+  };
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  if (heartbeatIntervalMs > 0) {
+    heartbeatTimer = setInterval(() => {
+      if (closed) return;
+      for (const bridge of Array.from(activeBridges)) {
+        if (bridge.ws.readyState !== WebSocket.OPEN) {
+          continue;
+        }
+        if (bridge.missedPongs >= heartbeatMaxMissedPongs) {
+          console.warn(
+            `[hi0-live] heartbeat_timeout session=${bridge.sessionId} missedPongs=${bridge.missedPongs}`,
+          );
+          try {
+            bridge.ws.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+          void bridge.teardown();
+          continue;
+        }
+        bridge.missedPongs += 1;
+        try {
+          bridge.ws.ping();
+        } catch (err) {
+          console.warn(
+            `[hi0-live] heartbeat_ping_error session=${bridge.sessionId} err=${redactSecretText(err instanceof Error ? err.message : String(err))}`,
+          );
+          try {
+            bridge.ws.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+          void bridge.teardown();
+        }
+      }
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+  }
 
   const captureCompactStageJpeg = async (
     sessionId: string,
@@ -374,12 +575,17 @@ export function createManagedLiveWebSocketController(
 
     if (preferHostBrowser && deps.hostBrowser) {
       for (const quality of [36, 22]) {
-        const cdpShot = await deps.hostBrowser
-          .cdpCommand<{ data?: string }>('Page.captureScreenshot', {
+        const cdpShotOutcome = await raceWithTimeout(
+          deps.hostBrowser.cdpCommand<{ data?: string }>('Page.captureScreenshot', {
             format: 'jpeg',
             quality,
-          })
-          .catch(() => null);
+          }),
+          stageVisionCdpTimeoutMs,
+        );
+        if (cdpShotOutcome.status === 'timed_out') {
+          break;
+        }
+        const cdpShot = cdpShotOutcome.status === 'resolved' ? cdpShotOutcome.value : null;
         const b64 =
           cdpShot?.ok && typeof cdpShot.result?.data === 'string' ? cdpShot.result.data : '';
         if (b64) {
@@ -399,54 +605,60 @@ export function createManagedLiveWebSocketController(
       // Wayland windows and no active Host Browser are open — streaming black 1 FPS frames
       // wastes video tokens and tricks Gemini Live into hallucinating a covered webcam.
       if (visibleWaylandWins.length === 0) {
-        return null;
-      }
-      const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
-      const canCaptureShadow =
-        vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady);
-      if (canCaptureShadow) {
-        try {
-          let shot = await shadow.screenshotEncoded(undefined, {
-            format: 'jpeg',
-            quality: 58,
-            scale: 0.5,
-          });
-          if (shot.data.length > GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES - 1_024) {
-            shot = await shadow.screenshotEncoded(undefined, {
+        if (!preferHostBrowser) {
+          return null;
+        }
+      } else {
+        const vmStatus = deps.getVmStatus
+          ? await withTimeoutOrNull(deps.getVmStatus(), stageVisionShadowTimeoutMs)
+          : null;
+        const canCaptureShadow =
+          vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady);
+        if (canCaptureShadow) {
+          let shot = await withTimeoutOrNull(
+            shadow.screenshotEncoded(undefined, {
               format: 'jpeg',
-              quality: 42,
-              scale: 0.36,
-            });
+              quality: 58,
+              scale: 0.5,
+            }),
+            stageVisionShadowTimeoutMs,
+          );
+          if (shot && shot.data.length > GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES - 1_024) {
+            shot = await withTimeoutOrNull(
+              shadow.screenshotEncoded(undefined, {
+                format: 'jpeg',
+                quality: 42,
+                scale: 0.36,
+              }),
+              stageVisionShadowTimeoutMs,
+            );
           }
-          if (shot.data.length > 0 && shot.data.length <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
+          if (shot && shot.data.length > 0 && shot.data.length <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
             return {
               mimeType: shot.mimeType,
               data: shot.data.toString('base64'),
             };
           }
-        } catch {
-          // Fall back to host snapshot stage frame below
         }
       }
     }
 
-    try {
-      const snap = await deps.host.getLiveExecutionSnapshot(sessionId, {
+    const snap = await withTimeoutOrNull(
+      deps.host.getLiveExecutionSnapshot(sessionId, {
         includeStageFrame: true,
-      });
-      if (
-        snap.stageFrame?.data &&
-        Buffer.byteLength(snap.stageFrame.data, 'base64') <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES
-      ) {
-        return snap.stageFrame;
-      }
-    } catch {
-      // Ignore fallback capture error
+      }),
+      stageVisionSnapshotTimeoutMs,
+    );
+    if (
+      snap?.stageFrame?.data &&
+      Buffer.byteLength(snap.stageFrame.data, 'base64') <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES
+    ) {
+      return snap.stageFrame;
     }
     return null;
   };
 
-  const buildStageExtras = async (
+  const buildStageOpenWindows = async (
     canvasApp?: {
       outputId: string;
       title: string;
@@ -458,7 +670,8 @@ export function createManagedLiveWebSocketController(
       title: string;
       kind: 'html' | 'hi0-ui';
     }>,
-  ): Promise<GeminiLiveStageExtras> => {
+    prefetchedHostBrowserTargets?: readonly CdpTarget[],
+  ): Promise<NonNullable<GeminiLiveStageExtras['openWindows']>> => {
     const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
     const shadow = observeBlocked ? undefined : deps.getShadow?.();
     const rawWindows = shadow ? shadow.windows() : [];
@@ -482,7 +695,10 @@ export function createManagedLiveWebSocketController(
       }));
 
     if (!observeBlocked && deps.hostBrowser?.isRunning()) {
-      const targets = await deps.hostBrowser.cdpTargets().catch(() => []);
+      const targets =
+        prefetchedHostBrowserTargets !== undefined
+          ? prefetchedHostBrowserTargets
+          : await deps.hostBrowser.cdpTargets().catch(() => []);
       const pageTargets = targets.filter(
         (t) =>
           t.type === 'page' &&
@@ -529,7 +745,30 @@ export function createManagedLiveWebSocketController(
       });
     }
 
-    const rawOutputs = (await deps.listRecentOutputs?.()) ?? [];
+    return openWindows.slice(0, 12);
+  };
+
+  const buildStageExtras = async (
+    canvasApp?: {
+      outputId: string;
+      title: string;
+      kind: 'html' | 'hi0-ui';
+      lastEvent?: string;
+    } | null,
+    canvasCards?: ReadonlyArray<{
+      outputId: string;
+      title: string;
+      kind: 'html' | 'hi0-ui';
+    }>,
+  ): Promise<GeminiLiveStageExtras> => {
+    const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
+    const [hostBrowserTargets, rawOutputs] = await Promise.all([
+      !observeBlocked && deps.hostBrowser?.isRunning()
+        ? deps.hostBrowser.cdpTargets().catch(() => [])
+        : Promise.resolve<readonly CdpTarget[] | undefined>(undefined),
+      (async () => (await deps.listRecentOutputs?.()) ?? [])(),
+    ]);
+    const openWindows = await buildStageOpenWindows(canvasApp, canvasCards, hostBrowserTargets);
     const recentOutputs = rawOutputs.slice(0, 8).map((item) => ({
       path: item.path,
       name: item.name,
@@ -538,7 +777,7 @@ export function createManagedLiveWebSocketController(
     const approximateLocation = deps.getApproximateLocation?.()?.trim() || '';
 
     return {
-      openWindows: openWindows.slice(0, 12),
+      openWindows,
       ...(recentOutputs.length > 0 ? { recentOutputs } : {}),
       ...(userContextBlock ? { userContextBlock } : {}),
       ...(approximateLocation ? { approximateLocation } : {}),
@@ -547,6 +786,7 @@ export function createManagedLiveWebSocketController(
 
   const handleClientConnection = async (clientWs: WebSocket, url: URL): Promise<void> => {
     const binaryAudioOut = url.searchParams.get('binary') === '1';
+    let clientSupportsDeltaTranscript = url.searchParams.get('transcriptDelta') === '1';
     const requestedTransport: 'webrtc' | 'websocket' =
       url.searchParams.get('transport')?.trim().toLowerCase() === 'webrtc'
         ? 'webrtc'
@@ -608,12 +848,23 @@ export function createManagedLiveWebSocketController(
 
     const creds = deps.host.resolveLiveVoiceCredentials(activeSessionId);
     if (!creds?.apiKey) {
-      sendSafeJson(clientWs, {
-        type: 'live.error',
-        code: 'gemini_api_key_required',
-        error:
-          'Configure a Google Gemini API key in Models & Providers to enable Live Duplex Voice.',
-      });
+      sendGuardedWsPayload(
+        clientWs,
+        JSON.stringify({
+          type: 'live.error',
+          code: 'gemini_api_key_required',
+          error:
+            'Configure a Google Gemini API key in Models & Providers to enable Live Duplex Voice.',
+        }),
+        {
+          priority: 'critical',
+          softLimitBytes: backpressureSoftBytes,
+          hardLimitBytes: backpressureHardBytes,
+          sessionId: activeSessionId,
+          isCleanedUp: () => false,
+          onTeardown: () => undefined,
+        },
+      );
       try {
         clientWs.close(4400, 'Gemini API key required');
       } catch {
@@ -623,6 +874,32 @@ export function createManagedLiveWebSocketController(
     }
 
     let cleanedUp = false;
+    let triggerTeardown: () => void = () => undefined;
+    const sendClientJson = (
+      payload: Record<string, unknown>,
+      priority: OutboundFramePriority = classifyOutboundJsonPriority(payload),
+    ): boolean =>
+      sendGuardedWsPayload(clientWs, JSON.stringify(payload), {
+        priority,
+        softLimitBytes: backpressureSoftBytes,
+        hardLimitBytes: backpressureHardBytes,
+        sessionId: activeSessionId,
+        isCleanedUp: () => cleanedUp,
+        onTeardown: () => triggerTeardown(),
+      });
+    const sendClientBinary = (
+      bytes: Buffer,
+      priority: OutboundFramePriority = 'droppable',
+    ): boolean =>
+      sendGuardedWsPayload(clientWs, bytes, {
+        binary: true,
+        priority,
+        softLimitBytes: backpressureSoftBytes,
+        hardLimitBytes: backpressureHardBytes,
+        sessionId: activeSessionId,
+        isCleanedUp: () => cleanedUp,
+        onTeardown: () => triggerTeardown(),
+      });
     const connectedAtMs = Date.now();
     let firstMicFrameMs = -1;
     let firstNonZeroMicMs = -1;
@@ -705,10 +982,15 @@ export function createManagedLiveWebSocketController(
     let latestUserSpeechTranscript = '';
     let lastPersistedUserTranscript = '';
     let lastPersistedAssistantTranscript = '';
-    let stageVisionInFlight = false;
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
-    const rollingOutputByQuery = new Map<string, string>();
+    interface RollingOutputTranscriptState {
+      redactor: StreamingSecretRedactor;
+      sanitizer: StreamingLiveTranscriptSanitizer;
+      emittedChunks: string[];
+      accumulatedText: string;
+    }
+    const rollingOutputByQuery = new Map<string, RollingOutputTranscriptState>();
     const discoveredSourcesByUrl = new Map<string, { label: string; url: string; domain: string }>();
     const discoveredPageSummariesByUrl = new Map<string, SynthesizableStageSource>();
     const rollingMicChunks: Buffer[] = [];
@@ -768,14 +1050,14 @@ export function createManagedLiveWebSocketController(
       250,
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
     );
-    const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 36);
+    const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 0);
 
     const emitLiveActivity = (
       phase: 'browsing' | 'synthesizing' | 'idle',
       extra?: { activeUrls?: readonly string[]; activeTabIds?: readonly string[] },
     ): void => {
       if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
-      sendSafeJson(clientWs, {
+      sendClientJson({
         type: 'live.activity',
         sessionId: activeSessionId,
         phase,
@@ -904,7 +1186,7 @@ export function createManagedLiveWebSocketController(
       const pruned = await pruneSourcesAgainstLiveTabs();
       const visibleSources = listEffectiveVisibleSources();
       if ((changed || pruned) && visibleSources.length >= 1) {
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.sources',
           sessionId: activeSessionId,
           sources: visibleSources,
@@ -913,11 +1195,16 @@ export function createManagedLiveWebSocketController(
       }
     };
 
-    const collectHydratedStageSources = async (): Promise<SynthesizableStageSource[]> => {
+    const collectHydratedStageSources = async (
+      prefetchedHostBrowserTargets?: readonly CdpTarget[],
+    ): Promise<SynthesizableStageSource[]> => {
       if (!isExplicitPrivacyTakeoverActive(deps.arbiter)) {
         const cdpRunner = deps.hostBrowser?.isRunning()
           ? {
-              targets: () => deps.hostBrowser!.cdpTargets().catch(() => []),
+              targets: () =>
+                prefetchedHostBrowserTargets !== undefined
+                  ? Promise.resolve(prefetchedHostBrowserTargets)
+                  : deps.hostBrowser!.cdpTargets().catch(() => []),
               evalTarget: (targetId: string) =>
                 deps
                   .hostBrowser!.cdpCommand<{ result?: { value?: RawDomPageSummary } }>(
@@ -1001,7 +1288,7 @@ export function createManagedLiveWebSocketController(
           );
           const visibleSources = listEffectiveVisibleSources();
           if ((newlyHydrated || pruned) && visibleSources.length >= 1) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.sources',
               sessionId: activeSessionId,
               sources: visibleSources,
@@ -1016,6 +1303,7 @@ export function createManagedLiveWebSocketController(
     };
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
+    let resetStageVisionRunner: (() => void) | null = null;
     const reflexActuators = createLiveReflexActuators({
       arbiter: deps.arbiter,
       vm: deps.vm,
@@ -1036,7 +1324,7 @@ export function createManagedLiveWebSocketController(
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       onWebRtcRenegotiate: (payload) => {
         if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'webrtc.renegotiate',
           sessionId: activeSessionId,
           interactionId: payload.interactionId,
@@ -1094,7 +1382,7 @@ export function createManagedLiveWebSocketController(
         console.log(
           `[hi0-live] tool_call session=${activeSessionId || telemetry.sessionId} name=${telemetry.name} status=${telemetry.status}${telemetry.durationMs !== undefined ? ` ms=${telemetry.durationMs}` : ''}${cleanDetail ? ` detail=${JSON.stringify(cleanDetail)}` : ''}`,
         );
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'tool.call',
           sessionId: activeSessionId || telemetry.sessionId,
           callId: telemetry.callId,
@@ -1171,7 +1459,7 @@ export function createManagedLiveWebSocketController(
           const sysRes = deps.executeSystemControl
             ? await deps.executeSystemControl({ subtitles: patch }, transport.currentVoiceName)
             : null;
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.subtitles.style',
             sessionId: activeSessionId,
             patch,
@@ -1266,7 +1554,7 @@ export function createManagedLiveWebSocketController(
                 ...(filteredPatch.subtitles ? { subtitles: filteredPatch.subtitles } : {}),
               };
           if (filteredPatch.subtitles) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.subtitles.style',
               sessionId: activeSessionId,
               patch: filteredPatch.subtitles,
@@ -1280,7 +1568,7 @@ export function createManagedLiveWebSocketController(
               : filteredPatch.voice;
           let voiceSwitched = false;
           if (nextVoice) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.voice.changed',
               sessionId: activeSessionId,
               voice: nextVoice,
@@ -1379,7 +1667,7 @@ export function createManagedLiveWebSocketController(
           });
 
           // Immediately announce synthesizing skeleton card on the Spatial Canvas (< 5ms)
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.output',
             sessionId: synthesisSessionId,
             outputId,
@@ -1394,8 +1682,18 @@ export function createManagedLiveWebSocketController(
 
           void (async () => {
             try {
+            const prefetchedHostBrowserTargets =
+              synthMode === 'app' ||
+              isExplicitPrivacyTakeoverActive(deps.arbiter) ||
+              !deps.hostBrowser?.isRunning()
+                ? undefined
+                : await deps.hostBrowser.cdpTargets().catch(() => []);
+            if (cleanedUp || synthAbort.signal.aborted) return;
+
             const browserStageSources =
-              synthMode === 'app' ? [] : await collectHydratedStageSources().catch(() => []);
+              synthMode === 'app'
+                ? []
+                : await collectHydratedStageSources(prefetchedHostBrowserTargets).catch(() => []);
             let recentSearches: CachedWebSearchRecord[] =
               synthMode === 'app'
                 ? []
@@ -1466,7 +1764,7 @@ export function createManagedLiveWebSocketController(
               }));
 
             if (synthMode === 'dashboard' && cardSources.length > 0 && clientWs.readyState === WebSocket.OPEN) {
-              sendSafeJson(clientWs, {
+              sendClientJson({
                 type: 'live.sources',
                 sessionId: synthesisSessionId,
                 sources: cardSources,
@@ -1482,10 +1780,14 @@ export function createManagedLiveWebSocketController(
               .join('\n\n')
               .slice(0, 2400);
 
-            const stageExtras =
+            const openWindows =
               synthMode === 'app'
                 ? null
-                : await buildStageExtras(activeCanvasApp, getActiveCanvasCards()).catch(() => null);
+                : await buildStageOpenWindows(
+                    activeCanvasApp,
+                    getActiveCanvasCards(),
+                    prefetchedHostBrowserTargets,
+                  ).catch(() => null);
             if (cleanedUp || synthAbort.signal.aborted) return;
 
             const synthReq: IntelligentUiSynthesisRequest = {
@@ -1499,7 +1801,7 @@ export function createManagedLiveWebSocketController(
                 ? { recentUserTranscript: latestUserSpeechTranscript }
                 : {}),
               stageSources,
-              ...(stageExtras?.openWindows ? { openWindows: stageExtras.openWindows } : {}),
+              ...(openWindows ? { openWindows } : {}),
               ...(typeof saveToOutputs === 'boolean' ? { saveToOutputs } : {}),
             };
 
@@ -1588,7 +1890,7 @@ export function createManagedLiveWebSocketController(
                   emitLiveActivity('idle');
                 }
 
-                sendSafeJson(clientWs, {
+                sendClientJson({
                   type: 'live.output',
                   sessionId: synthesisSessionId,
                   outputId,
@@ -1613,16 +1915,18 @@ export function createManagedLiveWebSocketController(
               }
             }
 
-            let lastFencedText = '';
+            const emittedUiChunks: string[] = [];
             let finalFencedText = '';
 
             if (synthMode === 'dashboard') {
+              const fenceExtractor = new StreamingHi0UiFenceExtractor();
+              const streamRedactor = new StreamingSecretRedactor();
               try {
                 const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
                   ...synthReq,
                   outputId,
                   signal: synthAbort.signal,
-                  onDelta: (_delta, accumulated) => {
+                  onDelta: (rawDelta) => {
                     if (
                       cleanedUp ||
                       synthAbort.signal.aborted ||
@@ -1630,32 +1934,34 @@ export function createManagedLiveWebSocketController(
                     ) {
                       return;
                     }
-                    const fenced = redactSecretText(
-                      wrapCanonicalHi0UiMarkdownFence(accumulated, false),
+                    const fencedDelta = fenceExtractor.push(rawDelta);
+                    if (!fencedDelta) return;
+                    const safeDelta = streamRedactor.push(fencedDelta);
+                    if (!safeDelta) return;
+                    emittedUiChunks.push(safeDelta);
+                    sendClientJson(
+                      {
+                        type: 'live.output',
+                        sessionId: synthesisSessionId,
+                        outputId,
+                        kind: 'hi0-ui',
+                        ...(cleanTitle ? { title: cleanTitle } : {}),
+                        status: 'streaming',
+                        delta: safeDelta,
+                        final: false,
+                        timestamp: Date.now(),
+                      },
+                      'droppable',
                     );
-                    if (!fenced || fenced === lastFencedText) return;
-                    const deltaChunk = fenced.startsWith(lastFencedText)
-                      ? fenced.slice(lastFencedText.length)
-                      : fenced;
-                    lastFencedText = fenced;
-                    streamedOutputState = { id: outputId, emittedText: fenced };
-                    sendSafeJson(clientWs, {
-                      type: 'live.output',
-                      sessionId: synthesisSessionId,
-                      outputId,
-                      kind: 'hi0-ui',
-                      ...(cleanTitle ? { title: cleanTitle } : {}),
-                      status: 'streaming',
-                      delta: deltaChunk,
-                      text: fenced,
-                      ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-                      final: false,
-                      timestamp: Date.now(),
-                    });
                   },
                 });
 
                 if (cleanedUp || synthAbort.signal.aborted) return;
+
+                const flushedDelta = streamRedactor.flush();
+                if (flushedDelta) {
+                  emittedUiChunks.push(flushedDelta);
+                }
 
                 const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
                 let parsedDoc = null;
@@ -1729,16 +2035,17 @@ export function createManagedLiveWebSocketController(
               emitLiveActivity('idle');
             }
 
-            sendSafeJson(clientWs, {
+            const lastEmittedUiText = emittedUiChunks.join('');
+            sendClientJson({
               type: 'live.output',
               sessionId: synthesisSessionId,
               outputId,
               kind: 'hi0-ui',
               ...(cleanTitle ? { title: cleanTitle } : {}),
               status: 'completed',
-              delta: finalFencedText.startsWith(lastFencedText)
-                ? finalFencedText.slice(lastFencedText.length)
-                : finalFencedText,
+              delta: finalFencedText.startsWith(lastEmittedUiText)
+                ? finalFencedText.slice(lastEmittedUiText.length)
+                : '',
               text: finalFencedText,
               ...(cardSources.length > 0 ? { sources: cardSources } : {}),
               final: true,
@@ -1812,13 +2119,30 @@ export function createManagedLiveWebSocketController(
           const suffixToStream = canAppendIncremental
             ? cleanMarkdown.slice(accumulated.length)
             : cleanMarkdown;
+
+          if (outputIntervalMs <= 0) {
+            streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+            sendClientJson({
+              type: 'live.output',
+              sessionId: activeSessionId,
+              outputId: output.id,
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              delta: suffixToStream.trim() ? suffixToStream : '',
+              text: cleanMarkdown,
+              final: true,
+              ...(savedPath ? { savedOutputPath: savedPath } : {}),
+              timestamp: Date.now(),
+            });
+            return savedPath ? { savedOutputPath: savedPath } : {};
+          }
+
           const chunks = splitProgressiveOutputDeltas(suffixToStream, 96, {
             preserveLeadingWhitespace: canAppendIncremental,
           });
 
           if (chunks.length === 0) {
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.output',
               sessionId: activeSessionId,
               outputId: output.id,
@@ -1832,9 +2156,9 @@ export function createManagedLiveWebSocketController(
             return savedPath ? { savedOutputPath: savedPath } : {};
           }
 
-          if (chunks.length === 1 || outputIntervalMs <= 0) {
+          if (chunks.length === 1) {
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.output',
               sessionId: activeSessionId,
               outputId: output.id,
@@ -1862,13 +2186,13 @@ export function createManagedLiveWebSocketController(
             if (isFinal) {
               clearOutputStreamTimer();
             }
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.output',
               sessionId: activeSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta,
-              text: accumulated,
+              ...(isFinal ? { text: accumulated } : {}),
               final: isFinal,
               ...(isFinal && savedPath ? { savedOutputPath: savedPath } : {}),
               timestamp: Date.now(),
@@ -1889,7 +2213,8 @@ export function createManagedLiveWebSocketController(
           if (!currentSession) {
             currentSession = deps.host.createSession({ title: 'Live Voice' });
             activeSessionId = currentSession.id;
-            sendSafeJson(clientWs, {
+            void bindBridgeToSession(clientBridge, activeSessionId);
+            sendClientJson({
               type: 'session.switched',
               sessionId: activeSessionId,
             });
@@ -1933,7 +2258,8 @@ export function createManagedLiveWebSocketController(
                 try {
                   const fresh = deps.host.createSession({ title: 'Live Voice' });
                   activeSessionId = fresh.id;
-                  sendSafeJson(clientWs, {
+                  void bindBridgeToSession(clientBridge, activeSessionId);
+                  sendClientJson({
                     type: 'session.switched',
                     sessionId: activeSessionId,
                   });
@@ -2024,10 +2350,13 @@ export function createManagedLiveWebSocketController(
 
     const flushPendingAssistantTranscripts = (): void => {
       if (rollingOutputByQuery.size === 0) return;
-      for (const [, pendingText] of Array.from(rollingOutputByQuery.entries())) {
-        const finalSpoken = sanitizeLiveTranscriptText(redactSecretText(pendingText), {
-          trim: true,
-        });
+      for (const [, state] of Array.from(rollingOutputByQuery.entries())) {
+        const flushedRedacted = state.redactor.flush();
+        const tailFromRedactor = flushedRedacted ? state.sanitizer.push(flushedRedacted) : '';
+        const flushedSanitized = state.sanitizer.flush();
+        if (tailFromRedactor) state.emittedChunks.push(tailFromRedactor);
+        if (flushedSanitized) state.emittedChunks.push(flushedSanitized);
+        const finalSpoken = state.emittedChunks.join('').trim();
         if (finalSpoken && finalSpoken !== lastPersistedAssistantTranscript) {
           lastPersistedAssistantTranscript = finalSpoken;
           try {
@@ -2052,7 +2381,7 @@ export function createManagedLiveWebSocketController(
       const resolved =
         normalizeExactHi0VoiceId(requestedVoice) ?? resolveHi0VoiceSelection(requestedVoice, prev);
       if (!resolved) return false;
-      sendSafeJson(clientWs, {
+      sendClientJson({
         type: 'live.voice.changed',
         sessionId: activeSessionId,
         voice: resolved,
@@ -2083,7 +2412,7 @@ export function createManagedLiveWebSocketController(
       if (targetSessionId && activeSessionId && targetSessionId !== activeSessionId) {
         return false;
       }
-      sendSafeJson(clientWs, {
+      sendClientJson({
         type: 'live.stage_control',
         sessionId: activeSessionId,
         ...payload,
@@ -2092,10 +2421,20 @@ export function createManagedLiveWebSocketController(
     };
     activeStageControllers.add(handleStageControlPush);
 
-    const teardownClient = async (): Promise<void> => {
+    const teardownClient = async (closeOptions?: {
+      code: number;
+      reason: string;
+    }): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
       flushPendingAssistantTranscripts();
+      activeBridges.delete(clientBridge);
+      if (
+        clientBridge.sessionId &&
+        activeBridgesBySessionId.get(clientBridge.sessionId) === clientBridge
+      ) {
+        activeBridgesBySessionId.delete(clientBridge.sessionId);
+      }
       activeClientCleanups.delete(teardownClient);
       activeVoiceSwitchers.delete(applyExternalVoiceSwitch);
       activeSessionNotifiers.delete(notifySessionSystemText);
@@ -2104,6 +2443,7 @@ export function createManagedLiveWebSocketController(
         clearInterval(stageVisionTimer);
         stageVisionTimer = null;
       }
+      resetStageVisionRunner?.();
       clearOutputStreamTimer();
       abortAllUiSyntheses();
       streamedOutputState = null;
@@ -2120,6 +2460,17 @@ export function createManagedLiveWebSocketController(
       rollingOutputByQuery.clear();
       rollingMicChunks.length = 0;
       rollingMicBytes = 0;
+      if (
+        closeOptions &&
+        (clientWs.readyState === WebSocket.OPEN ||
+          clientWs.readyState === WebSocket.CONNECTING)
+      ) {
+        try {
+          clientWs.close(closeOptions.code, closeOptions.reason);
+        } catch {
+          // Ignore close error
+        }
+      }
       await transport.detach().catch(() => undefined);
       if (
         clientWs.readyState === WebSocket.OPEN ||
@@ -2132,8 +2483,21 @@ export function createManagedLiveWebSocketController(
         }
       }
     };
+    const clientBridge: ClientBridge = {
+      ws: clientWs,
+      sessionId: '',
+      missedPongs: 0,
+      teardown: teardownClient,
+    };
+    triggerTeardown = () => {
+      void teardownClient();
+    };
+    activeBridges.add(clientBridge);
     activeClientCleanups.add(teardownClient);
 
+    clientWs.on('pong', () => {
+      clientBridge.missedPongs = 0;
+    });
     clientWs.on('close', () => {
       void teardownClient();
     });
@@ -2152,7 +2516,7 @@ export function createManagedLiveWebSocketController(
               `[hi0-live] ready session=${activeSessionId} transport=${transport.transportKind} model=${transport.modelId} mode=${transport.protocolMode} voice=${transport.currentVoiceName ?? voiceName} readyMs=${Date.now() - connectedAtMs} preReadyMicBytes=${preReadyMicBytes} firstMicMs=${firstMicFrameMs} firstVoiceMs=${firstNonZeroMicMs}`,
             );
           }
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.ready',
             sessionId: activeSessionId,
             transportId: ev.transportId,
@@ -2182,11 +2546,7 @@ export function createManagedLiveWebSocketController(
                 `[hi0-live] first_audio_out session=${activeSessionId} bytes=${bytes.byteLength} rate=${ev.frame.sampleRateHz} binary=true`,
               );
             }
-            try {
-              clientWs.send(bytes, { binary: true });
-            } catch {
-              // Ignore close race
-            }
+            sendClientBinary(bytes, 'droppable');
           } else {
             const b64 =
               typeof ev.frame.pcm16 === 'string'
@@ -2202,13 +2562,16 @@ export function createManagedLiveWebSocketController(
                 `[hi0-live] first_audio_out session=${activeSessionId} b64Len=${b64.length} rate=${ev.frame.sampleRateHz} binary=false`,
               );
             }
-            sendSafeJson(clientWs, {
-              type: 'audio.output',
-              sessionId: activeSessionId,
-              data: b64,
-              sampleRateHz: ev.frame.sampleRateHz,
-              timestamp: ev.frame.timestamp,
-            });
+            sendClientJson(
+              {
+                type: 'audio.output',
+                sessionId: activeSessionId,
+                data: b64,
+                sampleRateHz: ev.frame.sampleRateHz,
+                timestamp: ev.frame.timestamp,
+              },
+              'droppable',
+            );
           }
           return;
         }
@@ -2252,7 +2615,7 @@ export function createManagedLiveWebSocketController(
                     result: sysRes,
                   });
                   if (instantMatch.patch.subtitles) {
-                    sendSafeJson(clientWs, {
+                    sendClientJson({
                       type: 'live.subtitles.style',
                       sessionId: activeSessionId,
                       patch: instantMatch.patch.subtitles,
@@ -2265,7 +2628,7 @@ export function createManagedLiveWebSocketController(
                       ? sysRes.voice.trim()
                       : instantMatch.patch.voice;
                   if (nextVoice) {
-                    sendSafeJson(clientWs, {
+                    sendClientJson({
                       type: 'live.voice.changed',
                       sessionId: activeSessionId,
                       voice: nextVoice,
@@ -2303,7 +2666,7 @@ export function createManagedLiveWebSocketController(
           if (!trimmedTranscript && !ev.final) {
             return;
           }
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'transcript.input',
             sessionId: activeSessionId,
             text: cleanTranscript,
@@ -2314,12 +2677,43 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.transcript.output': {
           const qid = ev.queryId ?? 'default';
-          const cleanDelta = sanitizeLiveTranscriptText(redactSecretText(ev.delta));
-          const prev = rollingOutputByQuery.get(qid) ?? '';
-          const nextText = prev + cleanDelta;
-          const cleanFull = sanitizeLiveTranscriptText(nextText, { trim: true });
+          let state = rollingOutputByQuery.get(qid);
+          if (!state) {
+            state = {
+              redactor: new StreamingSecretRedactor(),
+              sanitizer: new StreamingLiveTranscriptSanitizer(),
+              emittedChunks: [],
+              accumulatedText: '',
+            };
+            rollingOutputByQuery.set(qid, state);
+          }
+
+          let cleanDelta = '';
+          const redactedChunk = state.redactor.push(ev.delta);
+          if (redactedChunk) {
+            cleanDelta += state.sanitizer.push(redactedChunk);
+          }
+          if (ev.final) {
+            const flushedRedacted = state.redactor.flush();
+            if (flushedRedacted) {
+              cleanDelta += state.sanitizer.push(flushedRedacted);
+            }
+            const flushedSanitized = state.sanitizer.flush();
+            if (flushedSanitized) {
+              cleanDelta += flushedSanitized;
+            }
+          }
+
+          if (cleanDelta) {
+            state.emittedChunks.push(cleanDelta);
+            if (!clientSupportsDeltaTranscript) {
+              state.accumulatedText += cleanDelta;
+            }
+          }
+
           if (ev.final) {
             rollingOutputByQuery.delete(qid);
+            const cleanFull = state.emittedChunks.join('').trim();
             if (cleanFull && cleanFull !== lastPersistedAssistantTranscript) {
               lastPersistedAssistantTranscript = cleanFull;
               try {
@@ -2331,21 +2725,45 @@ export function createManagedLiveWebSocketController(
                 // Non-fatal
               }
             }
-          } else {
-            rollingOutputByQuery.set(qid, nextText);
-          }
-          if (!cleanDelta && !cleanFull && !ev.final) {
+            sendClientJson({
+              type: 'transcript.output',
+              sessionId: activeSessionId,
+              queryId: qid,
+              delta: cleanDelta,
+              text: cleanFull,
+              final: true,
+              timestamp: ev.timestamp,
+            });
             return;
           }
-          sendSafeJson(clientWs, {
-            type: 'transcript.output',
-            sessionId: activeSessionId,
-            queryId: qid,
-            delta: cleanDelta,
-            text: cleanFull,
-            final: ev.final,
-            timestamp: ev.timestamp,
-          });
+
+          if (!cleanDelta) {
+            return;
+          }
+
+          if (clientSupportsDeltaTranscript) {
+            sendClientJson(
+              {
+                type: 'transcript.output',
+                sessionId: activeSessionId,
+                queryId: qid,
+                delta: cleanDelta,
+                final: false,
+                timestamp: ev.timestamp,
+              },
+              'droppable',
+            );
+          } else {
+            sendClientJson({
+              type: 'transcript.output',
+              sessionId: activeSessionId,
+              queryId: qid,
+              delta: cleanDelta,
+              text: state.accumulatedText.trim(),
+              final: false,
+              timestamp: ev.timestamp,
+            });
+          }
           return;
         }
         case 'audio.barge_in': {
@@ -2353,7 +2771,7 @@ export function createManagedLiveWebSocketController(
           console.log(
             `[hi0-live] barge_in session=${activeSessionId} transport=${transport.transportKind} model=${transport.modelId}`,
           );
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'audio.barge_in',
             sessionId: activeSessionId,
             timestamp: ev.timestamp,
@@ -2361,7 +2779,7 @@ export function createManagedLiveWebSocketController(
           return;
         }
         case 'audio.error': {
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.error',
             code: 'upstream_error',
             error: redactSecretText(ev.error),
@@ -2370,7 +2788,7 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.closed': {
           if (!cleanedUp) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.closed',
               sessionId: activeSessionId,
               reason: redactSecretText(ev.reason ?? 'closed'),
@@ -2393,7 +2811,7 @@ export function createManagedLiveWebSocketController(
           summary,
           timestamp: ev.timestamp,
         });
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.milestone',
           sessionId: activeSessionId,
           kind: 'turn.completed',
@@ -2409,7 +2827,7 @@ export function createManagedLiveWebSocketController(
           summary,
           timestamp: ev.timestamp,
         });
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.milestone',
           sessionId: activeSessionId,
           kind: 'question.asked',
@@ -2424,7 +2842,7 @@ export function createManagedLiveWebSocketController(
           summary,
           timestamp: ev.timestamp,
         });
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.milestone',
           sessionId: activeSessionId,
           kind: 'turn.failed',
@@ -2445,14 +2863,23 @@ export function createManagedLiveWebSocketController(
       voice: string;
     }> | null = null;
 
+    const stageVisionLeaseTimeoutMs = Math.max(
+      25,
+      Math.floor(
+        deps.stageVisionLeaseTimeoutMs ??
+          Math.max(
+            STAGE_VISION_MIN_LEASE_WATCHDOG_MS,
+            stageVisionCdpTimeoutMs + stageVisionShadowTimeoutMs + stageVisionSnapshotTimeoutMs + 500,
+          ),
+      ),
+    );
+
     // Stream 1 FPS desktop stage frames directly from host ShadowCompositor / HostBrowser (< 44 KiB JPEG)
-    const pushLiveStageVisionFrame = async (force = false): Promise<boolean> => {
-      if (cleanedUp || !transport.connected) return false;
-      if (!force && stageVisionInFlight) return false;
-      if (!force) {
-        stageVisionInFlight = true;
-      }
-      try {
+    const stageVisionRunner = createStageVisionLeaseRunner({
+      leaseTimeoutMs: stageVisionLeaseTimeoutMs,
+      canRun: () =>
+        !cleanedUp && transport.connected && !isExplicitPrivacyTakeoverActive(deps.arbiter),
+      execute: async (force) => {
         const frame = await captureCompactStageJpeg(activeSessionId);
         if (
           frame &&
@@ -2463,15 +2890,13 @@ export function createManagedLiveWebSocketController(
           return transport.sendVideoFrame(frame, force ? { force: true } : undefined);
         }
         return false;
-      } catch {
-        return false;
-      } finally {
-        if (!force) {
-          stageVisionInFlight = false;
-        }
-      }
-    };
+      },
+    });
+
+    const pushLiveStageVisionFrame = (force = false): Promise<boolean> =>
+      stageVisionRunner.run(force);
     pushImmediateStageFrameHook = () => pushLiveStageVisionFrame(true);
+    resetStageVisionRunner = () => stageVisionRunner.reset();
 
     const startStageVisionLoop = (): void => {
       if (stageVisionTimer) {
@@ -2501,7 +2926,7 @@ export function createManagedLiveWebSocketController(
         );
       } catch (err) {
         if (!cleanedUp) {
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.error',
             code: 'attach_failed',
             error: redactSecretText(err instanceof Error ? err.message : String(err)),
@@ -2520,6 +2945,7 @@ export function createManagedLiveWebSocketController(
 
     clientWs.on('message', (data, isBinary) => {
       if (cleanedUp) return;
+      clientBridge.missedPongs = 0;
 
       if (isBinary) {
         if (webrtcActiveMode) return;
@@ -2610,7 +3036,7 @@ export function createManagedLiveWebSocketController(
             if (cleanedUp || !webrtcActiveMode) return;
             const exchanged = await transport.exchangeWebRtcOffer(offerSdp, targetInteractionId);
             if (cleanedUp || !webrtcActiveMode) return;
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'webrtc.answer',
               sessionId: activeSessionId,
               interactionId: exchanged.interactionId,
@@ -2622,7 +3048,7 @@ export function createManagedLiveWebSocketController(
             if (cleanedUp || !webrtcActiveMode) return;
             const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
             console.log(`[hi0-live] webrtc_signaling_error session=${activeSessionId} err=${safeErr}`);
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'webrtc.error',
               sessionId: activeSessionId,
               error: safeErr,
@@ -2637,7 +3063,7 @@ export function createManagedLiveWebSocketController(
             if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || !webrtcActiveMode) {
               return false;
             }
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'webrtc.dc_send',
               sessionId: activeSessionId,
               payload,
@@ -2704,7 +3130,7 @@ export function createManagedLiveWebSocketController(
               // Non-fatal
             }
           }
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'transcript.input',
             sessionId: activeSessionId,
             text: cleanText,
@@ -2750,6 +3176,10 @@ export function createManagedLiveWebSocketController(
           channels: 1,
           timestamp: Date.now(),
         });
+      } else if (msgType === 'live.capabilities') {
+        if (typeof parsed.deltaTranscript === 'boolean') {
+          clientSupportsDeltaTranscript = parsed.deltaTranscript;
+        }
       } else if (msgType === 'audio.interrupt') {
         transport.interruptOutput();
       } else if (msgType === 'voice.switch' && typeof parsed.voice === 'string') {
@@ -2771,7 +3201,8 @@ export function createManagedLiveWebSocketController(
             abortAllUiSyntheses();
           }
           activeSessionId = candidateId;
-          sendSafeJson(clientWs, {
+          void bindBridgeToSession(clientBridge, activeSessionId);
+          sendClientJson({
             type: 'session.switched',
             sessionId: activeSessionId,
           });
@@ -2892,7 +3323,7 @@ export function createManagedLiveWebSocketController(
           `[hi0-live] client_audio session=${activeSessionId} stage=${stage} ctx=${ctxState} rate=${sampleRate} t=${t} enq=${enq} sched=${sched} gain=${gain} spkRms=${spkRms} micRms=${micRms} amb=${amb} bargeIn=${bargeIn}${extra}`,
         );
       } else if (msgType === 'ping') {
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'pong',
           timestamp: Date.now(),
         });
@@ -2915,6 +3346,11 @@ export function createManagedLiveWebSocketController(
           }
         })();
       }
+    }
+
+    await bindBridgeToSession(clientBridge, activeSessionId);
+    if (cleanedUp) {
+      return;
     }
 
     if (webrtcActiveMode) {
@@ -3022,9 +3458,15 @@ export function createManagedLiveWebSocketController(
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       const cleanups = Array.from(activeClientCleanups);
       activeClientCleanups.clear();
       await Promise.allSettled(cleanups.map((fn) => fn()));
+      activeBridges.clear();
+      activeBridgesBySessionId.clear();
       await new Promise<void>((resolveClose) => {
         wss.close(() => resolveClose());
       });

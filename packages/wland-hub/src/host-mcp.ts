@@ -299,10 +299,6 @@ export function inspectTomlMcpServer(
   };
 }
 
-export function hasTomlMcpServer(content: string, serverNames: readonly string[]): boolean {
-  return inspectTomlMcpServer(content, serverNames).present;
-}
-
 export function upsertTomlHttpMcpServer(
   content: string,
   serverName: string,
