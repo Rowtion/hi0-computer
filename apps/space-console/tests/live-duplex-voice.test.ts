@@ -2116,3 +2116,61 @@ test('useLiveDuplexVoice recovery helpers: mic disconnect/devicechange, AudioCon
   rtcClient.close();
 });
 
+test('useLiveDuplexVoice accumulates delta-only transcript.output frames in turnTranscript and assistantCaption and negotiates transcriptDelta=1', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    accumulateAssistantTranscriptOutput,
+    buildManagedLiveWebSocketUrl,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  setMcpViewerTokenForTest(null);
+  assert.equal(
+    buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+      sessionId: 'msess_42',
+      transcriptDelta: true,
+    }),
+    'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42&binary=1&transcriptDelta=1',
+  );
+
+  let state = { queryId: '', rawText: '', turnFinal: false };
+
+  const step1 = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_1',
+    delta: 'Hello',
+    final: false,
+  });
+  state = step1.nextState;
+  assert.equal(step1.turnAssistantText, 'Hello');
+  assert.equal(step1.captionText, 'Hello');
+  assert.equal(step1.isFinal, false);
+
+  const step2 = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_1',
+    delta: ' from delta captions',
+    final: false,
+  });
+  state = step2.nextState;
+  assert.equal(step2.turnAssistantText, 'Hello from delta captions');
+  assert.equal(step2.captionText, 'Hello from delta captions');
+  assert.equal(step2.isFinal, false);
+
+  const step3 = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_1',
+    delta: '!',
+    text: 'Hello from delta captions!',
+    final: true,
+  });
+  state = step3.nextState;
+  assert.equal(step3.turnAssistantText, 'Hello from delta captions!');
+  assert.equal(step3.captionText, 'Hello from delta captions!');
+  assert.equal(step3.isFinal, true);
+
+  // Next turn starts fresh cleanly
+  const nextTurn = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_2',
+    delta: 'Second turn',
+    final: false,
+  });
+  assert.equal(nextTurn.turnAssistantText, 'Second turn');
+  assert.equal(nextTurn.captionText, 'Second turn');
+});
