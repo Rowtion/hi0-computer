@@ -2081,24 +2081,76 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
   const src = input.slice(firstBrace);
 
   const stack: JsonContainerFrame[] = [];
-  let out = '';
+  const chunks: string[] = [];
+  let outLen = 0;
+  let sliceStart = -1;
   let inString = false;
   let escaped = false;
   let primitiveStartOutLen = -1;
+  let primitiveStartSrcIdx = -1;
   let i = 0;
 
-  const closeStackFrom = (prefix: string, depthLimit = stack.length): string => {
-    let res = prefix;
-    for (let k = depthLimit - 1; k >= 0; k -= 1) {
-      res += stack[k].kind === 'object' ? '}' : ']';
+  const flushSlice = (endIdx: number): void => {
+    if (sliceStart !== -1) {
+      if (endIdx > sliceStart) {
+        chunks.push(src.slice(sliceStart, endIdx));
+        outLen += endIdx - sliceStart;
+      }
+      sliceStart = -1;
     }
-    return res;
   };
 
-  const finishPrimitiveIfOpen = (): boolean => {
+  const emitCharAt = (idx: number): void => {
+    if (sliceStart === -1) {
+      sliceStart = idx;
+    }
+  };
+
+  const emitLiteral = (endIdx: number, lit: string): void => {
+    flushSlice(endIdx);
+    chunks.push(lit);
+    outLen += lit.length;
+  };
+
+  const currentOutLen = (idx: number): number =>
+    sliceStart === -1 ? outLen : outLen + (idx - sliceStart);
+
+  const truncateTo = (idx: number, targetLen: number): void => {
+    flushSlice(idx);
+    if (targetLen >= outLen) return;
+    while (chunks.length > 0 && outLen > targetLen) {
+      const last = chunks[chunks.length - 1]!;
+      const excess = outLen - targetLen;
+      if (last.length <= excess) {
+        chunks.pop();
+        outLen -= last.length;
+      } else {
+        chunks[chunks.length - 1] = last.slice(0, last.length - excess);
+        outLen = targetLen;
+      }
+    }
+  };
+
+  const appendClosers = (depthLimit = stack.length): void => {
+    for (let k = depthLimit - 1; k >= 0; k -= 1) {
+      chunks.push(stack[k]!.kind === 'object' ? '}' : ']');
+    }
+  };
+
+  const closeStackFrom = (prefix: string, depthLimit = stack.length): string => {
+    if (depthLimit <= 0) return prefix;
+    const closers: string[] = [prefix];
+    for (let k = depthLimit - 1; k >= 0; k -= 1) {
+      closers.push(stack[k]!.kind === 'object' ? '}' : ']');
+    }
+    return closers.join('');
+  };
+
+  const finishPrimitiveIfOpen = (endIdx: number): boolean => {
     if (primitiveStartOutLen === -1) return true;
-    const tok = out.slice(primitiveStartOutLen);
+    const tok = src.slice(primitiveStartSrcIdx, endIdx);
     primitiveStartOutLen = -1;
+    primitiveStartSrcIdx = -1;
     if (tok === 'true' || tok === 'false' || tok === 'null') {
       return true;
     }
@@ -2109,24 +2161,24 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
   };
 
   while (i < src.length) {
-    const ch = src[i];
+    const code = src.charCodeAt(i);
 
     if (inString) {
       if (escaped) {
         escaped = false;
-        out += ch;
+        emitCharAt(i);
         i += 1;
         continue;
       }
-      if (ch === '\\') {
+      if (code === 0x5c /* \\ */) {
         escaped = true;
-        out += ch;
+        emitCharAt(i);
         i += 1;
         continue;
       }
-      if (ch === '"') {
+      if (code === 0x22 /* " */) {
         inString = false;
-        out += '"';
+        emitCharAt(i);
         const top = stack[stack.length - 1];
         if (top) {
           if (top.kind === 'object' && top.phase === 'in_key') {
@@ -2138,96 +2190,105 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
         i += 1;
         continue;
       }
-      const code = ch.charCodeAt(0);
       if (code < 0x20) {
-        if (ch === '\n') out += '\\n';
-        else if (ch === '\r') out += '\\r';
-        else if (ch === '\t') out += '\\t';
-        else out += `\\u${code.toString(16).padStart(4, '0')}`;
+        if (code === 0x0a /* \n */) emitLiteral(i, '\\n');
+        else if (code === 0x0d /* \r */) emitLiteral(i, '\\r');
+        else if (code === 0x09 /* \t */) emitLiteral(i, '\\t');
+        else emitLiteral(i, `\\u${code.toString(16).padStart(4, '0')}`);
       } else {
-        out += ch;
+        emitCharAt(i);
       }
       i += 1;
       continue;
     }
 
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+    if (code === 0x20 /* ' ' */ || code === 0x09 /* \t */ || code === 0x0a /* \n */ || code === 0x0d /* \r */) {
       if (primitiveStartOutLen !== -1) {
-        if (!finishPrimitiveIfOpen()) break;
+        if (!finishPrimitiveIfOpen(i)) break;
         const top = stack[stack.length - 1];
         if (top) top.phase = 'after_value';
       }
+      flushSlice(i);
       i += 1;
       continue;
     }
 
-    if (primitiveStartOutLen !== -1 && (ch === ',' || ch === '}' || ch === ']')) {
-      if (!finishPrimitiveIfOpen()) break;
+    if (
+      primitiveStartOutLen !== -1 &&
+      (code === 0x2c /* , */ || code === 0x7d /* } */ || code === 0x5d /* ] */)
+    ) {
+      if (!finishPrimitiveIfOpen(i)) break;
       const top = stack[stack.length - 1];
       if (top) top.phase = 'after_value';
     }
 
-    if (ch === '{') {
+    if (code === 0x7b /* { */) {
       const parent = stack[stack.length - 1];
       if (parent && parent.kind === 'array' && parent.phase === 'expect_value_or_end') {
-        parent.beforeEntryLen = out.length;
+        parent.beforeEntryLen = currentOutLen(i);
       }
-      out += '{';
+      emitCharAt(i);
       stack.push({
         kind: 'object',
         phase: 'expect_key_or_end',
-        beforeEntryLen: out.length,
+        beforeEntryLen: currentOutLen(i + 1),
       });
       i += 1;
       continue;
     }
 
-    if (ch === '[') {
+    if (code === 0x5b /* [ */) {
       const parent = stack[stack.length - 1];
       if (parent && parent.kind === 'array' && parent.phase === 'expect_value_or_end') {
-        parent.beforeEntryLen = out.length;
+        parent.beforeEntryLen = currentOutLen(i);
       }
-      out += '[';
+      emitCharAt(i);
       stack.push({
         kind: 'array',
         phase: 'expect_value_or_end',
-        beforeEntryLen: out.length,
+        beforeEntryLen: currentOutLen(i + 1),
       });
       i += 1;
       continue;
     }
 
-    if (ch === '}') {
+    if (code === 0x7d /* } */) {
       const top = stack[stack.length - 1];
       if (!top || top.kind !== 'object') break;
       if (top.phase === 'after_comma') {
-        out = out.slice(0, top.beforeEntryLen);
+        truncateTo(i, top.beforeEntryLen);
       }
-      out += '}';
+      emitCharAt(i);
       stack.pop();
       const parent = stack[stack.length - 1];
       if (parent) parent.phase = 'after_value';
       i += 1;
-      if (stack.length === 0) return out;
+      if (stack.length === 0) {
+        flushSlice(i);
+        return chunks.join('');
+      }
       continue;
     }
 
-    if (ch === ']') {
+    if (code === 0x5d /* ] */) {
       const top = stack[stack.length - 1];
       if (!top || top.kind !== 'array') break;
       if (top.phase === 'after_comma') {
-        out = out.slice(0, top.beforeEntryLen);
+        truncateTo(i, top.beforeEntryLen);
       }
-      out += ']';
+      emitCharAt(i);
       stack.pop();
       const parent = stack[stack.length - 1];
       if (parent) parent.phase = 'after_value';
       i += 1;
-      if (stack.length === 0) return out;
+      if (stack.length === 0) {
+        flushSlice(i);
+        return chunks.join('');
+      }
       continue;
     }
 
-    if (ch === '"') {
+    if (code === 0x22 /* " */) {
       const top = stack[stack.length - 1];
       if (!top) break;
       if (
@@ -2235,7 +2296,7 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
         (top.phase === 'expect_key_or_end' || top.phase === 'after_comma')
       ) {
         if (top.phase === 'expect_key_or_end') {
-          top.beforeEntryLen = out.length;
+          top.beforeEntryLen = currentOutLen(i);
         }
         top.phase = 'in_key';
       } else if (
@@ -2246,32 +2307,32 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
             top.phase === 'after_comma'))
       ) {
         if (top.kind === 'array' && top.phase === 'expect_value_or_end') {
-          top.beforeEntryLen = out.length;
+          top.beforeEntryLen = currentOutLen(i);
         }
         top.phase = 'expect_value';
       } else {
         break;
       }
       inString = true;
-      out += '"';
+      emitCharAt(i);
       i += 1;
       continue;
     }
 
-    if (ch === ':') {
+    if (code === 0x3a /* : */) {
       const top = stack[stack.length - 1];
       if (!top || top.kind !== 'object' || top.phase !== 'expect_colon') break;
-      out += ':';
+      emitCharAt(i);
       top.phase = 'expect_value';
       i += 1;
       continue;
     }
 
-    if (ch === ',') {
+    if (code === 0x2c /* , */) {
       const top = stack[stack.length - 1];
       if (!top || top.phase !== 'after_value') break;
-      top.beforeEntryLen = out.length;
-      out += ',';
+      top.beforeEntryLen = currentOutLen(i);
+      emitCharAt(i);
       top.phase = 'after_comma';
       i += 1;
       continue;
@@ -2292,26 +2353,31 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
         break;
       }
       if (top.kind === 'array' && top.phase === 'expect_value_or_end') {
-        top.beforeEntryLen = out.length;
+        top.beforeEntryLen = currentOutLen(i);
       }
       top.phase = 'expect_value';
-      primitiveStartOutLen = out.length;
+      primitiveStartOutLen = currentOutLen(i);
+      primitiveStartSrcIdx = i;
     }
-    out += ch;
+    emitCharAt(i);
     i += 1;
   }
 
   if (stack.length === 0) {
-    return out || null;
+    flushSlice(i);
+    return chunks.join('') || null;
   }
 
-  const top = stack[stack.length - 1];
+  const top = stack[stack.length - 1]!;
 
   if (inString) {
     if (top.kind === 'object' && top.phase === 'in_key') {
-      return closeStackFrom(out.slice(0, top.beforeEntryLen));
+      truncateTo(i, top.beforeEntryLen);
+      appendClosers();
+      return chunks.join('');
     }
-    let cleanOut = out;
+    flushSlice(i);
+    let cleanOut = chunks.join('');
     const trailingUnicode = /\\u[0-9a-fA-F]{0,3}$/.exec(cleanOut);
     if (trailingUnicode) {
       let bs = 0;
@@ -2328,25 +2394,38 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
   }
 
   if (primitiveStartOutLen !== -1) {
-    const tok = out.slice(primitiveStartOutLen);
-    const prefixBeforeVal = out.slice(0, primitiveStartOutLen);
+    const tok = src.slice(primitiveStartSrcIdx, i);
 
     if ('true'.startsWith(tok)) {
-      return closeStackFrom(`${prefixBeforeVal}true`);
+      truncateTo(i, primitiveStartOutLen);
+      chunks.push('true');
+      appendClosers();
+      return chunks.join('');
     }
     if ('false'.startsWith(tok)) {
-      return closeStackFrom(`${prefixBeforeVal}false`);
+      truncateTo(i, primitiveStartOutLen);
+      chunks.push('false');
+      appendClosers();
+      return chunks.join('');
     }
     if ('null'.startsWith(tok)) {
-      return closeStackFrom(`${prefixBeforeVal}null`);
+      truncateTo(i, primitiveStartOutLen);
+      chunks.push('null');
+      appendClosers();
+      return chunks.join('');
     }
 
     const numTok = tok.replace(/[eE][+-]?$/, '').replace(/\.$/, '');
     if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(numTok)) {
-      return closeStackFrom(`${prefixBeforeVal}${numTok}`);
+      truncateTo(i, primitiveStartOutLen);
+      chunks.push(numTok);
+      appendClosers();
+      return chunks.join('');
     }
 
-    return closeStackFrom(out.slice(0, top.beforeEntryLen));
+    truncateTo(i, top.beforeEntryLen);
+    appendClosers();
+    return chunks.join('');
   }
 
   if (
@@ -2355,10 +2434,31 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
     top.phase === 'expect_value' ||
     top.phase === 'after_comma'
   ) {
-    return closeStackFrom(out.slice(0, top.beforeEntryLen));
+    truncateTo(i, top.beforeEntryLen);
+    appendClosers();
+    return chunks.join('');
   }
 
-  return closeStackFrom(out);
+  flushSlice(i);
+  appendClosers();
+  return chunks.join('');
+}
+
+const STREAMING_COMPILE_CACHE_LIMIT = 24;
+const streamingCompileCache = new Map<string, Hi0UiCompileResult>();
+
+function cacheStreamingCompileResult(
+  key: string,
+  result: Hi0UiCompileResult,
+): Hi0UiCompileResult {
+  if (streamingCompileCache.size >= STREAMING_COMPILE_CACHE_LIMIT) {
+    const oldestKey = streamingCompileCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      streamingCompileCache.delete(oldestKey);
+    }
+  }
+  streamingCompileCache.set(key, result);
+  return result;
 }
 
 export function compileStreamingHi0Ui(
@@ -2374,36 +2474,48 @@ export function compileStreamingHi0Ui(
     };
   }
 
-  try {
-    const parsed = JSON.parse(clean) as unknown;
-    const doc = normalizeHi0UiDocument(parsed, {
-      allowEmptyStreamingShell: options.fenceClosed === false,
-    });
-    if (doc) {
-      return {
-        ok: true,
-        document: doc,
+  const fenceTag = options.fenceClosed === true ? '1' : options.fenceClosed === false ? '0' : 'u';
+  const cacheKey = `${fenceTag}:${clean}`;
+  const cached = streamingCompileCache.get(cacheKey);
+  if (cached !== undefined) {
+    // Refresh LRU order for hot streaming payloads
+    streamingCompileCache.delete(cacheKey);
+    streamingCompileCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  if (options.fenceClosed !== false || clean.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(clean) as unknown;
+      const doc = normalizeHi0UiDocument(parsed, {
+        allowEmptyStreamingShell: options.fenceClosed === false,
+      });
+      if (doc) {
+        return cacheStreamingCompileResult(cacheKey, {
+          ok: true,
+          document: doc,
+          streaming: options.fenceClosed === false,
+        });
+      }
+      return cacheStreamingCompileResult(cacheKey, {
+        ok: false,
+        document: null,
         streaming: options.fenceClosed === false,
-      };
+        error: 'Valid JSON did not match Hi0UiDocument schema',
+      });
+    } catch {
+      // Fall through to streaming auto-closer
     }
-    return {
-      ok: false,
-      document: null,
-      streaming: options.fenceClosed === false,
-      error: 'Valid JSON did not match Hi0UiDocument schema',
-    };
-  } catch {
-    // Fall through to streaming auto-closer
   }
 
   const repaired = repairPartialHi0UiJson(clean);
   if (!repaired) {
-    return {
+    return cacheStreamingCompileResult(cacheKey, {
       ok: false,
       document: null,
       streaming: options.fenceClosed !== true,
       error: 'Unable to locate JSON object start',
-    };
+    });
   }
 
   try {
@@ -2412,25 +2524,25 @@ export function compileStreamingHi0Ui(
       allowEmptyStreamingShell: options.fenceClosed !== true,
     });
     if (doc) {
-      return {
+      return cacheStreamingCompileResult(cacheKey, {
         ok: true,
         document: doc,
         streaming: true,
-      };
+      });
     }
-    return {
+    return cacheStreamingCompileResult(cacheKey, {
       ok: false,
       document: null,
       streaming: options.fenceClosed !== true,
       error: 'Partial JSON shell awaiting initial UI fields',
-    };
+    });
   } catch (err) {
-    return {
+    return cacheStreamingCompileResult(cacheKey, {
       ok: false,
       document: null,
       streaming: options.fenceClosed !== true,
       error: err instanceof Error ? err.message : 'Partial JSON repair failed',
-    };
+    });
   }
 }
 
