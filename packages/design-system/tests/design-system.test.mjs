@@ -94,6 +94,12 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     'container/configs/foot-dark.ini',
     'container/configs/foot-light.ini',
   ]);
+  const tokens = JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+  assert.equal(tokens.control?.targetMin, '24px');
+  assert.match(
+    compiled['apps/space-console/src/styles/generated-tokens.css'],
+    /--hi0-target-min:\s*24px;/,
+  );
 
   const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-design-gate-'));
   try {

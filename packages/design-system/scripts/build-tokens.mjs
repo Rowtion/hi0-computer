@@ -242,6 +242,7 @@ function buildConsoleTokensCss() {
   --radius-xl: ${radius.xl};
   --radius-pill: ${radius.pill};
 
+  --hi0-target-min: ${control.targetMin};
   --hi0-control-h-sm: ${control.height.sm};
   --hi0-control-h-md: ${control.height.md};
   --hi0-control-h-lg: ${control.height.lg};

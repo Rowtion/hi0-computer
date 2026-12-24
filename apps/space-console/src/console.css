@@ -1215,14 +1215,23 @@
 
 .hi0-launcher__spotlight-clear {
   flex: none;
-  width: 22px;
-  height: 22px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
+  padding: 0;
+  border: 0;
   border-radius: 50%;
   display: grid;
   place-items: center;
   background: rgb(255 255 255 / 0.14);
   color: inherit;
   cursor: pointer;
+}
+
+.hi0-launcher__spotlight-clear:focus-visible {
+  outline: 2px solid var(--hi0-accent);
+  outline-offset: 2px;
 }
 
 :root[data-theme='light'] .hi0-launcher__spotlight-clear {
@@ -1235,8 +1244,10 @@
   top: 4px;
   right: 6px;
   z-index: 3;
-  width: 22px;
-  height: 22px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
   padding: 0;
   border: 0;
   border-radius: 50%;
