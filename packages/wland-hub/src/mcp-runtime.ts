@@ -688,6 +688,9 @@ export function createMcpRuntime(options: {
     if (!hostBrowser?.shouldRouteDefaultCdp()) return false;
     if (hostBrowser.isRunning()) {
       if (targetId && vm?.cdpTargets) {
+        if (hostBrowser.hasTrackedTarget?.(targetId)) {
+          return true;
+        }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
           const vmTargets = await vm.cdpTargets().catch(() => []);

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
+import { HostBrowserManager } from '../src/host-browser-manager.js';
+import {
+  createHostBrowserRouteController,
+  type HostBrowserLike,
+  type HostBrowserRuntimeBridge,
+} from '../src/host-browser-routes.js';
 import { InputArbiter } from '../src/index.js';
 import {
   createMcpRuntime,
@@ -749,4 +755,209 @@ test('SCROLL_REF_INTO_VIEW_EXPRESSION shares identical accessible name resolutio
   const badRes = await runScroll('s1', 'n1', 'button', 'Delete Forever');
   assert.equal(badRes.mismatch, true);
   assert.equal(badRes.actualName, 'Save Draft');
+});
+
+test('resolveUseHostBrowserForCdp short-circuits tracked host targets and falls back for untracked, VM, and destroyed targets', async () => {
+  const arbiter = new InputArbiter();
+  const trackedHostTargets = new Set<string>(['host-tracked-1']);
+  let liveHostTargets: Array<{ targetId: string; type: string; title: string; url: string; attached: boolean }> = [
+    { targetId: 'host-tracked-1', type: 'page', title: 'Tracked', url: 'https://example.com', attached: true },
+    { targetId: 'host-new-popup', type: 'page', title: 'Popup', url: 'https://example.com/popup', attached: false },
+  ];
+  const vmTargetsList = [
+    { targetId: 'vm-target-1', type: 'page', title: 'VM App', url: 'http://127.0.0.1:8080', attached: true },
+  ];
+
+  let hostCdpTargetsCalls = 0;
+  let vmCdpTargetsCalls = 0;
+  const hostCommandTargets: string[] = [];
+  const hostBatchTargets: string[] = [];
+  const vmCommandTargets: string[] = [];
+  const vmBatchTargets: string[] = [];
+
+  const hostBrowser: HostBrowserRuntimeBridge = {
+    isEnabled: () => true,
+    isRunning: () => true,
+    getActiveSurface: () => 'host-browser',
+    launchApp: async () => null,
+    markWaylandActive: () => {},
+    shouldPreferForDesktopScreenshot: () => true,
+    shouldRouteDefaultCdp: () => true,
+    hasTrackedTarget: (targetId: string) => trackedHostTargets.has(targetId),
+    cdpTargets: async () => {
+      hostCdpTargetsCalls += 1;
+      return liveHostTargets;
+    },
+    cdpCommand: async <T = unknown>(_method: string, _params?: Record<string, unknown>, targetId?: string) => {
+      hostCommandTargets.push(targetId ?? '');
+      return { ok: true, targetId: targetId ?? 'host-tracked-1', result: {} as T };
+    },
+    cdpBatch: async (commands, targetId) => {
+      hostBatchTargets.push(targetId ?? '');
+      return {
+        ok: true,
+        targetId: targetId ?? 'host-tracked-1',
+        results: commands.map(() => ({})),
+      };
+    },
+  };
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => {
+      vmCdpTargetsCalls += 1;
+      return vmTargetsList;
+    },
+    cdpCommand: async <T = unknown>(_method: string, _params?: Record<string, unknown>, targetId?: string) => {
+      vmCommandTargets.push(targetId ?? '');
+      return { ok: true, targetId: targetId ?? 'vm-target-1', result: {} as T };
+    },
+    cdpBatch: async (commands, targetId) => {
+      vmBatchTargets.push(targetId ?? '');
+      return {
+        ok: true,
+        targetId: targetId ?? 'vm-target-1',
+        results: commands.map(() => ({})),
+      };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm, hostBrowser });
+
+  // 1. Tracked host target skips hostBrowser.cdpTargets() and vm.cdpTargets()
+  const trackedClick = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'host-tracked-1',
+    x: 120,
+    y: 80,
+  });
+  assert.equal(trackedClick.ok, true);
+  assert.equal(hostCdpTargetsCalls, 0);
+  assert.equal(vmCdpTargetsCalls, 0);
+  assert.deepEqual(hostBatchTargets, ['host-tracked-1']);
+  assert.deepEqual(vmBatchTargets, []);
+
+  // 2. Untracked newly created host target misses hasTrackedTarget and falls back to hostBrowser.cdpTargets()
+  hostCdpTargetsCalls = 0;
+  vmCdpTargetsCalls = 0;
+  const popupClick = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'host-new-popup',
+    x: 50,
+    y: 50,
+  });
+  assert.equal(popupClick.ok, true);
+  assert.ok(hostCdpTargetsCalls >= 1);
+  assert.equal(vmCdpTargetsCalls, 0);
+  assert.deepEqual(hostBatchTargets, ['host-tracked-1', 'host-new-popup']);
+
+  // 3. VM target misses hasTrackedTarget, falls back to hostBrowser.cdpTargets() then vm.cdpTargets(), and routes to VM
+  hostCdpTargetsCalls = 0;
+  vmCdpTargetsCalls = 0;
+  const vmClick = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'vm-target-1',
+    x: 90,
+    y: 90,
+  });
+  assert.equal(vmClick.ok, true);
+  assert.ok(hostCdpTargetsCalls >= 1);
+  assert.ok(vmCdpTargetsCalls >= 1);
+  assert.deepEqual(vmBatchTargets, ['vm-target-1']);
+
+  // 4. Destroyed host target misses the tracked cache and triggers live fallback
+  hostCdpTargetsCalls = 0;
+  vmCdpTargetsCalls = 0;
+  trackedHostTargets.delete('host-tracked-1');
+  liveHostTargets = liveHostTargets.filter((t) => t.targetId !== 'host-tracked-1');
+  const destroyedClick = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'host-tracked-1',
+    x: 120,
+    y: 80,
+  });
+  assert.equal(destroyedClick.ok, true);
+  assert.ok(hostCdpTargetsCalls >= 1);
+  assert.ok(vmCdpTargetsCalls >= 1);
+  assert.equal(vmCommandTargets.length, 0);
+  assert.equal(hostCommandTargets.length, 0);
+});
+
+test('HostBrowserManager.hasTrackedTarget and runtimeBridge enforce running, closing, offscreen, and destroy lifecycle', () => {
+  const manager = new HostBrowserManager({
+    profileDir: '/tmp/hi0-has-tracked-test',
+    downloadsDir: '/tmp/hi0-has-tracked-downloads',
+  });
+  const internal = manager as unknown as {
+    isRunning: () => boolean;
+    tabs: Map<string, { targetId: string; title: string; url: string; canGoBack: boolean; canGoForward: boolean }>;
+    targetToSession: Map<string, string>;
+    closingTargets: Set<string>;
+    offscreenProbeTargets: Set<string>;
+    handleCdpEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
+  };
+
+  let running = false;
+  internal.isRunning = () => running;
+
+  // Idle manager always returns false
+  internal.tabs.set('tab-1', {
+    targetId: 'tab-1',
+    title: 'Example',
+    url: 'https://example.com',
+    canGoBack: false,
+    canGoForward: false,
+  });
+  assert.equal(manager.hasTrackedTarget('tab-1'), false);
+  assert.equal(manager.hasTrackedTarget(''), false);
+
+  // Running manager recognizes tracked tab and attached session target
+  running = true;
+  assert.equal(manager.hasTrackedTarget('tab-1'), true);
+  assert.equal(manager.hasTrackedTarget(''), false);
+  assert.equal(manager.hasTrackedTarget('unknown-tab'), false);
+
+  internal.targetToSession.set('session-only-tab', 'sid-1');
+  assert.equal(manager.hasTrackedTarget('session-only-tab'), true);
+
+  // Closing and offscreen probe targets are excluded even if present in maps
+  internal.closingTargets.add('tab-1');
+  assert.equal(manager.hasTrackedTarget('tab-1'), false);
+  internal.closingTargets.delete('tab-1');
+  assert.equal(manager.hasTrackedTarget('tab-1'), true);
+
+  internal.offscreenProbeTargets.add('session-only-tab');
+  assert.equal(manager.hasTrackedTarget('session-only-tab'), false);
+  internal.offscreenProbeTargets.delete('session-only-tab');
+
+  // Target.targetDestroyed removes target from tracked maps
+  internal.handleCdpEvent('Target.targetDestroyed', { targetId: 'tab-1' });
+  assert.equal(manager.hasTrackedTarget('tab-1'), false);
+
+  // runtimeBridge forwards hasTrackedTarget when enabled & running, and returns false when disabled/stopped
+  const baseControllerDeps = {
+    hostBrowser: manager as unknown as HostBrowserLike,
+    canForwardInput: () => true,
+    shadowClientId: 'shadow-test',
+    isValidShadowAuthToken: () => true,
+    readJsonBody: async () => ({}),
+    sendJson: () => {},
+  };
+  const controller = createHostBrowserRouteController(baseControllerDeps);
+  const bridge = controller.getRuntimeBridge();
+  assert.equal(bridge.hasTrackedTarget?.('session-only-tab'), true);
+  assert.equal(bridge.hasTrackedTarget?.('tab-1'), false);
+
+  running = false;
+  assert.equal(bridge.hasTrackedTarget?.('session-only-tab'), false);
+
+  const disabledController = createHostBrowserRouteController({
+    ...baseControllerDeps,
+    disabled: true,
+  });
+  running = true;
+  assert.equal(disabledController.getRuntimeBridge().hasTrackedTarget?.('session-only-tab'), false);
 });
