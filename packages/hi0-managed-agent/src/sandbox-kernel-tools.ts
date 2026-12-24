@@ -1,22 +1,16 @@
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants, type Dirent, type Stats } from 'node:fs';
 import {
-  closeSync,
-  constants as fsConstants,
-  existsSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeSync,
-  type Dirent,
-  type Stats,
-} from 'node:fs';
+  access,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
@@ -201,9 +195,18 @@ function isHostPathEqualOrInside(candidatePath: string, rootRealPath: string): b
   return Boolean(rel) && !rel.startsWith('..') && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel);
 }
 
-function lstatOrNull(targetPath: string): Stats | null {
+async function pathExists(targetPath: string): Promise<boolean> {
   try {
-    return lstatSync(targetPath);
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function lstatOrNull(targetPath: string): Promise<Stats | null> {
+  try {
+    return await lstat(targetPath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return null;
@@ -246,17 +249,17 @@ async function loadAllowedSandboxRoots(
     );
   }
   const resolvedWs = resolve(trimmedWs);
-  if (!existsSync(resolvedWs)) {
-    mkdirSync(resolvedWs, { recursive: true });
+  if (!(await pathExists(resolvedWs))) {
+    await mkdir(resolvedWs, { recursive: true });
   }
-  const wsStat = statSync(resolvedWs);
+  const wsStat = await stat(resolvedWs);
   if (!wsStat.isDirectory()) {
     throw new SandboxJailError(
       'SANDBOX_UNINITIALIZED',
       'Configured Hi0 Space /workspace path is not a directory.',
     );
   }
-  const wsReal = realpathSync(resolvedWs);
+  const wsReal = await realpath(resolvedWs);
   const workspace: AllowedSandboxRoot = {
     kind: 'workspace',
     virtualPrefix: '/workspace',
@@ -274,11 +277,11 @@ async function loadAllowedSandboxRoots(
       continue;
     }
     const hostAbs = resolve(item.hostPath);
-    if (!existsSync(hostAbs)) continue;
+    if (!(await pathExists(hostAbs))) continue;
     try {
-      const st = statSync(hostAbs);
+      const st = await stat(hostAbs);
       if (!st.isDirectory()) continue;
-      const real = realpathSync(hostAbs);
+      const real = await realpath(hostAbs);
       const root: AllowedSandboxRoot = {
         kind: 'project',
         virtualPrefix: `/projects/${mountName}`,
@@ -428,7 +431,7 @@ async function resolveSandboxedPath(
     const seg = cleanSegments[i]!;
     const isLeaf = i === cleanSegments.length - 1;
     const candidate = join(curHost, seg);
-    const lst = lstatOrNull(candidate);
+    const lst = await lstatOrNull(candidate);
 
     if (!lst) {
       if (isLeaf && options.allowMissingLeaf) {
@@ -451,7 +454,7 @@ async function resolveSandboxedPath(
       }
       let realTarget: string;
       try {
-        realTarget = realpathSync(candidate);
+        realTarget = await realpath(candidate);
       } catch {
         throw new SandboxJailError(
           'SANDBOX_SYMLINK_ESCAPED',
@@ -465,7 +468,7 @@ async function resolveSandboxedPath(
         );
       }
       if (!isLeaf) {
-        const targetStat = statSync(realTarget);
+        const targetStat = await stat(realTarget);
         if (!targetStat.isDirectory()) {
           throw new SandboxJailError(
             'NOT_DIRECTORY',
@@ -488,12 +491,12 @@ async function resolveSandboxedPath(
 
   // Final realpath check on the deepest existing path
   let checkPath = curHost;
-  while (!existsSync(checkPath)) {
+  while (!(await pathExists(checkPath))) {
     const parent = dirname(checkPath);
     if (parent === checkPath) break;
     checkPath = parent;
   }
-  const checkReal = realpathSync(checkPath);
+  const checkReal = await realpath(checkPath);
   if (!isInsideAllowedRoots(checkReal, all, options.requireWritable)) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
@@ -633,11 +636,11 @@ function isProbablyBinary(buf: Buffer): boolean {
   return suspicious / sampleLen > 0.25;
 }
 
-function readRegularFileBytes(
+async function readRegularFileBytes(
   filePath: string,
   options?: { maxBytes?: number; failIfLargerThan?: number },
-): { data: Buffer; size: number } {
-  const st = statSync(filePath);
+): Promise<{ data: Buffer; size: number }> {
+  const st = await stat(filePath);
   if (st.isDirectory()) {
     throw new SandboxJailError('IS_DIRECTORY', 'Target path is a directory, not a file.');
   }
@@ -650,9 +653,9 @@ function readRegularFileBytes(
       `File size (${st.size} bytes) exceeds limit (${options.failIfLargerThan} bytes).`,
     );
   }
-  const fd = openSync(filePath, fsConstants.O_RDONLY);
+  const handle = await open(filePath, fsConstants.O_RDONLY);
   try {
-    const fst = fstatSync(fd);
+    const fst = await handle.stat();
     if (!fst.isFile()) {
       throw new SandboxJailError('INVALID_INPUT', 'Target changed during open and is not a regular file.');
     }
@@ -667,36 +670,36 @@ function readRegularFileBytes(
     const buf = Buffer.allocUnsafe(toRead);
     let offset = 0;
     while (offset < toRead) {
-      const n = readSync(fd, buf, offset, toRead - offset, offset);
-      if (n <= 0) break;
-      offset += n;
+      const { bytesRead } = await handle.read(buf, offset, toRead - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
     }
     return {
       data: offset === toRead ? buf : buf.subarray(0, offset),
       size: fst.size,
     };
   } finally {
-    closeSync(fd);
+    await handle.close();
   }
 }
 
-function ensureConfinedParentDirectory(
+async function ensureConfinedParentDirectory(
   targetHostPath: string,
   allowedRoots: readonly AllowedSandboxRoot[],
-): string {
+): Promise<string> {
   const parentDir = dirname(targetHostPath);
   const missing: string[] = [];
   let cur = parentDir;
 
-  while (!existsSync(cur)) {
+  while (!(await pathExists(cur))) {
     const nextParent = dirname(cur);
     if (nextParent === cur) break;
     missing.unshift(basename(cur));
     cur = nextParent;
   }
 
-  const existingLst = lstatSync(cur);
-  let curReal = existingLst.isSymbolicLink() ? realpathSync(cur) : realpathSync(cur);
+  await lstat(cur);
+  let curReal = await realpath(cur);
   if (!isInsideAllowedRoots(curReal, allowedRoots, true)) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
@@ -707,13 +710,13 @@ function ensureConfinedParentDirectory(
   for (const part of missing) {
     curReal = join(curReal, part);
     try {
-      mkdirSync(curReal, { mode: 0o755 });
+      await mkdir(curReal, { mode: 0o755 });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
         throw err;
       }
     }
-    const createdLst = lstatSync(curReal);
+    const createdLst = await lstat(curReal);
     if (createdLst.isSymbolicLink()) {
       throw new SandboxJailError(
         'SANDBOX_SYMLINK_ESCAPED',
@@ -725,7 +728,7 @@ function ensureConfinedParentDirectory(
     }
   }
 
-  const finalParentReal = realpathSync(parentDir);
+  const finalParentReal = await realpath(parentDir);
   if (!isInsideAllowedRoots(finalParentReal, allowedRoots, true)) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
@@ -735,10 +738,10 @@ function ensureConfinedParentDirectory(
   return finalParentReal;
 }
 
-function atomicWriteSandboxFile(
+async function atomicWriteSandboxFile(
   resolved: ResolvedSandboxTarget,
   content: string,
-): { bytes: number; lines: number } {
+): Promise<{ bytes: number; lines: number }> {
   const buf = Buffer.from(content, 'utf8');
   if (buf.length > MAX_WRITE_FILE_BYTES) {
     throw new SandboxJailError(
@@ -747,12 +750,12 @@ function atomicWriteSandboxFile(
     );
   }
 
-  const parentReal = ensureConfinedParentDirectory(resolved.hostPath, resolved.allRoots);
+  const parentReal = await ensureConfinedParentDirectory(resolved.hostPath, resolved.allRoots);
   const leafName = basename(resolved.hostPath);
   const finalTarget = join(parentReal, leafName);
 
   let mode = 0o644;
-  const existing = lstatOrNull(finalTarget);
+  const existing = await lstatOrNull(finalTarget);
   if (existing) {
     if (existing.isSymbolicLink()) {
       throw new SandboxJailError(
@@ -779,17 +782,21 @@ function atomicWriteSandboxFile(
     fsConstants.O_EXCL |
     (fsConstants.O_NOFOLLOW ?? 0);
 
-  const fd = openSync(tmpPath, openFlags, mode);
+  const handle = await open(tmpPath, openFlags, mode);
   let closed = false;
   try {
     let offset = 0;
     while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
+      const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
+      if (bytesWritten <= 0) {
+        throw new Error(`Short write while writing ${resolved.virtualPath}`);
+      }
+      offset += bytesWritten;
     }
-    closeSync(fd);
+    await handle.close();
     closed = true;
 
-    const recheck = lstatOrNull(finalTarget);
+    const recheck = await lstatOrNull(finalTarget);
     if (recheck) {
       if (recheck.isSymbolicLink()) {
         throw new SandboxJailError(
@@ -805,17 +812,17 @@ function atomicWriteSandboxFile(
       }
     }
 
-    renameSync(tmpPath, finalTarget);
+    await rename(tmpPath, finalTarget);
   } catch (err) {
     if (!closed) {
       try {
-        closeSync(fd);
+        await handle.close();
       } catch {
         // Ignore close failure
       }
     }
     try {
-      rmSync(tmpPath, { force: true });
+      await rm(tmpPath, { force: true });
     } catch {
       // Ignore temp cleanup failure
     }
@@ -1109,7 +1116,7 @@ interface WalkedSandboxFile {
   hostRealPath: string;
 }
 
-function walkConfinedFiles(params: {
+async function walkConfinedFiles(params: {
   baseHostPath: string;
   baseVirtualPath: string;
   allowedRoots: readonly AllowedSandboxRoot[];
@@ -1117,7 +1124,7 @@ function walkConfinedFiles(params: {
   includeNodeModules: boolean;
   signal?: AbortSignal;
   maxFiles?: number;
-}): WalkedSandboxFile[] {
+}): Promise<WalkedSandboxFile[]> {
   const {
     baseHostPath,
     baseVirtualPath,
@@ -1128,15 +1135,15 @@ function walkConfinedFiles(params: {
     maxFiles = 25_000,
   } = params;
 
-  const baseReal = realpathSync(baseHostPath);
+  const baseReal = await realpath(baseHostPath);
   const visitedDirs = new Set<string>([normalizeComparableHostPath(baseReal)]);
   const files: WalkedSandboxFile[] = [];
 
-  const visit = (hostDir: string, relPrefix: string) => {
+  const visit = async (hostDir: string, relPrefix: string): Promise<void> => {
     if (signal?.aborted || files.length >= maxFiles) return;
     let entries: Dirent[];
     try {
-      entries = readdirSync(hostDir, { withFileTypes: true });
+      entries = await readdir(hostDir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -1154,7 +1161,7 @@ function walkConfinedFiles(params: {
       if (entry.isSymbolicLink()) {
         let targetReal: string;
         try {
-          targetReal = realpathSync(childPath);
+          targetReal = await realpath(childPath);
         } catch {
           // Skip dangling/cyclic symlinks
           continue;
@@ -1165,7 +1172,7 @@ function walkConfinedFiles(params: {
         }
         let targetStat: Stats;
         try {
-          targetStat = statSync(targetReal);
+          targetStat = await stat(targetReal);
         } catch {
           continue;
         }
@@ -1173,7 +1180,7 @@ function walkConfinedFiles(params: {
           const normKey = normalizeComparableHostPath(targetReal);
           if (visitedDirs.has(normKey)) continue;
           visitedDirs.add(normKey);
-          visit(targetReal, relPosix);
+          await visit(targetReal, relPosix);
         } else if (targetStat.isFile()) {
           files.push({
             relPosixPath: relPosix,
@@ -1187,7 +1194,7 @@ function walkConfinedFiles(params: {
       if (entry.isDirectory()) {
         let dirReal: string;
         try {
-          dirReal = realpathSync(childPath);
+          dirReal = await realpath(childPath);
         } catch {
           continue;
         }
@@ -1195,7 +1202,7 @@ function walkConfinedFiles(params: {
         const normKey = normalizeComparableHostPath(dirReal);
         if (visitedDirs.has(normKey)) continue;
         visitedDirs.add(normKey);
-        visit(dirReal, relPosix);
+        await visit(dirReal, relPosix);
       } else if (entry.isFile()) {
         files.push({
           relPosixPath: relPosix,
@@ -1206,7 +1213,7 @@ function walkConfinedFiles(params: {
     }
   };
 
-  visit(baseReal, '');
+  await visit(baseReal, '');
   return files;
 }
 
@@ -1433,7 +1440,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: false,
         });
 
-        const st = statSync(resolved.hostPath);
+        const st = await stat(resolved.hostPath);
         if (st.isDirectory()) {
           throw new SandboxJailError(
             'IS_DIRECTORY',
@@ -1441,7 +1448,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           );
         }
 
-        const headerSample = readRegularFileBytes(resolved.hostPath, { maxBytes: 32 });
+        const headerSample = await readRegularFileBytes(resolved.hostPath, { maxBytes: 32 });
         const imageMime = detectImageMimeType(resolved.hostPath, headerSample.data);
         if (imageMime) {
           if (headerSample.size > MAX_IMAGE_FILE_BYTES) {
@@ -1450,7 +1457,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
               `Image "${resolved.virtualPath}" is ${headerSample.size} bytes, exceeding the 3.75 MiB (${MAX_IMAGE_FILE_BYTES} bytes) multimodal attachment limit.`,
             );
           }
-          const { data } = readRegularFileBytes(resolved.hostPath, {
+          const { data } = await readRegularFileBytes(resolved.hostPath, {
             failIfLargerThan: MAX_IMAGE_FILE_BYTES,
           });
           const base64 = data.toString('base64');
@@ -1469,9 +1476,12 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
         // Read text file (cap raw disk read so multi-GB files never exhaust memory)
         const MAX_RAW_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
-        const { data: rawBuf, size: totalFileBytes } = readRegularFileBytes(resolved.hostPath, {
-          maxBytes: MAX_RAW_TEXT_SCAN_BYTES,
-        });
+        const { data: rawBuf, size: totalFileBytes } = await readRegularFileBytes(
+          resolved.hostPath,
+          {
+            maxBytes: MAX_RAW_TEXT_SCAN_BYTES,
+          },
+        );
         if (isProbablyBinary(rawBuf)) {
           throw new SandboxJailError(
             'BINARY_FILE',
@@ -1603,7 +1613,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: false,
         });
 
-        const st = statSync(resolved.hostPath);
+        const st = await stat(resolved.hostPath);
         if (!st.isDirectory()) {
           throw new SandboxJailError(
             'NOT_DIRECTORY',
@@ -1619,7 +1629,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
 
         const matcher = compileGlobMatcher(input.pattern);
-        const candidates = walkConfinedFiles({
+        const candidates = await walkConfinedFiles({
           baseHostPath: resolved.hostPath,
           baseVirtualPath: resolved.virtualPath,
           allowedRoots: resolved.allRoots,
@@ -1742,14 +1752,14 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const includeHasSlash = includeRaw.replace(/\\/g, '/').includes('/');
         const includeMatcher = includeRaw ? compileGlobMatcher(includeRaw) : null;
 
-        const st = statSync(resolved.hostPath);
+        const st = await stat(resolved.hostPath);
         let filesToScan: WalkedSandboxFile[];
         if (st.isFile()) {
           filesToScan = [
             {
               relPosixPath: basename(resolved.virtualPath),
               virtualPath: resolved.virtualPath,
-              hostRealPath: realpathSync(resolved.hostPath),
+              hostRealPath: await realpath(resolved.hostPath),
             },
           ];
         } else if (st.isDirectory()) {
@@ -1759,7 +1769,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           const includeNodeModules =
             patternExplicitlyNamesDir(includeRaw, 'node_modules') ||
             patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
-          filesToScan = walkConfinedFiles({
+          filesToScan = await walkConfinedFiles({
             baseHostPath: resolved.hostPath,
             baseVirtualPath: resolved.virtualPath,
             allowedRoots: resolved.allRoots,
@@ -1781,10 +1791,12 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const headLimit = clampInt(input.head_limit, DEFAULT_GREP_HEAD_LIMIT, 1, MAX_GREP_HEAD_LIMIT);
         const offset = clampInt(input.offset, 0, 0, 1_000_000);
         const contextLines = clampInt(input.context_lines, 0, 0, MAX_GREP_CONTEXT_LINES);
+        const stopThreshold = offset + headLimit;
 
         const matchedFiles: Array<{ virtualPath: string; count: number }> = [];
         const matchBlocks: string[] = [];
         let totalOccurrences = 0;
+        let truncatedByLimit = false;
 
         for (const candidate of filesToScan) {
           if (context.signal?.aborted) break;
@@ -1797,7 +1809,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
           let rawBuf: Buffer;
           try {
-            const res = readRegularFileBytes(candidate.hostRealPath, {
+            const res = await readRegularFileBytes(candidate.hostRealPath, {
               failIfLargerThan: MAX_GREP_SCAN_FILE_BYTES,
             });
             rawBuf = res.data;
@@ -1835,6 +1847,11 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           totalOccurrences += fileMatchCount;
           matchedFiles.push({ virtualPath: candidate.virtualPath, count: fileMatchCount });
 
+          if (mode === 'files_with_matches' && matchedFiles.length > stopThreshold) {
+            truncatedByLimit = true;
+            break;
+          }
+
           if (mode === 'matches') {
             const hitSet = new Set(matchedLineIndices);
             for (const lineIdx of matchedLineIndices) {
@@ -1852,7 +1869,12 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
                 }
                 matchBlocks.push(blockLines.join('\n'));
               }
+              if (matchBlocks.length > stopThreshold) {
+                truncatedByLimit = true;
+                break;
+              }
             }
+            if (truncatedByLimit) break;
           }
         }
 
@@ -1862,7 +1884,9 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
         if (mode === 'files_with_matches') {
           const page = matchedFiles.slice(offset, offset + headLimit).map((f) => f.virtualPath);
-          const footer = `[Showing ${page.length} of ${matchedFiles.length} matching files (${totalOccurrences} total matches)]`;
+          const footer = truncatedByLimit
+            ? `[Showing ${page.length} of ${matchedFiles.length}+ matching files (search truncated early at limit; pass offset=${offset + page.length} or narrow pattern/path)]`
+            : `[Showing ${page.length} of ${matchedFiles.length} matching files (${totalOccurrences} total matches)]`;
           return truncateHeadTailUtf8(`${page.join('\n')}\n${footer}`, MAX_TOOL_RESULT_BYTES).text;
         }
 
@@ -1876,7 +1900,9 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
         const page = matchBlocks.slice(offset, offset + headLimit);
         const joiner = contextLines > 0 ? '\n--\n' : '\n';
-        const footer = `[Showing ${page.length} of ${matchBlocks.length} matching lines (${totalOccurrences} occurrences across ${matchedFiles.length} files)]`;
+        const footer = truncatedByLimit
+          ? `[Showing ${page.length} of ${matchBlocks.length}+ matching lines (search truncated early at limit; pass offset=${offset + page.length} or narrow pattern/path)]`
+          : `[Showing ${page.length} of ${matchBlocks.length} matching lines (${totalOccurrences} occurrences across ${matchedFiles.length} files)]`;
         return truncateHeadTailUtf8(`${page.join(joiner)}\n${footer}`, MAX_TOOL_RESULT_BYTES).text;
       },
     ),
@@ -1947,7 +1973,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: true,
         });
 
-        const { data: rawBuf } = readRegularFileBytes(resolved.hostPath, {
+        const { data: rawBuf } = await readRegularFileBytes(resolved.hostPath, {
           failIfLargerThan: MAX_WRITE_FILE_BYTES,
         });
         if (isProbablyBinary(rawBuf)) {
@@ -2001,7 +2027,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
             original.slice(first + input.old_string.length);
         }
 
-        const { bytes } = atomicWriteSandboxFile(resolved, updated);
+        const { bytes } = await atomicWriteSandboxFile(resolved, updated);
         return `Edited ${resolved.virtualPath} (${matchOffsets.length} replacement${matchOffsets.length === 1 ? '' : 's'}, ${bytes} bytes).`;
       },
     ),
@@ -2050,7 +2076,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: true,
         });
 
-        const { bytes, lines } = atomicWriteSandboxFile(resolved, input.content);
+        const { bytes, lines } = await atomicWriteSandboxFile(resolved, input.content);
         return `Wrote ${resolved.virtualPath} (${bytes} bytes, ${lines} lines).`;
       },
     ),

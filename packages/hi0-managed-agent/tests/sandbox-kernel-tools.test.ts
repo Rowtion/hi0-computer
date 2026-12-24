@@ -742,4 +742,285 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
       await agent.close();
     }
   });
+
+  it('uses async node:fs/promises primitives with no synchronous fs calls in sandbox-kernel-tools.ts', () => {
+    const srcFile = join(
+      dirname(fileURLToPath(import.meta.url)),
+      '..',
+      'src',
+      'sandbox-kernel-tools.ts',
+    );
+    const sourceText = readFileSync(srcFile, 'utf8');
+    assert.match(sourceText, /from\s+['"]node:fs\/promises['"]/);
+    assert.equal(
+      /\b(?:exists|stat|lstat|fstat|open|read|write|close|readdir|realpath|mkdir|rename|rm)Sync\b/.test(
+        sourceText,
+      ),
+      false,
+      'sandbox-kernel-tools.ts must not use synchronous node:fs primitives',
+    );
+  });
+
+  it('keeps the event loop responsive during glob_files and grep_files over a multi-thousand-file tree', async () => {
+    const ws = makeTempDir('event-loop-lag');
+    const dirCount = 100;
+    const filesPerDir = 25; // 2,500 files total
+    const totalFiles = dirCount * filesPerDir;
+
+    for (let d = 0; d < dirCount; d += 1) {
+      const subDir = join(ws, `pkg_${String(d).padStart(3, '0')}`);
+      mkdirSync(subDir, { recursive: true });
+      for (let f = 0; f < filesPerDir; f += 1) {
+        const hasNeedle = f % 5 === 0;
+        writeFileSync(
+          join(subDir, `mod_${String(f).padStart(3, '0')}.ts`),
+          `export const id = "${d}_${f}";\n${hasNeedle ? 'export const marker = "ASYNC_LOOP_NEEDLE";\n' : ''}`,
+          'utf8',
+        );
+      }
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    const measureDuring = async <T>(fn: () => Promise<T>): Promise<{
+      result: T;
+      ticks: number;
+      maxLagMs: number;
+    }> => {
+      const intervalMs = 2;
+      let ticks = 0;
+      let maxLagMs = 0;
+      let lastTick = performance.now();
+      const timer = setInterval(() => {
+        const now = performance.now();
+        const lag = Math.max(0, now - lastTick - intervalMs);
+        if (lag > maxLagMs) maxLagMs = lag;
+        lastTick = now;
+        ticks += 1;
+      }, intervalMs);
+      try {
+        const result = await fn();
+        return { result, ticks, maxLagMs };
+      } finally {
+        clearInterval(timer);
+      }
+    };
+
+    const globRun = await measureDuring(() =>
+      tools.glob_files!.execute({ pattern: '**/*.ts', mode: 'count' }, ctx),
+    );
+    assert.match(asText(globRun.result), new RegExp(`${totalFiles} matching files`));
+    assert.ok(
+      globRun.ticks >= 1,
+      `Expected event-loop timer to fire during async glob_files scan (ticks=${globRun.ticks})`,
+    );
+    assert.ok(
+      globRun.maxLagMs < 250,
+      `Expected low event-loop lag during glob_files, got ${globRun.maxLagMs.toFixed(1)}ms`,
+    );
+
+    const grepRun = await measureDuring(() =>
+      tools.grep_files!.execute({ pattern: 'ASYNC_LOOP_NEEDLE', mode: 'count' }, ctx),
+    );
+    const expectedMatches = dirCount * (filesPerDir / 5);
+    assert.match(
+      asText(grepRun.result),
+      new RegExp(`Total: ${expectedMatches} matches across ${expectedMatches} files`),
+    );
+    assert.ok(
+      grepRun.ticks >= 1,
+      `Expected event-loop timer to fire during async grep_files scan (ticks=${grepRun.ticks})`,
+    );
+    assert.ok(
+      grepRun.maxLagMs < 250,
+      `Expected low event-loop lag during grep_files, got ${grepRun.maxLagMs.toFixed(1)}ms`,
+    );
+  });
+
+  it('honors mid-scan AbortSignal cancellation in glob_files and grep_files', async () => {
+    const ws = makeTempDir('mid-scan-abort');
+    const dirCount = 100;
+    const filesPerDir = 25; // 2,500 files total
+    const totalFiles = dirCount * filesPerDir;
+
+    for (let d = 0; d < dirCount; d += 1) {
+      const subDir = join(ws, `dir_${String(d).padStart(3, '0')}`);
+      mkdirSync(subDir, { recursive: true });
+      for (let f = 0; f < filesPerDir; f += 1) {
+        writeFileSync(
+          join(subDir, `item_${String(f).padStart(3, '0')}.ts`),
+          `export const token = "ABORT_TARGET_${d}_${f}";\n`,
+          'utf8',
+        );
+      }
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+
+    // 1. Mid-scan abort during glob_files
+    const globAbort = new AbortController();
+    const globPromise = tools.glob_files!.execute(
+      { pattern: '**/*.ts', mode: 'count' },
+      makeToolContext(globAbort.signal),
+    );
+    setImmediate(() => globAbort.abort());
+    const globOut = asText(await globPromise);
+    const globCountMatch = globOut.match(/^(\d+) matching files/);
+    assert.ok(globCountMatch, `Unexpected glob_files output: ${globOut}`);
+    const globCount = Number(globCountMatch[1]);
+    assert.ok(
+      globCount < totalFiles,
+      `Expected mid-scan abort to stop glob_files before scanning all ${totalFiles} files, got ${globCount}`,
+    );
+
+    // 2. Mid-scan abort during grep_files
+    const grepAbort = new AbortController();
+    const grepPromise = tools.grep_files!.execute(
+      { pattern: 'ABORT_TARGET_', mode: 'count' },
+      makeToolContext(grepAbort.signal),
+    );
+    setTimeout(() => grepAbort.abort(), 1);
+    const grepOut = asText(await grepPromise);
+    if (!grepOut.startsWith('No matches found')) {
+      const grepCountMatch = grepOut.match(/Total: (\d+) matches across (\d+) files/);
+      assert.ok(grepCountMatch, `Unexpected grep_files output: ${grepOut}`);
+      const scannedMatches = Number(grepCountMatch[1]);
+      assert.ok(
+        scannedMatches < totalFiles,
+        `Expected mid-scan abort to stop grep_files before scanning all ${totalFiles} files, got ${scannedMatches}`,
+      );
+    }
+  });
+
+  it('grep_files exits early after offset + head_limit with deterministic ordering while preserving full count mode', async () => {
+    const ws = makeTempDir('grep-early-exit');
+    const dirCount = 6;
+    const filesPerDir = 10; // 60 files, 3 matching lines each = 180 matching lines
+
+    for (let d = 0; d < dirCount; d += 1) {
+      const subDir = join(ws, `dir_${String(d).padStart(2, '0')}`);
+      mkdirSync(subDir, { recursive: true });
+      for (let f = 0; f < filesPerDir; f += 1) {
+        writeFileSync(
+          join(subDir, `file_${String(f).padStart(2, '0')}.ts`),
+          [
+            `const a = "EARLY_EXIT_NEEDLE_${d}_${f}_1";`,
+            `const b = "EARLY_EXIT_NEEDLE_${d}_${f}_2";`,
+            `const c = "EARLY_EXIT_NEEDLE_${d}_${f}_3";`,
+          ].join('\n'),
+          'utf8',
+        );
+      }
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // 1. files_with_matches early exit: page 1 (offset 0, head_limit 5)
+    const filesPage1 = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'EARLY_EXIT_NEEDLE_', mode: 'files_with_matches', head_limit: 5, offset: 0 },
+        ctx,
+      ),
+    );
+    const filesPage1Lines = filesPage1.split('\n');
+    assert.deepEqual(filesPage1Lines.slice(0, 5), [
+      '/workspace/dir_00/file_00.ts',
+      '/workspace/dir_00/file_01.ts',
+      '/workspace/dir_00/file_02.ts',
+      '/workspace/dir_00/file_03.ts',
+      '/workspace/dir_00/file_04.ts',
+    ]);
+    assert.match(filesPage1, /Showing 5 of 6\+ matching files/);
+    assert.match(filesPage1, /truncated early/);
+    assert.match(filesPage1, /offset=5/);
+
+    // 2. files_with_matches early exit: page 2 (offset 5, head_limit 5)
+    const filesPage2 = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'EARLY_EXIT_NEEDLE_', mode: 'files_with_matches', head_limit: 5, offset: 5 },
+        ctx,
+      ),
+    );
+    const filesPage2Lines = filesPage2.split('\n');
+    assert.deepEqual(filesPage2Lines.slice(0, 5), [
+      '/workspace/dir_00/file_05.ts',
+      '/workspace/dir_00/file_06.ts',
+      '/workspace/dir_00/file_07.ts',
+      '/workspace/dir_00/file_08.ts',
+      '/workspace/dir_00/file_09.ts',
+    ]);
+    assert.match(filesPage2, /Showing 5 of 11\+ matching files/);
+    assert.match(filesPage2, /offset=10/);
+
+    // 3. files_with_matches when limit covers all files: no early truncation footer
+    const allFilesRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'EARLY_EXIT_NEEDLE_', mode: 'files_with_matches', head_limit: 100, offset: 0 },
+        ctx,
+      ),
+    );
+    assert.match(allFilesRes, /Showing 60 of 60 matching files \(180 total matches\)/);
+    assert.doesNotMatch(allFilesRes, /truncated early/);
+
+    // 4. matches mode early exit: page 1 (offset 0, head_limit 4)
+    const matchesPage1 = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'EARLY_EXIT_NEEDLE_', mode: 'matches', head_limit: 4, offset: 0 },
+        ctx,
+      ),
+    );
+    const matchesPage1Lines = matchesPage1.split('\n');
+    assert.deepEqual(matchesPage1Lines.slice(0, 4), [
+      '/workspace/dir_00/file_00.ts:1: const a = "EARLY_EXIT_NEEDLE_0_0_1";',
+      '/workspace/dir_00/file_00.ts:2: const b = "EARLY_EXIT_NEEDLE_0_0_2";',
+      '/workspace/dir_00/file_00.ts:3: const c = "EARLY_EXIT_NEEDLE_0_0_3";',
+      '/workspace/dir_00/file_01.ts:1: const a = "EARLY_EXIT_NEEDLE_0_1_1";',
+    ]);
+    assert.match(matchesPage1, /Showing 4 of 5\+ matching lines/);
+    assert.match(matchesPage1, /truncated early/);
+    assert.match(matchesPage1, /offset=4/);
+
+    // 5. matches mode early exit: page 2 (offset 4, head_limit 4)
+    const matchesPage2 = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'EARLY_EXIT_NEEDLE_', mode: 'matches', head_limit: 4, offset: 4 },
+        ctx,
+      ),
+    );
+    const matchesPage2Lines = matchesPage2.split('\n');
+    assert.deepEqual(matchesPage2Lines.slice(0, 4), [
+      '/workspace/dir_00/file_01.ts:2: const b = "EARLY_EXIT_NEEDLE_0_1_2";',
+      '/workspace/dir_00/file_01.ts:3: const c = "EARLY_EXIT_NEEDLE_0_1_3";',
+      '/workspace/dir_00/file_02.ts:1: const a = "EARLY_EXIT_NEEDLE_0_2_1";',
+      '/workspace/dir_00/file_02.ts:2: const b = "EARLY_EXIT_NEEDLE_0_2_2";',
+    ]);
+    assert.match(matchesPage2, /Showing 4 of 9\+ matching lines/);
+    assert.match(matchesPage2, /offset=8/);
+
+    // 6. count mode always performs a full scan regardless of head_limit
+    const countRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'EARLY_EXIT_NEEDLE_', mode: 'count', head_limit: 5, offset: 0 },
+        ctx,
+      ),
+    );
+    assert.match(countRes, /\[Total: 180 matches across 60 files\]/);
+  });
 });
