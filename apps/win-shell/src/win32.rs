@@ -57,7 +57,7 @@ mod imp {
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND,
         INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
@@ -76,6 +76,9 @@ mod imp {
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
@@ -346,6 +349,27 @@ mod imp {
         "en-US".to_string()
     }
 
+    pub fn detect_system_dark_mode() -> bool {
+        unsafe {
+            let subkey = to_wide_null(
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            );
+            let value_name = to_wide_null("AppsUseLightTheme");
+            let mut value: u32 = 1;
+            let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+            let status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut data_size,
+            );
+            status == ERROR_SUCCESS && value == 0
+        }
+    }
+
     pub fn show_error_yes_no_dialog(title: &str, message: &str) -> bool {
         unsafe {
             let wide_title = to_wide_null(title);
@@ -471,6 +495,10 @@ mod imp {
         std::env::var("LANG").unwrap_or_else(|_| "en-US".to_string())
     }
 
+    pub fn detect_system_dark_mode() -> bool {
+        false
+    }
+
     pub fn show_error_yes_no_dialog(_title: &str, _message: &str) -> bool {
         false
     }
@@ -494,10 +522,10 @@ mod imp {
 
 #[allow(unused_imports)]
 pub use imp::{
-    apply_window_chrome, detect_system_locale, dpapi_protect, dpapi_unprotect, fill_random_bytes,
-    get_monitor_work_area, install_end_session_handler, request_window_attention,
-    set_window_dark_mode, show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard,
-    SingleInstanceGuard,
+    apply_window_chrome, detect_system_dark_mode, detect_system_locale, dpapi_protect,
+    dpapi_unprotect, fill_random_bytes, get_monitor_work_area, install_end_session_handler,
+    request_window_attention, set_window_dark_mode, show_error_yes_no_dialog,
+    show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {
