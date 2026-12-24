@@ -158,7 +158,7 @@ $NodeVerOut = & (Join-Path $RuntimeDir 'node.exe') --version
 & (Join-Path $RuntimeDir 'node.exe') --check (Join-Path $HubDest 'dist\cli.js')
 & (Join-Path $RuntimeDir 'node.exe') --check (Join-Path $HubDest 'dist\hi0-cli.js')
 & (Join-Path $RuntimeDir 'node.exe') --check (Join-Path $McpDest 'dist\stdio.js')
-& (Join-Path $RuntimeDir 'node.exe') -e "const { pathToFileURL } = require('node:url'); Promise.all([import(pathToFileURL(process.argv[1]).href), import(pathToFileURL(process.argv[2]).href)]).then(() => console.log('Runtime ESM imports verified')).catch((e) => { console.error(e); process.exit(1); });" (Join-Path $HubDest 'dist\server.js') (Join-Path $McpDest 'dist\index.js')
+& (Join-Path $RuntimeDir 'node.exe') -e "const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path'); const { pathToFileURL } = require('node:url'); (async () => { const [srv, , managed] = await Promise.all([import(pathToFileURL(process.argv[1]).href), import(pathToFileURL(process.argv[2]).href), import(pathToFileURL(process.argv[3]).href)]); const ok = managed.smokeTestInteractiveHtmlApp('<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>'); if (!ok || !ok.ok) throw new Error('bundled smoke test failed'); const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hi0-bundle-boot-')); try { const hub = await srv.createHubServer({ port: 0, workspaceDir: path.join(tmpRoot, 'workspace'), baseDataDir: path.join(tmpRoot, 'data'), consoleDistDir: process.argv[4] }); try { const res = await fetch(hub.url + '/api/health'); if (!res.ok) throw new Error('bundled Hub health ' + res.status); } finally { await hub.close(); } } finally { fs.rmSync(tmpRoot, { recursive: true, force: true }); } console.log('Runtime ESM imports, sandbox smoke & real Hub boot verified'); })().catch((e) => { console.error(e); process.exit(1); });" (Join-Path $HubDest 'dist\server.js') (Join-Path $McpDest 'dist\index.js') (Join-Path $HubDest 'node_modules\@hi0\managed-agent\dist\index.js') (Join-Path $ConsoleParent 'dist')
 if ($LASTEXITCODE -ne 0) {
   throw "Bundled runtime ESM dependency verification failed"
 }
@@ -214,7 +214,7 @@ if (-not $SkipInstaller) {
     throw "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 (e.g. 'winget install JRSoftware.InnoSetup' or 'choco install innosetup'), set HI0_ISCC_BIN, or pass -SkipInstaller."
   }
 
-  $FileVersion = '0.3.4.0'
+  $FileVersion = '0.4.0.0'
   if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?') {
     $rev = if ($Matches[4]) { $Matches[4] } else { '0' }
     $FileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$rev"

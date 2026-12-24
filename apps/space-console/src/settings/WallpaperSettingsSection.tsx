@@ -182,81 +182,75 @@ export function WallpaperSettingsSection({
         }}
       />
 
-      {/* Block 1: System Wallpapers (Slot #1 = Custom Wallpaper) */}
+      {/* Block 1: System Wallpapers (Symmetrical 4x2 preset grid + header Custom Upload action) */}
       <div>
-        <div className="hi0-macset__section-label">{t('settings.wallpaper.sectionTitle')}</div>
+        <div className="hi0-macset__section-head">
+          <span className="hi0-macset__section-label">{t('settings.wallpaper.sectionTitle')}</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={uploadingWallpaper}
+            onClick={() => wallpaperInputRef.current?.click()}
+          >
+            <ImagePlus size={13} aria-hidden="true" />
+            <span>{t('settings.wallpaper.uploadButton')}</span>
+          </Button>
+        </div>
         <div className="hi0-macset__group">
-          <div className="hi0-macset__wp-grid">
-            {customWallpaperUrl ? (
-              <div className="hi0-macset__wp-card" data-selected={activeKey === 'custom'}>
-                <div className="hi0-macset__wp-thumb hi0-macset__wp-thumb--custom-filled">
-                  <button
-                    type="button"
-                    className="hi0-macset__wp-thumb-hit"
-                    aria-label={t('settings.wallpaper.customImage')}
-                    onClick={() => void selectWallpaper({ kind: 'custom' })}
-                  >
-                    <img
-                      src={customWallpaperUrl}
-                      alt=""
-                      loading="lazy"
-                      decoding="async"
-                      draggable={false}
-                      className="hi0-macset__wp-photo-img"
-                    />
-                  </button>
-                  <div className="hi0-macset__wp-custom-actions">
-                    <button
-                      type="button"
-                      className="hi0-macset__wp-custom-act"
-                      title={t('settings.wallpaper.choosePhoto')}
-                      aria-label={t('settings.wallpaper.choosePhoto')}
-                      disabled={uploadingWallpaper}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        wallpaperInputRef.current?.click();
-                      }}
-                    >
-                      {uploadingWallpaper ? (
-                        <LoaderCircle size={12} className="hi0-spin" aria-hidden="true" />
-                      ) : (
-                        <ImagePlus size={12} aria-hidden="true" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className="hi0-macset__wp-custom-act hi0-macset__wp-custom-act--danger"
-                      title={t('common.remove')}
-                      aria-label={t('common.remove')}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        onRemoveCustomWallpaper();
-                      }}
-                    >
-                      <Trash2 size={12} aria-hidden="true" />
-                    </button>
-                  </div>
-                </div>
-                <span className="hi0-macset__wp-name">{t('settings.wallpaper.customImage')}</span>
-              </div>
-            ) : (
+          {customWallpaperUrl ? (
+            <div
+              className="hi0-macset__row hi0-macset__wp-custom-banner"
+              data-selected={activeKey === 'custom'}
+            >
               <button
                 type="button"
-                className="hi0-macset__wp-card"
-                disabled={uploadingWallpaper}
-                onClick={() => wallpaperInputRef.current?.click()}
+                className="hi0-macset__wp-custom-banner-hit"
+                onClick={() => void selectWallpaper({ kind: 'custom' })}
               >
-                <span className="hi0-macset__wp-thumb hi0-macset__wp-thumb--upload">
-                  {uploadingWallpaper ? (
-                    <LoaderCircle size={18} className="hi0-spin" aria-hidden="true" />
-                  ) : (
-                    <ImagePlus size={18} strokeWidth={1.7} aria-hidden="true" />
-                  )}
+                <span className="hi0-macset__wp-custom-mini">
+                  <img
+                    src={customWallpaperUrl}
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    draggable={false}
+                    className="hi0-macset__wp-photo-img"
+                  />
                 </span>
-                <span className="hi0-macset__wp-name">{t('settings.wallpaper.customImage')}</span>
+                <span className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {t('settings.wallpaper.customImage')}
+                  </span>
+                </span>
               </button>
-            )}
+              <div className="hi0-macset__row-right">
+                {activeKey === 'custom' ? (
+                  <span className="hi0-macset__voice-active-pill">
+                    {t('settings.wallpaper.customActive')}
+                  </span>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void selectWallpaper({ kind: 'custom' })}
+                  >
+                    {t('settings.wallpaper.useCustom')}
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  className="hi0-macset__wp-custom-act hi0-macset__wp-custom-act--inline hi0-macset__wp-custom-act--danger"
+                  title={t('common.remove')}
+                  aria-label={t('common.remove')}
+                  onClick={onRemoveCustomWallpaper}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          ) : null}
 
+          <div className="hi0-macset__wp-grid">
             {WALLPAPER_PRESETS.map((preset) => {
               const key = `preset:${preset.id}`;
               return (

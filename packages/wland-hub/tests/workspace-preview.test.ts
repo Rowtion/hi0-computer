@@ -1869,3 +1869,68 @@ test('Async preview streaming: concurrent 10 MiB preview requests stream without
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Async preview streaming: HTML CSP confinement and streamed hi0_ql=1 QuickLook escape bridge', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-ql-'));
+  const spaceDir = join(root, 'space');
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+  const htmlBody = '<!doctype html><html><body><h1>Hello QuickLook</h1></body></html>';
+  writeFileSync(join(spaceDir, 'out', 'index.html'), htmlBody, 'utf8');
+  writeFileSync(join(spaceDir, 'out', 'empty.html'), '', 'utf8');
+  writeFileSync(join(spaceDir, 'out', 'note.txt'), 'plain text', 'utf8');
+
+  const preview = createWorkspacePreviewController({
+    getWorkspaceDir: () => spaceDir,
+  });
+  const bound = await preview.start();
+
+  try {
+    const htmlUrl = preview.issueFilePreviewUrl('out/index.html');
+    const emptyHtmlUrl = preview.issueFilePreviewUrl('out/empty.html');
+    const txtUrl = preview.issueFilePreviewUrl('out/note.txt');
+    assert.ok(htmlUrl && emptyHtmlUrl && txtUrl);
+
+    // 1. Standard HTML GET gets P1-S5 CSP and exact body without bridge
+    const plainHtmlRes = await fetch(htmlUrl);
+    assert.equal(plainHtmlRes.status, 200);
+    const csp = plainHtmlRes.headers.get('content-security-policy') ?? '';
+    assert.match(csp, new RegExp(`default-src http://127\\.0\\.0\\.1:${bound.port} data: blob:`));
+    assert.match(csp, new RegExp(`connect-src http://127\\.0\\.0\\.1:${bound.port};`));
+    assert.equal(await plainHtmlRes.text(), htmlBody);
+
+    // 2. HTML GET with ?hi0_ql=1 streams original HTML + escape bridge with matching Content-Length
+    const qlHtmlRes = await fetch(`${htmlUrl}?hi0_ql=1`);
+    assert.equal(qlHtmlRes.status, 200);
+    const qlHtmlText = await qlHtmlRes.text();
+    assert.equal(
+      Number(qlHtmlRes.headers.get('content-length')),
+      Buffer.byteLength(qlHtmlText, 'utf8'),
+    );
+    assert.ok(qlHtmlText.startsWith(htmlBody));
+    assert.match(qlHtmlText, /hi0-quicklook-escape/);
+
+    // 3. Zero-byte HTML GET with ?hi0_ql=1 returns only the escape bridge with matching Content-Length
+    const emptyQlRes = await fetch(`${emptyHtmlUrl}?hi0_ql=1`);
+    assert.equal(emptyQlRes.status, 200);
+    const emptyQlText = await emptyQlRes.text();
+    assert.equal(
+      Number(emptyQlRes.headers.get('content-length')),
+      Buffer.byteLength(emptyQlText, 'utf8'),
+    );
+    assert.match(emptyQlText, /hi0-quicklook-escape/);
+
+    // 4. HTML HEAD with ?hi0_ql=1 returns raw file size and empty body
+    const headQlRes = await fetch(`${htmlUrl}?hi0_ql=1`, { method: 'HEAD' });
+    assert.equal(headQlRes.status, 200);
+    assert.equal(headQlRes.headers.get('content-length'), String(Buffer.byteLength(htmlBody, 'utf8')));
+    assert.equal(await headQlRes.text(), '');
+
+    // 5. Non-HTML GET with ?hi0_ql=1 does NOT inject the escape bridge
+    const txtQlRes = await fetch(`${txtUrl}?hi0_ql=1`);
+    assert.equal(txtQlRes.status, 200);
+    assert.equal(await txtQlRes.text(), 'plain text');
+  } finally {
+    await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

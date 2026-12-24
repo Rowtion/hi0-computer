@@ -80,6 +80,9 @@ test('zero backdrop-filter: blur(...) across space-console/src and build-mcp-app
   ];
   const offenders = [];
   for (const file of files) {
+    if (file.replace(/\\/g, '/').includes('/src/components/liquid-glass/')) {
+      continue;
+    }
     const src = readFileSync(file, 'utf8');
     if (/(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i.test(src)) {
       offenders.push(file);

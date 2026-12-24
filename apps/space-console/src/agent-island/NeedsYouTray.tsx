@@ -1,0 +1,509 @@
+import React, { useMemo, useState } from 'react';
+import { Check, ChevronUp, Hand, ShieldAlert, Wrench, X } from 'lucide-react';
+import { useI18n } from '../i18n';
+import { formatActivitySummary } from '../lib/activity-summary';
+import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-agent/types';
+import type { BlockedAgentNotice } from '../types/activity';
+import { Badge, Button, Input } from '../ui';
+import { RollingNumber } from './MotionPrimitives';
+
+export interface NeedsYouApprovalItem {
+  id: string;
+  connector?: string;
+  tool?: string;
+  toolName?: string;
+  summary?: string;
+  description?: string;
+  argsPreview?: string;
+  args?: Record<string, unknown>;
+  argHash?: string;
+  argumentHash?: string;
+  createdAt?: number;
+}
+
+export interface NeedsYouCountInput {
+  pendingQuestion?: ManagedQuestionRequest | null;
+  awaitingHuman?: boolean;
+  blockedNotice?: BlockedAgentNotice | null;
+  blockedEgressDomain?: string | null;
+  pendingApprovals?: readonly NeedsYouApprovalItem[] | null;
+}
+
+export function countNeedsYouDecisions(input: NeedsYouCountInput): number {
+  let count = 0;
+  if (input.pendingQuestion) count += 1;
+  if (input.awaitingHuman) count += 1;
+  if (input.blockedNotice) count += 1;
+  if (input.blockedEgressDomain) count += 1;
+  if (input.pendingApprovals && input.pendingApprovals.length > 0) {
+    count += input.pendingApprovals.length;
+  }
+  return count;
+}
+
+/**
+ * Security gate: every human authorization / takeover / firewall / question mutation inside
+ * the Needs-You tray requires a physical user gesture (`ev.isTrusted === true`).
+ */
+export function isTrustedPhysicalEvent(ev: {
+  isTrusted?: boolean;
+  nativeEvent?: { isTrusted?: boolean };
+}): boolean {
+  if (ev.nativeEvent && typeof ev.nativeEvent.isTrusted === 'boolean') {
+    return ev.nativeEvent.isTrusted === true;
+  }
+  return ev.isTrusted === true;
+}
+
+function questionNeedsFreeform(item: ManagedQuestionItem): boolean {
+  return Boolean(item.allowFreeForm) || !item.options || item.options.length === 0;
+}
+
+function formatApprovalPreview(item: NeedsYouApprovalItem): string {
+  if (item.summary && item.summary.trim()) return item.summary.trim();
+  if (item.description && item.description.trim()) return item.description.trim();
+  if (item.argsPreview && item.argsPreview.trim()) return item.argsPreview.trim();
+  if (item.args && typeof item.args === 'object') {
+    try {
+      const raw = JSON.stringify(item.args);
+      return raw.length > 120 ? `${raw.slice(0, 117)}…` : raw;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export interface NeedsYouTrayProps {
+  pendingQuestion?: ManagedQuestionRequest | null;
+  onAnswerQuestion?: (
+    requestId: string,
+    answers: Record<string, string | string[]>,
+    action?: 'answered' | 'declined',
+  ) => Promise<unknown> | void;
+  awaitingHuman?: boolean;
+  takeoverReason?: string | null;
+  onHandback?: () => void;
+  blockedNotice?: BlockedAgentNotice | null;
+  controlLocked?: boolean;
+  onResolveBlockedNotice?: () => void;
+  onDismissBlocked?: () => void;
+  blockedEgressDomain?: string | null;
+  allowingDomain?: boolean;
+  onAllowDomain?: (domain: string) => void;
+  onDismissDomain?: (domain: string) => void;
+  pendingApprovals?: readonly NeedsYouApprovalItem[];
+  decidingApprovalId?: string | null;
+  onDecideApproval?: (
+    id: string,
+    decision: 'approve' | 'deny',
+  ) => Promise<unknown> | void;
+  onCollapse?: () => void;
+}
+
+export function NeedsYouTray({
+  pendingQuestion = null,
+  onAnswerQuestion,
+  awaitingHuman = false,
+  takeoverReason = null,
+  onHandback,
+  blockedNotice = null,
+  controlLocked = false,
+  onResolveBlockedNotice,
+  onDismissBlocked,
+  blockedEgressDomain = null,
+  allowingDomain = false,
+  onAllowDomain,
+  onDismissDomain,
+  pendingApprovals = [],
+  decidingApprovalId = null,
+  onDecideApproval,
+  onCollapse,
+}: NeedsYouTrayProps) {
+  const { t, locale } = useI18n();
+  const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
+  const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
+  const [submittingQuestion, setSubmittingQuestion] = useState(false);
+
+  const totalCount = countNeedsYouDecisions({
+    pendingQuestion,
+    awaitingHuman,
+    blockedNotice,
+    blockedEgressDomain,
+    pendingApprovals,
+  });
+
+  const toggleOption = (q: ManagedQuestionItem, optionValue: string) => {
+    setSelectedByQ((prev) => {
+      const cur = prev[q.id] ?? [];
+      if (q.allowMultiple) {
+        const next = cur.includes(optionValue)
+          ? cur.filter((v) => v !== optionValue)
+          : [...cur, optionValue];
+        return { ...prev, [q.id]: next };
+      }
+      return {
+        ...prev,
+        [q.id]: cur[0] === optionValue ? [] : [optionValue],
+      };
+    });
+  };
+
+  const resolvedAnswers = useMemo(() => {
+    const out: Record<string, string | string[]> = {};
+    if (!pendingQuestion) return out;
+    for (const q of pendingQuestion.questions) {
+      const chosen = selectedByQ[q.id] ?? [];
+      const free = (freeformByQ[q.id] ?? '').trim();
+      if (q.allowMultiple) {
+        const merged = free ? [...chosen, free] : chosen;
+        if (merged.length > 0) out[q.id] = merged;
+      } else {
+        const single = free || chosen[0] || '';
+        if (single) out[q.id] = single;
+      }
+    }
+    return out;
+  }, [freeformByQ, pendingQuestion, selectedByQ]);
+
+  const answeredCount = Object.keys(resolvedAnswers).length;
+  const canSubmitQuestion = pendingQuestion
+    ? pendingQuestion.allowPartialAnswers
+      ? answeredCount > 0
+      : answeredCount >= pendingQuestion.questions.length && pendingQuestion.questions.length > 0
+    : false;
+
+  const submitQuestionTrusted = async (
+    ev: React.MouseEvent | React.KeyboardEvent,
+    action: 'answered' | 'declined',
+  ) => {
+    if (!isTrustedPhysicalEvent(ev) || !pendingQuestion || !onAnswerQuestion || submittingQuestion) {
+      return;
+    }
+    if (action === 'answered' && !canSubmitQuestion) return;
+    setSubmittingQuestion(true);
+    try {
+      await Promise.resolve(
+        onAnswerQuestion(
+          pendingQuestion.requestId,
+          action === 'answered' ? resolvedAnswers : {},
+          action,
+        ),
+      );
+      setSelectedByQ({});
+      setFreeformByQ({});
+    } finally {
+      setSubmittingQuestion(false);
+    }
+  };
+
+  return (
+    <div className="hi0-di-needs-you" data-needs-you-count={totalCount}>
+      <div className="hi0-di-needs-you__header">
+        <div className="hi0-di-needs-you__title-row">
+          <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+          <strong className="hi0-di-needs-you__title">{t('drawer.needsYou.title')}</strong>
+          <span className="hi0-di-lock-pill__badge">
+            <RollingNumber value={String(totalCount)} />
+          </span>
+        </div>
+        {onCollapse ? (
+          <button
+            type="button"
+            className="hi0-di-micro-btn"
+            aria-label={t('drawer.needsYou.collapseAria')}
+            title={t('drawer.needsYou.collapseAria')}
+            onClick={(ev) => {
+              if (!isTrustedPhysicalEvent(ev)) return;
+              onCollapse();
+            }}
+          >
+            <ChevronUp size={13} aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+
+      <div className="hi0-di-needs-you__cards">
+        {/* 1. Structured Agent Clarifying Question (`ask_user_questions`) */}
+        {pendingQuestion ? (
+          <section
+            className="hi0-di-decision-card"
+            data-decision-kind="question"
+            aria-label={t('managed.question.cardAria')}
+          >
+            <div className="hi0-di-decision-card__questions">
+              {pendingQuestion.questions.map((q) => {
+                const chosen = selectedByQ[q.id] ?? [];
+                const showFree = questionNeedsFreeform(q);
+                return (
+                  <div key={q.id} className="hi0-di-decision-card__qitem">
+                    <div className="hi0-di-decision-card__qhead">
+                      {q.header ? (
+                        <Badge size="sm" tone="warning">
+                          {q.header}
+                        </Badge>
+                      ) : null}
+                      <span className="hi0-di-decision-card__qtext">{q.question}</span>
+                    </div>
+
+                    {q.options && q.options.length > 0 ? (
+                      <div
+                        className="hi0-di-decision-card__opts"
+                        role="group"
+                        aria-label={q.question}
+                      >
+                        {q.options.map((opt) => {
+                          const val = opt.label || opt.id;
+                          const active = chosen.includes(val);
+                          return (
+                            <Button
+                              key={opt.id}
+                              size="sm"
+                              variant={active ? 'primary' : 'secondary'}
+                              aria-pressed={active}
+                              disabled={submittingQuestion}
+                              onClick={(ev) => {
+                                if (!isTrustedPhysicalEvent(ev)) return;
+                                toggleOption(q, val);
+                              }}
+                            >
+                              {active ? <Check size={12} aria-hidden="true" /> : null}
+                              <span>{opt.label}</span>
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+
+                    {showFree ? (
+                      <Input
+                        label={t('managed.question.freeformLabel')}
+                        hideLabel={Boolean(q.options && q.options.length > 0)}
+                        placeholder={t('managed.question.freeformPlaceholder')}
+                        value={freeformByQ[q.id] ?? ''}
+                        disabled={submittingQuestion}
+                        onChange={(ev) =>
+                          setFreeformByQ((prev) => ({ ...prev, [q.id]: ev.target.value }))
+                        }
+                        onKeyDown={(ev) => {
+                          if (
+                            ev.key === 'Enter' &&
+                            !ev.nativeEvent.isComposing &&
+                            canSubmitQuestion
+                          ) {
+                            ev.preventDefault();
+                            void submitQuestionTrusted(ev, 'answered');
+                          }
+                        }}
+                      />
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="hi0-di-decision-card__actions">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={submittingQuestion}
+                data-action="decline-question"
+                onClick={(ev) => void submitQuestionTrusted(ev, 'declined')}
+              >
+                <span>{t('managed.question.decline')}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={submittingQuestion}
+                disabled={!canSubmitQuestion}
+                data-action="answer-question"
+                onClick={(ev) => void submitQuestionTrusted(ev, 'answered')}
+              >
+                <Check size={12} aria-hidden="true" />
+                <span>{t('managed.question.submit')}</span>
+              </Button>
+            </div>
+          </section>
+        ) : null}
+
+        {/* 2. Human Takeover (`human_takeover` / `AWAITING_HUMAN`) */}
+        {awaitingHuman ? (
+          <section className="hi0-di-decision-card" data-decision-kind="takeover">
+            <div className="hi0-di-decision-card__row">
+              <span className="hi0-di-alert__ring" aria-hidden="true">
+                <Hand size={14} />
+              </span>
+              <div className="hi0-di-decision-card__copy">
+                <strong className="hi0-di-decision-card__label">
+                  {t('desktop.control.awaitingHuman')}
+                </strong>
+                {takeoverReason ? (
+                  <span className="hi0-di-decision-card__sub">{takeoverReason}</span>
+                ) : null}
+              </div>
+              {onHandback ? (
+                <button
+                  type="button"
+                  className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                  data-action="hand-back"
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    onHandback();
+                  }}
+                >
+                  <Hand size={10.5} aria-hidden="true" />
+                  <span>{t('drawer.action.handBack')}</span>
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {/* 3. Blocked Agent Action Request while Human Locked */}
+        {blockedNotice ? (
+          <section className="hi0-di-decision-card" data-decision-kind="blocked-notice">
+            <div className="hi0-di-decision-card__row">
+              <span className="hi0-di-alert__ring" aria-hidden="true">
+                <Hand size={14} />
+              </span>
+              <div className="hi0-di-decision-card__copy">
+                <strong className="hi0-di-decision-card__label">
+                  {t('drawer.requestSummary', {
+                    summary: formatActivitySummary(blockedNotice, locale),
+                  })}
+                </strong>
+              </div>
+              {onResolveBlockedNotice ? (
+                <button
+                  type="button"
+                  className="hi0-di-alert__cta"
+                  data-action={controlLocked ? 'unlock-human' : 'hand-back'}
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    onResolveBlockedNotice();
+                  }}
+                >
+                  {controlLocked ? t('drawer.action.unlock') : t('drawer.action.handBack')}
+                </button>
+              ) : null}
+              {onDismissBlocked ? (
+                <button
+                  type="button"
+                  className="hi0-di-micro-btn"
+                  aria-label={t('drawer.action.dismissRequestAria')}
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    onDismissBlocked();
+                  }}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {/* 4. Outbound Egress Firewall Domain Quick-Allow */}
+        {blockedEgressDomain ? (
+          <section className="hi0-di-decision-card" data-decision-kind="egress-domain">
+            <div className="hi0-di-decision-card__row">
+              <span className="hi0-di-alert__ring" aria-hidden="true">
+                <ShieldAlert size={14} />
+              </span>
+              <div className="hi0-di-decision-card__copy">
+                <strong className="hi0-di-decision-card__label">
+                  {t('drawer.state.blockedDomain', { domain: blockedEgressDomain })}
+                </strong>
+              </div>
+              {onAllowDomain ? (
+                <button
+                  type="button"
+                  className="hi0-di-alert__cta"
+                  data-action="allow-domain"
+                  disabled={allowingDomain}
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    onAllowDomain(blockedEgressDomain);
+                  }}
+                >
+                  {t('drawer.action.allowDomain')}
+                </button>
+              ) : null}
+              {onDismissDomain ? (
+                <button
+                  type="button"
+                  className="hi0-di-micro-btn"
+                  aria-label={t('drawer.action.dismissRequestAria')}
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    onDismissDomain(blockedEgressDomain);
+                  }}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {/* 5. SHA-256 Argument-Hash Connector Action Approvals */}
+        {pendingApprovals.map((item) => {
+          const toolLabel = item.toolName || item.tool || 'connector_call';
+          const connectorLabel = (item.connector || 'connector').toUpperCase();
+          const preview = formatApprovalPreview(item);
+          const hashTag = (item.argHash || item.argumentHash || '').slice(0, 8);
+          const busy = decidingApprovalId === item.id;
+          return (
+            <section
+              key={item.id}
+              className="hi0-di-decision-card"
+              data-decision-kind="connector-approval"
+            >
+              <div className="hi0-di-decision-card__top">
+                <span className="hi0-di-alert__ring" aria-hidden="true">
+                  <Wrench size={13} />
+                </span>
+                <Badge size="sm" tone="warning">
+                  {connectorLabel}
+                </Badge>
+                <strong className="hi0-di-decision-card__tool">{toolLabel}</strong>
+                {hashTag ? (
+                  <span className="hi0-di-decision-card__hash">#{hashTag}</span>
+                ) : null}
+              </div>
+              {preview ? <p className="hi0-di-decision-card__preview">{preview}</p> : null}
+              <div className="hi0-di-decision-card__actions">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  data-action="deny-connector"
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    void onDecideApproval?.(item.id, 'deny');
+                  }}
+                >
+                  <span>{t('security.approval.deny')}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={busy}
+                  data-action="approve-connector"
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    void onDecideApproval?.(item.id, 'approve');
+                  }}
+                >
+                  <Check size={12} aria-hidden="true" />
+                  <span>{t('drawer.needsYou.approve')}</span>
+                </Button>
+              </div>
+            </section>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

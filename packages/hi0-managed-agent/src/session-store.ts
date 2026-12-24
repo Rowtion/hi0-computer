@@ -1,0 +1,2168 @@
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  MANAGED_EFFORT_MODES,
+  MANAGED_SESSION_STATUSES,
+  type ManagedAgentStatusResponse,
+  type ManagedAuthKind,
+  type ManagedConfiguredProviderSummary,
+  type ManagedCustomProfileId,
+  type ManagedCustomProfileUpsert,
+  type ManagedCustomRelayProfile,
+  type ManagedEffortMode,
+  type ManagedMessage,
+  type ManagedModelInfo,
+  type ManagedProviderConfigUpdate,
+  type ManagedProviderId,
+  type ManagedProviderPreset,
+  type ManagedProviderPublicConfig,
+  type ManagedQuestionRequest,
+  type ManagedRelayProtocol,
+  type ManagedSessionDetail,
+  type ManagedSessionEvent,
+  type ManagedSessionEventInput,
+  type ManagedSessionStatus,
+  type ManagedSessionSummary,
+  type ManagedToolTrace,
+} from '@hi0/protocol';
+import {
+  hydrateExternalCatalogCache,
+  inferModelCapabilities,
+  type ExternalCatalogCachePayload,
+} from './model-catalog.js';
+import {
+  MANAGED_PROVIDER_PRESETS,
+  getManagedProviderPreset,
+  isCustomProfileId,
+  isLoopbackUrl,
+  isValidManagedProviderId,
+  maskApiKey,
+  mintCustomProfileId,
+  normalizeRelayProtocol,
+} from './providers.js';
+import {
+  createDurableSessionId,
+  hardenSqliteFilePermissions,
+  openManagedSqliteDb,
+} from './sqlite-world.js';
+import { redactSecrets } from './untrusted.js';
+import {
+  buildCjkFtsQueryTerms,
+  tokenizeForCjkFts,
+  type ManagedHistoryRecallItem,
+} from './user-memory.js';
+
+export const DEFAULT_AGENT_BLUEPRINT_ID = 'default-operator';
+
+export interface AgentBlueprintRecord {
+  id: string;
+  name: string;
+  description: string;
+  systemPrompt: string;
+  isBuiltin: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
+  AgentBlueprintRecord,
+  'createdAt' | 'updatedAt'
+> = {
+  id: DEFAULT_AGENT_BLUEPRINT_ID,
+  name: 'Hi0 Operator',
+  description:
+    'Built-in local Managed Agent powered by fx workflow instructions, sandboxed /workspace primitives, and Whole-Computer GUI tools.',
+  // Built-in operator derives its full prompt from `composeManagedAgentInstructions()` in `prompts.ts`.
+  systemPrompt: '',
+  isBuiltin: true,
+};
+
+const VALID_EFFORT_MODES = new Set<string>(MANAGED_EFFORT_MODES);
+const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
+
+const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
+  'id',
+  'profileId',
+  'sessionId',
+  'agentId',
+  'turnId',
+  'activeTurnId',
+  'queryId',
+  'messageId',
+  'callId',
+  'toolName',
+  'activeToolName',
+  'phase',
+  'requestId',
+  'provider',
+  'providerId',
+  'activeProvider',
+  'protocol',
+  'model',
+  'verifiedModel',
+  'source',
+  'stage',
+  'status',
+  'role',
+  'mode',
+  'type',
+  'action',
+  'stopReason',
+  'queuedAs',
+  'code',
+]);
+
+export interface StoredProviderOAuthToken {
+  accessToken: string;
+  refreshToken?: string;
+  accountLabel?: string;
+  expiresAt?: number;
+}
+
+export interface ResolvedProviderCredentials {
+  provider: ManagedProviderId;
+  label?: string;
+  protocol?: ManagedRelayProtocol;
+  authKind: ManagedAuthKind;
+  model: string;
+  baseUrl: string;
+  effortMode: ManagedEffortMode;
+  apiKey?: string;
+  oauth?: StoredProviderOAuthToken;
+  discoveredModels?: string[];
+}
+
+export interface ManagedSessionStoreOptions {
+  /** Existing `DatabaseSync` instance (e.g. shared with `SqliteDurableWorld`). */
+  db?: DatabaseSync;
+  /** SQLite file path (or `':memory:'`) when opening a dedicated DB connection or hardening file perms. */
+  dbPath?: string;
+  /** Whether to reset interrupted `'running'`/`'waiting_*'` sessions to `'idle'` on startup. Default `true`. */
+  recoverRunningOnOpen?: boolean;
+}
+
+interface ProviderCredentialRow {
+  provider_id: string;
+  label: string | null;
+  protocol: string | null;
+  model: string | null;
+  base_url: string | null;
+  api_key: string | null;
+  oauth_access_token: string | null;
+  oauth_refresh_token: string | null;
+  oauth_account_label: string | null;
+  oauth_expires_at: number | null;
+  discovered_models_json: string | null;
+  last_latency_ms: number | null;
+  last_tested_at: number | null;
+  created_at: number | null;
+  updated_at: number;
+}
+
+interface TransientProbeCacheEntry {
+  models?: string[];
+  modelInfos?: ManagedModelInfo[];
+  lastLatencyMs?: number;
+  lastTestedAt?: number;
+}
+
+interface SessionRow {
+  id: string;
+  agent_id: string;
+  title: string;
+  status: string;
+  provider: string;
+  model: string;
+  last_message_preview: string | null;
+  pending_question_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface MessageRow {
+  seq: number;
+  id: string;
+  session_id: string;
+  role: string;
+  text: string;
+  thought: string | null;
+  mode: string | null;
+  is_sidecar: number | null;
+  query_id: string | null;
+  tool_traces_json: string | null;
+  stop_reason: string | null;
+  created_at: number;
+}
+
+interface EventRow {
+  seq: number;
+  session_id: string;
+  type: string;
+  payload_json: string;
+  timestamp: number;
+}
+
+function summarizePreview(text: string, maxLen = 140): string {
+  const collapsed = redactSecrets(text).replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
+function deriveSessionTitle(text: string): string {
+  const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
+  if (!clean) return 'New Session';
+  return clean.length <= 56 ? clean : `${clean.slice(0, 55)}…`;
+}
+
+/**
+ * SQLite WAL persistence store for Hi0 Managed Agents, Sessions, Messages,
+ * monotonic SSE Replay Events, and masked BYOK/OAuth Provider Credentials.
+ */
+export class ManagedSessionStore {
+  readonly db: DatabaseSync;
+  readonly dbPath: string | null;
+  private readonly ownsDb: boolean;
+  private readonly emitter = new EventEmitter();
+  private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
+  private txCounter = 0;
+  private fts5Enabled = false;
+  private closed = false;
+
+  constructor(options: ManagedSessionStoreOptions = {}) {
+    if (!options.db && !options.dbPath) {
+      this.db = openManagedSqliteDb(':memory:');
+      this.dbPath = null;
+      this.ownsDb = true;
+    } else if (options.db) {
+      this.db = options.db;
+      this.dbPath =
+        options.dbPath && options.dbPath !== ':memory:' ? resolve(options.dbPath) : null;
+      this.ownsDb = false;
+      if (this.dbPath) {
+        hardenSqliteFilePermissions(this.dbPath);
+      }
+    } else {
+      const rawPath = options.dbPath!;
+      this.db = openManagedSqliteDb(rawPath);
+      this.dbPath = rawPath === ':memory:' ? null : resolve(rawPath);
+      this.ownsDb = true;
+    }
+
+    this.emitter.setMaxListeners(0);
+    this.initSchema();
+    this.backfillMessageSearchIndex();
+    this.seedDefaultAgentBlueprint();
+    this.hydrateCachedExternalCatalog();
+
+    if (options.recoverRunningOnOpen !== false) {
+      this.recoverInterruptedSessions();
+    }
+
+    if (this.dbPath) {
+      hardenSqliteFilePermissions(this.dbPath);
+    }
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agents (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        system_prompt TEXT NOT NULL,
+        is_builtin INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_credentials (
+        provider_id TEXT PRIMARY KEY,
+        label TEXT,
+        protocol TEXT,
+        model TEXT,
+        base_url TEXT,
+        api_key TEXT,
+        oauth_access_token TEXT,
+        oauth_refresh_token TEXT,
+        oauth_account_label TEXT,
+        oauth_expires_at INTEGER,
+        discovered_models_json TEXT,
+        last_latency_ms INTEGER,
+        last_tested_at INTEGER,
+        created_at INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_sessions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id),
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        last_message_preview TEXT,
+        pending_question_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_managed_sessions_updated
+        ON managed_sessions (updated_at DESC, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS managed_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL REFERENCES managed_sessions(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        thought TEXT,
+        mode TEXT,
+        is_sidecar INTEGER NOT NULL DEFAULT 0,
+        query_id TEXT,
+        tool_traces_json TEXT,
+        stop_reason TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_managed_messages_session_seq
+        ON managed_messages (session_id, seq ASC);
+
+      CREATE TABLE IF NOT EXISTS managed_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        timestamp INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
+        ON managed_events (session_id, seq ASC);
+    `);
+
+    // Official standalone Node 22.14 binaries compile node:sqlite without SQLITE_ENABLE_FTS5;
+    // enable FTS5 when compiled in and degrade cleanly to indexed LIKE search otherwise.
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS managed_messages_fts USING fts5(
+          indexed_text,
+          message_seq UNINDEXED,
+          session_id UNINDEXED,
+          role UNINDEXED,
+          created_at UNINDEXED,
+          tokenize='unicode61'
+        );
+      `);
+      this.fts5Enabled = true;
+    } catch {
+      this.fts5Enabled = false;
+    }
+
+    // Forward-compatible column migration for existing SQLite databases on disk
+    const existingCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(provider_credentials)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addCols: Array<[string, string]> = [
+      ['label', 'TEXT'],
+      ['protocol', 'TEXT'],
+      ['discovered_models_json', 'TEXT'],
+      ['last_latency_ms', 'INTEGER'],
+      ['last_tested_at', 'INTEGER'],
+      ['created_at', 'INTEGER'],
+    ];
+    for (const [colName, colType] of addCols) {
+      if (!existingCols.has(colName)) {
+        this.db.exec(`ALTER TABLE provider_credentials ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+
+    const existingMsgCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_messages)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addMsgCols: Array<[string, string]> = [
+      ['is_sidecar', 'INTEGER NOT NULL DEFAULT 0'],
+      ['query_id', 'TEXT'],
+    ];
+    for (const [colName, colType] of addMsgCols) {
+      if (!existingMsgCols.has(colName)) {
+        this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+  }
+
+  private backfillMessageSearchIndex(): void {
+    if (!this.fts5Enabled) return;
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(CAST(message_seq AS INTEGER)), 0) AS max_seq FROM managed_messages_fts')
+      .get() as { max_seq?: number } | undefined;
+    const maxIndexedSeq = typeof maxRow?.max_seq === 'number' ? maxRow.max_seq : 0;
+    const pending = this.db
+      .prepare(
+        `SELECT seq, session_id, role, text, created_at
+         FROM managed_messages
+         WHERE seq > ? AND is_sidecar = 0
+         ORDER BY seq ASC`,
+      )
+      .all(maxIndexedSeq) as Array<{
+      seq: number;
+      session_id: string;
+      role: string;
+      text: string;
+      created_at: number;
+    }>;
+    if (pending.length === 0) return;
+
+    this.runInSavepoint(() => {
+      const insertFts = this.db.prepare(
+        `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const row of pending) {
+        const indexed = tokenizeForCjkFts(row.text);
+        if (!indexed) continue;
+        insertFts.run(indexed, row.seq, row.session_id, row.role, row.created_at);
+      }
+    });
+  }
+
+  private runInSavepoint<T>(fn: () => T): T {
+    const sp = `sp_store_${++this.txCounter}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = fn();
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        // Ignore rollback cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  private hardenPermissions(): void {
+    if (this.dbPath) {
+      hardenSqliteFilePermissions(this.dbPath);
+    }
+  }
+
+  private seedDefaultAgentBlueprint(): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO agents (id, name, description, system_prompt, is_builtin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT(id) DO NOTHING`,
+      )
+      .run(
+        BUILTIN_DEFAULT_OPERATOR_BLUEPRINT.id,
+        BUILTIN_DEFAULT_OPERATOR_BLUEPRINT.name,
+        BUILTIN_DEFAULT_OPERATOR_BLUEPRINT.description,
+        BUILTIN_DEFAULT_OPERATOR_BLUEPRINT.systemPrompt,
+        now,
+        now,
+      );
+  }
+
+  getAgent(id = DEFAULT_AGENT_BLUEPRINT_ID): AgentBlueprintRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, name, description, system_prompt, is_builtin, created_at, updated_at FROM agents WHERE id = ?',
+      )
+      .get(id) as
+      | {
+          id: string;
+          name: string;
+          description: string;
+          system_prompt: string;
+          is_builtin: number;
+          created_at: number;
+          updated_at: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      systemPrompt: row.system_prompt,
+      isBuiltin: row.is_builtin === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listAgents(): AgentBlueprintRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, name, description, system_prompt, is_builtin, created_at, updated_at FROM agents ORDER BY is_builtin DESC, created_at ASC',
+      )
+      .all() as unknown as Array<{
+      id: string;
+      name: string;
+      description: string;
+      system_prompt: string;
+      is_builtin: number;
+      created_at: number;
+      updated_at: number;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      systemPrompt: row.system_prompt,
+      isBuiltin: row.is_builtin === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  upsertAgent(input: {
+    id: string;
+    name: string;
+    description: string;
+    systemPrompt: string;
+  }): AgentBlueprintRecord {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO agents (id, name, description, system_prompt, is_builtin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           system_prompt = excluded.system_prompt,
+           updated_at = excluded.updated_at`,
+      )
+      .run(input.id, input.name, input.description, input.systemPrompt, now, now);
+    return this.getAgent(input.id)!;
+  }
+
+  private getSetting(key: string): string | null {
+    const row = this.db
+      .prepare('SELECT value FROM managed_settings WHERE key = ?')
+      .get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  private setSetting(key: string, value: string | null): void {
+    if (value === null) {
+      this.db.prepare('DELETE FROM managed_settings WHERE key = ?').run(key);
+      return;
+    }
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO managed_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, value, now);
+  }
+
+  private getActiveProviderId(): ManagedProviderId {
+    const stored = this.getSetting('active_provider');
+    if (stored && isValidManagedProviderId(stored)) {
+      return stored;
+    }
+    return 'anthropic';
+  }
+
+  private getEffortMode(): ManagedEffortMode {
+    const stored = this.getSetting('effort_mode');
+    if (stored && VALID_EFFORT_MODES.has(stored)) {
+      return stored as ManagedEffortMode;
+    }
+    return 'auto_fast';
+  }
+
+  private listRawCredentialRows(): ProviderCredentialRow[] {
+    return this.db
+      .prepare(
+        `SELECT provider_id, label, protocol, model, base_url, api_key,
+                oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
+                discovered_models_json, last_latency_ms, last_tested_at, created_at, updated_at
+         FROM provider_credentials
+         ORDER BY COALESCE(created_at, updated_at) ASC, provider_id ASC`,
+      )
+      .all() as unknown as ProviderCredentialRow[];
+  }
+
+  private getRawCredentialRow(providerId: ManagedProviderId): ProviderCredentialRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT provider_id, label, protocol, model, base_url, api_key,
+                oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
+                discovered_models_json, last_latency_ms, last_tested_at, created_at, updated_at
+         FROM provider_credentials
+         WHERE provider_id = ?`,
+      )
+      .get(providerId) as ProviderCredentialRow | undefined;
+  }
+
+  private collectRawSecrets(): string[] {
+    const secrets: string[] = [];
+    for (const row of this.listRawCredentialRows()) {
+      for (const candidate of [row.api_key, row.oauth_access_token, row.oauth_refresh_token]) {
+        if (typeof candidate === 'string') {
+          const trimmed = candidate.trim();
+          if (trimmed.length >= 6) {
+            secrets.push(trimmed);
+          }
+        }
+      }
+    }
+    secrets.sort((a, b) => b.length - a.length);
+    return secrets;
+  }
+
+  private scrubString(text: string): string {
+    if (!text) return text;
+    let out = redactSecrets(text);
+    for (const secret of this.collectRawSecrets()) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join('[REDACTED]');
+      }
+    }
+    return out;
+  }
+
+  private scrubStructured<T>(value: T, parentKey?: string): T {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string') {
+      if (parentKey && STRUCTURAL_UNSCRUBBED_KEYS.has(parentKey)) {
+        return value;
+      }
+      return this.scrubString(value) as unknown as T;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.scrubStructured(item)) as unknown as T;
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = this.scrubStructured(v, k);
+      }
+      return out as T;
+    }
+    return value;
+  }
+
+  private getPreset(providerId: ManagedProviderId): ManagedProviderPreset {
+    if (isValidManagedProviderId(providerId)) {
+      return getManagedProviderPreset(providerId);
+    }
+    return MANAGED_PROVIDER_PRESETS[0]!;
+  }
+
+  private parseDiscoveredModels(
+    rawJson: string | null | undefined,
+    providerId: ManagedProviderId,
+    protocol?: ManagedRelayProtocol,
+  ): { models?: string[]; modelInfos?: ManagedModelInfo[] } {
+    if (!rawJson) return {};
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (!Array.isArray(parsed) || parsed.length === 0) return {};
+      const infos: ManagedModelInfo[] = [];
+      const seen = new Set<string>();
+      for (const item of parsed) {
+        if (typeof item === 'string' && item.trim()) {
+          const id = item.trim();
+          if (!seen.has(id)) {
+            seen.add(id);
+            infos.push(inferModelCapabilities(id, providerId, protocol, 'live'));
+          }
+        } else if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+          const obj = item as ManagedModelInfo;
+          const id = obj.id.trim();
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            infos.push({
+              ...inferModelCapabilities(id, providerId, protocol, obj.source ?? 'live'),
+              ...obj,
+              id,
+            });
+          }
+        }
+      }
+      if (infos.length === 0) return {};
+      return {
+        models: infos.map((m) => m.id),
+        modelInfos: infos,
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  private hydrateCachedExternalCatalog(): void {
+    const raw = this.getSetting('external_model_catalog_cache_v1');
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as ExternalCatalogCachePayload;
+      hydrateExternalCatalogCache(parsed);
+    } catch {
+      // Ignore corrupt cache
+    }
+  }
+
+  loadExternalCatalogCache(): ExternalCatalogCachePayload | null {
+    const raw = this.getSetting('external_model_catalog_cache_v1');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as ExternalCatalogCachePayload;
+      if (parsed && Array.isArray(parsed.models) && typeof parsed.updatedAt === 'number') {
+        hydrateExternalCatalogCache(parsed);
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  saveExternalCatalogCache(payload: ExternalCatalogCachePayload): void {
+    hydrateExternalCatalogCache(payload);
+    this.setSetting('external_model_catalog_cache_v1', JSON.stringify(payload));
+    this.hardenPermissions();
+  }
+
+  /**
+   * Returns masked public provider configuration safe to expose over `/api/managed/status`
+   * and `/api/managed/providers` — NEVER contains raw API keys or OAuth tokens.
+   */
+  getPublicConfig(): ManagedProviderPublicConfig {
+    const activeProvider = this.getActiveProviderId();
+    const effortMode = this.getEffortMode();
+    const activePreset = this.getPreset(activeProvider);
+    const rows = this.listRawCredentialRows();
+    const rowById = new Map<ManagedProviderId, ProviderCredentialRow>();
+
+    const configuredProviders: Partial<
+      Record<ManagedProviderId, ManagedConfiguredProviderSummary>
+    > = {};
+    const customProfiles: ManagedCustomRelayProfile[] = [];
+
+    for (const row of rows) {
+      if (!isValidManagedProviderId(row.provider_id)) continue;
+      const pid = row.provider_id;
+      const preset = this.getPreset(pid);
+      rowById.set(pid, row);
+
+      const protocol = row.protocol
+        ? normalizeRelayProtocol(row.protocol, pid)
+        : preset.protocol;
+      const hasApiKey = Boolean(row.api_key && row.api_key.trim().length > 0);
+      const masked = hasApiKey ? maskApiKey(row.api_key) : undefined;
+      const oauthConnected = Boolean(
+        row.oauth_access_token && row.oauth_access_token.trim().length > 0,
+      );
+      const discovered = this.parseDiscoveredModels(row.discovered_models_json, pid, protocol);
+      const lastLatencyMs =
+        typeof row.last_latency_ms === 'number' && row.last_latency_ms > 0
+          ? row.last_latency_ms
+          : undefined;
+      const lastTestedAt =
+        typeof row.last_tested_at === 'number' && row.last_tested_at > 0
+          ? row.last_tested_at
+          : undefined;
+      const label = row.label?.trim() || undefined;
+
+      const summary: ManagedConfiguredProviderSummary = {
+        ...(label ? { label } : {}),
+        ...(protocol ? { protocol } : {}),
+        ...(row.model ? { model: row.model } : {}),
+        ...(row.base_url !== null && row.base_url !== undefined ? { baseUrl: row.base_url } : {}),
+        hasApiKey,
+        ...(masked ? { maskedApiKey: masked } : {}),
+        oauthConnected,
+        ...(oauthConnected && row.oauth_account_label
+          ? { oauthAccountLabel: row.oauth_account_label }
+          : {}),
+        ...(discovered.models ? { models: discovered.models } : {}),
+        ...(discovered.modelInfos ? { modelInfos: discovered.modelInfos } : {}),
+        ...(lastLatencyMs !== undefined ? { lastLatencyMs } : {}),
+        ...(lastTestedAt !== undefined ? { lastTestedAt } : {}),
+      };
+      configuredProviders[pid] = summary;
+
+      if (isCustomProfileId(pid)) {
+        customProfiles.push({
+          id: pid,
+          profileId: pid,
+          label: label ?? pid.slice('custom:'.length),
+          protocol: protocol ?? 'openai-chat-completions',
+          baseUrl: row.base_url ?? '',
+          model: row.model?.trim() || preset.defaultModel,
+          hasApiKey,
+          ...(masked ? { maskedApiKey: masked } : {}),
+          ...(discovered.models ? { models: discovered.models } : {}),
+          ...(discovered.modelInfos ? { modelInfos: discovered.modelInfos } : {}),
+          ...(lastLatencyMs !== undefined ? { lastLatencyMs } : {}),
+          ...(lastTestedAt !== undefined ? { lastTestedAt } : {}),
+          createdAt: row.created_at ?? row.updated_at,
+          updatedAt: row.updated_at,
+        });
+      }
+    }
+
+    const activeRow = rowById.get(activeProvider);
+    const activeSummary = configuredProviders[activeProvider];
+    const hasApiKey = Boolean(activeRow?.api_key && activeRow.api_key.trim().length > 0);
+    const maskedApiKey = hasApiKey ? maskApiKey(activeRow?.api_key) : undefined;
+    const oauthConnected = Boolean(
+      activeRow?.oauth_access_token && activeRow.oauth_access_token.trim().length > 0,
+    );
+    const activeProtocol = activeRow?.protocol
+      ? normalizeRelayProtocol(activeRow.protocol, activeProvider)
+      : activePreset.protocol;
+    const activeLabel = activeRow?.label?.trim() || undefined;
+
+    return {
+      activeProvider,
+      model: activeRow?.model?.trim() || activePreset.defaultModel,
+      baseUrl:
+        activeRow?.base_url !== null && activeRow?.base_url !== undefined
+          ? activeRow.base_url
+          : activePreset.defaultBaseUrl,
+      ...(activeProtocol ? { protocol: activeProtocol } : {}),
+      ...(activeLabel ? { label: activeLabel } : {}),
+      effortMode,
+      hasApiKey,
+      ...(maskedApiKey ? { maskedApiKey } : {}),
+      oauthConnected,
+      ...(oauthConnected && activeRow?.oauth_account_label
+        ? { oauthAccountLabel: activeRow.oauth_account_label }
+        : {}),
+      ...(activeSummary?.lastLatencyMs !== undefined
+        ? { lastLatencyMs: activeSummary.lastLatencyMs }
+        : {}),
+      ...(activeSummary?.lastTestedAt !== undefined
+        ? { lastTestedAt: activeSummary.lastTestedAt }
+        : {}),
+      configuredProviders,
+      customProfiles,
+    };
+  }
+
+  listCustomProfiles(): ManagedCustomRelayProfile[] {
+    return this.getPublicConfig().customProfiles ?? [];
+  }
+
+  /**
+   * Checks whether the target (or active) provider has usable credentials configured.
+   */
+  isProviderConfigured(providerId?: ManagedProviderId): boolean {
+    const pid = providerId ?? this.getActiveProviderId();
+    if (!isValidManagedProviderId(pid)) return false;
+    const preset = this.getPreset(pid);
+    const row = this.getRawCredentialRow(pid);
+
+    if (preset.authKind === 'optional_key') {
+      return Boolean(row);
+    }
+    if (preset.authKind === 'oauth') {
+      return Boolean(
+        (row?.oauth_access_token && row.oauth_access_token.trim().length > 0) ||
+          (row?.api_key && row.api_key.trim().length > 0),
+      );
+    }
+    if (pid === 'custom' || isCustomProfileId(pid)) {
+      const base = row?.base_url?.trim() ?? '';
+      if (!base) return false;
+      return Boolean(
+        (row?.api_key && row.api_key.trim().length > 0) || isLoopbackUrl(base),
+      );
+    }
+    return Boolean(row?.api_key && row.api_key.trim().length > 0);
+  }
+
+  /**
+   * Internal host-only credential resolver for `ManagedFxDriver` and connection probing.
+   * Must NEVER be serialized directly to HTTP clients or SSE streams.
+   */
+  getProviderCredentials(providerId?: ManagedProviderId): ResolvedProviderCredentials {
+    const pid = providerId ?? this.getActiveProviderId();
+    const preset = this.getPreset(pid);
+    const effortMode = this.getEffortMode();
+    const row = this.getRawCredentialRow(pid);
+    const protocol = row?.protocol
+      ? normalizeRelayProtocol(row.protocol, pid)
+      : preset.protocol;
+
+    const apiKey = row?.api_key && row.api_key.trim().length > 0 ? row.api_key.trim() : undefined;
+    const oauth: StoredProviderOAuthToken | undefined =
+      row?.oauth_access_token && row.oauth_access_token.trim().length > 0
+        ? {
+            accessToken: row.oauth_access_token.trim(),
+            ...(row.oauth_refresh_token ? { refreshToken: row.oauth_refresh_token.trim() } : {}),
+            ...(row.oauth_account_label ? { accountLabel: row.oauth_account_label } : {}),
+            ...(typeof row.oauth_expires_at === 'number'
+              ? { expiresAt: row.oauth_expires_at }
+              : {}),
+          }
+        : undefined;
+    const discovered = this.parseDiscoveredModels(row?.discovered_models_json, pid, protocol);
+
+    return {
+      provider: pid,
+      ...(row?.label?.trim() ? { label: row.label.trim() } : {}),
+      ...(protocol ? { protocol } : {}),
+      authKind: preset.authKind,
+      model: row?.model?.trim() || preset.defaultModel,
+      baseUrl:
+        row?.base_url !== null && row?.base_url !== undefined
+          ? row.base_url
+          : preset.defaultBaseUrl,
+      effortMode,
+      ...(apiKey ? { apiKey } : {}),
+      ...(oauth ? { oauth } : {}),
+      ...(discovered.models ? { discoveredModels: discovered.models } : {}),
+    };
+  }
+
+  /**
+   * Persists BYOK provider settings (activeProvider, model, baseUrl, apiKey, protocol, label, effortMode)
+   * and returns the masked public projection.
+   */
+  updateProviderConfig(update: ManagedProviderConfigUpdate): ManagedProviderPublicConfig {
+    this.runInSavepoint(() => {
+      const now = Date.now();
+      let resolvedTarget: ManagedProviderId;
+      if (update.profileId && update.profileId.trim()) {
+        const rawPid = update.profileId.trim();
+        resolvedTarget = isValidManagedProviderId(rawPid)
+          ? rawPid
+          : mintCustomProfileId(rawPid, update.label);
+      } else {
+        resolvedTarget =
+          update.provider ?? update.activeProvider ?? this.getActiveProviderId();
+      }
+
+      if (!isValidManagedProviderId(resolvedTarget)) {
+        throw new Error(`Unsupported ManagedProviderId: ${String(resolvedTarget)}`);
+      }
+
+      const desiredActive =
+        update.activeProvider ??
+        (update.setActive === true ? resolvedTarget : undefined);
+
+      if (desiredActive !== undefined) {
+        if (!isValidManagedProviderId(desiredActive)) {
+          throw new Error(`Unsupported activeProvider: ${String(desiredActive)}`);
+        }
+        this.setSetting('active_provider', desiredActive);
+      }
+
+      if (update.effortMode !== undefined) {
+        if (!VALID_EFFORT_MODES.has(update.effortMode)) {
+          throw new Error(`Unsupported effortMode: ${String(update.effortMode)}`);
+        }
+        this.setSetting('effort_mode', update.effortMode);
+      }
+
+      const preset = this.getPreset(resolvedTarget);
+      const existing = this.getRawCredentialRow(resolvedTarget);
+      const inheritUnsavedCustomProbe =
+        !existing &&
+        isCustomProfileId(resolvedTarget) &&
+        !this.transientProbeCache.has(resolvedTarget);
+      const cachedProbe =
+        this.transientProbeCache.get(resolvedTarget) ??
+        (inheritUnsavedCustomProbe ? this.transientProbeCache.get('custom') : undefined);
+      if (inheritUnsavedCustomProbe && cachedProbe) {
+        this.transientProbeCache.delete('custom');
+      }
+
+      const hasCredentialPatch =
+        update.provider !== undefined ||
+        update.profileId !== undefined ||
+        update.activeProvider !== undefined ||
+        update.label !== undefined ||
+        update.protocol !== undefined ||
+        update.model !== undefined ||
+        update.baseUrl !== undefined ||
+        update.apiKey !== undefined ||
+        update.clearApiKey === true;
+
+      if (hasCredentialPatch) {
+        const nextLabel =
+          update.label !== undefined
+            ? update.label.trim() || null
+            : existing?.label ?? null;
+        const nextProtocol =
+          update.protocol !== undefined
+            ? normalizeRelayProtocol(update.protocol, resolvedTarget)
+            : existing?.protocol
+              ? normalizeRelayProtocol(existing.protocol, resolvedTarget)
+              : preset.protocol ?? null;
+        const nextModel =
+          update.model !== undefined
+            ? update.model.trim() || preset.defaultModel
+            : existing?.model ?? preset.defaultModel;
+        const nextBaseUrl =
+          update.baseUrl !== undefined
+            ? update.baseUrl.trim()
+            : existing?.base_url ?? preset.defaultBaseUrl;
+        const nextApiKey =
+          update.clearApiKey === true
+            ? null
+            : update.apiKey !== undefined
+              ? update.apiKey.trim() || null
+              : existing?.api_key ?? null;
+
+        const nextDiscoveredJson =
+          existing?.discovered_models_json ??
+          (cachedProbe?.modelInfos && cachedProbe.modelInfos.length > 0
+            ? JSON.stringify(cachedProbe.modelInfos)
+            : cachedProbe?.models && cachedProbe.models.length > 0
+              ? JSON.stringify(cachedProbe.models)
+              : null);
+        const nextLatency =
+          existing?.last_latency_ms ?? cachedProbe?.lastLatencyMs ?? null;
+        const nextTestedAt =
+          existing?.last_tested_at ?? cachedProbe?.lastTestedAt ?? null;
+        const createdAt = existing?.created_at ?? now;
+
+        this.db
+          .prepare(
+            `INSERT INTO provider_credentials (
+              provider_id, label, protocol, model, base_url, api_key,
+              oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
+              discovered_models_json, last_latency_ms, last_tested_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(provider_id) DO UPDATE SET
+              label = excluded.label,
+              protocol = excluded.protocol,
+              model = excluded.model,
+              base_url = excluded.base_url,
+              api_key = excluded.api_key,
+              discovered_models_json = COALESCE(provider_credentials.discovered_models_json, excluded.discovered_models_json),
+              last_latency_ms = COALESCE(provider_credentials.last_latency_ms, excluded.last_latency_ms),
+              last_tested_at = COALESCE(provider_credentials.last_tested_at, excluded.last_tested_at),
+              updated_at = excluded.updated_at`,
+          )
+          .run(
+            resolvedTarget,
+            nextLabel,
+            nextProtocol,
+            nextModel,
+            nextBaseUrl,
+            nextApiKey,
+            existing?.oauth_access_token ?? null,
+            existing?.oauth_refresh_token ?? null,
+            existing?.oauth_account_label ?? null,
+            existing?.oauth_expires_at ?? null,
+            nextDiscoveredJson,
+            nextLatency,
+            nextTestedAt,
+            createdAt,
+            now,
+          );
+      }
+    });
+
+    this.hardenPermissions();
+    return this.getPublicConfig();
+  }
+
+  /**
+   * Creates or updates a named CC Switch Multi-Relay Custom Profile (`custom:<slug>`),
+   * supporting both `'openai-chat-completions'` and `'anthropic-messages'` protocols.
+   */
+  upsertCustomProfile(input: ManagedCustomProfileUpsert): {
+    profile: ManagedCustomRelayProfile;
+    config: ManagedProviderPublicConfig;
+  } {
+    const label = input.label.trim();
+    if (!label) {
+      throw new Error('Custom relay profile label is required.');
+    }
+    const baseUrl = input.baseUrl.trim().replace(/\/+$/, '');
+    if (!baseUrl) {
+      throw new Error('Custom relay profile baseUrl is required.');
+    }
+
+    const existingIds = new Set(this.listRawCredentialRows().map((r) => r.provider_id));
+    const rawRequestedId = (input.id ?? input.profileId ?? '').trim();
+    let profileId: ManagedCustomProfileId;
+    if (rawRequestedId) {
+      profileId = mintCustomProfileId(rawRequestedId, label);
+    } else {
+      profileId = mintCustomProfileId(undefined, label, existingIds);
+    }
+
+    const protocol = normalizeRelayProtocol(input.protocol, profileId);
+    const defaultModelForProtocol =
+      protocol === 'anthropic-messages' ? 'claude-sonnet-5-5' : 'gpt-6.3-astra';
+    const existingRow = this.getRawCredentialRow(profileId);
+    const model =
+      input.model !== undefined
+        ? input.model.trim() || existingRow?.model || defaultModelForProtocol
+        : existingRow?.model || defaultModelForProtocol;
+
+    const config = this.updateProviderConfig({
+      provider: profileId,
+      ...(input.setActive !== false ? { activeProvider: profileId } : {}),
+      label,
+      protocol,
+      baseUrl,
+      model,
+      ...(input.apiKey !== undefined ? { apiKey: input.apiKey } : {}),
+      ...(input.clearApiKey === true ? { clearApiKey: true } : {}),
+      ...(input.effortMode !== undefined ? { effortMode: input.effortMode } : {}),
+    });
+
+    const profile =
+      (config.customProfiles ?? []).find((p) => p.id === profileId) ?? {
+        id: profileId,
+        profileId,
+        label,
+        protocol,
+        baseUrl,
+        model,
+        hasApiKey: Boolean(config.configuredProviders[profileId]?.hasApiKey),
+      };
+
+    return { profile, config };
+  }
+
+  /**
+   * Records discovered live `models` / `modelInfos` and end-to-end test `latencyMs`
+   * on a saved provider/profile (and caches transiently if tested prior to clicking Save).
+   */
+  recordProviderProbe(
+    providerId: ManagedProviderId,
+    probe: {
+      models?: string[];
+      modelInfos?: ManagedModelInfo[];
+      latencyMs?: number;
+      testedAt?: number;
+    },
+  ): ManagedProviderPublicConfig {
+    if (!isValidManagedProviderId(providerId)) {
+      return this.getPublicConfig();
+    }
+
+    const now = probe.testedAt ?? Date.now();
+    const prevCache = this.transientProbeCache.get(providerId) ?? {};
+    const nextCache: TransientProbeCacheEntry = {
+      ...prevCache,
+      ...(probe.models && probe.models.length > 0 ? { models: [...probe.models] } : {}),
+      ...(probe.modelInfos && probe.modelInfos.length > 0
+        ? { modelInfos: [...probe.modelInfos] }
+        : {}),
+      ...(typeof probe.latencyMs === 'number' && probe.latencyMs > 0
+        ? { lastLatencyMs: Math.round(probe.latencyMs), lastTestedAt: now }
+        : {}),
+    };
+    this.transientProbeCache.set(providerId, nextCache);
+
+    const existing = this.getRawCredentialRow(providerId);
+    if (existing) {
+      const modelsJson =
+        probe.modelInfos && probe.modelInfos.length > 0
+          ? JSON.stringify(probe.modelInfos)
+          : probe.models && probe.models.length > 0
+            ? JSON.stringify(probe.models)
+            : existing.discovered_models_json;
+      const nextLatency =
+        typeof probe.latencyMs === 'number' && probe.latencyMs > 0
+          ? Math.round(probe.latencyMs)
+          : existing.last_latency_ms;
+      const nextTestedAt =
+        typeof probe.latencyMs === 'number' && probe.latencyMs > 0
+          ? now
+          : existing.last_tested_at;
+
+      this.db
+        .prepare(
+          `UPDATE provider_credentials
+           SET discovered_models_json = ?,
+               last_latency_ms = ?,
+               last_tested_at = ?,
+               updated_at = ?
+           WHERE provider_id = ?`,
+        )
+        .run(modelsJson, nextLatency, nextTestedAt, Date.now(), providerId);
+      this.hardenPermissions();
+    }
+
+    return this.getPublicConfig();
+  }
+
+  /**
+   * Disconnects and removes a provider or custom relay profile cleanly (`DELETE /api/managed/providers/:id`).
+   * If the removed provider was active, automatically switches `active_provider` to the next configured provider.
+   */
+  deleteProvider(providerId: ManagedProviderId): {
+    deleted: boolean;
+    config: ManagedProviderPublicConfig;
+  } {
+    if (!isValidManagedProviderId(providerId)) {
+      throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
+    }
+
+    let deleted = false;
+    this.runInSavepoint(() => {
+      this.transientProbeCache.delete(providerId);
+      const res = this.db
+        .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
+        .run(providerId);
+      deleted = Number(res.changes) > 0;
+
+      if (this.getActiveProviderId() === providerId) {
+        const remainingRows = [...this.listRawCredentialRows()].sort(
+          (a, b) => b.updated_at - a.updated_at,
+        );
+        let fallbackActive: ManagedProviderId = 'anthropic';
+        for (const row of remainingRows) {
+          if (
+            isValidManagedProviderId(row.provider_id) &&
+            this.isProviderConfigured(row.provider_id)
+          ) {
+            fallbackActive = row.provider_id;
+            break;
+          }
+        }
+        this.setSetting('active_provider', fallbackActive);
+      }
+    });
+
+    this.hardenPermissions();
+    return {
+      deleted,
+      config: this.getPublicConfig(),
+    };
+  }
+
+  /**
+   * Stores or updates OAuth tokens for `codex` / `grok` (or any OAuth-capable provider)
+   * and returns the masked public projection.
+   */
+  setOAuthCredentials(
+    providerId: ManagedProviderId,
+    oauth: StoredProviderOAuthToken & {
+      model?: string;
+      baseUrl?: string;
+      setActive?: boolean;
+    },
+  ): ManagedProviderPublicConfig {
+    if (!isValidManagedProviderId(providerId)) {
+      throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
+    }
+    const accessToken = oauth.accessToken?.trim();
+    if (!accessToken) {
+      throw new Error('OAuth accessToken must be non-empty');
+    }
+
+    this.runInSavepoint(() => {
+      const now = Date.now();
+      const preset = this.getPreset(providerId);
+      const existing = this.getRawCredentialRow(providerId);
+
+      if (oauth.setActive !== false) {
+        this.setSetting('active_provider', providerId);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO provider_credentials (
+            provider_id, model, base_url, api_key,
+            oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(provider_id) DO UPDATE SET
+            model = excluded.model,
+            base_url = excluded.base_url,
+            oauth_access_token = excluded.oauth_access_token,
+            oauth_refresh_token = excluded.oauth_refresh_token,
+            oauth_account_label = excluded.oauth_account_label,
+            oauth_expires_at = excluded.oauth_expires_at,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          providerId,
+          oauth.model?.trim() || existing?.model || preset.defaultModel,
+          oauth.baseUrl !== undefined
+            ? oauth.baseUrl.trim()
+            : existing?.base_url ?? preset.defaultBaseUrl,
+          existing?.api_key ?? null,
+          accessToken,
+          oauth.refreshToken?.trim() || null,
+          oauth.accountLabel?.trim() || null,
+          typeof oauth.expiresAt === 'number' && Number.isFinite(oauth.expiresAt)
+            ? Math.round(oauth.expiresAt)
+            : null,
+          existing?.created_at ?? now,
+          now,
+        );
+    });
+
+    this.hardenPermissions();
+    return this.getPublicConfig();
+  }
+
+  clearOAuthCredentials(providerId: ManagedProviderId): ManagedProviderPublicConfig {
+    if (!isValidManagedProviderId(providerId)) {
+      throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
+    }
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE provider_credentials
+         SET oauth_access_token = NULL,
+             oauth_refresh_token = NULL,
+             oauth_account_label = NULL,
+             oauth_expires_at = NULL,
+             updated_at = ?
+         WHERE provider_id = ?`,
+      )
+      .run(now, providerId);
+    this.hardenPermissions();
+    return this.getPublicConfig();
+  }
+
+  private hydrateSessionRow(row: SessionRow): ManagedSessionSummary {
+    let pendingQuestion: ManagedQuestionRequest | null | undefined;
+    if (row.pending_question_json !== null) {
+      try {
+        const parsed = JSON.parse(row.pending_question_json) as ManagedQuestionRequest;
+        pendingQuestion = this.scrubStructured(parsed);
+      } catch {
+        pendingQuestion = null;
+      }
+    }
+
+    const summary: ManagedSessionSummary = {
+      id: row.id,
+      agentId: row.agent_id,
+      title: this.scrubString(row.title),
+      status: (VALID_SESSION_STATUSES.has(row.status)
+        ? row.status
+        : 'idle') as ManagedSessionStatus,
+      provider: (isValidManagedProviderId(row.provider)
+        ? row.provider
+        : 'anthropic') as ManagedProviderId,
+      model: row.model,
+      ...(row.last_message_preview
+        ? { lastMessagePreview: this.scrubString(row.last_message_preview) }
+        : {}),
+      ...(pendingQuestion !== undefined ? { pendingQuestion } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+    return summary;
+  }
+
+  private hydrateMessageRow(row: MessageRow): ManagedMessage {
+    let toolTraces: ManagedToolTrace[] | undefined;
+    if (row.tool_traces_json) {
+      try {
+        const parsed = JSON.parse(row.tool_traces_json);
+        if (Array.isArray(parsed)) {
+          toolTraces = this.scrubStructured(parsed as ManagedToolTrace[]);
+        }
+      } catch {
+        toolTraces = undefined;
+      }
+    }
+
+    const isSidecar = row.is_sidecar === 1 || row.mode === 'ask' || row.stop_reason === 'sidecar';
+    const msg: ManagedMessage = {
+      id: row.id,
+      sessionId: row.session_id,
+      role:
+        row.role === 'user' || row.role === 'assistant' || row.role === 'system'
+          ? row.role
+          : 'assistant',
+      text: this.scrubString(row.text),
+      ...(row.thought ? { thought: this.scrubString(row.thought) } : {}),
+      ...(row.mode === 'prompt' ||
+      row.mode === 'steer' ||
+      row.mode === 'followup' ||
+      row.mode === 'ask'
+        ? { mode: row.mode }
+        : {}),
+      ...(isSidecar ? { sidecar: true } : {}),
+      ...(row.query_id ? { queryId: row.query_id } : {}),
+      ...(toolTraces ? { toolTraces } : {}),
+      createdAt: row.created_at,
+      ...(row.stop_reason ? { stopReason: row.stop_reason } : {}),
+    };
+    return msg;
+  }
+
+  createSession(input?: {
+    id?: string;
+    agentId?: string;
+    title?: string;
+    provider?: ManagedProviderId;
+    model?: string;
+    status?: ManagedSessionStatus;
+    emitEvent?: boolean;
+  }): ManagedSessionSummary {
+    const publicCfg = this.getPublicConfig();
+    const id = input?.id ?? createDurableSessionId();
+    const agentId = input?.agentId ?? DEFAULT_AGENT_BLUEPRINT_ID;
+    const provider = input?.provider ?? publicCfg.activeProvider;
+    const model =
+      input?.model ??
+      (provider === publicCfg.activeProvider
+        ? publicCfg.model
+        : this.getProviderCredentials(provider).model);
+    const scrubbedRawTitle = input?.title ? this.scrubString(input.title.trim()) : '';
+    const title = scrubbedRawTitle || 'New Session';
+    const status = input?.status ?? 'idle';
+    const now = Date.now();
+
+    if (!this.getAgent(agentId)) {
+      throw new Error(`Unknown agent blueprint "${agentId}"`);
+    }
+
+    this.runInSavepoint(() => {
+      this.db
+        .prepare(
+          `INSERT INTO managed_sessions (
+            id, agent_id, title, status, provider, model,
+            last_message_preview, pending_question_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+        )
+        .run(id, agentId, title, status, provider, model, now, now);
+      this.setSetting('active_session_id', id);
+    });
+
+    const created = this.getSession(id)!;
+    if (input?.emitEvent !== false) {
+      this.appendEvent({
+        type: 'session.updated',
+        sessionId: created.id,
+        session: created,
+        timestamp: now,
+      });
+    }
+    return created;
+  }
+
+  getSession(sessionId: string): ManagedSessionSummary | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, agent_id, title, status, provider, model,
+                last_message_preview, pending_question_json, created_at, updated_at
+         FROM managed_sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as SessionRow | undefined;
+
+    return row ? this.hydrateSessionRow(row) : null;
+  }
+
+  getSessionDetail(sessionId: string): ManagedSessionDetail | null {
+    const summary = this.getSession(sessionId);
+    if (!summary) return null;
+    return {
+      ...summary,
+      messages: this.listMessages(sessionId),
+    };
+  }
+
+  listSessions(options?: { limit?: number; agentId?: string }): ManagedSessionSummary[] {
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const rows = options?.agentId
+      ? (this.db
+          .prepare(
+            `SELECT id, agent_id, title, status, provider, model,
+                    last_message_preview, pending_question_json, created_at, updated_at
+             FROM managed_sessions
+             WHERE agent_id = ?
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT ?`,
+          )
+          .all(options.agentId, limit) as unknown as SessionRow[])
+      : (this.db
+          .prepare(
+            `SELECT id, agent_id, title, status, provider, model,
+                    last_message_preview, pending_question_json, created_at, updated_at
+             FROM managed_sessions
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT ?`,
+          )
+          .all(limit) as unknown as SessionRow[]);
+
+    return rows.map((row) => this.hydrateSessionRow(row));
+  }
+
+  setActiveSessionId(sessionId: string | null): void {
+    this.setSetting('active_session_id', sessionId);
+  }
+
+  getActiveSession(): ManagedSessionSummary | null {
+    // 1. Any currently active/in-progress session takes priority
+    const liveRow = this.db
+      .prepare(
+        `SELECT id, agent_id, title, status, provider, model,
+                last_message_preview, pending_question_json, created_at, updated_at
+         FROM managed_sessions
+         WHERE status IN ('running', 'waiting_question', 'waiting_human')
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      )
+      .get() as SessionRow | undefined;
+    if (liveRow) {
+      return this.hydrateSessionRow(liveRow);
+    }
+
+    // 2. Explicitly selected active_session_id if it still exists
+    const pointer = this.getSetting('active_session_id');
+    if (pointer) {
+      const pointed = this.getSession(pointer);
+      if (pointed) return pointed;
+    }
+
+    // 3. Fallback to most recently updated session
+    const latest = this.listSessions({ limit: 1 });
+    return latest[0] ?? null;
+  }
+
+  updateSession(
+    sessionId: string,
+    patch: {
+      title?: string;
+      status?: ManagedSessionStatus;
+      provider?: ManagedProviderId;
+      model?: string;
+      lastMessagePreview?: string | null;
+      pendingQuestion?: ManagedQuestionRequest | null;
+      emitEvent?: boolean;
+    },
+  ): ManagedSessionSummary | null {
+    const existing = this.db
+      .prepare(
+        `SELECT id, agent_id, title, status, provider, model,
+                last_message_preview, pending_question_json, created_at, updated_at
+         FROM managed_sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as SessionRow | undefined;
+
+    if (!existing) return null;
+
+    const now = Date.now();
+    const nextTitle =
+      patch.title !== undefined ? this.scrubString(patch.title.trim()) || existing.title : existing.title;
+    const nextStatus = patch.status ?? existing.status;
+    const nextProvider = patch.provider ?? existing.provider;
+    const nextModel = patch.model !== undefined ? patch.model.trim() || existing.model : existing.model;
+    const nextPreview =
+      patch.lastMessagePreview === undefined
+        ? existing.last_message_preview
+        : patch.lastMessagePreview === null
+          ? null
+          : this.scrubString(summarizePreview(patch.lastMessagePreview)) || null;
+    const nextPendingQuestionJson =
+      patch.pendingQuestion === undefined
+        ? existing.pending_question_json
+        : patch.pendingQuestion === null
+          ? null
+          : JSON.stringify(this.scrubStructured(patch.pendingQuestion));
+
+    this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET title = ?,
+             status = ?,
+             provider = ?,
+             model = ?,
+             last_message_preview = ?,
+             pending_question_json = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextTitle,
+        nextStatus,
+        nextProvider,
+        nextModel,
+        nextPreview,
+        nextPendingQuestionJson,
+        now,
+        sessionId,
+      );
+
+    const updated = this.getSession(sessionId)!;
+    if (patch.emitEvent !== false) {
+      this.appendEvent({
+        type: 'session.updated',
+        sessionId,
+        session: updated,
+        timestamp: now,
+      });
+    }
+    return updated;
+  }
+
+  renameSession(sessionId: string, title: string): ManagedSessionSummary | null {
+    const normalized = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+    const cleaned = this.scrubString(normalized).trim().slice(0, 120);
+    if (!cleaned) {
+      const err = new Error('Session title must not be empty.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!this.getSession(sessionId)) {
+      return null;
+    }
+    return this.updateSession(sessionId, {
+      title: cleaned,
+      emitEvent: true,
+    });
+  }
+
+  deleteSession(sessionId: string): boolean {
+    return this.runInSavepoint(() => {
+      this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
+      if (this.fts5Enabled) {
+        this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
+      }
+      const res = this.db.prepare('DELETE FROM managed_sessions WHERE id = ?').run(sessionId);
+      if (this.getSetting('active_session_id') === sessionId) {
+        this.setSetting('active_session_id', null);
+      }
+      return res.changes > 0;
+    });
+  }
+
+  recoverInterruptedSessions(): number {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET status = 'idle',
+             pending_question_json = NULL,
+             updated_at = ?
+         WHERE status IN ('running', 'waiting_question', 'waiting_human')`,
+      )
+      .run(now);
+    return Number(res.changes);
+  }
+
+  appendMessage(input: {
+    id?: string;
+    sessionId: string;
+    role: 'user' | 'assistant' | 'system';
+    text: string;
+    thought?: string;
+    mode?: 'prompt' | 'steer' | 'followup' | 'ask';
+    sidecar?: boolean;
+    queryId?: string;
+    toolTraces?: ManagedToolTrace[];
+    stopReason?: string;
+    createdAt?: number;
+    updateSessionPreview?: boolean;
+  }): ManagedMessage {
+    const id = input.id ?? `mmsg_${randomUUID().replaceAll('-', '')}`;
+    const now = input.createdAt ?? Date.now();
+    const safeText = this.scrubString(input.text);
+    const safeThought = input.thought !== undefined ? this.scrubString(input.thought) : null;
+    const isSidecar = input.sidecar === true || input.mode === 'ask';
+    const queryId = typeof input.queryId === 'string' && input.queryId.trim() ? input.queryId.trim() : null;
+    const toolTracesJson = input.toolTraces
+      ? JSON.stringify(this.scrubStructured(input.toolTraces))
+      : null;
+
+    this.runInSavepoint(() => {
+      const session = this.db
+        .prepare('SELECT id, title FROM managed_sessions WHERE id = ?')
+        .get(input.sessionId) as { id: string; title: string } | undefined;
+
+      if (!session) {
+        throw new Error(`Managed session "${input.sessionId}" not found`);
+      }
+
+      const insertRes = this.db
+        .prepare(
+          `INSERT INTO managed_messages (
+            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.sessionId,
+          input.role,
+          safeText,
+          safeThought,
+          input.mode ?? null,
+          isSidecar ? 1 : 0,
+          queryId,
+          toolTracesJson,
+          input.stopReason ?? null,
+          now,
+        );
+
+      if (!isSidecar && this.fts5Enabled) {
+        const indexed = tokenizeForCjkFts(safeText);
+        if (indexed) {
+          this.db
+            .prepare(
+              `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(indexed, Number(insertRes.lastInsertRowid), input.sessionId, input.role, now);
+        }
+      }
+
+      if (input.updateSessionPreview !== false) {
+        const preview = summarizePreview(safeText);
+        const shouldAutoTitle =
+          !isSidecar &&
+          input.role === 'user' &&
+          safeText.trim().length > 0 &&
+          (!session.title || session.title === 'New Session');
+        const nextTitle = shouldAutoTitle
+          ? this.scrubString(deriveSessionTitle(safeText))
+          : session.title;
+
+        this.db
+          .prepare(
+            `UPDATE managed_sessions
+             SET title = ?,
+                 last_message_preview = COALESCE(?, last_message_preview),
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(nextTitle, preview || null, now, input.sessionId);
+      }
+    });
+
+    const row = this.db
+      .prepare(
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+         FROM managed_messages
+         WHERE id = ?`,
+      )
+      .get(id) as unknown as MessageRow;
+
+    return this.hydrateMessageRow(row);
+  }
+
+  updateMessage(
+    messageId: string,
+    patch: {
+      text?: string;
+      thought?: string | null;
+      toolTraces?: ManagedToolTrace[] | null;
+      stopReason?: string | null;
+    },
+  ): ManagedMessage | null {
+    const existing = this.db
+      .prepare(
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+         FROM managed_messages
+         WHERE id = ?`,
+      )
+      .get(messageId) as MessageRow | undefined;
+
+    if (!existing) return null;
+
+    const nextText = patch.text !== undefined ? this.scrubString(patch.text) : existing.text;
+    const nextThought =
+      patch.thought === undefined
+        ? existing.thought
+        : patch.thought === null
+          ? null
+          : this.scrubString(patch.thought);
+    const nextToolTracesJson =
+      patch.toolTraces === undefined
+        ? existing.tool_traces_json
+        : patch.toolTraces === null
+          ? null
+          : JSON.stringify(this.scrubStructured(patch.toolTraces));
+    const nextStopReason =
+      patch.stopReason === undefined ? existing.stop_reason : patch.stopReason;
+    const now = Date.now();
+
+    this.runInSavepoint(() => {
+      this.db
+        .prepare(
+          `UPDATE managed_messages
+           SET text = ?, thought = ?, tool_traces_json = ?, stop_reason = ?
+           WHERE id = ?`,
+        )
+        .run(nextText, nextThought, nextToolTracesJson, nextStopReason, messageId);
+
+      if (patch.text !== undefined && !existing.is_sidecar && this.fts5Enabled) {
+        this.db.prepare('DELETE FROM managed_messages_fts WHERE message_seq = ?').run(existing.seq);
+        const indexed = tokenizeForCjkFts(nextText);
+        if (indexed) {
+          this.db
+            .prepare(
+              `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(indexed, existing.seq, existing.session_id, existing.role, existing.created_at);
+        }
+      }
+
+      const preview = summarizePreview(nextText);
+      if (preview) {
+        this.db
+          .prepare(
+            `UPDATE managed_sessions
+             SET last_message_preview = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(preview, now, existing.session_id);
+      }
+    });
+
+    const updatedRow = this.db
+      .prepare(
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+         FROM managed_messages
+         WHERE id = ?`,
+      )
+      .get(messageId) as unknown as MessageRow;
+
+    return this.hydrateMessageRow(updatedRow);
+  }
+
+  listMessages(sessionId: string): ManagedMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+         FROM managed_messages
+         WHERE session_id = ?
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId) as unknown as MessageRow[];
+
+    return rows.map((row) => this.hydrateMessageRow(row));
+  }
+
+  private sanitizeEventPayload<T extends ManagedSessionEventInput>(input: T): T {
+    return this.scrubStructured(input);
+  }
+
+  /**
+   * Appends a monotonic `seq` event to `managed_events` and broadcasts to all in-process
+   * SSE / pub-sub subscribers. Scrubs any raw stored API keys or OAuth tokens before persistence.
+   */
+  appendEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
+    const timestamp = eventInput.timestamp ?? Date.now();
+    const sanitized = this.sanitizeEventPayload(eventInput);
+    const { type, sessionId, timestamp: _ts, ...restPayload } = sanitized as Record<
+      string,
+      unknown
+    > & {
+      type: string;
+      sessionId: string;
+      timestamp?: number;
+    };
+
+    const payloadJson = JSON.stringify(restPayload);
+    const res = this.db
+      .prepare(
+        `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(sessionId, type, payloadJson, timestamp);
+
+    const seq = Number(res.lastInsertRowid);
+    const fullEvent = {
+      ...restPayload,
+      type,
+      seq,
+      sessionId,
+      timestamp,
+    } as ManagedSessionEvent;
+
+    this.emitter.emit('event', fullEvent);
+    this.emitter.emit(`session:${sessionId}`, fullEvent);
+    return fullEvent;
+  }
+
+  /**
+   * Replays persisted events strictly after `afterSeq` (`seq > afterSeq`) in monotonic order,
+   * optionally filtered to a single `sessionId`.
+   */
+  listEventsAfter(
+    afterSeq = 0,
+    sessionId?: string,
+    limit = 500,
+  ): ManagedSessionEvent[] {
+    const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
+    const safeLimit = Math.max(1, Math.min(5000, limit));
+
+    const rows = sessionId
+      ? (this.db
+          .prepare(
+            `SELECT seq, session_id, type, payload_json, timestamp
+             FROM managed_events
+             WHERE session_id = ? AND seq > ?
+             ORDER BY seq ASC
+             LIMIT ?`,
+          )
+          .all(sessionId, safeAfter, safeLimit) as unknown as EventRow[])
+      : (this.db
+          .prepare(
+            `SELECT seq, session_id, type, payload_json, timestamp
+             FROM managed_events
+             WHERE seq > ?
+             ORDER BY seq ASC
+             LIMIT ?`,
+          )
+          .all(safeAfter, safeLimit) as unknown as EventRow[]);
+
+    return rows.map((row) => {
+      let rest: Record<string, unknown> = {};
+      try {
+        rest = JSON.parse(row.payload_json) as Record<string, unknown>;
+      } catch {
+        rest = {};
+      }
+      return this.scrubStructured({
+        ...rest,
+        type: row.type,
+        seq: row.seq,
+        sessionId: row.session_id,
+        timestamp: row.timestamp,
+      } as ManagedSessionEvent);
+    });
+  }
+
+  getLatestEventSeq(sessionId?: string): number {
+    const row = sessionId
+      ? (this.db
+          .prepare('SELECT MAX(seq) AS max_seq FROM managed_events WHERE session_id = ?')
+          .get(sessionId) as { max_seq: number | null } | undefined)
+      : (this.db
+          .prepare('SELECT MAX(seq) AS max_seq FROM managed_events')
+          .get() as { max_seq: number | null } | undefined);
+
+    return row?.max_seq ?? 0;
+  }
+
+  subscribe(
+    listener: (event: ManagedSessionEvent) => void,
+    options?: { sessionId?: string },
+  ): () => void {
+    const channel = options?.sessionId ? `session:${options.sessionId}` : 'event';
+    this.emitter.on(channel, listener);
+    return () => {
+      this.emitter.off(channel, listener);
+    };
+  }
+
+  listRecentUserTexts(limit = 25): string[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT text
+         FROM managed_messages
+         WHERE role = 'user' AND is_sidecar = 0 AND length(trim(text)) > 0
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(safeLimit) as Array<{ text?: string }>;
+    return rows
+      .map((r) => (typeof r.text === 'string' ? this.scrubString(r.text).trim() : ''))
+      .filter(Boolean);
+  }
+
+  searchMessageHistory(options?: {
+    query?: string;
+    days?: number;
+    limit?: number;
+    excludeSessionId?: string;
+  }): ManagedHistoryRecallItem[] {
+    const safeLimit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 8)));
+    const safeDays =
+      typeof options?.days === 'number' && Number.isFinite(options.days) && options.days > 0
+        ? Math.min(365, options.days)
+        : null;
+    const minCreatedAt = safeDays !== null ? Date.now() - Math.round(safeDays * 86_400_000) : 0;
+    const excludeSid = options?.excludeSessionId?.trim() || null;
+    const rawQuery = typeof options?.query === 'string' ? options.query.trim() : '';
+
+    type RawRecallRow = {
+      seq: number;
+      id: string;
+      session_id: string;
+      session_title: string | null;
+      role: string;
+      text: string;
+      created_at: number;
+    };
+
+    const hydrate = (rows: RawRecallRow[]): ManagedHistoryRecallItem[] =>
+      rows.map((row) => ({
+        seq: row.seq,
+        messageId: row.id,
+        sessionId: row.session_id,
+        sessionTitle: this.scrubString(row.session_title || 'Session'),
+        role:
+          row.role === 'user' || row.role === 'assistant' || row.role === 'system'
+            ? row.role
+            : 'assistant',
+        snippet: summarizePreview(row.text, 260),
+        createdAt: row.created_at,
+        createdAtIso: new Date(row.created_at).toISOString(),
+      }));
+
+    if (!rawQuery) {
+      const clauses = ['m.is_sidecar = 0', 'length(trim(m.text)) > 0'];
+      const params: Array<string | number> = [];
+      if (minCreatedAt > 0) {
+        clauses.push('m.created_at >= ?');
+        params.push(minCreatedAt);
+      }
+      if (excludeSid) {
+        clauses.push('m.session_id != ?');
+        params.push(excludeSid);
+      }
+      params.push(safeLimit);
+      const rows = this.db
+        .prepare(
+          `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+           FROM managed_messages m
+           LEFT JOIN managed_sessions s ON s.id = m.session_id
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY m.seq DESC
+           LIMIT ?`,
+        )
+        .all(...params) as RawRecallRow[];
+      return hydrate(rows);
+    }
+
+    const terms = buildCjkFtsQueryTerms(rawQuery, 12);
+    const runFts = (joiner: ' AND ' | ' OR '): RawRecallRow[] => {
+      if (!this.fts5Enabled || terms.length === 0) return [];
+      const matchExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(joiner);
+      const clauses = ['managed_messages_fts MATCH ?', 'm.is_sidecar = 0'];
+      const params: Array<string | number> = [matchExpr];
+      if (minCreatedAt > 0) {
+        clauses.push('m.created_at >= ?');
+        params.push(minCreatedAt);
+      }
+      if (excludeSid) {
+        clauses.push('m.session_id != ?');
+        params.push(excludeSid);
+      }
+      params.push(safeLimit);
+      try {
+        return this.db
+          .prepare(
+            `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+             FROM managed_messages_fts f
+             JOIN managed_messages m ON m.seq = CAST(f.message_seq AS INTEGER)
+             LEFT JOIN managed_sessions s ON s.id = m.session_id
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY bm25(managed_messages_fts) ASC, m.seq DESC
+             LIMIT ?`,
+          )
+          .all(...params) as RawRecallRow[];
+      } catch {
+        return [];
+      }
+    };
+
+    let rows = runFts(' AND ');
+    if (rows.length === 0 && terms.length > 1) {
+      rows = runFts(' OR ');
+    }
+    if (rows.length === 0) {
+      // Fallback for single-character CJK, punctuation/substring lookups, or SQLite builds without FTS5
+      const runLikeQuery = (matchClauses: string[], matchParams: string[]): RawRecallRow[] => {
+        const clauses = ['m.is_sidecar = 0', ...matchClauses];
+        const params: Array<string | number> = [...matchParams];
+        if (minCreatedAt > 0) {
+          clauses.push('m.created_at >= ?');
+          params.push(minCreatedAt);
+        }
+        if (excludeSid) {
+          clauses.push('m.session_id != ?');
+          params.push(excludeSid);
+        }
+        params.push(safeLimit);
+        return this.db
+          .prepare(
+            `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+             FROM managed_messages m
+             LEFT JOIN managed_sessions s ON s.id = m.session_id
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY m.seq DESC
+             LIMIT ?`,
+          )
+          .all(...params) as RawRecallRow[];
+      };
+
+      const escapeLike = (s: string) => `%${s.replace(/[%_\\]/g, '\\$&')}%`;
+      rows = runLikeQuery(["m.text LIKE ? ESCAPE '\\'"], [escapeLike(rawQuery)]);
+      if (rows.length === 0 && terms.length > 0) {
+        rows = runLikeQuery(
+          terms.map(() => "m.text LIKE ? ESCAPE '\\'"),
+          terms.map(escapeLike),
+        );
+      }
+      if (rows.length === 0 && terms.length > 1) {
+        rows = runLikeQuery(
+          [`(${terms.map(() => "m.text LIKE ? ESCAPE '\\'").join(' OR ')})`],
+          terms.map(escapeLike),
+        );
+      }
+    }
+    return hydrate(rows);
+  }
+
+  getStatusResponse(recentLimit = 20): ManagedAgentStatusResponse {
+    const config = this.getPublicConfig();
+    return {
+      ok: true,
+      configured: this.isProviderConfigured(config.activeProvider),
+      config,
+      activeSession: this.getActiveSession(),
+      recentSessions: this.listSessions({ limit: recentLimit }),
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.emitter.removeAllListeners();
+    if (this.ownsDb) {
+      try {
+        this.db.close();
+      } catch {
+        // Already closed
+      }
+    }
+  }
+}

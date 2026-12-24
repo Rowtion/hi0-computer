@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -68,6 +69,62 @@ const ENSURE_LIBREOFFICE_DEFAULTS_PY = [
   'if os.path.exists(stale):',
   '    try: os.remove(stale)',
   '    except OSError: pass',
+].join('\n');
+
+const HI0_CLEAN_SHELL_PROMPT_SH = [
+  '# Minimal Pure/Starship-style interactive Bash prompt (~ ❯) & color aliases for Foot',
+  'if [ -n "${PS1-}" ] && [ -n "${BASH_VERSION-}" ]; then',
+  "  alias ls='ls --color=auto'",
+  "  alias ll='ls -alF --color=auto'",
+  "  alias la='ls -A --color=auto'",
+  "  alias grep='grep --color=auto'",
+  '  __hi0_update_ps1() {',
+  '    __hi0_ec=$?',
+  '    if [ "$PWD" = "/workspace" ] || [ "$PWD" = "${HOME-}" ]; then',
+  '      __hi0_dir="~"',
+  '    else',
+  "      __hi0_dir='\\W'",
+  '    fi',
+  '    __hi0_git=""',
+  '    if command -v git >/dev/null 2>&1; then',
+  '      __hi0_br=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || true)',
+  '      case "$__hi0_br" in',
+  '        ""|*[!A-Za-z0-9._/-]*) ;;',
+  '        *) __hi0_git=" \\[\\033[90m\\]${__hi0_br}\\[\\033[0m\\]" ;;',
+  '      esac',
+  '      unset __hi0_br',
+  '    fi',
+  '    if [ "$__hi0_ec" -ne 0 ]; then',
+  "      __hi0_arr='\\[\\033[31m\\]'",
+  '    else',
+  "      __hi0_arr='\\[\\033[35m\\]'",
+  '    fi',
+  '    PS1="\\[\\033[36m\\]${__hi0_dir}\\[\\033[0m\\]${__hi0_git} ${__hi0_arr}❯\\[\\033[0m\\] "',
+  '    unset __hi0_ec __hi0_dir __hi0_git __hi0_arr',
+  '  }',
+  '  case ";${PROMPT_COMMAND-};" in',
+  '    *";__hi0_update_ps1;"*) ;;',
+  '    *) PROMPT_COMMAND="__hi0_update_ps1${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;',
+  '  esac',
+  'fi',
+  '',
+].join('\n');
+
+const ENSURE_CLEAN_SHELL_PROMPT_PY = [
+  'import os',
+  'p = "/etc/profile.d/hi0-prompt.sh"',
+  `content = ${JSON.stringify(HI0_CLEAN_SHELL_PROMPT_SH)}`,
+  'if os.path.isdir("/etc/profile.d"):',
+  '    existing = open(p, "r", encoding="utf-8").read() if os.path.exists(p) else ""',
+  '    if existing != content:',
+  '        with open(p, "w", encoding="utf-8") as f: f.write(content)',
+  '        os.chmod(p, 0o644)',
+  'hook = "[ -f /etc/profile.d/hi0-prompt.sh ] && . /etc/profile.d/hi0-prompt.sh"',
+  'for rc in ("/etc/bash.bashrc", "/etc/skel/.bashrc", "/home/guiuser/.bashrc"):',
+  '    if os.path.isfile(rc) and not os.path.islink(rc):',
+  '        txt = open(rc, "r", encoding="utf-8", errors="ignore").read()',
+  '        if hook not in txt:',
+  '            with open(rc, "a", encoding="utf-8") as f: f.write("\\n" + hook + "\\n")',
 ].join('\n');
 
 const APP_ID_SAFE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -281,6 +338,32 @@ export interface RuntimeResources {
   memoryAvailableMb: number;
   diskTotalGb: number;
   diskFreeGb: number;
+}
+
+/**
+ * Computes an OrbStack/WSL2-style demand-paged & Virtio-ballooned dynamic resource ceiling
+ * from host hardware so users never have to manually tune CPU/RAM sliders:
+ * - Idle footprint stays ~100 MB RAM and ~0% CPU regardless of ceiling.
+ * - Heavy builds/workloads burst elastically up to ~65% of host RAM while always reserving
+ *   at least 4 GB of physical RAM (and 2 CPU cores on >4-core hosts) for host OS responsiveness.
+ */
+export function computeDynamicResourceQuota(
+  hostCpuCores: number,
+  hostMemoryGb: number,
+): { cpuCores: number; memoryGb: number } {
+  const safeHostCpus =
+    Number.isFinite(hostCpuCores) && hostCpuCores >= 1 ? Math.round(hostCpuCores) : 4;
+  const cpuCores =
+    safeHostCpus <= 4 ? safeHostCpus : Math.min(32, Math.max(4, safeHostCpus - 2));
+
+  const safeHostMemGb =
+    Number.isFinite(hostMemoryGb) && hostMemoryGb >= 2 ? Math.round(hostMemoryGb) : 8;
+  const memoryGb =
+    safeHostMemGb <= 4
+      ? Math.max(2, safeHostMemGb - 1)
+      : Math.min(48, Math.max(4, Math.min(Math.round(safeHostMemGb * 0.65), safeHostMemGb - 4)));
+
+  return { cpuCores, memoryGb };
 }
 
 export interface GpuAccelerationStatus {
@@ -551,14 +634,18 @@ export abstract class BaseHttpGuestVmDriver {
   private lifecycleTail: Promise<unknown> = Promise.resolve();
 
   constructor(options: VmDriverOptions = {}) {
+    const dynamicQuota = computeDynamicResourceQuota(
+      osCpus().length || 4,
+      Math.round(osTotalmem() / 1024 ** 3) || 8,
+    );
     this.vmName = options.vmName ?? 'hi0-computer';
     this.image = options.image ?? 'hi0-runtime:v1';
     this.guestArch = options.guestArch ?? getDefaultGuestArch();
     this.displayPort = options.displayPort ?? 18080;
     this.launcherPort = options.launcherPort ?? 18081;
-    this.memory = options.memory ?? '4G';
+    this.memory = options.memory ?? `${dynamicQuota.memoryGb}G`;
     this.shmSize = options.shmSize ?? '512M';
-    this.cpus = options.cpus ?? 4;
+    this.cpus = options.cpus ?? dynamicQuota.cpuCores;
     this.baseDataDir = options.baseDataDir ?? getDefaultBaseDataDir();
     this.workspaceDir = options.workspaceDir
       ? resolve(options.workspaceDir)
@@ -966,6 +1053,7 @@ export abstract class BaseHttpGuestVmDriver {
 
   protected async ensureRunningUnlocked(): Promise<VmStatus> {
     if (!this.localMode) {
+      this.shellPromptApplied = false;
       this.ensureHostDirs();
       await this.ensureSystemStarted();
       await this.ensureGuestStartedUnlocked();
@@ -1070,6 +1158,7 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   private libreOfficeDefaultsApplied = false;
+  private shellPromptApplied = false;
 
   private async ensureLibreOfficeNoAlienWarning(): Promise<void> {
     if (this.libreOfficeDefaultsApplied) return;
@@ -1086,10 +1175,27 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
+  private async ensureCleanShellPrompt(): Promise<void> {
+    if (this.shellPromptApplied || this.localMode) return;
+    try {
+      const spec = this.buildGuestPythonSpawnSpec(['-c', ENSURE_CLEAN_SHELL_PROMPT_PY], {
+        cwd: '/workspace',
+        user: 'root',
+        interactive: false,
+      });
+      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 });
+      this.shellPromptApplied = true;
+    } catch {
+      // Non-fatal; retry on next terminal launch
+    }
+  }
+
   async launchApp(app: string, args?: string[]): Promise<LaunchAppResult> {
     const trimmedApp = app.trim();
     if (/^(?:libreoffice|soffice|scalc|swriter|simpress)/i.test(trimmedApp)) {
       await this.ensureLibreOfficeNoAlienWarning();
+    } else if (/^(?:foot|alacritty|kitty|wezterm|xterm|.*terminal)/i.test(trimmedApp)) {
+      await this.ensureCleanShellPrompt();
     }
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/launch`, {
       method: 'POST',

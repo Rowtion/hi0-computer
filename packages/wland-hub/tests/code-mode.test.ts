@@ -3,9 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { InputArbiter } from '../src/arbiter.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
+import { DeclaredOutputsStore } from '../src/declared-outputs.js';
+import { createMcpActionRunner } from '../src/mcp-action-runner.js';
+import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
+import { ShellRunRegistry } from '../src/shell-stream.js';
+import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
   return {
@@ -232,7 +238,22 @@ test('Hub MCP exposes 4-tool Code Mode by default, executes hi0_execute end-to-e
       ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
     );
 
-    // 2. hi0_search returns spreadsheet recipe + SDK reference
+    // 2. hi0_search returns spreadsheet recipe + SDK reference, and browser recipe is Python-first
+    const guiSearchRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_search',
+        arguments: { query: 'browser gui loop' },
+      },
+      init.sessionId,
+    );
+    const guiSearchJson = JSON.parse(
+      ((guiSearchRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? ''),
+    ) as { ok: boolean; data?: { recipes?: Array<{ id: string; language: string }> } };
+    const guiRecipe = guiSearchJson.data?.recipes?.find((r) => r.id === 'gui_loop_automation');
+    assert.ok(guiRecipe, 'Expected gui_loop_automation recipe');
+    assert.equal(guiRecipe.language, 'python');
+
     const searchRes = await mcpPost(
       'tools/call',
       {
@@ -498,6 +519,362 @@ hi0.result({"completed": 600})
     assert.equal(res.ok, true, `Expected ok, got stderr: ${res.stderrTail}`);
     assert.equal(res.rpcCount, 600);
     assert.deepEqual(res.result, { completed: 600 });
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute injects UI_UNCHANGED_AFTER_ACTIONS warning when UI input loops hit dead screens or blocking modals', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-unchanged-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    let currentFrameBase64 = 'RlJBTUVfSU5JVElBTF9HQU1FX09WRVI=';
+    let actionCalls = 0;
+    let openModalOnFirstAction = false;
+
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string) => {
+        if (tool === 'ui_screenshot') {
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: {
+              dataBase64: currentFrameBase64,
+              mimeType: 'image/png',
+              width: 1024,
+              height: 768,
+            },
+          };
+        }
+        if (tool === 'ui_act' || tool === 'ui_pointer' || tool === 'ui_type') {
+          actionCalls += 1;
+          if (openModalOnFirstAction && actionCalls === 1) {
+            currentFrameBase64 = 'RlJBTUVfU1RVQ0tfT05fTU9EQUw=';
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true },
+          };
+        }
+        return {
+          ok: true as const,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {},
+        };
+      },
+    };
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        fakeMcpRuntime as unknown as ReturnType<typeof import('../src/mcp-runtime.js').createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({ spaceDir: tmp, linkedFolders: [] }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'control.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    // Case 1: All 6 presses hit an already Game-Over screen (zero pixel change from start to finish)
+    const deadRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        includeScreenshot: true,
+        code: `
+for _ in range(6):
+    hi0.ui.act("press", key="ArrowDown", app="chromium")
+hi0.result({"moves": 6})
+`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(deadRes.ok, true, JSON.stringify(deadRes));
+    const deadData = deadRes.data as Record<string, unknown>;
+    assert.equal(deadData.uiChanged, false);
+    assert.equal(deadData.unchangedUiActions, 6);
+    assert.match(String(deadData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+
+    // Case 2: Action #1 clicks "New Game" (popping up confirmation modal), then 10 arrow keys do nothing,
+    // even when caller forgot includeScreenshot=true!
+    actionCalls = 0;
+    openModalOnFirstAction = true;
+    const modalRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        includeScreenshot: false,
+        code: `
+hi0.ui.pointer("click", x=120, y=80, app="chromium")
+for _ in range(10):
+    hi0.ui.act("press", key="ArrowLeft", app="chromium")
+hi0.result({"moves": 10})
+`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(modalRes.ok, true, JSON.stringify(modalRes));
+    const modalData = modalRes.data as Record<string, unknown>;
+    assert.equal(modalData.uiChanged, false);
+    assert.equal(modalData.unchangedUiActions, 7);
+    assert.match(String(modalData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(modalData.screenshotBase64, 'RlJBTUVfU1RVQ0tfT05fTU9EQUw=');
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0.ui.eval evaluates live JS over container/host CDP, redacts secrets, and respects HUMAN_IN_CONTROL fence', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-eval-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+    const shellRuns = new ShellRunRegistry();
+    const declaredOutputs = new DeclaredOutputsStore({ getSpaceDir: () => tmp });
+
+    const cdpCalls: Array<{ method: string; params?: Record<string, unknown>; targetId?: string }> = [];
+    const runtime = createMcpRuntime({
+      arbiter,
+      workspaceDir: tmp,
+      vm: {
+        status: async () => ({
+          runtime: 'apple-container',
+          vmName: 'test-vm',
+          image: 'hi0-test',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: tmp,
+          apps: [],
+        }),
+        ensureRunning: async () => ({
+          runtime: 'apple-container',
+          vmName: 'test-vm',
+          image: 'hi0-test',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: tmp,
+          apps: [],
+        }),
+        launchApp: async () => ({ ok: true, app: 'chromium', pid: 101 }),
+        reset: async () => ({
+          runtime: 'apple-container',
+          vmName: 'test-vm',
+          image: 'hi0-test',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: tmp,
+          apps: [],
+        }),
+        cdpTargets: async () => [
+          {
+            targetId: 'tab_2048',
+            type: 'page',
+            title: '2048',
+            url: 'https://play2048.co/',
+          },
+        ],
+        cdpCommand: async <T = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+          targetId?: string,
+        ) => {
+          cdpCalls.push({ method, params, targetId });
+          const expr = String(params?.expression ?? '');
+          if (expr.includes('THROW_TEST')) {
+            return {
+              ok: true,
+              targetId: targetId ?? 'tab_2048',
+              result: {
+                exceptionDetails: {
+                  text: 'Uncaught',
+                  exception: { description: 'Error: canvas not mounted' },
+                },
+              } as T,
+            };
+          }
+          if (expr.includes('PRIVATE_KEY_TEST')) {
+            return {
+              ok: true,
+              targetId: targetId ?? 'tab_2048',
+              result: {
+                result: {
+                  type: 'object',
+                  value: {
+                    leak: '-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBALeak\n-----END RSA PRIVATE KEY-----',
+                  },
+                },
+              } as T,
+            };
+          }
+          return {
+            ok: true,
+            targetId: targetId ?? 'tab_2048',
+            result: {
+              result: {
+                type: 'object',
+                value: {
+                  score: 2048,
+                  grid: [
+                    [2048, 512, 128, 32],
+                    [4, 16, 64, 8],
+                    [2, 4, 8, 4],
+                    [0, 0, 2, 2],
+                  ],
+                  uvBreak: true,
+                },
+              },
+            } as T,
+          };
+        },
+      },
+    });
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns,
+      declaredOutputs,
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () => runtime,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({ spaceDir: tmp, linkedFolders: [] }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'control.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    const okRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+import os
+state = hi0.ui.eval("JSON.parse(localStorage.getItem('gameState'))", app="chromium")
+redacted = hi0.ui.eval("PRIVATE_KEY_TEST")
+err_msg = None
+try:
+    hi0.ui.eval("THROW_TEST")
+except hi0.Hi0RpcError as exc:
+    err_msg = str(exc)
+hi0.result({
+    "score": state["score"],
+    "topTile": state["grid"][0][0],
+    "uvEnv": os.environ.get("UV_BREAK_SYSTEM_PACKAGES"),
+    "leak": redacted["leak"],
+    "err": err_msg,
+})
+`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    const resultPayload = (okRes.data as Record<string, unknown>).result as Record<string, unknown>;
+    assert.equal(resultPayload.score, 2048);
+    assert.equal(resultPayload.topTile, 2048);
+    assert.equal(resultPayload.uvEnv, '1');
+    assert.doesNotMatch(String(resultPayload.leak), /BEGIN RSA PRIVATE KEY/);
+    assert.match(String(resultPayload.err), /canvas not mounted/);
+    assert.ok(cdpCalls.some((c) => c.method === 'Runtime.evaluate'));
+
+    // Positional hi0.ui.click(x, y) and hi0.ui.press(key) ergonomics
+    const clickPressRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+c1 = hi0.ui.click(686, 335, app="chromium")
+c2 = hi0.ui.click(686, 335, "chromium")
+p1 = hi0.ui.press("Left", app="chromium")
+hi0.result({"c1": c1, "c2": c2, "p1": p1})
+`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(clickPressRes.ok, true, JSON.stringify(clickPressRes));
+    const cpOut = (clickPressRes.data as Record<string, unknown>).result as Record<string, Record<string, unknown>>;
+    assert.equal(cpOut.c1.x, 686);
+    assert.equal(cpOut.c1.y, 335);
+    assert.equal(cpOut.c2.x, 686);
+    assert.equal(cpOut.c2.y, 335);
+    assert.equal(cpOut.p1.action, 'press');
+
+    // Takeover fence: when human is in control, evaluateBrowserJs must return HUMAN_IN_CONTROL
+    arbiter.takeover('human');
+    const blockedEval = await runtime.evaluateBrowserJs({ expression: 'document.title' });
+    assert.equal(blockedEval.ok, false);
+    assert.equal(blockedEval.error?.code, 'HUMAN_IN_CONTROL');
+    runtime.close();
   } finally {
     dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

@@ -1,4 +1,11 @@
+import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import {
+  normalizeDesktopWidget,
+  type DesktopCustomizationPatch,
+  type DesktopCustomizationState,
+  type DesktopWidgetItem,
+} from '@hi0/managed-agent';
 import type {
   ErrorCode,
   HubServerEvent,
@@ -29,7 +36,18 @@ import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
-import type { HostBrowserLike } from './host-browser-routes.js';
+import { validateHostBrowserNavigationUrl } from './host-browser-manager.js';
+import type { HostBrowserLike, HostBrowserRuntimeBridge } from './host-browser-routes.js';
+import {
+  buildReflexSearchUrl,
+  isBlankOrNewTabPageUrl,
+  isDomPageSummaryReady,
+  isSearchEnginePageUrl,
+  normalizeComparableUrl,
+  READ_PAGE_SUMMARY_EXPR,
+  sanitizeCompactPageSummary,
+  type RawDomPageSummary,
+} from './managed-live-reflex.js';
 import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
@@ -72,6 +90,7 @@ export function createMcpActionRunner(deps: {
   activeCodeModeAborts: Set<AbortController>;
   getMcpRuntime: () => ReturnType<typeof createMcpRuntime>;
   getHostBrowser?: () => HostBrowserLike | null;
+  getHostBrowserBridge?: () => HostBrowserRuntimeBridge | null;
   getDevPortProxy?: () => {
     setAlias(name: string, port: number): { ok: boolean; alias?: string; port?: number; error?: string };
     removeAlias(name: string): boolean;
@@ -89,6 +108,10 @@ export function createMcpActionRunner(deps: {
     revokeOAuthCallback(port: number): boolean;
   } | null;
   getHubPort?: () => number;
+  getDesktopCustomization?: () => {
+    getDesktopCustomization(): DesktopCustomizationState;
+    updateDesktopCustomization(patch: DesktopCustomizationPatch): DesktopCustomizationState;
+  } | null;
   getShadow: () => ShadowCompositor | undefined;
   getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
@@ -147,6 +170,38 @@ export function createMcpActionRunner(deps: {
   }) => void;
 }) {
   let actionSeq = 0;
+
+  function redactArbitraryValue(value: unknown, depth = 0): unknown {
+    if (depth > 8 || value === null || value === undefined) return value;
+    if (typeof value === 'string') return redactSecretText(value);
+    if (Array.isArray(value)) {
+      return value.map((item) => redactArbitraryValue(item, depth + 1));
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = redactArbitraryValue(v, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
+    '__hi0_browser_console__',
+    '__hi0_browser_network__',
+    '__hi0_browser_dialogs__',
+    '__hi0_browser_eval__',
+    '__hi0_browser_open_sources__',
+  ]);
+
+  const WORKSPACE_MUTATING_RPC_METHODS = new Set<string>([
+    '__hi0_deliver__',
+    '__hi0_dev_port_expose__',
+    '__hi0_dev_port_unexpose__',
+    '__hi0_oauth_callback__',
+    '__hi0_desktop_customize__',
+  ]);
 
   async function runMcpTool(
     tool: McpToolName,
@@ -837,6 +892,47 @@ export function createMcpActionRunner(deps: {
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+              const UI_MUTATING_RPC_METHODS = new Set<string>(['ui_act', 'ui_pointer', 'ui_type']);
+              let uiInputActionCount = 0;
+              let preFirstUiHash: string | null = null;
+              let preFirstUiCaptured = false;
+              let midLoopUiHash: string | null = null;
+              let midLoopUiCaptured = false;
+
+              const captureDesktopFrameSample = async (): Promise<{
+                hash: string;
+                dataBase64: string;
+                mimeType: string;
+                width?: number;
+                height?: number;
+              } | null> => {
+                const shotRes = await mcpRuntime
+                  .executeTool(
+                    'ui_screenshot',
+                    { target: 'desktop' },
+                    {
+                      userId: osUser.id,
+                      sessionId: meta?.sessionId,
+                    },
+                  )
+                  .catch(() => null);
+                const shotData =
+                  shotRes?.ok && shotRes.data && typeof shotRes.data === 'object'
+                    ? (shotRes.data as Record<string, unknown>)
+                    : null;
+                if (!shotData || typeof shotData.dataBase64 !== 'string' || !shotData.dataBase64) {
+                  return null;
+                }
+                const hash = createHash('sha256').update(shotData.dataBase64).digest('hex');
+                return {
+                  hash,
+                  dataBase64: shotData.dataBase64,
+                  mimeType: typeof shotData.mimeType === 'string' ? shotData.mimeType : 'image/png',
+                  ...(typeof shotData.width === 'number' ? { width: shotData.width } : {}),
+                  ...(typeof shotData.height === 'number' ? { height: shotData.height } : {}),
+                };
+              };
+
               const execRes = await dispatcher.execute({
                 language,
                 code,
@@ -876,6 +972,33 @@ export function createMcpActionRunner(deps: {
                       });
                     }
                     return { id: rpcReq.id, ok: true, data: { title: phaseTitle } };
+                  }
+
+                  // Enforce Human-Takeover Privacy Fence (`HUMAN_IN_CONTROL`) on all custom `__hi0_*` RPCs
+                  if (BROWSER_OBSERVE_RPC_METHODS.has(rpcReq.method)) {
+                    const browserBlocked = deps.arbiter.guardMcpTool('ui_observe');
+                    if (browserBlocked) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: browserBlocked.error ?? {
+                          code: 'HUMAN_IN_CONTROL',
+                          message: 'Channel locked; human holds control.',
+                        },
+                      };
+                    }
+                  } else if (WORKSPACE_MUTATING_RPC_METHODS.has(rpcReq.method)) {
+                    const wsBlocked = deps.arbiter.guardMcpTool('workspace_files');
+                    if (wsBlocked) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: wsBlocked.error ?? {
+                          code: 'HUMAN_IN_CONTROL',
+                          message: 'Channel locked; human holds control.',
+                        },
+                      };
+                    }
                   }
 
                   if (rpcReq.method === '__hi0_deliver__') {
@@ -1023,6 +1146,707 @@ export function createMcpActionRunner(deps: {
                     };
                   }
 
+                  if (rpcReq.method === '__hi0_browser_open_sources__') {
+                    const p = rpcReq.params ?? {};
+                    const searchQueries: string[] = [];
+                    const seenQ = new Set<string>();
+                    const addQ = (rawQ: unknown) => {
+                      if (typeof rawQ !== 'string') return;
+                      const cleanQ = rawQ.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+                      if (!cleanQ || searchQueries.length >= 4) return;
+                      const key = cleanQ.toLowerCase();
+                      if (seenQ.has(key)) return;
+                      seenQ.add(key);
+                      searchQueries.push(cleanQ);
+                    };
+                    if (p.query) addQ(p.query);
+                    if (Array.isArray(p.queries)) {
+                      for (const q of p.queries) addQ(q);
+                    }
+                    const rawInputs = Array.isArray(p.urls)
+                      ? p.urls.filter(
+                          (u): u is string => typeof u === 'string' && u.trim().length > 0,
+                        )
+                      : [];
+                    if (rawInputs.length === 0 && searchQueries.length === 0) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: {
+                          code: 'ACTION_BLOCKED',
+                          message:
+                            'hi0.app.open_sources requires a non-empty list of URLs or search queries',
+                        },
+                      };
+                    }
+                    const bridge = deps.getHostBrowserBridge?.() ?? null;
+                    const browser = deps.getHostBrowser?.() ?? null;
+                    const hubPort = deps.getHubPort?.();
+                    const isAllowedLoopbackUrl = (parsed: URL): boolean => {
+                      if (
+                        hubPort &&
+                        parsed.protocol === 'http:' &&
+                        Number(parsed.port) === hubPort &&
+                        /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost$/i.test(
+                          parsed.hostname,
+                        )
+                      ) {
+                        return true;
+                      }
+                      if (
+                        bridge?.resolveSpacePreviewUrl &&
+                        parsed.protocol === 'http:' &&
+                        parsed.hostname === '127.0.0.1' &&
+                        /^\/preview\/[^/]+\//.test(parsed.pathname)
+                      ) {
+                        return true;
+                      }
+                      return false;
+                    };
+
+                    const validatedUrls: string[] = [];
+                    const seenKeys = new Set<string>();
+                    const pushValidatedUrl = (urlStr: string) => {
+                      if (validatedUrls.length >= 6) return;
+                      const normKey = normalizeComparableUrl(urlStr);
+                      if (!seenKeys.has(normKey)) {
+                        seenKeys.add(normKey);
+                        validatedUrls.push(urlStr);
+                      }
+                    };
+                    for (const q of searchQueries) {
+                      const sUrl = buildReflexSearchUrl(q);
+                      if (sUrl) pushValidatedUrl(sUrl);
+                    }
+                    for (const rawItem of rawInputs.slice(0, 6)) {
+                      const trimmed = rawItem.trim();
+                      let candidate = trimmed;
+                      if (
+                        bridge?.resolveSpacePreviewUrl &&
+                        (trimmed.startsWith('/workspace/') ||
+                          trimmed.toLowerCase().startsWith('file:///workspace/'))
+                      ) {
+                        const preview = bridge.resolveSpacePreviewUrl(trimmed);
+                        if (!preview) {
+                          return {
+                            id: rpcReq.id,
+                            ok: false,
+                            error: {
+                              code: 'ACTION_BLOCKED',
+                              message: `Workspace HTML preview target not found: ${trimmed}`,
+                            },
+                          };
+                        }
+                        candidate = preview;
+                      } else if (
+                        /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:[/?#].*)?$/i.test(
+                          trimmed,
+                        )
+                      ) {
+                        candidate = `http://${trimmed}`;
+                      } else if (
+                        !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) &&
+                        !trimmed.startsWith('/') &&
+                        !trimmed.startsWith('./') &&
+                        !trimmed.startsWith('../') &&
+                        !/^[a-zA-Z]:[\\/]/.test(trimmed) &&
+                        (/\s/.test(trimmed) || !trimmed.includes('.'))
+                      ) {
+                        const asSearch = buildReflexSearchUrl(trimmed);
+                        if (asSearch) {
+                          addQ(trimmed);
+                          pushValidatedUrl(asSearch);
+                          continue;
+                        }
+                      } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+                        candidate = `https://${trimmed}`;
+                      }
+                      const checked = validateHostBrowserNavigationUrl(candidate, {
+                        isAllowedLoopbackUrl,
+                      });
+                      if (!checked.ok) {
+                        return {
+                          id: rpcReq.id,
+                          ok: false,
+                          error: {
+                            code: 'ACTION_BLOCKED',
+                            message: checked.error,
+                          },
+                        };
+                      }
+                      pushValidatedUrl(checked.url);
+                    }
+
+                    const deduped = validatedUrls;
+                    const replaceActive =
+                      p.replaceActive === true || p.replace_active === true;
+                    const useHostBrowser =
+                      Boolean(bridge?.isEnabled()) || Boolean(browser?.isAvailable());
+
+                    if (useHostBrowser && (bridge || browser)) {
+                      const listTabsNow = async () =>
+                        (await bridge?.listTabs?.()) ??
+                        (browser ? await browser.listTabs() : { ok: true, backend: 'host-cdp' as const, activeTabId: null, tabs: [] });
+
+                      const before = await listTabsNow();
+                      const activeTab =
+                        before.tabs.find(
+                          (item) =>
+                            item.id === before.activeTabId || item.targetId === before.activeTabId,
+                        ) ??
+                        before.tabs[0] ??
+                        null;
+                      let reusableBlankTab =
+                        before.tabs.find((item) => isBlankOrNewTabPageUrl(item.url)) ?? null;
+
+                      const openedTargets: Array<{
+                        targetId: string | null;
+                        url: string;
+                        mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
+                        previousUrl?: string;
+                      }> = [];
+
+                      for (let i = 0; i < deduped.length; i += 1) {
+                        const targetUrl = deduped[i]!;
+                        const targetKey = normalizeComparableUrl(targetUrl);
+                        const latest = i === 0 ? before : await listTabsNow();
+                        const exactExisting = latest.tabs.find(
+                          (item) =>
+                            !isBlankOrNewTabPageUrl(item.url) &&
+                            normalizeComparableUrl(item.url) === targetKey,
+                        );
+
+                        if (exactExisting) {
+                          const tid = exactExisting.targetId || exactExisting.id;
+                          if (i === 0) {
+                            if (bridge?.activateTab) {
+                              await bridge.activateTab(tid);
+                            } else if (browser) {
+                              await browser.activateTab(tid);
+                            }
+                          }
+                          openedTargets.push({
+                            targetId: tid,
+                            url: targetUrl,
+                            mode: 'reuse_tab',
+                            previousUrl: exactExisting.url,
+                          });
+                          continue;
+                        }
+
+                        const inPlaceTarget =
+                          i === 0 && replaceActive && activeTab
+                            ? activeTab
+                            : reusableBlankTab;
+
+                        if (inPlaceTarget) {
+                          if (reusableBlankTab && inPlaceTarget.id === reusableBlankTab.id) {
+                            reusableBlankTab = null;
+                          }
+                          const tid = inPlaceTarget.targetId || inPlaceTarget.id;
+                          if (i === 0 && latest.activeTabId && latest.activeTabId !== tid) {
+                            if (bridge?.activateTab) {
+                              await bridge.activateTab(tid);
+                            } else if (browser) {
+                              await browser.activateTab(tid);
+                            }
+                          }
+                          const navRes = bridge?.navigateTab
+                            ? await bridge.navigateTab(tid, targetUrl)
+                            : browser
+                              ? await browser.navigate(tid, targetUrl)
+                              : null;
+                          if (!navRes || !navRes.ok) {
+                            return {
+                              id: rpcReq.id,
+                              ok: false,
+                              error: {
+                                code: 'ACTION_BLOCKED',
+                                message: navRes?.error ?? `Failed to navigate to ${targetUrl}`,
+                              },
+                            };
+                          }
+                          openedTargets.push({
+                            targetId: tid,
+                            url: targetUrl,
+                            mode: 'fast_navigate',
+                            previousUrl: inPlaceTarget.url,
+                          });
+                        } else {
+                          const prevIds = new Set(
+                            latest.tabs.map((item) => item.targetId || item.id),
+                          );
+                          const created = bridge?.openTab
+                            ? await bridge.openTab(targetUrl, { background: i > 0 })
+                            : browser
+                              ? await browser.newTab(targetUrl, { background: i > 0 })
+                              : null;
+                          if (!created || !created.ok) {
+                            return {
+                              id: rpcReq.id,
+                              ok: false,
+                              error: {
+                                code: 'ACTION_BLOCKED',
+                                message: created?.error ?? `Failed to open tab for ${targetUrl}`,
+                              },
+                            };
+                          }
+                          const added =
+                            created.tab ??
+                            created.tabs.find(
+                              (item) => !prevIds.has(item.targetId || item.id),
+                            ) ??
+                            created.tabs[created.tabs.length - 1];
+                          openedTargets.push({
+                            targetId: added ? added.targetId || added.id : created.activeTabId,
+                            url: targetUrl,
+                            mode: 'new_tab',
+                          });
+                        }
+                      }
+
+                      const cdpEval = bridge?.cdpCommand
+                        ? bridge.cdpCommand.bind(bridge)
+                        : browser?.cdpCommand
+                          ? browser.cdpCommand.bind(browser)
+                          : null;
+                      const pollSlotSummary = async (
+                        slot: {
+                          targetId: string | null;
+                          url: string;
+                          mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
+                          previousUrl?: string;
+                        },
+                        deadline: number,
+                      ) => {
+                        let rawSummary: RawDomPageSummary | null = null;
+                        if (cdpEval && slot.targetId) {
+                          do {
+                            const evalRes = await cdpEval<{
+                              result?: { value?: RawDomPageSummary };
+                              exceptionDetails?: unknown;
+                            }>(
+                              'Runtime.evaluate',
+                              {
+                                expression: READ_PAGE_SUMMARY_EXPR,
+                                returnByValue: true,
+                                awaitPromise: true,
+                              },
+                              slot.targetId,
+                            ).catch(() => null);
+                            const candidate =
+                              evalRes?.ok && !evalRes.result?.exceptionDetails
+                                ? (evalRes.result?.result?.value ?? null)
+                                : null;
+                            if (candidate) {
+                              rawSummary = candidate;
+                              if (
+                                isDomPageSummaryReady(
+                                  candidate,
+                                  slot.url,
+                                  slot.mode !== 'reuse_tab' ? slot.previousUrl : undefined,
+                                )
+                              ) {
+                                break;
+                              }
+                            }
+                            if (Date.now() + 50 >= deadline) break;
+                            await new Promise((r) => setTimeout(r, 50));
+                          } while (Date.now() < deadline);
+                        }
+                        const clean = sanitizeCompactPageSummary(rawSummary);
+                        const topHeadlinesOrTextPreview =
+                          clean.topItems.length > 0
+                            ? clean.topItems
+                            : clean.headings.length > 0
+                              ? clean.headings
+                              : clean.textPreview
+                                ? [clean.textPreview]
+                                : [];
+                        return {
+                          targetId: slot.targetId,
+                          url: clean.url || slot.url,
+                          mode: slot.mode,
+                          title: clean.title,
+                          pageTitle: clean.title,
+                          headings: clean.headings,
+                          topItems: clean.topItems,
+                          topHeadlinesOrTextPreview,
+                          ...(clean.organicLinks.length > 0
+                            ? { organicLinks: clean.organicLinks }
+                            : {}),
+                          ...(clean.textPreview ? { textPreview: clean.textPreview } : {}),
+                        };
+                      };
+
+                      const hasSearchTarget = openedTargets.some((s) =>
+                        isSearchEnginePageUrl(s.url),
+                      );
+                      const pollDeadline = Date.now() + (hasSearchTarget ? 3_000 : 1_100);
+                      let sources = await Promise.all(
+                        openedTargets.map((slot) => pollSlotSummary(slot, pollDeadline)),
+                      );
+                      let resolvedMode: string =
+                        deduped.length > 1
+                          ? 'multi_source_parallel'
+                          : (openedTargets[0]?.mode ?? 'new_tab');
+                      const discoveredUrls: string[] = [];
+
+                      if (hasSearchTarget && !replaceActive) {
+                        const rootHostKey = (rawUrl: string): string => {
+                          try {
+                            return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+                          } catch {
+                            return '';
+                          }
+                        };
+                        const closeSlotTarget = async (tid: string | null | undefined) => {
+                          if (!tid) return;
+                          if (bridge?.closeTab) {
+                            await bridge.closeTab(tid).catch(() => null);
+                          } else if (browser?.closeTab) {
+                            await browser.closeTab(tid).catch(() => null);
+                          }
+                        };
+
+                        const usedHosts = new Set<string>();
+                        for (const src of sources) {
+                          if (!isSearchEnginePageUrl(src.url)) {
+                            const hk = rootHostKey(src.url);
+                            if (hk) usedHosts.add(hk);
+                          }
+                        }
+
+                        const validateOrganicCandidate = (rawHref: string): string | null => {
+                          const checkedLink = validateHostBrowserNavigationUrl(rawHref, {
+                            isAllowedLoopbackUrl,
+                          });
+                          if (!checkedLink.ok || isSearchEnginePageUrl(checkedLink.url)) {
+                            return null;
+                          }
+                          return checkedLink.url;
+                        };
+
+                        const pooledOrganicLinks: string[] = [];
+                        for (const src of sources) {
+                          for (const link of src.organicLinks ?? []) {
+                            const validUrl = validateOrganicCandidate(link);
+                            if (validUrl) pooledOrganicLinks.push(validUrl);
+                          }
+                        }
+
+                        const takeNextFreshOrganic = (
+                          preferred: readonly string[] | undefined,
+                        ): string | null => {
+                          const ordered: string[] = [];
+                          for (const link of preferred ?? []) {
+                            const validUrl = validateOrganicCandidate(link);
+                            if (validUrl) ordered.push(validUrl);
+                          }
+                          ordered.push(...pooledOrganicLinks);
+                          for (const candidate of ordered) {
+                            const hk = rootHostKey(candidate);
+                            if (!hk || usedHosts.has(hk)) continue;
+                            usedHosts.add(hk);
+                            return candidate;
+                          }
+                          return null;
+                        };
+
+                        const replacedSlots: Array<{
+                          sourceIndex: number;
+                          targetId: string | null;
+                          url: string;
+                          mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
+                          previousUrl?: string;
+                        }> = [];
+                        const extraSlots: Array<{
+                          targetId: string | null;
+                          url: string;
+                          mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
+                          previousUrl?: string;
+                        }> = [];
+
+                        for (let i = 0; i < sources.length; i += 1) {
+                          const src = sources[i]!;
+                          const slot = openedTargets[i]!;
+                          if (!isSearchEnginePageUrl(slot.url) && !isSearchEnginePageUrl(src.url)) {
+                            continue;
+                          }
+                          const nextRealUrl = takeNextFreshOrganic(src.organicLinks);
+                          const tid = src.targetId ?? slot.targetId;
+                          if (!nextRealUrl || !tid) continue;
+
+                          const curState = await listTabsNow();
+                          const existingComp = curState.tabs.find(
+                            (item) =>
+                              (item.targetId || item.id) !== tid &&
+                              !isBlankOrNewTabPageUrl(item.url) &&
+                              normalizeComparableUrl(item.url) ===
+                                normalizeComparableUrl(nextRealUrl),
+                          );
+                          if (existingComp) {
+                            await closeSlotTarget(tid);
+                            discoveredUrls.push(nextRealUrl);
+                            replacedSlots.push({
+                              sourceIndex: i,
+                              targetId: existingComp.targetId || existingComp.id,
+                              url: nextRealUrl,
+                              mode: 'reuse_tab',
+                              previousUrl: existingComp.url,
+                            });
+                            continue;
+                          }
+
+                          const navRes = bridge?.navigateTab
+                            ? await bridge.navigateTab(tid, nextRealUrl)
+                            : browser
+                              ? await browser.navigate(tid, nextRealUrl)
+                              : null;
+                          if (navRes?.ok) {
+                            discoveredUrls.push(nextRealUrl);
+                            replacedSlots.push({
+                              sourceIndex: i,
+                              targetId: tid,
+                              url: nextRealUrl,
+                              mode: 'fast_navigate',
+                              previousUrl: src.url,
+                            });
+                          }
+                        }
+
+                        const maxBonusTabs =
+                          deduped.length === 1 ? 2 : Math.max(0, 3 - sources.length);
+                        for (let b = 0; b < maxBonusTabs; b += 1) {
+                          const bonusUrl = takeNextFreshOrganic(undefined);
+                          if (!bonusUrl) break;
+                          const curState = await listTabsNow();
+                          const existingComp = curState.tabs.find(
+                            (item) =>
+                              !isBlankOrNewTabPageUrl(item.url) &&
+                              normalizeComparableUrl(item.url) === normalizeComparableUrl(bonusUrl),
+                          );
+                          if (existingComp) {
+                            discoveredUrls.push(bonusUrl);
+                            extraSlots.push({
+                              targetId: existingComp.targetId || existingComp.id,
+                              url: bonusUrl,
+                              mode: 'reuse_tab',
+                              previousUrl: existingComp.url,
+                            });
+                            continue;
+                          }
+                          const prevIds = new Set(
+                            curState.tabs.map((item) => item.targetId || item.id),
+                          );
+                          const created = bridge?.openTab
+                            ? await bridge.openTab(bonusUrl, { background: true })
+                            : browser
+                              ? await browser.newTab(bonusUrl, { background: true })
+                              : null;
+                          if (created?.ok) {
+                            const added =
+                              created.tab ??
+                              created.tabs.find(
+                                (item) => !prevIds.has(item.targetId || item.id),
+                              ) ??
+                              created.tabs[created.tabs.length - 1];
+                            discoveredUrls.push(bonusUrl);
+                            extraSlots.push({
+                              targetId: added ? added.targetId || added.id : created.activeTabId,
+                              url: bonusUrl,
+                              mode: 'new_tab',
+                            });
+                          }
+                        }
+
+                        if (replacedSlots.length > 0 || extraSlots.length > 0) {
+                          const compDeadline = Date.now() + 1_200;
+                          const [replacedSummaries, extraSummaries] = await Promise.all([
+                            Promise.all(
+                              replacedSlots.map((slot) => pollSlotSummary(slot, compDeadline)),
+                            ),
+                            Promise.all(
+                              extraSlots.map((slot) => pollSlotSummary(slot, compDeadline)),
+                            ),
+                          ]);
+                          for (let ri = 0; ri < replacedSlots.length; ri += 1) {
+                            const rSlot = replacedSlots[ri]!;
+                            const nextSum = replacedSummaries[ri]!;
+                            const prevSerp = sources[rSlot.sourceIndex]!;
+                            sources[rSlot.sourceIndex] = {
+                              ...nextSum,
+                              topHeadlinesOrTextPreview:
+                                nextSum.topHeadlinesOrTextPreview.length > 0
+                                  ? nextSum.topHeadlinesOrTextPreview
+                                  : prevSerp.topHeadlinesOrTextPreview,
+                            };
+                          }
+                          sources = [...sources, ...extraSummaries];
+                          if (deduped.length === 1) {
+                            resolvedMode = 'search_multi_source';
+                          }
+                        }
+
+                        // Guarantee zero leftover raw DuckDuckGo/search-engine cards lingering alongside real destination pages
+                        const hasAnyRealDestination = sources.some(
+                          (s) => !isSearchEnginePageUrl(s.url),
+                        );
+                        if (hasAnyRealDestination) {
+                          const cleanedSources: typeof sources = [];
+                          for (let i = 0; i < sources.length; i += 1) {
+                            const item = sources[i]!;
+                            if (isSearchEnginePageUrl(item.url)) {
+                              await closeSlotTarget(item.targetId ?? openedTargets[i]?.targetId);
+                              continue;
+                            }
+                            cleanedSources.push(item);
+                          }
+                          if (cleanedSources.length > 0) {
+                            sources = cleanedSources;
+                          }
+                        }
+                      }
+
+                      const finalState = await listTabsNow();
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          mode: resolvedMode,
+                          ...(searchQueries.length > 0 ? { queries: searchQueries } : {}),
+                          ...(discoveredUrls.length > 0 ? { discoveredUrls } : {}),
+                          activeTabId: finalState.activeTabId,
+                          tabCount: finalState.tabs.length,
+                          sources,
+                        },
+                      };
+                    }
+                    // Fallback when Host GPU Browser is unavailable: launch first URL in guest Chromium
+                    const rt = deps.getMcpRuntime();
+                    const launched = await rt.executeTool('app_launch', {
+                      app: 'chromium',
+                      args: [deduped[0]!],
+                    });
+                    return {
+                      id: rpcReq.id,
+                      ok: launched.ok,
+                      ...(launched.ok
+                        ? {
+                            data: {
+                              ok: true,
+                              mode: 'guest_fallback',
+                              sources: [
+                                {
+                                  targetId: null,
+                                  url: deduped[0]!,
+                                  title: '',
+                                  pageTitle: '',
+                                  headings: [],
+                                  topItems: [],
+                                  topHeadlinesOrTextPreview: [],
+                                },
+                              ],
+                            },
+                          }
+                        : {
+                            error: {
+                              code: launched.error?.code ?? 'ACTION_BLOCKED',
+                              message: launched.error?.message ?? 'Failed to launch browser',
+                            },
+                          }),
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_browser_eval__') {
+                    const p = rpcReq.params ?? {};
+                    const expression = typeof p.expression === 'string' ? p.expression : '';
+                    const targetId =
+                      typeof p.targetId === 'string'
+                        ? p.targetId
+                        : typeof p.target_id === 'string'
+                          ? p.target_id
+                          : undefined;
+                    const app = typeof p.app === 'string' ? p.app : undefined;
+                    const windowId =
+                      typeof p.windowId === 'string'
+                        ? p.windowId
+                        : typeof p.window_id === 'string'
+                          ? p.window_id
+                          : undefined;
+                    const cdpPort =
+                      typeof p.cdpPort === 'number'
+                        ? p.cdpPort
+                        : typeof p.cdp_port === 'number'
+                          ? p.cdp_port
+                          : undefined;
+                    const awaitPromise =
+                      p.awaitPromise !== false && p.await_promise !== false;
+
+                    const runtime = deps.getMcpRuntime();
+                    if (typeof runtime.evaluateBrowserJs === 'function') {
+                      const evalRes = await runtime.evaluateBrowserJs({
+                        expression,
+                        targetId,
+                        app,
+                        windowId,
+                        cdpPort,
+                        awaitPromise,
+                      });
+                      if (!evalRes.ok) {
+                        return {
+                          id: rpcReq.id,
+                          ok: false,
+                          error: evalRes.error ?? {
+                            code: 'ACTION_BLOCKED',
+                            message: 'hi0.ui.eval failed',
+                          },
+                        };
+                      }
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: evalRes.data ?? null,
+                      };
+                    }
+                    const browser = deps.getHostBrowser?.();
+                    if (!browser?.cdpCommand) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: { code: 'INTERNAL_ERROR', message: 'CDP bridge is not configured' },
+                      };
+                    }
+                    const cdpRes = await browser.cdpCommand<{
+                      result?: { value?: unknown };
+                      exceptionDetails?: { text?: string; exception?: { description?: string } };
+                    }>(
+                      'Runtime.evaluate',
+                      { expression, returnByValue: true, awaitPromise },
+                      targetId,
+                    );
+                    if (!cdpRes.ok || cdpRes.result?.exceptionDetails) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: {
+                          code: 'ACTION_BLOCKED',
+                          message:
+                            cdpRes.result?.exceptionDetails?.exception?.description ??
+                            cdpRes.result?.exceptionDetails?.text ??
+                            cdpRes.error ??
+                            'CDP Runtime.evaluate failed',
+                        },
+                      };
+                    }
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: redactArbitraryValue(cdpRes.result?.result?.value ?? null),
+                    };
+                  }
+
                   if (rpcReq.method === '__hi0_dev_port_expose__') {
                     const proxy = deps.getDevPortProxy?.();
                     if (!proxy) {
@@ -1127,6 +1951,138 @@ export function createMcpActionRunner(deps: {
                     };
                   }
 
+                  if (rpcReq.method === '__hi0_desktop_customize__') {
+                    const desktopHost = deps.getDesktopCustomization?.();
+                    if (!desktopHost) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: {
+                          code: 'INTERNAL_ERROR',
+                          message: 'DesktopCustomizationStore is unavailable',
+                        },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    const action = typeof p.action === 'string' ? p.action.trim() : 'list';
+
+                    if (action === 'list') {
+                      const state = desktopHost.getDesktopCustomization();
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          widgetCount: state.widgets.length,
+                          widgets: state.widgets,
+                        },
+                      };
+                    }
+
+                    if (action === 'clear_widgets') {
+                      const next = desktopHost.updateDesktopCustomization({ clearWidgets: true });
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          cleared: true,
+                          widgetCount: next.widgets.length,
+                          widgets: next.widgets,
+                        },
+                      };
+                    }
+
+                    if (action === 'remove_widget') {
+                      const targetId = typeof p.id === 'string' ? p.id.trim() : '';
+                      if (!targetId) {
+                        return {
+                          id: rpcReq.id,
+                          ok: false,
+                          error: {
+                            code: 'INVALID_PARAMS',
+                            message: 'hi0.desktop.remove requires a non-empty widget id',
+                          },
+                        };
+                      }
+                      const next = desktopHost.updateDesktopCustomization({
+                        removeWidgetId: targetId,
+                      });
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          removedId: targetId.toLowerCase(),
+                          widgetCount: next.widgets.length,
+                          widgets: next.widgets,
+                        },
+                      };
+                    }
+
+                    if (action === 'upsert_widget') {
+                      const nested =
+                        p.widget && typeof p.widget === 'object' && !Array.isArray(p.widget)
+                          ? (p.widget as Record<string, unknown>)
+                          : {};
+                      const rawWidget = {
+                        ...p,
+                        ...nested,
+                      } as Partial<DesktopWidgetItem> & Record<string, unknown>;
+                      delete rawWidget.action;
+                      delete rawWidget.widget;
+
+                      const current = desktopHost.getDesktopCustomization();
+                      const rawId = typeof rawWidget.id === 'string' ? rawWidget.id.trim().toLowerCase() : '';
+                      const cleanSlug = rawId
+                        .replace(/[^a-z0-9_-]+/g, '-')
+                        .replace(/^-+|-+$/g, '')
+                        .slice(0, 48);
+                      const existing = cleanSlug
+                        ? current.widgets.find((w) => w.id === cleanSlug)
+                        : undefined;
+                      const validated = normalizeDesktopWidget(
+                        cleanSlug ? { ...rawWidget, id: cleanSlug } : rawWidget,
+                        existing,
+                      );
+                      if (!validated) {
+                        return {
+                          id: rpcReq.id,
+                          ok: false,
+                          error: {
+                            code: 'INVALID_PARAMS',
+                            message:
+                              rawWidget.kind === 'intelligent-ui'
+                                ? 'Invalid intelligent-ui widget: requires a valid Hi0UiDocument in `ui`'
+                                : 'Invalid desktop widget payload or unsupported widget kind',
+                          },
+                        };
+                      }
+                      const next = desktopHost.updateDesktopCustomization({
+                        upsertWidget: validated,
+                      });
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          widget: validated,
+                          widgetCount: next.widgets.length,
+                          widgets: next.widgets,
+                        },
+                      };
+                    }
+
+                    return {
+                      id: rpcReq.id,
+                      ok: false,
+                      error: {
+                        code: 'INVALID_PARAMS',
+                        message: `Unsupported hi0.desktop action: ${action}`,
+                      },
+                    };
+                  }
+
                   if (!isAllowedCodeModeRpcMethod(rpcReq.method)) {
                     return {
                       id: rpcReq.id,
@@ -1138,9 +2094,33 @@ export function createMcpActionRunner(deps: {
                     };
                   }
 
+                  if (UI_MUTATING_RPC_METHODS.has(rpcReq.method)) {
+                    if (!preFirstUiCaptured) {
+                      preFirstUiCaptured = true;
+                      const sample = await captureDesktopFrameSample();
+                      preFirstUiHash = sample?.hash ?? null;
+                    } else if (uiInputActionCount === 4 && !midLoopUiCaptured) {
+                      midLoopUiCaptured = true;
+                      const sample = await captureDesktopFrameSample();
+                      midLoopUiHash = sample?.hash ?? null;
+                    }
+                    uiInputActionCount += 1;
+                  }
+
+                  const rawSubParams =
+                    rpcReq.params && typeof rpcReq.params === 'object' ? rpcReq.params : {};
+                  const subParams =
+                    rpcReq.method === 'ui_act' &&
+                    rawSubParams.returnDelta === undefined &&
+                    (rawSubParams.action === 'press' ||
+                      rawSubParams.action === 'hover' ||
+                      rawSubParams.action === 'scroll')
+                      ? { ...rawSubParams, returnDelta: false }
+                      : rawSubParams;
+
                   const subRes = await runMcpTool(
                     rpcReq.method as McpToolName,
-                    rpcReq.params && typeof rpcReq.params === 'object' ? rpcReq.params : {},
+                    subParams,
                     {
                       client,
                       userId: osUser.id,
@@ -1171,29 +2151,56 @@ export function createMcpActionRunner(deps: {
               });
 
               let screenshotPayload: Record<string, unknown> = {};
-              if (execRes.ok && effectiveInput.includeScreenshot === true) {
-                const shotRes = await mcpRuntime
-                  .executeTool('ui_screenshot', { target: 'desktop' }, {
-                    userId: osUser.id,
-                    sessionId: meta?.sessionId,
-                  })
-                  .catch(() => null);
-                const shotData =
-                  shotRes?.ok && shotRes.data && typeof shotRes.data === 'object'
-                    ? (shotRes.data as Record<string, unknown>)
-                    : null;
-                if (shotData && typeof shotData.dataBase64 === 'string') {
-                  screenshotPayload = {
-                    screenshotBase64: shotData.dataBase64,
-                    screenshotMimeType:
-                      typeof shotData.mimeType === 'string' ? shotData.mimeType : 'image/png',
-                    ...(typeof shotData.width === 'number'
-                      ? { screenshotWidth: shotData.width }
-                      : {}),
-                    ...(typeof shotData.height === 'number'
-                      ? { screenshotHeight: shotData.height }
-                      : {}),
-                  };
+              let uiVerificationPayload: Record<string, unknown> = {};
+              const shouldCapturePostFrame =
+                execRes.ok &&
+                (effectiveInput.includeScreenshot === true ||
+                  (uiInputActionCount >= 5 && (preFirstUiHash !== null || midLoopUiHash !== null)));
+
+              if (shouldCapturePostFrame) {
+                const postSample = await captureDesktopFrameSample();
+                if (postSample) {
+                  let unchangedCount = 0;
+                  if (uiInputActionCount >= 1 && preFirstUiHash && postSample.hash === preFirstUiHash) {
+                    unchangedCount = uiInputActionCount;
+                  } else if (
+                    uiInputActionCount >= 8 &&
+                    midLoopUiHash &&
+                    postSample.hash === midLoopUiHash
+                  ) {
+                    unchangedCount = uiInputActionCount - 4;
+                  }
+
+                  if (unchangedCount > 0) {
+                    uiVerificationPayload = {
+                      uiActionCount: uiInputActionCount,
+                      uiChanged: false,
+                      unchangedUiActions: unchangedCount,
+                      warning:
+                        unchangedCount === uiInputActionCount
+                          ? `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels did not change at all after ${uiInputActionCount} UI input action(s). Inputs were ignored or blocked by a modal, unfocused element, or terminal screen state. Inspect the screenshot/DOM directly and do NOT assume your actions succeeded or extrapolate from loop counters.`
+                          : `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels stopped changing for the last ${unchangedCount} of ${uiInputActionCount} UI input actions (likely blocked by a confirmation modal, game-over overlay, or lost focus). Inspect the attached screenshot and report strictly what is visible on screen.`,
+                    };
+                  } else if (uiInputActionCount > 0 && preFirstUiHash) {
+                    uiVerificationPayload = {
+                      uiActionCount: uiInputActionCount,
+                      uiChanged: true,
+                    };
+                  }
+
+                  // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
+                  if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
+                    screenshotPayload = {
+                      screenshotBase64: postSample.dataBase64,
+                      screenshotMimeType: postSample.mimeType,
+                      ...(postSample.width !== undefined
+                        ? { screenshotWidth: postSample.width }
+                        : {}),
+                      ...(postSample.height !== undefined
+                        ? { screenshotHeight: postSample.height }
+                        : {}),
+                    };
+                  }
                 }
               }
 
@@ -1234,6 +2241,7 @@ export function createMcpActionRunner(deps: {
                   elapsedMs: execRes.elapsedMs,
                   rpcCount: execRes.rpcCount,
                   deliveredOutputs: execRes.deliveredOutputs,
+                  ...uiVerificationPayload,
                   ...(liveWindowsText ? { windowsText: liveWindowsText } : {}),
                   ...screenshotPayload,
                 },

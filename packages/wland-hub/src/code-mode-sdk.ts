@@ -116,6 +116,8 @@ class _AppNamespace:
         return _rpc("app_list", {})
 
     def launch(self, app, args=None, layout=None, bounds=None, include_observe=False, **extra):
+        if isinstance(app, (list, tuple)):
+            return self.open_sources(list(app))
         params = {"app": app, **extra}
         if args is not None:
             params["args"] = args
@@ -126,6 +128,21 @@ class _AppNamespace:
         if include_observe:
             params["includeObserve"] = True
         return _rpc("app_launch", params)
+
+    def open_sources(self, urls=None, replace_active=False, query=None, queries=None):
+        """Open 2-6 complementary web URLs and/or search queries concurrently in side-by-side Niri stage columns without screen-flashing and return {'ok': True, 'sources': [...]} with each page's DOM summary."""
+        if isinstance(urls, str):
+            urls = [urls]
+        params = {
+            "urls": [str(u) for u in (urls or [])],
+            "replaceActive": bool(replace_active),
+        }
+        if query is not None and str(query).strip():
+            params["query"] = str(query).strip()
+        if queries is not None:
+            q_list = [queries] if isinstance(queries, str) else list(queries)
+            params["queries"] = [str(q).strip() for q in q_list if str(q).strip()]
+        return _rpc("__hi0_browser_open_sources__", params)
 
     def window(self, action, app=None, window_id=None, layout=None, bounds=None, url=None, **extra):
         params = {"action": action, **extra}
@@ -195,15 +212,34 @@ class _UiNamespace:
 
     def click(self, target=None, x=None, y=None, app=None, **extra):
         params = {"action": "click", **extra}
-        if isinstance(target, str):
+        if (
+            isinstance(target, (int, float))
+            and not isinstance(target, bool)
+            and isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and (y is None or (isinstance(y, str) and app is None))
+        ):
+            params["x"] = target
+            params["y"] = x
+            if isinstance(y, str) and app is None:
+                app = y
+        elif isinstance(target, str):
             if target.startswith("@"):
                 params["ref"] = target
             else:
                 params["query"] = target
-        if x is not None:
+        elif isinstance(target, dict):
+            params.update(target)
+        if x is not None and "x" not in params:
             params["x"] = x
-        if y is not None:
+        if y is not None and "y" not in params:
             params["y"] = y
+        if app is not None:
+            params["app"] = app
+        return _rpc("ui_act", params)
+
+    def press(self, key, app=None, **extra):
+        params = {"action": "press", "key": str(key), **extra}
         if app is not None:
             params["app"] = app
         return _rpc("ui_act", params)
@@ -305,6 +341,18 @@ class _UiNamespace:
             params["targetId"] = str(target_id)
         return _rpc("__hi0_browser_dialogs__", params)
 
+    def eval(self, expression, target_id=None, await_promise=True, app=None, window_id=None, cdp_port=None):
+        params = {"expression": str(expression), "awaitPromise": bool(await_promise)}
+        if target_id is not None:
+            params["targetId"] = str(target_id)
+        if app is not None:
+            params["app"] = str(app)
+        if window_id is not None:
+            params["windowId"] = str(window_id)
+        if cdp_port is not None:
+            params["cdpPort"] = int(cdp_port)
+        return _rpc("__hi0_browser_eval__", params)
+
 
 class _FilesNamespace:
     def list(self, path="/workspace"):
@@ -331,9 +379,122 @@ class _FilesNamespace:
         return _rpc("workspace_files", params)
 
 
+class _DesktopNamespace:
+    def list(self):
+        """List all live desktop widgets currently pinned to the host wallpaper stage."""
+        return _rpc("__hi0_desktop_customize__", {"action": "list"})
+
+    def pin_widget(
+        self,
+        widget_or_id=None,
+        kind=None,
+        slot=None,
+        tone=None,
+        title=None,
+        subtitle=None,
+        badge=None,
+        width=None,
+        height=None,
+        offset_x=None,
+        offset_y=None,
+        apps=None,
+        items=None,
+        html=None,
+        ui=None,
+        **extra,
+    ):
+        """Grow or update a live desktop widget on the host wallpaper stage."""
+        params = {"action": "upsert_widget"}
+        if isinstance(widget_or_id, dict):
+            params.update(widget_or_id)
+        elif widget_or_id is not None:
+            params["id"] = str(widget_or_id)
+        params.update(extra)
+        if kind is not None:
+            params["kind"] = str(kind)
+        if slot is not None:
+            params["slot"] = str(slot)
+        if tone is not None:
+            params["tone"] = str(tone)
+        if title is not None:
+            params["title"] = str(title)
+        if subtitle is not None:
+            params["subtitle"] = str(subtitle)
+        if badge is not None:
+            params["badge"] = str(badge)
+        if width is not None:
+            params["width"] = int(width)
+        if height is not None:
+            params["height"] = int(height)
+        if offset_x is not None:
+            params["offsetX"] = int(offset_x)
+        if offset_y is not None:
+            params["offsetY"] = int(offset_y)
+        if apps is not None:
+            params["apps"] = list(apps)
+        if items is not None:
+            params["items"] = list(items)
+        if html is not None:
+            params["html"] = str(html)
+        if ui is not None:
+            params["ui"] = ui
+        if "kind" not in params:
+            params["kind"] = "intelligent-ui" if "ui" in params else "feed-card"
+        return _rpc("__hi0_desktop_customize__", params)
+
+    def pin_ui(
+        self,
+        id_or_doc=None,
+        ui=None,
+        slot=None,
+        tone=None,
+        title=None,
+        subtitle=None,
+        badge=None,
+        width=None,
+        **extra,
+    ):
+        """Pin or update a native interactive hi0-ui component tree on the host desktop stage."""
+        params = {"action": "upsert_widget", "kind": "intelligent-ui", **extra}
+        doc = ui
+        if isinstance(id_or_doc, dict) and ui is None:
+            doc = id_or_doc
+            if "id" in id_or_doc and "id" not in params:
+                params["id"] = str(id_or_doc["id"])
+        elif id_or_doc is not None:
+            params["id"] = str(id_or_doc)
+        if doc is None:
+            raise ValueError("hi0.desktop.pin_ui requires a Hi0UiDocument dict (ui)")
+        params["ui"] = doc
+        resolved_slot = slot if slot is not None else (doc.get("slot") if isinstance(doc, dict) else None)
+        resolved_tone = tone if tone is not None else (doc.get("tone") if isinstance(doc, dict) else None)
+        if resolved_slot is not None:
+            params["slot"] = str(resolved_slot)
+        if resolved_tone is not None:
+            params["tone"] = str(resolved_tone)
+        if title is not None:
+            params["title"] = str(title)
+        if subtitle is not None:
+            params["subtitle"] = str(subtitle)
+        if badge is not None:
+            params["badge"] = str(badge)
+        if width is not None:
+            params["width"] = int(width)
+        return _rpc("__hi0_desktop_customize__", params)
+
+    def remove(self, widget_id):
+        """Remove a desktop widget by ID."""
+        return _rpc("__hi0_desktop_customize__", {"action": "remove_widget", "id": str(widget_id)})
+
+    def clear(self):
+        """Remove all desktop widgets and return the host stage to Day-0 purity."""
+        return _rpc("__hi0_desktop_customize__", {"action": "clear_widgets"})
+
+
 app = _AppNamespace()
 ui = _UiNamespace()
 files = _FilesNamespace()
+desktop = _DesktopNamespace()
 
 
 def call(tool, params=None):
@@ -502,9 +663,28 @@ const hi0 = {
   app: {
     list: () => rpc('app_list', {}),
     launch: (app, opts = {}) => {
+      if (Array.isArray(app)) return rpc('__hi0_browser_open_sources__', { urls: app });
       if (typeof opts === 'string') return rpc('app_launch', { app, args: [opts] });
       if (Array.isArray(opts)) return rpc('app_launch', { app, args: opts });
       return rpc('app_launch', { app, ...opts });
+    },
+    openSources: (urls, opts = {}) => {
+      if (urls && typeof urls === 'object' && !Array.isArray(urls)) {
+        return rpc('__hi0_browser_open_sources__', urls);
+      }
+      return rpc('__hi0_browser_open_sources__', {
+        urls: urls == null ? [] : Array.isArray(urls) ? urls : [urls],
+        ...(opts || {}),
+      });
+    },
+    open_sources: (urls, opts = {}) => {
+      if (urls && typeof urls === 'object' && !Array.isArray(urls)) {
+        return rpc('__hi0_browser_open_sources__', urls);
+      }
+      return rpc('__hi0_browser_open_sources__', {
+        urls: urls == null ? [] : Array.isArray(urls) ? urls : [urls],
+        ...(opts || {}),
+      });
     },
     window: (action, opts = {}) => rpc('app_window', { action, ...opts }),
     expose: (name, port) => rpc('__hi0_dev_port_expose__', { name: String(name), port: Number(port) }),
@@ -522,7 +702,17 @@ const hi0 = {
     snapshot: (opts = {}) =>
       rpc('ui_observe', { ...(typeof opts === 'string' ? { app: opts } : opts), format: 'compact' }),
     act: (action, opts = {}) => rpc('ui_act', { action, ...opts }),
-    click: (target, opts = {}) => {
+    press: (key, opts = {}) =>
+      rpc('ui_act', {
+        action: 'press',
+        key: String(key),
+        ...(typeof opts === 'string' ? { app: opts } : opts),
+      }),
+    click: (target, opts = {}, extra = {}) => {
+      if (typeof target === 'number' && typeof opts === 'number') {
+        const rest = typeof extra === 'string' ? { app: extra } : (extra || {});
+        return rpc('ui_act', { action: 'click', x: target, y: opts, ...rest });
+      }
       const base = typeof target === 'string'
         ? (target.startsWith('@') ? { ref: target } : { query: target })
         : (target && typeof target === 'object' ? target : {});
@@ -561,6 +751,11 @@ const hi0 = {
     console: (opts = {}) => rpc('__hi0_browser_console__', typeof opts === 'string' ? { level: opts } : opts),
     network: (opts = {}) => rpc('__hi0_browser_network__', opts),
     dialogs: (opts = {}) => rpc('__hi0_browser_dialogs__', opts),
+    eval: (expression, opts = {}) =>
+      rpc('__hi0_browser_eval__', {
+        expression: String(expression),
+        ...(typeof opts === 'string' ? { targetId: opts } : opts),
+      }),
   },
   files: {
     list: (path = '/workspace') => rpc('workspace_files', { action: 'list', path }),
@@ -568,6 +763,46 @@ const hi0 = {
     write: (path, content) => rpc('workspace_files', { action: 'write', path, content }),
     edit: (path, edits) => rpc('workspace_files', { action: 'edit', path, edits }),
     linkHostFolder: (hostPath, opts = {}) => rpc('workspace_files', { action: 'link_host_folder', hostPath, ...opts }),
+  },
+  desktop: {
+    list: () => rpc('__hi0_desktop_customize__', { action: 'list' }),
+    pinWidget: (widgetOrId, opts = {}) => {
+      const base =
+        widgetOrId && typeof widgetOrId === 'object'
+          ? { ...widgetOrId, ...opts }
+          : { ...(widgetOrId ? { id: String(widgetOrId) } : {}), ...opts };
+      if (!base.kind) {
+        base.kind = base.ui ? 'intelligent-ui' : 'feed-card';
+      }
+      return rpc('__hi0_desktop_customize__', { action: 'upsert_widget', ...base });
+    },
+    pin_widget: (widgetOrId, opts = {}) => hi0.desktop.pinWidget(widgetOrId, opts),
+    pinUi: (idOrDoc, uiOrOpts = {}, maybeOpts = {}) => {
+      if (idOrDoc && typeof idOrDoc === 'object') {
+        const doc = idOrDoc;
+        return rpc('__hi0_desktop_customize__', {
+          action: 'upsert_widget',
+          kind: 'intelligent-ui',
+          ...(doc.id ? { id: String(doc.id) } : {}),
+          ...(doc.slot ? { slot: String(doc.slot) } : {}),
+          ...(doc.tone ? { tone: String(doc.tone) } : {}),
+          ...uiOrOpts,
+          ui: doc,
+        });
+      }
+      return rpc('__hi0_desktop_customize__', {
+        action: 'upsert_widget',
+        kind: 'intelligent-ui',
+        ...(idOrDoc ? { id: String(idOrDoc) } : {}),
+        ...maybeOpts,
+        ui: uiOrOpts,
+      });
+    },
+    pin_ui: (idOrDoc, uiOrOpts = {}, maybeOpts = {}) =>
+      hi0.desktop.pinUi(idOrDoc, uiOrOpts, maybeOpts),
+    remove: (widgetId) =>
+      rpc('__hi0_desktop_customize__', { action: 'remove_widget', id: String(widgetId) }),
+    clear: () => rpc('__hi0_desktop_customize__', { action: 'clear_widgets' }),
   },
   call: (tool, params = {}) => rpc(tool, params),
   phase: (title) => rpc('__hi0_phase__', { title: String(title) }),
@@ -699,6 +934,7 @@ def _build_base_env(tpl_dir):
     env.setdefault("UV_CACHE_DIR", os.path.join(user_apps, "uv", "cache"))
     env.setdefault("PIP_USER", "1")
     env.setdefault("PIP_BREAK_SYSTEM_PACKAGES", "1")
+    env.setdefault("UV_BREAK_SYSTEM_PACKAGES", "1")
     env.setdefault("R_LIBS_USER", os.path.join(user_apps, "R", "library"))
 
     extra_bins = [
@@ -1068,25 +1304,28 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.result(value)                                    # Return concise structured summary (JS can also just \`return value\`)
   hi0.app.list()                                       # Live windows[{windowId, appId, title, ...}], installed apps, linkedFolders, devPorts
   hi0.app.launch(app, args?, layout?, bounds?)         # Launch app/URL/file ("maximize"|"left"|"right"|"center")
+  hi0.app.open_sources(urls?, query=?, queries=?)      # Open 2-6 URLs and/or search queries concurrently in parallel Niri columns without viewport flashing (JS: openSources)
   hi0.app.window(action, app?, windowId?, layout?)     # focus|close|minimize|maximize|bounds|navigate|list (accepts @w1 short refs!)
   hi0.app.expose(name, port) / hi0.app.unexpose(name)  # Bind/remove named preview URL \`http://<name>.hi0.localhost:<hubPort>\` for a container dev server
   hi0.app.allow_oauth_callback(port, ttl_sec=300)      # Tunnel Host Browser \`http://localhost:<port>/*\` OAuth callbacks safely into container \`127.0.0.1:<port>\` (JS: allowOAuthCallback / revokeOAuthCallback)
   hi0.ui.snapshot(app?, query?, channel?, max_nodes?)  # Compact line-oriented @e text snapshot (~60% fewer tokens; preferred for LLM inspection!)
   hi0.ui.observe(app?, query?, channel?, maxNodes?)    # Structured JSON accessibility/DOM tree (filter inside script — never dump raw tree to LLM!)
-  hi0.ui.click(target_or_ref, x?, y?, app?)            # Click an @e ref (from ui.observe/snapshot), a visible text label (query), or logical coords (x, y)
+  hi0.ui.click(target_or_x, y?, app?)                  # Click an @e ref, visible text label, or logical coords (x, y) positionally or via x=, y=
   hi0.ui.click_text(query, app?, window_id?)           # Explicit alias to locate and click a semantic control by visible label/text (JS: clickText)
   hi0.ui.fill(target_or_ref, text, app?)               # Fill input field by @e ref or visible label/placeholder text
   hi0.ui.fill_label(query, text, app?, window_id?)     # Explicit alias to locate and fill an input/combobox by visible label (JS: fillLabel)
   hi0.out_path(filename)                               # Writable output path (/projects/<name> when in a linked project, else /workspace/out); creates parent dirs (JS: outPath)
-  hi0.ui.act("press", key="Ctrl+s", app?)              # Send key/shortcut ("Return", "Tab", "Escape", "Ctrl+c", "Ctrl+v", "Ctrl+z", "Ctrl+s")
+  hi0.ui.press(key, app?) / hi0.ui.act("press", key=...) # Send key/shortcut ("ArrowLeft", "Return", "Tab", "Escape", "Ctrl+c", "Ctrl+s")
   hi0.ui.type(text, clear?, submit?, app?)             # Type UTF-8 text into focused control (accepts submit=True or press_enter=True / pressEnter: true)
   hi0.ui.pointer("drag", x=100, y=200, endX=300, endY=400, app?)  # Drag from (x,y) to (endX,endY); also "move"|"click"|"dblclick"|"right_click"|"wheel"|"key"|"stroke"
   hi0.ui.screenshot(target="desktop", app?, region?)   # Capture desktop or window screenshot (accepts target= or scope=)
+  hi0.ui.eval(js_expr, target_id?, await_promise?)     # Evaluate JS expression in active browser page via CDP & return value directly (DOM, localStorage, <canvas> state in 1ms!)
   hi0.ui.console(level?, limit?, clear?)               # Read live browser console/exception logs (level="error"|"warning"|"all")
   hi0.ui.network(failed_only?, status_min?, limit?)    # Read live browser HTTP/network entries and failures (4xx/5xx/net errors)
   hi0.ui.dialogs(limit?, action?, prompt_text?)        # Read auto-handled alert/confirm/prompt logs or set policy ("dismiss"|"accept")
   hi0.ui.wait(ms)                                      # Pure delay sleeps locally (0 RPC cost!); pass settled=True / text="..." / window="..." for conditional wait
   hi0.files.list/read/write/edit/link_host_folder(...) # Or use native open()/fs directly on /workspace or linked /projects/<name>!
+  hi0.desktop.list/pin_ui/pin_widget/remove/clear(...) # Grow, update, or clear live desktop widgets ("intelligent-ui", "system-stats", "feed-card", etc.) on the host wallpaper stage
 `.trim();
 
 export function getSdkQuickReference(): string {

@@ -55,6 +55,8 @@ export function canUserControlDesktop(user: OsUser): boolean {
 export interface McpHttpRouteDeps {
   /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `true`). */
   requireBearerToken?: boolean;
+  /** Returns false when the user has turned off External Agent Access in Hi0 Settings (defaults to enabled). */
+  isExternalAgentAccessEnabled?: () => boolean;
   /** Returns true when the incoming request carries a valid Hub Session token (trusted local Console). */
   isTrustedHubSession?: (req: IncomingMessage) => boolean;
   getActivePort: () => number;
@@ -193,6 +195,26 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
     rawIdentity: string,
     allowTrustedHubAdmin = false,
   ): CallerAuthResult {
+    if (deps.isExternalAgentAccessEnabled?.() === false) {
+      if (allowTrustedHubAdmin && deps.isTrustedHubSession?.(req)) {
+        const existing = rawIdentity ? deps.osUsers.resolveExisting(rawIdentity) : null;
+        const adminUser = existing ?? deps.osUsers.get('admin');
+        if (adminUser && adminUser.enabled) {
+          return {
+            ok: true,
+            user: adminUser,
+            trustedInternalAdmin: adminUser.role === 'admin',
+          };
+        }
+      }
+      return {
+        ok: false,
+        status: 403,
+        message:
+          'External Agent Access is disabled in Hi0 Computer Settings. Enable "External Agent Access" in Settings to reconnect.',
+      };
+    }
+
     const bearerToken = deps.extractBearerToken(req, url);
     if (bearerToken) {
       const tokenUser = deps.osUsers.resolveByToken(bearerToken);
@@ -616,6 +638,18 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       }
 
       if (method === 'ping') {
+        if (deps.isExternalAgentAccessEnabled?.() === false) {
+          deps.sendJson(res, 403, {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32001,
+              message:
+                'External Agent Access is disabled in Hi0 Computer Settings. Enable "External Agent Access" in Settings to reconnect.',
+            },
+          });
+          return true;
+        }
         deps.sendJson(res, 200, { jsonrpc: '2.0', id, result: {} });
         return true;
       }

@@ -7,10 +7,10 @@
 ;        apps\win-installer\hi0-setup.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.4"
+  #define MyAppVersion "0.4.0"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "0.3.4.0"
+  #define MyAppFileVersion "0.4.0.0"
 #endif
 #ifndef MyAppArch
   #define MyAppArch "x64"

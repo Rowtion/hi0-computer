@@ -1,6 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
-import { Activity, ArrowUpRight, ChevronRight, PlugZap } from 'lucide-react';
+import {
+  Activity,
+  ArrowUpRight,
+  ChevronRight,
+  PlugZap,
+  Plus,
+  Search,
+  X,
+} from 'lucide-react';
+import { Tooltip } from '../ui';
+import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
+import { useManagedAgent } from '../managed-agent/useManagedAgent';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
@@ -22,6 +34,13 @@ import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { classifyWorkspaceFile, type DeliverableKind } from '../lib/file-types';
 import { buildOutputThumbUrl, normalizeWorkspaceRel } from '../lib/outputs-model';
+import {
+  indexOutputsBySession,
+  isSubstantiveTask,
+  resolveDayBucket,
+  resolveTaskDisplayTitle,
+  type DayBucketId,
+} from '../lib/task-history-model';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
 import { useMcpClientsLease } from '../stores/mcp-clients-store';
 import {
@@ -34,8 +53,15 @@ export interface Hi0ActivityAppProps {
   entries: LiveActivityEntry[];
   liveHierarchies?: LiveActivityHierarchy[];
   recentOutputs: LiveWorkspaceOutput[];
-  onOpenOutput: (path: string) => void;
+  initialManagedSessionId?: string | null;
+  searchFocusSignal?: number;
+  onOpenOutput: (
+    path: string,
+    siblings?: LiveWorkspaceOutput[],
+    originRect?: QuickLookOriginRect | null,
+  ) => void;
   onOpenMcpSettings?: () => void;
+  onOpenAgentSettings?: () => void;
 }
 
 interface RunDeliverable {
@@ -144,25 +170,37 @@ function buildStepCopyText(entry: LiveActivityEntry, localizedSummary: string): 
 }
 
 /**
- * Pure Activity & Deliverables Window.
- * AI Apps (MCP) and Resources & Network settings live in SettingsModal.
+ * Unified Historical Tasks Panel (历史任务):
+ * - Left rail: searchable & filterable task list (built-in sessions + external MCP agent runs),
+ *   grouped by Today / Yesterday / Earlier, with smart task titles & output counts.
+ * - Right sheet: chronological execution stream showing every turn's Input, structured per-step
+ *   Input/Output, and task-scoped deliverables wired directly to native Quick Look preview.
  */
 export function Hi0ActivityApp({
   entries,
   liveHierarchies = [],
   recentOutputs,
+  initialManagedSessionId = null,
+  searchFocusSignal = 0,
   onOpenOutput,
   onOpenMcpSettings,
+  onOpenAgentSettings,
 }: Hi0ActivityAppProps) {
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
 
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimersRef = useRef<Record<string, number>>({});
+  const autoSelectedOnceRef = useRef(false);
 
   const mcpStore = useMcpClientsLease(true);
+  const managed = useManagedAgent(true);
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
   const [autoNarrow, setAutoNarrow] = useState(false);
 
@@ -171,6 +209,24 @@ export function Hi0ActivityApp({
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   const railCollapsed = manualCollapsed ?? autoNarrow;
+
+  useEffect(() => {
+    if (!initialManagedSessionId) return;
+    autoSelectedOnceRef.current = true;
+    setManagedViewId(initialManagedSessionId);
+    if (initialManagedSessionId !== '__empty__') {
+      void managed.selectSession(initialManagedSessionId);
+    }
+  }, [initialManagedSessionId, managed.selectSession]);
+
+  useEffect(() => {
+    if (!searchFocusSignal) return;
+    if (railCollapsed) setManualCollapsed(false);
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, [searchFocusSignal, railCollapsed]);
 
   useEffect(() => {
     return () => {
@@ -185,7 +241,7 @@ export function Hi0ActivityApp({
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((items) => {
       const w = items[0]?.contentRect.width ?? 900;
-      const narrow = w < 680;
+      const narrow = w < 720;
       setAutoNarrow((prev) => {
         if (prev !== narrow) setManualCollapsed(null);
         return narrow;
@@ -239,6 +295,88 @@ export function Hi0ActivityApp({
     }
     return m;
   }, [recentOutputs]);
+
+  const outputsBySession = useMemo(() => indexOutputsBySession(recentOutputs), [recentOutputs]);
+
+  const enrichedSessions = useMemo(() => {
+    return managed.sessions.map((sess) => {
+      const detail = managed.sessionDetails[sess.id];
+      const linkedOutputs = outputsBySession.get(sess.id) ?? [];
+      const displayTitle = resolveTaskDisplayTitle(
+        detail ?? sess,
+        linkedOutputs,
+        t('activity.managed.untitled'),
+      );
+      const substantive = isSubstantiveTask(detail ?? sess, linkedOutputs);
+      return {
+        sess,
+        displayTitle,
+        linkedOutputs,
+        substantive,
+      };
+    });
+  }, [managed.sessions, managed.sessionDetails, outputsBySession, t]);
+
+  const substantiveCount = useMemo(
+    () => enrichedSessions.filter((s) => s.substantive).length,
+    [enrichedSessions],
+  );
+
+  const filteredSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const base =
+      taskFilter === 'tasks' && substantiveCount > 0
+        ? enrichedSessions.filter((item) => item.substantive)
+        : enrichedSessions;
+    if (!q) return base;
+    return base.filter(({ sess, displayTitle, linkedOutputs }) => {
+      if (displayTitle.toLowerCase().includes(q)) return true;
+      if (sess.title.toLowerCase().includes(q)) return true;
+      if (sess.lastMessagePreview?.toLowerCase().includes(q)) return true;
+      return linkedOutputs.some(
+        (o) =>
+          o.name.toLowerCase().includes(q) ||
+          (o.title?.toLowerCase().includes(q) ?? false),
+      );
+    });
+  }, [enrichedSessions, searchQuery, taskFilter, substantiveCount]);
+
+  const groupedSessions = useMemo(() => {
+    const buckets: Record<DayBucketId, typeof filteredSessions> = {
+      today: [],
+      yesterday: [],
+      earlier: [],
+    };
+    const nowMs = Date.now();
+    for (const item of filteredSessions) {
+      const bucket = resolveDayBucket(item.sess.updatedAt || item.sess.createdAt, nowMs);
+      buckets[bucket].push(item);
+    }
+    const order: Array<{ id: DayBucketId; label: string; items: typeof filteredSessions }> = [
+      { id: 'today', label: t('outputs.time.today'), items: buckets.today },
+      { id: 'yesterday', label: t('outputs.time.yesterday'), items: buckets.yesterday },
+      { id: 'earlier', label: t('outputs.time.earlier'), items: buckets.earlier },
+    ];
+    return order.filter((g) => g.items.length > 0);
+  }, [filteredSessions, t]);
+
+  // Auto-select the newest substantive task on open (unless user opened a specific session or MCP run is live)
+  useEffect(() => {
+    if (autoSelectedOnceRef.current) return;
+    if (managedViewId !== null || anyRunning) {
+      autoSelectedOnceRef.current = true;
+      return;
+    }
+    const preferred =
+      enrichedSessions.find((s) => s.linkedOutputs.length > 0) ??
+      enrichedSessions.find((s) => s.substantive) ??
+      enrichedSessions[0];
+    if (preferred) {
+      autoSelectedOnceRef.current = true;
+      setManagedViewId(preferred.sess.id);
+      void managed.selectSession(preferred.sess.id);
+    }
+  }, [enrichedSessions, managedViewId, anyRunning, managed.selectSession]);
 
   const runStories = useMemo<RunStory[]>(() => {
     const stories: RunStory[] = [];
@@ -430,6 +568,20 @@ export function Hi0ActivityApp({
 
   function renderRunDeliverables(story: RunStory): ReactNode {
     if (story.deliverables.length === 0) return null;
+    const storySiblings: LiveWorkspaceOutput[] = story.deliverables.map((d) => {
+      const hit = outputByRel.get(d.relPath);
+      if (hit) return hit;
+      return {
+        path: d.rawPath,
+        name: d.name,
+        title: d.title,
+        area: 'out',
+        size: d.size,
+        mtimeMs: d.mtimeMs ?? story.startedAt,
+        isDirectory: false,
+      };
+    });
+
     return (
       <div className="hi0-act-deliverables">
         {story.deliverables.slice(0, 8).map((item) => (
@@ -438,7 +590,15 @@ export function Hi0ActivityApp({
             type="button"
             className="hi0-act-deliverable"
             title={item.rawPath}
-            onClick={() => onOpenOutput(item.rawPath)}
+            onClick={(ev) => {
+              const rect = ev.currentTarget.getBoundingClientRect();
+              onOpenOutput(item.rawPath, storySiblings, {
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height,
+              });
+            }}
           >
             {item.isImage ? (
               <span className="hi0-act-deliverable__thumb">
@@ -628,6 +788,35 @@ export function Hi0ActivityApp({
 
   const primaryStory = runStories[0] ?? null;
   const earlierStories = runStories.slice(1);
+  const hasExternalSection = runStories.length > 0 || agents.length > 0;
+
+  const activeManagedSession = useMemo(() => {
+    if (!managedViewId || managedViewId === '__empty__') return null;
+    return (
+      managed.sessionDetails[managedViewId] ??
+      managed.sessions.find((s) => s.id === managedViewId) ??
+      null
+    );
+  }, [managedViewId, managed.sessionDetails, managed.sessions]);
+
+  const activeManagedOutputs = useMemo(() => {
+    if (!managedViewId || managedViewId === '__empty__') return [];
+    return outputsBySession.get(managedViewId) ?? [];
+  }, [managedViewId, outputsBySession]);
+
+  const activeManagedStreaming =
+    managedViewId && managedViewId !== '__empty__'
+      ? (managed.streamingBySession[managedViewId] ?? null)
+      : null;
+
+  const handleCreateManagedSession = async () => {
+    const created = await managed.createNewSession();
+    if (created) {
+      setManagedViewId(created.id);
+    } else {
+      setManagedViewId('__empty__');
+    }
+  };
 
   const renderRailButton = (opts: {
     key: string;
@@ -684,33 +873,199 @@ export function Hi0ActivityApp({
     <div ref={shellRef} className="hi0-act-shell" data-collapsed={railCollapsed}>
       <motion.aside
         className="hi0-act-rail"
-        aria-label={t('activity.rail.aria')}
+        aria-label={t('activity.historyPanel.title')}
         initial={false}
-        animate={{ width: railCollapsed ? 56 : 212 }}
+        animate={{ width: railCollapsed ? 56 : 268 }}
         transition={reducedMotion ? { duration: 0 } : RAIL_SPRING}
       >
+        {!railCollapsed ? (
+          <div className="hi0-act-rail__controls">
+            <div className="hi0-act-rail__search">
+              <Search size={13} className="hi0-act-rail__search-icon" aria-hidden="true" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                className="hi0-act-rail__search-input"
+                value={searchQuery}
+                placeholder={t('activity.historyPanel.searchPlaceholder')}
+                aria-label={t('activity.historyPanel.searchPlaceholder')}
+                onChange={(ev) => setSearchQuery(ev.target.value)}
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  className="hi0-act-rail__search-clear"
+                  aria-label={t('desktop.launcher.clearSearchAria')}
+                  onClick={() => setSearchQuery('')}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+
+            <div className="hi0-act-rail__filter-bar">
+              <div className="hi0-act-rail__seg" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={taskFilter === 'tasks'}
+                  className="hi0-act-rail__seg-btn"
+                  data-active={taskFilter === 'tasks' ? 'true' : 'false'}
+                  onClick={() => setTaskFilter('tasks')}
+                >
+                  <span>{t('activity.historyPanel.filterTasks')}</span>
+                  {substantiveCount > 0 ? (
+                    <span className="hi0-act-rail__seg-count tabular-nums">
+                      {substantiveCount}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={taskFilter === 'all'}
+                  className="hi0-act-rail__seg-btn"
+                  data-active={taskFilter === 'all' ? 'true' : 'false'}
+                  onClick={() => setTaskFilter('all')}
+                >
+                  <span>{t('activity.historyPanel.filterAll')}</span>
+                  {enrichedSessions.length > 0 ? (
+                    <span className="hi0-act-rail__seg-count tabular-nums">
+                      {enrichedSessions.length}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+
+              <Tooltip content={t('activity.managed.newSession')}>
+                <button
+                  type="button"
+                  className="hi0-act-rail__new-btn"
+                  aria-label={t('activity.managed.newSession')}
+                  onClick={() => void handleCreateManagedSession()}
+                >
+                  <Plus size={14} aria-hidden="true" />
+                </button>
+              </Tooltip>
+            </div>
+          </div>
+        ) : null}
+
         <LayoutGroup id="hi0-act-rail-nav">
           <nav className="hi0-act-rail__group">
-            {renderRailButton({
-              key: 'all-activity',
-              active: selectedUserId === null,
-              icon: <Activity size={15.5} strokeWidth={1.9} aria-hidden="true" />,
-              label: t('activity.stream.allActivity'),
-              live: anyRunning && selectedUserId !== null,
-              onClick: () => setSelectedUserId(null),
-            })}
+            {/* Grouped Historical Tasks (Built-in Agent Sessions) */}
+            {groupedSessions.length > 0 ? (
+              groupedSessions.map((group) => (
+                <div key={group.id} className="hi0-act-rail__bucket">
+                  {!railCollapsed ? (
+                    <div className="hi0-act-rail__bucket-label">{group.label}</div>
+                  ) : null}
+                  {group.items.map(({ sess, displayTitle, linkedOutputs }) => {
+                    const isLive =
+                      sess.status === 'running' ||
+                      sess.status === 'waiting_question' ||
+                      sess.status === 'waiting_human';
+                    const isActive = managedViewId === sess.id;
+                    const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
+                    const statusKey = isLive
+                      ? 'running'
+                      : sess.status === 'error'
+                        ? 'error'
+                        : linkedOutputs.length > 0
+                          ? 'delivered'
+                          : 'idle';
 
-            {agents.map((agent) =>
-              renderRailButton({
-                key: `agent-${agent.id}`,
-                active: selectedUserId === agent.id,
-                icon: <AgentBrandMark id={agent.id} color={agent.color} size={15.5} colored />,
-                label: agent.name,
-                live: agent.working,
-                onClick: () =>
-                  setSelectedUserId((cur) => (cur === agent.id ? null : agent.id)),
-              }),
-            )}
+                    return (
+                      <button
+                        key={`task-${sess.id}`}
+                        type="button"
+                        className="hi0-act-task-row"
+                        data-active={isActive ? 'true' : 'false'}
+                        title={railCollapsed ? displayTitle : undefined}
+                        aria-current={isActive ? 'page' : undefined}
+                        onClick={() => {
+                          setManagedViewId(sess.id);
+                          void managed.selectSession(sess.id);
+                        }}
+                      >
+                        {isActive ? (
+                          <motion.span
+                            layoutId="hi0-act-rail-active-pill"
+                            className="hi0-act-rail__pill"
+                            transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+
+                        <span className="hi0-act-task-row__dot-wrap" aria-hidden="true">
+                          <span className="hi0-act-task-row__dot" data-status={statusKey} />
+                        </span>
+
+                        {!railCollapsed ? (
+                          <span className="hi0-act-task-row__content">
+                            <span className="hi0-act-task-row__title">{displayTitle}</span>
+                            <span className="hi0-act-task-row__sub">
+                              {clock ? <span>{clock}</span> : null}
+                              {linkedOutputs.length > 0 ? (
+                                <span className="hi0-act-task-row__outs tabular-nums">
+                                  {tp('activity.run.deliverables', linkedOutputs.length)}
+                                </span>
+                              ) : null}
+                            </span>
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))
+            ) : !railCollapsed ? (
+              <div className="hi0-act-rail__empty">
+                {searchQuery.trim()
+                  ? t('activity.historyPanel.noMatch')
+                  : t('activity.historyPanel.emptyTasks')}
+              </div>
+            ) : null}
+
+            {/* External MCP Agent Execution Runs */}
+            {hasExternalSection ? (
+              <>
+                <div className="hi0-act-rail__divider" aria-hidden="true" />
+                {!railCollapsed ? (
+                  <div className="hi0-act-rail__bucket-label">
+                    {t('activity.historyPanel.externalSection')}
+                  </div>
+                ) : null}
+
+                {renderRailButton({
+                  key: 'all-activity',
+                  active: managedViewId === null && selectedUserId === null,
+                  icon: <Activity size={15} strokeWidth={1.9} aria-hidden="true" />,
+                  label: t('activity.stream.allActivity'),
+                  live: anyRunning && (managedViewId !== null || selectedUserId !== null),
+                  onClick: () => {
+                    setManagedViewId(null);
+                    setSelectedUserId(null);
+                  },
+                })}
+
+                {agents.map((agent) =>
+                  renderRailButton({
+                    key: `agent-${agent.id}`,
+                    active: managedViewId === null && selectedUserId === agent.id,
+                    icon: <AgentBrandMark id={agent.id} color={agent.color} size={15} colored />,
+                    label: agent.name,
+                    live: agent.working,
+                    onClick: () => {
+                      setManagedViewId(null);
+                      setSelectedUserId((cur) =>
+                        managedViewId === null && cur === agent.id ? null : agent.id,
+                      );
+                    },
+                  }),
+                )}
+              </>
+            ) : null}
           </nav>
         </LayoutGroup>
       </motion.aside>
@@ -722,14 +1077,49 @@ export function Hi0ActivityApp({
         <div className="hi0-act-sheet__scroll">
           <AnimatePresence mode="wait" initial={false}>
             <motion.div
-              key={`pane-activity-${selectedUserId ?? 'all'}`}
+              key={
+                managedViewId !== null
+                  ? `pane-managed-${managedViewId}`
+                  : `pane-activity-${selectedUserId ?? 'all'}`
+              }
               className="hi0-act-flow"
               initial={reducedMotion ? false : { opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
               transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
             >
-              {primaryStory ? (
+              {managedViewId !== null ? (
+                <ManagedSessionDetailView
+                  configured={managed.configured}
+                  session={activeManagedSession}
+                  streaming={activeManagedStreaming}
+                  taskOutputs={activeManagedOutputs}
+                  outputsByRel={outputByRel}
+                  sending={managed.sending}
+                  lastError={managed.lastError}
+                  onOpenOutput={onOpenOutput}
+                  onCreateSession={handleCreateManagedSession}
+                  onDeleteSession={async (id) => {
+                    const ok = await managed.deleteSession(id);
+                    if (ok) {
+                      const nextFirst = managed.sessions.find((s) => s.id !== id);
+                      setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
+                      if (nextFirst) {
+                        void managed.selectSession(nextFirst.id);
+                      }
+                    }
+                  }}
+                  onSendPrompt={(text, mode, sid) =>
+                    managed.sendPrompt(text, mode, { sessionId: sid })
+                  }
+                  onSteer={(text, sid) => managed.steer(text, sid)}
+                  onCancel={(sid) => managed.cancel(sid)}
+                  onAnswerQuestion={(reqId, answers, action, sid) =>
+                    managed.answerQuestion(reqId, answers, action, sid)
+                  }
+                  onOpenAgentSettings={onOpenAgentSettings}
+                />
+              ) : primaryStory ? (
                 <>
                   {renderPrimaryRun(primaryStory)}
 
@@ -746,7 +1136,7 @@ export function Hi0ActivityApp({
                 </>
               ) : (
                 <div className="hi0-act-empty">
-                  <p className="hi0-act-empty__title">{t('activity.stream.emptyAll')}</p>
+                  <p className="hi0-act-empty__title">{t('activity.historyPanel.emptyTasks')}</p>
                   {mcpStore.connectedCount === 0 && onOpenMcpSettings ? (
                     <button
                       type="button"

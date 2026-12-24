@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -7,10 +7,14 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  FileText,
   Folder,
   Globe,
+  Layers,
+  LayoutGrid,
   Link2,
   Lock,
+  Maximize2,
   Plus,
   RefreshCw,
   RotateCw,
@@ -19,13 +23,81 @@ import {
   X,
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
+import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import type {
   HostBrowserDownloadNotice,
   HostBrowserUnavailableReason,
 } from './HostBrowserViewport';
+import {
+  makeSpatialDeliverableCardId,
+  useLiveCanvasActivity,
+  type SpatialDeliverableItem,
+} from '../managed-agent/spatial-deliverable-store';
+import {
+  resolveDeliverableCardDimensions,
+  SpatialDeliverableCard,
+} from './SpatialDeliverableCard';
+import type { SpatialTaskWindowData } from './SpatialTaskWindowCard';
+
+const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
+const LazySpatialTaskWindowCard = lazy(() =>
+  import('./SpatialTaskWindowCard').then((mod) => ({ default: mod.SpatialTaskWindowCard })),
+);
+import {
+  computeNiriStripLayout,
+  computeSpatialCanvasLayout,
+  computeSpatialWorkArea,
+  computeSpotlightCanvasLayout,
+  isCameraAtFitAll,
+  matchBrowserTabBySourceUrl,
+  panSpatialCamera,
+  resolveOptimalSafeInsetsForObstacle,
+  SPATIAL_MAX_ZOOM,
+  SPATIAL_MIN_ZOOM,
+  SPATIAL_NIRI_STRIP_GAP,
+  SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+  SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
+  SPATIAL_WINDOW_BODY_HEIGHT,
+  SPATIAL_WINDOW_BODY_WIDTH,
+  zoomSpatialCameraAtPoint,
+  type MatchBrowserTabOptions,
+  type NiriStripLayoutOptions,
+  type SpatialCanvasCamera,
+  type SpatialCanvasLayout,
+  type SpatialCardDimensions,
+  type SpatialSafeInsets,
+  type SpatialWindowPlacement,
+  type ViewportObstacleBox,
+} from './spatial-browser-canvas';
 import './hi0-browser.css';
+
+export {
+  computeNiriStripLayout,
+  computeSpatialCanvasLayout,
+  computeSpatialWorkArea,
+  computeSpotlightCanvasLayout,
+  isCameraAtFitAll,
+  matchBrowserTabBySourceUrl,
+  panSpatialCamera,
+  resolveOptimalSafeInsetsForObstacle,
+  SPATIAL_MAX_ZOOM,
+  SPATIAL_MIN_ZOOM,
+  SPATIAL_NIRI_STRIP_GAP,
+  SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+  SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
+  SPATIAL_WINDOW_BODY_HEIGHT,
+  SPATIAL_WINDOW_BODY_WIDTH,
+  zoomSpatialCameraAtPoint,
+  type MatchBrowserTabOptions,
+  type NiriStripLayoutOptions,
+  type SpatialCanvasCamera,
+  type SpatialCanvasLayout,
+  type SpatialSafeInsets,
+  type SpatialWindowPlacement,
+  type ViewportObstacleBox,
+};
 
 export interface BrowserTabItem {
   id: string;
@@ -36,6 +108,81 @@ export interface BrowserTabItem {
   canGoBack?: boolean;
   canGoForward?: boolean;
   loading?: boolean;
+  snapshotSeq?: number;
+}
+
+export type BrowserStageLayoutMode = 'overview' | 'single' | 'strip';
+
+export interface SpatialWaylandCardItem {
+  key: string;
+  cardId: string;
+  appId: string;
+  title: string;
+  app?: GuestAppInfo | null;
+  bodyWidth: number;
+  bodyHeight: number;
+}
+
+export interface WaylandCardScreenPlacement {
+  screenX: number;
+  screenY: number;
+  screenWidth: number;
+  screenHeight: number;
+  bodyWidth: number;
+  bodyHeight: number;
+  scale: number;
+  interactive: boolean;
+  stripNeighbor: boolean;
+  enterFromScreenX?: number;
+  enterFromScreenY?: number;
+}
+
+export type WaylandCanvasProjection =
+  | { mode: 'hidden' }
+  | {
+      mode: 'canvas';
+      focusedKey: string | null;
+      panning: boolean;
+      placements: ReadonlyMap<string, WaylandCardScreenPlacement>;
+    };
+
+export function makeSpatialWaylandCardId(key: string): string {
+  return `wayland:${key}`;
+}
+
+export function resolveEffectiveBrowserLayoutMode(
+  tabCount: number,
+  preferred?: BrowserStageLayoutMode | null,
+  hasDeliverableCard = false,
+  waylandCardCount = 0,
+): 'overview' | 'single' {
+  const safeTabCount = Number.isFinite(tabCount) && tabCount > 0 ? Math.floor(tabCount) : 0;
+  const safeWaylandCount =
+    Number.isFinite(waylandCardCount) && waylandCardCount > 0 ? Math.floor(waylandCardCount) : 0;
+  const totalCanvasCards = safeTabCount + safeWaylandCount + (hasDeliverableCard ? 1 : 0);
+  if (hasDeliverableCard && safeTabCount === 0 && safeWaylandCount === 0) {
+    return 'overview';
+  }
+  if (totalCanvasCards <= 1) {
+    return 'single';
+  }
+  if (preferred === 'single') {
+    return 'single';
+  }
+  return 'overview';
+}
+
+export function buildBrowserTabSnapshotUrl(
+  tab: Pick<BrowserTabItem, 'id' | 'targetId' | 'snapshotSeq'>,
+): string {
+  const target = (tab.targetId || tab.id || '').trim();
+  const seq =
+    typeof tab.snapshotSeq === 'number' && Number.isFinite(tab.snapshotSeq) && tab.snapshotSeq >= 0
+      ? Math.floor(tab.snapshotSeq)
+      : 0;
+  return appendViewerTokenToUrl(
+    `/api/browser/tabs/snapshot?id=${encodeURIComponent(target)}&v=${seq}`,
+  );
 }
 
 export interface BrowserRect {
@@ -85,6 +232,30 @@ export interface Hi0BrowserWindowProps {
   onReopenClosedTab?: () => void;
   onNavigate: (tabId: string, url: string) => void;
   onHistory: (tabId: string, action: BrowserHistoryAction) => void;
+  preferredLayoutMode?: BrowserStageLayoutMode | null;
+  onPreferredLayoutModeChange?: (mode: BrowserStageLayoutMode) => void;
+  /** Unobstructed stage safe insets (e.g. when the Spirit Orb voice/output surface is expanded). */
+  canvasSafeInsets?: Partial<SpatialSafeInsets> | null;
+  /** Optional hovered URL from the voice/output surface to highlight the matching real window card. */
+  highlightedSourceUrl?: string | null;
+  /** Optional co-equal Intelligent UI (`hi0-ui`) deliverable card tiled directly on the Spatial Canvas. */
+  spatialDeliverable?: SpatialDeliverableItem | null;
+  /** Multiple concurrent Intelligent UI / HTML interactive cards coexisting on the Spatial Canvas. */
+  spatialDeliverables?: readonly SpatialDeliverableItem[];
+  onDismissSpatialDeliverable?: (outputId?: string) => void;
+  onOpenDeliverableSourceUrl?: (url: string) => void;
+  /** Optional window-level live agent Task Card sharing the Unified Spatial Canvas strip. */
+  spatialTaskWindow?: SpatialTaskWindowData | null;
+  /** Co-equal Wayland desktop app cards (Terminal, VS Code, LibreOffice, etc.) on the Unified Spatial Canvas. */
+  waylandCards?: readonly SpatialWaylandCardItem[];
+  /** When non-null in `single` Spotlight mode, renders this Wayland app card instead of the active browser tab. */
+  focusedWaylandKey?: string | null;
+  onFocusWaylandCard?: (key: string) => void;
+  onCloseWaylandCard?: (key: string) => void;
+  onExitWaylandFocusToOverview?: () => void;
+  onWaylandProjectionChange?: (projection: WaylandCanvasProjection) => void;
+  /** True on the Unified Spatial Stage (centers Spotlight cards, hides legacy minimize/resize handles). */
+  spatialStageMode?: boolean;
 }
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
@@ -92,6 +263,21 @@ const LEGACY_SPACE_PREVIEW_PATH_RE = /^\/api\/space-preview\/[^/]+\/(.+)$/;
 const NEW_TAB_PATH_RE = /^\/new-tab\/?$/;
 const DEV_PORT_PROXY_HOST_RE = /^(\d+)\.hi0\.localhost$/i;
 const NAMED_DEV_PORT_PROXY_HOST_RE = /^([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\.hi0\.localhost$/i;
+const AUTOMATED_SERP_HOST_RE = /(?:^|\.)duckduckgo\.com$/i;
+
+export function extractAutomatedSerpQuery(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl);
+    if (!AUTOMATED_SERP_HOST_RE.test(u.hostname.toLowerCase())) {
+      return null;
+    }
+    const q = (u.searchParams.get('q') ?? '').replace(/\s+/g, ' ').trim();
+    return q ? q.slice(0, 140) : null;
+  } catch {
+    return null;
+  }
+}
 
 const HOST_BROWSER_INSTALL_OPTIONS = [
   { id: 'chrome', label: 'Google Chrome', url: 'https://www.google.com/chrome/' },
@@ -333,6 +519,134 @@ function isImeConfirmKey(ev: React.KeyboardEvent): boolean {
   return ev.nativeEvent.isComposing || ev.keyCode === 229;
 }
 
+function formatCardScreenTransform(
+  card: SpatialWindowPlacement,
+  camera: SpatialCanvasCamera,
+): string {
+  const cScale = card.cardScale ?? 1;
+  const sx = camera.translateX + card.x * camera.scale;
+  const sy = camera.translateY + card.y * camera.scale;
+  const s = camera.scale * cScale;
+  return `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`;
+}
+
+function formatBodyScreenTransform(
+  card: SpatialWindowPlacement,
+  camera: SpatialCanvasCamera,
+): string {
+  const cScale = card.cardScale ?? 1;
+  const sx = camera.translateX + card.x * camera.scale;
+  const sy = camera.translateY + card.bodyY * camera.scale;
+  const s = camera.scale * cScale;
+  return `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`;
+}
+
+function NiriColumnPreview({
+  tab,
+  tabLabel,
+  hostLabel,
+  isNewTabUrl,
+  maskedSerpQuery = null,
+}: {
+  tab: BrowserTabItem;
+  tabLabel: string;
+  hostLabel: string;
+  isNewTabUrl: boolean;
+  maskedSerpQuery?: string | null;
+}) {
+  const { t } = useI18n();
+  const seq = tab.snapshotSeq ?? 0;
+  const [retrySeqZero, setRetrySeqZero] = useState(0);
+  useEffect(() => {
+    setRetrySeqZero(0);
+  }, [tab.id, tab.targetId, tab.url, seq]);
+
+  const snapshotKey = `${tab.targetId || tab.id}:${seq}:${retrySeqZero}`;
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (
+      seq !== 0 ||
+      retrySeqZero >= 1 ||
+      failedKey !== snapshotKey ||
+      isNewTabUrl ||
+      Boolean(maskedSerpQuery)
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setRetrySeqZero(1);
+    }, 1_100);
+    return () => window.clearTimeout(timer);
+  }, [failedKey, isNewTabUrl, maskedSerpQuery, retrySeqZero, seq, snapshotKey]);
+
+  const canAttemptSnapshot =
+    !isNewTabUrl &&
+    !maskedSerpQuery &&
+    failedKey !== snapshotKey &&
+    (seq > 0 || !tab.loading);
+  const baseSrc = canAttemptSnapshot ? buildBrowserTabSnapshotUrl(tab) : null;
+  const snapshotSrc = baseSrc && retrySeqZero > 0 ? `${baseSrc}&r=${retrySeqZero}` : baseSrc;
+  const showImage = Boolean(snapshotSrc) && loadedKey === snapshotKey;
+
+  if (isNewTabUrl && !maskedSerpQuery) {
+    return (
+      <div className="hi0-browser-niri-preview">
+        <div className="hi0-browser-newtab" aria-hidden="true">
+          <div className="hi0-browser-newtab__form">
+            <span className="hi0-browser-newtab__icon">
+              <Search size={17} strokeWidth={1.9} />
+            </span>
+            <span className="hi0-browser-newtab__input hi0-browser-newtab__input--placeholder">
+              {t('browser.urlPlaceholder')}
+            </span>
+            <span className="hi0-browser-newtab__submit" data-ready="false">
+              <ArrowRight size={15} strokeWidth={2.1} />
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="hi0-browser-niri-preview">
+      {snapshotSrc ? (
+        <img
+          src={snapshotSrc}
+          alt={tabLabel}
+          className="hi0-browser-niri-snapshot"
+          data-loaded={String(showImage)}
+          draggable={false}
+          onLoad={() => setLoadedKey(snapshotKey)}
+          onError={() => setFailedKey(snapshotKey)}
+        />
+      ) : null}
+      {!showImage ? (
+        <div className="hi0-browser-niri-placeholder">
+          <span className="hi0-browser-niri-placeholder__icon">
+            {maskedSerpQuery ? (
+              <Search size={18} strokeWidth={1.9} />
+            ) : (
+              <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={18} />
+            )}
+          </span>
+          <span className="hi0-browser-niri-placeholder__host">
+            {maskedSerpQuery || hostLabel}
+          </span>
+          {(maskedSerpQuery || tab.loading ? t('browser.layout.loadingPreview') : tabLabel) !==
+          (maskedSerpQuery || hostLabel) ? (
+            <span className="hi0-browser-niri-placeholder__title">
+              {maskedSerpQuery || tab.loading ? t('browser.layout.loadingPreview') : tabLabel}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function Hi0BrowserWindow({
   tabs,
   activeTabId,
@@ -363,6 +677,22 @@ export function Hi0BrowserWindow({
   onReopenClosedTab,
   onNavigate,
   onHistory,
+  preferredLayoutMode,
+  onPreferredLayoutModeChange,
+  canvasSafeInsets = null,
+  highlightedSourceUrl = null,
+  spatialDeliverable = null,
+  spatialDeliverables,
+  onDismissSpatialDeliverable,
+  onOpenDeliverableSourceUrl,
+  spatialTaskWindow = null,
+  waylandCards = [],
+  focusedWaylandKey = null,
+  onFocusWaylandCard,
+  onCloseWaylandCard,
+  onExitWaylandFocusToOverview,
+  onWaylandProjectionChange,
+  spatialStageMode = false,
 }: Hi0BrowserWindowProps) {
   const { t } = useI18n();
   const winRef = useRef<HTMLDivElement>(null);
@@ -372,6 +702,73 @@ export function Hi0BrowserWindow({
   const [draftUrl, setDraftUrl] = useState('');
   const [newTabQuery, setNewTabQuery] = useState('');
   const [rechecking, setRechecking] = useState(false);
+  const [internalPreferredLayout, setInternalPreferredLayout] =
+    useState<BrowserStageLayoutMode | null>(null);
+  const [manualCamera, setManualCamera] = useState<SpatialCanvasCamera | null>(null);
+  const [isCanvasPanning, setIsCanvasPanning] = useState(false);
+  const [focusedDeliverableId, setFocusedDeliverableId] = useState<string | null>(null);
+  const [focusedTaskWindow, setFocusedTaskWindow] = useState<boolean>(false);
+  const [switcherClockMs, setSwitcherClockMs] = useState<number>(() => Date.now());
+  const [localHoveredSourceUrl, setLocalHoveredSourceUrl] = useState<string | null>(null);
+  const [hoveredRecededTabId, setHoveredRecededTabId] = useState<string | null>(null);
+  const [measuredStageSize, setMeasuredStageSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const liveCanvasActivity = useLiveCanvasActivity();
+
+  const effectiveDeliverables = useMemo<readonly SpatialDeliverableItem[]>(() => {
+    if (spatialDeliverables && spatialDeliverables.length > 0) return spatialDeliverables;
+    return spatialDeliverable ? [spatialDeliverable] : [];
+  }, [spatialDeliverable, spatialDeliverables]);
+
+  const focusedDeliverableItem = useMemo(
+    () =>
+      focusedDeliverableId
+        ? (effectiveDeliverables.find((item) => item.outputId === focusedDeliverableId) ?? null)
+        : null,
+    [effectiveDeliverables, focusedDeliverableId],
+  );
+  const focusedDeliverable = Boolean(focusedDeliverableItem);
+  const hasTaskWindow = Boolean(spatialTaskWindow);
+  const hasDeliverableCard = effectiveDeliverables.length > 0;
+  const focusedWaylandCard = useMemo(
+    () =>
+      focusedWaylandKey
+        ? (waylandCards.find((item) => item.key === focusedWaylandKey) ?? null)
+        : (tabs.length === 0 && !hasDeliverableCard && !hasTaskWindow && waylandCards.length === 1
+            ? (waylandCards[0] ?? null)
+            : null),
+    [focusedWaylandKey, hasDeliverableCard, hasTaskWindow, tabs.length, waylandCards],
+  );
+  const totalCanvasCards =
+    tabs.length + waylandCards.length + effectiveDeliverables.length + (hasTaskWindow ? 1 : 0);
+  const resolvedPreferredLayout =
+    preferredLayoutMode !== undefined ? preferredLayoutMode : internalPreferredLayout;
+  const effectiveLayout: 'overview' | 'single' = spatialStageMode
+    ? resolvedPreferredLayout === 'overview' && totalCanvasCards >= 2
+      ? 'overview'
+      : 'single'
+    : resolveEffectiveBrowserLayoutMode(
+        tabs.length,
+        resolvedPreferredLayout,
+        hasDeliverableCard || hasTaskWindow,
+        waylandCards.length,
+      );
+  const isWaylandSpotlight =
+    effectiveLayout === 'single' &&
+    !focusedDeliverable &&
+    !(focusedTaskWindow && hasTaskWindow) &&
+    focusedWaylandCard !== null;
+  const setPreferredLayout = useCallback(
+    (next: BrowserStageLayoutMode) => {
+      if (preferredLayoutMode === undefined) {
+        setInternalPreferredLayout(next);
+      }
+      onPreferredLayoutModeChange?.(next);
+    },
+    [preferredLayoutMode, onPreferredLayoutModeChange],
+  );
 
   // Track only downloads that complete after this window mounted
   const initialDownloadIdRef = useRef<string | null>(lastDownload?.id ?? null);
@@ -380,15 +777,425 @@ export function Hi0BrowserWindow({
   const inputRef = useRef<HTMLInputElement>(null);
   const newTabInputRef = useRef<HTMLInputElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
-  const tabstripRef = useRef<HTMLDivElement>(null);
-  const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const stageTrackRef = useRef<HTMLDivElement>(null);
+  const canvasWorldRef = useRef<HTMLDivElement>(null);
+  const prevTabCountRef = useRef<number>(tabs.length);
+  const orderedCardIdsRef = useRef<string[]>([]);
+  const prevFocusedStripCardIdRef = useRef<string | null>(null);
+  const prevProjectedWaylandKeysRef = useRef<Set<string>>(new Set());
+  const prevProjectedCameraRef = useRef<SpatialCanvasCamera | null>(null);
+  const prevFrameSnapshotRef = useRef<{
+    camera: SpatialCanvasCamera;
+    cardsById: Map<string, SpatialWindowPlacement>;
+    activeTabId: string | null;
+  } | null>(null);
+  const stripWheelCooldownUntilRef = useRef<number>(0);
+  const knownDeliverableIdsRef = useRef<Set<string>>(
+    new Set(effectiveDeliverables.map((item) => item.outputId)),
+  );
 
   const activeTab = tabs.find((item) => item.id === activeTabId) ?? tabs[0] ?? null;
+
   const display = splitDisplayUrl(activeTab?.url ?? '');
-  const showInstallGuide = Boolean(unavailableReason) && tabs.length === 0;
-  const isNewTab = !showInstallGuide && Boolean(activeTab) && isNewTabBrowserUrl(activeTab?.url);
+  const showInstallGuide =
+    Boolean(unavailableReason) &&
+    tabs.length === 0 &&
+    waylandCards.length === 0 &&
+    !hasDeliverableCard &&
+    !hasTaskWindow;
+  const isFullscreenOverview = effectiveLayout === 'overview' && !showInstallGuide;
+  const isSpatialContinuousStage = spatialStageMode && !showInstallGuide;
+  const isFullscreenStage = isSpatialContinuousStage || isFullscreenOverview;
+  const isNiriStripMode = isSpatialContinuousStage && effectiveLayout === 'single';
+  const isActiveTabMaskedSerp =
+    effectiveLayout === 'overview' && Boolean(extractAutomatedSerpQuery(activeTab?.url));
+  const isNewTab =
+    !showInstallGuide &&
+    Boolean(activeTab) &&
+    isNewTabBrowserUrl(activeTab?.url);
   const showNewTabOverlay = isNewTab && !agentControlActive;
-  const isLoading = Boolean(activeTab?.loading);
+  const isLoading = !isWaylandSpotlight && Boolean(activeTab?.loading);
+
+  const fallbackStageSize = useMemo(() => {
+    if (isFullscreenStage) {
+      const vw =
+        typeof window !== 'undefined' && window.innerWidth > 0
+          ? window.innerWidth
+          : Math.max(320, rect.width);
+      const vh =
+        typeof window !== 'undefined' && window.innerHeight > 0
+          ? window.innerHeight
+          : Math.max(220, rect.height);
+      return {
+        width: Math.max(320, vw),
+        height: Math.max(220, vh),
+      };
+    }
+    const chromeH = 44;
+    if (maximized) {
+      const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440;
+      const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900;
+      return {
+        width: Math.max(320, vw - 24),
+        height: Math.max(220, vh - 156 - chromeH),
+      };
+    }
+    return {
+      width: Math.max(320, rect.width),
+      height: Math.max(220, rect.height - chromeH),
+    };
+  }, [isFullscreenStage, maximized, rect.height, rect.width]);
+
+  const effectiveStageSize = measuredStageSize ?? fallbackStageSize;
+  const singleSpotlightDeliverable =
+    effectiveDeliverables.length === 1 ? (effectiveDeliverables[0] ?? null) : null;
+  const isSpotlightLayout =
+    !spatialStageMode &&
+    effectiveLayout === 'overview' &&
+    waylandCards.length === 0 &&
+    Boolean(
+      singleSpotlightDeliverable &&
+        (singleSpotlightDeliverable.document !== null || tabs.length === 0),
+    );
+  const focusedStripCardId = useMemo(() => {
+    if (focusedTaskWindow && hasTaskWindow) {
+      return SPATIAL_TASK_WINDOW_CARD_ID;
+    }
+    if (focusedDeliverableItem) {
+      return makeSpatialDeliverableCardId(focusedDeliverableItem.outputId);
+    }
+    if (focusedWaylandCard) {
+      return focusedWaylandCard.cardId;
+    }
+    if (activeTab) {
+      return activeTab.id;
+    }
+    if (waylandCards[0]) {
+      return waylandCards[0].cardId;
+    }
+    if (effectiveDeliverables[0]) {
+      return makeSpatialDeliverableCardId(effectiveDeliverables[0].outputId);
+    }
+    if (hasTaskWindow) {
+      return SPATIAL_TASK_WINDOW_CARD_ID;
+    }
+    return null;
+  }, [
+    activeTab,
+    effectiveDeliverables,
+    focusedDeliverableItem,
+    focusedTaskWindow,
+    focusedWaylandCard,
+    hasTaskWindow,
+    waylandCards,
+  ]);
+
+  const canvasCardIds = useMemo(() => {
+    const rawIds = [
+      ...(hasTaskWindow ? [SPATIAL_TASK_WINDOW_CARD_ID] : []),
+      ...tabs.map((item) => item.id),
+      ...waylandCards.map((item) => item.cardId),
+      ...effectiveDeliverables.map((item) => makeSpatialDeliverableCardId(item.outputId)),
+    ];
+    if (!spatialStageMode) {
+      return rawIds;
+    }
+    const activeSet = new Set(rawIds);
+    const kept = orderedCardIdsRef.current.filter((id) => activeSet.has(id));
+    const keptSet = new Set(kept);
+    const added = rawIds.filter((id) => !keptSet.has(id));
+    if (added.length > 0) {
+      const anchorId = prevFocusedStripCardIdRef.current;
+      const anchorIdx = anchorId ? kept.indexOf(anchorId) : -1;
+      if (anchorIdx >= 0) {
+        kept.splice(anchorIdx + 1, 0, ...added);
+      } else {
+        kept.push(...added);
+      }
+    }
+    orderedCardIdsRef.current = kept;
+    return kept;
+  }, [effectiveDeliverables, hasTaskWindow, spatialStageMode, tabs, waylandCards]);
+
+  useEffect(() => {
+    if (focusedStripCardId) {
+      prevFocusedStripCardIdRef.current = focusedStripCardId;
+    }
+  }, [focusedStripCardId]);
+
+  const intrinsicDeliverableDims = useMemo(() => {
+    const map = new Map<string, SpatialCardDimensions>();
+    for (const item of effectiveDeliverables) {
+      if (spatialStageMode) {
+        // On Unified Spatial Stage, ONLY pure image cards with mismatched natural aspect ratios adapt
+        // their frame; HTML reports & dashboards match Chromium/Wayland unified window sizing 1:1.
+        if (item.kind === 'image' && item.naturalWidth && item.naturalHeight) {
+          map.set(makeSpatialDeliverableCardId(item.outputId), {
+            width: item.naturalWidth,
+            height: item.naturalHeight,
+            windowless: false,
+            aspectAdaptive: true,
+          });
+        }
+        continue;
+      }
+      const dims = resolveDeliverableCardDimensions(item);
+      map.set(makeSpatialDeliverableCardId(item.outputId), {
+        width: dims.width,
+        height: dims.height,
+        windowless: true,
+      });
+    }
+    return map;
+  }, [effectiveDeliverables, spatialStageMode]);
+
+  const stripReferenceLayout = useMemo(() => {
+    if (!spatialStageMode) return null;
+    return computeNiriStripLayout(canvasCardIds, focusedStripCardId, effectiveStageSize, {
+      safeInsets: canvasSafeInsets,
+      cardDimensions: intrinsicDeliverableDims,
+      expandedWide: maximized,
+    });
+  }, [
+    canvasCardIds,
+    canvasSafeInsets,
+    effectiveStageSize,
+    focusedStripCardId,
+    intrinsicDeliverableDims,
+    maximized,
+    spatialStageMode,
+  ]);
+
+  const deliverableCardDimensions = useMemo(() => {
+    const map = new Map<string, SpatialCardDimensions>();
+    if (spatialStageMode && stripReferenceLayout) {
+      for (const c of stripReferenceLayout.cards) {
+        const intrinsic = intrinsicDeliverableDims.get(c.tabId);
+        map.set(c.tabId, {
+          width: c.bodyWidth,
+          height: c.bodyHeight,
+          windowless: Boolean(intrinsic?.windowless),
+          ...(intrinsic?.aspectAdaptive ? { aspectAdaptive: true } : {}),
+        });
+      }
+      return map;
+    }
+    for (const w of waylandCards) {
+      map.set(w.cardId, {
+        width: w.bodyWidth,
+        height: w.bodyHeight,
+        windowless: false,
+      });
+    }
+    for (const [id, dims] of intrinsicDeliverableDims.entries()) {
+      map.set(id, dims);
+    }
+    return map;
+  }, [
+    intrinsicDeliverableDims,
+    spatialStageMode,
+    stripReferenceLayout,
+    waylandCards,
+  ]);
+
+  const spatialLayout = useMemo(() => {
+    if (isNiriStripMode && stripReferenceLayout) {
+      return stripReferenceLayout;
+    }
+    const rigidOptions = spatialStageMode
+      ? {
+          fixedHeaderHeight: SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+          cardDimensions: deliverableCardDimensions,
+        }
+      : undefined;
+    if (isSpotlightLayout && singleSpotlightDeliverable) {
+      const heroId = makeSpatialDeliverableCardId(singleSpotlightDeliverable.outputId);
+      const orderedSourceTabIds = canvasCardIds.filter((id) =>
+        tabs.some((tab) => tab.id === id),
+      );
+      return computeSpotlightCanvasLayout(
+        orderedSourceTabIds,
+        heroId,
+        effectiveStageSize,
+        canvasSafeInsets,
+        deliverableCardDimensions.get(heroId) ?? null,
+        rigidOptions,
+      );
+    }
+    return computeSpatialCanvasLayout(
+      canvasCardIds,
+      effectiveStageSize,
+      canvasSafeInsets,
+      deliverableCardDimensions,
+      rigidOptions,
+    );
+  }, [
+    canvasCardIds,
+    canvasSafeInsets,
+    deliverableCardDimensions,
+    effectiveStageSize,
+    isNiriStripMode,
+    isSpotlightLayout,
+    singleSpotlightDeliverable,
+    spatialStageMode,
+    stripReferenceLayout,
+    tabs,
+  ]);
+  const deliverableCardsByOutputId = useMemo(() => {
+    const map = new Map<string, SpatialWindowPlacement>();
+    for (const item of effectiveDeliverables) {
+      const cardId = makeSpatialDeliverableCardId(item.outputId);
+      const placement = spatialLayout.cards.find((card) => card.tabId === cardId);
+      if (placement) {
+        map.set(item.outputId, placement);
+      }
+    }
+    return map;
+  }, [effectiveDeliverables, spatialLayout.cards]);
+  const activeSpatialCard = useMemo(
+    () =>
+      (activeTab
+        ? spatialLayout.cards.find((card) => card.tabId === activeTab.id)
+        : undefined) ?? null,
+    [activeTab, spatialLayout.cards],
+  );
+  const effectiveHighlightedSourceUrl = localHoveredSourceUrl ?? highlightedSourceUrl;
+  const highlightedTabId = useMemo(
+    () => matchBrowserTabBySourceUrl(tabs, effectiveHighlightedSourceUrl),
+    [effectiveHighlightedSourceUrl, tabs],
+  );
+  const aiActiveTabIds = useMemo(() => {
+    const activeSet = new Set<string>();
+    for (const tab of tabs) {
+      if (tab.loading) {
+        activeSet.add(tab.id);
+      }
+      if (agentControlActive && tab.id === activeTab?.id) {
+        activeSet.add(tab.id);
+      }
+    }
+    if (liveCanvasActivity.phase === 'browsing') {
+      for (const tid of liveCanvasActivity.activeTabIds) {
+        const matched = tabs.find((item) => item.id === tid || item.targetId === tid);
+        if (matched) activeSet.add(matched.id);
+      }
+      for (const u of liveCanvasActivity.activeUrls) {
+        const matchedId = matchBrowserTabBySourceUrl(tabs, u);
+        if (matchedId) activeSet.add(matchedId);
+      }
+    }
+    return activeSet;
+  }, [activeTab?.id, agentControlActive, liveCanvasActivity, tabs]);
+  const liveTabUrls = useMemo(() => tabs.map((item) => item.url), [tabs]);
+
+  const taskWindowPlacement = useMemo(
+    () =>
+      hasTaskWindow
+        ? (spatialLayout.cards.find((card) => card.tabId === SPATIAL_TASK_WINDOW_CARD_ID) ?? null)
+        : null,
+    [hasTaskWindow, spatialLayout.cards],
+  );
+  const focusStripCardById = useCallback(
+    (cardId: string) => {
+      setManualCamera(null);
+      if (cardId === SPATIAL_TASK_WINDOW_CARD_ID && hasTaskWindow) {
+        setFocusedDeliverableId(null);
+        setFocusedTaskWindow(true);
+        onExitWaylandFocusToOverview?.();
+        onFocus();
+        setPreferredLayout('single');
+        return;
+      }
+      const matchedWayland = waylandCards.find((w) => w.cardId === cardId);
+      if (matchedWayland) {
+        setFocusedTaskWindow(false);
+        setFocusedDeliverableId(null);
+        onFocus();
+        onFocusWaylandCard?.(matchedWayland.key);
+        setPreferredLayout('single');
+        return;
+      }
+      const matchedDeliverable = effectiveDeliverables.find(
+        (d) => makeSpatialDeliverableCardId(d.outputId) === cardId,
+      );
+      if (matchedDeliverable) {
+        setFocusedTaskWindow(false);
+        onExitWaylandFocusToOverview?.();
+        onFocus();
+        setFocusedDeliverableId(matchedDeliverable.outputId);
+        if (spatialStageMode) {
+          setPreferredLayout('single');
+        }
+        return;
+      }
+      const matchedTab = tabs.find((tab) => tab.id === cardId);
+      if (matchedTab) {
+        setFocusedTaskWindow(false);
+        setFocusedDeliverableId(null);
+        onExitWaylandFocusToOverview?.();
+        onFocus();
+        onSelectTab(matchedTab.id);
+        setPreferredLayout('single');
+      }
+    },
+    [
+      effectiveDeliverables,
+      hasTaskWindow,
+      onExitWaylandFocusToOverview,
+      onFocus,
+      onFocusWaylandCard,
+      onSelectTab,
+      setPreferredLayout,
+      spatialStageMode,
+      tabs,
+      waylandCards,
+    ],
+  );
+
+  const stepStripFocus = useCallback(
+    (delta: -1 | 1): boolean => {
+      if (canvasCardIds.length < 2) return false;
+      const curIdx = focusedStripCardId ? canvasCardIds.indexOf(focusedStripCardId) : -1;
+      const baseIdx = curIdx >= 0 ? curIdx : 0;
+      const nextIdx = Math.max(0, Math.min(canvasCardIds.length - 1, baseIdx + delta));
+      if (nextIdx === baseIdx) return false;
+      const targetId = canvasCardIds[nextIdx];
+      if (!targetId) return false;
+      focusStripCardById(targetId);
+      return true;
+    },
+    [canvasCardIds, focusStripCardById, focusedStripCardId],
+  );
+
+  const resolveAdjacentRemainingCardId = useCallback(
+    (closingCardId: string): string | null => {
+      const idx = canvasCardIds.indexOf(closingCardId);
+      const remaining = canvasCardIds.filter((id) => id !== closingCardId);
+      if (remaining.length === 0) return null;
+      if (idx <= 0) return remaining[0] ?? null;
+      return remaining[Math.min(idx - 1, remaining.length - 1)] ?? null;
+    },
+    [canvasCardIds],
+  );
+
+  const activeCamera = isNiriStripMode
+    ? spatialLayout.fitCamera
+    : (manualCamera ?? spatialLayout.fitCamera);
+  const atFitAll =
+    isNiriStripMode ||
+    manualCamera === null ||
+    isCameraAtFitAll(activeCamera, spatialLayout.fitCamera);
+  const activeCameraRef = useRef<SpatialCanvasCamera>(activeCamera);
+  activeCameraRef.current = activeCamera;
+  const spatialLayoutRef = useRef<SpatialCanvasLayout>(spatialLayout);
+  spatialLayoutRef.current = spatialLayout;
+  const effectiveStageSizeRef = useRef(effectiveStageSize);
+  effectiveStageSizeRef.current = effectiveStageSize;
+
+  const commitManualCamera = useCallback((next: SpatialCanvasCamera | null) => {
+    activeCameraRef.current = next ?? spatialLayoutRef.current.fitCamera;
+    setManualCamera(next);
+  }, []);
 
   useEffect(() => {
     if (editingUrl) {
@@ -408,8 +1215,19 @@ export function Hi0BrowserWindow({
     onDismissContextMenu?.();
   }, [activeTab?.id]);
 
-  // Auto-focus the New Tab large search input when opening a fresh tab
+  // Auto-focus the New Tab large search input when opening or returning to a fresh tab in 1:1 Focus mode,
+  // and blur it when zooming out to 2D Overview so inactive overview thumbnails never keep a blue focus ring.
   useEffect(() => {
+    if (effectiveLayout !== 'single' || isWaylandSpotlight) {
+      if (
+        typeof document !== 'undefined' &&
+        newTabInputRef.current &&
+        document.activeElement === newTabInputRef.current
+      ) {
+        newTabInputRef.current.blur();
+      }
+      return;
+    }
     if (!showNewTabOverlay || !focused || editingUrl) return;
     const raf = requestAnimationFrame(() => {
       if (document.activeElement !== inputRef.current) {
@@ -417,7 +1235,14 @@ export function Hi0BrowserWindow({
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [showNewTabOverlay, focused, editingUrl, activeTab?.id]);
+  }, [
+    showNewTabOverlay,
+    effectiveLayout,
+    isWaylandSpotlight,
+    focused,
+    editingUrl,
+    activeTab?.id,
+  ]);
 
   // Show ephemeral download pill for newly completed downloads
   useEffect(() => {
@@ -430,13 +1255,331 @@ export function Hi0BrowserWindow({
     return () => window.clearTimeout(timer);
   }, [lastDownload?.id]);
 
-  // Keep active tab scrolled cleanly into view inside horizontal strip
+  // Measure stage track size so Niri Strip & Spatial Overview Canvas camera adapts seamlessly to window resizes
+  useLayoutEffect(() => {
+    const track = stageTrackRef.current;
+    if (!track) return;
+    const syncSize = () => {
+      const w = Math.round(track.clientWidth);
+      const h = Math.round(track.clientHeight);
+      if (w >= 120 && h >= 100) {
+        setMeasuredStageSize((prev) => (prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(track);
+    return () => ro.disconnect();
+  }, [focusedDeliverable, isFullscreenStage, maximized, rect.height, rect.width, showInstallGuide]);
+
+  // Never leave `editingUrl` stuck true when entering full-screen `overview` where the omnibar is unmounted
   useEffect(() => {
-    const strip = tabstripRef.current;
-    if (!strip || !activeTab) return;
-    const activeEl = strip.querySelector<HTMLElement>('[data-active="true"]');
-    activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [activeTab?.id, tabs.length]);
+    if (isFullscreenOverview && editingUrl) {
+      setEditingUrl(false);
+    }
+  }, [editingUrl, isFullscreenOverview]);
+
+  // Automatically re-frame `Fit All` when tabs open/close, and reveal Spatial Overview Canvas
+  // when multi-source tabs arrive simultaneously or during active Agent execution
+  useEffect(() => {
+    const prevCount = prevTabCountRef.current;
+    prevTabCountRef.current = tabs.length;
+    if (tabs.length !== prevCount) {
+      setManualCamera(null);
+      const addedCount = tabs.length - prevCount;
+      if (
+        addedCount > 0 &&
+        totalCanvasCards >= 2 &&
+        resolvedPreferredLayout === 'single' &&
+        (addedCount >= 2 || agentControlActive)
+      ) {
+        setFocusedDeliverableId(null);
+        setPreferredLayout('overview');
+      }
+    }
+  }, [agentControlActive, resolvedPreferredLayout, setPreferredLayout, tabs.length, totalCanvasCards]);
+
+  // Automatically re-frame when Deliverable enters Output Spotlight (document arrives)
+  const prevSpotlightRef = useRef(isSpotlightLayout);
+  useEffect(() => {
+    if (isSpotlightLayout && !prevSpotlightRef.current) {
+      setManualCamera(null);
+    }
+    prevSpotlightRef.current = isSpotlightLayout;
+  }, [isSpotlightLayout]);
+
+  // Auto-focus newly started Task Window on the 1:1 Niri Strip
+  const lastFocusedTaskRunIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!spatialTaskWindow) {
+      setFocusedTaskWindow(false);
+      lastFocusedTaskRunIdRef.current = null;
+      return;
+    }
+    if (
+      spatialStageMode &&
+      spatialTaskWindow.running &&
+      spatialTaskWindow.runId !== lastFocusedTaskRunIdRef.current
+    ) {
+      lastFocusedTaskRunIdRef.current = spatialTaskWindow.runId;
+      setManualCamera(null);
+      setFocusedDeliverableId(null);
+      setFocusedTaskWindow(true);
+      onExitWaylandFocusToOverview?.();
+      setPreferredLayout('single');
+    }
+  }, [onExitWaylandFocusToOverview, setPreferredLayout, spatialStageMode, spatialTaskWindow]);
+
+  // Automatically bring newly presented deliverables / reports smoothly into focus on Niri Strip
+  useEffect(() => {
+    if (effectiveDeliverables.length === 0) {
+      knownDeliverableIdsRef.current = new Set();
+      setFocusedDeliverableId(null);
+      setLocalHoveredSourceUrl(null);
+      return;
+    }
+    const prevKnown = knownDeliverableIdsRef.current;
+    const nextIds = new Set(effectiveDeliverables.map((item) => item.outputId));
+    let newestAddedId: string | null = null;
+    for (const item of effectiveDeliverables) {
+      if (!prevKnown.has(item.outputId)) {
+        newestAddedId = item.outputId;
+      }
+    }
+    knownDeliverableIdsRef.current = nextIds;
+
+    if (focusedDeliverableId && !nextIds.has(focusedDeliverableId)) {
+      setFocusedDeliverableId(null);
+    }
+
+    if (newestAddedId) {
+      setManualCamera(null);
+      if (spatialStageMode) {
+        setFocusedTaskWindow(false);
+        onExitWaylandFocusToOverview?.();
+        setFocusedDeliverableId(newestAddedId);
+        setPreferredLayout('single');
+      } else if (!focusedDeliverableId && resolvedPreferredLayout === 'single') {
+        setPreferredLayout('overview');
+      }
+    }
+  }, [
+    effectiveDeliverables,
+    focusedDeliverableId,
+    onExitWaylandFocusToOverview,
+    resolvedPreferredLayout,
+    setPreferredLayout,
+    spatialStageMode,
+  ]);
+
+  const hasBuildingSwitcherDeliverable = useMemo(
+    () =>
+      focusedDeliverable &&
+      effectiveDeliverables.some((item) => item.synthesizing || item.streaming),
+    [effectiveDeliverables, focusedDeliverable],
+  );
+
+  useEffect(() => {
+    if (!hasBuildingSwitcherDeliverable || typeof window === 'undefined') return;
+    setSwitcherClockMs(Date.now());
+    const timer = window.setInterval(() => setSwitcherClockMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasBuildingSwitcherDeliverable]);
+
+  // Non-passive wheel + macOS WKWebView GestureEvent (`gesturestart`/`gesturechange`/`gestureend`)
+  // handler on Spatial Canvas:
+  // - In 2D Overview: smooth cursor-focal trackpad pinch zoom & 2D pan
+  // - In Niri Strip Focus (`isNiriStripMode`): pinch-out zooms out to 2D Overview, and horizontal
+  //   trackpad swipe on margins/headers/peeking cards steps smoothly along the strip!
+  useEffect(() => {
+    if ((!isNiriStripMode && effectiveLayout !== 'overview') || showInstallGuide || focusedDeliverable) {
+      return;
+    }
+    const track = stageTrackRef.current;
+    if (!track) return;
+    let wheelSettleTimer: number | null = null;
+    let gestureBaseScale: number | null = null;
+
+    const markActiveGesture = () => {
+      setIsCanvasPanning(true);
+      if (wheelSettleTimer !== null) {
+        window.clearTimeout(wheelSettleTimer);
+      }
+      wheelSettleTimer = window.setTimeout(() => {
+        wheelSettleTimer = null;
+        setIsCanvasPanning(false);
+      }, 140);
+    };
+
+    const resolveGestureFocal = (ev: { clientX?: number; clientY?: number }) => {
+      const bounds = track.getBoundingClientRect();
+      const hasClientPoint =
+        typeof ev.clientX === 'number' &&
+        typeof ev.clientY === 'number' &&
+        Number.isFinite(ev.clientX) &&
+        Number.isFinite(ev.clientY) &&
+        (ev.clientX !== 0 || ev.clientY !== 0);
+      return hasClientPoint
+        ? {
+            x: ev.clientX! - bounds.left,
+            y: ev.clientY! - bounds.top,
+          }
+        : {
+            x: bounds.width / 2,
+            y: bounds.height / 2,
+          };
+    };
+
+    const onWheel = (ev: WheelEvent) => {
+      if (isNiriStripMode) {
+        if ((ev.ctrlKey || ev.metaKey) && ev.deltaY > 10 && totalCanvasCards >= 2) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setManualCamera(null);
+          onExitWaylandFocusToOverview?.();
+          setPreferredLayout('overview');
+          return;
+        }
+        if (!ev.ctrlKey && !ev.metaKey && totalCanvasCards >= 2) {
+          const target = ev.target instanceof Element ? ev.target : null;
+          const overActiveInteractiveBody = Boolean(
+            target?.closest('.hi0-browser-live-slot[data-strip-interactive="true"]'),
+          );
+          if (
+            !overActiveInteractiveBody &&
+            Math.abs(ev.deltaX) > Math.abs(ev.deltaY) * 1.25 &&
+            Math.abs(ev.deltaX) >= 18
+          ) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const now = performance.now();
+            if (now >= stripWheelCooldownUntilRef.current) {
+              if (stepStripFocus(ev.deltaX > 0 ? 1 : -1)) {
+                stripWheelCooldownUntilRef.current = now + 320;
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (!ev.ctrlKey && !ev.metaKey && ev.target instanceof Element) {
+        const deliverableScroll = ev.target.closest<HTMLElement>(
+          '.hi0-spatial-deliverable__scroll',
+        );
+        if (
+          deliverableScroll &&
+          deliverableScroll.scrollHeight > deliverableScroll.clientHeight + 2
+        ) {
+          const dy = ev.deltaY;
+          const canScrollUp = dy < 0 && deliverableScroll.scrollTop > 0;
+          const canScrollDown =
+            dy > 0 &&
+            deliverableScroll.scrollTop + deliverableScroll.clientHeight <
+              deliverableScroll.scrollHeight - 1;
+          if (canScrollUp || canScrollDown) {
+            ev.stopPropagation();
+            return;
+          }
+        }
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      markActiveGesture();
+      const layout = spatialLayoutRef.current;
+      const curCam = activeCameraRef.current;
+      const stageSize = effectiveStageSizeRef.current;
+      if (ev.ctrlKey || ev.metaKey) {
+        const focal = resolveGestureFocal(ev);
+        const zoomFactor = Math.exp(-ev.deltaY * 0.0045);
+        commitManualCamera(zoomSpatialCameraAtPoint(curCam, focal, curCam.scale * zoomFactor));
+        return;
+      }
+      commitManualCamera(
+        panSpatialCamera(curCam, -ev.deltaX, -ev.deltaY, {
+          worldWidth: layout.worldWidth,
+          worldHeight: layout.worldHeight,
+          viewportWidth: stageSize.width,
+          viewportHeight: stageSize.height,
+        }),
+      );
+    };
+
+    type WebKitGestureEventLike = Event & {
+      scale?: number;
+      clientX?: number;
+      clientY?: number;
+    };
+
+    const onGestureStart = (rawEv: Event) => {
+      if (isNiriStripMode) {
+        if (totalCanvasCards >= 2) {
+          rawEv.preventDefault();
+        }
+        return;
+      }
+      rawEv.preventDefault();
+      rawEv.stopPropagation();
+      gestureBaseScale = activeCameraRef.current.scale;
+      setIsCanvasPanning(true);
+    };
+
+    const onGestureChange = (rawEv: Event) => {
+      const ev = rawEv as WebKitGestureEventLike;
+      const scaleFactor =
+        typeof ev.scale === 'number' && Number.isFinite(ev.scale) && ev.scale > 0 ? ev.scale : 1;
+      if (isNiriStripMode) {
+        if (totalCanvasCards >= 2 && scaleFactor < 0.86) {
+          rawEv.preventDefault();
+          rawEv.stopPropagation();
+          setManualCamera(null);
+          onExitWaylandFocusToOverview?.();
+          setPreferredLayout('overview');
+        }
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const baseScale = gestureBaseScale ?? activeCameraRef.current.scale;
+      const focal = resolveGestureFocal(ev);
+      commitManualCamera(
+        zoomSpatialCameraAtPoint(activeCameraRef.current, focal, baseScale * scaleFactor),
+      );
+    };
+
+    const onGestureEnd = (rawEv: Event) => {
+      if (isNiriStripMode) return;
+      rawEv.preventDefault();
+      rawEv.stopPropagation();
+      gestureBaseScale = null;
+      setIsCanvasPanning(false);
+    };
+
+    track.addEventListener('wheel', onWheel, { passive: false });
+    track.addEventListener('gesturestart', onGestureStart, { passive: false });
+    track.addEventListener('gesturechange', onGestureChange, { passive: false });
+    track.addEventListener('gestureend', onGestureEnd, { passive: false });
+    return () => {
+      if (wheelSettleTimer !== null) {
+        window.clearTimeout(wheelSettleTimer);
+      }
+      track.removeEventListener('wheel', onWheel);
+      track.removeEventListener('gesturestart', onGestureStart);
+      track.removeEventListener('gesturechange', onGestureChange);
+      track.removeEventListener('gestureend', onGestureEnd);
+    };
+  }, [
+    commitManualCamera,
+    effectiveLayout,
+    focusedDeliverable,
+    isNiriStripMode,
+    onExitWaylandFocusToOverview,
+    setPreferredLayout,
+    showInstallGuide,
+    stepStripFocus,
+    totalCanvasCards,
+  ]);
 
   // Close web context menu on outside pointerdown, blur, or Escape
   useEffect(() => {
@@ -473,23 +1616,122 @@ export function Hi0BrowserWindow({
     };
   }, []);
 
-  // Desktop browser keyboard shortcuts — strictly gated on focused && !agentControlActive
+  // Niri Spatial Strip keyboard navigation (`Alt + ←/→` glides strip, `Alt + ↑/↓` toggles 2D Overview)
   useEffect(() => {
-    if (!focused || agentControlActive || showInstallGuide) return;
+    if (!spatialStageMode || agentControlActive || showInstallGuide) return;
+    const onStripNavKey = (ev: KeyboardEvent) => {
+      if (ev.repeat || !ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (document.querySelector('[role="dialog"], .hi0-launcher')) return;
+      if (editingUrl) return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT')
+      ) {
+        return;
+      }
+
+      if (ev.code === 'ArrowLeft' || ev.code === 'ArrowRight') {
+        if (totalCanvasCards < 2) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (effectiveLayout === 'overview') {
+          if (focusedStripCardId) {
+            focusStripCardById(focusedStripCardId);
+          }
+          return;
+        }
+        stepStripFocus(ev.code === 'ArrowLeft' ? -1 : 1);
+      } else if (ev.code === 'ArrowUp' && effectiveLayout === 'single' && totalCanvasCards >= 2) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setManualCamera(null);
+        onExitWaylandFocusToOverview?.();
+        setPreferredLayout('overview');
+      } else if (ev.code === 'ArrowDown' && effectiveLayout === 'overview') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (focusedStripCardId) {
+          focusStripCardById(focusedStripCardId);
+        } else {
+          setPreferredLayout('single');
+        }
+      }
+    };
+    window.addEventListener('keydown', onStripNavKey, true);
+    return () => window.removeEventListener('keydown', onStripNavKey, true);
+  }, [
+    agentControlActive,
+    editingUrl,
+    effectiveLayout,
+    focusStripCardById,
+    focusedStripCardId,
+    onExitWaylandFocusToOverview,
+    setPreferredLayout,
+    showInstallGuide,
+    spatialStageMode,
+    stepStripFocus,
+    totalCanvasCards,
+  ]);
+  // Desktop browser keyboard shortcuts — strictly gated on focused && !agentControlActive && !isWaylandSpotlight
+  useEffect(() => {
+    if (!focused || agentControlActive || showInstallGuide || isWaylandSpotlight) return;
     const onKey = (ev: KeyboardEvent) => {
       if (document.querySelector('[role="dialog"], .hi0-launcher')) return;
 
-      // Escape stops active page loading when no local overlay/editor is open
+      // Escape stops active page loading when no local overlay/editor is open,
+      // or returns from 1:1 Focus view back to the multi-window Spatial Overview Canvas (`Fit All`).
       if (
         ev.key === 'Escape' &&
         !editingUrl &&
         !contextMenu &&
-        activeTab?.loading
+        !(
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.closest('.hi0-spirit-dock')
+        )
       ) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onHistory(activeTab.id, 'stop');
-        return;
+        if (
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.closest('.hi0-spatial-deliverable') &&
+          document.activeElement.matches(
+            'input, textarea, select, [role="combobox"], [role="listbox"]',
+          )
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          document.activeElement.blur();
+          return;
+        }
+        if (focusedDeliverable) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          setFocusedDeliverableId(null);
+          return;
+        }
+        if (activeTab?.loading && effectiveLayout === 'single') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onHistory(activeTab.id, 'stop');
+          return;
+        }
+        if (totalCanvasCards >= 2 && effectiveLayout === 'single') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          setManualCamera(null);
+          setPreferredLayout('overview');
+          return;
+        }
+        if (effectiveLayout === 'overview' && !atFitAll) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          setManualCamera(null);
+          return;
+        }
       }
 
       // Ctrl+Tab / Ctrl+Shift+Tab cycles tabs
@@ -506,17 +1748,26 @@ export function Hi0BrowserWindow({
       if (!(ev.metaKey || ev.ctrlKey)) return;
       const k = ev.key.toLowerCase();
       if (k === 'l') {
+        if (!activeTab) return;
         ev.preventDefault();
         ev.stopPropagation();
         onDismissNavigationError?.();
+        if (isFullscreenOverview) {
+          setPreferredLayout('single');
+        }
         setEditingUrl(true);
       } else if (k === 't' && ev.shiftKey && onReopenClosedTab) {
         ev.preventDefault();
         ev.stopPropagation();
+        onFocus();
         onReopenClosedTab();
       } else if (k === 't') {
         ev.preventDefault();
         ev.stopPropagation();
+        onFocus();
+        if (isFullscreenOverview) {
+          setPreferredLayout('single');
+        }
         onNewTab();
       } else if (k === 'w' && activeTab) {
         ev.preventDefault();
@@ -550,7 +1801,293 @@ export function Hi0BrowserWindow({
     onSelectTab,
     onHistory,
     onDismissNavigationError,
+    effectiveLayout,
+    isFullscreenOverview,
+    atFitAll,
+    focusedDeliverable,
+    isWaylandSpotlight,
+    totalCanvasCards,
+    setPreferredLayout,
+    onFocus,
   ]);
+
+  // Synchronously seed initial screen-space GPU `translate3d(...) scale(...)` on newly mounted 2nd+ cards
+  // and on `.hi0-browser-live-slot` whenever `activeTab` changes, so cards & live browser viewports glide
+  // smoothly along a straight linear trajectory with 0.0px separation and zero layout reflow.
+  useLayoutEffect(() => {
+    if (!isSpatialContinuousStage || focusedDeliverable) {
+      prevFrameSnapshotRef.current = null;
+      return;
+    }
+    const prev = prevFrameSnapshotRef.current;
+    const worldEl = canvasWorldRef.current;
+    if (prev && !isCanvasPanning && worldEl && totalCanvasCards >= 2) {
+      for (const card of spatialLayout.cards) {
+        if (prev.cardsById.has(card.tabId)) continue;
+        const cardEl = Array.from(
+          worldEl.querySelectorAll<HTMLElement>('[data-spatial-card-id]'),
+        ).find((node) => node.dataset.spatialCardId === card.tabId);
+        if (!cardEl) continue;
+        const enterTransform = formatCardScreenTransform(card, prev.camera);
+        const targetTransform = formatCardScreenTransform(card, activeCamera);
+        if (enterTransform !== targetTransform) {
+          cardEl.style.transition = 'none';
+          cardEl.style.transform = enterTransform;
+          void cardEl.offsetWidth;
+          cardEl.style.transition = '';
+          cardEl.style.transform = targetTransform;
+        }
+      }
+
+      const slotEl = viewportRef.current;
+      if (
+        slotEl &&
+        activeTab &&
+        activeSpatialCard &&
+        prev.activeTabId !== activeTab.id &&
+        !(effectiveLayout === 'overview' && isActiveTabMaskedSerp)
+      ) {
+        const prevTabCard = prev.cardsById.get(activeTab.id);
+        const enterTransform = prevTabCard
+          ? formatBodyScreenTransform(prevTabCard, prev.camera)
+          : formatBodyScreenTransform(activeSpatialCard, prev.camera);
+        const targetTransform = formatBodyScreenTransform(activeSpatialCard, activeCamera);
+        if (enterTransform !== targetTransform) {
+          slotEl.style.transition = 'none';
+          slotEl.style.transform = enterTransform;
+          void slotEl.offsetWidth;
+          slotEl.style.transition = '';
+          slotEl.style.transform = targetTransform;
+        }
+      }
+    }
+
+    prevFrameSnapshotRef.current = {
+      camera: activeCamera,
+      cardsById: new Map(spatialLayout.cards.map((c) => [c.tabId, c])),
+      activeTabId: activeTab?.id ?? null,
+    };
+  }, [
+    activeCamera,
+    activeSpatialCard,
+    activeTab,
+    effectiveLayout,
+    focusedDeliverable,
+    isActiveTabMaskedSerp,
+    isCanvasPanning,
+    isSpatialContinuousStage,
+    spatialLayout.cards,
+    totalCanvasCards,
+    viewportRef,
+  ]);
+
+  // Synchronously project ALL live Wayland surfaces (`1:1` focused strip card, peeking strip neighbors,
+  // and 2D Panorama Overview cards) via uniform GPU `translate3d` + `scale` in lockstep with `.hi0-browser-canvas-world`.
+  const onWaylandProjectionChangeRef = useRef(onWaylandProjectionChange);
+  onWaylandProjectionChangeRef.current = onWaylandProjectionChange;
+
+  useLayoutEffect(() => {
+    const emit = onWaylandProjectionChangeRef.current;
+    if (!emit) return;
+    if (waylandCards.length === 0 || showInstallGuide || focusedDeliverable) {
+      prevProjectedWaylandKeysRef.current = new Set();
+      prevProjectedCameraRef.current = activeCamera;
+      emit({ mode: 'hidden' });
+      return;
+    }
+
+    const computeAndEmit = () => {
+      const cb = onWaylandProjectionChangeRef.current;
+      if (!cb) return;
+      const winEl = winRef.current;
+      const hostParent = winEl?.parentElement;
+      if (!winEl || !hostParent) return;
+      const hostRect = hostParent.getBoundingClientRect();
+      const trackEl = stageTrackRef.current;
+      const trackRect = trackEl ? trackEl.getBoundingClientRect() : hostRect;
+      const offsetX = trackRect.left - hostRect.left;
+      const offsetY = trackRect.top - hostRect.top;
+
+      const prevKeys = prevProjectedWaylandKeysRef.current;
+      const prevCam = prevProjectedCameraRef.current;
+      const nextKeys = new Set<string>();
+      const placements = new Map<string, WaylandCardScreenPlacement>();
+
+      for (const w of waylandCards) {
+        const card = spatialLayout.cards.find((item) => item.tabId === w.cardId);
+        if (!card) continue;
+        nextKeys.add(w.key);
+        const cardScale = card.cardScale ?? 1;
+        const scale = activeCamera.scale * cardScale;
+        const screenX = offsetX + activeCamera.translateX + card.x * activeCamera.scale;
+        const screenY = offsetY + activeCamera.translateY + card.bodyY * activeCamera.scale;
+        const interactive =
+          effectiveLayout === 'single' &&
+          !focusedDeliverable &&
+          focusedWaylandCard?.key === w.key;
+        const isNewlyMountedInMultiStrip =
+          !prevKeys.has(w.key) &&
+          prevCam !== null &&
+          totalCanvasCards >= 2;
+        placements.set(w.key, {
+          screenX,
+          screenY,
+          screenWidth: Math.max(16, card.bodyWidth * scale),
+          screenHeight: Math.max(16, card.bodyHeight * scale),
+          bodyWidth: card.bodyWidth,
+          bodyHeight: card.bodyHeight,
+          scale,
+          interactive,
+          stripNeighbor: isNiriStripMode && !interactive,
+          ...(isNewlyMountedInMultiStrip
+            ? {
+                enterFromScreenX: offsetX + prevCam.translateX + card.x * prevCam.scale,
+                enterFromScreenY: offsetY + prevCam.translateY + card.bodyY * prevCam.scale,
+              }
+            : {}),
+        });
+      }
+
+      prevProjectedWaylandKeysRef.current = nextKeys;
+      prevProjectedCameraRef.current = activeCamera;
+      cb({
+        mode: 'canvas',
+        focusedKey:
+          effectiveLayout === 'single' && focusedWaylandCard ? focusedWaylandCard.key : null,
+        panning: isCanvasPanning,
+        placements,
+      });
+    };
+
+    computeAndEmit();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(computeAndEmit);
+    if (winRef.current) ro.observe(winRef.current);
+    if (stageTrackRef.current) ro.observe(stageTrackRef.current);
+    return () => ro.disconnect();
+  }, [
+    activeCamera,
+    effectiveLayout,
+    focusedDeliverable,
+    focusedWaylandCard,
+    isCanvasPanning,
+    maximized,
+    rect.height,
+    rect.width,
+    rect.x,
+    rect.y,
+    showInstallGuide,
+    spatialLayout.cards,
+    totalCanvasCards,
+    waylandCards,
+  ]);
+
+  const handleCanvasPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
+    const target = ev.target as HTMLElement | null;
+    if (isNiriStripMode) {
+      if (
+        ev.button !== 0 ||
+        totalCanvasCards < 2 ||
+        target?.closest('.hi0-browser-spatial-card, .hi0-browser-live-slot')
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      onFocus();
+      activePointerCleanupRef.current?.();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      let moved = false;
+      const onMove = (mv: PointerEvent) => {
+        if (Math.hypot(mv.clientX - startX, mv.clientY - startY) >= 6) {
+          moved = true;
+        }
+      };
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', cleanup);
+        if (activePointerCleanupRef.current === cleanup) {
+          activePointerCleanupRef.current = null;
+        }
+      };
+      const onUp = () => {
+        const didMove = moved;
+        cleanup();
+        if (!didMove) {
+          setManualCamera(null);
+          onExitWaylandFocusToOverview?.();
+          setPreferredLayout('overview');
+        }
+      };
+      activePointerCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', cleanup);
+      return;
+    }
+
+    if (effectiveLayout !== 'overview') return;
+    const isMiddleDrag = ev.button === 1;
+    const isBackgroundDrag =
+      ev.button === 0 &&
+      !target?.closest('.hi0-browser-spatial-card');
+    if (!isMiddleDrag && !isBackgroundDrag) return;
+
+    ev.preventDefault();
+    ev.stopPropagation();
+    onFocus();
+    activePointerCleanupRef.current?.();
+
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const originCam = activeCameraRef.current;
+    let moved = false;
+
+    const onMove = (mv: PointerEvent) => {
+      const dx = mv.clientX - startX;
+      const dy = mv.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 5) return;
+      if (!moved) {
+        moved = true;
+        setIsCanvasPanning(true);
+      }
+      const layout = spatialLayoutRef.current;
+      const stageSize = effectiveStageSizeRef.current;
+      setManualCamera(
+        panSpatialCamera(originCam, dx, dy, {
+          worldWidth: layout.worldWidth,
+          worldHeight: layout.worldHeight,
+          viewportWidth: stageSize.width,
+          viewportHeight: stageSize.height,
+        }),
+      );
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', cleanup);
+      setIsCanvasPanning(false);
+      if (activePointerCleanupRef.current === cleanup) {
+        activePointerCleanupRef.current = null;
+      }
+    };
+
+    const onUp = () => {
+      const didMove = moved;
+      cleanup();
+      if (!didMove && isBackgroundDrag) {
+        setManualCamera(null);
+      }
+    };
+
+    activePointerCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', cleanup);
+  };
 
   const startDrag = (ev: React.PointerEvent) => {
     if (ev.button !== 0) return;
@@ -643,50 +2180,29 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const handleTabKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>, idx: number, tabId: string) => {
-    if (tabs.length === 0) return;
-    let targetIdx: number | null = null;
-    if (ev.key === 'ArrowRight') {
-      targetIdx = (idx + 1) % tabs.length;
-    } else if (ev.key === 'ArrowLeft') {
-      targetIdx = (idx - 1 + tabs.length) % tabs.length;
-    } else if (ev.key === 'Home') {
-      targetIdx = 0;
-    } else if (ev.key === 'End') {
-      targetIdx = tabs.length - 1;
-    } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
-      ev.preventDefault();
-      onCloseTab(tabId);
-      return;
-    }
-    if (targetIdx !== null) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const targetTab = tabs[targetIdx];
-      if (targetTab) {
-        onSelectTab(targetTab.id);
-        requestAnimationFrame(() => {
-          tabButtonRefs.current.get(targetTab.id)?.focus();
-        });
-      }
-    }
-  };
-
-  const boxStyle: React.CSSProperties = maximized
+  const boxStyle: React.CSSProperties = isFullscreenStage
     ? {
-        left: 12,
-        top: 60,
-        width: 'calc(100vw - 24px)',
-        height: 'calc(100vh - 156px)',
+        left: 0,
+        top: 0,
+        width: '100vw',
+        height: '100vh',
         zIndex,
       }
-    : {
-        left: rect.x,
-        top: rect.y,
-        width: rect.width,
-        height: rect.height,
-        zIndex,
-      };
+    : maximized && !spatialStageMode
+      ? {
+          left: 12,
+          top: 60,
+          width: 'calc(100vw - 24px)',
+          height: 'calc(100vh - 156px)',
+          zIndex,
+        }
+      : {
+          left: rect.x,
+          top: rect.y,
+          width: rect.width,
+          height: rect.height,
+          zIndex,
+        };
 
   const openExternal = (url: string) => {
     if (onOpenExternalUrl) {
@@ -717,6 +2233,9 @@ export function Hi0BrowserWindow({
       className="hi0-browser-win"
       data-focused={String(focused)}
       data-maximized={String(maximized)}
+      data-canvas-fullscreen={isFullscreenStage ? 'true' : undefined}
+      data-wayland-spotlight={isWaylandSpotlight ? 'true' : undefined}
+      data-spatial-stage={spatialStageMode ? 'true' : undefined}
       style={boxStyle}
       onPointerDownCapture={(ev) => {
         const target = ev.target as HTMLElement | null;
@@ -726,294 +2245,330 @@ export function Hi0BrowserWindow({
         onFocus();
       }}
     >
-      {/* Row 1: Unified seamless horizontal tab strip + window controls */}
-      <div
-        className="hi0-browser-tabbar"
-        onPointerDown={startDrag}
-        onDoubleClick={(ev) => {
-          if ((ev.target as HTMLElement).closest('button, input, form, [role="tab"]')) return;
-          onToggleMaximize();
-        }}
-      >
-        <span className="hi0-browser-brand" aria-hidden="true">
-          <AppIcon
-            app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
-            size={16}
-          />
-        </span>
-
+      {/* Legacy floating-window single-row bar (omitted on Unified Spatial Stage where every card on the Niri Strip owns its own integrated header) */}
+      {!isFullscreenStage ? (
         <div
-          ref={tabstripRef}
-          className="hi0-browser-tabstrip"
-          role="tablist"
-          aria-label={t('browser.sidebarAria')}
-          onWheel={(ev) => {
-            if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
-              ev.currentTarget.scrollLeft += ev.deltaY;
-            }
+          className="hi0-browser-navbar"
+          onPointerDown={spatialStageMode ? undefined : startDrag}
+          onDoubleClick={(ev) => {
+            if ((ev.target as HTMLElement).closest('button, input, form')) return;
+            onToggleMaximize();
           }}
         >
-          {tabs.map((tab, idx) => {
-            const isActive = tab.id === activeTab?.id;
-            const tabDisplay = splitDisplayUrl(tab.url);
-            const tabLabel =
-              tabDisplay.kind === 'new-tab'
-                ? t('browser.newTab')
-                : tab.title || tabDisplay.host || t('browser.newTab');
-            return (
-              <div
-                key={tab.id}
-                className="hi0-browser-tab"
-                data-active={String(isActive)}
-              >
-                <button
-                  ref={(node) => {
-                    if (node) tabButtonRefs.current.set(tab.id, node);
-                    else tabButtonRefs.current.delete(tab.id);
-                  }}
-                  type="button"
-                  role="tab"
-                  tabIndex={isActive ? 0 : -1}
-                  aria-selected={isActive}
-                  className="hi0-browser-tab-trigger"
-                  title={tabDisplay.editable ? `${tabLabel} — ${tabDisplay.editable}` : tabLabel}
-                  onPointerDown={(ev) => {
-                    ev.stopPropagation();
-                    if (ev.button === 1) {
-                      ev.preventDefault();
-                      onCloseTab(tab.id);
-                    }
-                  }}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    if (!isActive) {
-                      onSelectTab(tab.id);
-                    } else {
-                      onFocus();
-                    }
-                  }}
-                  onKeyDown={(ev) => handleTabKeyDown(ev, idx, tab.id)}
-                >
-                  <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={13} />
-                  <span className="hi0-browser-tab-title">{tabLabel}</span>
-                </button>
+          {showInstallGuide ? (
+            <div className="hi0-browser-nav-group">
+              <span className="hi0-browser-brand" aria-hidden="true">
+                <AppIcon
+                  app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
+                  size={16}
+                />
+              </span>
+              <span className="hi0-browser-guide-bar-title">Chromium</span>
+            </div>
+          ) : isWaylandSpotlight && focusedWaylandCard ? (
+            <div className="hi0-browser-nav-group">
+              {totalCanvasCards >= 2 ? (
                 <button
                   type="button"
-                  className="hi0-browser-tab-close"
-                  aria-label={t('browser.closeTabAria', { title: tabLabel })}
-                  title={t('common.close')}
+                  className="hi0-browser-overview-return"
+                  data-layout-mode="overview"
+                  title={t('browser.layout.overviewHint')}
+                  aria-label={t('browser.layout.overview')}
                   onPointerDown={(ev) => ev.stopPropagation()}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    onCloseTab(tab.id);
+                    setManualCamera(null);
+                    onExitWaylandFocusToOverview?.();
+                    setPreferredLayout('overview');
                   }}
                 >
-                  <X size={11.5} strokeWidth={2} />
+                  <LayoutGrid size={13} strokeWidth={1.95} aria-hidden="true" />
+                  <span className="hi0-browser-overview-return__label">
+                    {t('browser.layout.overview')}
+                  </span>
+                  <span className="hi0-browser-overview-return__count" aria-hidden="true">
+                    {totalCanvasCards}
+                  </span>
                 </button>
-              </div>
-            );
-          })}
+              ) : null}
 
-          {!showInstallGuide ? (
-            <button
-              type="button"
-              className="hi0-browser-newtab-btn"
-              title={t('browser.newTab')}
-              aria-label={t('browser.newTab')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onNewTab();
-              }}
-            >
-              <Plus size={13.5} strokeWidth={2} aria-hidden="true" />
-            </button>
+              <span className="hi0-browser-brand" aria-hidden="true">
+                <AppIcon
+                  app={
+                    focusedWaylandCard.app ?? {
+                      id: focusedWaylandCard.appId,
+                      title: focusedWaylandCard.title,
+                      kind: 'desktop',
+                      installed: true,
+                    }
+                  }
+                  size={16}
+                />
+              </span>
+              <span className="hi0-browser-guide-bar-title">{focusedWaylandCard.title}</span>
+            </div>
           ) : (
-            <span className="hi0-browser-guide-bar-title">Chromium</span>
-          )}
-        </div>
-
-        {/* Standard Hi0 window controls */}
-        <div className="hi0-win-controls">
-          <button
-            type="button"
-            className="hi0-win-ghost hi0-win-ghost--minimize"
-            aria-label={t('stage.window.minimize')}
-            title={t('stage.window.minimize')}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onMinimize();
-            }}
-          >
-            <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-              <path d="M2.25 7h9.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="hi0-win-ghost hi0-win-ghost--maximize"
-            aria-label={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
-            title={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onToggleMaximize();
-            }}
-          >
-            {maximized ? (
-              <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                <path
-                  d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <rect x="2" y="4.25" width="7.25" height="7.25" rx="1.45" stroke="currentColor" strokeWidth="1.3" />
-              </svg>
-            ) : (
-              <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
-              </svg>
-            )}
-          </button>
-          <button
-            type="button"
-            className="hi0-win-ghost hi0-win-ghost--close"
-            aria-label={t('common.close')}
-            title={t('common.close')}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onCloseAll();
-            }}
-          >
-            <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-              <path d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-            </svg>
-          </button>
-        </div>
-      </div>
-
-      {/* Row 2: Unified navigation + centered pill omnibar */}
-      {!showInstallGuide ? (
-        <div className="hi0-browser-navbar">
-          <div className="hi0-browser-nav-group">
-            <button
-              type="button"
-              className="hi0-browser-nav-btn"
-              disabled={!activeTab?.canGoBack}
-              title={t('browser.back')}
-              aria-label={t('browser.back')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                if (activeTab) onHistory(activeTab.id, 'back');
-              }}
-            >
-              <ChevronLeft size={15} strokeWidth={1.85} />
-            </button>
-
-            <button
-              type="button"
-              className="hi0-browser-nav-btn"
-              disabled={!activeTab?.canGoForward}
-              title={t('browser.forward')}
-              aria-label={t('browser.forward')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                if (activeTab) onHistory(activeTab.id, 'forward');
-              }}
-            >
-              <ChevronRight size={15} strokeWidth={1.85} />
-            </button>
-
-            <button
-              type="button"
-              className="hi0-browser-nav-btn"
-              disabled={!activeTab}
-              title={isLoading ? t('browser.stopLoading') : t('common.refresh')}
-              aria-label={isLoading ? t('browser.stopLoading') : t('common.refresh')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                if (activeTab) onHistory(activeTab.id, isLoading ? 'stop' : 'reload');
-              }}
-            >
-              {isLoading ? (
-                <X size={13.5} strokeWidth={2} />
-              ) : (
-                <RotateCw size={13} strokeWidth={1.9} />
-              )}
-            </button>
-          </div>
-
-          <div className="hi0-browser-url-wrap">
-            {editingUrl ? (
-              <form
-                className="hi0-browser-url-form"
-                onSubmit={handleSubmitUrl}
-                onPointerDown={(ev) => ev.stopPropagation()}
-              >
-                <input
-                  ref={inputRef}
-                  type="text"
-                  className="hi0-browser-url-input"
-                  value={draftUrl}
-                  placeholder={t('browser.urlPlaceholder')}
-                  aria-label={t('browser.enterUrl')}
-                  onChange={(ev) => {
-                    setDraftUrl(ev.target.value);
-                    if (navigationError) onDismissNavigationError?.();
-                  }}
-                  onKeyDown={(ev) => {
+            <div className="hi0-browser-nav-group">
+              {totalCanvasCards >= 2 ? (
+                <button
+                  type="button"
+                  className="hi0-browser-overview-return"
+                  data-layout-mode="overview"
+                  title={t('browser.layout.overviewHint')}
+                  aria-label={t('browser.layout.overview')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
                     ev.stopPropagation();
-                    if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
-                      ev.preventDefault();
-                      return;
-                    }
-                    if (ev.key === 'Escape') {
-                      ev.preventDefault();
-                      setEditingUrl(false);
-                    }
+                    setManualCamera(null);
+                    setPreferredLayout('overview');
                   }}
-                  onKeyUp={(ev) => ev.stopPropagation()}
-                  onBlur={() => setEditingUrl(false)}
-                />
-              </form>
-            ) : (
+                >
+                  <LayoutGrid size={13} strokeWidth={1.95} aria-hidden="true" />
+                  <span className="hi0-browser-overview-return__label">
+                    {t('browser.layout.overview')}
+                  </span>
+                  <span className="hi0-browser-overview-return__count" aria-hidden="true">
+                    {totalCanvasCards}
+                  </span>
+                </button>
+              ) : null}
+
               <button
                 type="button"
-                className="hi0-browser-omnibar"
-                data-placeholder={String(display.kind === 'new-tab')}
-                title={display.editable || t('browser.enterUrl')}
+                className="hi0-browser-nav-btn"
+                disabled={!activeTab?.canGoBack}
+                title={t('browser.back')}
+                aria-label={t('browser.back')}
                 onPointerDown={(ev) => ev.stopPropagation()}
                 onClick={(ev) => {
                   ev.stopPropagation();
-                  onDismissNavigationError?.();
-                  setEditingUrl(true);
+                  if (activeTab) onHistory(activeTab.id, 'back');
                 }}
               >
-                <span className="hi0-browser-omnibar__lead" aria-hidden="true">
-                  <OmnibarLeadIcon kind={display.kind} />
-                </span>
-                <span className="hi0-browser-url-host">
-                  {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
-                </span>
-                {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
+                <ChevronLeft size={15} strokeWidth={1.85} />
               </button>
-            )}
+
+              <button
+                type="button"
+                className="hi0-browser-nav-btn"
+                disabled={!activeTab?.canGoForward}
+                title={t('browser.forward')}
+                aria-label={t('browser.forward')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (activeTab) onHistory(activeTab.id, 'forward');
+                }}
+              >
+                <ChevronRight size={15} strokeWidth={1.85} />
+              </button>
+
+              <button
+                type="button"
+                className="hi0-browser-nav-btn"
+                disabled={!activeTab}
+                title={isLoading ? t('browser.stopLoading') : t('common.refresh')}
+                aria-label={isLoading ? t('browser.stopLoading') : t('common.refresh')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (activeTab) onHistory(activeTab.id, isLoading ? 'stop' : 'reload');
+                }}
+              >
+                {isLoading ? (
+                  <X size={13.5} strokeWidth={2} />
+                ) : (
+                  <RotateCw size={13} strokeWidth={1.9} />
+                )}
+              </button>
+            </div>
+          )}
+
+          {!showInstallGuide && !isWaylandSpotlight ? (
+            <div className="hi0-browser-url-wrap">
+              {editingUrl ? (
+                <form
+                  className="hi0-browser-url-form"
+                  onSubmit={handleSubmitUrl}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                >
+                  <input
+                    ref={inputRef}
+                    type="text"
+                    className="hi0-browser-url-input"
+                    value={draftUrl}
+                    placeholder={t('browser.urlPlaceholder')}
+                    aria-label={t('browser.enterUrl')}
+                    onChange={(ev) => {
+                      setDraftUrl(ev.target.value);
+                      if (navigationError) onDismissNavigationError?.();
+                    }}
+                    onKeyDown={(ev) => {
+                      ev.stopPropagation();
+                      if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
+                        ev.preventDefault();
+                        return;
+                      }
+                      if (ev.key === 'Escape') {
+                        ev.preventDefault();
+                        setEditingUrl(false);
+                      }
+                    }}
+                    onKeyUp={(ev) => ev.stopPropagation()}
+                    onBlur={() => setEditingUrl(false)}
+                  />
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="hi0-browser-omnibar"
+                  data-placeholder={String(display.kind === 'new-tab')}
+                  title={display.editable || t('browser.enterUrl')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onDismissNavigationError?.();
+                    setEditingUrl(true);
+                  }}
+                >
+                  <span className="hi0-browser-omnibar__lead" aria-hidden="true">
+                    {display.kind === 'new-tab' ? (
+                      <OmnibarLeadIcon kind={display.kind} />
+                    ) : (
+                      <TabFavicon url={activeTab?.url ?? ''} loading={isLoading} size={13} />
+                    )}
+                  </span>
+                  <span className="hi0-browser-url-host">
+                    {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
+                  </span>
+                  {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div />
+          )}
+
+          <div className="hi0-browser-window-actions">
+            {!showInstallGuide && !isWaylandSpotlight ? (
+              <button
+                type="button"
+                className="hi0-browser-newtab-btn"
+                title={t('browser.newTab')}
+                aria-label={t('browser.newTab')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onNewTab();
+                }}
+              >
+                <Plus size={14} strokeWidth={2} aria-hidden="true" />
+              </button>
+            ) : null}
+
+            <div className="hi0-win-controls">
+              {!spatialStageMode ? (
+                <button
+                  type="button"
+                  className="hi0-win-ghost hi0-win-ghost--minimize"
+                  aria-label={t('stage.window.minimize')}
+                  title={t('stage.window.minimize')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onMinimize();
+                  }}
+                >
+                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                    <path d="M2.25 7h9.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                  </svg>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="hi0-win-ghost hi0-win-ghost--maximize"
+                aria-label={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
+                title={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onToggleMaximize();
+                }}
+              >
+                {maximized ? (
+                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                    <path
+                      d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
+                      stroke="currentColor"
+                      strokeWidth="1.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <rect x="2" y="4.25" width="7.25" height="7.25" rx="1.45" stroke="currentColor" strokeWidth="1.3" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                    <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
+                  </svg>
+                )}
+              </button>
+              <button
+                type="button"
+                className="hi0-win-ghost hi0-win-ghost--close"
+                aria-label={
+                  isWaylandSpotlight && focusedWaylandCard
+                    ? t('common.close')
+                    : activeTab && totalCanvasCards >= 2
+                      ? t('browser.closeTabAria', {
+                          title: activeTab.title || display.host || t('browser.newTab'),
+                        })
+                      : t('common.close')
+                }
+                title={
+                  isWaylandSpotlight && focusedWaylandCard
+                    ? t('common.close')
+                    : activeTab && totalCanvasCards >= 2
+                      ? t('browser.closeTabAria', {
+                          title: activeTab.title || display.host || t('browser.newTab'),
+                        })
+                      : t('common.close')
+                }
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (isWaylandSpotlight && focusedWaylandCard) {
+                    onCloseWaylandCard?.(focusedWaylandCard.key);
+                    if (totalCanvasCards >= 2) {
+                      setManualCamera(null);
+                      setPreferredLayout('overview');
+                    }
+                    return;
+                  }
+                  if (activeTab && totalCanvasCards >= 2) {
+                    onCloseTab(activeTab.id);
+                    setManualCamera(null);
+                    setPreferredLayout('overview');
+                    return;
+                  }
+                  onCloseAll();
+                }}
+              >
+                <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                  <path d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
           </div>
 
-          <div
-            className="hi0-browser-progress"
-            data-loading={String(isLoading)}
-            aria-hidden="true"
-          >
-            <div className="hi0-browser-progress__bar" />
-          </div>
+          {!showInstallGuide ? (
+            <div
+              className="hi0-browser-progress"
+              data-loading={String(isLoading)}
+              aria-hidden="true"
+            >
+              <div className="hi0-browser-progress__bar" />
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -1128,8 +2683,8 @@ export function Hi0BrowserWindow({
         </div>
       ) : null}
 
-      {/* Inline Omnibar Error Feedback (never silently swallow !res.ok) */}
-      {navigationError ? (
+      {/* Inline Omnibar Error Feedback (outer bar in legacy floating window mode) */}
+      {navigationError && !isSpatialContinuousStage ? (
         <div className="hi0-browser-nav-error" role="alert">
           <AlertCircle size={13.5} className="hi0-browser-nav-error__icon" aria-hidden="true" />
           <span className="hi0-browser-nav-error__text">{navigationError}</span>
@@ -1146,8 +2701,8 @@ export function Hi0BrowserWindow({
         </div>
       ) : null}
 
-      {/* Direct edge-to-edge live browser surface or Install Host Browser guide card */}
-      <div ref={viewportRef} className="hi0-browser-viewport">
+      {/* Direct edge-to-edge live browser surface or Niri scrollable horizontal strip / overview */}
+      <div className="hi0-browser-viewport" data-layout={effectiveLayout}>
         {showInstallGuide ? (
           <div className="hi0-browser-guide" role="region" aria-label={t('browser.installGuide.title')}>
             <div className="hi0-browser-guide__card">
@@ -1189,60 +2744,1131 @@ export function Hi0BrowserWindow({
               ) : null}
             </div>
           </div>
+        ) : focusedDeliverableItem && !isSpatialContinuousStage ? (
+          <div className="hi0-spatial-deliverable-focus-stage">
+            <SpatialDeliverableCard
+              deliverable={focusedDeliverableItem}
+              mode="focused"
+              liveTabUrls={liveTabUrls}
+              onToggleFocus={() => {
+                onFocus();
+                setFocusedDeliverableId(null);
+              }}
+              onDismiss={() => {
+                const dismissedId = focusedDeliverableItem.outputId;
+                const remaining = effectiveDeliverables.filter((d) => d.outputId !== dismissedId);
+                setFocusedDeliverableId(remaining.length > 0 ? (remaining[remaining.length - 1]?.outputId ?? null) : null);
+                onDismissSpatialDeliverable?.(dismissedId);
+              }}
+              onHoverSourceUrl={setLocalHoveredSourceUrl}
+              onOpenSourceUrl={(url) => {
+                const matchedId = matchBrowserTabBySourceUrl(tabs, url, {
+                  allowHostFallback: false,
+                });
+                if (matchedId) {
+                  setFocusedDeliverableId(null);
+                  onSelectTab(matchedId);
+                  setPreferredLayout('single');
+                  return;
+                }
+                if (onOpenDeliverableSourceUrl) {
+                  setFocusedDeliverableId(null);
+                  onOpenDeliverableSourceUrl(url);
+                  return;
+                }
+                onNewTab(url);
+              }}
+            />
+
+            {effectiveDeliverables.length > 1 || tabs.length > 0 ? (
+              <nav
+                className="hi0-spatial-switcher-dock"
+                aria-label={t('managed.deliverable.switcherAria')}
+              >
+                <button
+                  type="button"
+                  className="hi0-spatial-switcher-pill hi0-spatial-switcher-pill--canvas"
+                  onClick={() => {
+                    onFocus();
+                    setFocusedDeliverableId(null);
+                  }}
+                >
+                  <LayoutGrid size={12.5} strokeWidth={2} aria-hidden="true" />
+                  <span>{t('managed.deliverable.canvasShort')}</span>
+                </button>
+
+                {effectiveDeliverables.map((item) => {
+                  const isCurrent = item.outputId === focusedDeliverableItem.outputId;
+                  const isBuilding = item.synthesizing || item.streaming;
+                  const label =
+                    item.document?.title || item.title || t('managed.deliverable.cardBadge');
+                  const sec = Math.max(0, Math.floor((switcherClockMs - item.startedAt) / 1000));
+                  const mins = Math.floor(sec / 60);
+                  const rem = String(sec % 60).padStart(2, '0');
+                  return (
+                    <button
+                      key={item.outputId}
+                      type="button"
+                      className="hi0-spatial-switcher-pill"
+                      data-active={isCurrent ? 'true' : undefined}
+                      data-building={isBuilding ? 'true' : undefined}
+                      title={label}
+                      onClick={() => {
+                        onFocus();
+                        setFocusedDeliverableId(item.outputId);
+                      }}
+                    >
+                      {isBuilding ? (
+                        <span className="hi0-spatial-switcher-dot" aria-hidden="true" />
+                      ) : item.kind === 'html' ? (
+                        <Layers size={12} strokeWidth={2} aria-hidden="true" />
+                      ) : (
+                        <FileText size={12} strokeWidth={2} aria-hidden="true" />
+                      )}
+                      <span className="hi0-spatial-switcher-label">{label}</span>
+                      {isBuilding ? (
+                        <span className="hi0-spatial-switcher-time tabular-nums">
+                          {mins}:{rem}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </nav>
+            ) : null}
+          </div>
         ) : (
           <>
-            {viewportSlot}
-
-            {/* Minimalist New Tab Start Surface: ONLY the large centered search/URL box */}
-            {showNewTabOverlay ? (
+            <div
+              ref={stageTrackRef}
+              className="hi0-browser-stage-track"
+              data-layout={effectiveLayout}
+              data-spatial-stage={isSpatialContinuousStage ? 'true' : undefined}
+              data-panning={isCanvasPanning ? 'true' : undefined}
+              onPointerDown={handleCanvasPointerDown}
+            >
               <div
-                className="hi0-browser-newtab"
-                onPointerDown={() => onFocus()}
-              >
-                <form
-                  className="hi0-browser-newtab__form"
-                  onSubmit={handleSubmitNewTabSearch}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                >
-                  <label htmlFor={newTabInputId} className="hi0-sr-only">
-                    {t('browser.urlPlaceholder')}
-                  </label>
-                  <span className="hi0-browser-newtab__icon" aria-hidden="true">
-                    <Search size={17} strokeWidth={1.9} />
-                  </span>
-                  <input
-                    id={newTabInputId}
-                    ref={newTabInputRef}
-                    type="text"
-                    className="hi0-browser-newtab__input"
-                    value={newTabQuery}
-                    placeholder={t('browser.urlPlaceholder')}
-                    autoComplete="off"
-                    spellCheck={false}
-                    onChange={(ev) => {
-                      setNewTabQuery(ev.target.value);
-                      if (navigationError) onDismissNavigationError?.();
-                    }}
-                    onKeyDown={(ev) => {
-                      ev.stopPropagation();
-                      if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
-                        ev.preventDefault();
+                ref={canvasWorldRef}
+                className="hi0-browser-canvas-world"
+                data-layout={effectiveLayout}
+                data-spatial-stage={isSpatialContinuousStage ? 'true' : undefined}
+                data-panning={isCanvasPanning ? 'true' : undefined}
+                style={
+                  !isSpatialContinuousStage && effectiveLayout === 'overview'
+                    ? {
+                        width: `${spatialLayout.worldWidth}px`,
+                        height: `${spatialLayout.worldHeight}px`,
+                        transform: `translate3d(${activeCamera.translateX}px, ${activeCamera.translateY}px, 0) scale(${activeCamera.scale})`,
                       }
-                    }}
-                    onKeyUp={(ev) => ev.stopPropagation()}
-                  />
-                  <button
-                    type="submit"
-                    className="hi0-browser-newtab__submit"
-                    data-ready={String(newTabQuery.trim().length > 0)}
-                    aria-label={t('browser.go')}
-                    title={t('browser.go')}
-                  >
-                    <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
-                  </button>
-                </form>
+                    : undefined
+                }
+              >
+                {isSpatialContinuousStage || effectiveLayout === 'overview'
+                  ? tabs.map((tab, idx) => {
+                      const card = spatialLayout.cards.find((item) => item.tabId === tab.id);
+                      if (!card) return null;
+                      const isActive = tab.id === activeTab?.id;
+                      const isFocusedOnStrip =
+                        isNiriStripMode && !isWaylandSpotlight && !focusedDeliverable && isActive;
+                      const isStripNeighbor = isNiriStripMode && !isFocusedOnStrip;
+                      const isHighlighted = tab.id === highlightedTabId;
+                      const isAiActive = aiActiveTabIds.has(tab.id);
+                      const isReceded = card.spotlightRole === 'reference';
+                      const isRecededHovered = isReceded && hoveredRecededTabId === tab.id;
+                      const cardScale = card.cardScale ?? 1;
+                      const maskedSerpQuery =
+                        effectiveLayout === 'overview' ? extractAutomatedSerpQuery(tab.url) : null;
+                      const isMaskedSerp = Boolean(maskedSerpQuery);
+                      const tabDisplay = splitDisplayUrl(tab.url);
+                      const tabIsNew = tabDisplay.kind === 'new-tab';
+                      const hostLabel = maskedSerpQuery
+                        ? maskedSerpQuery
+                        : tabIsNew
+                          ? t('browser.newTab')
+                          : tabDisplay.host;
+                      const tabLabel = maskedSerpQuery
+                        ? maskedSerpQuery
+                        : tabIsNew
+                          ? t('browser.newTab')
+                          : tab.title || tabDisplay.host || t('browser.newTab');
+                      const headerScale = isNiriStripMode
+                        ? 1
+                        : Math.max(0.24, spatialLayout.headerCounterScale * cardScale);
+                      const rigidHeaderInnerBoost =
+                        isSpatialContinuousStage && effectiveLayout === 'overview'
+                          ? Math.min(
+                              card.headerHeight / 28,
+                              Math.max(1, 1 / Math.max(0.24, activeCamera.scale * cardScale)),
+                            )
+                          : 1;
+                      return (
+                        <article
+                          key={tab.id}
+                          className="hi0-browser-spatial-card"
+                          data-spatial-card-id={tab.id}
+                          data-active={String(isFocusedOnStrip || (effectiveLayout === 'overview' && isActive))}
+                          data-strip-focused={isFocusedOnStrip ? 'true' : undefined}
+                          data-strip-neighbor={isStripNeighbor ? 'true' : undefined}
+                          data-single-enter={
+                            isNiriStripMode && totalCanvasCards === 1 ? 'true' : undefined
+                          }
+                          data-ai-active={isAiActive ? 'true' : undefined}
+                          data-spotlight-receded={isReceded ? 'true' : undefined}
+                          data-spotlight-hovered={isRecededHovered ? 'true' : undefined}
+                          data-source-highlighted={isHighlighted ? 'true' : undefined}
+                          data-tab-id={tab.id}
+                          data-col-index={idx}
+                          style={
+                            isSpatialContinuousStage
+                              ? {
+                                  left: '0px',
+                                  top: '0px',
+                                  width: `${card.width}px`,
+                                  height: `${card.height}px`,
+                                  transformOrigin: '0 0',
+                                  transform: formatCardScreenTransform(card, activeCamera),
+                                }
+                              : {
+                                  left: `${card.x}px`,
+                                  top: `${card.y}px`,
+                                  width: `${card.width}px`,
+                                  height: `${card.height}px`,
+                                  ...(cardScale !== 1
+                                    ? {
+                                        transform: `scale(${cardScale})`,
+                                        transformOrigin: '0 0',
+                                      }
+                                    : {}),
+                                }
+                          }
+                          onPointerEnter={isReceded ? () => setHoveredRecededTabId(tab.id) : undefined}
+                          onPointerLeave={
+                            isReceded
+                              ? () => setHoveredRecededTabId((prev) => (prev === tab.id ? null : prev))
+                              : undefined
+                          }
+                        >
+                          {isFocusedOnStrip ? (
+                            <div
+                              className="hi0-browser-navbar hi0-browser-navbar--card"
+                              onDoubleClick={(ev) => {
+                                if ((ev.target as HTMLElement).closest('button, input, form')) {
+                                  return;
+                                }
+                                onToggleMaximize();
+                              }}
+                            >
+                              <div className="hi0-browser-nav-group">
+                                <button
+                                  type="button"
+                                  className="hi0-browser-nav-btn"
+                                  disabled={!tab.canGoBack}
+                                  title={t('browser.back')}
+                                  aria-label={t('browser.back')}
+                                  onPointerDown={(ev) => ev.stopPropagation()}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    onHistory(tab.id, 'back');
+                                  }}
+                                >
+                                  <ChevronLeft size={15} strokeWidth={1.85} />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  className="hi0-browser-nav-btn"
+                                  disabled={!tab.canGoForward}
+                                  title={t('browser.forward')}
+                                  aria-label={t('browser.forward')}
+                                  onPointerDown={(ev) => ev.stopPropagation()}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    onHistory(tab.id, 'forward');
+                                  }}
+                                >
+                                  <ChevronRight size={15} strokeWidth={1.85} />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  className="hi0-browser-nav-btn"
+                                  disabled={!activeTab}
+                                  title={isLoading ? t('browser.stopLoading') : t('common.refresh')}
+                                  aria-label={
+                                    isLoading ? t('browser.stopLoading') : t('common.refresh')
+                                  }
+                                  onPointerDown={(ev) => ev.stopPropagation()}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    onHistory(tab.id, isLoading ? 'stop' : 'reload');
+                                  }}
+                                >
+                                  {isLoading ? (
+                                    <X size={13.5} strokeWidth={2} />
+                                  ) : (
+                                    <RotateCw size={13} strokeWidth={1.9} />
+                                  )}
+                                </button>
+                              </div>
+
+                              <div className="hi0-browser-url-wrap">
+                                {editingUrl ? (
+                                  <form
+                                    className="hi0-browser-url-form"
+                                    onSubmit={handleSubmitUrl}
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                  >
+                                    <input
+                                      ref={inputRef}
+                                      type="text"
+                                      className="hi0-browser-url-input"
+                                      value={draftUrl}
+                                      placeholder={t('browser.urlPlaceholder')}
+                                      aria-label={t('browser.enterUrl')}
+                                      onChange={(ev) => {
+                                        setDraftUrl(ev.target.value);
+                                        if (navigationError) onDismissNavigationError?.();
+                                      }}
+                                      onKeyDown={(ev) => {
+                                        ev.stopPropagation();
+                                        if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
+                                          ev.preventDefault();
+                                          return;
+                                        }
+                                        if (ev.key === 'Escape') {
+                                          ev.preventDefault();
+                                          setEditingUrl(false);
+                                        }
+                                      }}
+                                      onKeyUp={(ev) => ev.stopPropagation()}
+                                      onBlur={() => setEditingUrl(false)}
+                                    />
+                                  </form>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="hi0-browser-omnibar"
+                                    data-placeholder={String(display.kind === 'new-tab')}
+                                    title={display.editable || t('browser.enterUrl')}
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      onDismissNavigationError?.();
+                                      setEditingUrl(true);
+                                    }}
+                                  >
+                                    <span className="hi0-browser-omnibar__lead" aria-hidden="true">
+                                      {display.kind === 'new-tab' ? (
+                                        <OmnibarLeadIcon kind={display.kind} />
+                                      ) : (
+                                        <TabFavicon
+                                          url={tab.url ?? ''}
+                                          loading={isLoading}
+                                          size={13}
+                                        />
+                                      )}
+                                    </span>
+                                    <span className="hi0-browser-url-host">
+                                      {display.kind === 'new-tab'
+                                        ? t('browser.urlPlaceholder')
+                                        : display.host}
+                                    </span>
+                                    {display.path ? (
+                                      <span className="hi0-browser-url-path">{display.path}</span>
+                                    ) : null}
+                                  </button>
+                                )}
+                              </div>
+
+                              <div className="hi0-browser-window-actions">
+                                <button
+                                  type="button"
+                                  className="hi0-browser-newtab-btn"
+                                  title={t('browser.newTab')}
+                                  aria-label={t('browser.newTab')}
+                                  onPointerDown={(ev) => ev.stopPropagation()}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    onNewTab();
+                                  }}
+                                >
+                                  <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                                </button>
+
+                                <div className="hi0-win-controls">
+                                  <button
+                                    type="button"
+                                    className="hi0-win-ghost hi0-win-ghost--maximize"
+                                    aria-label={
+                                      maximized
+                                        ? t('stage.window.restore')
+                                        : t('stage.window.maximize')
+                                    }
+                                    title={
+                                      maximized
+                                        ? t('stage.window.restore')
+                                        : t('stage.window.maximize')
+                                    }
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      onToggleMaximize();
+                                    }}
+                                  >
+                                    {maximized ? (
+                                      <svg
+                                        viewBox="0 0 14 14"
+                                        width="12"
+                                        height="12"
+                                        fill="none"
+                                        aria-hidden="true"
+                                      >
+                                        <path
+                                          d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
+                                          stroke="currentColor"
+                                          strokeWidth="1.3"
+                                          strokeLinecap="round"
+                                          strokeLinejoin="round"
+                                        />
+                                        <rect
+                                          x="2"
+                                          y="4.25"
+                                          width="7.25"
+                                          height="7.25"
+                                          rx="1.45"
+                                          stroke="currentColor"
+                                          strokeWidth="1.3"
+                                        />
+                                      </svg>
+                                    ) : (
+                                      <svg
+                                        viewBox="0 0 14 14"
+                                        width="12"
+                                        height="12"
+                                        fill="none"
+                                        aria-hidden="true"
+                                      >
+                                        <rect
+                                          x="2.25"
+                                          y="2.25"
+                                          width="9.5"
+                                          height="9.5"
+                                          rx="1.75"
+                                          stroke="currentColor"
+                                          strokeWidth="1.35"
+                                        />
+                                      </svg>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="hi0-win-ghost hi0-win-ghost--close"
+                                    aria-label={
+                                      totalCanvasCards >= 2
+                                        ? t('browser.closeTabAria', { title: tabLabel })
+                                        : t('common.close')
+                                    }
+                                    title={
+                                      totalCanvasCards >= 2
+                                        ? t('browser.closeTabAria', { title: tabLabel })
+                                        : t('common.close')
+                                    }
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      const nextNeighborId = resolveAdjacentRemainingCardId(tab.id);
+                                      if (tabs.length >= 2) {
+                                        onCloseTab(tab.id);
+                                      } else {
+                                        onCloseAll();
+                                      }
+                                      if (nextNeighborId) {
+                                        focusStripCardById(nextNeighborId);
+                                      }
+                                    }}
+                                  >
+                                    <svg
+                                      viewBox="0 0 14 14"
+                                      width="12"
+                                      height="12"
+                                      fill="none"
+                                      aria-hidden="true"
+                                    >
+                                      <path
+                                        d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5"
+                                        stroke="currentColor"
+                                        strokeWidth="1.35"
+                                        strokeLinecap="round"
+                                      />
+                                    </svg>
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div
+                                className="hi0-browser-progress"
+                                data-loading={String(isLoading)}
+                                aria-hidden="true"
+                              >
+                                <div className="hi0-browser-progress__bar" />
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              className="hi0-browser-spatial-card__head-slot"
+                              style={{ height: `${card.headerHeight}px` }}
+                            >
+                              <header
+                                className="hi0-browser-spatial-card__head"
+                                style={
+                                  isSpatialContinuousStage
+                                    ? {
+                                        width: `${(card.width / rigidHeaderInnerBoost).toFixed(2)}px`,
+                                        height: `${(card.headerHeight / rigidHeaderInnerBoost).toFixed(2)}px`,
+                                        transform: `scale(${rigidHeaderInnerBoost.toFixed(4)})`,
+                                      }
+                                    : {
+                                        width: `${Math.round(card.width * headerScale)}px`,
+                                        height: `${SPATIAL_WINDOW_BASE_HEADER_HEIGHT}px`,
+                                        transform: `scale(${(1 / headerScale).toFixed(4)})`,
+                                      }
+                                }
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  focusStripCardById(tab.id);
+                                }}
+                              >
+                                {!isNiriStripMode ? (
+                                  <span className="hi0-browser-niri-col__index" aria-hidden="true">
+                                    {card.index + 1}
+                                  </span>
+                                ) : null}
+                                {isMaskedSerp ? (
+                                  <span className="hi0-browser-tab-icon" aria-hidden="true">
+                                    {tab.loading ? (
+                                      <span className="hi0-browser-tab-spinner" />
+                                    ) : (
+                                      <Search size={13} strokeWidth={1.9} />
+                                    )}
+                                  </span>
+                                ) : (
+                                  <TabFavicon
+                                    url={tab.url}
+                                    loading={Boolean(tab.loading)}
+                                    size={13}
+                                  />
+                                )}
+                                <span className="hi0-browser-niri-col__host">{hostLabel}</span>
+                                {!isMaskedSerp &&
+                                !tabIsNew &&
+                                tab.title &&
+                                tab.title !== hostLabel ? (
+                                  <span className="hi0-browser-niri-col__title">{tab.title}</span>
+                                ) : null}
+                                <span className="hi0-browser-niri-col__spacer" />
+                                {!isNiriStripMode ? (
+                                  <span
+                                    className="hi0-browser-spatial-card__zoom"
+                                    aria-hidden="true"
+                                  >
+                                    <Maximize2 size={11.5} strokeWidth={1.9} />
+                                  </span>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  className="hi0-browser-niri-col__close"
+                                  aria-label={t('browser.closeTabAria', { title: tabLabel })}
+                                  title={t('common.close')}
+                                  onPointerDown={(ev) => ev.stopPropagation()}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    onCloseTab(tab.id);
+                                  }}
+                                >
+                                  <X size={12} strokeWidth={2} />
+                                </button>
+                              </header>
+                            </div>
+                          )}
+
+                          <div
+                            className="hi0-browser-spatial-card__body"
+                            style={{
+                              width: `${card.bodyWidth}px`,
+                              height: `${card.bodyHeight}px`,
+                            }}
+                          >
+                            {!isActive || isMaskedSerp ? (
+                              <button
+                                type="button"
+                                className="hi0-browser-niri-col__activate"
+                                aria-label={t('browser.layout.activateHint', { title: tabLabel })}
+                                title={t('browser.layout.activateHint', { title: tabLabel })}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  focusStripCardById(tab.id);
+                                }}
+                              >
+                                <NiriColumnPreview
+                                  tab={tab}
+                                  tabLabel={tabLabel}
+                                  hostLabel={hostLabel}
+                                  isNewTabUrl={tabIsNew}
+                                  maskedSerpQuery={maskedSerpQuery}
+                                />
+                              </button>
+                            ) : null}
+                          </div>
+                        </article>
+                      );
+                    })
+                  : null}
+
+                {isSpatialContinuousStage || effectiveLayout === 'overview'
+                  ? waylandCards.map((w) => {
+                      const card = spatialLayout.cards.find((item) => item.tabId === w.cardId);
+                      if (!card) return null;
+                      const isFocusedOnStrip =
+                        isNiriStripMode && isWaylandSpotlight && focusedWaylandCard?.key === w.key;
+                      const isStripNeighbor = isNiriStripMode && !isFocusedOnStrip;
+                      const cardScale = card.cardScale ?? 1;
+                      const headerScale = isNiriStripMode
+                        ? 1
+                        : Math.max(0.24, spatialLayout.headerCounterScale * cardScale);
+                      const rigidHeaderInnerBoost =
+                        isSpatialContinuousStage && effectiveLayout === 'overview'
+                          ? Math.min(
+                              card.headerHeight / 28,
+                              Math.max(1, 1 / Math.max(0.24, activeCamera.scale * cardScale)),
+                            )
+                          : 1;
+                      return (
+                        <article
+                          key={w.cardId}
+                          className="hi0-browser-spatial-card hi0-wayland-spatial-card"
+                          data-spatial-card-id={w.cardId}
+                          data-active={String(isFocusedOnStrip)}
+                          data-strip-focused={isFocusedOnStrip ? 'true' : undefined}
+                          data-strip-neighbor={isStripNeighbor ? 'true' : undefined}
+                          data-single-enter={
+                            isNiriStripMode && totalCanvasCards === 1 ? 'true' : undefined
+                          }
+                          data-wayland-key={w.key}
+                          style={
+                            isSpatialContinuousStage
+                              ? {
+                                  left: '0px',
+                                  top: '0px',
+                                  width: `${card.width}px`,
+                                  height: `${card.height}px`,
+                                  transformOrigin: '0 0',
+                                  transform: formatCardScreenTransform(card, activeCamera),
+                                }
+                              : {
+                                  left: `${card.x}px`,
+                                  top: `${card.y}px`,
+                                  width: `${card.width}px`,
+                                  height: `${card.height}px`,
+                                  ...(cardScale !== 1
+                                    ? {
+                                        transform: `scale(${cardScale})`,
+                                        transformOrigin: '0 0',
+                                      }
+                                    : {}),
+                                }
+                          }
+                        >
+                          {isFocusedOnStrip ? (
+                            <div
+                              className="hi0-browser-navbar hi0-browser-navbar--card"
+                              onDoubleClick={(ev) => {
+                                if ((ev.target as HTMLElement).closest('button, input, form')) {
+                                  return;
+                                }
+                                onToggleMaximize();
+                              }}
+                            >
+                              <div className="hi0-browser-nav-group">
+                                <span className="hi0-browser-brand" aria-hidden="true">
+                                  <AppIcon
+                                    app={
+                                      w.app ?? {
+                                        id: w.appId,
+                                        title: w.title,
+                                        kind: 'desktop',
+                                        installed: true,
+                                      }
+                                    }
+                                    size={16}
+                                  />
+                                </span>
+                                <span className="hi0-browser-guide-bar-title">{w.title}</span>
+                              </div>
+
+                              <div />
+
+                              <div className="hi0-browser-window-actions">
+                                <div className="hi0-win-controls">
+                                  <button
+                                    type="button"
+                                    className="hi0-win-ghost hi0-win-ghost--maximize"
+                                    aria-label={
+                                      maximized
+                                        ? t('stage.window.restore')
+                                        : t('stage.window.maximize')
+                                    }
+                                    title={
+                                      maximized
+                                        ? t('stage.window.restore')
+                                        : t('stage.window.maximize')
+                                    }
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      onToggleMaximize();
+                                    }}
+                                  >
+                                    {maximized ? (
+                                      <svg
+                                        viewBox="0 0 14 14"
+                                        width="12"
+                                        height="12"
+                                        fill="none"
+                                        aria-hidden="true"
+                                      >
+                                        <path
+                                          d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
+                                          stroke="currentColor"
+                                          strokeWidth="1.3"
+                                          strokeLinecap="round"
+                                          strokeLinejoin="round"
+                                        />
+                                        <rect
+                                          x="2"
+                                          y="4.25"
+                                          width="7.25"
+                                          height="7.25"
+                                          rx="1.45"
+                                          stroke="currentColor"
+                                          strokeWidth="1.3"
+                                        />
+                                      </svg>
+                                    ) : (
+                                      <svg
+                                        viewBox="0 0 14 14"
+                                        width="12"
+                                        height="12"
+                                        fill="none"
+                                        aria-hidden="true"
+                                      >
+                                        <rect
+                                          x="2.25"
+                                          y="2.25"
+                                          width="9.5"
+                                          height="9.5"
+                                          rx="1.75"
+                                          stroke="currentColor"
+                                          strokeWidth="1.35"
+                                        />
+                                      </svg>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="hi0-win-ghost hi0-win-ghost--close"
+                                    aria-label={t('common.close')}
+                                    title={t('common.close')}
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      const nextNeighborId = resolveAdjacentRemainingCardId(
+                                        w.cardId,
+                                      );
+                                      onCloseWaylandCard?.(w.key);
+                                      if (nextNeighborId) {
+                                        focusStripCardById(nextNeighborId);
+                                      }
+                                    }}
+                                  >
+                                    <svg
+                                      viewBox="0 0 14 14"
+                                      width="12"
+                                      height="12"
+                                      fill="none"
+                                      aria-hidden="true"
+                                    >
+                                      <path
+                                        d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5"
+                                        stroke="currentColor"
+                                        strokeWidth="1.35"
+                                        strokeLinecap="round"
+                                      />
+                                    </svg>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              className="hi0-browser-spatial-card__head-slot"
+                              style={{ height: `${card.headerHeight}px` }}
+                            >
+                              <header
+                                className="hi0-browser-spatial-card__head"
+                                style={
+                                  isSpatialContinuousStage
+                                    ? {
+                                        width: `${(card.width / rigidHeaderInnerBoost).toFixed(2)}px`,
+                                        height: `${(card.headerHeight / rigidHeaderInnerBoost).toFixed(2)}px`,
+                                        transform: `scale(${rigidHeaderInnerBoost.toFixed(4)})`,
+                                      }
+                                    : {
+                                        width: `${Math.round(card.width * headerScale)}px`,
+                                        height: `${SPATIAL_WINDOW_BASE_HEADER_HEIGHT}px`,
+                                        transform: `scale(${(1 / headerScale).toFixed(4)})`,
+                                      }
+                                }
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  focusStripCardById(w.cardId);
+                                }}
+                              >
+                                {!isNiriStripMode ? (
+                                  <span className="hi0-browser-niri-col__index" aria-hidden="true">
+                                    {card.index + 1}
+                                  </span>
+                                ) : null}
+                                <span className="hi0-browser-tab-icon" aria-hidden="true">
+                                  <AppIcon
+                                    app={
+                                      w.app ?? {
+                                        id: w.appId,
+                                        title: w.title,
+                                        kind: 'desktop',
+                                        installed: true,
+                                      }
+                                    }
+                                    size={13}
+                                  />
+                                </span>
+                                <span className="hi0-browser-niri-col__host">{w.title}</span>
+                                <span className="hi0-browser-niri-col__spacer" />
+                                {!isNiriStripMode ? (
+                                  <span
+                                    className="hi0-browser-spatial-card__zoom"
+                                    aria-hidden="true"
+                                  >
+                                    <Maximize2 size={11.5} strokeWidth={1.9} />
+                                  </span>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  className="hi0-browser-niri-col__close"
+                                  aria-label={t('common.close')}
+                                  title={t('common.close')}
+                                  onPointerDown={(ev) => ev.stopPropagation()}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    onCloseWaylandCard?.(w.key);
+                                  }}
+                                >
+                                  <X size={12} strokeWidth={2} />
+                                </button>
+                              </header>
+                            </div>
+                          )}
+
+                          <div
+                            className="hi0-browser-spatial-card__body"
+                            style={{
+                              width: `${card.bodyWidth}px`,
+                              height: `${card.bodyHeight}px`,
+                            }}
+                          >
+                            {!isFocusedOnStrip ? (
+                              <button
+                                type="button"
+                                className="hi0-wayland-spatial-card__activate"
+                                aria-label={t('browser.layout.activateHint', { title: w.title })}
+                                title={t('browser.layout.activateHint', { title: w.title })}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  focusStripCardById(w.cardId);
+                                }}
+                              />
+                            ) : null}
+                          </div>
+                        </article>
+                      );
+                    })
+                  : null}
+
+                {isSpatialContinuousStage && spatialTaskWindow && taskWindowPlacement ? (
+                  <Suspense fallback={null}>
+                    <LazySpatialTaskWindowCard
+                      task={spatialTaskWindow}
+                      placement={taskWindowPlacement}
+                      screenTransform={formatCardScreenTransform(taskWindowPlacement, activeCamera)}
+                      stripFocused={
+                        isNiriStripMode && focusedStripCardId === SPATIAL_TASK_WINDOW_CARD_ID
+                      }
+                      stripExpandedWide={maximized}
+                      onFocusCard={() => focusStripCardById(SPATIAL_TASK_WINDOW_CARD_ID)}
+                      onToggleWide={onToggleMaximize}
+                    />
+                  </Suspense>
+                ) : null}
+
+                {isSpatialContinuousStage || effectiveLayout === 'overview'
+                  ? effectiveDeliverables.map((item) => {
+                      const cardPlacement = deliverableCardsByOutputId.get(item.outputId);
+                      if (!cardPlacement) return null;
+                      const cardId = makeSpatialDeliverableCardId(item.outputId);
+                      const isStripFocusedCard =
+                        isNiriStripMode && focusedStripCardId === cardId;
+                      return (
+                        <SpatialDeliverableCard
+                          key={item.outputId}
+                          deliverable={item}
+                          mode="tile"
+                          stripWindowed={isSpatialContinuousStage}
+                          stripFocused={isStripFocusedCard}
+                          stripExpandedWide={maximized}
+                          onToggleWide={isSpatialContinuousStage ? onToggleMaximize : undefined}
+                          placement={cardPlacement}
+                          screenTransform={
+                            isSpatialContinuousStage
+                              ? formatCardScreenTransform(cardPlacement, activeCamera)
+                              : null
+                          }
+                          headerCounterScale={
+                            isNiriStripMode ? 1 : spatialLayout.headerCounterScale
+                          }
+                          liveTabUrls={liveTabUrls}
+                          onToggleFocus={() => {
+                            if (isSpatialContinuousStage) {
+                              focusStripCardById(cardId);
+                            } else {
+                              onFocus();
+                              setFocusedDeliverableId(item.outputId);
+                            }
+                          }}
+                          onDismiss={() => {
+                            const nextId = isSpatialContinuousStage
+                              ? resolveAdjacentRemainingCardId(cardId)
+                              : null;
+                            onDismissSpatialDeliverable?.(item.outputId);
+                            if (nextId) {
+                              focusStripCardById(nextId);
+                            }
+                          }}
+                          onHoverSourceUrl={setLocalHoveredSourceUrl}
+                          onOpenSourceUrl={(url) => {
+                            const matchedId = matchBrowserTabBySourceUrl(tabs, url, {
+                              allowHostFallback: false,
+                            });
+                            if (matchedId) {
+                              setFocusedDeliverableId(null);
+                              setFocusedTaskWindow(false);
+                              onSelectTab(matchedId);
+                              setPreferredLayout('single');
+                              return;
+                            }
+                            if (onOpenDeliverableSourceUrl) {
+                              onOpenDeliverableSourceUrl(url);
+                              return;
+                            }
+                            onNewTab(url);
+                          }}
+                        />
+                      );
+                    })
+                  : null}
+
+                <div
+                  ref={viewportRef}
+                  className="hi0-browser-live-slot"
+                  data-layout={effectiveLayout}
+                  data-spatial-stage={isSpatialContinuousStage ? 'true' : undefined}
+                  data-strip-interactive={
+                    isNiriStripMode &&
+                    !isWaylandSpotlight &&
+                    !focusedDeliverable &&
+                    !(focusedTaskWindow && hasTaskWindow) &&
+                    Boolean(activeTab)
+                      ? 'true'
+                      : undefined
+                  }
+                  data-spotlight-receded={
+                    effectiveLayout === 'overview' && activeSpatialCard?.spotlightRole === 'reference'
+                      ? 'true'
+                      : undefined
+                  }
+                  data-spotlight-hovered={
+                    effectiveLayout === 'overview' &&
+                    activeSpatialCard?.spotlightRole === 'reference' &&
+                    activeTab &&
+                    (hoveredRecededTabId === activeTab.id ||
+                      highlightedTabId === activeTab.id ||
+                      aiActiveTabIds.has(activeTab.id))
+                      ? 'true'
+                      : undefined
+                  }
+                  data-ready={String(
+                    isSpatialContinuousStage
+                      ? activeSpatialCard !== null &&
+                          !(effectiveLayout === 'overview' && isActiveTabMaskedSerp)
+                      : (!isWaylandSpotlight && effectiveLayout === 'single' && Boolean(activeTab)) ||
+                          (effectiveLayout === 'overview' &&
+                            activeSpatialCard !== null &&
+                            !isActiveTabMaskedSerp),
+                  )}
+                  style={
+                    isSpatialContinuousStage
+                      ? activeSpatialCard &&
+                        !(effectiveLayout === 'overview' && isActiveTabMaskedSerp)
+                        ? {
+                            left: '0px',
+                            top: '0px',
+                            width: `${activeSpatialCard.bodyWidth}px`,
+                            height: `${activeSpatialCard.bodyHeight}px`,
+                            transformOrigin: '0 0',
+                            transform: formatBodyScreenTransform(activeSpatialCard, activeCamera),
+                          }
+                        : { display: 'none' }
+                      : isWaylandSpotlight
+                        ? { display: 'none' }
+                        : effectiveLayout === 'overview' && activeSpatialCard && !isActiveTabMaskedSerp
+                          ? {
+                              left: `${activeSpatialCard.x}px`,
+                              top: `${activeSpatialCard.bodyY}px`,
+                              width: `${activeSpatialCard.bodyWidth}px`,
+                              height: `${activeSpatialCard.bodyHeight}px`,
+                              ...(activeSpatialCard.cardScale && activeSpatialCard.cardScale !== 1
+                                ? {
+                                    transform: `scale(${activeSpatialCard.cardScale})`,
+                                    transformOrigin: '0 0',
+                                  }
+                                : {}),
+                            }
+                          : undefined
+                  }
+                  onPointerEnter={
+                    effectiveLayout === 'overview' &&
+                    activeSpatialCard?.spotlightRole === 'reference' &&
+                    activeTab
+                      ? () => setHoveredRecededTabId(activeTab.id)
+                      : undefined
+                  }
+                  onPointerLeave={
+                    effectiveLayout === 'overview' &&
+                    activeSpatialCard?.spotlightRole === 'reference' &&
+                    activeTab
+                      ? () =>
+                          setHoveredRecededTabId((prev) => (prev === activeTab.id ? null : prev))
+                      : undefined
+                  }
+                >
+                  {isSpatialContinuousStage &&
+                  isNiriStripMode &&
+                  !isWaylandSpotlight &&
+                  navigationError ? (
+                    <div className="hi0-browser-nav-error hi0-browser-nav-error--card" role="alert">
+                      <AlertCircle
+                        size={13.5}
+                        className="hi0-browser-nav-error__icon"
+                        aria-hidden="true"
+                      />
+                      <span className="hi0-browser-nav-error__text">{navigationError}</span>
+                      {onDismissNavigationError ? (
+                        <button
+                          type="button"
+                          className="hi0-browser-nav-error__close"
+                          aria-label={t('common.close')}
+                          onClick={onDismissNavigationError}
+                        >
+                          <X size={12} aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {viewportSlot}
+
+                  {(effectiveLayout === 'overview' || (isNiriStripMode && isWaylandSpotlight)) &&
+                  activeTab &&
+                  !isActiveTabMaskedSerp ? (
+                    <button
+                      type="button"
+                      className="hi0-browser-spatial-live-zoom"
+                      aria-label={t('browser.layout.activateHint', {
+                        title: activeTab.title || display.host || t('browser.newTab'),
+                      })}
+                      title={t('browser.layout.activateHint', {
+                        title: activeTab.title || display.host || t('browser.newTab'),
+                      })}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        focusStripCardById(activeTab.id);
+                      }}
+                    />
+                  ) : null}
+
+                  {/* Minimalist New Tab Start Surface: ONLY the large centered search/URL box */}
+                  {showNewTabOverlay ? (
+                    <div
+                      className="hi0-browser-newtab"
+                      onPointerDown={() => onFocus()}
+                    >
+                    <form
+                      className="hi0-browser-newtab__form"
+                      onSubmit={handleSubmitNewTabSearch}
+                      onPointerDown={(ev) => ev.stopPropagation()}
+                    >
+                      <label htmlFor={newTabInputId} className="hi0-sr-only">
+                        {t('browser.urlPlaceholder')}
+                      </label>
+                      <span className="hi0-browser-newtab__icon" aria-hidden="true">
+                        <Search size={17} strokeWidth={1.9} />
+                      </span>
+                      <input
+                        id={newTabInputId}
+                        ref={newTabInputRef}
+                        type="text"
+                        className="hi0-browser-newtab__input"
+                        value={newTabQuery}
+                        placeholder={t('browser.urlPlaceholder')}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(ev) => {
+                          setNewTabQuery(ev.target.value);
+                          if (navigationError) onDismissNavigationError?.();
+                        }}
+                        onKeyDown={(ev) => {
+                          ev.stopPropagation();
+                          if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
+                            ev.preventDefault();
+                          }
+                        }}
+                        onKeyUp={(ev) => ev.stopPropagation()}
+                      />
+                      <button
+                        type="submit"
+                        className="hi0-browser-newtab__submit"
+                        data-ready={String(newTabQuery.trim().length > 0)}
+                        aria-label={t('browser.go')}
+                        title={t('browser.go')}
+                      >
+                        <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
+                      </button>
+                    </form>
+                  </div>
+                ) : null}
+
+                {viewportOverlay}
               </div>
-            ) : null}
+              </div>
+            </div>
 
             {/* Ephemeral Download Complete Pill */}
             {visibleDownload ? (
@@ -1271,13 +3897,11 @@ export function Hi0BrowserWindow({
                 </button>
               </div>
             ) : null}
-
-            {viewportOverlay}
           </>
         )}
       </div>
 
-      {!maximized && (
+      {!maximized && !isFullscreenOverview && !spatialStageMode && (
         <>
           <div className="hi0-browser-resize hi0-browser-resize--e" onPointerDown={startResize('e')} />
           <div className="hi0-browser-resize hi0-browser-resize--w" onPointerDown={startResize('w')} />

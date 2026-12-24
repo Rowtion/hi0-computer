@@ -3,10 +3,16 @@ import {
   Activity,
   ArrowUpRight,
   Globe,
+  KeyRound,
   Layers,
+  MessageSquare,
   PlugZap,
+  Send,
   Terminal,
 } from 'lucide-react';
+import { Button, Textarea } from '../ui';
+import { StageModelPopover } from '../managed-agent/StageModelPopover';
+import type { ManagedSessionSummary } from '../managed-agent/types';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
@@ -34,6 +40,13 @@ export interface SpaceIdleHomeProps {
   onOpenMcpSettings: () => void;
   onOpenOutputItem: (relPath: string, siblings: LiveWorkspaceOutput[]) => void;
   onOpenServiceUrl: (url: string) => void;
+  managedConfigured?: boolean;
+  managedModelLabel?: string;
+  managedLatestSession?: ManagedSessionSummary | null;
+  managedSending?: boolean;
+  onSubmitManagedPrompt?: (text: string) => void | Promise<unknown>;
+  onOpenAgentSettings?: () => void;
+  onReopenManagedSession?: (sessionId: string) => void;
 }
 
 export function SpaceIdleHome({
@@ -49,9 +62,17 @@ export function SpaceIdleHome({
   onOpenMcpSettings,
   onOpenOutputItem,
   onOpenServiceUrl,
+  managedConfigured = false,
+  managedModelLabel = '',
+  managedLatestSession = null,
+  managedSending = false,
+  onSubmitManagedPrompt,
+  onOpenAgentSettings,
+  onReopenManagedSession,
 }: SpaceIdleHomeProps) {
   const { t } = useI18n();
   const [devPorts, setDevPorts] = useState<DevPortSummary[]>([]);
+  const [commandDraft, setCommandDraft] = useState('');
 
   useEffect(() => {
     if (!visible) return;
@@ -103,6 +124,17 @@ export function SpaceIdleHome({
 
   const fileOutputs = recentOutputs.filter((item) => !item.isDirectory).slice(0, 4);
 
+  const handleComposerSubmit = () => {
+    const clean = commandDraft.trim();
+    if (!managedConfigured) {
+      onOpenAgentSettings?.();
+      return;
+    }
+    if (!clean || managedSending) return;
+    setCommandDraft('');
+    void onSubmitManagedPrompt?.(clean);
+  };
+
   return (
     <section
       className="hi0-idle-home"
@@ -110,6 +142,83 @@ export function SpaceIdleHome({
       data-embed={embedMode ? 'true' : 'false'}
     >
       <div className="hi0-idle-home__panel">
+        {!embedMode && (onSubmitManagedPrompt || onOpenAgentSettings) ? (
+          <div className="hi0-idle-home__composer">
+            <Textarea
+              label={t('managed.composerAria')}
+              hideLabel
+              autoGrow
+              rows={2}
+              maxHeightPx={136}
+              value={commandDraft}
+              disabled={managedSending}
+              placeholder={
+                managedConfigured
+                  ? t('managed.composerPlaceholder')
+                  : t('managed.composerUnconfiguredPlaceholder')
+              }
+              onChange={(ev) => setCommandDraft(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === 'Enter' && !ev.shiftKey && !ev.nativeEvent.isComposing) {
+                  ev.preventDefault();
+                  handleComposerSubmit();
+                }
+              }}
+            />
+
+            <div className="hi0-idle-home__composer-bar">
+              <div className="hi0-idle-home__composer-meta">
+                {managedConfigured ? (
+                  <StageModelPopover
+                    modelLabel={managedModelLabel}
+                    placement="bottom"
+                    onManageProviders={onOpenAgentSettings}
+                  />
+                ) : (
+                  <span className="hi0-idle-home__unconf-status">
+                    <KeyRound size={12.5} aria-hidden="true" />
+                    <span>{t('managed.noModelConfigured')}</span>
+                  </span>
+                )}
+
+                {managedLatestSession && onReopenManagedSession ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onReopenManagedSession(managedLatestSession.id)}
+                  >
+                    <MessageSquare size={13} aria-hidden="true" />
+                    <span className="hi0-idle-home__session-label">
+                      {t('managed.reopenLatest', {
+                        title:
+                          managedLatestSession.title.trim() ||
+                          t('managed.reopenSessionFallback'),
+                      })}
+                    </span>
+                  </Button>
+                ) : null}
+              </div>
+
+              <Button
+                size="sm"
+                variant="primary"
+                loading={managedSending}
+                disabled={managedConfigured ? !commandDraft.trim() : false}
+                onClick={handleComposerSubmit}
+              >
+                {managedConfigured ? (
+                  <Send size={13} aria-hidden="true" />
+                ) : (
+                  <KeyRound size={13} aria-hidden="true" />
+                )}
+                <span>
+                  {managedConfigured ? t('managed.sendAction') : t('managed.configureModel')}
+                </span>
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         <div className="hi0-idle-home__actions" role="group" aria-label={t('idle.quickActionsAria')}>
           <button
             type="button"
@@ -155,19 +264,22 @@ export function SpaceIdleHome({
           <div className="hi0-idle-home__row">
             <span className="hi0-idle-home__label">{t('idle.agentsLabel')}</span>
             <div className="hi0-idle-home__chips">
-              {connectedAgents.length > 0 ? (
-                connectedAgents.slice(0, 4).map((agent) => (
-                  <button
-                    key={agent.id}
-                    type="button"
-                    className="hi0-idle-home__chip"
-                    onClick={onOpenMcpSettings}
-                  >
-                    <span className="hi0-idle-home__dot" aria-hidden="true" />
-                    <span>{agent.name}</span>
-                  </button>
-                ))
-              ) : (
+              {connectedAgents.slice(0, 4).map((agent) => (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className="hi0-idle-home__chip"
+                  onClick={
+                    agent.id === 'hi0-managed' && onOpenAgentSettings
+                      ? onOpenAgentSettings
+                      : onOpenMcpSettings
+                  }
+                >
+                  <span className="hi0-idle-home__dot" aria-hidden="true" />
+                  <span>{agent.name}</span>
+                </button>
+              ))}
+              {!connectedAgents.some((agent) => agent.id !== 'hi0-managed') ? (
                 <button
                   type="button"
                   className="hi0-idle-home__chip hi0-idle-home__chip--cta"
@@ -176,7 +288,7 @@ export function SpaceIdleHome({
                   <PlugZap size={13} strokeWidth={1.85} aria-hidden="true" />
                   <span>{t('idle.connectAgent')}</span>
                 </button>
-              )}
+              ) : null}
             </div>
           </div>
         ) : null}

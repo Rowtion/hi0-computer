@@ -35,6 +35,8 @@ export interface WallpaperPreset {
   background: string;
   luma: number;
   bottomLuma?: number;
+  accentDark?: string;
+  accentLight?: string;
 }
 
 export interface WallpaperPhoto {
@@ -109,6 +111,8 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     image: '/wallpapers/abyss-sea.webp',
     luma: 0.08,
     bottomLuma: 0.12,
+    accentDark: '#3888f0',
+    accentLight: '#1868c4',
     background: 'linear-gradient(180deg, #05080f 0%, #0d1a2a 55%, #070d16 100%)',
   },
   {
@@ -118,6 +122,8 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     image: '/wallpapers/alpine-mist.webp',
     luma: 0.14,
     bottomLuma: 0.44,
+    accentDark: '#5ea3d8',
+    accentLight: '#25689e',
     background: 'linear-gradient(180deg, #08121f 0%, #2a4660 55%, #5b7892 100%)',
   },
   {
@@ -127,6 +133,8 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     image: '/wallpapers/amber-dusk.webp',
     luma: 0.07,
     bottomLuma: 0.14,
+    accentDark: '#e68a3e',
+    accentLight: '#b85d19',
     background: 'linear-gradient(180deg, #08070c 0%, #1c1312 58%, #261812 100%)',
   },
   {
@@ -136,6 +144,8 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     image: '/wallpapers/forest-veil.webp',
     luma: 0.08,
     bottomLuma: 0.14,
+    accentDark: '#3fb98c',
+    accentLight: '#1e825c',
     background: 'linear-gradient(180deg, #050d0b 0%, #0d241e 58%, #071411 100%)',
   },
   {
@@ -145,6 +155,8 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     image: '/wallpapers/paper-morning.webp',
     luma: 0.92,
     bottomLuma: 0.85,
+    accentDark: '#d49b63',
+    accentLight: '#9c6b3b',
     background: 'linear-gradient(180deg, #fbf9f5 0%, #f1ebe1 55%, #e4dccf 100%)',
   },
   {
@@ -154,6 +166,8 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     image: '/wallpapers/glacier-silk.webp',
     luma: 0.89,
     bottomLuma: 0.84,
+    accentDark: '#58a6eb',
+    accentLight: '#2272b8',
     background: 'linear-gradient(180deg, #f3f8fd 0%, #e1edf8 55%, #d6e6f5 100%)',
   },
   {
@@ -162,6 +176,8 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     tone: 'light',
     luma: 0.96,
     bottomLuma: 0.96,
+    accentDark: '#3888f0',
+    accentLight: '#1868c4',
     background: '#F4F5F8',
   },
   {
@@ -170,9 +186,73 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
     tone: 'dark',
     luma: 0.03,
     bottomLuma: 0.03,
+    accentDark: '#3888f0',
+    accentLight: '#1868c4',
     background: '#05070A',
   },
 ];
+
+function deriveHarmoniousPhotoAccent(
+  rawHex: string | undefined,
+  theme: 'light' | 'dark',
+): string | null {
+  if (!rawHex || !/^#[0-9a-fA-F]{6}$/.test(rawHex.trim())) return null;
+  const hex = rawHex.trim().slice(1);
+  const r = parseInt(hex.slice(0, 2), 16) / 255;
+  const g = parseInt(hex.slice(2, 4), 16) / 255;
+  const b = parseInt(hex.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  if (d < 0.14) return null; // Low-chroma grey/monochrome photo falls back to studio blue
+
+  let h = 0;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+  else if (max === g) h = ((b - r) / d + 2) / 6;
+  else h = ((r - g) / d + 4) / 6;
+
+  const lRaw = (max + min) / 2;
+  const sRaw = d / (1 - Math.abs(2 * lRaw - 1));
+  const s = Math.max(0.42, Math.min(0.76, sRaw * 1.15));
+  const l = theme === 'dark' ? 0.64 : 0.42;
+
+  const hue2rgb = (p: number, q: number, tVal: number) => {
+    let tt = tVal;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const toHex = (c: number) =>
+    Math.round(Math.max(0, Math.min(255, c * 255)))
+      .toString(16)
+      .padStart(2, '0');
+  return `#${toHex(hue2rgb(p, q, h + 1 / 3))}${toHex(hue2rgb(p, q, h))}${toHex(hue2rgb(p, q, h - 1 / 3))}`;
+}
+
+/**
+ * Resolves a calm, wallpaper-harmonized ambient accent color for Spirit Orb rim,
+ * spatial card elevation rings, and Companion Drop Halo (`280ms` CSS color transition).
+ */
+export function resolveWallpaperAmbientAccent(
+  shown: Pick<ShownWallpaper, 'key' | 'kind' | 'color'> | null | undefined,
+  theme: 'light' | 'dark',
+): string {
+  const defaultAccent = theme === 'light' ? '#1868c4' : '#3888f0';
+  if (!shown) return defaultAccent;
+  if (shown.key.startsWith('preset:')) {
+    const presetId = shown.key.slice('preset:'.length);
+    const preset = WALLPAPER_PRESETS.find((p) => p.id === presetId);
+    if (preset) {
+      return (theme === 'light' ? preset.accentLight : preset.accentDark) ?? defaultAccent;
+    }
+  }
+  return deriveHarmoniousPhotoAccent(shown.color, theme) ?? defaultAccent;
+}
 
 /**
  * Hi0-exclusive curated high-res (>=4000px landscape) Unsplash photography pool via Lorem Picsum.
@@ -229,7 +309,7 @@ export function getLocalizedWallpaperName(
 }
 
 export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {
-  return findWallpaperPreset(theme === 'light' ? 'paper-morning' : 'abyss-sea');
+  return findWallpaperPreset(theme === 'light' ? 'paper-morning' : 'alpine-mist');
 }
 
 export function parsePhoto(v: unknown): WallpaperPhoto | null {

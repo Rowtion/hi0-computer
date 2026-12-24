@@ -1,0 +1,2695 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+(globalThis as { React?: unknown }).React = React;
+
+const assetLoaderSource = `
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier.endsWith('?raw')) {
+    return nextResolve(specifier.slice(0, -4), context);
+  }
+  return nextResolve(specifier, context);
+}
+
+export async function load(url, context, nextLoad) {
+  if (/\\.(svg|png|webp|jpg|jpeg|ico)(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default ' + JSON.stringify(url) + ';',
+    };
+  }
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default {};',
+    };
+  }
+  if (/\\.md(\\?.*)?$/i.test(url)) {
+    const cleanPath = fileURLToPath(url.split('?')[0]);
+    const raw = readFileSync(cleanPath, 'utf8');
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default ' + JSON.stringify(raw) + ';',
+    };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const consoleRoot = resolve(__dirname, '..');
+
+test('December 2026 frontier presets, capability inference, latency tone, and relay slug helpers are accurate and free of stale 2024/2025 defaults', async () => {
+  const {
+    classifyLatencyTone,
+    DEFAULT_MANAGED_PROVIDER_PRESETS,
+    DEFAULT_MANAGED_PUBLIC_CONFIG,
+    extractEndpointHost,
+    formatContextWindowTag,
+    inferModelCapabilities,
+    slugifyRelayProfileId,
+  } = await import('../src/managed-agent/types');
+
+  assert.equal(DEFAULT_MANAGED_PUBLIC_CONFIG.model, 'claude-sonnet-5-5');
+
+  const ids = DEFAULT_MANAGED_PROVIDER_PRESETS.map((p) => p.id);
+  for (const expectedId of [
+    'codex',
+    'grok',
+    'anthropic',
+    'gemini',
+    'openai',
+    'gateway',
+    'openrouter',
+    'deepseek',
+    'zai',
+    'moonshot',
+    'qwen',
+    'ollama',
+    'lmstudio',
+    'custom',
+  ] as const) {
+    assert.ok(ids.includes(expectedId), `Missing provider preset: ${expectedId}`);
+  }
+
+  const serializedPresets = JSON.stringify(DEFAULT_MANAGED_PROVIDER_PRESETS);
+  assert.doesNotMatch(
+    serializedPresets,
+    /(?:gemini|qwen)[-_]?2\.|claude[-_]?3[-_]|gpt[-_]?4\./,
+    'Presets must contain zero stale 2024/2025 model defaults',
+  );
+
+  const sonnet55 = inferModelCapabilities('claude-sonnet-5-5');
+  assert.equal(sonnet55.contextWindow, 1_000_000);
+  assert.equal(formatContextWindowTag(sonnet55.contextWindow), '1M');
+  assert.equal(sonnet55.reasoning, true);
+  assert.equal(sonnet55.vision, true);
+
+  const gpt63 = inferModelCapabilities('gpt-6.3-astra');
+  assert.equal(formatContextWindowTag(gpt63.contextWindow), '1M');
+  assert.equal(gpt63.reasoning, true);
+  assert.equal(gpt63.vision, true);
+
+  const glm54 = inferModelCapabilities('glm-5.4');
+  assert.equal(formatContextWindowTag(glm54.contextWindow), '200K');
+  assert.equal(glm54.reasoning, true);
+
+  assert.equal(classifyLatencyTone(138), 'success');
+  assert.equal(classifyLatencyTone(640), 'warning');
+  assert.equal(classifyLatencyTone(1240), 'danger');
+
+  assert.equal(extractEndpointHost('https://api.anthropic.com/v1'), 'api.anthropic.com');
+  assert.equal(extractEndpointHost('http://127.0.0.1:11434/v1'), '127.0.0.1:11434');
+
+  assert.equal(slugifyRelayProfileId('OneAPI Claude'), 'custom:oneapi-claude');
+  assert.equal(
+    slugifyRelayProfileId('OneAPI Claude', ['custom:oneapi-claude']),
+    'custom:oneapi-claude-2',
+  );
+});
+
+test('parseManagedSseChunk parses incremental SSE frames, ignores : ping heartbeats, and buffers partial chunks', async () => {
+  const { parseManagedSseChunk } = await import('../src/managed-agent/useManagedAgent');
+
+  const part1 =
+    ': ping\n\n' +
+    'data: {"seq":1,"sessionId":"s1","timestamp":100,"type":"turn.started","prompt":"Hello"}\n\n' +
+    'data: {"seq":2,"sessionId":"s1","timestamp":105,"type":"text.del';
+  const batch1 = parseManagedSseChunk(part1);
+  assert.equal(batch1.events.length, 1);
+  assert.equal(batch1.events[0].type, 'turn.started');
+  assert.ok(batch1.remainder.startsWith('data: {"seq":2'));
+
+  const part2 = batch1.remainder + 'ta","delta":"Hi there"}\r\n\r\n';
+  const batch2 = parseManagedSseChunk(part2);
+  assert.equal(batch2.events.length, 1);
+  assert.equal(batch2.events[0].type, 'text.delta');
+  assert.equal(batch2.remainder, '');
+});
+
+test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, question pause/resume, steer, and cancellation', async () => {
+  const {
+    applyManagedEventToSnapshot,
+    getManagedAgentSnapshot,
+    isManagedProviderConfigured,
+    listConnectedManagedProviders,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+  const { DEFAULT_MANAGED_PUBLIC_CONFIG } = await import('../src/managed-agent/types');
+
+  resetManagedAgentStoreForTest();
+  let snap = getManagedAgentSnapshot();
+
+  // Provider configuration predicate covers API key, OAuth, custom relays, and optional-key local engines (without false positives when unconfigured)
+  assert.equal(isManagedProviderConfigured(DEFAULT_MANAGED_PUBLIC_CONFIG), false);
+  assert.equal(listConnectedManagedProviders(DEFAULT_MANAGED_PUBLIC_CONFIG).length, 0);
+  assert.equal(
+    isManagedProviderConfigured({
+      ...DEFAULT_MANAGED_PUBLIC_CONFIG,
+      activeProvider: 'anthropic',
+      hasApiKey: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isManagedProviderConfigured({
+      ...DEFAULT_MANAGED_PUBLIC_CONFIG,
+      activeProvider: 'codex',
+      oauthConnected: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isManagedProviderConfigured({
+      ...DEFAULT_MANAGED_PUBLIC_CONFIG,
+      activeProvider: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'qwen4:35b-a3b',
+    }),
+    true,
+  );
+
+  // Seed detail so appended messages are tracked
+  snap = {
+    ...snap,
+    sessionDetails: {
+      s1: {
+        id: 's1',
+        agentId: 'default-operator',
+        title: 'Audit workspace',
+        status: 'idle',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 1000,
+        messages: [],
+      },
+    },
+  };
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 's1',
+    timestamp: 1010,
+    type: 'turn.started',
+    prompt: 'Audit workspace',
+  });
+  assert.equal(snap.activeSession?.status, 'running');
+  assert.equal(snap.stageSessionId, 's1');
+
+  // Duplicate seq is ignored idempotently
+  const dup = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 's1',
+    timestamp: 1010,
+    type: 'text.delta',
+    delta: 'SHOULD_IGNORE',
+  });
+  assert.equal(dup, snap);
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 2,
+    sessionId: 's1',
+    timestamp: 1020,
+    type: 'thought.delta',
+    delta: 'Checking files...',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 3,
+    sessionId: 's1',
+    timestamp: 1030,
+    type: 'tool.started',
+    callId: 'c1',
+    toolName: 'glob_files',
+    inputPreview: '{"pattern":"**/*.ts"}',
+  });
+  assert.equal(snap.streamingBySession.s1?.tools.length, 1);
+  assert.equal(snap.streamingBySession.s1?.tools[0].status, 'running');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 4,
+    sessionId: 's1',
+    timestamp: 1065,
+    type: 'tool.completed',
+    callId: 'c1',
+    outputPreview: '12 files matched',
+  });
+  assert.equal(snap.streamingBySession.s1?.tools[0].status, 'completed');
+  assert.equal(snap.streamingBySession.s1?.tools[0].endedAt, 1065);
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 5,
+    sessionId: 's1',
+    timestamp: 1080,
+    type: 'question.asked',
+    question: {
+      requestId: 'q_req_1',
+      sessionId: 's1',
+      createdAt: 1080,
+      questions: [
+        {
+          id: 'target_env',
+          header: 'Scope',
+          question: 'Which folder should we clean?',
+          options: [
+            { id: 'dist', label: 'dist/' },
+            { id: 'tmp', label: 'tmp/' },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(snap.activeSession?.status, 'waiting_question');
+  assert.equal(snap.activeSession?.pendingQuestion?.requestId, 'q_req_1');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 6,
+    sessionId: 's1',
+    timestamp: 1090,
+    type: 'question.answered',
+    requestId: 'q_req_1',
+    action: 'answered',
+  });
+  assert.equal(snap.activeSession?.status, 'running');
+  assert.equal(snap.activeSession?.pendingQuestion, null);
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 7,
+    sessionId: 's1',
+    timestamp: 1100,
+    type: 'steer.accepted',
+    text: 'Keep README.md untouched',
+  });
+  assert.equal(snap.sessionDetails.s1.messages.at(-1)?.mode, 'steer');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 8,
+    sessionId: 's1',
+    timestamp: 1110,
+    type: 'text.delta',
+    delta: 'Cleaned dist/ ',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 9,
+    sessionId: 's1',
+    timestamp: 1120,
+    type: 'text.delta',
+    delta: 'successfully.',
+  });
+  assert.equal(snap.streamingBySession.s1?.text, 'Cleaned dist/ successfully.');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 10,
+    sessionId: 's1',
+    timestamp: 1150,
+    type: 'turn.completed',
+    stopReason: 'end_turn',
+  });
+  assert.equal(snap.streamingBySession.s1, undefined);
+  const completedSession = snap.sessions.find((s) => s.id === 's1');
+  assert.equal(completedSession?.status, 'idle');
+  const lastAsst = snap.sessionDetails.s1.messages.at(-1);
+  assert.equal(lastAsst?.role, 'assistant');
+  assert.equal(lastAsst?.text, 'Cleaned dist/ successfully.');
+  assert.equal(lastAsst?.thought, 'Checking files...');
+  assert.equal(lastAsst?.toolTraces?.length, 1);
+
+  // Cancellation sets status to cancelled without recording a fatal error banner
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 11,
+    sessionId: 's1',
+    timestamp: 1200,
+    type: 'turn.failed',
+    cancelled: true,
+    error: 'Turn cancelled by user',
+  });
+  assert.equal(snap.sessions.find((s) => s.id === 's1')?.status, 'cancelled');
+  assert.equal(snap.lastError, null);
+});
+
+test('Managed Agent REST store actions (including live model fetch, 1-click quick switch, and provider removal) attach X-Hi0-Viewer-Token via hubFetch and update store deterministically', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    answerManagedQuestion,
+    cancelManagedSession,
+    deleteManagedSession,
+    dismissManagedStageCapsule,
+    fetchManagedProviderModels,
+    getManagedAgentSnapshot,
+    quickSwitchManagedModel,
+    recordManagedProviderLatency,
+    refreshManagedProviders,
+    refreshManagedStatus,
+    removeManagedProvider,
+    reopenManagedStageSession,
+    resetManagedAgentStoreForTest,
+    selectManagedSession,
+    sendManagedPrompt,
+    steerManagedSession,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  setMcpViewerTokenForTest('mcp_viewer_tok_42');
+
+  const calls: Array<{ url: string; method: string; viewerHeader: string | null; body: unknown }> = [];
+  let activeProviderState = 'anthropic';
+  let activeModelState = 'claude-sonnet-5-5';
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const headers = new Headers(init?.headers);
+    const viewerHeader = headers.get('X-Hi0-Viewer-Token');
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({ url, method, viewerHeader, body });
+
+    if (url === '/api/managed/providers') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          providers: [
+            {
+              id: 'anthropic',
+              label: 'Anthropic',
+              authKind: 'api_key',
+              defaultBaseUrl: 'https://api.anthropic.com/v1',
+              defaultModel: 'claude-sonnet-5-5',
+              suggestedModels: ['claude-sonnet-5-5', 'claude-opus-5-5'],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/status') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          configured: true,
+          config: {
+            activeProvider: activeProviderState,
+            model: activeModelState,
+            baseUrl: 'https://api.anthropic.com/v1',
+            effortMode: 'auto_fast',
+            hasApiKey: true,
+            maskedApiKey: 'sk-ant-•••99',
+            oauthConnected: false,
+            configuredProviders: {
+              anthropic: {
+                model: 'claude-sonnet-5-5',
+                baseUrl: 'https://api.anthropic.com/v1',
+                hasApiKey: true,
+                maskedApiKey: 'sk-ant-•••99',
+                oauthConnected: false,
+                lastLatencyMs: 138,
+              },
+              gemini: {
+                model: 'gemini-4-carbon',
+                baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+                hasApiKey: true,
+                maskedApiKey: 'AIza•••77',
+                oauthConnected: false,
+                lastLatencyMs: 215,
+              },
+            },
+          },
+          activeSession: null,
+          recentSessions: [],
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/providers/models' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          providerId: 'anthropic',
+          models: ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2'],
+          modelInfos: [
+            {
+              id: 'claude-sonnet-5-5',
+              contextWindow: 1_000_000,
+              reasoning: true,
+              vision: true,
+              source: 'live',
+            },
+            {
+              id: 'claude-fable-5-2',
+              contextWindow: 1_000_000,
+              reasoning: true,
+              vision: true,
+              source: 'live',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/providers/config' && method === 'PUT') {
+      const patch = (body ?? {}) as { activeProvider?: string; model?: string };
+      if (patch.activeProvider) activeProviderState = patch.activeProvider;
+      if (patch.model) activeModelState = patch.model;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/providers/gemini' && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/sessions' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_101',
+            agentId: 'default-operator',
+            title: 'Build landing page',
+            status: 'idle',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 2000,
+            updatedAt: 2000,
+            messages: [],
+          },
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_101/prompt' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_101',
+            agentId: 'default-operator',
+            title: 'Build landing page',
+            status: 'running',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            pendingQuestion: {
+              requestId: 'rq_9',
+              sessionId: 'sess_101',
+              createdAt: 2010,
+              questions: [{ id: 'theme', question: 'Dark or light?' }],
+            },
+            createdAt: 2000,
+            updatedAt: 2020,
+            messages: [
+              {
+                id: 'm1',
+                sessionId: 'sess_101',
+                role: 'user',
+                text: 'Build landing page',
+                mode: 'prompt',
+                createdAt: 2005,
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_101/steer' && method === 'POST') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/sessions/sess_101/answer' && method === 'POST') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/sessions/sess_101/cancel' && method === 'POST') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/sessions/sess_101' && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_101',
+            agentId: 'default-operator',
+            title: 'Build landing page',
+            status: 'idle',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 2000,
+            updatedAt: 2100,
+            messages: [
+              {
+                id: 'm1',
+                sessionId: 'sess_101',
+                role: 'user',
+                text: 'Build landing page',
+                createdAt: 2005,
+              },
+              {
+                id: 'm2',
+                sessionId: 'sess_101',
+                role: 'assistant',
+                text: 'Landing page ready at /workspace/out/index.html',
+                createdAt: 2090,
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_101' && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    await refreshManagedProviders(mockFetch);
+    await refreshManagedStatus(mockFetch);
+    assert.equal(getManagedAgentSnapshot().configured, true);
+    assert.equal(getManagedAgentSnapshot().config.maskedApiKey, 'sk-ant-•••99');
+
+    // Live model discovery persists models in store
+    const fetched = await fetchManagedProviderModels(
+      { providerId: 'anthropic', baseUrl: 'https://api.anthropic.com/v1' },
+      mockFetch,
+    );
+    assert.equal(fetched.ok, true);
+    assert.ok(fetched.models.some((m) => m.id === 'claude-fable-5-2' && m.source === 'live'));
+
+    // 1-click quick switch updates activeProvider + model
+    const switched = await quickSwitchManagedModel(
+      { providerId: 'gemini', model: 'gemini-4-carbon' },
+      mockFetch,
+    );
+    assert.equal(switched.ok, true);
+    assert.equal(getManagedAgentSnapshot().config.activeProvider, 'gemini');
+    assert.equal(getManagedAgentSnapshot().config.model, 'gemini-4-carbon');
+
+    recordManagedProviderLatency('gemini', 142);
+    assert.equal(getManagedAgentSnapshot().latencyByProvider.gemini, 142);
+
+    const removed = await removeManagedProvider('gemini', { authKind: 'api_key' }, mockFetch);
+    assert.equal(removed.ok, true);
+
+    await sendManagedPrompt('Build landing page', 'prompt', { fetchImpl: mockFetch });
+    assert.equal(getManagedAgentSnapshot().selectedSessionId, 'sess_101');
+    assert.equal(getManagedAgentSnapshot().stageSessionId, 'sess_101');
+
+    const steered = await steerManagedSession('Use matte Cloud palette', { fetchImpl: mockFetch });
+    assert.equal(steered, true);
+
+    const answered = await answerManagedQuestion(
+      'rq_9',
+      { theme: 'Cloud' },
+      'answered',
+      { fetchImpl: mockFetch },
+    );
+    assert.equal(answered, true);
+    assert.equal(
+      getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_101')?.pendingQuestion,
+      null,
+    );
+
+    const cancelled = await cancelManagedSession({ fetchImpl: mockFetch });
+    assert.equal(cancelled, true);
+
+    const detail = await selectManagedSession('sess_101', { openOnStage: true, fetchImpl: mockFetch });
+    assert.equal(detail?.messages.length, 2);
+
+    dismissManagedStageCapsule();
+    assert.notEqual(getManagedAgentSnapshot().stageDismissedUpdatedAt, null);
+
+    reopenManagedStageSession('sess_101');
+    assert.equal(getManagedAgentSnapshot().stageDismissedUpdatedAt, null);
+
+    const deleted = await deleteManagedSession('sess_101', mockFetch);
+    assert.equal(deleted, true);
+    assert.equal(getManagedAgentSnapshot().sessions.length, 0);
+
+    // Every single Hub API request carried X-Hi0-Viewer-Token
+    assert.ok(calls.length >= 11);
+    for (const c of calls) {
+      assert.equal(c.viewerHeader, 'mcp_viewer_tok_42', `Missing viewer token on ${c.method} ${c.url}`);
+    }
+  } finally {
+    setMcpViewerTokenForTest(null);
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and StageModelPopover render cleanly across zh-Hans/en and strictly obey Cloud & Abyss v2.2 matte CSS rules', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+  const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
+  const { StageModelPopover } = await import('../src/managed-agent/StageModelPopover');
+  const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');
+  const { ModelPickerCombobox } = await import('../src/settings/ModelPickerCombobox');
+  const {
+    refreshManagedStatus,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  // 1. SpaceIdleHome unconfigured shows clean status label on left + EXACTLY ONE Configure Model CTA on right
+  const idleUnconfHtml = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: true,
+      embedMode: false,
+      connectedAgents: [],
+      mcpClientsLoaded: true,
+      recentOutputs: [],
+      managedConfigured: false,
+      onOpenAgentSettings: () => undefined,
+      onSubmitManagedPrompt: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+  assert.match(idleUnconfHtml, /No model configured/);
+  assert.equal(
+    (idleUnconfHtml.match(/Configure Model/g) ?? []).length,
+    1,
+    'Unconfigured SpaceIdleHome must render exactly ONE Configure Model button (zero duplicate buttons)',
+  );
+
+  // 2. SpaceIdleHome configured renders StageModelPopover trigger pill + latest session quick reopen pill
+  const idleConfHtml = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: true,
+      embedMode: false,
+      connectedAgents: [],
+      mcpClientsLoaded: true,
+      recentOutputs: [],
+      managedConfigured: true,
+      managedModelLabel: 'claude-sonnet-5-5',
+      managedLatestSession: {
+        id: 'sess_prev',
+        agentId: 'default-operator',
+        title: 'Quarterly Revenue Chart',
+        status: 'idle',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+      onOpenAgentSettings: () => undefined,
+      onSubmitManagedPrompt: () => undefined,
+      onReopenManagedSession: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+  assert.match(idleConfHtml, /data-action="stage-model-trigger"/);
+  assert.match(idleConfHtml, /claude-sonnet-5-5/);
+  assert.match(idleConfHtml, /Resume: Quarterly Revenue Chart/);
+
+  // 3. StageModelPopover open popover lists multi-provider grouped models, latency badge, Effort selector, and Manage Providers CTA
+  const multiProviderConfig = {
+    activeProvider: 'anthropic' as const,
+    model: 'claude-sonnet-5-5',
+    baseUrl: 'https://api.anthropic.com/v1',
+    effortMode: 'auto_fast' as const,
+    hasApiKey: true,
+    oauthConnected: false,
+    configuredProviders: {
+      anthropic: {
+        model: 'claude-sonnet-5-5',
+        baseUrl: 'https://api.anthropic.com/v1',
+        hasApiKey: true,
+        oauthConnected: false,
+        lastLatencyMs: 138,
+      },
+      gemini: {
+        model: 'gemini-4-carbon',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        hasApiKey: true,
+        oauthConnected: false,
+        lastLatencyMs: 620,
+      },
+      'custom:oneapi-relay': {
+        label: 'OneAPI Claude Relay',
+        protocol: 'anthropic-messages' as const,
+        model: 'claude-opus-5-5',
+        baseUrl: 'https://relay.example.com/v1',
+        hasApiKey: true,
+        oauthConnected: false,
+        lastLatencyMs: 1180,
+      },
+    },
+  };
+
+  const popoverOpenHtml = renderToStaticMarkup(
+    React.createElement(StageModelPopover, {
+      defaultOpen: true,
+      configOverride: multiProviderConfig,
+      onManageProviders: () => undefined,
+    }),
+  );
+  assert.match(popoverOpenHtml, /data-provider-group="anthropic"/);
+  assert.match(popoverOpenHtml, /data-provider-group="gemini"/);
+  assert.match(popoverOpenHtml, /data-provider-group="custom:oneapi-relay"/);
+  assert.match(popoverOpenHtml, /OneAPI Claude Relay/);
+  assert.match(popoverOpenHtml, /claude-sonnet-5-5/);
+  assert.match(popoverOpenHtml, /gemini-4-carbon/);
+  assert.match(popoverOpenHtml, /138 ms/);
+  assert.match(popoverOpenHtml, />Auto</);
+  assert.match(popoverOpenHtml, /Manage Providers…/);
+
+  // 4. Unified Searchable ModelPickerCombobox renders capability badges + Fetch Models button + live model list
+  const comboboxOpenHtml = renderToStaticMarkup(
+    React.createElement(ModelPickerCombobox, {
+      label: 'Model',
+      value: 'claude-sonnet-5-5',
+      onChange: () => undefined,
+      defaultOpen: true,
+      onFetchModels: () => undefined,
+      models: [
+        {
+          id: 'claude-sonnet-5-5',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          vision: true,
+          source: 'live',
+        },
+        {
+          id: 'claude-opus-5-5',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          vision: true,
+          source: 'catalog',
+        },
+      ],
+    }),
+  );
+  assert.match(comboboxOpenHtml, /Search or enter any model ID…/);
+  assert.match(comboboxOpenHtml, /data-action="fetch-models"/);
+  assert.match(comboboxOpenHtml, /Fetch Models/);
+  assert.match(comboboxOpenHtml, /1M/);
+  assert.match(comboboxOpenHtml, /Thinking/);
+  assert.match(comboboxOpenHtml, /Vision/);
+
+  // 5. SpiritOrbDock defaults to bottom edge-rail (ratio 0.5) shadow-spirit WebGL Orb and eliminates the duplicate always-on live-pill bar while running
+  const restingOrbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(restingOrbHtml, /data-stage="orb"/);
+  assert.match(restingOrbHtml, /data-configured="true"/);
+  assert.match(restingOrbHtml, /data-edge="bottom"/);
+  assert.match(restingOrbHtml, /data-panel-side="right"/);
+  assert.match(restingOrbHtml, /class="zero-orb"/);
+  assert.match(restingOrbHtml, /data-silhouette="sphere"/);
+  assert.match(restingOrbHtml, /hi0-spirit-orb-kbd-trigger/);
+
+  const dormantDockHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: false,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(dormantDockHtml, /data-configured="false"/);
+  assert.match(dormantDockHtml, /data-dormant="true"/);
+  assert.match(dormantDockHtml, /data-visual="dormant"/);
+  assert.match(dormantDockHtml, /Built-in Agent inactive, click to configure model/);
+  assert.doesNotMatch(
+    dormantDockHtml,
+    /hi0-spirit-orb-kbd-trigger/,
+    'Deactivated Spirit Orb must not render floating ⌘K keyboard trigger button',
+  );
+
+  const runningOrbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      session: {
+        id: 'sess_live',
+        agentId: 'default-operator',
+        title: 'Deploy preview service',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 2900,
+        updatedAt: 3000,
+      },
+      streaming: {
+        sessionId: 'sess_live',
+        text: '',
+        thought: 'Checking active Wayland surfaces',
+        tools: [
+          {
+            callId: 't1',
+            toolName: 'hi0_execute',
+            status: 'running',
+            startedAt: 2910,
+          },
+        ],
+        startedAt: 2900,
+      },
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.doesNotMatch(
+    runningOrbHtml,
+    /hi0-spirit-dock__live-pill/,
+    'Resting Spirit Orb must NOT hang a duplicate always-on live-pill Stop bar while running',
+  );
+  assert.match(runningOrbHtml, /data-visual="acting"/);
+
+  // 7. AgentModelsSettingsSection (unconfigured) renders a single minimal status row with zero marketing banners or Anthropic drawers,
+  // while Hi0Onboarding renders the Account-first Login Hero ("Bring your own agent, bring your own key") & clean 3-step wizard
+  const settingsUnconfHtml = renderToStaticMarkup(
+    React.createElement(AgentModelsSettingsSection, {
+      active: false,
+    }),
+  );
+  for (const label of [
+    'Hi0 Account &amp; Built-in Agent',
+    'Inactive',
+    'Set Up',
+  ]) {
+    assert.ok(settingsUnconfHtml.includes(label), `AgentModelsSettingsSection missing "${label}"`);
+  }
+  assert.match(settingsUnconfHtml, /data-action="open-onboarding-login"/);
+  assert.doesNotMatch(
+    settingsUnconfHtml,
+    /Save &amp; Use|data-drawer-provider|Recommended Model|Model ID/,
+    'Settings Account & Models must not render inline configuration drawers or auto-expand Anthropic',
+  );
+
+  const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
+  const obLoginHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'login',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  for (const label of [
+    'Sign in to Hi0',
+    'Continue with Google',
+    'Continue with GitHub',
+    'Bring your own agent, bring your own key',
+    'Back to Desktop',
+  ]) {
+    assert.ok(obLoginHtml.includes(label), `Hi0Onboarding login step missing "${label}"`);
+  }
+  assert.match(obLoginHtml, /data-action="open-byo-flow"/);
+  assert.match(obLoginHtml, /data-action="close-onboarding"/);
+
+  const obChooseHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'choose',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  assert.match(obChooseHtml, /Connect External Agent/);
+  assert.match(obChooseHtml, /Use Own Key or Subscription/);
+
+  const obBrainHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'byok-brain',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  for (const label of [
+    'Gemini',
+    'Anthropic',
+    'OpenAI',
+    'ChatGPT',
+    'More…',
+    'Verify &amp; Continue',
+  ]) {
+    assert.ok(obBrainHtml.includes(label), `Hi0Onboarding brain step missing "${label}"`);
+  }
+  assert.doesNotMatch(obBrainHtml, /Recommended Model|Model ID|Search or type any model/);
+
+  const obModelSysHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'byok-models',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  for (const label of [
+    'Decision &amp; Routing',
+    'Execution &amp; Canvas',
+    'Live Duplex Voice',
+    'Finish &amp; Enter Desktop',
+  ]) {
+    assert.ok(
+      obModelSysHtml.includes(label),
+      `Hi0Onboarding model-system step missing "${label}"`,
+    );
+  }
+
+  const obVoiceHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0-space',
+      spaceInitialized: true,
+      reconfigureMode: true,
+      initialStep: 'byok-voice',
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+    }),
+  );
+  assert.match(obVoiceHtml, /Live Duplex Voice/);
+  assert.match(obVoiceHtml, /Skip, text only/);
+
+  // 8. AgentModelsSettingsSection (multi-provider BYOK configured) renders clean Brain + Voice rows + Saved Credentials
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: multiProviderConfig,
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200 },
+    ),
+  );
+  const settingsCardsHtml = renderToStaticMarkup(
+    React.createElement(AgentModelsSettingsSection, {
+      active: false,
+    }),
+  );
+  assert.match(settingsCardsHtml, /Live Duplex Voice/);
+  assert.match(settingsCardsHtml, /Active/);
+  assert.match(settingsCardsHtml, /Change/);
+  assert.match(settingsCardsHtml, /data-action="open-onboarding-byok"/);
+  assert.match(settingsCardsHtml, /data-action="use-provider"/);
+  assert.match(settingsCardsHtml, /data-action="test-provider"/);
+  assert.match(settingsCardsHtml, /data-action="remove-provider"/);
+  assert.doesNotMatch(settingsCardsHtml, /data-action="configure-provider"/);
+  assert.match(settingsCardsHtml, /138 ms/);
+  assert.match(settingsCardsHtml, /620 ms/);
+  assert.match(settingsCardsHtml, /1180 ms/);
+  assert.match(settingsCardsHtml, /anthropic-messages/);
+  assert.match(settingsCardsHtml, /api\.anthropic\.com/);
+  assert.match(settingsCardsHtml, /relay\.example\.com/);
+
+  resetManagedAgentStoreForTest();
+
+  // 9. ManagedSessionDetailView renders historical conversation + tool trajectory + resume composer in zh-Hans too
+  await setLocale('zh-Hans', { persist: false, syncStorage: false });
+  const detailZhHtml = renderToStaticMarkup(
+    React.createElement(ManagedSessionDetailView, {
+      configured: true,
+      session: {
+        id: 'sess_hist',
+        agentId: 'default-operator',
+        title: '分析构建耗时',
+        status: 'idle',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 2500,
+        messages: [
+          {
+            id: 'u1',
+            sessionId: 'sess_hist',
+            role: 'user',
+            text: '检查工作区所有包脚本',
+            mode: 'prompt',
+            createdAt: 1010,
+          },
+          {
+            id: 'a1',
+            sessionId: 'sess_hist',
+            role: 'assistant',
+            text: '已完成扫描，共 5 个工作区包。',
+            thought: '先读取根目录 package.json',
+            toolTraces: [
+              {
+                callId: 'tc_1',
+                toolName: 'read_file',
+                status: 'completed',
+                startedAt: 1020,
+                endedAt: 1062,
+                outputPreview: 'package.json',
+              },
+            ],
+            createdAt: 2400,
+          },
+        ],
+      },
+      streaming: null,
+      onCreateSession: () => undefined,
+      onDeleteSession: () => undefined,
+      onSendPrompt: () => undefined,
+      onSteer: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+    }),
+  );
+  assert.match(detailZhHtml, /分析构建耗时/);
+  assert.match(detailZhHtml, /42 ms/);
+  assert.match(detailZhHtml, /已完成扫描，共 5 个工作区包。/);
+  assert.match(detailZhHtml, /新建会话/);
+
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  // 10. Strict Cloud & Abyss v2.2 Matte CSS check: zero backdrop-filter blur and zero hardcoded hex colors in managed-agent & settings CSS files
+  for (const relCss of [
+    'src/settings/agent-models.css',
+    'src/managed-agent/managed-stage.css',
+    'src/managed-agent/managed-session-view.css',
+  ]) {
+    const css = readFileSync(resolve(consoleRoot, relCss), 'utf8');
+    assert.doesNotMatch(css, /backdrop-filter\s*:\s*[^;]*blur\(/i, `${relCss} must be 100% matte`);
+    assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, `${relCss} must use CSS tokens without hardcoded hex colors`);
+  }
+});
+
+test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages and @hi0/protocol { tool } payloads', async () => {
+  const {
+    applyManagedEventToSnapshot,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  let snap = getManagedAgentSnapshot();
+  snap = {
+    ...snap,
+    sessionDetails: {
+      wrun_proto_1: {
+        id: 'wrun_proto_1',
+        agentId: 'default-operator',
+        title: 'Inspect repo',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 1000,
+        messages: [
+          {
+            id: 'local_user_1000',
+            sessionId: 'wrun_proto_1',
+            role: 'user',
+            text: 'Inspect repo',
+            mode: 'prompt',
+            createdAt: 1000,
+          },
+        ],
+      },
+    },
+  };
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 'wrun_proto_1',
+    timestamp: 1005,
+    type: 'turn.started',
+    userMessage: {
+      id: 'mmsg_canonical_1',
+      sessionId: 'wrun_proto_1',
+      role: 'user',
+      text: 'Inspect repo',
+      mode: 'prompt',
+      createdAt: 1005,
+    },
+  });
+  assert.equal(snap.sessionDetails.wrun_proto_1?.messages.length, 1);
+  assert.equal(snap.sessionDetails.wrun_proto_1?.messages[0]?.id, 'mmsg_canonical_1');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 2,
+    sessionId: 'wrun_proto_1',
+    timestamp: 1010,
+    type: 'tool.started',
+    tool: {
+      callId: 'call_p1',
+      toolName: 'write_file',
+      status: 'running',
+      startedAt: 1010,
+      inputPreview: '{"path":"notes.md"}',
+    },
+  });
+  assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.toolName, 'write_file');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 3,
+    sessionId: 'wrun_proto_1',
+    timestamp: 1020,
+    type: 'tool.completed',
+    tool: {
+      callId: 'call_p1',
+      toolName: 'write_file',
+      status: 'completed',
+      startedAt: 1010,
+      endedAt: 1020,
+      outputPreview: 'Wrote 24 bytes',
+      isError: false,
+    },
+  });
+  assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.status, 'completed');
+  assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.outputPreview, 'Wrote 24 bytes');
+});
+
+test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt avoids chopped 60-char titles', async () => {
+  const {
+    formatSessionTitlePreview,
+    resetManagedAgentStoreForTest,
+    sendManagedPrompt,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  const longPrompt =
+    'Draft release-v0.4.md in /workspace/out and summarize the highlights cleanly';
+  const formatted = formatSessionTitlePreview(longPrompt);
+  assert.equal(formatted.length, 56);
+  assert.ok(formatted.endsWith('…'));
+
+  const createBodies: Array<Record<string, unknown>> = [];
+  await sendManagedPrompt(longPrompt, 'auto', {
+    forceNewSession: true,
+    fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/managed/sessions') && init?.method === 'POST') {
+        createBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: {
+              id: 'wrun_title_test',
+              agentId: 'default-operator',
+              title: 'New Session',
+              status: 'idle',
+              provider: 'anthropic',
+              model: 'claude-sonnet-5-5',
+              createdAt: 1000,
+              updatedAt: 1000,
+              messages: [],
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          accepted: true,
+          mode: 'prompt',
+          session: {
+            id: 'wrun_title_test',
+            agentId: 'default-operator',
+            title: formatted,
+            status: 'running',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 1000,
+            updatedAt: 1010,
+            messages: [],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+
+  assert.equal(createBodies.length, 1);
+  assert.equal(createBodies[0]?.title, undefined);
+});
+
+test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP Connect CTA when configured', async () => {
+  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
+
+  const html = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: true,
+      embedMode: false,
+      connectedAgents: [{ id: 'hi0-managed', name: 'Hi0 (claude-sonnet-5-5)' }],
+      mcpClientsLoaded: true,
+      recentOutputs: [],
+      managedConfigured: true,
+      managedModelLabel: 'claude-sonnet-5-5',
+      managedLatestSession: null,
+      managedSending: false,
+      onSubmitManagedPrompt: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onReopenManagedSession: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+
+  assert.match(html, /Hi0 \(claude-sonnet-5-5\)/);
+  assert.match(html, /Connect Agent/);
+});
+
+test('ProviderBrandIcon renders authentic SVG brand marks for every builtin provider and custom relay without 2-letter text monograms', async () => {
+  const { ProviderBrandIcon } = await import('../src/managed-agent/ProviderBrandIcon');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS } = await import('../src/managed-agent/types');
+
+  for (const preset of DEFAULT_MANAGED_PROVIDER_PRESETS) {
+    const html = renderToStaticMarkup(
+      React.createElement(ProviderBrandIcon, { providerId: preset.id, size: 16 }),
+    );
+    assert.match(html, /^<svg\b/, `expected <svg> brand mark for provider=${preset.id}`);
+  }
+
+  const relayHtml = renderToStaticMarkup(
+    React.createElement(ProviderBrandIcon, {
+      providerId: 'custom:packycode',
+      protocol: 'anthropic-messages',
+      size: 16,
+    }),
+  );
+  assert.match(relayHtml, /^<svg\b/);
+
+  // Regression guard: auto-fetch useEffects in OnboardingByokBrainForm must never depend on
+  // handleFetchModels or fetchingModels state (which previously caused a 650ms infinite fetch loop).
+  const brainFormSrc = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'),
+    'utf8',
+  );
+  assert.match(brainFormSrc, /autoFetchedDraftSigRef/);
+  assert.doesNotMatch(
+    brainFormSrc,
+    /useEffect\([\s\S]*?,\s*\[[^\]]*\bhandleFetchModels\b[^\]]*\]\)/,
+  );
+});
+
+test('ManagedMarkdown renders full nested GFM without raw ** or 3-line clamp and App retires desktop Dock', async () => {
+  const { ManagedMarkdown } = await import('../src/managed-agent/ManagedMarkdown');
+
+  const mdText = [
+    '今天 Hacker News 首页讨论集中在 **AI 模型与安全、开源/安全大事件**：',
+    '',
+    '### 1. AI 与大模型',
+    '* **Anthropic 焦点**：',
+    '  * **Expanding our safeguards**（`anthropic.com`，264 评论）',
+    '  * [Rattle Language](https://news.ycombinator.com)',
+  ].join('\n');
+
+  const html = renderToStaticMarkup(React.createElement(ManagedMarkdown, { text: mdText }));
+
+  assert.doesNotMatch(html, /\*\*AI 模型与安全/);
+  assert.match(html, /<strong>AI 模型与安全、开源\/安全大事件<\/strong>/);
+  assert.match(html, /<h3>1\. AI 与大模型<\/h3>/);
+  assert.match(html, /<ul><li><span><strong>Anthropic 焦点<\/strong>：<\/span><ul><li>/);
+  assert.match(html, /<code class="hi0-mmd__inline-code">anthropic\.com<\/code>/);
+
+  const stageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
+  assert.doesNotMatch(stageCss, /-webkit-line-clamp:\s*3/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?!embedMode/);
+});
+
+test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, grows Linux-ricing widgets when populated, and DesktopEdgeSidebar tucks Outputs cleanly', async () => {
+  const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
+  const { DesktopEdgeSidebar } = await import('../src/managed-agent/DesktopEdgeSidebar');
+
+  // 1. Day-0 clean desktop renders empty string (0 DOM nodes)
+  const emptyLayerHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [],
+      waylandReady: true,
+      openWindowCount: 0,
+      outputsCount: 0,
+      onRemoveWidget: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.equal(emptyLayerHtml, '');
+
+  // 2. Populated wallpaper widgets render system telemetry, quick apps, and live feed cards in slots
+  const grownLayerHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [
+        {
+          id: 'sys-umbriel',
+          kind: 'system-stats',
+          slot: 'top-left',
+          tone: 'dark',
+          title: 'Hi0 Arch · Wayland',
+          updatedAt: 1000,
+        },
+        {
+          id: 'quick-dock',
+          kind: 'quick-apps',
+          slot: 'bottom-left',
+          tone: 'dark',
+          apps: ['chromium', 'foot', 'outputs'],
+          updatedAt: 1001,
+        },
+        {
+          id: 'hn-radar',
+          kind: 'feed-card',
+          slot: 'top-right',
+          tone: 'auto',
+          title: 'Hacker News Top',
+          badge: 'LIVE',
+          items: [{ label: 'Expanding our safeguards', meta: '309 pts' }],
+          updatedAt: 1002,
+        },
+      ],
+      waylandReady: true,
+      openWindowCount: 1,
+      outputsCount: 2,
+      onRemoveWidget: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.match(grownLayerHtml, /Hi0 Arch · Wayland/);
+  assert.match(grownLayerHtml, /data-tone="dark"/);
+  assert.match(grownLayerHtml, /Hacker News Top/);
+  assert.match(grownLayerHtml, /Expanding our safeguards/);
+
+  // 3. DesktopEdgeSidebar collapses to quiet edge trigger at rest and houses Outputs when opened
+  const closedSidebarHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      visible: true,
+      open: false,
+      onOpenChange: () => undefined,
+      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
+      unseenOutputsCount: 2,
+      apps: [],
+      sessions: [],
+      activeSessionId: null,
+      widgetCount: 0,
+      onOpenOutputsBoard: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenLaunchpad: () => undefined,
+      onLaunchApp: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onClearWidgets: () => undefined,
+      onSelectSession: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
+    }),
+  );
+  assert.match(closedSidebarHtml, /hi0-edge-trigger/);
+  assert.match(closedSidebarHtml, /data-open="false"/);
+
+  const openSidebarHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      visible: true,
+      open: true,
+      onOpenChange: () => undefined,
+      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
+      unseenOutputsCount: 1,
+      apps: [],
+      sessions: [],
+      activeSessionId: null,
+      widgetCount: 3,
+      onOpenOutputsBoard: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenLaunchpad: () => undefined,
+      onLaunchApp: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onClearWidgets: () => undefined,
+      onSelectSession: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
+    }),
+  );
+  assert.match(openSidebarHtml, /data-open="true"/);
+  assert.match(openSidebarHtml, /report\.md/);
+  assert.doesNotMatch(openSidebarHtml, /hi0-dsidebar__out-web/, 'Sidebar must never render fake wireframe web placeholders');
+
+  // 4. Floating matte rail deduplicates repeated deliverables, classifies HTML apps properly, and keeps greeting Sessions off Home
+  const { collapseSidebarOutputs } = await import('../src/managed-agent/DesktopEdgeSidebar');
+  const repeatedOutputs = [
+    { path: 'out/iui_1.html', name: 'iui_1.html', title: '中国象棋', area: 'out' as const, size: 800, mtimeMs: 3000, isDirectory: false },
+    { path: 'out/iui_2.html', name: 'iui_2.html', title: '中国象棋', area: 'out' as const, size: 790, mtimeMs: 2000, isDirectory: false },
+    { path: 'out/iui_3.html', name: 'iui_3.html', title: '中国象棋', area: 'out' as const, size: 780, mtimeMs: 1000, isDirectory: false },
+    { path: 'out/2026-12-22-nvda.md', name: '2026-12-22-nvda.md', title: '英伟达财报', area: 'out' as const, size: 512, mtimeMs: 4000, isDirectory: false },
+  ];
+  const collapsed = collapseSidebarOutputs(repeatedOutputs);
+  assert.equal(collapsed.length, 2, 'Identical title + kind deliverables should fold into a single clean row');
+  assert.equal(collapsed[0]?.kind, 'app');
+  assert.equal(collapsed[0]?.duplicateCount, 3);
+  assert.equal(collapsed[1]?.kind, 'doc');
+
+  const homeRailHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      visible: true,
+      open: true,
+      onOpenChange: () => undefined,
+      outputs: repeatedOutputs,
+      unseenOutputsCount: 0,
+      apps: [
+        {
+          id: 'foot',
+          title: 'Terminal',
+          kind: 'builtin',
+          category: 'system',
+          installed: true,
+          preinstalled: true,
+          running: true,
+          pid: 101,
+        },
+      ],
+      sessions: [
+        {
+          id: 's_hi',
+          agentId: 'default',
+          title: '哈喽哈喽。',
+          status: 'idle',
+          provider: 'gemini',
+          model: 'gemini-live-1',
+          createdAt: 1000,
+          updatedAt: 2000,
+        },
+      ],
+      activeSessionId: 's_hi',
+      widgetCount: 0,
+      onOpenOutputsBoard: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onLaunchApp: () => undefined,
+      onClearWidgets: () => undefined,
+      onSelectSession: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
+    }),
+  );
+  assert.match(homeRailHtml, /×3/, 'Folded duplicate outputs must show compact ×3 badge');
+  assert.match(homeRailHtml, /data-output-kind="app"/, 'HTML apps must be classified as app, not Web Pages');
+  assert.match(homeRailHtml, /data-app-id="foot"/, 'Apps micro-pills must be directly accessible on Home');
+  assert.doesNotMatch(homeRailHtml, /哈喽哈喽。/, 'Home rail must not dump noisy greeting Sessions on the main surface');
+  assert.doesNotMatch(homeRailHtml, /data-action="drill-sessions"/, 'Home rail omits unnecessary History entry');
+  assert.doesNotMatch(homeRailHtml, /data-action="new-session"/, 'Home rail omits unnecessary New Chat button');
+  assert.doesNotMatch(homeRailHtml, />Board</, 'Home rail omits redundant Board button next to clickable Outputs header');
+});
+
+test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D floating capsule eyes, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
+  const {
+    DEFAULT_ORB_STYLE,
+    normalizeClientOrbStyle,
+    resolveThemeAwareOrbStyle,
+  } = await import('../src/managed-agent/orb-style');
+  const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
+    '../src/managed-agent/ZeroSpiritOrb'
+  );
+  const { OrbAppearanceSettingsSection } = await import(
+    '../src/settings/OrbAppearanceSettingsSection'
+  );
+  const {
+    ORB_RADIUS_PX,
+    ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+    SpiritOrbDock,
+    resolveSafeRailPoint,
+    snapPointToSafeEdgeRail,
+  } = await import('../src/managed-agent/SpiritOrbDock');
+  const {
+    AgentActivityDrawer,
+    countNeedsYouDecisions,
+    isTrustedPhysicalEvent,
+  } = await import('../src/agent-island');
+
+  // 1. Default silhouette is 1:1 'sphere' (E-v13), legacy 'spirit' normalizes to 'sphere', and 'nebula' (Archetype 4) is supported
+  assert.equal(DEFAULT_ORB_STYLE.silhouette, 'sphere');
+  assert.equal(DEFAULT_ORB_STYLE.eyeStyle, 'capsule');
+  assert.equal(normalizeClientOrbStyle({ silhouette: 'spirit' }).silhouette, 'sphere');
+  assert.equal(normalizeClientOrbStyle({ preset: 'nebula' }).silhouette, 'nebula');
+  assert.equal(resolveThemeAwareOrbStyle({ preset: 'auto' }, 'light').bodyColor, '#ffffff');
+  assert.equal(resolveThemeAwareOrbStyle({ preset: 'auto' }, 'dark').bodyColor, '#07080d');
+
+  // 2. All 8 data-driven states (including Live Voice listening & transient step error wince) resolve deterministically
+  assert.equal(resolveZeroOrbState({}), 'idle');
+  assert.equal(resolveZeroOrbState({ configured: false }), 'dormant');
+  assert.equal(resolveZeroOrbState({ configured: false, isComposing: true }), 'dormant');
+  assert.equal(resolveZeroOrbState({ isComposing: true }), 'composing');
+  assert.equal(resolveZeroOrbState({ liveVoiceActive: true }), 'composing');
+  assert.equal(resolveZeroOrbState({ isRunning: true }), 'thinking');
+  assert.equal(
+    resolveZeroOrbState({ isRunning: true, transientError: true }),
+    'error',
+  );
+  assert.equal(
+    resolveZeroOrbState({ isRunning: true, activeToolName: 'hi0_screenshot' }),
+    'scanning',
+  );
+  assert.equal(
+    resolveZeroOrbState({
+      isRunning: true,
+      activeToolName: 'get_live_stage_snapshot',
+    }),
+    'scanning',
+  );
+  assert.equal(
+    resolveZeroOrbState({
+      isRunning: true,
+      activeToolName: 'hi0_execute',
+      activeToolInputPreview: 'await hi0.ui.observe()',
+    }),
+    'scanning',
+  );
+  assert.equal(
+    resolveZeroOrbState({
+      isRunning: true,
+      activeToolName: 'hi0_execute',
+      activeToolInputPreview: 'await hi0.shell("pnpm test")',
+    }),
+    'acting',
+  );
+  assert.equal(resolveZeroOrbState({ sessionStatus: 'waiting_question' }), 'needs_you');
+  assert.equal(resolveZeroOrbState({ sessionStatus: 'error' }), 'error');
+
+  for (const st of [
+    'dormant',
+    'idle',
+    'sleep',
+    'composing',
+    'thinking',
+    'scanning',
+    'acting',
+    'needs_you',
+    'error',
+  ] as const) {
+    const orbHtml = renderToStaticMarkup(
+      React.createElement(ZeroSpiritOrb, {
+        state: st,
+        hovered: st === 'idle' || st === 'acting',
+        interactive: false,
+      }),
+    );
+    assert.match(orbHtml, new RegExp(`data-visual="${st}"`));
+    assert.match(orbHtml, /feGaussianBlur stdDeviation="1\.35"/, '3D floating eye blur cushion');
+    assert.doesNotMatch(
+      orbHtml,
+      /zero-orb__spinner|zero-orb__wake-glyph/,
+      'E-v13 Spirit Orb never renders wireframe arc spinners or mouth chevrons',
+    );
+  }
+
+  const orbSettingsHtml = renderToStaticMarkup(
+    React.createElement(OrbAppearanceSettingsSection, { active: false, theme: 'light' }),
+  );
+  assert.match(orbSettingsHtml, /data-orb-preset="ink"/);
+  assert.match(orbSettingsHtml, /data-orb-preset="cloud"/);
+  assert.match(orbSettingsHtml, /data-orb-preset="auto"/);
+  assert.match(orbSettingsHtml, /data-orb-preset="nebula"/);
+
+  // 3. Edge-Rail magnetic snapping strictly respects Dynamic Island & top-right — □ × window control exclusion zones
+  const vp = { width: 1440, height: 900 };
+  const dropOnTopIsland = snapPointToSafeEdgeRail(718, 22, vp);
+  const resolvedTopIsland = resolveSafeRailPoint(dropOnTopIsland, vp);
+  assert.ok(
+    Math.abs(resolvedTopIsland.x - vp.width / 2) >= ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+    `Top rail must shift clear of Dynamic Island: got x=${resolvedTopIsland.x}`,
+  );
+  assert.ok(
+    resolvedTopIsland.y - ORB_RADIUS_PX >= 56,
+    `Top rail must keep >= 56px vertical clearance: got top=${resolvedTopIsland.y - ORB_RADIUS_PX}`,
+  );
+
+  const dropOnTopRightControls = snapPointToSafeEdgeRail(1428, 12, vp);
+  const resolvedTopRight = resolveSafeRailPoint(dropOnTopRightControls, vp);
+  assert.ok(
+    resolvedTopRight.y - ORB_RADIUS_PX >= 56,
+    `Top-right corner drop must stay >= 56px below window — □ × controls: got top=${resolvedTopRight.y - ORB_RADIUS_PX}`,
+  );
+
+  // 4. Duplex Ask vs Steer toggle & inline sidecarStream render in side-docked panel
+  const duplexPanelHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'panel',
+      session: {
+        id: 'sess_dup',
+        agentId: 'default-operator',
+        title: 'Multi-step build',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 1100,
+        messages: [],
+      },
+      streaming: {
+        sessionId: 'sess_dup',
+        text: '',
+        thought: 'Running step 2',
+        tools: [{ callId: 'c1', toolName: 'hi0_execute', status: 'running', startedAt: 1010 }],
+        startedAt: 1000,
+      },
+      sidecarStream: {
+        queryId: 'sq_1',
+        sessionId: 'sess_dup',
+        question: 'What step is currently running?',
+        answer: 'Currently executing **PHASE_ALPHA_4921** with zero interruption.',
+        status: 'completed',
+      },
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(duplexPanelHtml, /data-mode-option="ask"/);
+  assert.match(duplexPanelHtml, /data-mode-option="steer"/);
+  assert.match(duplexPanelHtml, /PHASE_ALPHA_4921/);
+  assert.match(duplexPanelHtml, /Sidecar/);
+
+  // 5. Top Dynamic Island single-source Managed Agent running capsule + NeedsYouTray physical-click gate
+  assert.equal(isTrustedPhysicalEvent({ isTrusted: false }), false);
+  assert.equal(isTrustedPhysicalEvent({ nativeEvent: { isTrusted: false }, isTrusted: true }), false);
+  assert.equal(isTrustedPhysicalEvent({ nativeEvent: { isTrusted: true } }), true);
+  assert.equal(
+    countNeedsYouDecisions({
+      pendingQuestion: {
+        requestId: 'rq_1',
+        sessionId: 's1',
+        createdAt: 100,
+        questions: [{ id: 'q1', question: 'Pick target?' }],
+      },
+      awaitingHuman: true,
+      blockedEgressDomain: 'api.example.com',
+      pendingApprovals: [{ id: 'ap_1', connector: 'github', tool: 'github_merge_pr' }],
+    }),
+    4,
+  );
+
+  const sereneIdleIslandHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: false,
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(sereneIdleIslandHtml, /data-serene="true"/);
+
+  const managedRunningIslandHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      managedRunning: true,
+      managedStatusSummary: 'hi0_execute · PHASE_ALPHA',
+      onStopManaged: () => undefined,
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(managedRunningIslandHtml, /data-state="working"/);
+  assert.match(managedRunningIslandHtml, /PHASE_ALPHA/);
+  assert.match(managedRunningIslandHtml, /data-action="stop-agent"/);
+
+  const needsYouIslandHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      pendingQuestion: {
+        requestId: 'rq_77',
+        sessionId: 's_77',
+        createdAt: 100,
+        questions: [
+          {
+            id: 'format',
+            header: 'Output',
+            question: 'Which report format do you prefer?',
+            options: [
+              { id: 'pdf', label: 'PDF' },
+              { id: 'html', label: 'HTML' },
+            ],
+          },
+        ],
+      },
+      pendingApprovals: [
+        {
+          id: 'appr_1',
+          connector: 'github',
+          toolName: 'github_merge_pr',
+          summary: 'Merge PR #42 into main',
+          argHash: '9f86d081884c7d65',
+        },
+      ],
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(needsYouIslandHtml, /data-mode="needs-you"/);
+  assert.match(needsYouIslandHtml, /Needs You/);
+  assert.match(needsYouIslandHtml, /Which report format do you prefer\?/);
+  assert.match(needsYouIslandHtml, /github_merge_pr/);
+  assert.match(needsYouIslandHtml, /#9f86d081/);
+  assert.match(needsYouIslandHtml, /data-action="approve-connector"/);
+});
+
+test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active worker turn without interruption', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth.js');
+  const {
+    applyManagedEventToSnapshot,
+    askManagedSession,
+    dismissManagedSidecar,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+    sendManagedPrompt,
+  } = await import('../src/managed-agent/useManagedAgent.js');
+
+  setMcpViewerTokenForTest('tok_duplex_test');
+  resetManagedAgentStoreForTest();
+
+  let snap = getManagedAgentSnapshot();
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 'sess_dup_1',
+    timestamp: 1000,
+    type: 'turn.started',
+    turnId: 'turn_1',
+    prompt: 'Run multi-phase task',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 2,
+    sessionId: 'sess_dup_1',
+    timestamp: 3500,
+    type: 'turn.heartbeat',
+    turnId: 'turn_1',
+    phase: 'executing_tool',
+    elapsedMs: 2500,
+    activeToolName: 'hi0_execute',
+    detail: 'PHASE_ALPHA_4921 · 128 B',
+  });
+  assert.equal(snap.heartbeatsBySession.sess_dup_1?.activeToolName, 'hi0_execute');
+  assert.equal(snap.heartbeatsBySession.sess_dup_1?.detail, 'PHASE_ALPHA_4921 · 128 B');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 3,
+    sessionId: 'sess_dup_1',
+    timestamp: 3600,
+    type: 'sidecar.started',
+    queryId: 'q_1',
+    question: 'Which phase is running?',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 4,
+    sessionId: 'sess_dup_1',
+    timestamp: 3700,
+    type: 'sidecar.delta',
+    queryId: 'q_1',
+    delta: 'Currently executing ',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 5,
+    sessionId: 'sess_dup_1',
+    timestamp: 3800,
+    type: 'sidecar.completed',
+    queryId: 'q_1',
+    question: 'Which phase is running?',
+    answer: 'Currently executing PHASE_ALPHA_4921.',
+    durationMs: 200,
+  });
+
+  assert.equal(snap.sessions[0]?.status, 'running');
+  assert.equal(snap.sidecarBySession.sess_dup_1?.length, 1);
+  assert.equal(snap.sidecarBySession.sess_dup_1?.[0]?.status, 'completed');
+  assert.match(snap.sidecarBySession.sess_dup_1?.[0]?.answer ?? '', /PHASE_ALPHA_4921/);
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 6,
+    sessionId: 'sess_dup_1',
+    timestamp: 6000,
+    type: 'turn.completed',
+    text: 'All phases done.',
+  });
+  assert.equal(snap.heartbeatsBySession.sess_dup_1, undefined);
+  assert.equal(snap.sessions[0]?.status, 'idle');
+
+  // Verify live store `sendManagedPrompt(..., 'ask')` -> `POST /api/managed/sessions/:id/ask`
+  const askCalls: string[] = [];
+  const mockAskFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    askCalls.push(url);
+    if (url === '/api/managed/sessions') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_live_ask',
+            agentId: 'default-operator',
+            title: 'Live Duplex',
+            status: 'running',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 100,
+            updatedAt: 100,
+            messages: [],
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === '/api/managed/sessions/sess_live_ask/ask') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          queryId: 'q_live_9',
+          question: 'What marker?',
+          answer: 'Marker PHASE_ALPHA_4921 is active.',
+          durationMs: 145,
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  await sendManagedPrompt('What marker?', 'ask', { fetchImpl: mockAskFetch });
+  const afterAsk = getManagedAgentSnapshot();
+  assert.ok(askCalls.includes('/api/managed/sessions/sess_live_ask/ask'));
+  assert.equal(afterAsk.sidecarBySession.sess_live_ask?.length, 1);
+  assert.equal(afterAsk.sidecarBySession.sess_live_ask?.[0]?.queryId, 'q_live_9');
+  assert.match(afterAsk.sidecarBySession.sess_live_ask?.[0]?.answer ?? '', /PHASE_ALPHA_4921/);
+
+  const directAsk = await askManagedSession('Second sidecar check?', {
+    sessionId: 'sess_live_ask',
+    fetchImpl: mockAskFetch,
+  });
+  assert.equal(directAsk?.status, 'completed');
+
+  dismissManagedSidecar('q_live_9', 'sess_live_ask');
+  assert.equal(getManagedAgentSnapshot().sidecarBySession.sess_live_ask?.length, 0);
+
+  resetManagedAgentStoreForTest();
+  setMcpViewerTokenForTest(null);
+});
+
+test('Shell convergence: ambient top Dynamic Island hides during idle & built-in Agent runs, surfaces on Needs You/intervention, and Spirit Orb preserves E-v13 matte sphere + capsule eyes + 6-anchor magnetic snapping + top-right inward avoidance', async () => {
+  const {
+    AgentActivityDrawer,
+    shouldShowAmbientDynamicIsland,
+  } = await import('../src/agent-island/AgentActivityDrawer');
+  const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
+    '../src/managed-agent/ZeroSpiritOrb'
+  );
+  const {
+    ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+    SPIRIT_ORB_MAGNETIC_ANCHORS,
+    SpiritOrbDock,
+    anchorToRailPosition,
+    resolveMagneticAnchorPoints,
+    resolveSafeRailPoint,
+    snapPointToMagneticAnchor,
+  } = await import('../src/managed-agent/SpiritOrbDock');
+
+  // 1. Dynamic Island ambient quiet mode: hidden during idle & built-in Agent runs, surfaces on Needs You / Takeover / Blocked / Paused / Locked / Toast / Open
+  assert.equal(
+    shouldShowAmbientDynamicIsland({
+      ambientHidden: true,
+      open: false,
+      needsYouCount: 0,
+      hasBlockedDomain: false,
+      isBlocked: false,
+      isPaused: false,
+      isLockedMode: false,
+      toastCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowAmbientDynamicIsland({
+      ambientHidden: true,
+      open: false,
+      needsYouCount: 1,
+      hasBlockedDomain: false,
+      isBlocked: false,
+      isPaused: false,
+      isLockedMode: false,
+      toastCount: 0,
+    }),
+    true,
+  );
+
+  const baseDrawerProps = {
+    open: false,
+    onOpenChange: () => undefined,
+    controlState: 'AGENT_CONTROL' as const,
+    entries: [],
+    recentOutputs: [],
+    recentClientCount: 0,
+    mcpClientsLoaded: true,
+    connectedAgentCount: 1,
+    managedRunning: true,
+    managedStatusSummary: 'hi0_execute · fetching sources',
+    blockedNotice: null,
+    onDismissBlocked: () => undefined,
+    onHandback: () => undefined,
+    onLockHuman: () => undefined,
+    onOpenOutput: () => undefined,
+  };
+
+  const quietRunningHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseDrawerProps,
+      ambientHidden: true,
+    }),
+  );
+  assert.equal(
+    quietRunningHtml,
+    '',
+    'Top Dynamic Island must stay completely hidden during built-in Agent execution when ambientHidden=true',
+  );
+
+  const interventionHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseDrawerProps,
+      ambientHidden: true,
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete CAPTCHA to continue',
+    }),
+  );
+  assert.match(interventionHtml, /hi0-di-shell/);
+  assert.match(interventionHtml, /Complete CAPTCHA to continue/);
+
+  // 2. Spirit Orb E-v13 restrained 9-state machine (speaking uses floating 3D capsule eyes; zero ^ ^ celebrate crescent eyes and zero top specular glare)
+  assert.equal(
+    resolveZeroOrbState({ isRunning: false, isSpeaking: true, liveVoiceActive: true }),
+    'speaking',
+  );
+  const speakingHtml = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, { state: 'speaking', interactive: false }),
+  );
+  assert.match(speakingHtml, /data-visual="speaking"/);
+  assert.match(
+    speakingHtml,
+    /class="zero-orb__eyes"[^>]*style="display:inline"/,
+    'speaking state must keep dignified E-v13 floating 3D vertical capsule eyes',
+  );
+  assert.match(
+    speakingHtml,
+    /class="zero-orb__eyes-path"[^>]*style="display:none"/,
+    'speaking state must not switch to path crescent eyes',
+  );
+
+  const orbSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    orbSrc,
+    /\bhappyCrescentPath\b|\bcelebrate\b|\bspecCrown\b|\bsilkSheen\b/,
+    'E-v13 Spirit Orb must keep zero ^ ^ happy crescent eyes and zero top specular glare',
+  );
+
+  // 3. 6-Anchor Magnetic Snapping (4 corners + top/bottom center) & Top-Right Inward Avoidance
+  const vp = { width: 1440, height: 900 };
+  const anchors = resolveMagneticAnchorPoints(vp, { topIslandVisible: false });
+  assert.deepEqual(
+    anchors.map((a) => a.anchor),
+    [...SPIRIT_ORB_MAGNETIC_ANCHORS],
+  );
+
+  assert.equal(snapPointToMagneticAnchor(60, 80, vp).anchor, 'top-left');
+  assert.equal(snapPointToMagneticAnchor(725, 70, vp).anchor, 'top-center');
+  assert.equal(snapPointToMagneticAnchor(1390, 95, vp).anchor, 'top-right');
+  assert.equal(snapPointToMagneticAnchor(80, 840, vp).anchor, 'bottom-left');
+  assert.equal(snapPointToMagneticAnchor(710, 860, vp).anchor, 'bottom-center');
+  assert.equal(snapPointToMagneticAnchor(1400, 850, vp).anchor, 'bottom-right');
+
+  // Top-center sits at true x = vw/2 when top banner is hidden, and shifts clear when top banner is visible
+  const topCenterClean = resolveSafeRailPoint(anchorToRailPosition('top-center'), vp, {
+    topIslandVisible: false,
+  });
+  assert.equal(topCenterClean.x, vp.width / 2);
+  const topCenterAvoid = resolveSafeRailPoint(anchorToRailPosition('top-center'), vp, {
+    topIslandVisible: true,
+  });
+  assert.ok(Math.abs(topCenterAvoid.x - vp.width / 2) >= ORB_TOP_ISLAND_EXCLUSION_HALF_PX);
+
+  // Top-right corner anchor points all tooltips/captions/panel INWARD (leftward & downward)
+  const topRightPt = resolveSafeRailPoint(anchorToRailPosition('top-right'), vp, {
+    topIslandVisible: false,
+  });
+  assert.equal(topRightPt.anchor, 'top-right');
+  assert.equal(topRightPt.verticalZone, 'top');
+  assert.equal(topRightPt.horizontalAlign, 'right');
+  assert.equal(topRightPt.panelSide, 'right');
+  assert.equal(topRightPt.tooltipPlacement, 'left');
+
+  // Verify Capsule running state exposes inline Stop control directly on the Spirit Orb
+  const runningCapsuleHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'capsule',
+      session: {
+        id: 'sess_run_orb',
+        agentId: 'default-operator',
+        title: 'Research sources',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 100,
+        updatedAt: 200,
+        messages: [],
+      },
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(runningCapsuleHtml, /hi0-spirit-capsule__stop-btn/);
+
+  // Verify pure minimal typing capsule: only '+' attach button + unobstructed input (zero send button, orb avatar, or chat-history chevron)
+  const idleCapsuleHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'capsule',
+      session: {
+        id: 'sess_min_cap',
+        agentId: 'default-operator',
+        title: 'Quick check',
+        status: 'idle',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 100,
+        updatedAt: 200,
+        messages: [
+          { id: 'm1', sessionId: 'sess_min_cap', role: 'user', text: 'Old question', createdAt: 110 },
+          { id: 'm2', sessionId: 'sess_min_cap', role: 'assistant', text: 'Old answer', createdAt: 120 },
+        ],
+      },
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(idleCapsuleHtml, /hi0-spirit-capsule__add-btn/);
+  assert.match(idleCapsuleHtml, /hi0-spirit-capsule__input/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__send-btn/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__orb/);
+  assert.doesNotMatch(idleCapsuleHtml, /Old question/);
+
+  // Verify active text streaming renders as an ephemeral single-turn reply above the capsule (never auto-popping a heavy chatbox)
+  const streamingReplyHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'capsule',
+      session: {
+        id: 'sess_ephem',
+        agentId: 'default-operator',
+        title: 'Quick check',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 100,
+        updatedAt: 200,
+        messages: [],
+      },
+      streaming: {
+        sessionId: 'sess_ephem',
+        text: 'Earth is an oblate spheroid.',
+        thought: '',
+        tools: [],
+        startedAt: 150,
+      },
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(streamingReplyHtml, /hi0-spirit-ephemeral-reply/);
+  assert.match(streamingReplyHtml, /Earth is an oblate spheroid\./);
+  assert.doesNotMatch(streamingReplyHtml, /hi0-spirit-shell--panel/);
+});
+
+test('SpiritOrbDock guards against accidental voice click-through and background-tab ephemeral reply leaks', async () => {
+  const {
+    ORB_COLLAPSE_VOICE_GUARD_MS,
+    shouldObserveRemoteTurnInWindow,
+    shouldOrbClickToggleVoice,
+  } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const {
+    applyManagedEventToSnapshot,
+    fetchManagedSessionDetail,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent.js');
+
+  assert.ok(ORB_COLLAPSE_VOICE_GUARD_MS >= 300);
+
+  // 1. Stray mouse click (`detail > 0`) without a matching orb `pointerdown` (e.g. `capsule -> orb` collapse click-through) NEVER activates voice
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 1,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 2. Click already handled by `pointerup` NEVER double-toggles
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: true,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 3. Keyboard activation inside post-collapse cooldown NEVER activates voice
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: false,
+      nowMs: 1_200,
+      guardUntilMs: 1_500,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 4. Hidden background tab NEVER starts Live Voice
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: true,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 5. Intentional keyboard activation (`detail === 0`) on focused visible orb button outside cooldown succeeds
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 1_500,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    true,
+  );
+
+  // 6. Remote turns are ONLY observed for ephemeral replies in visible + focused windows (never idle side-pane tabs)
+  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'hidden', hasFocus: false }), false);
+  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: false }), false);
+  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: true }), true);
+
+  // 7. `turn.completed` synthesizes sessionDetail immediately even if detail was not pre-hydrated,
+  //    and `fetchManagedSessionDetail` clears stale streaming state when a completed turn syncs via polling fallback.
+  resetManagedAgentStoreForTest();
+  let snap = getManagedAgentSnapshot();
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 10,
+    sessionId: 'sess_unhydrated',
+    timestamp: 2000,
+    type: 'turn.completed',
+    message: {
+      id: 'asst_fresh_10',
+      sessionId: 'sess_unhydrated',
+      role: 'assistant',
+      text: '我在的！',
+      createdAt: 2000,
+    },
+  });
+  assert.equal(snap.sessionDetails.sess_unhydrated?.messages.length, 1);
+  assert.equal(snap.sessionDetails.sess_unhydrated?.messages[0]?.text, '我在的！');
+
+  // Verify polling fallback (`fetchManagedSessionDetail`) clears `streamingBySession` once server returns `status: 'idle'`
+  resetManagedAgentStoreForTest();
+  const mockDetailFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        session: {
+          id: 'sess_poll_1',
+          agentId: 'default-operator',
+          title: '你好',
+          status: 'idle',
+          provider: 'gemini',
+          model: 'gemini-4-neon',
+          createdAt: 1000,
+          updatedAt: 2500,
+          messages: [
+            { id: 'u1', sessionId: 'sess_poll_1', role: 'user', text: '你好', createdAt: 1000 },
+            { id: 'a1', sessionId: 'sess_poll_1', role: 'assistant', text: '我在的！', createdAt: 2500 },
+          ],
+        },
+      }),
+      { status: 200 },
+    );
+  const fetched = await fetchManagedSessionDetail('sess_poll_1', mockDetailFetch);
+  assert.equal(fetched?.status, 'idle');
+  assert.equal(getManagedAgentSnapshot().sessionDetails.sess_poll_1?.messages.length, 2);
+  assert.equal(getManagedAgentSnapshot().streamingBySession.sess_poll_1, undefined);
+});
+
+test('Live Voice activation chime synthesizer and full-viewport ambient wake overlay render and schedule cleanly', async () => {
+  const { LIVE_VOICE_CHIME_PRESETS, playLiveVoiceChime } = await import(
+    '../src/managed-agent/live-voice-chime.js'
+  );
+  const { LiveVoiceAmbientOverlay } = await import(
+    '../src/managed-agent/LiveVoiceAmbientOverlay.js'
+  );
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
+
+  // 1. Acoustic envelope invariants: ultra-brief tactile micro-tap on start (<= 65ms, <= 0.036 gain
+  // so macOS CoreAudio VoiceProcessingIO AEC never suppresses opening speech), gentle resolving stop cadence
+  assert.equal(LIVE_VOICE_CHIME_PRESETS.start.length, 2);
+  assert.ok(
+    LIVE_VOICE_CHIME_PRESETS.start[1]!.frequencyHz > LIVE_VOICE_CHIME_PRESETS.start[0]!.frequencyHz,
+    'start chime must ascend in pitch',
+  );
+  assert.ok(
+    LIVE_VOICE_CHIME_PRESETS.stop[1]!.frequencyHz < LIVE_VOICE_CHIME_PRESETS.stop[0]!.frequencyHz,
+    'stop chime must descend in pitch',
+  );
+  for (const step of LIVE_VOICE_CHIME_PRESETS.start) {
+    assert.ok(step.peakGain > 0 && step.peakGain <= 0.04, 'whisper-light start tap avoids CoreAudio AEC suppression');
+    assert.ok(step.delaySec + step.durationSec <= 0.07, 'ultra-brief start tap finishes before opening speech');
+  }
+  for (const step of LIVE_VOICE_CHIME_PRESETS.stop) {
+    assert.ok(step.peakGain > 0 && step.peakGain <= 0.12, 'gentle gain prevents audio harshness');
+    assert.ok(step.delaySec + step.durationSec <= 0.27, 'short stop chime finishes cleanly');
+  }
+
+  // 2. Mock AudioContext scheduling test (twin detuned sines + soft shimmer per step, graceful null/closed fallback)
+  assert.equal(playLiveVoiceChime('start', { audioCtx: null }), false);
+
+  const startedFreqs: number[] = [];
+  const createParam = () => ({
+    value: 0,
+    setValueAtTime(v: number) {
+      this.value = v;
+    },
+    linearRampToValueAtTime() {},
+    exponentialRampToValueAtTime() {},
+  });
+  const mockCtx = {
+    currentTime: 1.0,
+    state: 'running' as AudioContextState,
+    destination: {},
+    createOscillator() {
+      const freq = createParam();
+      return {
+        type: 'sine' as OscillatorType,
+        frequency: freq,
+        detune: createParam(),
+        connect() {},
+        start() {
+          startedFreqs.push(freq.value);
+        },
+        stop() {},
+        disconnect() {},
+        onended: null,
+      };
+    },
+    createGain() {
+      return { gain: createParam(), connect() {}, disconnect() {} };
+    },
+    createBiquadFilter() {
+      return {
+        type: 'lowpass' as BiquadFilterType,
+        frequency: createParam(),
+        Q: createParam(),
+        connect() {},
+        disconnect() {},
+      };
+    },
+  };
+  assert.equal(playLiveVoiceChime('start', { audioCtx: mockCtx }), true);
+  assert.equal(startedFreqs.length, 6, '2 crisp micro-tap steps x (2 detuned sines + 1 soft shimmer)');
+  assert.ok(startedFreqs[0]! < startedFreqs[3]!, 'ascending tactile micro-tap');
+
+  // 3. Full-viewport WebGL LiveVoiceAmbientOverlay renders zero DOM when inactive, and mounts WebGL canvas when active
+  const inactiveHtml = renderToStaticMarkup(
+    React.createElement(LiveVoiceAmbientOverlay, {
+      active: false,
+      status: 'idle',
+      voiceLevel: 0,
+      originX: 720,
+      originY: 851,
+      anchor: 'bottom-center',
+      wakePulseSeq: 0,
+      docTheme: 'dark',
+      usePortal: false,
+    }),
+  );
+  assert.equal(inactiveHtml, '');
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(LiveVoiceAmbientOverlay, {
+      active: true,
+      status: 'listening',
+      voiceLevel: 0.42,
+      originX: 720,
+      originY: 851,
+      anchor: 'bottom-center',
+      wakePulseSeq: 1,
+      docTheme: 'dark',
+      usePortal: false,
+    }),
+  );
+  assert.match(activeHtml, /hi0-voice-ambient/);
+  assert.match(activeHtml, /aria-hidden="true"/);
+  assert.match(activeHtml, /data-status="listening"/);
+  assert.match(activeHtml, /hi0-voice-ambient__canvas/);
+  assert.match(activeHtml, /--hi0-voice-origin-x:720px/);
+  assert.doesNotMatch(activeHtml, /hi0-voice-ambient__ring/, 'no crude wireframe CSS rings');
+
+  // 4. SpiritOrbDock wires full-viewport WebGL ambient overlay cleanly with zero crude CSS circle halo on the orb
+  const liveDockHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      liveVoiceActive: true,
+      liveVoiceStatus: 'speaking',
+      voiceLevel: 0.55,
+      useSubtitlePortal: false,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(liveDockHtml, /hi0-voice-ambient/);
+  assert.match(liveDockHtml, /hi0-voice-ambient__canvas/);
+  assert.match(liveDockHtml, /data-status="speaking"/);
+  assert.doesNotMatch(liveDockHtml, /hi0-spirit-orb-voice-halo/);
+
+  // 5. macOS WKWebView CoreAudio VoiceProcessingIO guardrail:
+  // Neither live-voice-chime.ts nor SpiritOrbDock.tsx may allocate or trigger an AudioContext
+  // before getUserMedia() — chimes must run strictly on the single post-getUserMedia AudioContext.
+  const { readFileSync } = await import('node:fs');
+  const chimeSource = readFileSync(
+    new URL('../src/managed-agent/live-voice-chime.ts', import.meta.url),
+    'utf8',
+  );
+  const dockSource = readFileSync(
+    new URL('../src/managed-agent/SpiritOrbDock.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    chimeSource,
+    /new\s+(?:AudioContext|webkitAudioContext|Ctor)\s*\(/,
+    'live-voice-chime must never instantiate its own AudioContext before getUserMedia',
+  );
+  assert.doesNotMatch(
+    dockSource,
+    /playLiveVoiceChime/,
+    'SpiritOrbDock must not play chimes prior to getUserMedia inside click handlers',
+  );
+
+  // 6. Unfinished synthesizing deliverables must clear cleanly on voice stop/cancel while completed apps remain intact
+  const {
+    abortUnfinishedSpatialDeliverable,
+    getSpatialDeliverable,
+    getStashedDeliverableSnapshot,
+    resetSpatialDeliverableForTest,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store.js');
+  resetSpatialDeliverableForTest();
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_wip',
+    kind: 'html',
+    title: '中国象棋',
+    status: 'synthesizing',
+    final: false,
+  });
+  assert.equal(getSpatialDeliverable()?.synthesizing, true);
+  assert.equal(abortUnfinishedSpatialDeliverable(), true);
+  assert.equal(getSpatialDeliverable(), null, 'unfinished skeleton must vanish when voice/synthesis cancels');
+  assert.equal(getStashedDeliverableSnapshot().item, null, 'unfinished skeleton must not be stashed as garbage');
+
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_done',
+    kind: 'html',
+    title: '中国象棋',
+    html: '<!doctype html><html><body>ready</body></html>',
+    final: true,
+  });
+  assert.equal(abortUnfinishedSpatialDeliverable(), false, 'completed playable app must remain untouched on voice stop');
+  assert.equal(getSpatialDeliverable()?.outputId, 'iui_chess_done');
+  resetSpatialDeliverableForTest();
+
+  // 7. Humanized text-channel activity labels & pre-send long-paste collapsing helpers
+  const {
+    formatCompactElapsedClock,
+    formatManagedActivityLabel,
+    shouldCollapsePastedTextToChip,
+  } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const mockT = (key: string) => key;
+  assert.equal(formatManagedActivityLabel('quick_web_search', mockT), 'managed.activity.searching');
+  assert.equal(
+    formatManagedActivityLabel('synthesize_intelligent_ui', mockT),
+    'managed.activity.craftingUi',
+  );
+  assert.equal(formatManagedActivityLabel('open_url_or_app', mockT), 'managed.activity.browsing');
+  assert.equal(formatManagedActivityLabel('shell_exec', mockT), 'managed.activity.runningCommand');
+  assert.equal(formatManagedActivityLabel('unknown_internal_tool', mockT), 'managed.activity.working');
+  assert.equal(formatManagedActivityLabel(null, mockT), 'managed.stage.thinking');
+
+  assert.equal(shouldCollapsePastedTextToChip('https://example.com/brief'), false);
+  assert.equal(shouldCollapsePastedTextToChip('东京今天天气怎么样'), false);
+  assert.equal(shouldCollapsePastedTextToChip('Line 1\nLine 2\nLine 3\nLine 4'), true);
+  assert.equal(shouldCollapsePastedTextToChip('a'.repeat(240)), true);
+
+  assert.equal(formatCompactElapsedClock(2), '0:02');
+  assert.equal(formatCompactElapsedClock(65), '1:05');
+});
+
+test('2-stage BYOK auth -> model system flow filters non-chat models, fixes password mask font, and presents full 3-layer architecture', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS, mergeProviderModelInfos } = await import(
+    '../src/managed-agent/types'
+  );
+  const { OnboardingByokBrainForm } = await import('../src/onboarding/OnboardingByokBrainForm');
+  const { OnboardingModelSystemStep } = await import('../src/onboarding/OnboardingModelSystemStep');
+
+  // 1. Non-chat models (antigravity-*, *-computer-use*, *-image, *-live*) are filtered out and flagship models rank ahead of legacy 2.5
+  const geminiPreset = DEFAULT_MANAGED_PROVIDER_PRESETS.find((p) => p.id === 'gemini');
+  assert.ok(geminiPreset);
+  const merged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    liveIds: [
+      'antigravity-preview-05-2026',
+      'gemini-2.5-computer-use-preview-10-2025',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-image',
+      'gemini-2.5-pro',
+      'gemini-4-neon',
+      'gemini-helium',
+      'gemini-live-1',
+    ],
+  });
+  const mergedIds = merged.map((m) => m.id);
+  assert.ok(!mergedIds.includes('antigravity-preview-05-2026'));
+  assert.ok(!mergedIds.includes('gemini-2.5-computer-use-preview-10-2025'));
+  assert.ok(!mergedIds.includes('gemini-2.5-flash-image'));
+  assert.ok(!mergedIds.includes('gemini-live-1'));
+  assert.equal(mergedIds[0], 'auto');
+  assert.ok(mergedIds.indexOf('gemini-helium') < mergedIds.indexOf('gemini-2.5-flash'));
+  assert.ok(mergedIds.indexOf('gemini-4-neon') < mergedIds.indexOf('gemini-2.5-pro'));
+
+  // 2. Step 1 (Auth page) renders zero model picker dropdown
+  const authHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingByokBrainForm, {
+        active: false,
+        onSavedBrain: () => undefined,
+      }),
+    ),
+  );
+  assert.doesNotMatch(authHtml, /hi0-mpc__trigger/);
+  assert.match(authHtml, /Verify &amp; Continue|验证并继续/);
+
+  // 3. Step 2 (Model System page) renders Decision & Routing, Task Execution & Canvas tiers, and Live Duplex Voice
+  const geminiSystemHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingModelSystemStep, {
+        active: false,
+        savedBrain: {
+          providerId: 'gemini',
+          providerLabel: 'Gemini',
+          model: 'auto',
+          includesLiveVoice: true,
+          supportsFullGoogleStack: true,
+        },
+        geminiVoiceConfigured: true,
+        onFinish: () => undefined,
+      }),
+    ),
+  );
+  assert.match(geminiSystemHtml, /gemini-decision-2/);
+  assert.match(geminiSystemHtml, /gemini-helium/);
+  assert.match(geminiSystemHtml, /gemini-4-neon/);
+  assert.match(geminiSystemHtml, /gemini-4-carbon/);
+  assert.match(geminiSystemHtml, /gemini-live-1/);
+
+  // 4. Password fields use system UI font fallback so WKWebView never renders JetBrains Mono U+25CF tofu boxes
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const onboardingCss = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/onboarding.css'),
+    'utf8',
+  );
+  assert.match(consoleCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
+  assert.match(onboardingCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
+});

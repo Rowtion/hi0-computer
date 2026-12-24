@@ -1,0 +1,2484 @@
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import {
+  appendViewerTokenToUrl,
+  hubFetch,
+  onMcpViewerTokenChange,
+  requestMcpViewerTokenRefresh,
+} from '../lib/hub-auth';
+import {
+  DEFAULT_MANAGED_PROVIDER_PRESETS,
+  DEFAULT_MANAGED_PUBLIC_CONFIG,
+  extractEndpointHost,
+  getProviderMonogram,
+  isCustomRelayProviderId,
+  mergeProviderModelInfos,
+  mergeProviderPresets,
+  normalizeRelayProtocol,
+  type ManagedAgentStatusResponse,
+  type ManagedAuthKind,
+  type ManagedCustomRelayProfile,
+  type ManagedEffortMode,
+  type ManagedInputMode,
+  type ManagedMessage,
+  type ManagedModelInfo,
+  type ManagedProviderEntrySummary,
+  type ManagedProviderId,
+  type ManagedProviderModelsResponse,
+  type ManagedProviderPreset,
+  type ManagedProviderPublicConfig,
+  type ManagedRelayProtocol,
+  type ManagedSessionDetail,
+  type ManagedSessionEvent,
+  type ManagedSessionStatus,
+  type ManagedSessionSummary,
+  type ManagedSidecarStreamEntry,
+  type ManagedStreamingTurnState,
+  type ManagedToolTrace,
+  type ManagedTurnHeartbeat,
+} from './types';
+
+export interface ConnectedManagedProviderCard {
+  id: ManagedProviderId;
+  label: string;
+  monogram: string;
+  authKind: ManagedAuthKind;
+  isCustomRelay: boolean;
+  isActive: boolean;
+  protocol: ManagedRelayProtocol;
+  model: string;
+  baseUrl: string;
+  endpointHost: string;
+  hasApiKey: boolean;
+  maskedApiKey?: string;
+  oauthConnected: boolean;
+  oauthAccountLabel?: string;
+  lastLatencyMs?: number;
+  lastTestedAt?: number;
+  models: ManagedModelInfo[];
+}
+
+export interface ManagedAgentSnapshot {
+  loaded: boolean;
+  available: boolean;
+  configured: boolean;
+  config: ManagedProviderPublicConfig;
+  presets: readonly ManagedProviderPreset[];
+  discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
+  latencyByProvider: Readonly<Record<string, number>>;
+  sessions: readonly ManagedSessionSummary[];
+  selectedSessionId: string | null;
+  stageSessionId: string | null;
+  stageDismissedUpdatedAt: number | null;
+  activeSession: ManagedSessionSummary | null;
+  sessionDetails: Readonly<Record<string, ManagedSessionDetail>>;
+  streamingBySession: Readonly<Record<string, ManagedStreamingTurnState>>;
+  heartbeatsBySession: Readonly<Record<string, ManagedTurnHeartbeat>>;
+  sidecarBySession: Readonly<Record<string, readonly ManagedSidecarStreamEntry[]>>;
+  sending: boolean;
+  lastError: string | null;
+  lastSeq: number;
+}
+
+const STAGE_SESSION_STORAGE_KEY = 'hi0.managed.stageSessionId';
+
+function readPersistedStageSessionId(): string | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(STAGE_SESSION_STORAGE_KEY)?.trim() ?? '';
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedStageSessionId(id: string | null): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    if (id) {
+      sessionStorage.setItem(STAGE_SESSION_STORAGE_KEY, id);
+    } else {
+      sessionStorage.removeItem(STAGE_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or SSR sandbox errors
+  }
+}
+
+const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
+  loaded: false,
+  available: false,
+  configured: false,
+  config: DEFAULT_MANAGED_PUBLIC_CONFIG,
+  presets: DEFAULT_MANAGED_PROVIDER_PRESETS,
+  discoveredModelsByProvider: {},
+  latencyByProvider: {},
+  sessions: [],
+  selectedSessionId: null,
+  stageSessionId: null,
+  stageDismissedUpdatedAt: null,
+  activeSession: null,
+  sessionDetails: {},
+  streamingBySession: {},
+  heartbeatsBySession: {},
+  sidecarBySession: {},
+  sending: false,
+  lastError: null,
+  lastSeq: 0,
+};
+
+export function isManagedProviderConfigured(
+  config: ManagedProviderPublicConfig,
+  presets: readonly ManagedProviderPreset[] = DEFAULT_MANAGED_PROVIDER_PRESETS,
+  providerId: ManagedProviderId = config.activeProvider,
+): boolean {
+  const preset = presets.find((p) => p.id === providerId);
+  const entry = config.configuredProviders?.[providerId];
+  const customList = config.customProfiles ?? config.profiles ?? [];
+  const customProfile = customList.find((p) => (p.id || p.profileId) === providerId);
+  const isActive =
+    config.activeProvider === providerId || config.activeProfileId === providerId;
+  const authKind =
+    preset?.authKind ??
+    (providerId === 'codex' || providerId === 'grok'
+      ? 'oauth'
+      : providerId === 'ollama' || providerId === 'lmstudio'
+        ? 'optional_key'
+        : 'api_key');
+
+  if (authKind === 'oauth') {
+    return Boolean((isActive && config.oauthConnected) || entry?.oauthConnected);
+  }
+  if (authKind === 'optional_key') {
+    if (isActive) {
+      const baseUrl = config.baseUrl || entry?.baseUrl || preset?.defaultBaseUrl || '';
+      const model = config.model || entry?.model || preset?.defaultModel || '';
+      return Boolean(baseUrl.trim() && model.trim());
+    }
+    if (!entry) return false;
+    const baseUrl = entry.baseUrl || preset?.defaultBaseUrl || '';
+    const model = entry.model || preset?.defaultModel || '';
+    return Boolean(baseUrl.trim() && model.trim());
+  }
+  if (customProfile) {
+    return Boolean(
+      customProfile.hasApiKey ||
+        entry?.hasApiKey ||
+        (isActive && config.hasApiKey) ||
+        customProfile.baseUrl?.trim(),
+    );
+  }
+  if (isCustomRelayProviderId(providerId)) {
+    return Boolean(
+      (isActive && config.hasApiKey) ||
+        entry?.hasApiKey ||
+        (entry?.baseUrl && entry.baseUrl.trim() && entry?.model && entry.model.trim()),
+    );
+  }
+  return Boolean((isActive && config.hasApiKey) || entry?.hasApiKey);
+}
+
+export function listConnectedManagedProviders(
+  config: ManagedProviderPublicConfig,
+  presets: readonly ManagedProviderPreset[] = DEFAULT_MANAGED_PROVIDER_PRESETS,
+  discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>> = {},
+  latencyByProvider: Readonly<Record<string, number>> = {},
+): ConnectedManagedProviderCard[] {
+  const mergedPresets = mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, presets);
+  const presetMap = new Map<string, ManagedProviderPreset>();
+  for (const p of mergedPresets) {
+    presetMap.set(p.id, p);
+  }
+
+  const cardsById = new Map<string, ConnectedManagedProviderCard>();
+  const activeKey = config.activeProfileId || config.activeProvider;
+
+  const addCard = (
+    id: ManagedProviderId,
+    entry?: ManagedProviderEntrySummary,
+    profile?: ManagedCustomRelayProfile,
+  ) => {
+    const preset = presetMap.get(id);
+    const isActive = activeKey === id || (config.activeProvider === id && !config.activeProfileId);
+    if (!isManagedProviderConfigured(config, mergedPresets, id)) return;
+
+    const isRelay = Boolean(profile) || isCustomRelayProviderId(id);
+    const label =
+      profile?.label?.trim() ||
+      entry?.label?.trim() ||
+      preset?.label ||
+      (id.startsWith('custom:') ? id.slice(7) : id);
+    const authKind: ManagedAuthKind =
+      preset?.authKind ??
+      (id === 'codex' || id === 'grok'
+        ? 'oauth'
+        : id === 'ollama' || id === 'lmstudio'
+          ? 'optional_key'
+          : 'api_key');
+
+    const protocol = normalizeRelayProtocol(
+      profile?.protocol ??
+        entry?.protocol ??
+        (isActive ? config.protocol : undefined) ??
+        preset?.protocol ??
+        (id === 'anthropic' ? 'anthropic-messages' : 'openai-chat-completions'),
+    );
+
+    const baseUrl =
+      (isActive ? config.baseUrl : undefined) ||
+      profile?.baseUrl ||
+      entry?.baseUrl ||
+      preset?.defaultBaseUrl ||
+      '';
+    const model =
+      (isActive ? config.model : undefined) ||
+      profile?.model ||
+      entry?.model ||
+      preset?.defaultModel ||
+      '';
+    const hasApiKey = Boolean(
+      (isActive && config.hasApiKey) || profile?.hasApiKey || entry?.hasApiKey,
+    );
+    const maskedApiKey =
+      (isActive ? config.maskedApiKey : undefined) ||
+      profile?.maskedApiKey ||
+      entry?.maskedApiKey;
+    const oauthConnected = Boolean(
+      (isActive && config.oauthConnected) || entry?.oauthConnected,
+    );
+    const oauthAccountLabel =
+      (isActive ? config.oauthAccountLabel : undefined) || entry?.oauthAccountLabel;
+    const lastLatencyMs =
+      latencyByProvider[id] ??
+      profile?.lastLatencyMs ??
+      entry?.lastLatencyMs ??
+      (isActive ? config.lastLatencyMs : undefined);
+    const lastTestedAt =
+      profile?.lastTestedAt ??
+      entry?.lastTestedAt ??
+      (isActive ? config.lastTestedAt : undefined);
+
+    const models = mergeProviderModelInfos({
+      currentModel: model,
+      liveInfos: discoveredModelsByProvider[id],
+      entryInfos: profile?.modelInfos ?? entry?.modelInfos,
+      entryIds: profile?.models ?? entry?.models,
+      presetInfos: preset?.modelInfos,
+      presetIds: preset?.suggestedModels,
+    });
+
+    cardsById.set(id, {
+      id,
+      label,
+      monogram: preset?.monogram ?? getProviderMonogram(id, label),
+      authKind,
+      isCustomRelay: isRelay,
+      isActive,
+      protocol,
+      model,
+      baseUrl,
+      endpointHost: extractEndpointHost(baseUrl, preset?.defaultBaseUrl),
+      hasApiKey,
+      ...(maskedApiKey ? { maskedApiKey } : {}),
+      oauthConnected,
+      ...(oauthAccountLabel ? { oauthAccountLabel } : {}),
+      ...(typeof lastLatencyMs === 'number' ? { lastLatencyMs } : {}),
+      ...(typeof lastTestedAt === 'number' ? { lastTestedAt } : {}),
+      models,
+    });
+  };
+
+  // 1. Custom Relay Profiles from explicit array
+  for (const profile of config.customProfiles ?? config.profiles ?? []) {
+    const pid = (profile.id || profile.profileId) as ManagedProviderId | undefined;
+    if (!pid) continue;
+    addCard(pid, config.configuredProviders?.[pid], profile);
+  }
+
+  // 2. Configured providers record (both built-ins and custom:* keys)
+  for (const [rawId, entry] of Object.entries(config.configuredProviders ?? {})) {
+    if (!entry || cardsById.has(rawId)) continue;
+    addCard(rawId as ManagedProviderId, entry);
+  }
+
+  // 3. Built-in presets (in case activeProvider is configured directly on root config)
+  for (const preset of mergedPresets) {
+    if (cardsById.has(preset.id)) continue;
+    addCard(preset.id, config.configuredProviders?.[preset.id]);
+  }
+
+  // 4. Active custom provider not yet in configuredProviders
+  if (activeKey && !cardsById.has(activeKey)) {
+    addCard(activeKey as ManagedProviderId, config.configuredProviders?.[activeKey]);
+  }
+
+  return Array.from(cardsById.values()).sort((a, b) => {
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return 0;
+  });
+}
+
+export interface ParsedSseBatch {
+  events: ManagedSessionEvent[];
+  remainder: string;
+}
+
+/**
+ * Pure incremental SSE frame parser (`data: {...}\n\n`, ignoring `: ping` comments).
+ * Handles both LF (`\n\n`) and CRLF (`\r\n\r\n`) frame delimiters across arbitrary chunk splits.
+ */
+export function parseManagedSseChunk(buffer: string): ParsedSseBatch {
+  const normalized = buffer.replace(/\r\n/g, '\n');
+  const events: ManagedSessionEvent[] = [];
+  let cursor = 0;
+
+  while (true) {
+    const sepIdx = normalized.indexOf('\n\n', cursor);
+    if (sepIdx === -1) break;
+    const rawFrame = normalized.slice(cursor, sepIdx);
+    cursor = sepIdx + 2;
+
+    if (!rawFrame.trim()) continue;
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split('\n')) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const jsonRaw = dataLines.join('\n').trim();
+    if (!jsonRaw) continue;
+    try {
+      const parsed = JSON.parse(jsonRaw) as ManagedSessionEvent;
+      if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string' && typeof parsed.sessionId === 'string') {
+        events.push(parsed);
+      }
+    } catch {
+      // Ignore malformed frame
+    }
+  }
+
+  return {
+    events,
+    remainder: normalized.slice(cursor),
+  };
+}
+
+function upsertSessionSummary(
+  list: readonly ManagedSessionSummary[],
+  summary: ManagedSessionSummary,
+): ManagedSessionSummary[] {
+  const filtered = list.filter((s) => s.id !== summary.id);
+  const next = [summary, ...filtered];
+  return next.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function formatSessionTitlePreview(rawText: string): string {
+  const clean = rawText.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'New Session';
+  return clean.length <= 56 ? clean : `${clean.slice(0, 55)}…`;
+}
+
+function ensureStreamingState(
+  prev: ManagedStreamingTurnState | undefined,
+  sessionId: string,
+  timestamp: number,
+): ManagedStreamingTurnState {
+  if (prev) return prev;
+  return {
+    sessionId,
+    text: '',
+    thought: '',
+    tools: [],
+    startedAt: timestamp || Date.now(),
+    lastError: null,
+  };
+}
+
+/**
+ * Pure deterministic event reducer for Managed Agent SSE frames.
+ */
+export function applyManagedEventToSnapshot(
+  snap: ManagedAgentSnapshot,
+  ev: ManagedSessionEvent,
+): ManagedAgentSnapshot {
+  if (typeof ev.seq === 'number' && ev.seq > 0 && ev.seq <= snap.lastSeq) {
+    return snap;
+  }
+  const nextSeq = typeof ev.seq === 'number' && ev.seq > snap.lastSeq ? ev.seq : snap.lastSeq;
+  const sid = ev.sessionId;
+  const ts = ev.timestamp || Date.now();
+
+  const existingSummary =
+    snap.sessions.find((s) => s.id === sid) ??
+    (snap.activeSession?.id === sid ? snap.activeSession : null);
+
+  const baseSummary: ManagedSessionSummary = existingSummary ?? {
+    id: sid,
+    agentId: 'default-operator',
+    title: '',
+    status: 'running',
+    provider: snap.config.activeProvider,
+    model: snap.config.model,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  let sessions = snap.sessions;
+  let sessionDetails = snap.sessionDetails;
+  let streamingBySession = snap.streamingBySession;
+  let heartbeatsBySession = snap.heartbeatsBySession;
+  let sidecarBySession = snap.sidecarBySession;
+  let activeSession = snap.activeSession;
+  let stageSessionId = snap.stageSessionId;
+  let stageDismissedUpdatedAt = snap.stageDismissedUpdatedAt;
+  let lastError = snap.lastError;
+
+  const clearSessionHeartbeat = () => {
+    if (!heartbeatsBySession[sid]) return;
+    const nextHb = { ...heartbeatsBySession };
+    delete nextHb[sid];
+    heartbeatsBySession = nextHb;
+  };
+
+  const patchSummary = (patch: Partial<ManagedSessionSummary>) => {
+    const updated: ManagedSessionSummary = {
+      ...baseSummary,
+      ...patch,
+      updatedAt: Math.max(baseSummary.updatedAt, patch.updatedAt ?? ts),
+    };
+    sessions = upsertSessionSummary(sessions, updated);
+    if (activeSession?.id === sid || updated.status === 'running' || updated.status === 'waiting_question') {
+      activeSession = updated;
+    }
+    const existingDetail = sessionDetails[sid];
+    if (existingDetail) {
+      sessionDetails = {
+        ...sessionDetails,
+        [sid]: {
+          ...existingDetail,
+          ...updated,
+          messages: existingDetail.messages,
+        },
+      };
+    }
+    return updated;
+  };
+
+  const appendMessageToDetail = (msg: ManagedMessage) => {
+    const existingDetail = sessionDetails[sid];
+    if (!existingDetail) {
+      sessionDetails = {
+        ...sessionDetails,
+        [sid]: {
+          ...baseSummary,
+          updatedAt: Math.max(baseSummary.updatedAt, msg.createdAt || ts),
+          messages: [msg],
+        },
+      };
+      return;
+    }
+    if (existingDetail.messages.some((m) => m.id === msg.id)) return;
+    const optimisticIdx =
+      msg.role === 'user' && !msg.id.startsWith('local_')
+        ? existingDetail.messages.findIndex(
+            (m) =>
+              (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
+              m.role === 'user' &&
+              m.text === msg.text,
+          )
+        : -1;
+    const nextMessages =
+      optimisticIdx >= 0
+        ? existingDetail.messages.map((m, idx) => (idx === optimisticIdx ? msg : m))
+        : [...existingDetail.messages, msg];
+    sessionDetails = {
+      ...sessionDetails,
+      [sid]: {
+        ...existingDetail,
+        updatedAt: Math.max(existingDetail.updatedAt, msg.createdAt || ts),
+        messages: nextMessages,
+      },
+    };
+  };
+
+  switch (ev.type) {
+    case 'session.updated': {
+      const nextStatus = ev.session?.status ?? ev.status;
+      if (nextStatus === 'idle' || nextStatus === 'error' || nextStatus === 'cancelled') {
+        clearSessionHeartbeat();
+      }
+      if (ev.session) {
+        patchSummary(ev.session);
+      } else {
+        patchSummary({
+          ...(ev.status ? { status: ev.status } : {}),
+          ...(ev.title ? { title: ev.title } : {}),
+        });
+      }
+      break;
+    }
+
+    case 'turn.started': {
+      clearSessionHeartbeat();
+      const promptText = ev.userMessage?.text || ev.prompt || '';
+      patchSummary({
+        status: 'running',
+        pendingQuestion: null,
+        ...(promptText && (!baseSummary.title || baseSummary.title === 'New Session')
+          ? { title: formatSessionTitlePreview(promptText) }
+          : {}),
+        ...(promptText ? { lastMessagePreview: promptText.slice(0, 140) } : {}),
+      });
+      if (ev.userMessage) {
+        appendMessageToDetail(ev.userMessage);
+      }
+      streamingBySession = {
+        ...streamingBySession,
+        [sid]: {
+          sessionId: sid,
+          text: '',
+          thought: '',
+          tools: [],
+          startedAt: ts,
+          lastError: null,
+        },
+      };
+      stageSessionId = sid;
+      stageDismissedUpdatedAt = null;
+      lastError = null;
+      break;
+    }
+
+    case 'text.delta': {
+      const chunk = ev.delta ?? ev.text ?? '';
+      if (chunk) {
+        const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
+        const nextText = cur.text + chunk;
+        streamingBySession = {
+          ...streamingBySession,
+          [sid]: { ...cur, text: nextText },
+        };
+        patchSummary({
+          status: baseSummary.status === 'waiting_question' ? 'waiting_question' : 'running',
+          lastMessagePreview: nextText.slice(-160),
+        });
+      }
+      break;
+    }
+
+    case 'thought.delta': {
+      const chunk = ev.delta ?? ev.thought ?? '';
+      if (chunk) {
+        const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
+        streamingBySession = {
+          ...streamingBySession,
+          [sid]: { ...cur, thought: cur.thought + chunk },
+        };
+      }
+      break;
+    }
+
+    case 'tool.started': {
+      const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
+      const incoming = ev.tool ?? ev.trace;
+      const trace: ManagedToolTrace = incoming ?? {
+        callId: ev.callId || `tool_${ts}_${cur.tools.length}`,
+        toolName: ev.toolName || 'tool',
+        status: 'running',
+        startedAt: ts,
+        inputPreview: ev.inputPreview,
+      };
+      const filteredTools = cur.tools.filter((t) => t.callId !== trace.callId);
+      streamingBySession = {
+        ...streamingBySession,
+        [sid]: { ...cur, tools: [...filteredTools, trace] },
+      };
+      patchSummary({ status: 'running' });
+      break;
+    }
+
+    case 'tool.completed': {
+      const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
+      const incoming = ev.tool ?? ev.trace;
+      const targetCallId = incoming?.callId ?? ev.callId;
+      const nextTools = cur.tools.some((t) => t.callId === targetCallId)
+        ? cur.tools.map((t) =>
+            t.callId === targetCallId
+              ? {
+                  ...t,
+                  ...(incoming ?? {}),
+                  status: incoming?.status ?? ev.status ?? (ev.isError ? 'failed' : 'completed'),
+                  endedAt: incoming?.endedAt ?? ts,
+                  outputPreview: incoming?.outputPreview ?? ev.outputPreview ?? t.outputPreview,
+                  isError: incoming?.isError ?? ev.isError ?? t.isError,
+                }
+              : t,
+          )
+        : incoming
+          ? [...cur.tools, incoming]
+          : cur.tools;
+      streamingBySession = {
+        ...streamingBySession,
+        [sid]: { ...cur, tools: nextTools },
+      };
+      if (heartbeatsBySession[sid]?.phase === 'executing_tool') {
+        clearSessionHeartbeat();
+      }
+      break;
+    }
+
+    case 'question.asked': {
+      const q = ev.question ?? ev.request ?? null;
+      patchSummary({
+        status: 'waiting_question',
+        pendingQuestion: q,
+      });
+      stageSessionId = sid;
+      stageDismissedUpdatedAt = null;
+      break;
+    }
+
+    case 'question.answered': {
+      patchSummary({
+        status: 'running',
+        pendingQuestion: null,
+      });
+      break;
+    }
+
+    case 'steer.accepted': {
+      if (ev.message) {
+        appendMessageToDetail(ev.message);
+      } else if (ev.text) {
+        appendMessageToDetail({
+          id: `steer_${nextSeq || ts}`,
+          sessionId: sid,
+          role: 'user',
+          text: ev.text,
+          mode: 'steer',
+          createdAt: ts,
+        });
+      }
+      break;
+    }
+
+    case 'turn.completed': {
+      const curStream = streamingBySession[sid];
+      const finalText = ev.message?.text ?? ev.text ?? curStream?.text ?? '';
+      const assistantMsg: ManagedMessage | null =
+        ev.message ??
+        (finalText || (curStream && curStream.tools.length > 0)
+          ? {
+              id: `asst_${nextSeq || ts}`,
+              sessionId: sid,
+              role: 'assistant',
+              text: finalText,
+              thought: curStream?.thought || undefined,
+              toolTraces: curStream && curStream.tools.length > 0 ? curStream.tools : undefined,
+              createdAt: ts,
+              stopReason: ev.stopReason,
+            }
+          : null);
+      if (assistantMsg) {
+        appendMessageToDetail(assistantMsg);
+      }
+      const nextStreaming = { ...streamingBySession };
+      delete nextStreaming[sid];
+      streamingBySession = nextStreaming;
+      clearSessionHeartbeat();
+
+      patchSummary({
+        status: 'idle',
+        pendingQuestion: null,
+        ...(finalText ? { lastMessagePreview: finalText.slice(0, 180) } : {}),
+      });
+      stageSessionId = stageSessionId ?? sid;
+      break;
+    }
+
+    case 'turn.failed': {
+      const errMsg = ev.error || ev.message || 'Turn failed';
+      const isCancelled = Boolean(ev.cancelled) || /cancel|abort/i.test(errMsg);
+      const nextStatus: ManagedSessionStatus = isCancelled ? 'cancelled' : 'error';
+
+      const nextStreaming = { ...streamingBySession };
+      delete nextStreaming[sid];
+      streamingBySession = nextStreaming;
+      clearSessionHeartbeat();
+
+      patchSummary({
+        status: nextStatus,
+        pendingQuestion: null,
+        ...(!isCancelled ? { lastMessagePreview: errMsg.slice(0, 180) } : {}),
+      });
+      if (!isCancelled) {
+        lastError = errMsg;
+      }
+      break;
+    }
+
+    case 'turn.heartbeat': {
+      heartbeatsBySession = {
+        ...heartbeatsBySession,
+        [sid]: {
+          ...(ev.turnId ? { turnId: ev.turnId } : {}),
+          phase: ev.phase,
+          elapsedMs: ev.elapsedMs,
+          ...(ev.activeToolName ? { activeToolName: ev.activeToolName } : {}),
+          ...(ev.detail ? { detail: ev.detail } : {}),
+          timestamp: ts,
+        },
+      };
+      break;
+    }
+
+    case 'sidecar.started': {
+      const prevList = sidecarBySession[sid] ?? [];
+      const existingIdx = prevList.findIndex(
+        (item) =>
+          item.queryId === ev.queryId ||
+          (item.queryId.startsWith('local_ask_') &&
+            item.status === 'streaming' &&
+            item.question === ev.question),
+      );
+      const nextEntry: ManagedSidecarStreamEntry = {
+        queryId: ev.queryId,
+        sessionId: sid,
+        question: ev.question,
+        answer: existingIdx >= 0 ? prevList[existingIdx]!.answer : '',
+        status: 'streaming',
+        timestamp: ts,
+      };
+      const nextList =
+        existingIdx >= 0
+          ? prevList.map((item, idx) => (idx === existingIdx ? nextEntry : item))
+          : [...prevList.slice(-7), nextEntry];
+      sidecarBySession = {
+        ...sidecarBySession,
+        [sid]: nextList,
+      };
+      break;
+    }
+
+    case 'sidecar.delta': {
+      const prevList = sidecarBySession[sid] ?? [];
+      const existingIdx = prevList.findIndex((item) => item.queryId === ev.queryId);
+      const nextList =
+        existingIdx >= 0
+          ? prevList.map((item, idx) =>
+              idx === existingIdx
+                ? { ...item, answer: item.answer + ev.delta, timestamp: ts }
+                : item,
+            )
+          : [
+              ...prevList.slice(-7),
+              {
+                queryId: ev.queryId,
+                sessionId: sid,
+                question: '',
+                answer: ev.delta,
+                status: 'streaming' as const,
+                timestamp: ts,
+              },
+            ];
+      sidecarBySession = {
+        ...sidecarBySession,
+        [sid]: nextList,
+      };
+      break;
+    }
+
+    case 'sidecar.completed': {
+      const prevList = sidecarBySession[sid] ?? [];
+      const existingIdx = prevList.findIndex(
+        (item) =>
+          item.queryId === ev.queryId ||
+          (item.queryId.startsWith('local_ask_') && item.question === ev.question),
+      );
+      const baseEntry = existingIdx >= 0 ? prevList[existingIdx]! : null;
+      const completedEntry: ManagedSidecarStreamEntry = {
+        queryId: ev.queryId,
+        sessionId: sid,
+        question: ev.question || baseEntry?.question || '',
+        answer: ev.answer || baseEntry?.answer || '',
+        status: 'completed',
+        durationMs: ev.durationMs,
+        timestamp: ts,
+      };
+      const nextList =
+        existingIdx >= 0
+          ? prevList.map((item, idx) => (idx === existingIdx ? completedEntry : item))
+          : [...prevList.slice(-7), completedEntry];
+      sidecarBySession = {
+        ...sidecarBySession,
+        [sid]: nextList,
+      };
+      break;
+    }
+
+    case 'sidecar.failed': {
+      const prevList = sidecarBySession[sid] ?? [];
+      const existingIdx = prevList.findIndex(
+        (item) =>
+          item.queryId === ev.queryId ||
+          (item.queryId.startsWith('local_ask_') && item.status === 'streaming'),
+      );
+      const baseEntry = existingIdx >= 0 ? prevList[existingIdx]! : null;
+      const failedEntry: ManagedSidecarStreamEntry = {
+        queryId: ev.queryId,
+        sessionId: sid,
+        question: baseEntry?.question ?? '',
+        answer: baseEntry?.answer ?? '',
+        status: 'failed',
+        error: ev.error,
+        timestamp: ts,
+      };
+      const nextList =
+        existingIdx >= 0
+          ? prevList.map((item, idx) => (idx === existingIdx ? failedEntry : item))
+          : [...prevList.slice(-7), failedEntry];
+      sidecarBySession = {
+        ...sidecarBySession,
+        [sid]: nextList,
+      };
+      break;
+    }
+  }
+
+  return {
+    ...snap,
+    sessions,
+    sessionDetails,
+    streamingBySession,
+    heartbeatsBySession,
+    sidecarBySession,
+    activeSession,
+    stageSessionId,
+    stageDismissedUpdatedAt,
+    lastError,
+    lastSeq: nextSeq,
+  };
+}
+
+// ============================================================================
+// Shared External Store (Single SSE Stream + Instant Cross-Component Sync)
+// ============================================================================
+
+let snapshot: ManagedAgentSnapshot = INITIAL_SNAPSHOT;
+const listeners = new Set<() => void>();
+let activeLeases = 0;
+let sseAbortController: AbortController | null = null;
+let sseReconnectTimer: number | null = null;
+let sseWatchdogTimer: number | null = null;
+let sseReconnectAttempt = 0;
+let lastSseByteAt = 0;
+const lastSseEventAtBySession = new Map<string, number>();
+const runningTurnPollTimers = new Map<string, number>();
+let viewerTokenUnsub: (() => void) | null = null;
+let wakeListenersAttached = false;
+
+const SSE_STALL_TIMEOUT_MS = 35_000;
+const SSE_WAKE_STALE_MS = 20_000;
+const RUNNING_TURN_POLL_INTERVAL_MS = 1_500;
+const RUNNING_TURN_POLL_SSE_GRACE_MS = 1_800;
+const RUNNING_TURN_POLL_MAX_DURATION_MS = 180_000;
+
+function stopRunningTurnPoll(sessionId: string): void {
+  const timer = runningTurnPollTimers.get(sessionId);
+  if (timer !== undefined && typeof window !== 'undefined') {
+    window.clearInterval(timer);
+  }
+  runningTurnPollTimers.delete(sessionId);
+}
+
+function stopAllRunningTurnPolls(): void {
+  for (const sid of Array.from(runningTurnPollTimers.keys())) {
+    stopRunningTurnPoll(sid);
+  }
+}
+
+function ensureRunningTurnPoll(sessionId: string, fetchImpl?: typeof fetch): void {
+  if (!sessionId || typeof window === 'undefined' || fetchImpl) return;
+  if (runningTurnPollTimers.has(sessionId)) return;
+  const startedAt = Date.now();
+  const timer = window.setInterval(() => {
+    if (Date.now() - startedAt > RUNNING_TURN_POLL_MAX_DURATION_MS) {
+      stopRunningTurnPoll(sessionId);
+      return;
+    }
+    const detail = snapshot.sessionDetails[sessionId];
+    const summary = snapshot.sessions.find((s) => s.id === sessionId);
+    const curStatus = detail?.status ?? summary?.status ?? null;
+    if (curStatus !== 'running') {
+      stopRunningTurnPoll(sessionId);
+      return;
+    }
+    const lastEvAt = lastSseEventAtBySession.get(sessionId) ?? 0;
+    if (Date.now() - lastEvAt < RUNNING_TURN_POLL_SSE_GRACE_MS) {
+      return;
+    }
+    void fetchManagedSessionDetail(sessionId);
+  }, RUNNING_TURN_POLL_INTERVAL_MS);
+  runningTurnPollTimers.set(sessionId, timer);
+}
+
+function emitChange(): void {
+  for (const listener of Array.from(listeners)) {
+    listener();
+  }
+}
+
+function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapshot): void {
+  const next = updater(snapshot);
+  if (next === snapshot) return;
+  snapshot = next;
+  emitChange();
+}
+
+export function getManagedAgentSnapshot(): ManagedAgentSnapshot {
+  return snapshot;
+}
+
+export function resetManagedAgentStoreForTest(): void {
+  stopManagedSseStream();
+  stopAllRunningTurnPolls();
+  lastSseByteAt = 0;
+  lastSseEventAtBySession.clear();
+  snapshot = INITIAL_SNAPSHOT;
+  emitChange();
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export async function refreshManagedProviders(
+  fetchImpl?: typeof fetch,
+): Promise<readonly ManagedProviderPreset[]> {
+  try {
+    const res = await hubFetch('/api/managed/providers', { cache: 'no-store' }, fetchImpl);
+    if (!res.ok) return snapshot.presets;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      providers?: ManagedProviderPreset[];
+      presets?: ManagedProviderPreset[];
+    };
+    const list = data.providers ?? data.presets;
+    if (Array.isArray(list) && list.length > 0) {
+      const merged = mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, list);
+      setSnapshot((prev) => ({
+        ...prev,
+        presets: merged,
+      }));
+      return merged;
+    }
+  } catch {
+    // Fallback to built-in presets silently
+  }
+  return snapshot.presets;
+}
+
+export function recordDiscoveredManagedModels(
+  providerId: ManagedProviderId,
+  models?: readonly string[],
+  modelInfos?: readonly ManagedModelInfo[],
+): readonly ManagedModelInfo[] {
+  const merged = mergeProviderModelInfos({
+    liveInfos: modelInfos,
+    liveIds: models,
+    entryInfos: snapshot.discoveredModelsByProvider[providerId],
+  });
+  if (merged.length > 0) {
+    setSnapshot((prev) => ({
+      ...prev,
+      discoveredModelsByProvider: {
+        ...prev.discoveredModelsByProvider,
+        [providerId]: merged,
+      },
+    }));
+  }
+  return merged;
+}
+
+export function recordManagedProviderLatency(
+  providerId: ManagedProviderId,
+  latencyMs: number,
+): void {
+  if (!Number.isFinite(latencyMs) || latencyMs <= 0) return;
+  const rounded = Math.max(1, Math.round(latencyMs));
+  setSnapshot((prev) => ({
+    ...prev,
+    latencyByProvider: {
+      ...prev.latencyByProvider,
+      [providerId]: rounded,
+    },
+  }));
+}
+
+export async function fetchManagedProviderModels(
+  params: {
+    providerId: ManagedProviderId;
+    baseUrl?: string;
+    apiKey?: string;
+    protocol?: ManagedRelayProtocol;
+  },
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: boolean; models: ManagedModelInfo[]; error?: string }> {
+  try {
+    const isRelay = isCustomRelayProviderId(params.providerId);
+    const res = await hubFetch(
+      '/api/managed/providers/models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: params.providerId,
+          providerId: params.providerId,
+          ...(isRelay ? { profileId: params.providerId } : {}),
+          ...(params.protocol ? { protocol: params.protocol } : {}),
+          ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+          ...(params.apiKey?.trim() ? { apiKey: params.apiKey.trim() } : {}),
+        }),
+      },
+      fetchImpl,
+    );
+    const data = (await res
+      .json()
+      .catch(() => ({ ok: false }))) as ManagedProviderModelsResponse;
+    if (!res.ok || data.ok === false) {
+      return {
+        ok: false,
+        models: [...(snapshot.discoveredModelsByProvider[params.providerId] ?? [])],
+        error: data.error || `HTTP ${res.status}`,
+      };
+    }
+    const recorded = recordDiscoveredManagedModels(
+      params.providerId,
+      data.models,
+      data.modelInfos,
+    );
+    return { ok: true, models: [...recorded] };
+  } catch (err) {
+    return {
+      ok: false,
+      models: [...(snapshot.discoveredModelsByProvider[params.providerId] ?? [])],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function quickSwitchManagedModel(
+  params: {
+    providerId?: ManagedProviderId;
+    model?: string;
+    baseUrl?: string;
+    protocol?: ManagedRelayProtocol;
+    effortMode?: ManagedEffortMode;
+  },
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: boolean; error?: string }> {
+  const nextProvider = params.providerId ?? snapshot.config.activeProvider;
+  const isRelay = isCustomRelayProviderId(nextProvider);
+  const payload: Record<string, unknown> = {
+    activeProvider: nextProvider,
+    provider: nextProvider,
+    providerId: nextProvider,
+    ...(isRelay ? { profileId: nextProvider, activeProfileId: nextProvider } : {}),
+    ...(params.model?.trim() ? { model: params.model.trim() } : {}),
+    ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+    ...(params.protocol ? { protocol: params.protocol } : {}),
+    ...(params.effortMode ? { effortMode: params.effortMode } : {}),
+    setActive: true,
+  };
+
+  setSnapshot((prev) => ({
+    ...prev,
+    config: {
+      ...prev.config,
+      activeProvider: nextProvider,
+      ...(params.model?.trim() ? { model: params.model.trim() } : {}),
+      ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+      ...(params.protocol ? { protocol: params.protocol } : {}),
+      ...(params.effortMode ? { effortMode: params.effortMode } : {}),
+    },
+  }));
+
+  try {
+    const res = await hubFetch(
+      '/api/managed/providers/config',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({ ok: false }))) as {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false) {
+      await refreshManagedStatus(fetchImpl);
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    await refreshManagedStatus(fetchImpl);
+    return { ok: true };
+  } catch (err) {
+    await refreshManagedStatus(fetchImpl);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function removeManagedProvider(
+  providerId: ManagedProviderId,
+  opts?: { authKind?: ManagedAuthKind },
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const isOAuth =
+      opts?.authKind === 'oauth' || providerId === 'codex' || providerId === 'grok';
+    if (isOAuth) {
+      const res = await hubFetch(
+        '/api/managed/oauth/logout',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerId, provider: providerId }),
+        },
+        fetchImpl,
+      );
+      if (!res.ok) {
+        return { ok: false, error: `HTTP ${res.status}` };
+      }
+      await refreshManagedStatus(fetchImpl);
+      return { ok: true };
+    }
+
+    let res = await hubFetch(
+      `/api/managed/providers/${encodeURIComponent(providerId)}`,
+      { method: 'DELETE' },
+      fetchImpl,
+    );
+    if (res.status === 404 && isCustomRelayProviderId(providerId)) {
+      res = await hubFetch(
+        `/api/managed/providers/profiles/${encodeURIComponent(providerId)}`,
+        { method: 'DELETE' },
+        fetchImpl,
+      );
+    }
+    if (res.status === 404) {
+      res = await hubFetch(
+        '/api/managed/providers/config',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: providerId,
+            providerId,
+            clearApiKey: true,
+          }),
+        },
+        fetchImpl,
+      );
+    }
+    const data = (await res.json().catch(() => ({ ok: res.ok }))) as {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    await refreshManagedProviders(fetchImpl);
+    await refreshManagedStatus(fetchImpl);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function fetchManagedSessionDetail(
+  sessionId: string,
+  fetchImpl?: typeof fetch,
+): Promise<ManagedSessionDetail | null> {
+  if (!sessionId) return null;
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(sessionId)}`,
+      { cache: 'no-store' },
+      fetchImpl,
+    );
+    if (res.status === 401) {
+      requestMcpViewerTokenRefresh();
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = (await res.json()) as
+      | { ok?: boolean; session?: ManagedSessionDetail }
+      | ManagedSessionDetail;
+    const detail =
+      'session' in data && data.session
+        ? data.session
+        : 'id' in data && Array.isArray((data as ManagedSessionDetail).messages)
+          ? (data as ManagedSessionDetail)
+          : null;
+    if (!detail) return null;
+    const isStillActive =
+      detail.status === 'running' ||
+      detail.status === 'waiting_question' ||
+      detail.status === 'waiting_human';
+    if (!isStillActive) {
+      stopRunningTurnPoll(detail.id);
+    }
+    setSnapshot((prev) => {
+      let nextStreaming = prev.streamingBySession;
+      let nextHeartbeats = prev.heartbeatsBySession;
+      if (!isStillActive) {
+        if (detail.id in nextStreaming) {
+          const copy = { ...nextStreaming };
+          delete copy[detail.id];
+          nextStreaming = copy;
+        }
+        if (detail.id in nextHeartbeats) {
+          const copy = { ...nextHeartbeats };
+          delete copy[detail.id];
+          nextHeartbeats = copy;
+        }
+      }
+      return {
+        ...prev,
+        sessions: upsertSessionSummary(prev.sessions, detail),
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [detail.id]: detail,
+        },
+        streamingBySession: nextStreaming,
+        heartbeatsBySession: nextHeartbeats,
+        activeSession: prev.activeSession?.id === detail.id ? detail : prev.activeSession,
+      };
+    });
+    return detail;
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<void> {
+  try {
+    const res = await hubFetch('/api/managed/status', { cache: 'no-store' }, fetchImpl);
+    if (res.status === 401) {
+      requestMcpViewerTokenRefresh();
+      return;
+    }
+    if (!res.ok) {
+      setSnapshot((prev) => ({ ...prev, loaded: true }));
+      return;
+    }
+    const data = (await res.json()) as Partial<ManagedAgentStatusResponse>;
+    if (!data || typeof data !== 'object') return;
+
+    const nextConfig: ManagedProviderPublicConfig = {
+      ...DEFAULT_MANAGED_PUBLIC_CONFIG,
+      ...(data.config ?? {}),
+    };
+    const recent = Array.isArray(data.recentSessions) ? data.recentSessions : [];
+    const active = data.activeSession ?? null;
+    let mergedSessions = [...recent];
+    if (active) {
+      mergedSessions = upsertSessionSummary(mergedSessions, active);
+    }
+    const configured =
+      typeof data.configured === 'boolean'
+        ? data.configured
+        : isManagedProviderConfigured(nextConfig, snapshot.presets) ||
+          listConnectedManagedProviders(nextConfig, snapshot.presets).length > 0;
+
+    const runningOrWaiting =
+      (active &&
+      (active.status === 'running' ||
+        active.status === 'waiting_question' ||
+        active.status === 'waiting_human')
+        ? active
+        : mergedSessions.find(
+            (s) =>
+              s.status === 'running' ||
+              s.status === 'waiting_question' ||
+              s.status === 'waiting_human',
+          )) ?? null;
+
+    const persistedStageId = readPersistedStageSessionId();
+    const restoredStageId =
+      runningOrWaiting?.id ??
+      (prevStageCandidate(snapshot.stageSessionId, persistedStageId, mergedSessions));
+
+    setSnapshot((prev) => ({
+      ...prev,
+      loaded: true,
+      available: true,
+      configured,
+      config: nextConfig,
+      activeSession: active ?? runningOrWaiting,
+      sessions: mergedSessions.length > 0 ? mergedSessions : prev.sessions,
+      selectedSessionId:
+        prev.selectedSessionId && mergedSessions.some((s) => s.id === prev.selectedSessionId)
+          ? prev.selectedSessionId
+          : runningOrWaiting?.id ?? active?.id ?? mergedSessions[0]?.id ?? prev.selectedSessionId,
+      stageSessionId:
+        runningOrWaiting?.id ??
+        (prev.stageSessionId && mergedSessions.some((s) => s.id === prev.stageSessionId)
+          ? prev.stageSessionId
+          : restoredStageId),
+    }));
+
+    const targetDetailId = runningOrWaiting?.id ?? restoredStageId ?? active?.id;
+    if (targetDetailId) {
+      const cachedDetail = snapshot.sessionDetails[targetDetailId];
+      const serverSummary = mergedSessions.find((s) => s.id === targetDetailId) ?? null;
+      const isStale =
+        !cachedDetail ||
+        (serverSummary !== null &&
+          (serverSummary.updatedAt > cachedDetail.updatedAt ||
+            serverSummary.status !== cachedDetail.status));
+      if (isStale) {
+        void fetchManagedSessionDetail(targetDetailId, fetchImpl);
+      }
+      if (serverSummary?.status === 'running') {
+        ensureRunningTurnPoll(targetDetailId, fetchImpl);
+      }
+    }
+  } catch {
+    setSnapshot((prev) => ({ ...prev, loaded: true }));
+  }
+}
+
+function prevStageCandidate(
+  currentId: string | null,
+  persistedId: string | null,
+  sessions: readonly ManagedSessionSummary[],
+): string | null {
+  if (currentId && sessions.some((s) => s.id === currentId)) return currentId;
+  if (persistedId && sessions.some((s) => s.id === persistedId)) return persistedId;
+  return null;
+}
+
+export async function selectManagedSession(
+  id: string | null,
+  opts?: { openOnStage?: boolean; fetchImpl?: typeof fetch },
+): Promise<ManagedSessionDetail | null> {
+  if (!id) {
+    setSnapshot((prev) => ({
+      ...prev,
+      selectedSessionId: null,
+    }));
+    return null;
+  }
+  setSnapshot((prev) => ({
+    ...prev,
+    selectedSessionId: id,
+    ...(opts?.openOnStage ? { stageSessionId: id, stageDismissedUpdatedAt: null } : {}),
+  }));
+  return fetchManagedSessionDetail(id, opts?.fetchImpl);
+}
+
+export async function createManagedSession(
+  title?: string,
+  fetchImpl?: typeof fetch,
+): Promise<ManagedSessionSummary | null> {
+  try {
+    const res = await hubFetch(
+      '/api/managed/sessions',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(title?.trim() ? { title: title.trim() } : {}),
+      },
+      fetchImpl,
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      session?: ManagedSessionDetail | ManagedSessionSummary;
+    };
+    const created = data.session ?? null;
+    if (!created) return null;
+    const detail: ManagedSessionDetail = {
+      ...created,
+      messages: 'messages' in created && Array.isArray(created.messages) ? created.messages : [],
+    };
+    setSnapshot((prev) => ({
+      ...prev,
+      sessions: upsertSessionSummary(prev.sessions, created),
+      selectedSessionId: created.id,
+      stageSessionId: created.id,
+      stageDismissedUpdatedAt: null,
+      activeSession: created,
+      sessionDetails: {
+        ...prev.sessionDetails,
+        [created.id]: detail,
+      },
+    }));
+    return created;
+  } catch {
+    return null;
+  }
+}
+
+export async function renameManagedSession(
+  id: string,
+  rawTitle: string,
+  fetchImpl?: typeof fetch,
+): Promise<ManagedSessionSummary | null> {
+  const title = rawTitle.replace(/\s+/g, ' ').trim();
+  if (!id || !title) return null;
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+      },
+      fetchImpl,
+    );
+    if (res.status === 401) {
+      requestMcpViewerTokenRefresh();
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({ ok: true }))) as
+      | { ok?: boolean; session?: ManagedSessionSummary | ManagedSessionDetail }
+      | ManagedSessionSummary;
+    if ('ok' in data && data.ok === false) return null;
+
+    const serverSession =
+      'session' in data && data.session
+        ? data.session
+        : 'id' in data && typeof data.id === 'string'
+          ? (data as ManagedSessionSummary)
+          : null;
+
+    let resolved: ManagedSessionSummary | null = serverSession
+      ? { ...serverSession, title: serverSession.title?.trim() || title }
+      : null;
+
+    setSnapshot((prev) => {
+      const existing =
+        prev.sessions.find((s) => s.id === id) ??
+        (prev.activeSession?.id === id ? prev.activeSession : null);
+      const updated: ManagedSessionSummary | null = resolved
+        ? existing
+          ? { ...existing, ...resolved }
+          : resolved
+        : existing
+          ? { ...existing, title }
+          : null;
+      if (!updated) return prev;
+      resolved = updated;
+      const existingDetail = prev.sessionDetails[id];
+      return {
+        ...prev,
+        sessions: upsertSessionSummary(prev.sessions, updated),
+        activeSession: prev.activeSession?.id === id ? updated : prev.activeSession,
+        sessionDetails: existingDetail
+          ? {
+              ...prev.sessionDetails,
+              [id]: {
+                ...existingDetail,
+                ...updated,
+                messages: existingDetail.messages,
+              },
+            }
+          : prev.sessionDetails,
+      };
+    });
+
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteManagedSession(
+  id: string,
+  fetchImpl?: typeof fetch,
+): Promise<boolean> {
+  if (!id) return false;
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      fetchImpl,
+    );
+    if (!res.ok) return false;
+    setSnapshot((prev) => {
+      const remaining = prev.sessions.filter((s) => s.id !== id);
+      const nextDetails = { ...prev.sessionDetails };
+      delete nextDetails[id];
+      const nextStreaming = { ...prev.streamingBySession };
+      delete nextStreaming[id];
+      const nextHeartbeats = { ...prev.heartbeatsBySession };
+      delete nextHeartbeats[id];
+      const nextSidecar = { ...prev.sidecarBySession };
+      delete nextSidecar[id];
+      return {
+        ...prev,
+        sessions: remaining,
+        sessionDetails: nextDetails,
+        streamingBySession: nextStreaming,
+        heartbeatsBySession: nextHeartbeats,
+        sidecarBySession: nextSidecar,
+        selectedSessionId:
+          prev.selectedSessionId === id ? (remaining[0]?.id ?? null) : prev.selectedSessionId,
+        stageSessionId: prev.stageSessionId === id ? null : prev.stageSessionId,
+        activeSession: prev.activeSession?.id === id ? (remaining[0] ?? null) : prev.activeSession,
+      };
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface ManagedPromptImageAttachment {
+  mimeType: string;
+  data: string;
+}
+
+export async function askManagedSession(
+  rawText: string,
+  opts?: {
+    sessionId?: string | null;
+    images?: readonly ManagedPromptImageAttachment[];
+    includeStageFrame?: boolean;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<ManagedSidecarStreamEntry | null> {
+  const text = rawText.trim();
+  const images = opts?.images && opts.images.length > 0 ? opts.images : undefined;
+  if (!text && !images) return null;
+  const fetchImpl = opts?.fetchImpl;
+
+  let targetId =
+    opts?.sessionId ??
+    snapshot.stageSessionId ??
+    snapshot.activeSession?.id ??
+    snapshot.selectedSessionId;
+
+  if (!targetId) {
+    const created = await createManagedSession(undefined, fetchImpl);
+    targetId = created?.id ?? null;
+  }
+  if (!targetId) return null;
+
+  const now = Date.now();
+  const localQueryId = `local_ask_${now}`;
+  const optimisticEntry: ManagedSidecarStreamEntry = {
+    queryId: localQueryId,
+    sessionId: targetId,
+    question: text,
+    answer: '',
+    status: 'streaming',
+    timestamp: now,
+  };
+
+  setSnapshot((prev) => {
+    const prevList = prev.sidecarBySession[targetId!] ?? [];
+    writePersistedStageSessionId(targetId);
+    return {
+      ...prev,
+      selectedSessionId: targetId,
+      stageSessionId: targetId,
+      stageDismissedUpdatedAt: null,
+      sidecarBySession: {
+        ...prev.sidecarBySession,
+        [targetId!]: [...prevList.slice(-7), optimisticEntry],
+      },
+    };
+  });
+
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(targetId)}/ask`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          ...(images ? { images } : {}),
+          ...(opts?.includeStageFrame !== undefined
+            ? { includeStageFrame: opts.includeStageFrame }
+            : {}),
+        }),
+      },
+      fetchImpl,
+    );
+
+    const payload = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      queryId?: string;
+      question?: string;
+      answer?: string;
+      durationMs?: number;
+    };
+
+    if (!res.ok || payload.ok === false) {
+      const errText = payload.error || `HTTP ${res.status}`;
+      setSnapshot((prev) => {
+        const prevList = prev.sidecarBySession[targetId!] ?? [];
+        const targetQueryId = payload.queryId || localQueryId;
+        const idx = prevList.findIndex(
+          (item) => item.queryId === targetQueryId || item.queryId === localQueryId,
+        );
+        const failedEntry: ManagedSidecarStreamEntry = {
+          queryId: targetQueryId,
+          sessionId: targetId!,
+          question: payload.question || text,
+          answer: idx >= 0 ? prevList[idx]!.answer : '',
+          status: 'failed',
+          error: errText,
+          timestamp: Date.now(),
+        };
+        return {
+          ...prev,
+          sidecarBySession: {
+            ...prev.sidecarBySession,
+            [targetId!]:
+              idx >= 0
+                ? prevList.map((item, i) => (i === idx ? failedEntry : item))
+                : [...prevList.slice(-7), failedEntry],
+          },
+        };
+      });
+      return null;
+    }
+
+    const finalQueryId = payload.queryId || localQueryId;
+    const finalEntry: ManagedSidecarStreamEntry = {
+      queryId: finalQueryId,
+      sessionId: targetId,
+      question: payload.question || text,
+      answer: payload.answer ?? '',
+      status: 'completed',
+      ...(typeof payload.durationMs === 'number' ? { durationMs: payload.durationMs } : {}),
+      timestamp: Date.now(),
+    };
+
+    setSnapshot((prev) => {
+      const prevList = prev.sidecarBySession[targetId!] ?? [];
+      const matchingIndices: number[] = [];
+      prevList.forEach((item, idx) => {
+        if (item.queryId === finalQueryId || item.queryId === localQueryId) {
+          matchingIndices.push(idx);
+        }
+      });
+      let nextList: ManagedSidecarStreamEntry[];
+      if (matchingIndices.length === 0) {
+        nextList = [...prevList.slice(-7), finalEntry];
+      } else {
+        const primaryIdx = matchingIndices[0]!;
+        const existingAnswer = prevList[primaryIdx]!.answer;
+        const merged: ManagedSidecarStreamEntry = {
+          ...finalEntry,
+          answer: finalEntry.answer || existingAnswer,
+        };
+        nextList = prevList
+          .map((item, idx) => (idx === primaryIdx ? merged : item))
+          .filter((_, idx) => idx === primaryIdx || !matchingIndices.includes(idx));
+      }
+      return {
+        ...prev,
+        sidecarBySession: {
+          ...prev.sidecarBySession,
+          [targetId!]: nextList,
+        },
+      };
+    });
+
+    return finalEntry;
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    setSnapshot((prev) => {
+      const prevList = prev.sidecarBySession[targetId!] ?? [];
+      const idx = prevList.findIndex((item) => item.queryId === localQueryId);
+      const failedEntry: ManagedSidecarStreamEntry = {
+        queryId: localQueryId,
+        sessionId: targetId!,
+        question: text,
+        answer: idx >= 0 ? prevList[idx]!.answer : '',
+        status: 'failed',
+        error: errText,
+        timestamp: Date.now(),
+      };
+      return {
+        ...prev,
+        sidecarBySession: {
+          ...prev.sidecarBySession,
+          [targetId!]:
+            idx >= 0
+              ? prevList.map((item, i) => (i === idx ? failedEntry : item))
+              : [...prevList.slice(-7), failedEntry],
+        },
+      };
+    });
+    return null;
+  }
+}
+
+export function dismissManagedSidecar(
+  queryId?: string,
+  sessionId?: string | null,
+): void {
+  const targetId =
+    sessionId ??
+    snapshot.stageSessionId ??
+    snapshot.activeSession?.id ??
+    snapshot.selectedSessionId;
+  if (!targetId) return;
+  setSnapshot((prev) => {
+    const prevList = prev.sidecarBySession[targetId];
+    if (!prevList || prevList.length === 0) return prev;
+    if (!queryId) {
+      const nextMap = { ...prev.sidecarBySession };
+      delete nextMap[targetId];
+      return { ...prev, sidecarBySession: nextMap };
+    }
+    const filtered = prevList.filter((item) => item.queryId !== queryId);
+    if (filtered.length === prevList.length) return prev;
+    return {
+      ...prev,
+      sidecarBySession: {
+        ...prev.sidecarBySession,
+        [targetId]: filtered,
+      },
+    };
+  });
+}
+
+export async function sendManagedPrompt(
+  rawText: string,
+  mode: ManagedInputMode = 'auto',
+  opts?: {
+    sessionId?: string | null;
+    forceNewSession?: boolean;
+    images?: readonly ManagedPromptImageAttachment[];
+    fetchImpl?: typeof fetch;
+  },
+): Promise<ManagedSessionDetail | null> {
+  if (mode === 'ask') {
+    await askManagedSession(rawText, {
+      sessionId: opts?.sessionId,
+      images: opts?.images,
+      fetchImpl: opts?.fetchImpl,
+    });
+    const resolvedId =
+      opts?.sessionId ??
+      snapshot.stageSessionId ??
+      snapshot.activeSession?.id ??
+      snapshot.selectedSessionId;
+    return resolvedId ? (snapshot.sessionDetails[resolvedId] ?? null) : null;
+  }
+  const text = rawText.trim();
+  const images = opts?.images && opts.images.length > 0 ? opts.images : undefined;
+  if (!text && !images) return null;
+  const fetchImpl = opts?.fetchImpl;
+
+  setSnapshot((prev) => ({ ...prev, sending: true, lastError: null }));
+  let targetId: string | null = null;
+  const rollbackOptimisticRun = (errText: string) => {
+    setSnapshot((prev) => {
+      if (!targetId) {
+        return {
+          ...prev,
+          sending: false,
+          lastError: errText,
+        };
+      }
+      const nextStreaming = { ...prev.streamingBySession };
+      delete nextStreaming[targetId];
+      const summary = prev.sessions.find((s) => s.id === targetId);
+      const nextSummary = summary
+        ? { ...summary, status: 'error' as const, updatedAt: Date.now() }
+        : null;
+      const existingDetail = prev.sessionDetails[targetId];
+      const nextSessionDetails = existingDetail
+        ? {
+            ...prev.sessionDetails,
+            [targetId]: {
+              ...existingDetail,
+              status: 'error' as const,
+              updatedAt: nextSummary?.updatedAt ?? Date.now(),
+            },
+          }
+        : prev.sessionDetails;
+      return {
+        ...prev,
+        sending: false,
+        lastError: errText,
+        streamingBySession: nextStreaming,
+        sessions: nextSummary ? upsertSessionSummary(prev.sessions, nextSummary) : prev.sessions,
+        activeSession:
+          prev.activeSession?.id === targetId && nextSummary
+            ? nextSummary
+            : prev.activeSession,
+        sessionDetails: nextSessionDetails,
+      };
+    });
+  };
+  try {
+    targetId = opts?.forceNewSession
+      ? null
+      : (opts?.sessionId ?? snapshot.stageSessionId ?? snapshot.selectedSessionId);
+
+    if (!targetId) {
+      const created = await createManagedSession(undefined, fetchImpl);
+      targetId = created?.id ?? null;
+    }
+    if (!targetId) {
+      setSnapshot((prev) => ({
+        ...prev,
+        sending: false,
+        lastError: 'Unable to create session',
+      }));
+      return null;
+    }
+
+    const now = Date.now();
+    const optimisticTitle = formatSessionTitlePreview(text);
+    const optimisticUserMsg: ManagedMessage = {
+      id: `local_user_${now}`,
+      sessionId: targetId,
+      role: 'user',
+      text,
+      mode: mode === 'steer' ? 'steer' : mode === 'followup' ? 'followup' : 'prompt',
+      createdAt: now,
+    };
+
+    setSnapshot((prev) => {
+      const existingSummary = prev.sessions.find((s) => s.id === targetId);
+      const nextSummary: ManagedSessionSummary = existingSummary
+        ? {
+            ...existingSummary,
+            title:
+              existingSummary.title && existingSummary.title !== 'New Session'
+                ? existingSummary.title
+                : optimisticTitle,
+            status: 'running',
+            lastMessagePreview: text.slice(0, 140),
+            updatedAt: now,
+          }
+        : {
+            id: targetId!,
+            agentId: 'default-operator',
+            title: optimisticTitle,
+            status: 'running',
+            provider: prev.config.activeProvider,
+            model: prev.config.model,
+            lastMessagePreview: text.slice(0, 140),
+            createdAt: now,
+            updatedAt: now,
+          };
+      const existingDetail = prev.sessionDetails[targetId!];
+      const nextDetail: ManagedSessionDetail = existingDetail
+        ? {
+            ...existingDetail,
+            ...nextSummary,
+            messages: [...existingDetail.messages, optimisticUserMsg],
+          }
+        : {
+            ...nextSummary,
+            messages: [optimisticUserMsg],
+          };
+
+      writePersistedStageSessionId(targetId);
+      return {
+        ...prev,
+        selectedSessionId: targetId,
+        stageSessionId: targetId,
+        stageDismissedUpdatedAt: null,
+        activeSession: nextSummary,
+        sessions: upsertSessionSummary(prev.sessions, nextSummary),
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [targetId!]: nextDetail,
+        },
+        streamingBySession:
+          mode === 'followup' && prev.streamingBySession[targetId!]
+            ? prev.streamingBySession
+            : {
+                ...prev.streamingBySession,
+                [targetId!]: prev.streamingBySession[targetId!] ?? {
+                  sessionId: targetId!,
+                  text: '',
+                  thought: '',
+                  tools: [],
+                  startedAt: now,
+                  lastError: null,
+                },
+              },
+      };
+    });
+
+    if (
+      activeLeases > 0 &&
+      !fetchImpl &&
+      typeof window !== 'undefined' &&
+      (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS))
+    ) {
+      stopManagedSseStream();
+      sseReconnectAttempt = 0;
+      startManagedSseStream();
+    }
+
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(targetId)}/prompt`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          mode,
+          ...(images ? { images } : {}),
+        }),
+      },
+      fetchImpl,
+    );
+
+    const payload = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      session?: ManagedSessionDetail;
+    };
+
+    if (!res.ok || payload.ok === false) {
+      const errText = payload.error || `HTTP ${res.status}`;
+      rollbackOptimisticRun(errText);
+      return null;
+    }
+
+    if (payload.session && Array.isArray(payload.session.messages)) {
+      const detail = payload.session;
+      setSnapshot((prev) => ({
+        ...prev,
+        sending: false,
+        sessions: upsertSessionSummary(prev.sessions, detail),
+        activeSession: detail,
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [detail.id]: detail,
+        },
+      }));
+      if (detail.status === 'running') {
+        ensureRunningTurnPoll(detail.id, fetchImpl);
+      }
+      return detail;
+    }
+
+    setSnapshot((prev) => ({ ...prev, sending: false }));
+    const fetched = await fetchManagedSessionDetail(targetId, fetchImpl);
+    if (!fetched || fetched.status === 'running') {
+      ensureRunningTurnPoll(targetId, fetchImpl);
+    }
+    return fetched;
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    rollbackOptimisticRun(errText);
+    return null;
+  }
+}
+
+export async function steerManagedSession(
+  rawText: string,
+  opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
+): Promise<boolean> {
+  const text = rawText.trim();
+  const targetId =
+    opts?.sessionId ??
+    snapshot.stageSessionId ??
+    snapshot.activeSession?.id ??
+    snapshot.selectedSessionId;
+  if (!text || !targetId) return false;
+
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(targetId)}/steer`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      },
+      opts?.fetchImpl,
+    );
+    if (!res.ok) return false;
+    const now = Date.now();
+    setSnapshot((prev) => {
+      const existingDetail = prev.sessionDetails[targetId];
+      if (!existingDetail) return prev;
+      return {
+        ...prev,
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [targetId]: {
+            ...existingDetail,
+            updatedAt: now,
+            messages: [
+              ...existingDetail.messages,
+              {
+                id: `local_steer_${now}`,
+                sessionId: targetId,
+                role: 'user',
+                text,
+                mode: 'steer',
+                createdAt: now,
+              },
+            ],
+          },
+        },
+      };
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function cancelManagedSession(
+  opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
+): Promise<boolean> {
+  const targetId =
+    opts?.sessionId ??
+    snapshot.stageSessionId ??
+    snapshot.activeSession?.id ??
+    snapshot.selectedSessionId;
+  if (!targetId) return false;
+
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(targetId)}/cancel`,
+      { method: 'POST' },
+      opts?.fetchImpl,
+    );
+    if (!res.ok) return false;
+    setSnapshot((prev) => {
+      const nextStreaming = { ...prev.streamingBySession };
+      delete nextStreaming[targetId];
+      const existing = prev.sessions.find((s) => s.id === targetId);
+      const updated = existing
+        ? {
+            ...existing,
+            status: 'cancelled' as const,
+            pendingQuestion: null,
+            updatedAt: Date.now(),
+          }
+        : null;
+      const existingDetail = prev.sessionDetails[targetId];
+      const nextSessionDetails = existingDetail
+        ? {
+            ...prev.sessionDetails,
+            [targetId]: {
+              ...existingDetail,
+              status: 'cancelled' as const,
+              pendingQuestion: null,
+              updatedAt: updated?.updatedAt ?? Date.now(),
+            },
+          }
+        : prev.sessionDetails;
+      return {
+        ...prev,
+        streamingBySession: nextStreaming,
+        sessions: updated ? upsertSessionSummary(prev.sessions, updated) : prev.sessions,
+        activeSession:
+          prev.activeSession?.id === targetId && updated ? updated : prev.activeSession,
+        sessionDetails: nextSessionDetails,
+      };
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function answerManagedQuestion(
+  requestId: string,
+  answers: Record<string, string | string[]>,
+  action: 'answered' | 'declined' = 'answered',
+  opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
+): Promise<boolean> {
+  const targetId =
+    opts?.sessionId ??
+    snapshot.stageSessionId ??
+    snapshot.activeSession?.id ??
+    snapshot.selectedSessionId;
+  if (!requestId || !targetId) return false;
+
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(targetId)}/answer`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId, action, answers }),
+      },
+      opts?.fetchImpl,
+    );
+    if (!res.ok) return false;
+    setSnapshot((prev) => {
+      const existing = prev.sessions.find((s) => s.id === targetId);
+      const updated = existing
+        ? {
+            ...existing,
+            status: 'running' as const,
+            pendingQuestion: null,
+            updatedAt: Date.now(),
+          }
+        : null;
+      const existingDetail = prev.sessionDetails[targetId];
+      return {
+        ...prev,
+        sessions: updated ? upsertSessionSummary(prev.sessions, updated) : prev.sessions,
+        activeSession:
+          prev.activeSession?.id === targetId && updated ? updated : prev.activeSession,
+        sessionDetails:
+          existingDetail && updated
+            ? {
+                ...prev.sessionDetails,
+                [targetId]: {
+                  ...existingDetail,
+                  ...updated,
+                },
+              }
+            : prev.sessionDetails,
+      };
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function dismissManagedStageCapsule(): void {
+  writePersistedStageSessionId(null);
+  setSnapshot((prev) => {
+    const target = prev.sessions.find((s) => s.id === prev.stageSessionId);
+    return {
+      ...prev,
+      stageDismissedUpdatedAt: target?.updatedAt ?? Date.now(),
+    };
+  });
+}
+
+export function reopenManagedStageSession(sessionId?: string | null): void {
+  const targetId = sessionId ?? snapshot.sessions[0]?.id ?? null;
+  if (!targetId) return;
+  writePersistedStageSessionId(targetId);
+  setSnapshot((prev) => ({
+    ...prev,
+    selectedSessionId: targetId,
+    stageSessionId: targetId,
+    stageDismissedUpdatedAt: null,
+  }));
+  if (!snapshot.sessionDetails[targetId]) {
+    void fetchManagedSessionDetail(targetId);
+  }
+}
+
+// ============================================================================
+// Streaming SSE Connection Manager (`/api/managed/events`)
+// ============================================================================
+
+function scheduleSseReconnect(): void {
+  if (activeLeases <= 0 || sseReconnectTimer !== null || typeof window === 'undefined') return;
+  const delayMs = Math.min(8_000, 1_200 * Math.pow(1.6, sseReconnectAttempt));
+  sseReconnectAttempt += 1;
+  sseReconnectTimer = window.setTimeout(() => {
+    sseReconnectTimer = null;
+    if (activeLeases > 0) {
+      startManagedSseStream();
+    }
+  }, delayMs);
+}
+
+function startManagedSseStream(): void {
+  if (typeof window === 'undefined' || activeLeases <= 0) return;
+  if (sseAbortController) return;
+
+  const controller = new AbortController();
+  sseAbortController = controller;
+  lastSseByteAt = Date.now();
+
+  if (sseWatchdogTimer !== null) {
+    window.clearInterval(sseWatchdogTimer);
+  }
+  sseWatchdogTimer = window.setInterval(() => {
+    if (sseAbortController !== controller || controller.signal.aborted) return;
+    if (Date.now() - lastSseByteAt > SSE_STALL_TIMEOUT_MS) {
+      stopManagedSseStream();
+      if (activeLeases > 0) {
+        sseReconnectAttempt = 0;
+        startManagedSseStream();
+      }
+    }
+  }, 5_000);
+
+  const run = async () => {
+    const query = snapshot.lastSeq > 0 ? `?afterSeq=${snapshot.lastSeq}` : '';
+    const url = appendViewerTokenToUrl(`/api/managed/events${query}`);
+    try {
+      const res = await hubFetch(url, {
+        headers: { Accept: 'text/event-stream' },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) return;
+
+      if (res.status === 401) {
+        requestMcpViewerTokenRefresh();
+        return;
+      }
+
+      if (!res.ok || !res.body) {
+        return;
+      }
+
+      sseReconnectAttempt = 0;
+      lastSseByteAt = Date.now();
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        lastSseByteAt = Date.now();
+        buffer += decoder.decode(value, { stream: true });
+        const batch = parseManagedSseChunk(buffer);
+        buffer = batch.remainder;
+        if (batch.events.length > 0) {
+          const evNow = Date.now();
+          for (const ev of batch.events) {
+            lastSseEventAtBySession.set(ev.sessionId, evNow);
+          }
+          setSnapshot((prev) => {
+            let cur = prev;
+            for (const ev of batch.events) {
+              cur = applyManagedEventToSnapshot(cur, ev);
+            }
+            return cur;
+          });
+          // If a turn completed and we haven't hydrated full server detail for that session yet, refresh it quietly
+          for (const ev of batch.events) {
+            if (ev.type === 'turn.completed' || ev.type === 'turn.failed') {
+              stopRunningTurnPoll(ev.sessionId);
+              void fetchManagedSessionDetail(ev.sessionId);
+            } else if (ev.type === 'turn.started') {
+              ensureRunningTurnPoll(ev.sessionId);
+            }
+          }
+        }
+      }
+    } catch {
+      // Stream aborted or disconnected
+    } finally {
+      if (sseAbortController === controller) {
+        sseAbortController = null;
+        if (sseWatchdogTimer !== null) {
+          window.clearInterval(sseWatchdogTimer);
+          sseWatchdogTimer = null;
+        }
+        if (!controller.signal.aborted && activeLeases > 0) {
+          scheduleSseReconnect();
+        }
+      }
+    }
+  };
+
+  void run();
+}
+
+function stopManagedSseStream(): void {
+  if (sseReconnectTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  if (sseWatchdogTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(sseWatchdogTimer);
+    sseWatchdogTimer = null;
+  }
+  if (sseAbortController) {
+    sseAbortController.abort();
+    sseAbortController = null;
+  }
+}
+
+function handleClientWake(): void {
+  if (activeLeases <= 0) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  void refreshManagedStatus();
+  if (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)) {
+    stopManagedSseStream();
+    sseReconnectAttempt = 0;
+    startManagedSseStream();
+  }
+}
+
+function acquireLease(): () => void {
+  activeLeases += 1;
+  if (activeLeases === 1 && typeof window !== 'undefined') {
+    void refreshManagedProviders();
+    void refreshManagedStatus();
+    startManagedSseStream();
+
+    viewerTokenUnsub = onMcpViewerTokenChange(() => {
+      stopManagedSseStream();
+      sseReconnectAttempt = 0;
+      void refreshManagedStatus();
+      startManagedSseStream();
+    });
+
+    if (!wakeListenersAttached) {
+      wakeListenersAttached = true;
+      window.addEventListener('online', handleClientWake);
+      window.addEventListener('focus', handleClientWake);
+      document.addEventListener('visibilitychange', handleClientWake);
+    }
+  }
+
+  return () => {
+    activeLeases = Math.max(0, activeLeases - 1);
+    if (activeLeases === 0) {
+      stopManagedSseStream();
+      stopAllRunningTurnPolls();
+      viewerTokenUnsub?.();
+      viewerTokenUnsub = null;
+      if (wakeListenersAttached && typeof window !== 'undefined') {
+        wakeListenersAttached = false;
+        window.removeEventListener('online', handleClientWake);
+        window.removeEventListener('focus', handleClientWake);
+        document.removeEventListener('visibilitychange', handleClientWake);
+      }
+    }
+  };
+}
+
+export function useManagedAgent(enabled = true) {
+  const snap = useSyncExternalStore(subscribe, getManagedAgentSnapshot, getManagedAgentSnapshot);
+
+  useEffect(() => {
+    if (!enabled) return;
+    return acquireLease();
+  }, [enabled]);
+
+  const sendPrompt = useCallback(
+    (
+      text: string,
+      mode: ManagedInputMode = 'auto',
+      opts?: {
+        sessionId?: string | null;
+        forceNewSession?: boolean;
+        images?: readonly ManagedPromptImageAttachment[];
+      },
+    ) => sendManagedPrompt(text, mode, opts),
+    [],
+  );
+
+  const steer = useCallback(
+    (text: string, sessionId?: string | null) => steerManagedSession(text, { sessionId }),
+    [],
+  );
+
+  const cancel = useCallback(
+    (sessionId?: string | null) => cancelManagedSession({ sessionId }),
+    [],
+  );
+
+  const answerQuestion = useCallback(
+    (
+      requestId: string,
+      answers: Record<string, string | string[]>,
+      action: 'answered' | 'declined' = 'answered',
+      sessionId?: string | null,
+    ) => answerManagedQuestion(requestId, answers, action, { sessionId }),
+    [],
+  );
+
+  const selectSession = useCallback(
+    (id: string | null, openOnStage = false) => selectManagedSession(id, { openOnStage }),
+    [],
+  );
+
+  const createNewSession = useCallback((title?: string) => createManagedSession(title), []);
+
+  const renameSession = useCallback(
+    (id: string, title: string) => renameManagedSession(id, title),
+    [],
+  );
+
+  const deleteSession = useCallback((id: string) => deleteManagedSession(id), []);
+
+  const refreshStatus = useCallback(() => refreshManagedStatus(), []);
+
+  const dismissSidecar = useCallback(
+    (queryId?: string, sessionId?: string | null) =>
+      dismissManagedSidecar(queryId, sessionId),
+    [],
+  );
+
+  const selectedSession =
+    (snap.selectedSessionId
+      ? snap.sessionDetails[snap.selectedSessionId] ??
+        snap.sessions.find((s) => s.id === snap.selectedSessionId)
+      : null) ?? null;
+
+  const stageSession =
+    (snap.stageSessionId
+      ? snap.sessionDetails[snap.stageSessionId] ??
+        snap.sessions.find((s) => s.id === snap.stageSessionId)
+      : null) ?? null;
+
+  const stageStreaming = snap.stageSessionId
+    ? snap.streamingBySession[snap.stageSessionId] ?? null
+    : null;
+
+  const stageHeartbeat = snap.stageSessionId
+    ? snap.heartbeatsBySession[snap.stageSessionId] ?? null
+    : null;
+
+  const stageSidecar = snap.stageSessionId
+    ? snap.sidecarBySession[snap.stageSessionId] ?? null
+    : null;
+
+  const stageVisible = Boolean(
+    stageSession &&
+      (stageSession.status === 'running' ||
+        stageSession.status === 'waiting_question' ||
+        stageSession.status === 'waiting_human' ||
+        snap.stageDismissedUpdatedAt === null ||
+        stageSession.updatedAt > snap.stageDismissedUpdatedAt),
+  );
+
+  return {
+    ...snap,
+    selectedSession,
+    stageSession,
+    stageStreaming,
+    stageHeartbeat,
+    stageSidecar,
+    stageVisible,
+    sendPrompt,
+    steer,
+    cancel,
+    answerQuestion,
+    selectSession,
+    createNewSession,
+    renameSession,
+    deleteSession,
+    refreshStatus,
+    dismissSidecar,
+    dismissStageCapsule: dismissManagedStageCapsule,
+    reopenStageSession: reopenManagedStageSession,
+  };
+}

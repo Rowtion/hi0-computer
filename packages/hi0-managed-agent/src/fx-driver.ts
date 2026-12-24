@@ -1,0 +1,1911 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import {
+  createFxAgent,
+  memory,
+  type Durability,
+  type FxAgent,
+  type FxAgentHostTool,
+  type FxFetch,
+  type FxModelOptions,
+  type FxNodeAgentOptions,
+  type FxProviderCredentials,
+  type FxSession,
+  type FxSessionPromptInput,
+  type FxToolContext,
+} from 'libfx/node';
+import {
+  AdaptiveEffortPolicy,
+  isUnsupportedModelCapabilityCode,
+} from './adaptive-effort.js';
+import { createAnthropicMessagesFetch } from './anthropic-messages-fetch.js';
+import {
+  GeminiDecisionRouter,
+  GOOGLE_ROUTED_DEEP_MODEL,
+  GOOGLE_ROUTED_FAST_MODEL,
+  isGoogleIntelligentRoutingEnabled,
+  resolveEffectiveGoogleFallbackModel,
+  type GeminiRoutingDecision,
+} from './gemini-decision-router.js';
+import {
+  createGoogleInteractionsFetch,
+  GoogleToolImageRegistry,
+  resolveLibfxGoogleModelId,
+} from './google-interactions-fetch.js';
+import { composeManagedAgentInstructions } from './prompts.js';
+import {
+  buildCustomProviderModelsMap,
+  getManagedProviderPreset,
+  inferCustomModelMetadata,
+  isLoopbackUrl,
+  isNativeGoogleGeminiUrl,
+} from './providers.js';
+import type {
+  ManagedInputImage,
+  ManagedInputMode,
+  ManagedOAuthCredentials,
+  ManagedProviderId,
+  ManagedQuestionAnswerPayload,
+  ManagedQuestionAnswerValue,
+  ManagedQuestionItem,
+  ManagedQuestionOption,
+  ManagedQuestionRequest,
+  ManagedResolvedProviderConfig,
+  ManagedSessionEvent,
+  ManagedSessionEventPayload,
+  ManagedTurnHeartbeatPhase,
+  ManagedTurnUsage,
+} from './types.js';
+
+export const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
+export const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
+
+export interface ManagedLiveToolActivitySnapshot {
+  phaseTitle?: string;
+  stdoutBytes?: number;
+  outputTail?: string;
+  recentFiles?: ReadonlyArray<{ path: string; preview: string }>;
+}
+
+export interface ManagedActiveToolTelemetry {
+  callId: string;
+  toolName: string;
+  inputPreview?: string;
+  startedAt: number;
+  elapsedMs: number;
+}
+
+export interface ManagedCompletedToolTelemetry {
+  callId: string;
+  toolName: string;
+  isError: boolean;
+  durationMs: number;
+  outputPreview?: string;
+}
+
+export interface ManagedActiveTurnTelemetry {
+  sessionId: string;
+  turnId: string;
+  messageId: string;
+  promptText: string;
+  startedAt: number;
+  elapsedMs: number;
+  phase: ManagedTurnHeartbeatPhase;
+  accumulatedThought: string;
+  accumulatedText: string;
+  activeTool?: ManagedActiveToolTelemetry;
+  completedTools: readonly ManagedCompletedToolTelemetry[];
+  liveToolActivity?: ManagedLiveToolActivitySnapshot | null;
+}
+
+export interface SubmitManagedInputOptions {
+  mode?: ManagedInputMode;
+  images?: readonly ManagedInputImage[];
+  messageId?: string;
+  background?: boolean;
+}
+
+export interface ManagedTurnCompletion {
+  sessionId: string;
+  turnId: string;
+  messageId: string;
+  text: string;
+  thought: string;
+  stopReason: string;
+  usage?: ManagedTurnUsage;
+  error?: string;
+  errorCode?: string;
+}
+
+export interface SubmitManagedInputResult {
+  accepted: true;
+  action: 'started' | 'steered' | 'queued_followup';
+  sessionId: string;
+  turnId?: string;
+  messageId: string;
+  completion: Promise<ManagedTurnCompletion>;
+}
+
+interface QueuedFollowupEntry {
+  text: string;
+  images?: readonly ManagedInputImage[];
+  messageId: string;
+  mode: 'followup' | 'prompt';
+  background?: boolean;
+  resolve: (result: ManagedTurnCompletion) => void;
+  reject: (error: unknown) => void;
+}
+
+interface LiveTurnMutableState {
+  promptText: string;
+  startedAt: number;
+  lastStreamActivityAt: number;
+  hadTextSinceBoundary: boolean;
+  accumulatedText: string;
+  accumulatedThought: string;
+  activeTools: Map<
+    string,
+    { callId: string; toolName: string; inputPreview?: string; startedAt: number }
+  >;
+  completedTools: ManagedCompletedToolTelemetry[];
+}
+
+interface ActiveSessionRun {
+  sessionId: string;
+  fxSessionId: string;
+  turnId: string;
+  messageId: string;
+  fxSession: FxSession;
+  abortController: AbortController;
+  cancelled: boolean;
+  completion: Promise<ManagedTurnCompletion>;
+  liveState: LiveTurnMutableState;
+}
+
+interface PendingQuestionState {
+  request: ManagedQuestionRequest;
+  sessionId: string;
+  turnId: string;
+  resolve: (payload: {
+    action: 'answered' | 'declined';
+    answers: Record<string, ManagedQuestionAnswerValue>;
+  }) => void;
+}
+
+export interface ManagedFxDriverOptions {
+  /** Durable backend (`createSqliteDurability(...)` in production; defaults to in-memory `memory()`). */
+  durability?: Durability;
+  /** Stable durable `libfx` agent name (defaults to `'hi0-managed'`). */
+  agentName?: string;
+  /** Dynamically resolves the active provider, model, base URL, effort policy, and credentials. */
+  resolveProviderConfig: (
+    sessionId?: string,
+  ) => ManagedResolvedProviderConfig | Promise<ManagedResolvedProviderConfig>;
+  /** Persists background OAuth token refreshes performed by `libfx` during turns. */
+  onOAuthCredentialsRefreshed?: (
+    providerId: 'codex' | 'grok',
+    credentials: ManagedOAuthCredentials,
+  ) => void | Promise<void>;
+  /** Host tools (6 sandbox kernel primitives + 5 Hi0 Whole-Computer primitives). `ask_user_questions` is added automatically. */
+  tools?:
+    | readonly FxAgentHostTool[]
+    | (() => readonly FxAgentHostTool[] | Promise<readonly FxAgentHostTool[]>);
+  /** System prompt instructions or dynamic composer. */
+  instructions?:
+    | string
+    | ((ctx: {
+        sessionId: string;
+        providerId: ManagedProviderId;
+        model: string;
+      }) => string | Promise<string>);
+  /** Optional custom `fetch` (for tests or proxies); wrapped automatically with `createAnthropicMessagesFetch` for Anthropic. */
+  fetchImpl?: typeof fetch | FxFetch;
+  /** Optional shared `AdaptiveEffortPolicy` instance. */
+  effortPolicy?: AdaptiveEffortPolicy;
+  /** Optional shared `GeminiDecisionRouter` instance for Official Google auto-routing. */
+  decisionRouter?: GeminiDecisionRouter;
+  /** Optional external event sink / sequence allocator (e.g. `SessionStore.appendEvent`). */
+  emitEvent?: (
+    sessionId: string,
+    payload: ManagedSessionEventPayload,
+  ) => ManagedSessionEvent | void | Promise<ManagedSessionEvent | void>;
+  /** Direct synchronous event observer. */
+  onEvent?: (event: ManagedSessionEvent) => void;
+  /** Optional persisted `sessionId -> fxSessionId` lookup (for `wrun_...` durable world IDs across restarts). */
+  resolveFxSessionId?: (
+    sessionId: string,
+  ) => string | null | undefined | Promise<string | null | undefined>;
+  /** Optional callback to persist newly minted `fxSessionId` (`wrun_...`) for a Hi0 `sessionId`. */
+  saveFxSessionId?: (sessionId: string, fxSessionId: string) => void | Promise<void>;
+  /**
+   * Silent-gap progress heartbeat interval in ms during active turns (defaults to `2500` ms).
+   * Whenever `>= heartbeatIntervalMs` elapses with zero `text_delta` / `reasoning_delta` /
+   * `tool_start` / `tool_end`, `turn.heartbeat` is emitted. Set `0` to disable.
+   */
+  heartbeatIntervalMs?: number;
+  /**
+   * Optional live tool stdout / phase / workspace progress inspector used by both
+   * `turn.heartbeat` and `ManagedDuplexSidecar` (`askWhileRunning`).
+   */
+  getLiveToolActivity?: (
+    sessionId: string,
+    activeToolName?: string,
+  ) => ManagedLiveToolActivitySnapshot | null | undefined;
+  /** Optional factory override for unit testing. */
+  createAgent?: (options: FxNodeAgentOptions) => FxAgent;
+}
+
+const PREVIEW_CHAR_LIMIT = 500;
+const WRUN_ID_PATTERN = /^wrun_[0-9A-Za-z]{10,64}$/;
+
+function truncatePreview(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const text = typeof raw === 'string' ? raw : JSON.stringify(raw);
+  if (!text) return undefined;
+  return text.length > PREVIEW_CHAR_LIMIT ? `${text.slice(0, PREVIEW_CHAR_LIMIT)}…` : text;
+}
+
+function buildPromptInput(
+  text: string,
+  images?: readonly ManagedInputImage[],
+): FxSessionPromptInput {
+  if (!images || images.length === 0) {
+    return text;
+  }
+  const blocks: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; mimeType: string; data: string; sourceRef?: string }
+  > = [];
+  if (text.trim()) {
+    blocks.push({ type: 'text', text });
+  }
+  for (const img of images) {
+    if (!img?.data) continue;
+    const cleanBase64 = img.data
+      .replace(/^data:[^;,]+;base64,/i, '')
+      .replace(/\s+/g, '');
+    if (!cleanBase64) continue;
+    blocks.push({
+      type: 'image',
+      mimeType: img.mimeType?.trim() || 'image/png',
+      data: cleanBase64,
+      ...(img.sourceRef ? { sourceRef: img.sourceRef } : {}),
+    });
+  }
+  return blocks.length > 0 ? blocks : text;
+}
+
+function normalizeQuestionItems(rawInput: Record<string, unknown>): ManagedQuestionItem[] {
+  const rawQuestions = Array.isArray(rawInput.questions) ? rawInput.questions : [];
+  const items: ManagedQuestionItem[] = [];
+
+  for (let i = 0; i < Math.min(4, rawQuestions.length); i += 1) {
+    const rawQ = rawQuestions[i];
+    if (!rawQ || typeof rawQ !== 'object') continue;
+    const qRec = rawQ as Record<string, unknown>;
+    const question = typeof qRec.question === 'string' ? qRec.question.trim() : '';
+    if (!question) continue;
+
+    const rawOptions = Array.isArray(qRec.options) ? qRec.options : [];
+    const options: ManagedQuestionOption[] = [];
+    for (let oIdx = 0; oIdx < Math.min(6, rawOptions.length); oIdx += 1) {
+      const opt = rawOptions[oIdx];
+      if (typeof opt === 'string') {
+        const label = opt.trim();
+        if (label) options.push({ id: `opt_${oIdx + 1}`, label });
+      } else if (opt && typeof opt === 'object') {
+        const optRec = opt as Record<string, unknown>;
+        const label = typeof optRec.label === 'string' ? optRec.label.trim() : '';
+        if (!label) continue;
+        const id =
+          typeof optRec.id === 'string' && optRec.id.trim()
+            ? optRec.id.trim()
+            : `opt_${oIdx + 1}`;
+        const description =
+          typeof optRec.description === 'string' && optRec.description.trim()
+            ? optRec.description.trim()
+            : undefined;
+        options.push({
+          id,
+          label,
+          ...(description ? { description } : {}),
+        });
+      }
+    }
+
+    const id =
+      typeof qRec.id === 'string' && qRec.id.trim() ? qRec.id.trim() : `q_${i + 1}`;
+    const header =
+      typeof qRec.header === 'string' && qRec.header.trim()
+        ? qRec.header.trim().slice(0, 80)
+        : undefined;
+    const allowMultiple = qRec.allowMultiple === true;
+    const allowFreeForm =
+      typeof qRec.allowFreeForm === 'boolean' ? qRec.allowFreeForm : options.length === 0;
+
+    if (options.length === 0 && !allowFreeForm) {
+      continue;
+    }
+
+    items.push({
+      id,
+      question,
+      ...(header ? { header } : {}),
+      ...(options.length > 0 ? { options } : {}),
+      ...(allowMultiple ? { allowMultiple: true } : {}),
+      ...(allowFreeForm ? { allowFreeForm: true } : {}),
+    });
+  }
+
+  return items;
+}
+
+function isWrappedAnswerPayload(
+  input: ManagedQuestionAnswerPayload | Record<string, ManagedQuestionAnswerValue>,
+  questionIds: ReadonlySet<string>,
+): input is ManagedQuestionAnswerPayload {
+  if (!input || typeof input !== 'object') return false;
+  const keys = Object.keys(input);
+  if (keys.some((k) => questionIds.has(k))) return false;
+  const rec = input as Record<string, unknown>;
+  if (rec.action === 'answered' || rec.action === 'declined') return true;
+  if (rec.answers && typeof rec.answers === 'object' && !Array.isArray(rec.answers)) {
+    return true;
+  }
+  return false;
+}
+
+export class ManagedFxDriver {
+  private readonly durability: Durability;
+  private readonly baseAgentName: string;
+  private readonly options: ManagedFxDriverOptions;
+  private readonly effortPolicy: AdaptiveEffortPolicy;
+  private readonly decisionRouter: GeminiDecisionRouter;
+  private readonly createAgentFn: (options: FxNodeAgentOptions) => FxAgent;
+
+  private fxAgent: FxAgent | null = null;
+  private currentAgentSignature: string | null = null;
+  private agentGeneration = 0;
+  private latestConfig: ManagedResolvedProviderConfig | null = null;
+  private agentSwitchLock: Promise<void> = Promise.resolve();
+
+  private readonly fxSessionIds = new Map<string, string>();
+  private readonly activeRuns = new Map<string, ActiveSessionRun>();
+  private readonly followupQueues = new Map<string, QueuedFollowupEntry[]>();
+  private readonly pendingQuestions = new Map<string, PendingQuestionState>();
+  private readonly activeTurnIds = new Map<string, string>();
+  private readonly googleToolImages = new GoogleToolImageRegistry();
+  private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
+  private readonly activeGoogleWireModels = new Map<
+    string,
+    { model: string; startedAt: number }
+  >();
+  private readonly listeners = new Set<(event: ManagedSessionEvent) => void>();
+  private localSeq = 0;
+
+  constructor(options: ManagedFxDriverOptions) {
+    this.options = options;
+    this.durability = options.durability ?? memory();
+    this.baseAgentName = options.agentName?.trim() || 'hi0-managed';
+    this.effortPolicy = options.effortPolicy ?? new AdaptiveEffortPolicy();
+    this.decisionRouter =
+      options.decisionRouter ?? new GeminiDecisionRouter({ fetchImpl: options.fetchImpl });
+    this.createAgentFn = options.createAgent ?? ((opts) => createFxAgent(opts));
+  }
+
+  getDecisionRouter(): GeminiDecisionRouter {
+    return this.decisionRouter;
+  }
+
+  private resolveActiveGoogleWireModel(fallbackModel: string): string {
+    const fromContext = this.googleWireModelStorage.getStore();
+    if (fromContext) {
+      return fromContext;
+    }
+    if (this.activeGoogleWireModels.size > 0) {
+      let latestModel = '';
+      let latestTs = -1;
+      for (const entry of this.activeGoogleWireModels.values()) {
+        if (entry.startedAt >= latestTs) {
+          latestTs = entry.startedAt;
+          latestModel = entry.model;
+        }
+      }
+      if (latestModel) {
+        return latestModel;
+      }
+    }
+    const rawConfigured =
+      this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : fallbackModel;
+    return resolveEffectiveGoogleFallbackModel(rawConfigured, GOOGLE_ROUTED_FAST_MODEL);
+  }
+
+  getEffortPolicy(): AdaptiveEffortPolicy {
+    return this.effortPolicy;
+  }
+
+  subscribe(listener: (event: ManagedSessionEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    return this.activeRuns.has(sessionId);
+  }
+
+  getActiveTurnId(sessionId: string): string | null {
+    return this.activeTurnIds.get(sessionId) ?? this.activeRuns.get(sessionId)?.turnId ?? null;
+  }
+
+  getActiveTurnTelemetry(sessionId: string): ManagedActiveTurnTelemetry | null {
+    const run = this.activeRuns.get(sessionId);
+    if (!run || run.cancelled) {
+      return null;
+    }
+    const now = Date.now();
+    const st = run.liveState;
+    const activeList = [...st.activeTools.values()];
+    const latestTool = activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
+    const phase: ManagedTurnHeartbeatPhase = latestTool
+      ? 'executing_tool'
+      : st.hadTextSinceBoundary
+        ? 'generating_tool'
+        : 'thinking';
+
+    let liveToolActivity: ManagedLiveToolActivitySnapshot | null = null;
+    if (this.options.getLiveToolActivity) {
+      try {
+        liveToolActivity =
+          this.options.getLiveToolActivity(sessionId, latestTool?.toolName) ?? null;
+      } catch {
+        liveToolActivity = null;
+      }
+    }
+
+    return {
+      sessionId,
+      turnId: run.turnId,
+      messageId: run.messageId,
+      promptText: st.promptText,
+      startedAt: st.startedAt,
+      elapsedMs: Math.max(0, now - st.startedAt),
+      phase,
+      accumulatedThought: st.accumulatedThought,
+      accumulatedText: st.accumulatedText,
+      ...(latestTool
+        ? {
+            activeTool: {
+              callId: latestTool.callId,
+              toolName: latestTool.toolName,
+              ...(latestTool.inputPreview ? { inputPreview: latestTool.inputPreview } : {}),
+              startedAt: latestTool.startedAt,
+              elapsedMs: Math.max(0, now - latestTool.startedAt),
+            },
+          }
+        : {}),
+      completedTools: [...st.completedTools],
+      ...(liveToolActivity ? { liveToolActivity } : {}),
+    };
+  }
+
+  getPendingQuestion(sessionId: string): ManagedQuestionRequest | null {
+    for (const entry of this.pendingQuestions.values()) {
+      if (entry.sessionId === sessionId) {
+        return entry.request;
+      }
+    }
+    return null;
+  }
+
+  private async emit(
+    sessionId: string,
+    payload: ManagedSessionEventPayload,
+  ): Promise<ManagedSessionEvent> {
+    let fullEvent: ManagedSessionEvent | undefined;
+    if (this.options.emitEvent) {
+      const maybe = await this.options.emitEvent(sessionId, payload);
+      if (maybe && typeof maybe === 'object' && typeof maybe.seq === 'number') {
+        fullEvent = maybe;
+      }
+    }
+    if (!fullEvent) {
+      this.localSeq += 1;
+      fullEvent = {
+        ...payload,
+        seq: this.localSeq,
+        sessionId,
+        timestamp: Date.now(),
+      };
+    }
+    try {
+      this.options.onEvent?.(fullEvent);
+    } catch {
+      // Isolate listener errors
+    }
+    for (const listener of this.listeners) {
+      try {
+        listener(fullEvent);
+      } catch {
+        // Isolate listener errors
+      }
+    }
+    return fullEvent;
+  }
+
+  private buildAskUserQuestionsTool(): FxAgentHostTool {
+    return {
+      name: ASK_USER_QUESTIONS_TOOL_NAME,
+      description:
+        'Ask the user 1 to 4 multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an "Other" option. The user may see the text you write before this call only as a short summary, so put everything the user needs to decide, such as findings and tradeoffs, in the questions.',
+      idempotent: false,
+      writes: false,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          allowPartialAnswers: { type: 'boolean' },
+          questions: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 4,
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                header: { type: 'string' },
+                question: { type: 'string' },
+                allowMultiple: { type: 'boolean' },
+                allowFreeForm: { type: 'boolean' },
+                options: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      label: { type: 'string' },
+                      description: { type: 'string' },
+                    },
+                    required: ['label'],
+                  },
+                },
+              },
+              required: ['question'],
+            },
+          },
+        },
+        required: ['questions'],
+      },
+      execute: async (rawInput: unknown, toolCtx: FxToolContext) => {
+        const inputObj =
+          rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+            ? (rawInput as Record<string, unknown>)
+            : {};
+        const questions = normalizeQuestionItems(inputObj);
+        if (questions.length === 0) {
+          return {
+            ok: false,
+            error:
+              'ask_user_questions requires 1 to 4 valid questions (each with options or allowFreeForm: true).',
+          };
+        }
+
+        const hi0SessionId =
+          toolCtx.context &&
+          typeof toolCtx.context === 'object' &&
+          !Array.isArray(toolCtx.context) &&
+          typeof (toolCtx.context as Record<string, unknown>).hi0SessionId === 'string'
+            ? ((toolCtx.context as Record<string, unknown>).hi0SessionId as string)
+            : toolCtx.sessionId;
+        const turnId = this.activeTurnIds.get(hi0SessionId) ?? `turn_${randomUUID()}`;
+
+        // Dismiss any stale pending question on this session before opening a new one.
+        this.dismissPendingQuestionsForSession(hi0SessionId, 'superseded');
+
+        const request: ManagedQuestionRequest = {
+          requestId: `qreq_${randomUUID()}`,
+          sessionId: hi0SessionId,
+          ...(inputObj.allowPartialAnswers === true ? { allowPartialAnswers: true } : {}),
+          questions,
+          createdAt: Date.now(),
+        };
+
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            this.pendingQuestions.delete(request.requestId);
+            resolve({
+              ok: false,
+              requestId: request.requestId,
+              cancelled: true,
+              error: 'Session turn was cancelled while waiting for user answer.',
+            });
+          };
+
+          if (toolCtx.signal.aborted) {
+            onAbort();
+            return;
+          }
+          toolCtx.signal.addEventListener('abort', onAbort, { once: true });
+
+          this.pendingQuestions.set(request.requestId, {
+            request,
+            sessionId: hi0SessionId,
+            turnId,
+            resolve: (outcome) => {
+              if (settled) return;
+              settled = true;
+              toolCtx.signal.removeEventListener('abort', onAbort);
+              this.pendingQuestions.delete(request.requestId);
+              resolve({
+                ok: true,
+                requestId: request.requestId,
+                action: outcome.action,
+                answers: outcome.answers,
+              });
+            },
+          });
+
+          void (async () => {
+            await this.emit(hi0SessionId, {
+              type: 'session.updated',
+              status: 'waiting_question',
+            });
+            await this.emit(hi0SessionId, {
+              type: 'question.asked',
+              turnId,
+              request,
+            });
+          })();
+        });
+      },
+    };
+  }
+
+  private dismissPendingQuestionsForSession(
+    sessionId: string,
+    reason: 'cancelled' | 'steered' | 'superseded',
+  ): void {
+    for (const [reqId, pending] of this.pendingQuestions.entries()) {
+      if (pending.sessionId !== sessionId) continue;
+      this.pendingQuestions.delete(reqId);
+      pending.resolve({
+        action: 'declined',
+        answers:
+          reason === 'steered'
+            ? { _note: 'User sent live steering guidance instead of selecting an option.' }
+            : {},
+      });
+    }
+  }
+
+  async answerQuestion(
+    sessionId: string,
+    requestId: string,
+    answersOrPayload:
+      | ManagedQuestionAnswerPayload
+      | Record<string, ManagedQuestionAnswerValue> = {},
+  ): Promise<{ ok: boolean; error?: string }> {
+    const pending = this.pendingQuestions.get(requestId);
+    if (!pending || pending.sessionId !== sessionId) {
+      return {
+        ok: false,
+        error: `No pending question ${requestId} found for session ${sessionId}.`,
+      };
+    }
+
+    const questionIds = new Set(pending.request.questions.map((q) => q.id));
+    let action: 'answered' | 'declined' = 'answered';
+    let answers: Record<string, ManagedQuestionAnswerValue> = {};
+
+    if (isWrappedAnswerPayload(answersOrPayload, questionIds)) {
+      action = answersOrPayload.action === 'declined' ? 'declined' : 'answered';
+      answers = answersOrPayload.answers ?? {};
+    } else {
+      answers = answersOrPayload ?? {};
+    }
+
+    pending.resolve({ action, answers });
+
+    await this.emit(sessionId, {
+      type: 'question.answered',
+      requestId,
+      action,
+      answers,
+    });
+    if (this.activeRuns.has(sessionId)) {
+      await this.emit(sessionId, {
+        type: 'session.updated',
+        status: 'running',
+      });
+    }
+
+    return { ok: true };
+  }
+
+  private async resolveTools(): Promise<FxAgentHostTool[]> {
+    const supplied =
+      typeof this.options.tools === 'function'
+        ? await this.options.tools()
+        : (this.options.tools ?? []);
+    const list = [...supplied];
+    if (!list.some((t) => t.name === ASK_USER_QUESTIONS_TOOL_NAME)) {
+      list.push(this.buildAskUserQuestionsTool());
+    }
+    return list.map((tool) => ({
+      ...tool,
+      execute: async (input: unknown, ctx: FxToolContext) => {
+        const res = await tool.execute(input, ctx);
+        if (
+          ctx?.executionId &&
+          res &&
+          typeof res === 'object' &&
+          (res as { type?: unknown }).type === 'libfx.tool-result' &&
+          Array.isArray((res as { images?: unknown }).images) &&
+          ((res as { images: unknown[] }).images.length > 0)
+        ) {
+          this.googleToolImages.record(
+            ctx.executionId,
+            (res as { images: readonly import('libfx').FxToolImage[] }).images,
+          );
+        }
+        return res;
+      },
+    }));
+  }
+
+  private async resolveInstructions(
+    sessionId: string,
+    config: ManagedResolvedProviderConfig,
+  ): Promise<string> {
+    if (typeof this.options.instructions === 'function') {
+      return await this.options.instructions({
+        sessionId,
+        providerId: config.providerId,
+        model: config.model,
+      });
+    }
+    if (typeof this.options.instructions === 'string' && this.options.instructions.trim()) {
+      return this.options.instructions;
+    }
+    return composeManagedAgentInstructions();
+  }
+
+  private buildAgentOptionsAndSignature(
+    config: ManagedResolvedProviderConfig,
+    tools: readonly FxAgentHostTool[],
+    agentName: string,
+  ): { signature: string; agentOptions: FxNodeAgentOptions } {
+    const preset = getManagedProviderPreset(config.providerId);
+    const model = config.model.trim() || preset.defaultModel;
+    const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
+    const upstreamFetch: FxFetch = this.options.fetchImpl
+      ? (input, init) => (this.options.fetchImpl as FxFetch)(input, init)
+      : (input, init) => globalThis.fetch(input, init);
+
+    const toolKey = tools.map((t) => `${t.name}:${t.idempotent ? '1' : '0'}`).join(',');
+
+    // 1. Native Vercel AI Gateway
+    if (config.providerId === 'gateway') {
+      const apiKey = (config.apiKey ?? '').trim();
+      if (!apiKey) {
+        throw new Error('AI Gateway API key is not configured.');
+      }
+      return {
+        signature: `gateway::${apiKey}::${toolKey}`,
+        agentOptions: {
+          name: agentName,
+          durability: this.durability,
+          provider: 'gateway',
+          apiKey,
+          model,
+          tools,
+          fetch: upstreamFetch,
+          handOffOnSigterm: false,
+        },
+      };
+    }
+
+    // 2. Native ChatGPT Plan (`codex`) or xAI Grok Plan (`grok`) OAuth
+    if (config.providerId === 'codex' || config.providerId === 'grok') {
+      const oauthProvider = config.providerId;
+      if (!config.oauth?.accessToken) {
+        throw new Error(`OAuth sign-in is required for provider "${oauthProvider}".`);
+      }
+      const loadCreds = async () => {
+        const latest =
+          this.latestConfig?.providerId === oauthProvider
+            ? this.latestConfig.oauth
+            : config.oauth;
+        if (!latest?.accessToken) {
+          throw new Error(`Missing OAuth credentials for provider "${oauthProvider}".`);
+        }
+        return latest;
+      };
+      const handleRefreshed = async (refreshed: FxProviderCredentials) => {
+        if (this.latestConfig?.providerId === oauthProvider) {
+          this.latestConfig = { ...this.latestConfig, oauth: refreshed };
+        }
+        await this.options.onOAuthCredentialsRefreshed?.(oauthProvider, refreshed);
+      };
+      return {
+        signature: `oauth::${oauthProvider}::${toolKey}`,
+        agentOptions:
+          oauthProvider === 'codex'
+            ? {
+                name: agentName,
+                durability: this.durability,
+                provider: 'codex',
+                credentials: loadCreds,
+                onCredentials: handleRefreshed,
+                model,
+                tools,
+                fetch: upstreamFetch,
+                handOffOnSigterm: false,
+              }
+            : {
+                name: agentName,
+                durability: this.durability,
+                provider: 'grok',
+                credentials: loadCreds,
+                onCredentials: handleRefreshed,
+                model,
+                tools,
+                fetch: upstreamFetch,
+                handOffOnSigterm: false,
+              },
+      };
+    }
+
+    // 3. Native Google Gemini (`/v1beta/interactions`) when using official Gemini base URL
+    if (config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl)) {
+      const apiKey = (config.apiKey ?? '').trim();
+      if (!apiKey) {
+        throw new Error('Google Gemini API key is not configured.');
+      }
+      const effectiveDefaultModel = resolveEffectiveGoogleFallbackModel(
+        model,
+        GOOGLE_ROUTED_FAST_MODEL,
+      );
+      const libfxModel = resolveLibfxGoogleModelId(effectiveDefaultModel);
+      const googleFetch = createGoogleInteractionsFetch({
+        registry: this.googleToolImages,
+        upstreamFetch,
+        resolveRequestedModel: () => this.resolveActiveGoogleWireModel(effectiveDefaultModel),
+      });
+      return {
+        signature: `google::native::${toolKey}`,
+        agentOptions: {
+          name: agentName,
+          durability: this.durability,
+          provider: 'google',
+          credentials: async () => ({
+            apiKey:
+              (this.latestConfig?.providerId === 'gemini'
+                ? this.latestConfig.apiKey
+                : config.apiKey) ?? apiKey,
+          }),
+          model: libfxModel,
+          tools,
+          fetch: googleFetch,
+          handOffOnSigterm: false,
+        },
+      };
+    }
+
+    // 4. Custom provider (Anthropic via fidelity `/v1/messages` bridge, OpenAI, OpenRouter, DeepSeek, Ollama, LM Studio, Custom)
+    if (!rawBaseUrl) {
+      throw new Error(`Base URL is required for provider "${config.providerId}".`);
+    }
+    const apiKey = (config.apiKey ?? '').trim();
+    const requiresApiKey =
+      preset.authKind !== 'optional_key' && !isLoopbackUrl(rawBaseUrl);
+    if (requiresApiKey && !apiKey) {
+      throw new Error(`API key is not configured for provider "${config.providerId}".`);
+    }
+
+    const hasApiKey = Boolean(apiKey);
+    const effectiveProtocol = config.protocol ?? preset.protocol;
+    const modelsMap = buildCustomProviderModelsMap(
+      config.providerId,
+      model,
+      effectiveProtocol,
+      config.discoveredModels,
+    );
+    const modelKeysSig = Object.keys(modelsMap).sort().join('|');
+    const useAnthropicBridge =
+      config.providerId === 'anthropic' || effectiveProtocol === 'anthropic-messages';
+    const fetchForProvider = useAnthropicBridge
+      ? createAnthropicMessagesFetch({
+          baseUrl: rawBaseUrl,
+          apiKey: () =>
+            this.latestConfig?.providerId === config.providerId
+              ? this.latestConfig.apiKey
+              : config.apiKey,
+          upstreamFetch,
+          sendBearerAuthorization: config.providerId !== 'anthropic',
+        })
+      : upstreamFetch;
+
+    const safeProviderSlug = config.providerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 56);
+    const providerName = `hi0_${safeProviderSlug}`;
+    return {
+      signature: `custom::${config.providerId}::${effectiveProtocol ?? 'default'}::${rawBaseUrl}::key=${hasApiKey ? '1' : '0'}::models=${modelKeysSig}::${toolKey}`,
+      agentOptions: {
+        name: agentName,
+        durability: this.durability,
+        provider: {
+          name: providerName,
+          baseUrl: rawBaseUrl,
+          models: modelsMap,
+          modelDefaults: inferCustomModelMetadata(config.providerId, model, effectiveProtocol),
+        },
+        ...(hasApiKey
+          ? {
+              credentials: async () => ({
+                apiKey:
+                  ((this.latestConfig?.providerId === config.providerId
+                    ? this.latestConfig.apiKey
+                    : config.apiKey) ?? apiKey).trim(),
+              }),
+            }
+          : {}),
+        model,
+        tools,
+        fetch: fetchForProvider,
+        handOffOnSigterm: false,
+      },
+    };
+  }
+
+  private async ensureFxAgent(
+    config: ManagedResolvedProviderConfig,
+    tools: readonly FxAgentHostTool[],
+    requestingSessionId?: string,
+  ): Promise<FxAgent> {
+    this.latestConfig = config;
+
+    let releaseLock!: () => void;
+    const prevLock = this.agentSwitchLock;
+    this.agentSwitchLock = new Promise<void>((r) => {
+      releaseLock = r;
+    });
+
+    await prevLock;
+    try {
+      const probeName =
+        this.agentGeneration === 0
+          ? this.baseAgentName
+          : `${this.baseAgentName}-${this.agentGeneration}`;
+      const { signature, agentOptions } = this.buildAgentOptionsAndSignature(
+        config,
+        tools,
+        probeName,
+      );
+
+      if (this.fxAgent && this.currentAgentSignature === signature) {
+        return this.fxAgent;
+      }
+
+      if (this.fxAgent) {
+        const otherActiveRuns = [...this.activeRuns.keys()].filter(
+          (id) => id !== requestingSessionId,
+        ).length;
+        if (otherActiveRuns === 0) {
+          const oldAgent = this.fxAgent;
+          this.fxAgent = null;
+          this.currentAgentSignature = null;
+          await oldAgent.close();
+          // Reuse baseAgentName cleanly so existing durable sessions continue seamlessly!
+          this.agentGeneration = 0;
+          const rebuilt = this.buildAgentOptionsAndSignature(
+            config,
+            tools,
+            this.baseAgentName,
+          );
+          this.fxAgent = this.createAgentFn(rebuilt.agentOptions);
+          this.currentAgentSignature = rebuilt.signature;
+          return this.fxAgent;
+        }
+
+        // Another session is still running on the previous agent: retire the old agent once idle
+        // and create a new generation immediately without blocking.
+        const retiringAgent = this.fxAgent;
+        this.agentGeneration += 1;
+        const nextName = `${this.baseAgentName}-${this.agentGeneration}`;
+        const rebuilt = this.buildAgentOptionsAndSignature(config, tools, nextName);
+        this.fxAgent = this.createAgentFn(rebuilt.agentOptions);
+        this.currentAgentSignature = rebuilt.signature;
+        void retiringAgent.close().catch(() => {});
+        return this.fxAgent;
+      }
+
+      this.fxAgent = this.createAgentFn(agentOptions);
+      this.currentAgentSignature = signature;
+      return this.fxAgent;
+    } finally {
+      releaseLock();
+    }
+  }
+
+  private async ensureFxSessionId(sessionId: string, fxAgent: FxAgent): Promise<string> {
+    const cached = this.fxSessionIds.get(sessionId);
+    if (cached) return cached;
+
+    const persisted = await this.options.resolveFxSessionId?.(sessionId);
+    if (typeof persisted === 'string' && persisted.trim()) {
+      this.fxSessionIds.set(sessionId, persisted.trim());
+      return persisted.trim();
+    }
+
+    if (WRUN_ID_PATTERN.test(sessionId)) {
+      this.fxSessionIds.set(sessionId, sessionId);
+      return sessionId;
+    }
+
+    const minted = await fxAgent.newSessionId();
+    this.fxSessionIds.set(sessionId, minted);
+    await this.options.saveFxSessionId?.(sessionId, minted);
+    return minted;
+  }
+
+  async submitInput(
+    sessionId: string,
+    text: string,
+    options: SubmitManagedInputOptions = {},
+  ): Promise<SubmitManagedInputResult> {
+    const mode: ManagedInputMode = options.mode ?? 'auto';
+    const images = options.images;
+    const hasImages = Boolean(images && images.length > 0);
+    const activeRun = this.activeRuns.get(sessionId);
+
+    if (activeRun && !activeRun.cancelled) {
+      // Live mid-turn steering (`'steer'`, or `'auto'` without images)
+      if (mode === 'steer' || (mode === 'auto' && !hasImages)) {
+        const steered = await activeRun.fxSession.steer(
+          text,
+          options.messageId ? { messageId: options.messageId } : undefined,
+        );
+        // If the turn was paused waiting on `ask_user_questions`, unblock it so the steer takes effect immediately.
+        this.dismissPendingQuestionsForSession(sessionId, 'steered');
+        await this.emit(sessionId, {
+          type: 'steer.accepted',
+          messageId: steered.messageId,
+          text,
+          mode: 'steer',
+        });
+        return {
+          accepted: true,
+          action: 'steered',
+          sessionId,
+          turnId: activeRun.turnId,
+          messageId: steered.messageId,
+          completion: activeRun.completion,
+        };
+      }
+
+      // Queue behind active turn (`'followup'`, `'prompt'` while busy, or `'auto'` with images)
+      const queuedMessageId = options.messageId?.trim() || `msg_${randomUUID().replace(/-/g, '')}`;
+      const queueMode: 'followup' | 'prompt' = mode === 'prompt' ? 'prompt' : 'followup';
+      let resolveCompletion!: (res: ManagedTurnCompletion) => void;
+      let rejectCompletion!: (err: unknown) => void;
+      const completion = new Promise<ManagedTurnCompletion>((resolve, reject) => {
+        resolveCompletion = resolve;
+        rejectCompletion = reject;
+      });
+      void completion.catch(() => {});
+
+      let queue = this.followupQueues.get(sessionId);
+      if (!queue) {
+        queue = [];
+        this.followupQueues.set(sessionId, queue);
+      }
+      queue.push({
+        text,
+        images,
+        messageId: queuedMessageId,
+        mode: queueMode,
+        background: options.background,
+        resolve: resolveCompletion,
+        reject: rejectCompletion,
+      });
+
+      await this.emit(sessionId, {
+        type: 'steer.accepted',
+        messageId: queuedMessageId,
+        text,
+        mode: 'followup',
+      });
+
+      return {
+        accepted: true,
+        action: 'queued_followup',
+        sessionId,
+        messageId: queuedMessageId,
+        completion,
+      };
+    }
+
+    // Idle session: start a new turn immediately
+    const turnMode: 'prompt' | 'steer' | 'followup' =
+      mode === 'followup' ? 'followup' : mode === 'steer' ? 'steer' : 'prompt';
+    const messageId = options.messageId?.trim() || `msg_${randomUUID().replace(/-/g, '')}`;
+    const turnId = `turn_${randomUUID().replace(/-/g, '')}`;
+
+    const completion = this.executeTurnAndDrainQueue({
+      sessionId,
+      turnId,
+      messageId,
+      text,
+      images,
+      mode: turnMode,
+      background: options.background,
+    });
+    void completion.catch(() => {});
+
+    return {
+      accepted: true,
+      action: 'started',
+      sessionId,
+      turnId,
+      messageId,
+      completion,
+    };
+  }
+
+  private async executeTurnAndDrainQueue(params: {
+    sessionId: string;
+    turnId: string;
+    messageId: string;
+    text: string;
+    images?: readonly ManagedInputImage[];
+    mode: 'prompt' | 'steer' | 'followup';
+    background?: boolean;
+  }): Promise<ManagedTurnCompletion> {
+    const abortController = new AbortController();
+
+    let resolveRun!: (res: ManagedTurnCompletion) => void;
+    let rejectRun!: (err: unknown) => void;
+    const runPromise = new Promise<ManagedTurnCompletion>((resolve, reject) => {
+      resolveRun = resolve;
+      rejectRun = reject;
+    });
+
+    // Reserve `activeRuns` synchronously before the first `await` so concurrent `submitInput`
+    // calls on the same `sessionId` steer or queue deterministically without races!
+    let lateSteerBuffer: Array<{
+      text: string;
+      messageId?: string;
+      resolve: (v: { messageId: string }) => void;
+      reject: (e: unknown) => void;
+    }> = [];
+    const placeholderSession = {
+      steer: (input: FxSessionPromptInput, opts?: { messageId?: string }) =>
+        new Promise<{ messageId: string }>((resolve, reject) => {
+          const textVal = typeof input === 'string' ? input : '';
+          lateSteerBuffer.push({ text: textVal, messageId: opts?.messageId, resolve, reject });
+        }),
+      cancel: async () => {
+        abortController.abort();
+      },
+    } as unknown as FxSession;
+
+    const nowInit = Date.now();
+    const runRecord: ActiveSessionRun = {
+      sessionId: params.sessionId,
+      fxSessionId: '',
+      turnId: params.turnId,
+      messageId: params.messageId,
+      fxSession: placeholderSession,
+      abortController,
+      cancelled: false,
+      completion: runPromise,
+      liveState: {
+        promptText: params.text,
+        startedAt: nowInit,
+        lastStreamActivityAt: nowInit,
+        hadTextSinceBoundary: false,
+        accumulatedText: '',
+        accumulatedThought: '',
+        activeTools: new Map(),
+        completedTools: [],
+      },
+    };
+    this.activeRuns.set(params.sessionId, runRecord);
+    this.activeTurnIds.set(params.sessionId, params.turnId);
+
+    try {
+      const outcome = await this.runSingleTurn(params, runRecord, () => {
+        const buffered = lateSteerBuffer;
+        lateSteerBuffer = [];
+        return buffered;
+      });
+      resolveRun(outcome);
+      return outcome;
+    } catch (err) {
+      for (const pendingSteer of lateSteerBuffer) {
+        pendingSteer.reject(err);
+      }
+      lateSteerBuffer = [];
+      rejectRun(err);
+      throw err;
+    } finally {
+      this.activeTurnIds.delete(params.sessionId);
+      if (this.activeRuns.get(params.sessionId) === runRecord) {
+        this.activeRuns.delete(params.sessionId);
+      }
+
+      // Drain next queued follow-up automatically unless the session was cancelled.
+      const queue = this.followupQueues.get(params.sessionId);
+      if (queue && queue.length > 0 && !runRecord.cancelled) {
+        const next = queue.shift()!;
+        if (queue.length === 0) {
+          this.followupQueues.delete(params.sessionId);
+        }
+        const nextTurnId = `turn_${randomUUID().replace(/-/g, '')}`;
+        this.executeTurnAndDrainQueue({
+          sessionId: params.sessionId,
+          turnId: nextTurnId,
+          messageId: next.messageId,
+          text: next.text,
+          images: next.images,
+          mode: next.mode,
+          background: next.background,
+        }).then(next.resolve, next.reject);
+      }
+    }
+  }
+
+  private async runSingleTurn(
+    params: {
+      sessionId: string;
+      turnId: string;
+      messageId: string;
+      text: string;
+      images?: readonly ManagedInputImage[];
+      mode: 'prompt' | 'steer' | 'followup';
+      background?: boolean;
+    },
+    runRecord: ActiveSessionRun,
+    drainBufferedSteers: () => Array<{
+      text: string;
+      messageId?: string;
+      resolve: (v: { messageId: string }) => void;
+      reject: (e: unknown) => void;
+    }>,
+  ): Promise<ManagedTurnCompletion> {
+    const { sessionId, turnId } = params;
+    let currentMessageId = params.messageId;
+
+    let config: ManagedResolvedProviderConfig;
+    let tools: FxAgentHostTool[];
+    let fxAgent: FxAgent;
+    let fxSessionId: string;
+    let instructions: string;
+
+    try {
+      config = await this.options.resolveProviderConfig(sessionId);
+      tools = await this.resolveTools();
+      fxAgent = await this.ensureFxAgent(config, tools, sessionId);
+      fxSessionId = await this.ensureFxSessionId(sessionId, fxAgent);
+      runRecord.fxSessionId = fxSessionId;
+      instructions = await this.resolveInstructions(sessionId, config);
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      await this.emit(sessionId, {
+        type: 'turn.failed',
+        turnId,
+        messageId: currentMessageId,
+        error: errorMsg,
+      });
+      await this.emit(sessionId, {
+        type: 'session.updated',
+        status: 'error',
+      });
+      return {
+        sessionId,
+        turnId,
+        messageId: currentMessageId,
+        text: '',
+        thought: '',
+        stopReason: 'error',
+        error: errorMsg,
+      };
+    }
+
+    const preset = getManagedProviderPreset(config.providerId);
+    const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
+    const isNativeGoogle =
+      config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+    const useGoogleRouter = isGoogleIntelligentRoutingEnabled(config, isNativeGoogle);
+
+    let activeModel = isNativeGoogle
+      ? resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+      : config.model.trim() || preset.defaultModel;
+    let routingDecision: GeminiRoutingDecision | null = null;
+
+    if (useGoogleRouter) {
+      const sessionEffortState = this.effortPolicy.getSessionState(sessionId);
+      routingDecision = await this.decisionRouter.routeTurn({
+        sessionId,
+        apiKey: config.apiKey ?? '',
+        baseUrl: rawBaseUrl,
+        promptText: params.text,
+        imageCount: params.images?.length ?? 0,
+        background: params.background,
+        consecutiveToolErrors: sessionEffortState.consecutiveToolErrors,
+        signal: runRecord.abortController.signal,
+      });
+      activeModel = routingDecision.targetModel;
+    }
+
+    const effectiveEffortMode =
+      routingDecision &&
+      config.effortMode !== 'low' &&
+      config.effortMode !== 'medium' &&
+      config.effortMode !== 'high'
+        ? routingDecision.effort
+        : config.effortMode;
+
+    let modelOptions: FxModelOptions = this.effortPolicy.resolveModelOptions({
+      sessionId,
+      providerId: config.providerId,
+      model: activeModel,
+      effortMode: effectiveEffortMode,
+      promptText: params.text,
+      background: params.background,
+    });
+
+    await this.emit(sessionId, {
+      type: 'session.updated',
+      status: 'running',
+    });
+    await this.emit(sessionId, {
+      type: 'turn.started',
+      turnId,
+      messageId: currentMessageId,
+      mode: params.mode,
+      provider: config.providerId,
+      model: activeModel,
+      ...(modelOptions.effort ? { effort: modelOptions.effort } : {}),
+      ...(modelOptions.fast !== undefined ? { fast: modelOptions.fast } : {}),
+      ...(routingDecision
+        ? {
+            routingSource: routingDecision.source,
+            routingReason: routingDecision.reason,
+          }
+        : {}),
+    });
+
+    const promptInput = buildPromptInput(params.text, params.images);
+    const turnStartedAt = Date.now();
+    runRecord.liveState.startedAt = turnStartedAt;
+    runRecord.liveState.lastStreamActivityAt = turnStartedAt;
+
+    const heartbeatIntervalMs =
+      this.options.heartbeatIntervalMs === undefined
+        ? DEFAULT_TURN_HEARTBEAT_INTERVAL_MS
+        : Math.max(0, Math.floor(this.options.heartbeatIntervalMs));
+
+    const formatHeartbeatDetail = (
+      phase: ManagedTurnHeartbeatPhase,
+      now: number,
+      latestTool?: { toolName: string; inputPreview?: string; startedAt: number },
+    ): string | undefined => {
+      if (phase === 'executing_tool' && latestTool) {
+        let live: ManagedLiveToolActivitySnapshot | null | undefined;
+        try {
+          live = this.options.getLiveToolActivity?.(sessionId, latestTool.toolName);
+        } catch {
+          live = null;
+        }
+        const parts: string[] = [];
+        const toolSec = ((now - latestTool.startedAt) / 1000).toFixed(1);
+        parts.push(`${latestTool.toolName} (${toolSec}s)`);
+        if (live?.phaseTitle?.trim()) {
+          parts.push(live.phaseTitle.trim().slice(0, 80));
+        }
+        if (typeof live?.stdoutBytes === 'number' && live.stdoutBytes > 0) {
+          parts.push(`${live.stdoutBytes} B stdout`);
+        }
+        if (live?.outputTail?.trim()) {
+          const tailLines = live.outputTail
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const lastLine = tailLines[tailLines.length - 1];
+          if (lastLine) {
+            parts.push(lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine);
+          }
+        } else if (latestTool.inputPreview?.trim()) {
+          const cleanIn = latestTool.inputPreview.replace(/\s+/g, ' ').trim();
+          parts.push(cleanIn.length > 100 ? `${cleanIn.slice(0, 99)}…` : cleanIn);
+        }
+        return parts.join(' · ');
+      }
+
+      if (phase === 'generating_tool') {
+        return `Generating tool call (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+      }
+
+      const thoughtTail = runRecord.liveState.accumulatedThought.trim();
+      if (thoughtTail) {
+        const lines = thoughtTail
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const lastLine = lines[lines.length - 1];
+        if (lastLine) {
+          return lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine;
+        }
+      }
+      return `Thinking (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+    };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let accumulatedText = '';
+      let accumulatedThought = '';
+      let hadToolSinceLastText = false;
+      let hadToolSinceLastThought = false;
+      let hadToolError = false;
+      let emittedStreamActivity = false;
+      const toolStartTimes = new Map<string, number>();
+
+      runRecord.liveState.accumulatedText = '';
+      runRecord.liveState.accumulatedThought = '';
+      runRecord.liveState.hadTextSinceBoundary = false;
+      runRecord.liveState.activeTools.clear();
+      runRecord.liveState.completedTools = [];
+      runRecord.liveState.lastStreamActivityAt = Date.now();
+
+      let attemptActive = true;
+      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+      if (heartbeatIntervalMs > 0) {
+        const silenceThresholdMs = Math.max(10, heartbeatIntervalMs - 25);
+        heartbeatTimer = setInterval(() => {
+          if (
+            !attemptActive ||
+            runRecord.cancelled ||
+            runRecord.abortController.signal.aborted
+          ) {
+            return;
+          }
+          if (this.getPendingQuestion(sessionId)) {
+            return;
+          }
+          const now = Date.now();
+          if (now - runRecord.liveState.lastStreamActivityAt < silenceThresholdMs) {
+            return;
+          }
+          const activeList = [...runRecord.liveState.activeTools.values()];
+          const latestTool =
+            activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
+          const phase: ManagedTurnHeartbeatPhase = latestTool
+            ? 'executing_tool'
+            : runRecord.liveState.hadTextSinceBoundary
+              ? 'generating_tool'
+              : 'thinking';
+          const detail = formatHeartbeatDetail(phase, now, latestTool);
+          void this.emit(sessionId, {
+            type: 'turn.heartbeat',
+            turnId,
+            phase,
+            elapsedMs: Math.max(0, now - turnStartedAt),
+            ...(latestTool ? { activeToolName: latestTool.toolName } : {}),
+            ...(detail ? { detail } : {}),
+          }).catch(() => {});
+        }, heartbeatIntervalMs);
+        heartbeatTimer.unref?.();
+      }
+
+      try {
+        if (isNativeGoogle) {
+          this.activeGoogleWireModels.set(turnId, {
+            model: activeModel,
+            startedAt: Date.now(),
+          });
+        }
+        const sessionModelOptions: FxModelOptions = isNativeGoogle
+          ? {
+              ...modelOptions,
+              id: resolveLibfxGoogleModelId(modelOptions.id ?? activeModel),
+            }
+          : modelOptions;
+        const fxSession = fxAgent.session(fxSessionId, {
+          model: sessionModelOptions,
+          instructions,
+          context: { hi0SessionId: sessionId },
+        });
+        runRecord.fxSession = fxSession;
+
+        const result = await this.googleWireModelStorage.run(activeModel, async () => {
+          const fxTurn = fxSession.prompt(promptInput, {
+            messageId: currentMessageId,
+            signal: runRecord.abortController.signal,
+          });
+
+          // Flush any steers that arrived during the brief async setup window.
+          for (const buffered of drainBufferedSteers()) {
+            fxSession
+              .steer(
+                buffered.text,
+                buffered.messageId ? { messageId: buffered.messageId } : undefined,
+              )
+              .then(buffered.resolve, buffered.reject);
+          }
+
+          for await (const ev of fxTurn) {
+            if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
+              emittedStreamActivity = true;
+              runRecord.liveState.lastStreamActivityAt = Date.now();
+              runRecord.liveState.hadTextSinceBoundary = true;
+              let effectiveDelta = ev.delta;
+              if (hadToolSinceLastText && effectiveDelta.length > 0) {
+                if (
+                  accumulatedText.trim().length > 0 &&
+                  !accumulatedText.endsWith('\n\n') &&
+                  !effectiveDelta.startsWith('\n\n')
+                ) {
+                  const sep =
+                    accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n')
+                      ? '\n'
+                      : '\n\n';
+                  effectiveDelta = sep + effectiveDelta;
+                }
+                hadToolSinceLastText = false;
+              }
+              accumulatedText += effectiveDelta;
+              runRecord.liveState.accumulatedText = accumulatedText;
+              await this.emit(sessionId, {
+                type: 'text.delta',
+                turnId,
+                messageId: currentMessageId,
+                delta: effectiveDelta,
+                text: accumulatedText,
+              });
+            } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
+              emittedStreamActivity = true;
+              runRecord.liveState.lastStreamActivityAt = Date.now();
+              let effectiveThoughtDelta = ev.delta;
+              if (hadToolSinceLastThought && effectiveThoughtDelta.length > 0) {
+                if (
+                  accumulatedThought.trim().length > 0 &&
+                  !accumulatedThought.endsWith('\n\n') &&
+                  !effectiveThoughtDelta.startsWith('\n\n')
+                ) {
+                  const sep =
+                    accumulatedThought.endsWith('\n') || effectiveThoughtDelta.startsWith('\n')
+                      ? '\n'
+                      : '\n\n';
+                  effectiveThoughtDelta = sep + effectiveThoughtDelta;
+                }
+                hadToolSinceLastThought = false;
+              }
+              accumulatedThought += effectiveThoughtDelta;
+              runRecord.liveState.accumulatedThought = accumulatedThought;
+              await this.emit(sessionId, {
+                type: 'thought.delta',
+                turnId,
+                messageId: currentMessageId,
+                delta: effectiveThoughtDelta,
+                thought: accumulatedThought,
+              });
+            } else if (ev.type === 'tool_start') {
+              emittedStreamActivity = true;
+              hadToolSinceLastText = true;
+              hadToolSinceLastThought = true;
+              const startedAtNow = Date.now();
+              runRecord.liveState.lastStreamActivityAt = startedAtNow;
+              runRecord.liveState.hadTextSinceBoundary = false;
+              toolStartTimes.set(ev.id, startedAtNow);
+              const inputPreview = ev.inputTruncated
+                ? truncatePreview(ev.inputPreview)
+                : truncatePreview(ev.input);
+              runRecord.liveState.activeTools.set(ev.id, {
+                callId: ev.id,
+                toolName: ev.name,
+                ...(inputPreview ? { inputPreview } : {}),
+                startedAt: startedAtNow,
+              });
+              await this.emit(sessionId, {
+                type: 'tool.started',
+                turnId,
+                callId: ev.id,
+                toolName: ev.name,
+                ...(inputPreview ? { inputPreview } : {}),
+              });
+            } else if (ev.type === 'tool_end') {
+              emittedStreamActivity = true;
+              const endedAtNow = Date.now();
+              runRecord.liveState.lastStreamActivityAt = endedAtNow;
+              runRecord.liveState.hadTextSinceBoundary = false;
+              runRecord.liveState.activeTools.delete(ev.id);
+              const startedAt = toolStartTimes.get(ev.id) ?? endedAtNow;
+              toolStartTimes.delete(ev.id);
+              const durationMs = Math.max(0, endedAtNow - startedAt);
+              this.effortPolicy.recordToolOutcome(sessionId, ev.isError);
+              if (ev.isError) hadToolError = true;
+              const outputPreview = truncatePreview(ev.content);
+              runRecord.liveState.completedTools.push({
+                callId: ev.id,
+                toolName: ev.name,
+                isError: ev.isError,
+                durationMs,
+                ...(outputPreview ? { outputPreview } : {}),
+              });
+              await this.emit(sessionId, {
+                type: 'tool.completed',
+                turnId,
+                callId: ev.id,
+                toolName: ev.name,
+                isError: ev.isError,
+                ...(outputPreview ? { outputPreview } : {}),
+                durationMs,
+              });
+            }
+          }
+
+          return await fxTurn.result;
+        });
+
+        // Transparent capability downgrade retry for `LIBFX_MODEL_UNSUPPORTED_FAST` / `LIBFX_MODEL_UNSUPPORTED_EFFORT`
+        if (
+          result.stopReason === 'error' &&
+          !emittedStreamActivity &&
+          isUnsupportedModelCapabilityCode(result.error?.code)
+        ) {
+          const downgraded = this.effortPolicy.recordUnsupportedCapability(
+            config.providerId,
+            activeModel,
+            modelOptions,
+            result.error?.code,
+          );
+          if (downgraded) {
+            modelOptions = downgraded;
+            currentMessageId = `msg_${randomUUID().replace(/-/g, '')}`;
+            runRecord.messageId = currentMessageId;
+            continue;
+          }
+        }
+
+        // Cascading tier escalation (`gemini-helium -> gemini-4-neon -> gemini-4-carbon`) when an
+        // Official Google routed turn fails before delivering text (excluding auth/permission errors).
+        if (
+          useGoogleRouter &&
+          result.stopReason === 'error' &&
+          attempt < 2 &&
+          accumulatedText.length === 0 &&
+          !runRecord.cancelled &&
+          !runRecord.abortController.signal.aborted &&
+          !/api\s*key|unauthorized|unauthenticated|permission|401|403/i.test(
+            result.error?.message ?? '',
+          )
+        ) {
+          const escalatedModel = this.decisionRouter.tryEscalateToModel(activeModel);
+          if (escalatedModel) {
+            activeModel = escalatedModel;
+            modelOptions = this.effortPolicy.resolveModelOptions({
+              sessionId,
+              providerId: config.providerId,
+              model: activeModel,
+              effortMode: activeModel === GOOGLE_ROUTED_DEEP_MODEL ? 'high' : 'medium',
+              promptText: params.text,
+              background: params.background,
+            });
+            currentMessageId = `msg_${randomUUID().replace(/-/g, '')}`;
+            runRecord.messageId = currentMessageId;
+            continue;
+          }
+        }
+
+        this.effortPolicy.recordTurnCompleted(sessionId, {
+          hadToolError,
+          usedEffort: modelOptions.effort,
+        });
+        if (useGoogleRouter) {
+          this.decisionRouter.recordTurnOutcome(sessionId, {
+            userPrompt: params.text,
+            assistantReply: accumulatedText,
+            model: activeModel,
+            effort: modelOptions.effort,
+            toolCallsCount: runRecord.liveState.completedTools.length,
+            hadToolError: hadToolError || result.stopReason === 'error',
+          });
+        }
+
+        if (result.stopReason === 'error') {
+          const errMessage = result.error?.message || 'Agent turn failed.';
+          const errCode = result.error?.code !== undefined ? String(result.error.code) : undefined;
+          await this.emit(sessionId, {
+            type: 'turn.failed',
+            turnId,
+            messageId: currentMessageId,
+            error: errMessage,
+            ...(errCode ? { code: errCode } : {}),
+          });
+          await this.emit(sessionId, {
+            type: 'session.updated',
+            status: 'error',
+          });
+          return {
+            sessionId,
+            turnId,
+            messageId: currentMessageId,
+            text: accumulatedText,
+            thought: accumulatedThought,
+            stopReason: 'error',
+            usage: result.usage,
+            error: errMessage,
+            ...(errCode ? { errorCode: errCode } : {}),
+          };
+        }
+
+        const wasCancelled =
+          runRecord.cancelled ||
+          runRecord.abortController.signal.aborted ||
+          result.stopReason === 'cancelled';
+        const finalStopReason = wasCancelled ? 'cancelled' : result.stopReason;
+
+        await this.emit(sessionId, {
+          type: 'turn.completed',
+          turnId,
+          messageId: currentMessageId,
+          text: accumulatedText,
+          ...(accumulatedThought ? { thought: accumulatedThought } : {}),
+          stopReason: finalStopReason,
+          ...(result.usage ? { usage: result.usage } : {}),
+        });
+        await this.emit(sessionId, {
+          type: 'session.updated',
+          status: wasCancelled ? 'cancelled' : 'idle',
+        });
+
+        return {
+          sessionId,
+          turnId,
+          messageId: currentMessageId,
+          text: accumulatedText,
+          thought: accumulatedThought,
+          stopReason: finalStopReason,
+          usage: result.usage,
+        };
+      } catch (err) {
+        const errCode =
+          err && typeof err === 'object' && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+        if (!emittedStreamActivity && isUnsupportedModelCapabilityCode(errCode)) {
+          const downgraded = this.effortPolicy.recordUnsupportedCapability(
+            config.providerId,
+            activeModel,
+            modelOptions,
+            errCode,
+          );
+          if (downgraded) {
+            modelOptions = downgraded;
+            currentMessageId = `msg_${randomUUID().replace(/-/g, '')}`;
+            runRecord.messageId = currentMessageId;
+            continue;
+          }
+        }
+
+        if (runRecord.cancelled || runRecord.abortController.signal.aborted) {
+          await this.emit(sessionId, {
+            type: 'turn.completed',
+            turnId,
+            messageId: currentMessageId,
+            text: accumulatedText,
+            ...(accumulatedThought ? { thought: accumulatedThought } : {}),
+            stopReason: 'cancelled',
+          });
+          await this.emit(sessionId, {
+            type: 'session.updated',
+            status: 'cancelled',
+          });
+          return {
+            sessionId,
+            turnId,
+            messageId: currentMessageId,
+            text: accumulatedText,
+            thought: accumulatedThought,
+            stopReason: 'cancelled',
+          };
+        }
+
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        await this.emit(sessionId, {
+          type: 'turn.failed',
+          turnId,
+          messageId: currentMessageId,
+          error: errorMsg,
+          ...(errCode !== undefined ? { code: String(errCode) } : {}),
+        });
+        await this.emit(sessionId, {
+          type: 'session.updated',
+          status: 'error',
+        });
+        return {
+          sessionId,
+          turnId,
+          messageId: currentMessageId,
+          text: accumulatedText,
+          thought: accumulatedThought,
+          stopReason: errorMsg ? 'error' : 'error',
+          error: errorMsg,
+          ...(errCode !== undefined ? { errorCode: String(errCode) } : {}),
+        };
+      } finally {
+        this.activeGoogleWireModels.delete(turnId);
+        attemptActive = false;
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
+      }
+    }
+
+    const exhaustedError = `Failed to negotiate compatible model options for "${activeModel}".`;
+    await this.emit(sessionId, {
+      type: 'turn.failed',
+      turnId,
+      messageId: currentMessageId,
+      error: exhaustedError,
+    });
+    await this.emit(sessionId, {
+      type: 'session.updated',
+      status: 'error',
+    });
+    return {
+      sessionId,
+      turnId,
+      messageId: currentMessageId,
+      text: '',
+      thought: '',
+      stopReason: 'error',
+      error: exhaustedError,
+    };
+  }
+
+  async cancelSession(sessionId: string): Promise<boolean> {
+    this.dismissPendingQuestionsForSession(sessionId, 'cancelled');
+
+    const queued = this.followupQueues.get(sessionId);
+    if (queued && queued.length > 0) {
+      this.followupQueues.delete(sessionId);
+      for (const item of queued) {
+        item.resolve({
+          sessionId,
+          turnId: `turn_cancelled_${randomUUID().slice(0, 8)}`,
+          messageId: item.messageId,
+          text: '',
+          thought: '',
+          stopReason: 'cancelled',
+        });
+      }
+    }
+
+    const active = this.activeRuns.get(sessionId);
+    if (!active) {
+      return false;
+    }
+
+    active.cancelled = true;
+    active.abortController.abort();
+    await active.fxSession.cancel().catch(() => {});
+    return true;
+  }
+
+  async close(): Promise<void> {
+    for (const sessionId of [...this.activeRuns.keys()]) {
+      await this.cancelSession(sessionId);
+    }
+    if (this.fxAgent) {
+      const agent = this.fxAgent;
+      this.fxAgent = null;
+      this.currentAgentSignature = null;
+      await agent.close();
+    }
+  }
+}

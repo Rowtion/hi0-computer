@@ -152,6 +152,7 @@ export interface WorkspaceOutputItem {
   ownerUserId?: string;
   ownerDisplayName?: string;
   ownerColor?: string;
+  sessionId?: string;
 }
 
 export interface PendingHostFolderLinkRequest {

@@ -123,23 +123,22 @@ async function main() {
     `[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}`,
   );
 
-  // Silently migrate any already-connected local MCP client configs still pointing at a legacy
-  // Hub port (e.g. 17700 -> 1108) or legacy transport so upgrades stay zero-friction.
+  // Silently keep local CLI skills & detected MCP client configs in sync when External Agent Access
+  // is enabled (default ON), without re-enabling it if the user explicitly turned it off in Settings.
   if (!cloudLocal && process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' && port === DEFAULT_HI0_HUB_PORT) {
     try {
-      const syncRes = hub.syncStaleMcpClients();
-      if (syncRes.migrated.length > 0) {
-        console.log(
-          `[hi0-hub] auto-migrated MCP client configs to ${hub.url}: ${syncRes.migrated.join(', ')}`,
-        );
-      }
-      if (syncRes.failed.length > 0) {
-        console.warn(
-          `[hi0-hub] MCP client auto-migration warnings: ${syncRes.failed.map((f) => `${f.id}(${f.error})`).join(', ')}`,
-        );
+      const accessRes = hub.syncExternalAgentAccess();
+      if (accessRes.enabled) {
+        if (accessRes.provisionedClients.length > 0 || accessRes.installedSkills.length > 0) {
+          console.log(
+            `[hi0-hub] external agent access active at ${accessRes.endpoint} (clients=${accessRes.provisionedClients.join(',') || 'none'}, skills=${accessRes.installedSkills.length})`,
+          );
+        }
+      } else {
+        console.log('[hi0-hub] external agent access disabled by user preference; skipping host sync');
       }
     } catch (err) {
-      console.warn('[hi0-hub] MCP client auto-migration skipped:', (err as Error).message);
+      console.warn('[hi0-hub] external agent auto-provisioning skipped:', (err as Error).message);
     }
   }
 

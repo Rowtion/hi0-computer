@@ -1,10 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useReducedMotion } from 'motion/react';
-import { Check, ChevronDown, Globe } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Globe,
+  KeyRound,
+  PlugZap,
+  X,
+} from 'lucide-react';
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { SUPPORTED_LOCALES, useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
 import { applyMcpClientsPayload } from '../stores/mcp-clients-store';
 import { Badge } from '../ui';
 import {
@@ -14,9 +28,20 @@ import {
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from './ai-agents';
+import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
+import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
+import '../settings/agent-models.css';
 import './onboarding.css';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
+
+export type OnboardingSetupStep =
+  | 'login'
+  | 'choose'
+  | 'byo-agent'
+  | 'byok-brain'
+  | 'byok-models'
+  | 'byok-voice';
 
 type RuntimeBootstrapPhase =
   | 'idle'
@@ -66,6 +91,9 @@ export interface Hi0OnboardingProps {
   workspaceDir: string;
   defaultSpaceDir?: string | null;
   spaceInitialized: boolean;
+  reconfigureMode?: boolean;
+  initialStep?: OnboardingSetupStep;
+  stepSeq?: number;
   onSpaceInitialized: (spaceDir: string) => void;
   onAgentChanged?: () => void;
   onComplete: () => void;
@@ -204,6 +232,76 @@ function formatSpeed(bps: number): string {
   return mbps >= 1 ? `${mbps.toFixed(1)} MB/s` : `${Math.round(bps / 1024)} KB/s`;
 }
 
+type OnboardingQuickProviderId = 'gemini' | 'openai' | 'anthropic' | 'openrouter';
+
+interface OnboardingQuickProviderMeta {
+  readonly id: OnboardingQuickProviderId;
+  readonly name: string;
+  readonly placeholder: string;
+  readonly keyUrl: string;
+  readonly supportsLiveVoice: boolean;
+}
+
+export const ONBOARDING_QUICK_PROVIDERS: readonly OnboardingQuickProviderMeta[] = [
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    placeholder: 'AIzaSy…',
+    keyUrl: 'https://aistudio.google.com/apikey',
+    supportsLiveVoice: true,
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    placeholder: 'sk-…',
+    keyUrl: 'https://platform.openai.com/api-keys',
+    supportsLiveVoice: false,
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic',
+    placeholder: 'sk-ant-…',
+    keyUrl: 'https://console.anthropic.com/settings/keys',
+    supportsLiveVoice: false,
+  },
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    placeholder: 'sk-or-v1-…',
+    keyUrl: 'https://openrouter.ai/keys',
+    supportsLiveVoice: false,
+  },
+];
+
+interface ManagedStatusProbe {
+  configured: boolean;
+  geminiConfigured: boolean;
+  activeProviderLabel: string;
+  activeModelLabel: string;
+}
+
+const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
+  gemini: 'Gemini',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  openrouter: 'OpenRouter',
+  deepseek: 'DeepSeek',
+  qwen: 'Qwen',
+  moonshot: 'Moonshot',
+  zai: 'Z.AI',
+  codex: 'Codex',
+  grok: 'Grok',
+  ollama: 'Ollama',
+  lmstudio: 'LM Studio',
+  gateway: 'Gateway',
+  custom: 'Custom',
+};
+
+function openOnboardingExternalUrl(url: string): void {
+  if (!/^https?:\/\//i.test(url)) return;
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
 const ONBOARDING_PRECHECK_CLIENT_IDS = new Set<BuiltinClientId>([
   'antigravity',
   'codex',
@@ -298,6 +396,37 @@ function resolveWaveStepRatio(snap: RuntimeBootstrapSnapshot | null, confirmed: 
     default:
       return 0.08;
   }
+}
+
+function GoogleAuthMark() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53Z"
+      />
+    </svg>
+  );
+}
+
+function GithubAuthMark() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 .5A11.5 11.5 0 0 0 .5 12.3c0 5.23 3.3 9.66 7.88 11.23.58.11.79-.26.79-.57v-2.18c-3.2.71-3.88-1.42-3.88-1.42-.52-1.37-1.28-1.73-1.28-1.73-1.05-.73.08-.72.08-.72 1.16.08 1.77 1.22 1.77 1.22 1.03 1.81 2.7 1.29 3.36.98.1-.77.4-1.29.73-1.58-2.55-.3-5.24-1.31-5.24-5.84 0-1.29.45-2.35 1.19-3.18-.12-.3-.52-1.51.11-3.14 0 0 .97-.32 3.18 1.21a10.76 10.76 0 0 1 5.8 0c2.2-1.53 3.17-1.21 3.17-1.21.63 1.63.24 2.84.12 3.14.74.83 1.18 1.89 1.18 3.18 0 4.54-2.69 5.54-5.25 5.83.41.37.78 1.09.78 2.21v3.27c0 .31.21.69.8.57A11.51 11.51 0 0 0 23.5 12.3 11.5 11.5 0 0 0 12 .5Z" />
+    </svg>
+  );
 }
 
 function WaveBackgroundCanvas({
@@ -544,9 +673,13 @@ export function Hi0Onboarding({
   workspaceDir,
   defaultSpaceDir,
   spaceInitialized,
+  reconfigureMode = false,
+  initialStep = 'login',
+  stepSeq = 0,
   onSpaceInitialized,
   onAgentChanged,
   onComplete,
+  onClose,
 }: Hi0OnboardingProps) {
   const { t, locale, setLocale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
@@ -601,11 +734,23 @@ export function Hi0Onboarding({
     }
   }, [workspaceDir, defaultSpaceDir, chosenDir]);
 
-  const [confirmed, setConfirmed] = useState(false);
+  const [confirmed, setConfirmed] = useState<boolean>(() => reconfigureMode);
   const [startingAction, setStartingAction] = useState(false);
   const [exiting, setExiting] = useState(false);
   const exitTimerRef = useRef<number | null>(null);
-  const [bootstrap, setBootstrap] = useState<RuntimeBootstrapSnapshot | null>(null);
+  const [bootstrap, setBootstrap] = useState<RuntimeBootstrapSnapshot | null>(() =>
+    reconfigureMode
+      ? {
+          phase: 'ready',
+          ready: true,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 100,
+          speedBps: 0,
+          error: null,
+        }
+      : null,
+  );
   const [appleInstaller, setAppleInstaller] = useState<AppleContainerInstallSnapshot | null>(null);
   const [wslInstaller, setWslInstaller] = useState<WslInstallSnapshot | null>(null);
   const wslDoneHandledRef = useRef(false);
@@ -619,30 +764,120 @@ export function Hi0Onboarding({
   const [connectingClients, setConnectingClients] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
 
-  const isNeedEngine = confirmed && bootstrap?.phase === 'need_container_cli';
-  const isWslEngine = bootstrap?.runtimeEngine === 'wsl2';
-  const isReady = confirmed && Boolean(bootstrap?.ready || bootstrap?.phase === 'ready');
-  const isError = confirmed && bootstrap?.phase === 'error';
+  const [setupStep, setSetupStep] = useState<OnboardingSetupStep>(initialStep);
+  const [emailDraft, setEmailDraft] = useState('');
+  const [cloudSoonNotice, setCloudSoonNotice] = useState(false);
+  const [managedProbe, setManagedProbe] = useState<ManagedStatusProbe | null>(null);
+  const [savedBrain, setSavedBrain] = useState<SavedBrainSummary | null>(null);
 
-  // On mount, inspect current bootstrap snapshot once WITHOUT triggering download.
-  // If a download/boot was already underway (e.g. reload mid-setup), attach seamlessly.
+  const [voiceKeyDraft, setVoiceKeyDraft] = useState('');
+  const [showVoiceKey, setShowVoiceKey] = useState(false);
+  const [editingVoiceKey, setEditingVoiceKey] = useState(false);
+  const [savingVoiceKey, setSavingVoiceKey] = useState(false);
+  const [voiceKeyError, setVoiceKeyError] = useState<string | null>(null);
+
   useEffect(() => {
     if (!open) return;
+    setSetupStep(initialStep);
+    setCloudSoonNotice(false);
+    if (reconfigureMode) {
+      setConfirmed(true);
+      setBootstrap((prev) =>
+        prev?.ready
+          ? prev
+          : {
+              phase: 'ready',
+              ready: true,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              percent: 100,
+              speedBps: 0,
+              error: null,
+            },
+      );
+    }
+  }, [open, initialStep, stepSeq, reconfigureMode]);
+
+  const isNeedEngine = !reconfigureMode && confirmed && bootstrap?.phase === 'need_container_cli';
+  const isWslEngine = bootstrap?.runtimeEngine === 'wsl2';
+  const isReady =
+    reconfigureMode || (confirmed && Boolean(bootstrap?.ready || bootstrap?.phase === 'ready'));
+  const isError = !reconfigureMode && confirmed && bootstrap?.phase === 'error';
+
+  const handleCloseToDesktop = useCallback(() => {
+    if (exiting) return;
+    setExiting(true);
+    const delayMs = reducedMotion ? 100 : 220;
+    exitTimerRef.current = window.setTimeout(() => {
+      exitTimerRef.current = null;
+      if (onClose) {
+        onClose();
+      } else {
+        onComplete();
+      }
+    }, delayMs);
+  }, [exiting, onClose, onComplete, reducedMotion]);
+
+  useEffect(() => {
+    if (!open || !reconfigureMode || langMenuOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl?.closest('.hi0-mpick__popover')) return;
+        ev.preventDefault();
+        handleCloseToDesktop();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, reconfigureMode, langMenuOpen, handleCloseToDesktop]);
+
+  // On mount, inspect current bootstrap snapshot & live VM status WITHOUT triggering download.
+  useEffect(() => {
+    if (!open || reconfigureMode) return;
     let cancelled = false;
-    void hubFetch('/api/system/bootstrap')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot } | null) => {
-        if (cancelled || !data?.ok || !data.bootstrap) return;
-        setBootstrap(data.bootstrap);
-        if (data.bootstrap.phase !== 'idle') {
-          setConfirmed(true);
-        }
-      })
+    void Promise.all([
+      hubFetch('/api/system/bootstrap').then((r) => (r.ok ? r.json() : null)),
+      hubFetch('/api/status').then((r) => (r.ok ? r.json() : null)),
+    ])
+      .then(
+        ([bootData, statusData]: [
+          { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot } | null,
+          { ok?: boolean; vm?: { waylandReady?: boolean; vmRunning?: boolean } } | null,
+        ]) => {
+          if (cancelled) return;
+          const vmAlreadyLive = Boolean(
+            statusData?.ok && (statusData.vm?.waylandReady || statusData.vm?.vmRunning),
+          );
+          if (bootData?.ok && bootData.bootstrap) {
+            if (vmAlreadyLive && bootData.bootstrap.phase === 'idle' && !bootData.bootstrap.ready) {
+              setBootstrap({ ...bootData.bootstrap, phase: 'ready', ready: true });
+              setConfirmed(true);
+              return;
+            }
+            setBootstrap(bootData.bootstrap);
+            if (bootData.bootstrap.phase !== 'idle') {
+              setConfirmed(true);
+            }
+          } else if (vmAlreadyLive) {
+            setBootstrap({
+              phase: 'ready',
+              ready: true,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              percent: 100,
+              speedBps: 0,
+              error: null,
+            });
+            setConfirmed(true);
+          }
+        },
+      )
       .catch(() => null);
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, reconfigureMode]);
 
   // Poll bootstrap status while setup is running, stopping immediately once ready
   useEffect(() => {
@@ -682,7 +917,7 @@ export function Hi0Onboarding({
 
   // Prefetch detected host AI clients during setup and refresh when ready so the checklist is instant
   useEffect(() => {
-    if (!open || !confirmed) return;
+    if (!open || (!confirmed && !reconfigureMode)) return;
     let cancelled = false;
     void hubFetch('/api/mcp/clients')
       .then((r) => (r.ok ? r.json() : null))
@@ -704,7 +939,56 @@ export function Hi0Onboarding({
     return () => {
       cancelled = true;
     };
-  }, [open, confirmed, isReady]);
+  }, [open, confirmed, isReady, reconfigureMode]);
+
+  // Prefetch managed agent status so voice & brain steps reflect existing credentials
+  useEffect(() => {
+    if (!open || (!confirmed && !reconfigureMode)) return;
+    let cancelled = false;
+    void hubFetch('/api/managed/status', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            configured?: boolean;
+            config?: {
+              activeProvider?: string;
+              model?: string;
+              hasApiKey?: boolean;
+              oauthConnected?: boolean;
+              configuredProviders?: Record<
+                string,
+                { hasApiKey?: boolean; oauthConnected?: boolean }
+              >;
+            };
+          } | null,
+        ) => {
+          if (cancelled || !data || typeof data !== 'object') return;
+          const entries = data.config?.configuredProviders ?? {};
+          const geminiConfigured = Boolean(
+            entries.gemini?.hasApiKey ||
+              (data.config?.activeProvider === 'gemini' && data.config?.hasApiKey),
+          );
+          const anyConfigured = Boolean(
+            data.configured ||
+              data.config?.hasApiKey ||
+              data.config?.oauthConnected ||
+              Object.values(entries).some((c) => Boolean(c?.hasApiKey || c?.oauthConnected)),
+          );
+          const activeId = data.config?.activeProvider || (geminiConfigured ? 'gemini' : '');
+          setManagedProbe({
+            configured: anyConfigured,
+            geminiConfigured,
+            activeProviderLabel: PROVIDER_DISPLAY_NAMES[activeId] ?? (activeId || 'AI'),
+            activeModelLabel: data.config?.model || '',
+          });
+        },
+      )
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, confirmed, isReady, reconfigureMode]);
 
   const onboardingClients = useMemo(
     () => selectOnboardingClients(hostClients),
@@ -722,7 +1006,6 @@ export function Hi0Onboarding({
     () => connectableClients.filter((c) => selectedClientIds.includes(c.id)),
     [connectableClients, selectedClientIds],
   );
-  const showConnectChecklist = isReady && connectableClients.length > 0;
   const visibleConnectClients = useMemo(
     () => (showAllConnectClients ? connectableClients : connectableClients.slice(0, 6)),
     [connectableClients, showAllConnectClients],
@@ -968,7 +1251,6 @@ export function Hi0Onboarding({
   const waveRatio = useMemo(() => resolveWaveStepRatio(bootstrap, confirmed), [bootstrap, confirmed]);
   const waveTarget = isReady ? 1.07 : confirmed ? Math.max(0.04, waveRatio) : 0;
 
-  // Map real backend bootstrap phase into the 4 strictly progressive rows
   const phase = bootstrap?.phase ?? 'idle';
   const errCode = phase === 'error' ? (bootstrap?.errorCode ?? null) : null;
   const errRowIndex: 0 | 1 | 2 | 3 | null =
@@ -1072,24 +1354,42 @@ export function Hi0Onboarding({
 
   const row3Sub = row3State === 'active' ? t('onboarding.os.subBooting') : '';
 
-  const currentLocaleObj = SUPPORTED_LOCALES.find((l) => l.id === locale) ?? SUPPORTED_LOCALES[0];
+  const currentLocaleObj = SUPPORTED_LOCALES.find((l) => l.id === locale) ?? SUPPORTED_LOCALES[0]!;
 
-  const headingText = !confirmed
+  const headingText = !confirmed && !reconfigureMode
     ? t('onboarding.os.hIdle')
     : isReady
-      ? t('onboarding.os.hDone')
+      ? setupStep === 'login'
+        ? t('onboarding.os.loginTitle')
+        : setupStep === 'choose'
+          ? t('onboarding.os.chooseTitle')
+          : setupStep === 'byo-agent'
+            ? t('onboarding.os.connectTitle')
+            : setupStep === 'byok-brain'
+              ? t('onboarding.os.brainTitle')
+              : setupStep === 'byok-models'
+                ? t('onboarding.os.modelSysTitle')
+                : t('onboarding.os.voiceStepTitle')
       : isNeedEngine
         ? t('onboarding.os.hNeedEngine')
         : isError
           ? t('onboarding.os.hError')
           : t('onboarding.os.hRun');
 
-  const subtitleText = !confirmed
+  const subtitleText = !confirmed && !reconfigureMode
     ? t('onboarding.os.sIdle')
     : isReady
-      ? showConnectChecklist
-        ? t('onboarding.os.sDoneConnect')
-        : t('onboarding.os.sDone')
+      ? setupStep === 'login'
+        ? t('onboarding.os.loginSubtitle')
+        : setupStep === 'choose'
+          ? t('onboarding.os.chooseSubtitle')
+          : setupStep === 'byo-agent'
+            ? t('onboarding.os.sDoneConnect')
+            : setupStep === 'byok-brain'
+              ? t('onboarding.os.brainSubtitle')
+              : setupStep === 'byok-models'
+                ? t('onboarding.os.modelSysSubtitle')
+                : t('onboarding.os.voiceStepSubtitle')
       : isNeedEngine
         ? t('onboarding.os.sNeedEngine')
         : isError
@@ -1128,6 +1428,12 @@ export function Hi0Onboarding({
       setConnectingClients(false);
       setConnectError(null);
       setShowAllConnectClients(false);
+      setVoiceKeyDraft('');
+      setShowVoiceKey(false);
+      setEditingVoiceKey(false);
+      setSavingVoiceKey(false);
+      setVoiceKeyError(null);
+      setCloudSoonNotice(false);
       selectionInitializedRef.current = false;
       if (exitTimerRef.current !== null) {
         window.clearTimeout(exitTimerRef.current);
@@ -1145,12 +1451,12 @@ export function Hi0Onboarding({
   const handleEnterDesktop = useCallback(() => {
     if (exiting) return;
     setExiting(true);
-    const delayMs = reducedMotion ? 120 : 480;
+    const delayMs = reducedMotion ? 120 : reconfigureMode ? 240 : 480;
     exitTimerRef.current = window.setTimeout(() => {
       exitTimerRef.current = null;
       onComplete();
     }, delayMs);
-  }, [exiting, onComplete, reducedMotion]);
+  }, [exiting, onComplete, reconfigureMode, reducedMotion]);
 
   const toggleClientSelection = useCallback((id: BuiltinClientId) => {
     setConnectError(null);
@@ -1159,7 +1465,84 @@ export function Hi0Onboarding({
     );
   }, []);
 
-  const handleReadyContinue = useCallback(async () => {
+  const handleBrainSaved = useCallback(
+    (summary: SavedBrainSummary) => {
+      setSavedBrain(summary);
+      setManagedProbe((prev) => ({
+        configured: true,
+        geminiConfigured: summary.includesLiveVoice || Boolean(prev?.geminiConfigured),
+        activeProviderLabel: summary.providerLabel,
+        activeModelLabel: summary.model,
+      }));
+      onAgentChanged?.();
+      setSetupStep('byok-models');
+    },
+    [onAgentChanged],
+  );
+
+  const handleSaveVoiceAndEnter = useCallback(async () => {
+    if (exiting || savingVoiceKey) return;
+    const trimmedKey = voiceKeyDraft.trim();
+    if (!trimmedKey) {
+      handleEnterDesktop();
+      return;
+    }
+    setSavingVoiceKey(true);
+    setVoiceKeyError(null);
+    try {
+      const res = await hubFetch('/api/managed/providers/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'gemini',
+          providerId: 'gemini',
+          apiKey: trimmedKey,
+          setActive: false,
+        }),
+      });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        setVoiceKeyError(data.error || t('onboarding.os.voiceSaveError'));
+        return;
+      }
+      setManagedProbe((prev) => ({
+        configured: true,
+        geminiConfigured: true,
+        activeProviderLabel: prev?.activeProviderLabel || 'Gemini',
+        activeModelLabel: prev?.activeModelLabel || '',
+      }));
+      setVoiceKeyDraft('');
+      setEditingVoiceKey(false);
+      void refreshManagedStatus();
+      onAgentChanged?.();
+      handleEnterDesktop();
+    } catch {
+      setVoiceKeyError(t('onboarding.os.voiceSaveError'));
+    } finally {
+      setSavingVoiceKey(false);
+    }
+  }, [exiting, handleEnterDesktop, onAgentChanged, savingVoiceKey, t, voiceKeyDraft]);
+
+  const handleUseExternalAgentEnter = useCallback(async () => {
+    if (exiting || connectingClients) return;
+    setConnectingClients(true);
+    try {
+      await hubFetch('/api/system/external-agent-access', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true }),
+      }).catch(() => null);
+      onAgentChanged?.();
+    } finally {
+      setConnectingClients(false);
+    }
+    handleEnterDesktop();
+  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged]);
+
+  const handleConnectAgentsContinue = useCallback(async () => {
     if (exiting || connectingClients) return;
     if (pendingSelectedClients.length === 0) {
       handleEnterDesktop();
@@ -1171,7 +1554,6 @@ export function Hi0Onboarding({
     const succeededIds = new Set<BuiltinClientId>();
     let latestClients: HostMcpClientStatus[] | null = null;
     try {
-      // Install sequentially to avoid concurrent writes to shared ~/.agents/skills/hi0-computer
       for (const client of pendingSelectedClients) {
         const displayName = BUILTIN_AGENT_META[client.id]?.name ?? client.name;
         try {
@@ -1215,26 +1597,39 @@ export function Hi0Onboarding({
     } finally {
       setConnectingClients(false);
     }
-  }, [
-    connectingClients,
-    exiting,
-    handleEnterDesktop,
-    onAgentChanged,
-    pendingSelectedClients,
-    t,
-  ]);
+  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged, pendingSelectedClients, t]);
 
   if (!open) return null;
+
+  const geminiVoiceAlreadyReady = Boolean(managedProbe?.geminiConfigured) && !editingVoiceKey;
+  const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
+  const hidePrimaryFooterCta =
+    (confirmed && !isReady && !isError) ||
+    (isReady && setupStep !== 'byo-agent');
+
+  const primaryCtaLabel = isReady
+    ? connectingClients
+      ? t('onboarding.os.ctaConnecting')
+      : pendingSelectedClients.length > 0
+        ? t('onboarding.os.ctaConnectEnter')
+        : reconfigureMode
+          ? t('onboarding.os.ctaFinishDone')
+          : t('onboarding.os.ctaEnter')
+    : isError
+      ? t('onboarding.os.ctaRetry')
+      : t('onboarding.os.ctaStart');
 
   return (
     <div
       className="hi0-os-ob"
       data-exiting={exiting ? 'true' : undefined}
+      data-ready={isReady ? 'true' : undefined}
+      data-step={isReady ? setupStep : undefined}
       role="dialog"
       aria-modal="true"
       aria-label={headingText}
     >
-      {/* Top native shell drag strip (clears macOS traffic lights / Windows caption controls) */}
+      {/* Top native shell drag strip */}
       <div
         className="hi0-os-ob__drag-strip"
         aria-hidden="true"
@@ -1247,18 +1642,18 @@ export function Hi0Onboarding({
         }}
       />
 
-      {/* Top Bar: Pure Brand Mark + EN/ZH Autonym Picker */}
+      {/* Top Bar: Brand Mark + Autonym Language Picker + Optional Return-to-Desktop Close */}
       <header
         className="hi0-os-ob__top"
         onMouseDown={(ev) => {
           if (ev.button !== 0) return;
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__lang-wrap')) return;
+          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
           window.hi0Native?.startWindowDrag?.();
         }}
         onDoubleClick={(ev) => {
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__lang-wrap')) return;
+          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
           window.hi0Native?.toggleWindowZoom?.();
         }}
       >
@@ -1266,43 +1661,57 @@ export function Hi0Onboarding({
           <Hi0Wordmark aria-label="Hi0 Computer" />
         </div>
 
-        <div className="hi0-os-ob__lang-wrap" ref={langWrapRef}>
-          <button
-            type="button"
-            className="hi0-os-ob__lang-btn"
-            aria-label={t('onboarding.os.langAria')}
-            aria-haspopup="listbox"
-            aria-expanded={langMenuOpen}
-            onClick={() => setLangMenuOpen((v) => !v)}
-          >
-            <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
-            <span>{currentLocaleObj.autonym}</span>
-            <ChevronDown size={13} strokeWidth={1.8} style={{ opacity: 0.6 }} aria-hidden="true" />
-          </button>
+        <div className="hi0-os-ob__top-actions">
+          <div className="hi0-os-ob__lang-wrap" ref={langWrapRef}>
+            <button
+              type="button"
+              className="hi0-os-ob__lang-btn"
+              aria-label={t('onboarding.os.langAria')}
+              aria-haspopup="listbox"
+              aria-expanded={langMenuOpen}
+              onClick={() => setLangMenuOpen((v) => !v)}
+            >
+              <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
+              <span>{currentLocaleObj.autonym}</span>
+              <ChevronDown size={13} strokeWidth={1.8} style={{ opacity: 0.6 }} aria-hidden="true" />
+            </button>
 
-          {langMenuOpen ? (
-            <div className="hi0-os-ob__lang-menu" role="listbox" aria-label={t('onboarding.os.langAria')}>
-              {SUPPORTED_LOCALES.map((opt) => {
-                const selected = opt.id === locale;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    className="hi0-os-ob__lang-opt"
-                    data-selected={selected}
-                    onClick={() => {
-                      void setLocale(opt.id, { persist: true });
-                      setLangMenuOpen(false);
-                    }}
-                  >
-                    <span>{opt.autonym}</span>
-                    {selected ? <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} /> : null}
-                  </button>
-                );
-              })}
-            </div>
+            {langMenuOpen ? (
+              <div className="hi0-os-ob__lang-menu" role="listbox" aria-label={t('onboarding.os.langAria')}>
+                {SUPPORTED_LOCALES.map((opt) => {
+                  const selected = opt.id === locale;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      className="hi0-os-ob__lang-opt"
+                      data-selected={selected}
+                      onClick={() => {
+                        void setLocale(opt.id, { persist: true });
+                        setLangMenuOpen(false);
+                      }}
+                    >
+                      <span>{opt.autonym}</span>
+                      {selected ? <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+
+          {reconfigureMode && onClose ? (
+            <button
+              type="button"
+              className="hi0-os-ob__close-btn"
+              data-action="close-onboarding"
+              onClick={handleCloseToDesktop}
+            >
+              <X size={14} strokeWidth={2} aria-hidden="true" />
+              <span>{t('onboarding.os.closeToDesktop')}</span>
+            </button>
           ) : null}
         </div>
       </header>
@@ -1312,14 +1721,13 @@ export function Hi0Onboarding({
         <h1 className="hi0-os-ob__title">{headingText}</h1>
         <p className="hi0-os-ob__subtitle">{subtitleText}</p>
 
-        {/* Unified WebGL Liquid Wave Progress Vessel — retires cleanly when ready-state AI app picker appears */}
         <div
           className="hi0-os-ob__mount"
-          data-shown={confirmed}
-          data-connect-mode={showConnectChecklist || undefined}
+          data-shown={confirmed || reconfigureMode}
+          data-connect-mode={isReady || undefined}
         >
           <div className="hi0-os-ob__mount-inner">
-            {!showConnectChecklist ? (
+            {!isReady ? (
               <div className="hi0-os-ob__card">
                 {confirmed ? (
                   <WaveBackgroundCanvas
@@ -1334,11 +1742,7 @@ export function Hi0Onboarding({
                   <div className="hi0-os-ob__header">
                     <span className="hi0-os-ob__card-title">{t('onboarding.os.cardTitle')}</span>
                     <div className="hi0-os-ob__header-right">
-                      {isReady ? (
-                        <Badge size="sm" tone="success">
-                          {t('onboarding.os.doneBadge')}
-                        </Badge>
-                      ) : downloadPct !== null ? (
+                      {downloadPct !== null ? (
                         <span className="hi0-os-ob__pct">{downloadPct}%</span>
                       ) : phaseHeaderLabel ? (
                         <span className="hi0-os-ob__phase-label">{phaseHeaderLabel}</span>
@@ -1347,7 +1751,6 @@ export function Hi0Onboarding({
                   </div>
 
                   <div className="hi0-os-ob__list">
-                    {/* Row 0: Runtime component check (+ inline single-button Apple Container / WSL 2) */}
                     <div className="hi0-os-ob__row" data-visible={confirmed} data-state={row0State}>
                       <div className="hi0-os-ob__row-inner">
                         <div className="hi0-os-ob__row-main">
@@ -1405,7 +1808,6 @@ export function Hi0Onboarding({
                       </div>
                     </div>
 
-                    {/* Row 1: Download desktop environment */}
                     <div className="hi0-os-ob__row" data-visible={row1Visible} data-state={row1State}>
                       <div className="hi0-os-ob__row-inner">
                         <div className="hi0-os-ob__row-main">
@@ -1424,7 +1826,6 @@ export function Hi0Onboarding({
                       </div>
                     </div>
 
-                    {/* Row 2: Verify integrity & import */}
                     <div className="hi0-os-ob__row" data-visible={row2Visible} data-state={row2State}>
                       <div className="hi0-os-ob__row-inner">
                         <div className="hi0-os-ob__row-main">
@@ -1443,7 +1844,6 @@ export function Hi0Onboarding({
                       </div>
                     </div>
 
-                    {/* Row 3: Start desktop */}
                     <div className="hi0-os-ob__row" data-visible={row3Visible} data-state={row3State}>
                       <div className="hi0-os-ob__row-inner">
                         <div className="hi0-os-ob__row-main">
@@ -1470,79 +1870,220 @@ export function Hi0Onboarding({
                   ) : null}
                 </div>
               </div>
-            ) : (
+            ) : setupStep === 'login' ? (
+              /* Screen 0: Account-First Sign-In Hero */
+              <div className="hi0-os-ob__login-stack">
+                <section
+                  className="hi0-os-ob__auth-card"
+                  aria-label={t('onboarding.os.loginTitle')}
+                >
+                  <div className="hi0-os-ob__oauth-stack">
+                    <button
+                      type="button"
+                      className="hi0-os-ob__oauth-btn"
+                      onClick={() => setCloudSoonNotice(true)}
+                    >
+                      <GoogleAuthMark />
+                      <span>{t('onboarding.os.loginGoogle')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="hi0-os-ob__oauth-btn"
+                      onClick={() => setCloudSoonNotice(true)}
+                    >
+                      <GithubAuthMark />
+                      <span>{t('onboarding.os.loginGithub')}</span>
+                    </button>
+                  </div>
+
+                  <div className="hi0-os-ob__divider">{t('onboarding.os.loginOrEmail')}</div>
+
+                  <form
+                    className="hi0-os-ob__email-form"
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      setCloudSoonNotice(true);
+                    }}
+                  >
+                    <input
+                      type="email"
+                      className="hi0-os-ob__email-input"
+                      value={emailDraft}
+                      placeholder={t('onboarding.os.loginEmailPlaceholder')}
+                      aria-label={t('onboarding.os.loginEmailPlaceholder')}
+                      autoComplete="email"
+                      onChange={(ev) => setEmailDraft(ev.target.value)}
+                    />
+                    <button type="submit" className="hi0-os-ob__email-submit">
+                      {t('onboarding.os.loginEmailCta')}
+                    </button>
+                  </form>
+
+                  {cloudSoonNotice ? (
+                    <p className="hi0-os-ob__cloud-note" role="status">
+                      <strong>{t('onboarding.os.loginSoonTitle')}</strong> —{' '}
+                      {t('onboarding.os.loginSoonBody')}
+                    </p>
+                  ) : null}
+                </section>
+
+                <button
+                  type="button"
+                  className="hi0-os-ob__byo-entry"
+                  data-action="open-byo-flow"
+                  onClick={() => setSetupStep('choose')}
+                >
+                  <span>{t('onboarding.os.byoEntryLink')}</span>
+                  <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </div>
+            ) : setupStep === 'choose' ? (
+              /* Step 1: Clean 2-Row Divided Card (Zero Nested Box-in-Box) */
+              <section
+                className="hi0-os-ob__wizard-card"
+                aria-label={t('onboarding.os.chooseTitle')}
+              >
+                <div className="hi0-os-ob__wizard-nav">
+                  <button
+                    type="button"
+                    className="hi0-os-ob__nav-link"
+                    onClick={() => setSetupStep('login')}
+                  >
+                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>{t('onboarding.os.backToLogin')}</span>
+                  </button>
+                  <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
+                </div>
+
+                <div className="hi0-os-ob__choice-group">
+                  <button
+                    type="button"
+                    className="hi0-os-ob__choice-row"
+                    data-choice="byo-agent"
+                    disabled={connectingClients || exiting}
+                    onClick={() => void handleUseExternalAgentEnter()}
+                  >
+                    <PlugZap size={17} strokeWidth={1.85} className="hi0-os-ob__choice-glyph" aria-hidden="true" />
+                    <span className="hi0-os-ob__choice-copy">
+                      <span className="hi0-os-ob__choice-title">
+                        {t('onboarding.os.choiceAgentTitle')}
+                      </span>
+                      <span className="hi0-os-ob__choice-desc">
+                        {t('onboarding.os.choiceAgentDesc')}
+                      </span>
+                    </span>
+                    <ChevronRight size={15} className="hi0-os-ob__choice-arrow" aria-hidden="true" />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="hi0-os-ob__choice-row"
+                    data-choice="byok-brain"
+                    onClick={() => setSetupStep('byok-brain')}
+                  >
+                    <KeyRound size={16.5} strokeWidth={1.85} className="hi0-os-ob__choice-glyph" aria-hidden="true" />
+                    <span className="hi0-os-ob__choice-copy">
+                      <span className="hi0-os-ob__choice-title">
+                        {t('onboarding.os.choiceKeyTitle')}
+                      </span>
+                      <span className="hi0-os-ob__choice-desc">
+                        {t('onboarding.os.choiceKeyDesc')}
+                      </span>
+                    </span>
+                    <ChevronRight size={15} className="hi0-os-ob__choice-arrow" aria-hidden="true" />
+                  </button>
+                </div>
+              </section>
+            ) : setupStep === 'byo-agent' ? (
+              /* Step 2A: Connect Local External Agents */
               <section
                 className="hi0-os-ob__connect-card"
                 aria-label={t('onboarding.os.connectTitle')}
               >
                 <div className="hi0-os-ob__connect-head">
-                  <span className="hi0-os-ob__card-title">{t('onboarding.os.connectTitle')}</span>
-                  {pendingSelectedClients.length > 0 ? (
-                    <Badge size="sm" tone="info">
-                      {t('onboarding.os.connectSelectedCount', {
-                        count: pendingSelectedClients.length,
-                      })}
-                    </Badge>
-                  ) : null}
-                </div>
-                <div className="hi0-os-ob__connect-body">
-                  <div
-                    className="hi0-os-ob__orb-grid"
-                    data-dense={visibleConnectClients.length > 5 || undefined}
-                  >
-                    {visibleConnectClients.map((client) => {
-                      const meta = BUILTIN_AGENT_META[client.id];
-                      const displayName = meta?.name ?? client.name;
-                      const isChecked = selectedClientIds.includes(client.id);
-                      const statusTone = client.needsUpgrade
-                        ? 'warn'
-                        : isChecked
-                          ? 'selected'
-                          : 'idle';
-                      const statusLabel = client.needsUpgrade
-                        ? t('onboarding.os.connectStatusUpgrade')
-                        : isChecked
-                          ? t('onboarding.os.connectStatusSelected')
-                          : t('onboarding.os.connectStatusAvailable');
-                      return (
-                        <button
-                          key={client.id}
-                          type="button"
-                          role="checkbox"
-                          aria-checked={isChecked}
-                          disabled={connectingClients}
-                          className="hi0-os-ob__orb-tile"
-                          data-selected={isChecked || undefined}
-                          data-upgrade={client.needsUpgrade ? 'true' : undefined}
-                          onClick={() => toggleClientSelection(client.id)}
-                        >
-                          <span
-                            className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
-                            aria-hidden="true"
-                          >
-                            {meta ? (
-                              <img
-                                src={meta.iconUrl}
-                                alt=""
-                                className={
-                                  meta.invertIcon
-                                    ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
-                                    : 'hi0-os-ob__orb-icon'
-                                }
-                              />
-                            ) : null}
-                            <span className="hi0-os-ob__orb-check">
-                              <Check size={12} strokeWidth={3} />
-                            </span>
-                          </span>
-                          <span className="hi0-os-ob__orb-name">{displayName}</span>
-                          <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
-                            {statusLabel}
-                          </span>
-                        </button>
-                      );
-                    })}
+                  <div className="hi0-os-ob__connect-head-left">
+                    <button
+                      type="button"
+                      className="hi0-os-ob__back-chip"
+                      onClick={() => setSetupStep('choose')}
+                    >
+                      <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>{t('onboarding.os.backPrev')}</span>
+                    </button>
+                    <span className="hi0-os-ob__card-title">{t('onboarding.os.connectTitle')}</span>
                   </div>
+                  <Badge size="sm" tone={pendingSelectedClients.length > 0 ? 'info' : 'neutral'}>
+                    {pendingSelectedClients.length > 0
+                      ? t('onboarding.os.connectSelectedCount', {
+                          count: pendingSelectedClients.length,
+                        })
+                      : t('onboarding.os.stepBadge2of2')}
+                  </Badge>
+                </div>
+
+                <div className="hi0-os-ob__connect-body">
+                  {visibleConnectClients.length > 0 ? (
+                    <div
+                      className="hi0-os-ob__orb-grid"
+                      data-dense={visibleConnectClients.length > 5 || undefined}
+                    >
+                      {visibleConnectClients.map((client) => {
+                        const meta = BUILTIN_AGENT_META[client.id];
+                        const displayName = meta?.name ?? client.name;
+                        const isChecked = selectedClientIds.includes(client.id);
+                        const statusTone = client.needsUpgrade
+                          ? 'warn'
+                          : isChecked
+                            ? 'selected'
+                            : 'idle';
+                        const statusLabel = client.needsUpgrade
+                          ? t('onboarding.os.connectStatusUpgrade')
+                          : isChecked
+                            ? t('onboarding.os.connectStatusSelected')
+                            : t('onboarding.os.connectStatusAvailable');
+                        return (
+                          <button
+                            key={client.id}
+                            type="button"
+                            role="checkbox"
+                            aria-checked={isChecked}
+                            disabled={connectingClients}
+                            className="hi0-os-ob__orb-tile"
+                            data-selected={isChecked || undefined}
+                            data-upgrade={client.needsUpgrade ? 'true' : undefined}
+                            onClick={() => toggleClientSelection(client.id)}
+                          >
+                            <span
+                              className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
+                              aria-hidden="true"
+                            >
+                              {meta ? (
+                                <img
+                                  src={meta.iconUrl}
+                                  alt=""
+                                  className={
+                                    meta.invertIcon
+                                      ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
+                                      : 'hi0-os-ob__orb-icon'
+                                  }
+                                />
+                              ) : null}
+                              <span className="hi0-os-ob__orb-check">
+                                <Check size={12} strokeWidth={3} />
+                              </span>
+                            </span>
+                            <span className="hi0-os-ob__orb-name">{displayName}</span>
+                            <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
+                              {statusLabel}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : !alreadyConnectedSummary ? (
+                    <p className="hi0-os-ob__agent-empty">{t('onboarding.os.agentEmptyHint')}</p>
+                  ) : null}
+
                   {hiddenConnectCount > 0 ? (
                     <button
                       type="button"
@@ -1552,12 +2093,14 @@ export function Hi0Onboarding({
                       {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
                     </button>
                   ) : null}
+
                   {connectError ? (
                     <div className="hi0-os-ob__connect-err" role="alert">
                       {connectError}
                     </div>
                   ) : null}
                 </div>
+
                 {alreadyConnectedSummary ? (
                   <div className="hi0-os-ob__connect-footer">
                     <div className="hi0-os-ob__connected-note">
@@ -1571,6 +2114,218 @@ export function Hi0Onboarding({
                   </div>
                 ) : null}
               </section>
+            ) : setupStep === 'byok-brain' ? (
+              /* Step 2B-1: Dedicated Provider Authentication */
+              <section
+                className="hi0-os-ob__wizard-card"
+                aria-label={t('onboarding.os.brainTitle')}
+              >
+                <div className="hi0-os-ob__wizard-nav">
+                  <button
+                    type="button"
+                    className="hi0-os-ob__nav-link"
+                    onClick={() => setSetupStep('choose')}
+                  >
+                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>{t('onboarding.os.backPrev')}</span>
+                  </button>
+                  <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
+                </div>
+
+                <div className="hi0-os-ob__wizard-body">
+                  <OnboardingByokBrainForm
+                    active={open && isReady && setupStep === 'byok-brain'}
+                    onSavedBrain={handleBrainSaved}
+                  />
+                </div>
+              </section>
+            ) : setupStep === 'byok-models' ? (
+              /* Step 2B-2: Transparent Multi-Model System Configuration */
+              <section
+                className="hi0-os-ob__wizard-card hi0-os-ob__wizard-card--models"
+                aria-label={t('onboarding.os.modelSysTitle')}
+              >
+                <div className="hi0-os-ob__wizard-nav">
+                  <button
+                    type="button"
+                    className="hi0-os-ob__nav-link"
+                    onClick={() => setSetupStep('byok-brain')}
+                  >
+                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>{t('onboarding.os.backPrev')}</span>
+                  </button>
+                  <span className="hi0-os-ob__step-num">
+                    {savedBrain?.providerLabel
+                      ? t('onboarding.os.modelSysVerifiedBadge', {
+                          provider: savedBrain.providerLabel,
+                        })
+                      : t('onboarding.os.stepBadge2of2')}
+                  </span>
+                </div>
+
+                <div className="hi0-os-ob__wizard-body">
+                  <OnboardingModelSystemStep
+                    active={open && isReady && setupStep === 'byok-models'}
+                    savedBrain={savedBrain}
+                    geminiVoiceConfigured={Boolean(managedProbe?.geminiConfigured)}
+                    onChanged={onAgentChanged}
+                    onFinish={handleEnterDesktop}
+                  />
+                </div>
+              </section>
+            ) : (
+              /* Step 2B-2: Configure Live Duplex Voice (Gemini Live) */
+              <section
+                className="hi0-os-ob__wizard-card"
+                aria-label={t('onboarding.os.voiceStepCardTitle')}
+              >
+                <div className="hi0-os-ob__wizard-nav">
+                  <button
+                    type="button"
+                    className="hi0-os-ob__nav-link"
+                    onClick={() => setSetupStep('byok-brain')}
+                  >
+                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>{t('onboarding.os.backPrev')}</span>
+                  </button>
+                  <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge3of3')}</span>
+                </div>
+
+                <div className="hi0-os-ob__wizard-body">
+                  {savedBrain || managedProbe?.configured ? (
+                    <div className="hi0-os-ob__brain-status-line">
+                      <Check size={13} strokeWidth={2.5} aria-hidden="true" />
+                      <span>
+                        {t('onboarding.os.voiceBrainSaved', {
+                          provider:
+                            savedBrain?.providerLabel ||
+                            managedProbe?.activeProviderLabel ||
+                            'AI',
+                          model:
+                            savedBrain?.model ||
+                            managedProbe?.activeModelLabel ||
+                            'default',
+                        })}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {geminiVoiceAlreadyReady ? (
+                    <div className="hi0-os-ob__voice-form">
+                      <div className="hi0-os-ob__voice-ready-row">
+                        <span className="hi0-os-ob__voice-ready-title">
+                          <CheckBadge />
+                          <span>{t('onboarding.os.voiceAlreadyActive')}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="hi0-os-ob__quiet-link"
+                          onClick={() => {
+                            setVoiceKeyError(null);
+                            setEditingVoiceKey(true);
+                          }}
+                        >
+                          {t('onboarding.os.voiceChangeKey')}
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className="hi0-os-ob__email-submit"
+                        onClick={handleEnterDesktop}
+                      >
+                        {t('onboarding.os.ctaFinishDone')}
+                      </button>
+                    </div>
+                  ) : (
+                    <form
+                      className="hi0-os-ob__voice-form"
+                      onSubmit={(ev) => {
+                        ev.preventDefault();
+                        void handleSaveVoiceAndEnter();
+                      }}
+                    >
+                      <div className="hi0-os-ob__field-group">
+                        <div className="hi0-os-ob__field-head">
+                          <span className="hi0-agset__field-label">Gemini API Key</span>
+                          <button
+                            type="button"
+                            className="hi0-os-ob__key-link"
+                            onClick={() =>
+                              openOnboardingExternalUrl('https://aistudio.google.com/apikey')
+                            }
+                          >
+                            <span>{t('onboarding.os.voiceGetKey')}</span>
+                            <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
+                          </button>
+                        </div>
+
+                        <div className="hi0-os-ob__key-row">
+                          <input
+                            type={showVoiceKey ? 'text' : 'password'}
+                            className="hi0-os-ob__key-input"
+                            value={voiceKeyDraft}
+                            disabled={savingVoiceKey}
+                            autoComplete="off"
+                            spellCheck={false}
+                            aria-label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
+                            placeholder="AIzaSy…"
+                            onChange={(ev) => {
+                              setVoiceKeyDraft(ev.target.value);
+                              if (voiceKeyError) setVoiceKeyError(null);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="hi0-os-ob__key-eye"
+                            aria-label={
+                              showVoiceKey
+                                ? t('onboarding.os.voiceHideKeyAria')
+                                : t('onboarding.os.voiceShowKeyAria')
+                            }
+                            aria-pressed={showVoiceKey}
+                            onClick={() => setShowVoiceKey((v) => !v)}
+                          >
+                            {showVoiceKey ? (
+                              <EyeOff size={15} strokeWidth={1.9} aria-hidden="true" />
+                            ) : (
+                              <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {voiceKeyError ? (
+                        <div className="hi0-os-ob__connect-err" role="alert">
+                          {voiceKeyError}
+                        </div>
+                      ) : null}
+
+                      <button
+                        type="submit"
+                        className="hi0-os-ob__email-submit"
+                        disabled={savingVoiceKey || exiting}
+                      >
+                        {savingVoiceKey
+                          ? t('onboarding.os.ctaSavingKey')
+                          : hasVoiceDraft
+                            ? t('onboarding.os.brainFinishGemini')
+                            : t('onboarding.os.voiceSkipFinish')}
+                      </button>
+
+                      {hasVoiceDraft ? (
+                        <button
+                          type="button"
+                          className="hi0-os-ob__quiet-skip"
+                          disabled={savingVoiceKey || exiting}
+                          onClick={handleEnterDesktop}
+                        >
+                          {t('onboarding.os.voiceSkipFinish')}
+                        </button>
+                      ) : null}
+                    </form>
+                  )}
+                </div>
+              </section>
             )}
           </div>
         </div>
@@ -1581,11 +2336,13 @@ export function Hi0Onboarding({
         <button
           type="button"
           className="hi0-os-ob__cta"
-          data-hidden={confirmed && !isReady && !isError}
+          data-hidden={hidePrimaryFooterCta || undefined}
           disabled={startingAction || exiting || connectingClients}
           onClick={() => {
             if (isReady) {
-              void handleReadyContinue();
+              if (setupStep === 'byo-agent') {
+                void handleConnectAgentsContinue();
+              }
             } else if (isError) {
               void triggerBootstrapStart();
             } else {
@@ -1593,18 +2350,21 @@ export function Hi0Onboarding({
             }
           }}
         >
-          {isReady
-            ? connectingClients
-              ? t('onboarding.os.ctaConnecting')
-              : pendingSelectedClients.length > 0
-                ? t('onboarding.os.ctaConnectEnter')
-                : t('onboarding.os.ctaEnter')
-            : isError
-              ? t('onboarding.os.ctaRetry')
-              : t('onboarding.os.ctaStart')}
+          {primaryCtaLabel}
         </button>
 
-        {showConnectChecklist && pendingSelectedClients.length > 0 ? (
+        {isReady && setupStep === 'login' && !reconfigureMode ? (
+          <div className="hi0-os-ob__skip-wrap">
+            <button
+              type="button"
+              className="hi0-os-ob__skip-btn"
+              disabled={exiting}
+              onClick={handleEnterDesktop}
+            >
+              {t('onboarding.os.ctaSkipKey')}
+            </button>
+          </div>
+        ) : isReady && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
           <div className="hi0-os-ob__skip-wrap">
             <button
               type="button"
@@ -1615,54 +2375,54 @@ export function Hi0Onboarding({
               {t('onboarding.os.ctaSkipConnect')}
             </button>
           </div>
-        ) : (
+        ) : !isReady ? (
           <div className="hi0-os-ob__ws" data-hidden={confirmed}>
-          {editingDir ? (
-            <div className="hi0-os-ob__ws-edit">
-              <input
-                type="text"
-                className="hi0-os-ob__ws-input"
-                aria-label={t('onboarding.os.wsPrefix')}
-                value={draftDir}
-                onChange={(ev) => setDraftDir(ev.target.value)}
-                onKeyDown={(ev) => {
-                  if (ev.key === 'Enter') {
+            {editingDir ? (
+              <div className="hi0-os-ob__ws-edit">
+                <input
+                  type="text"
+                  className="hi0-os-ob__ws-input"
+                  aria-label={t('onboarding.os.wsPrefix')}
+                  value={draftDir}
+                  onChange={(ev) => setDraftDir(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Enter') {
+                      setChosenDir(draftDir.trim() || chosenDir);
+                      setEditingDir(false);
+                    } else if (ev.key === 'Escape') {
+                      setEditingDir(false);
+                    }
+                  }}
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="hi0-os-ob__ws-link"
+                  onClick={() => {
                     setChosenDir(draftDir.trim() || chosenDir);
                     setEditingDir(false);
-                  } else if (ev.key === 'Escape') {
-                    setEditingDir(false);
-                  }
-                }}
-                autoFocus
-              />
-              <button
-                type="button"
-                className="hi0-os-ob__ws-link"
-                onClick={() => {
-                  setChosenDir(draftDir.trim() || chosenDir);
-                  setEditingDir(false);
-                }}
-              >
-                {t('common.save')}
-              </button>
-            </div>
-          ) : (
-            <>
-              <span>{t('onboarding.os.wsPrefix')}</span>
-              <code>{formatDisplayPath(chosenDir)}</code>
-              <span>·</span>
-              <button
-                type="button"
-                className="hi0-os-ob__ws-link"
-                onClick={() => void handleChangeWorkspace()}
-              >
-                {t('onboarding.os.wsChange')}
-              </button>
-            </>
-          )}
-          {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}
-        </div>
-        )}
+                  }}
+                >
+                  {t('common.save')}
+                </button>
+              </div>
+            ) : (
+              <>
+                <span>{t('onboarding.os.wsPrefix')}</span>
+                <code>{formatDisplayPath(chosenDir)}</code>
+                <span>·</span>
+                <button
+                  type="button"
+                  className="hi0-os-ob__ws-link"
+                  onClick={() => void handleChangeWorkspace()}
+                >
+                  {t('onboarding.os.wsChange')}
+                </button>
+              </>
+            )}
+            {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}
+          </div>
+        ) : null}
       </footer>
     </div>
   );

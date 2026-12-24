@@ -1,0 +1,1415 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { dirname, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { world, type Durability, type World, type WorldLease, type WorldOptions } from 'libfx/durable-world';
+
+const encoder = new TextEncoder();
+
+export interface OpenSqliteOptions {
+  /** Absolute or relative path to SQLite DB file, or `':memory:'` for ephemeral tests. */
+  dbPath: string;
+}
+
+/**
+ * Opens a Node built-in `node:sqlite` (`DatabaseSync`) database configured with
+ * WAL journaling, 5000ms busy timeout, foreign keys, and `0o700` dir / `0o600` file permissions.
+ */
+export function openManagedSqliteDb(dbPath: string): DatabaseSync {
+  const isMemory = dbPath === ':memory:';
+  const targetPath = isMemory ? ':memory:' : resolve(dbPath);
+
+  if (!isMemory) {
+    const dir = dirname(targetPath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort on platforms without POSIX chmod semantics
+    }
+  }
+
+  const db = new DatabaseSync(targetPath);
+  if (!isMemory) {
+    hardenSqliteFilePermissions(targetPath);
+  }
+
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
+  `);
+
+  if (!isMemory) {
+    hardenSqliteFilePermissions(targetPath);
+  }
+
+  return db;
+}
+
+export function hardenSqliteFilePermissions(dbPath: string): void {
+  if (dbPath === ':memory:') return;
+  for (const suffix of ['', '-wal', '-shm']) {
+    const candidate = `${dbPath}${suffix}`;
+    if (existsSync(candidate)) {
+      try {
+        chmodSync(candidate, 0o600);
+      } catch {
+        // Best-effort on non-POSIX filesystems
+      }
+    }
+  }
+}
+
+export class WorldHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly seqInBand?: number;
+
+  constructor(
+    message: string,
+    status: number,
+    extra?: { name?: string; code?: string; seqInBand?: number },
+  ) {
+    super(message);
+    this.name = extra?.name ?? 'WorldHttpError';
+    this.status = status;
+    if (extra?.code !== undefined) this.code = extra.code;
+    if (extra?.seqInBand !== undefined) this.seqInBand = extra.seqInBand;
+  }
+}
+
+export interface WorldEventCreateInput {
+  eventType: string;
+  correlationId?: string;
+  specVersion?: number;
+  eventData?: Record<string, unknown>;
+}
+
+export interface WorldEventCreateParams {
+  eventCount?: number;
+  inBand?: boolean;
+  expectedSeqInBand?: number;
+  resolveData?: 'all' | 'none';
+}
+
+export interface WorldEventsListParams {
+  runId: string;
+  pagination?: {
+    sortOrder?: 'asc' | 'desc';
+    limit?: number;
+    cursor?: string;
+  };
+  resolveData?: 'all' | 'none';
+}
+
+export interface WorldStoredEvent {
+  runId: string;
+  eventId: string;
+  eventType: string;
+  correlationId?: string;
+  specVersion?: number;
+  eventData?: Record<string, unknown>;
+  createdAt: Date;
+}
+
+export interface WorldQueueMessageMeta {
+  queueName: string;
+  messageId: string;
+  attempt: number;
+  deliveryCount: number;
+  createdAt?: Date;
+}
+
+export interface SqliteDurableWorldOptions {
+  /** Existing `DatabaseSync` instance (if shared with `ManagedSessionStore`) or omitted when `dbPath` is given. */
+  db?: DatabaseSync;
+  /** SQLite database file path (or `':memory:'`) when `SqliteDurableWorld` opens its own connection. */
+  dbPath?: string;
+  /** Unique process-boot identifier for instant crash-lease detection; defaults to a fresh UUID per instance. */
+  bootId?: string;
+  /** Logical store identifier used by `libfx` to isolate agent registries across separate DBs. */
+  storeKey?: string;
+  /** Poll interval in ms for cross-connection stream tailing fallback. Default 200ms. */
+  streamPollMs?: number;
+  /** Maximum queue delivery attempts before marking a poisoned message failed. Default 16. */
+  maxQueueAttempts?: number;
+}
+
+interface EventRow {
+  run_id: string;
+  slot: number;
+  event_id: string;
+  event_type: string;
+  correlation_id: string | null;
+  spec_version: number | null;
+  step_name: string | null;
+  input_blob: Uint8Array | null;
+  event_data_json: string | null;
+  created_at: number;
+}
+
+interface QueueRow {
+  seq: number;
+  message_id: string;
+  queue_name: string;
+  idempotency_key: string | null;
+  payload_json: string;
+  status: string;
+  attempt: number;
+  available_at: number;
+  created_at: number;
+}
+
+function formatEventId(slot: number): string {
+  return `evnt_${String(slot).padStart(26, '0')}`;
+}
+
+/**
+ * Generates a fresh 32-character lowercase hex run token (without `wrun_` prefix),
+ * matching `libfx/durable-world`'s `World.createRunId()` contract (where `libfx`
+ * prepends `wrun_` to produce `wrun_<32hex>` matching `/^wrun_[0-9A-Za-z]{10,64}$/`).
+ */
+export function createRawRunToken(): string {
+  return randomBytes(16).toString('hex');
+}
+
+/**
+ * Generates a full `wrun_<32hex>` session ID valid across both `ManagedSessionStore`
+ * and `libfx`'s World-backed session validator (`/ ^wrun_[0-9A-Za-z]{10,64}$ /`).
+ */
+export function createDurableSessionId(): string {
+  return `wrun_${createRawRunToken()}`;
+}
+
+export function encodeLeaseHost(hostName: string, bootId: string): string {
+  return `${hostName}#${bootId}`;
+}
+
+export function parseLeaseHost(raw: unknown): { hostName: string; bootId: string | null } | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const idx = raw.lastIndexOf('#');
+  if (idx === -1) {
+    return { hostName: raw, bootId: null };
+  }
+  return {
+    hostName: raw.slice(0, idx),
+    bootId: raw.slice(idx + 1) || null,
+  };
+}
+
+/**
+ * SQLite WAL implementation of `libfx/durable-world`'s `World` interface.
+ * Provides ACID gapless event logs with in-band writer fencing, UTF-8 + binary SHA-256
+ * image chunk streams, and durable zero-polling in-process queue delivery.
+ */
+export class SqliteDurableWorld implements World {
+  readonly specVersion = 2;
+  readonly capabilities = { inBandFence: true } as const;
+  readonly db: DatabaseSync;
+  readonly bootId: string;
+  readonly storeKey: string;
+  private readonly ownsDb: boolean;
+  private readonly streamBus = new EventEmitter();
+  private readonly handlers = new Map<string, (request: Request) => Promise<Response>>();
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly inFlight = new Set<Promise<void>>();
+  private readonly streamPollMs: number;
+  private readonly maxQueueAttempts: number;
+  private closed = false;
+  private txCounter = 0;
+
+  readonly events: World['events'];
+  readonly streams: World['streams'] & {
+    closeStream(runId: string, name: string): Promise<void>;
+  };
+
+  constructor(options: SqliteDurableWorldOptions = {}) {
+    if (!options.db && !options.dbPath) {
+      this.db = openManagedSqliteDb(':memory:');
+      this.ownsDb = true;
+      this.storeKey = options.storeKey ?? `memory:${randomUUID()}`;
+    } else if (options.db) {
+      this.db = options.db;
+      this.ownsDb = false;
+      this.storeKey =
+        options.storeKey ??
+        (options.dbPath && options.dbPath !== ':memory:'
+          ? resolve(options.dbPath)
+          : `shared:${randomUUID()}`);
+    } else {
+      const dbPath = options.dbPath!;
+      this.db = openManagedSqliteDb(dbPath);
+      this.ownsDb = true;
+      this.storeKey =
+        options.storeKey ?? (dbPath === ':memory:' ? `memory:${randomUUID()}` : resolve(dbPath));
+    }
+
+    this.bootId = options.bootId ?? randomUUID();
+    this.streamBus.setMaxListeners(0);
+    this.streamPollMs = options.streamPollMs ?? 200;
+    this.maxQueueAttempts = options.maxQueueAttempts ?? 16;
+
+    this.initSchema();
+    this.recoverOrphanedQueueDeliveries();
+
+    this.events = {
+      create: (runId: string, data: unknown, params?: unknown) =>
+        this.createEvent(
+          runId,
+          data as WorldEventCreateInput,
+          params as WorldEventCreateParams | undefined,
+        ),
+      list: (params: unknown) => this.listEvents(params as WorldEventsListParams),
+    };
+
+    this.streams = {
+      write: (runId: string, name: string, chunk: string | Uint8Array) =>
+        this.writeStreamChunks(runId, name, [chunk]),
+      writeMulti: (runId: string, name: string, chunks: Array<string | Uint8Array>) =>
+        this.writeStreamChunks(runId, name, chunks),
+      get: (runId: string, name: string, startIndex?: number) =>
+        this.getStream(runId, name, startIndex),
+      getChunks: (runId: string, name: string, opts?: { limit?: number; cursor?: string }) =>
+        this.getStreamChunks(runId, name, opts),
+      getInfo: (runId: string, name: string) => this.getStreamInfo(runId, name),
+      closeStream: (runId: string, name: string) => this.closeStream(runId, name),
+    };
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS fx_world_runs (
+        run_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        deployment_id TEXT NOT NULL DEFAULT 'libfx',
+        workflow_name TEXT NOT NULL DEFAULT 'libfx/session',
+        spec_version INTEGER,
+        next_slot INTEGER NOT NULL DEFAULT 1,
+        seq_in_band INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS fx_world_events (
+        run_id TEXT NOT NULL,
+        slot INTEGER NOT NULL,
+        event_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        correlation_id TEXT,
+        spec_version INTEGER,
+        step_name TEXT,
+        input_blob BLOB,
+        event_data_json TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, slot),
+        UNIQUE (run_id, event_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS fx_world_streams (
+        run_id TEXT NOT NULL,
+        stream_name TEXT NOT NULL,
+        next_index INTEGER NOT NULL DEFAULT 0,
+        closed INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, stream_name)
+      );
+
+      CREATE TABLE IF NOT EXISTS fx_world_stream_chunks (
+        run_id TEXT NOT NULL,
+        stream_name TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        is_text INTEGER NOT NULL DEFAULT 0,
+        data BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, stream_name, chunk_index)
+      );
+
+      CREATE TABLE IF NOT EXISTS fx_world_queue (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT NOT NULL UNIQUE,
+        queue_name TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        available_at INTEGER NOT NULL,
+        boot_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_fx_world_queue_ready
+        ON fx_world_queue (status, available_at, seq);
+    `);
+  }
+
+  private runInSavepoint<T>(fn: () => T): T {
+    const sp = `sp_world_${++this.txCounter}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = fn();
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        // Ignore rollback cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  private recoverOrphanedQueueDeliveries(): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE fx_world_queue
+         SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
+         WHERE status = 'delivering' AND (boot_id IS NULL OR boot_id != ?)`,
+      )
+      .run(now, now, this.bootId);
+  }
+
+  /**
+   * Returns the raw `<32hex>` run token expected by `libfx` (which prepends `wrun_`).
+   * Use `newSessionId()` when you want the full `wrun_<32hex>` session ID directly.
+   */
+  createRunId(): string {
+    return createRawRunToken();
+  }
+
+  /**
+   * Mints a full `wrun_<32hex>` session ID compatible with `fxAgent.session(id)`.
+   */
+  newSessionId(): string {
+    return `wrun_${this.createRunId()}`;
+  }
+
+  getDeploymentId(): string {
+    return 'hi0-managed-agent';
+  }
+
+  private hydrateEventRow(row: EventRow, resolveData: 'all' | 'none' = 'all'): WorldStoredEvent {
+    const event: WorldStoredEvent = {
+      runId: row.run_id,
+      eventId: row.event_id,
+      eventType: row.event_type,
+      createdAt: new Date(row.created_at),
+    };
+    if (row.correlation_id !== null) {
+      event.correlationId = row.correlation_id;
+    }
+    if (row.spec_version !== null) {
+      event.specVersion = row.spec_version;
+    }
+    if (resolveData !== 'none') {
+      let dataObj: Record<string, unknown> | undefined;
+      if (row.event_data_json) {
+        try {
+          dataObj = JSON.parse(row.event_data_json) as Record<string, unknown>;
+        } catch {
+          dataObj = undefined;
+        }
+      }
+      if (row.step_name !== null || row.input_blob !== null) {
+        dataObj = { ...(dataObj ?? {}) };
+        if (row.step_name !== null) {
+          dataObj.stepName = row.step_name;
+        }
+        if (row.input_blob !== null) {
+          // Clone out of SQLite's transient backing view so callers always get an independent Uint8Array
+          dataObj.input = new Uint8Array(row.input_blob);
+        }
+      }
+      if (dataObj !== undefined) {
+        event.eventData = dataObj;
+      }
+    }
+    return event;
+  }
+
+  private createEvent(
+    runIdArg: string,
+    input: WorldEventCreateInput,
+    params?: WorldEventCreateParams,
+  ): {
+    event: WorldStoredEvent;
+    allocated?: number;
+    events?: WorldStoredEvent[];
+    cursor?: string | null;
+    hasMore?: boolean;
+  } {
+    if (!input || typeof input.eventType !== 'string') {
+      throw new WorldHttpError('eventType is required', 400);
+    }
+    const runId =
+      input.eventType === 'run_created' && (!runIdArg || runIdArg.length === 0)
+        ? this.newSessionId()
+        : runIdArg;
+    if (!runId) {
+      throw new WorldHttpError('runId is required', 400);
+    }
+
+    const resolveData = params?.resolveData ?? 'all';
+
+    return this.runInSavepoint(() => {
+      const now = Date.now();
+      const existingRun = this.db
+        .prepare(
+          'SELECT run_id, status, next_slot, seq_in_band, spec_version FROM fx_world_runs WHERE run_id = ?',
+        )
+        .get(runId) as
+        | {
+            run_id: string;
+            status: string;
+            next_slot: number;
+            seq_in_band: number;
+            spec_version: number | null;
+          }
+        | undefined;
+
+      let slot: number;
+      let allocated: number | undefined;
+      const specVersion = input.specVersion ?? existingRun?.spec_version ?? this.specVersion;
+
+      if (input.eventType === 'run_created') {
+        if (existingRun) {
+          throw new WorldHttpError(`Workflow run "${runId}" already exists`, 409);
+        }
+        const deploymentId =
+          typeof input.eventData?.deploymentId === 'string'
+            ? input.eventData.deploymentId
+            : 'libfx';
+        const workflowName =
+          typeof input.eventData?.workflowName === 'string'
+            ? input.eventData.workflowName
+            : 'libfx/session';
+
+        slot = 1;
+        this.db
+          .prepare(
+            `INSERT INTO fx_world_runs (
+              run_id, status, deployment_id, workflow_name, spec_version,
+              next_slot, seq_in_band, created_at, updated_at
+            ) VALUES (?, 'pending', ?, ?, ?, 2, 1, ?, ?)`,
+          )
+          .run(runId, deploymentId, workflowName, specVersion, now, now);
+      } else {
+        if (!existingRun) {
+          throw new WorldHttpError(`Workflow run "${runId}" not found`, 404);
+        }
+
+        if (input.eventType === 'run_started') {
+          if (existingRun.status === 'running') {
+            throw new WorldHttpError(`Workflow run "${runId}" already started`, 409);
+          }
+          slot = existingRun.next_slot;
+          this.db
+            .prepare(
+              `UPDATE fx_world_runs
+               SET status = 'running', next_slot = ?, updated_at = ?
+               WHERE run_id = ?`,
+            )
+            .run(slot + 1, now, runId);
+        } else {
+          if (params?.inBand === true && params.expectedSeqInBand !== undefined) {
+            if (existingRun.seq_in_band !== params.expectedSeqInBand) {
+              throw new WorldHttpError(
+                `In-band writer fence superseded on run "${runId}" (expected ${params.expectedSeqInBand}, actual ${existingRun.seq_in_band})`,
+                412,
+                {
+                  name: 'InBandSupersededError',
+                  code: 'in-band-superseded',
+                  seqInBand: existingRun.seq_in_band,
+                },
+              );
+            }
+            allocated = 1;
+          }
+
+          slot = existingRun.next_slot;
+          const nextSeqInBand = existingRun.seq_in_band + (allocated ?? 0);
+          const nextStatus =
+            input.eventType === 'run_completed'
+              ? 'completed'
+              : input.eventType === 'run_failed'
+                ? 'failed'
+                : input.eventType === 'run_cancelled'
+                  ? 'cancelled'
+                  : existingRun.status;
+
+          this.db
+            .prepare(
+              `UPDATE fx_world_runs
+               SET status = ?, next_slot = ?, seq_in_band = ?, updated_at = ?
+               WHERE run_id = ?`,
+            )
+            .run(nextStatus, slot + 1, nextSeqInBand, now, runId);
+        }
+      }
+
+      let stepName: string | null = null;
+      let inputBlob: Uint8Array | null = null;
+      let eventDataJson: string | null = null;
+
+      if (input.eventData && input.eventType !== 'run_started') {
+        const rest: Record<string, unknown> = {};
+        for (const [key, val] of Object.entries(input.eventData)) {
+          if (key === 'stepName' && typeof val === 'string') {
+            stepName = val;
+          } else if (key === 'input' && (val instanceof Uint8Array || ArrayBuffer.isView(val))) {
+            const view = val as ArrayBufferView;
+            inputBlob = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+          } else {
+            rest[key] = val;
+          }
+        }
+        if (Object.keys(rest).length > 0) {
+          eventDataJson = JSON.stringify(rest);
+        }
+      }
+
+      const eventId = formatEventId(slot);
+      this.db
+        .prepare(
+          `INSERT INTO fx_world_events (
+            run_id, slot, event_id, event_type, correlation_id, spec_version,
+            step_name, input_blob, event_data_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          runId,
+          slot,
+          eventId,
+          input.eventType,
+          input.correlationId ?? null,
+          specVersion ?? null,
+          stepName,
+          inputBlob,
+          eventDataJson,
+          now,
+        );
+
+      const storedRow: EventRow = {
+        run_id: runId,
+        slot,
+        event_id: eventId,
+        event_type: input.eventType,
+        correlation_id: input.correlationId ?? null,
+        spec_version: specVersion ?? null,
+        step_name: stepName,
+        input_blob: inputBlob,
+        event_data_json: eventDataJson,
+        created_at: now,
+      };
+
+      const createdEvent = this.hydrateEventRow(storedRow, resolveData);
+
+      if (
+        typeof params?.eventCount === 'number' &&
+        Number.isSafeInteger(params.eventCount) &&
+        params.eventCount >= 0 &&
+        slot > params.eventCount + 1
+      ) {
+        const betweenRows = this.db
+          .prepare(
+            `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
+                    step_name, input_blob, event_data_json, created_at
+             FROM fx_world_events
+             WHERE run_id = ? AND slot > ? AND slot < ?
+             ORDER BY slot ASC`,
+          )
+          .all(runId, params.eventCount, slot) as unknown as EventRow[];
+
+        return {
+          event: createdEvent,
+          ...(allocated !== undefined ? { allocated } : {}),
+          events: betweenRows.map((r) => this.hydrateEventRow(r, resolveData)),
+          cursor: null,
+          hasMore: false,
+        };
+      }
+
+      return {
+        event: createdEvent,
+        ...(allocated !== undefined ? { allocated } : {}),
+      };
+    });
+  }
+
+  private listEvents(params: WorldEventsListParams): {
+    data: WorldStoredEvent[];
+    cursor: string | null;
+    hasMore: boolean;
+    snapshot: { seq: number; seqInBand: number };
+  } {
+    const runId = params?.runId;
+    if (!runId) {
+      throw new WorldHttpError('runId is required', 400);
+    }
+
+    return this.runInSavepoint(() => {
+      const runRow = this.db
+        .prepare('SELECT next_slot, seq_in_band FROM fx_world_runs WHERE run_id = ?')
+        .get(runId) as { next_slot: number; seq_in_band: number } | undefined;
+
+      if (!runRow) {
+        throw new WorldHttpError(`Workflow run "${runId}" not found`, 404);
+      }
+
+      const sortOrder = params.pagination?.sortOrder === 'desc' ? 'desc' : 'asc';
+      const limit = Math.max(1, Math.min(1000, params.pagination?.limit ?? 100));
+      const rawCursor = params.pagination?.cursor;
+      const cursorSlot =
+        rawCursor !== undefined && rawCursor !== '' ? Number(rawCursor) : undefined;
+      const resolveData = params.resolveData ?? 'all';
+
+      let rows: EventRow[];
+      if (sortOrder === 'desc') {
+        if (cursorSlot !== undefined && Number.isFinite(cursorSlot)) {
+          rows = this.db
+            .prepare(
+              `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
+                      step_name, input_blob, event_data_json, created_at
+               FROM fx_world_events
+               WHERE run_id = ? AND slot < ?
+               ORDER BY slot DESC
+               LIMIT ?`,
+            )
+            .all(runId, cursorSlot, limit + 1) as unknown as EventRow[];
+        } else {
+          rows = this.db
+            .prepare(
+              `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
+                      step_name, input_blob, event_data_json, created_at
+               FROM fx_world_events
+               WHERE run_id = ?
+               ORDER BY slot DESC
+               LIMIT ?`,
+            )
+            .all(runId, limit + 1) as unknown as EventRow[];
+        }
+      } else if (cursorSlot !== undefined && Number.isFinite(cursorSlot)) {
+        rows = this.db
+          .prepare(
+            `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
+                    step_name, input_blob, event_data_json, created_at
+             FROM fx_world_events
+             WHERE run_id = ? AND slot > ?
+             ORDER BY slot ASC
+             LIMIT ?`,
+          )
+          .all(runId, cursorSlot, limit + 1) as unknown as EventRow[];
+      } else {
+        rows = this.db
+          .prepare(
+            `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
+                    step_name, input_blob, event_data_json, created_at
+             FROM fx_world_events
+             WHERE run_id = ?
+             ORDER BY slot ASC
+             LIMIT ?`,
+          )
+          .all(runId, limit + 1) as unknown as EventRow[];
+      }
+
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const nextCursor =
+        hasMore && pageRows.length > 0 ? String(pageRows[pageRows.length - 1]!.slot) : null;
+
+      return {
+        data: pageRows.map((row) => this.hydrateEventRow(row, resolveData)),
+        cursor: nextCursor,
+        hasMore,
+        snapshot: {
+          seq: Math.max(0, runRow.next_slot - 1),
+          seqInBand: runRow.seq_in_band,
+        },
+      };
+    });
+  }
+
+  private streamChannel(runId: string, name: string): string {
+    return `stream:${runId}:${name}`;
+  }
+
+  private async writeStreamChunks(
+    runId: string,
+    name: string,
+    chunks: Array<string | Uint8Array>,
+  ): Promise<void> {
+    if (!runId || !name) {
+      throw new WorldHttpError('runId and stream name are required', 400);
+    }
+    if (chunks.length === 0) return;
+
+    this.runInSavepoint(() => {
+      const now = Date.now();
+      const meta = this.db
+        .prepare(
+          'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
+        )
+        .get(runId, name) as { next_index: number; closed: number } | undefined;
+
+      if (meta?.closed === 1) {
+        throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
+      }
+
+      let nextIndex = meta?.next_index ?? 0;
+      const insertChunk = this.db.prepare(
+        `INSERT INTO fx_world_stream_chunks (
+          run_id, stream_name, chunk_index, is_text, data, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const chunk of chunks) {
+        const isText = typeof chunk === 'string' ? 1 : 0;
+        const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
+        insertChunk.run(runId, name, nextIndex, isText, bytes, now);
+        nextIndex += 1;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO fx_world_streams (run_id, stream_name, next_index, closed, updated_at)
+           VALUES (?, ?, ?, 0, ?)
+           ON CONFLICT(run_id, stream_name) DO UPDATE SET
+             next_index = excluded.next_index,
+             updated_at = excluded.updated_at`,
+        )
+        .run(runId, name, nextIndex, now);
+    });
+
+    this.streamBus.emit(this.streamChannel(runId, name));
+  }
+
+  private async closeStream(runId: string, name: string): Promise<void> {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO fx_world_streams (run_id, stream_name, next_index, closed, updated_at)
+         VALUES (?, ?, 0, 1, ?)
+         ON CONFLICT(run_id, stream_name) DO UPDATE SET
+           closed = 1,
+           updated_at = excluded.updated_at`,
+      )
+      .run(runId, name, now);
+    this.streamBus.emit(this.streamChannel(runId, name));
+  }
+
+  private async getStreamInfo(
+    runId: string,
+    name: string,
+  ): Promise<{ tailIndex: number; done: boolean }> {
+    const meta = this.db
+      .prepare(
+        'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
+      )
+      .get(runId, name) as { next_index: number; closed: number } | undefined;
+
+    if (!meta) {
+      return { tailIndex: -1, done: false };
+    }
+    return {
+      tailIndex: meta.next_index - 1,
+      done: meta.closed === 1,
+    };
+  }
+
+  private async getStreamChunks(
+    runId: string,
+    name: string,
+    options?: { limit?: number; cursor?: string },
+  ): Promise<{
+    data: Array<{ index: number; data: Uint8Array }>;
+    cursor: string | null;
+    hasMore: boolean;
+    done: boolean;
+  }> {
+    const limit = Math.max(1, Math.min(1000, options?.limit ?? 100));
+    const startIndex =
+      options?.cursor !== undefined && options.cursor !== ''
+        ? Math.max(0, Number(options.cursor) || 0)
+        : 0;
+
+    const meta = this.db
+      .prepare(
+        'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
+      )
+      .get(runId, name) as { next_index: number; closed: number } | undefined;
+
+    if (!meta) {
+      return { data: [], cursor: null, hasMore: false, done: false };
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT chunk_index, data
+         FROM fx_world_stream_chunks
+         WHERE run_id = ? AND stream_name = ? AND chunk_index >= ?
+         ORDER BY chunk_index ASC
+         LIMIT ?`,
+      )
+      .all(runId, name, startIndex, limit + 1) as unknown as Array<{
+      chunk_index: number;
+      data: Uint8Array;
+    }>;
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor =
+      hasMore && pageRows.length > 0
+        ? String(pageRows[pageRows.length - 1]!.chunk_index + 1)
+        : null;
+
+    return {
+      data: pageRows.map((row) => ({
+        index: row.chunk_index,
+        data: new Uint8Array(row.data),
+      })),
+      cursor: nextCursor,
+      hasMore,
+      done: meta.closed === 1 && !hasMore,
+    };
+  }
+
+  private getStream(runId: string, name: string, startIndex = 0): ReadableStream<Uint8Array> {
+    const channel = this.streamChannel(runId, name);
+    let cursor: number | null = startIndex >= 0 ? startIndex : null;
+    let cancelled = false;
+    let wakeWaiter: (() => void) | null = null;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const onUpdate = () => {
+      wakeWaiter?.();
+    };
+
+    const cleanup = () => {
+      this.streamBus.off(channel, onUpdate);
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      const pendingWake = wakeWaiter;
+      wakeWaiter = null;
+      pendingWake?.();
+    };
+
+    return new ReadableStream<Uint8Array>({
+      start: () => {
+        this.streamBus.on(channel, onUpdate);
+      },
+      pull: async (controller) => {
+        while (!cancelled && !this.closed) {
+          const meta = this.db
+            .prepare(
+              'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
+            )
+            .get(runId, name) as { next_index: number; closed: number } | undefined;
+
+          if (cursor === null) {
+            const total = meta?.next_index ?? 0;
+            cursor = Math.max(0, total + startIndex);
+          }
+
+          const rows = this.db
+            .prepare(
+              `SELECT chunk_index, data
+               FROM fx_world_stream_chunks
+               WHERE run_id = ? AND stream_name = ? AND chunk_index >= ?
+               ORDER BY chunk_index ASC
+               LIMIT 64`,
+            )
+            .all(runId, name, cursor) as unknown as Array<{
+            chunk_index: number;
+            data: Uint8Array;
+          }>;
+
+          if (rows.length > 0) {
+            for (const row of rows) {
+              if (cancelled) return;
+              controller.enqueue(new Uint8Array(row.data));
+              cursor = row.chunk_index + 1;
+            }
+            return;
+          }
+
+          if (meta?.closed === 1) {
+            cleanup();
+            controller.close();
+            return;
+          }
+
+          await new Promise<void>((resolveWait) => {
+            wakeWaiter = () => {
+              if (pollTimer !== null) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+              }
+              wakeWaiter = null;
+              resolveWait();
+            };
+            pollTimer = setTimeout(() => {
+              pollTimer = null;
+              const w = wakeWaiter;
+              wakeWaiter = null;
+              w?.();
+            }, this.streamPollMs);
+            pollTimer.unref?.();
+          });
+        }
+
+        if (this.closed && !cancelled) {
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed
+          }
+        }
+      },
+      cancel: () => {
+        cancelled = true;
+        cleanup();
+      },
+    });
+  }
+
+  async queue(
+    queueName: string,
+    message: unknown,
+    options?: { idempotencyKey?: string; delaySeconds?: number },
+  ): Promise<{ messageId: string }> {
+    if (!queueName || typeof queueName !== 'string') {
+      throw new WorldHttpError('queueName must be a non-empty string', 400);
+    }
+
+    const delayMs =
+      typeof options?.delaySeconds === 'number' &&
+      Number.isFinite(options.delaySeconds) &&
+      options.delaySeconds > 0
+        ? Math.round(options.delaySeconds * 1000)
+        : 0;
+    const idempotencyKey =
+      typeof options?.idempotencyKey === 'string' && options.idempotencyKey.length > 0
+        ? options.idempotencyKey
+        : null;
+    const payloadJson = JSON.stringify(message ?? null);
+
+    const { messageId, readyInMs } = this.runInSavepoint(() => {
+      const now = Date.now();
+      if (idempotencyKey !== null) {
+        const existing = this.db
+          .prepare(
+            'SELECT message_id, available_at, status FROM fx_world_queue WHERE idempotency_key = ?',
+          )
+          .get(idempotencyKey) as
+          | { message_id: string; available_at: number; status: string }
+          | undefined;
+        if (existing) {
+          return {
+            messageId: existing.message_id,
+            readyInMs:
+              existing.status === 'pending' ? Math.max(0, existing.available_at - now) : null,
+          };
+        }
+      }
+
+      const mintedId = `msg_${createRawRunToken()}`;
+      const availableAt = now + delayMs;
+      this.db
+        .prepare(
+          `INSERT INTO fx_world_queue (
+            message_id, queue_name, idempotency_key, payload_json,
+            status, attempt, available_at, boot_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?)`,
+        )
+        .run(mintedId, queueName, idempotencyKey, payloadJson, availableAt, now, now);
+
+      return { messageId: mintedId, readyInMs: delayMs };
+    });
+
+    if (!this.closed && readyInMs !== null) {
+      this.scheduleDrain(readyInMs);
+    }
+
+    return { messageId };
+  }
+
+  createQueueHandler(
+    prefix: string,
+    handler: (message: unknown, meta: WorldQueueMessageMeta) => Promise<unknown>,
+  ): (request: Request) => Promise<Response> {
+    return async (request: Request): Promise<Response> => {
+      const queueName = request.headers.get('x-vqs-queue-name') ?? '';
+      const messageId = request.headers.get('x-vqs-message-id') ?? '';
+      const attemptRaw = Number(request.headers.get('x-vqs-message-attempt') ?? '1');
+      const deliveryRaw = Number(
+        request.headers.get('x-vqs-message-delivery-count') ?? String(attemptRaw),
+      );
+      const createdAtHeader = request.headers.get('x-vqs-message-created-at');
+
+      if (!queueName || !messageId || !Number.isFinite(attemptRaw) || attemptRaw < 1) {
+        return Response.json({ error: 'Missing required queue headers' }, { status: 400 });
+      }
+      if (!queueName.startsWith(prefix)) {
+        return Response.json(
+          {
+            error: 'Unhandled queue',
+            detail: `This handler serves prefix "${prefix}", not "${queueName}".`,
+          },
+          { status: 400 },
+        );
+      }
+
+      let message: unknown;
+      try {
+        message = await request.json();
+      } catch {
+        return Response.json({ error: 'Invalid JSON request body' }, { status: 400 });
+      }
+
+      try {
+        const result = await handler(message, {
+          queueName,
+          messageId,
+          attempt: attemptRaw,
+          deliveryCount: Number.isFinite(deliveryRaw) && deliveryRaw >= 1 ? deliveryRaw : attemptRaw,
+          ...(createdAtHeader ? { createdAt: new Date(createdAtHeader) } : {}),
+        });
+
+        if (
+          result &&
+          typeof result === 'object' &&
+          'timeoutSeconds' in result &&
+          typeof (result as { timeoutSeconds: unknown }).timeoutSeconds === 'number' &&
+          Number.isFinite((result as { timeoutSeconds: number }).timeoutSeconds)
+        ) {
+          return Response.json({
+            timeoutSeconds: (result as { timeoutSeconds: number }).timeoutSeconds,
+          });
+        }
+        return Response.json({ ok: true });
+      } catch (err) {
+        const messageText = err instanceof Error ? err.message : String(err);
+        return Response.json({ error: messageText }, { status: 503 });
+      }
+    };
+  }
+
+  registerHandler(prefix: string, handler: (request: Request) => Promise<Response>): void {
+    this.handlers.set(prefix, handler);
+    if (!this.closed) {
+      this.scheduleDrain(0);
+    }
+  }
+
+  private resolveHandler(queueName: string): ((request: Request) => Promise<Response>) | null {
+    let bestPrefix = '';
+    let bestHandler: ((request: Request) => Promise<Response>) | null = null;
+    for (const [prefix, handler] of this.handlers.entries()) {
+      if (queueName.startsWith(prefix) && prefix.length >= bestPrefix.length) {
+        bestPrefix = prefix;
+        bestHandler = handler;
+      }
+    }
+    return bestHandler;
+  }
+
+  private scheduleDrain(delayMs = 0): void {
+    if (this.closed) return;
+    if (delayMs <= 0) {
+      queueMicrotask(() => {
+        if (!this.closed) this.drainReadyQueue();
+      });
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      if (!this.closed) this.drainReadyQueue();
+    }, delayMs);
+    timer.unref?.();
+    this.timers.add(timer);
+  }
+
+  private drainReadyQueue(): void {
+    if (this.closed || this.handlers.size === 0) return;
+
+    const now = Date.now();
+    const claimed = this.runInSavepoint(() => {
+      const candidates = this.db
+        .prepare(
+          `SELECT seq, message_id, queue_name, idempotency_key, payload_json,
+                  status, attempt, available_at, created_at
+           FROM fx_world_queue
+           WHERE status = 'pending' AND available_at <= ?
+           ORDER BY available_at ASC, seq ASC
+           LIMIT 32`,
+        )
+        .all(now) as unknown as QueueRow[];
+
+      const ready: Array<{
+        row: QueueRow;
+        handler: (request: Request) => Promise<Response>;
+        attempt: number;
+      }> = [];
+
+      const markDelivering = this.db.prepare(
+        `UPDATE fx_world_queue
+         SET status = 'delivering', attempt = ?, boot_id = ?, updated_at = ?
+         WHERE seq = ? AND status = 'pending'`,
+      );
+
+      for (const row of candidates) {
+        const handler = this.resolveHandler(row.queue_name);
+        if (!handler) continue;
+        const nextAttempt = row.attempt + 1;
+        const res = markDelivering.run(nextAttempt, this.bootId, now, row.seq);
+        if (res.changes > 0) {
+          ready.push({ row, handler, attempt: nextAttempt });
+        }
+      }
+      return ready;
+    });
+
+    for (const item of claimed) {
+      const task = this.deliverQueueItem(item.row, item.handler, item.attempt).finally(() => {
+        this.inFlight.delete(task);
+      });
+      this.inFlight.add(task);
+    }
+
+    // Check if any delayed pending message remains so we schedule a wakeup timer for the earliest one
+    const nextPending = this.db
+      .prepare(
+        `SELECT MIN(available_at) AS next_at
+         FROM fx_world_queue
+         WHERE status = 'pending'`,
+      )
+      .get() as { next_at: number | null } | undefined;
+
+    if (nextPending?.next_at !== null && nextPending?.next_at !== undefined) {
+      const waitMs = Math.max(1, nextPending.next_at - Date.now());
+      this.scheduleDrain(Math.min(waitMs, 60_000));
+    }
+  }
+
+  private async deliverQueueItem(
+    row: QueueRow,
+    handler: (request: Request) => Promise<Response>,
+    attempt: number,
+  ): Promise<void> {
+    if (this.closed) return;
+
+    const request = new Request('http://hi0-sqlite.local/__queue', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-vqs-queue-name': row.queue_name,
+        'x-vqs-message-id': row.message_id,
+        'x-vqs-message-attempt': String(attempt),
+        'x-vqs-message-delivery-count': String(attempt),
+        'x-vqs-message-created-at': new Date(row.created_at).toISOString(),
+      },
+      body: row.payload_json,
+    });
+
+    let response: Response;
+    try {
+      response = await handler(request);
+    } catch {
+      this.requeueOrFail(row.seq, attempt);
+      return;
+    }
+
+    if (this.closed) return;
+
+    if (response.ok) {
+      let timeoutSeconds: number | null = null;
+      try {
+        const body = (await response.json()) as { timeoutSeconds?: unknown };
+        if (typeof body?.timeoutSeconds === 'number' && Number.isFinite(body.timeoutSeconds) && body.timeoutSeconds >= 0) {
+          timeoutSeconds = body.timeoutSeconds;
+        }
+      } catch {
+        // Empty or non-JSON 200 response means completed
+      }
+
+      const now = Date.now();
+      if (timeoutSeconds !== null) {
+        const delayMs = Math.round(timeoutSeconds * 1000);
+        this.db
+          .prepare(
+            `UPDATE fx_world_queue
+             SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
+             WHERE seq = ?`,
+          )
+          .run(now + delayMs, now, row.seq);
+        this.scheduleDrain(delayMs);
+        return;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE fx_world_queue
+           SET status = 'completed', boot_id = NULL, updated_at = ?
+           WHERE seq = ?`,
+        )
+        .run(now, row.seq);
+      return;
+    }
+
+    this.requeueOrFail(row.seq, attempt);
+  }
+
+  private requeueOrFail(seq: number, attempt: number): void {
+    if (this.closed) return;
+    const now = Date.now();
+    if (attempt >= this.maxQueueAttempts) {
+      this.db
+        .prepare(
+          `UPDATE fx_world_queue
+           SET status = 'failed', boot_id = NULL, updated_at = ?
+           WHERE seq = ?`,
+        )
+        .run(now, seq);
+      return;
+    }
+    const backoffMs = Math.min(2000, 25 * 2 ** Math.min(attempt, 6));
+    this.db
+      .prepare(
+        `UPDATE fx_world_queue
+         SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
+         WHERE seq = ?`,
+      )
+      .run(now + backoffMs, now, seq);
+    this.scheduleDrain(backoffMs);
+  }
+
+  async flush(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight]);
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const timer of this.timers) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+    this.streamBus.emit('close');
+    await Promise.allSettled([...this.inFlight]);
+    if (this.ownsDb) {
+      try {
+        this.db.close();
+      } catch {
+        // Already closed
+      }
+    }
+  }
+}
+
+export interface CreateSqliteDurabilityOptions {
+  /** Override durability name (default `'hi0-sqlite'`). */
+  name?: string;
+  /** Override logical store key (defaults to `hi0-sqlite:<sqliteWorld.storeKey>`). */
+  store?: string;
+  /** Override bootId used for lease ownership & crash recovery. */
+  bootId?: string;
+  /** Optional poll interval for `libfx` lease checks (default 250ms). */
+  pollMs?: number;
+  maxDurationMs?: number;
+  reserveMs?: number;
+  gatewayKey?: () => string | Promise<string>;
+}
+
+/**
+ * Checks whether a process PID is currently alive on this host OS.
+ */
+export function isLocalPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+/**
+ * Wraps a `SqliteDurableWorld` (or `DatabaseSync` / SQLite file path) into a `libfx`
+ * `Durability` handle via `libfx/durable-world`'s `world(...)`.
+ *
+ * Encodes `{ pid: process.pid, host: "<hostname>#<bootId>", bootId }` into `holderInfo()`
+ * (`foldSessionLog` preserves `pid` and `host` across log folds and checkpoints!) so
+ * when a Hub process crashes or restarts with a new `bootId`, `alive(lease)` immediately
+ * returns `false` and releases the orphaned lease without waiting for a timeout.
+ */
+export function createSqliteDurability(
+  target: SqliteDurableWorld | DatabaseSync | string,
+  options: CreateSqliteDurabilityOptions = {},
+): Durability {
+  const sqliteWorld =
+    target instanceof SqliteDurableWorld
+      ? target
+      : typeof target === 'string'
+        ? new SqliteDurableWorld({ dbPath: target, bootId: options.bootId })
+        : new SqliteDurableWorld({ db: target, bootId: options.bootId });
+
+  const bootId = options.bootId ?? sqliteWorld.bootId;
+  const currentHost = hostname();
+  const encodedHost = encodeLeaseHost(currentHost, bootId);
+  const name = options.name ?? 'hi0-sqlite';
+  const store = options.store ?? `${name}:${sqliteWorld.storeKey}`;
+
+  const worldOptions: WorldOptions = {
+    name,
+    store,
+    queueDurable: true,
+    livenessKnown: true,
+    pollMs: options.pollMs ?? 250,
+    ...(options.maxDurationMs !== undefined ? { maxDurationMs: options.maxDurationMs } : {}),
+    ...(options.reserveMs !== undefined ? { reserveMs: options.reserveMs } : {}),
+    ...(options.gatewayKey !== undefined ? { gatewayKey: options.gatewayKey } : {}),
+    holderInfo: () => ({
+      pid: process.pid,
+      host: encodedHost,
+      bootId,
+    }),
+    alive: (lease: WorldLease): boolean | null => {
+      const parsedHost = parseLeaseHost(lease.host);
+      const leaseBootId =
+        typeof lease.bootId === 'string' && lease.bootId.length > 0
+          ? lease.bootId
+          : parsedHost?.bootId ?? null;
+
+      if (parsedHost && parsedHost.hostName !== currentHost) {
+        return null;
+      }
+
+      // Single-owner local SQLite database: a lease from a previous bootId on this host
+      // belongs to a superseded/crashed Hub boot and is dead immediately.
+      if (leaseBootId !== null && leaseBootId !== bootId) {
+        return false;
+      }
+
+      if (typeof lease.pid === 'number' && Number.isSafeInteger(lease.pid)) {
+        return isLocalPidAlive(lease.pid);
+      }
+
+      return false;
+    },
+  };
+
+  return world(sqliteWorld, worldOptions);
+}

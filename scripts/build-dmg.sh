@@ -151,7 +151,13 @@ on run argv
     open mountAlias
     update mountAlias without registering applications
     delay 2
-    close container window of mountAlias
+    try
+      close (container window of mountAlias)
+    on error
+      try
+        close front window
+      end try
+    end try
   end tell
 end run
 APPLESCRIPT

@@ -1,0 +1,607 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  BUILTIN_DEC_2026_CATALOG_MODELS,
+  extractModelInfosFromPayload,
+  GEMINI_DECISION_FALLBACK_MODEL,
+  GEMINI_DECISION_PRIMARY_MODEL,
+  GeminiDecisionRouter,
+  getManagedProviderPreset,
+  GOOGLE_ROUTED_DEEP_MODEL,
+  GOOGLE_ROUTED_FAST_MODEL,
+  GOOGLE_ROUTED_FRONTIER_MODEL,
+  ManagedFxDriver,
+  probeProviderConnection,
+  type ManagedResolvedProviderConfig,
+  type ManagedSessionEvent,
+} from '../src/index.js';
+
+function makeDecisionsResponse(answers: {
+  needs_frontier_model?: [number, number];
+  needs_deep_thinking_effort?: [number, number];
+  explicit_deep_or_audit_intent?: [number, number];
+  user_correction_or_retry_signal?: [number, number];
+}): Response {
+  const mk = (pair?: [number, number], def: [number, number] = [0.08, 0.88]) => ({
+    type: 'noul',
+    noul: pair ? pair[0] : def[0],
+    confidence: pair ? pair[1] : def[1],
+  });
+  return new Response(
+    JSON.stringify({
+      answers: {
+        needs_frontier_model: mk(answers.needs_frontier_model),
+        needs_deep_thinking_effort: mk(answers.needs_deep_thinking_effort),
+        explicit_deep_or_audit_intent: mk(answers.explicit_deep_or_audit_intent),
+        user_correction_or_retry_signal: mk(answers.user_correction_or_retry_signal),
+      },
+      usage: {
+        total_input_tokens: 136,
+        total_output_tokens: 0,
+        total_tokens: 136,
+      },
+    }),
+    {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    },
+  );
+}
+
+function makeGoogleInteractionsSseResponse(text: string): Response {
+  const interId = `inter_${Math.random().toString(36).slice(2, 10)}`;
+  const events = [
+    {
+      event_type: 'interaction.created',
+      interaction: { id: interId, status: 'in_progress' },
+    },
+    {
+      event_type: 'step.start',
+      index: 0,
+      step: { type: 'model_output', content: [] },
+    },
+    {
+      event_type: 'step.delta',
+      index: 0,
+      delta: { type: 'text', text },
+    },
+    {
+      event_type: 'step.stop',
+      index: 0,
+    },
+    {
+      event_type: 'interaction.completed',
+      interaction: {
+        id: interId,
+        status: 'completed',
+        usage: { total_input_tokens: 32, total_output_tokens: 12, total_tokens: 44 },
+      },
+    },
+  ];
+  const sseBody = events
+    .map((ev) => `event: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
+    .join('');
+  return new Response(sseBody, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+  });
+}
+
+describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
+  it('sends official POST /v1beta/decisions 4-signal schema and splits Helium vs Neon with uncertainty calibration', async () => {
+    const capturedCalls: Array<{
+      url: string;
+      apiKey: string | null;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const router = new GeminiDecisionRouter({
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        capturedCalls.push({
+          url,
+          apiKey: headers.get('x-goog-api-key'),
+          body,
+        });
+
+        const prompt = String(body.input ?? '');
+        if (prompt.includes('冷笑话')) {
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.05, 0.94],
+            needs_deep_thinking_effort: [0.03, 0.95],
+          });
+        }
+        if (prompt.includes('东京天气')) {
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.28, 0.86],
+            needs_deep_thinking_effort: [0.15, 0.88],
+          });
+        }
+        if (prompt.includes('英伟达')) {
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.91, 0.93],
+            needs_deep_thinking_effort: [0.52, 0.84],
+          });
+        }
+        // Low confidence borderline query -> RouteLLM-style uncertainty escalation to Neon
+        return makeDecisionsResponse({
+          needs_frontier_model: [0.31, 0.44],
+        });
+      },
+    });
+
+    const chatDecision = await router.routeTurn({
+      apiKey: 'test-google-key',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      promptText: '给我讲个简短的冷笑话',
+    });
+    assert.equal(capturedCalls.length, 1);
+    assert.equal(capturedCalls[0].url, 'https://generativelanguage.googleapis.com/v1beta/decisions');
+    assert.equal(capturedCalls[0].apiKey, 'test-google-key');
+    assert.equal(capturedCalls[0].body.model, GEMINI_DECISION_PRIMARY_MODEL);
+    const questions = capturedCalls[0].body.questions as Record<string, { type: string }>;
+    assert.deepEqual(Object.keys(questions).sort(), [
+      'explicit_deep_or_audit_intent',
+      'needs_deep_thinking_effort',
+      'needs_frontier_model',
+      'user_correction_or_retry_signal',
+    ]);
+    assert.equal(chatDecision.targetModel, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(chatDecision.effort, 'low');
+    assert.equal(chatDecision.reason, 'fast_default');
+
+    const weatherDecision = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '今天东京天气怎么样？',
+    });
+    assert.equal(weatherDecision.targetModel, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(weatherDecision.effort, 'medium');
+
+    const earningsDecision = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '对比分析英伟达最近三季财报并做个看板',
+    });
+    assert.equal(earningsDecision.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(earningsDecision.effort, 'medium');
+    assert.equal(earningsDecision.reason, 'frontier_complexity');
+
+    const uncertainDecision = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '帮我看看这段日志是不是正常',
+    });
+    assert.equal(uncertainDecision.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(uncertainDecision.reason, 'uncertainty_escalation');
+  });
+
+  it('handles open or ill-posed prompts naturally via 2-tier + effort budget without any keyword blacklist', async () => {
+    const router = new GeminiDecisionRouter({
+      fetchImpl: async () =>
+        makeDecisionsResponse({
+          needs_frontier_model: [0.89, 0.91],
+          // Open / ill-posed prompts have low well-posed formal deduction closure and no explicit repo-audit signal
+          needs_deep_thinking_effort: [0.18, 0.85],
+          explicit_deep_or_audit_intent: [0.12, 0.9],
+        }),
+    });
+
+    // Both famous open conjectures AND arbitrary novel ill-posed paradoxes land on Neon (medium),
+    // never wasting 2 minutes of silent Carbon (high) compute, with zero regex special-casing.
+    for (const promptText of [
+      '现在给我证明一下黎曼猜想',
+      '构造一个对任意输入既停机又永不停机的确定性图灵机并给出形式证明',
+    ]) {
+      const decision = await router.routeTurn({
+        apiKey: 'test-google-key',
+        promptText,
+      });
+      assert.equal(decision.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+      assert.equal(decision.effort, 'medium');
+      assert.equal(decision.reason, 'frontier_complexity');
+    }
+  });
+
+  it('preserves multi-turn session context on short continuations, escalates on user correction, and steps down on topic switch', async () => {
+    const decisionInputs: string[] = [];
+
+    const router = new GeminiDecisionRouter({
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+        const text = String(body.input ?? '');
+        decisionInputs.push(text);
+
+        if (text.includes('顺便问下现在几点')) {
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.06, 0.94],
+            needs_deep_thinking_effort: [0.04, 0.95],
+          });
+        }
+        if (text.includes('不对，改完高并发下还是死锁')) {
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.88, 0.92],
+            needs_deep_thinking_effort: [0.84, 0.89],
+            user_correction_or_retry_signal: [0.92, 0.91],
+          });
+        }
+        // Turn 1 (deadlock root-cause) and Turn 2 ("继续，把方案二写出来" with session context)
+        return makeDecisionsResponse({
+          needs_frontier_model: [0.87, 0.9],
+          needs_deep_thinking_effort: [0.62, 0.83],
+        });
+      },
+    });
+
+    // Turn 1: initial complex debugging task -> Neon
+    const t1 = await router.routeTurn({
+      sessionId: 'sess_multi',
+      apiKey: 'test-google-key',
+      promptText: '排查一下分布式队列在高并发下的死锁根因',
+    });
+    assert.equal(t1.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.doesNotMatch(decisionInputs[0], /\[Session Context\]/);
+
+    router.recordTurnOutcome('sess_multi', {
+      userPrompt: '排查一下分布式队列在高并发下的死锁根因',
+      assistantReply: '已定位到 worker.ts 与 queue.ts 存在锁顺序反转，有两种修复方案。',
+      model: t1.targetModel,
+      effort: t1.effort,
+      toolCallsCount: 4,
+      hadToolError: false,
+    });
+
+    // Turn 2: brief follow-up "继续，把方案二写出来" receives full [Session Context] and stays on Neon!
+    const t2 = await router.routeTurn({
+      sessionId: 'sess_multi',
+      apiKey: 'test-google-key',
+      promptText: '继续，把方案二写出来',
+    });
+    assert.match(decisionInputs[1], /\[Session Context\]/);
+    assert.match(decisionInputs[1], /Previous model tier: gemini-4-neon/);
+    assert.match(decisionInputs[1], /锁顺序反转/);
+    assert.equal(t2.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(t2.reason, 'session_continuation');
+
+    router.recordTurnOutcome('sess_multi', {
+      userPrompt: '继续，把方案二写出来',
+      assistantReply: '这是方案二的锁获取实现...',
+      model: t2.targetModel,
+      effort: t2.effort,
+      toolCallsCount: 2,
+      hadToolError: false,
+    });
+
+    // Turn 3: user pushes back ("不对，改完高并发下还是死锁") -> escalates from Neon to Carbon!
+    const t3 = await router.routeTurn({
+      sessionId: 'sess_multi',
+      apiKey: 'test-google-key',
+      promptText: '不对，改完高并发下还是死锁',
+    });
+    assert.equal(t3.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(t3.effort, 'high');
+    assert.equal(t3.reason, 'user_correction_escalation');
+    assert.equal(t3.escalatedFromErrorsOrCorrection, true);
+
+    router.recordTurnOutcome('sess_multi', {
+      userPrompt: '不对，改完高并发下还是死锁',
+      assistantReply: '定位到第三个异步回调重入路径，已修复。',
+      model: t3.targetModel,
+      effort: t3.effort,
+      toolCallsCount: 3,
+      hadToolError: false,
+    });
+
+    // Turn 4: user switches topic to a simple question -> cleanly steps back down to Helium (low)!
+    const t4 = await router.routeTurn({
+      sessionId: 'sess_multi',
+      apiKey: 'test-google-key',
+      promptText: '顺便问下现在几点了',
+    });
+    assert.equal(t4.targetModel, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(t4.effort, 'low');
+  });
+
+  it('allocates gemini-4-carbon on explicit deep audits and enforces rolling 24h fair-use guardrails', async () => {
+    let fakeNow = 1_700_000_000_000;
+    const router = new GeminiDecisionRouter({
+      maxCarbonTurnsPerWindow: 2,
+      carbonWindowMs: 24 * 60 * 60 * 1_000,
+      now: () => fakeNow,
+      fetchImpl: async () =>
+        makeDecisionsResponse({
+          needs_frontier_model: [0.95, 0.94],
+          needs_deep_thinking_effort: [0.91, 0.9],
+          explicit_deep_or_audit_intent: [0.89, 0.88],
+        }),
+    });
+
+    const audit1 = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '请深度思考并对整个支付重试队列模块做一次穷尽的并发死锁与安全漏洞审计。',
+    });
+    assert.equal(audit1.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(audit1.effort, 'high');
+    assert.equal(audit1.reason, 'explicit_deep_audit');
+    assert.equal(router.getRemainingCarbonBudget(), 1);
+
+    fakeNow += 60_000;
+    const audit2 = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '请深度思考并形式化验证这套共识状态机的安全性不变量。',
+    });
+    assert.equal(audit2.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(router.getRemainingCarbonBudget(), 0);
+
+    // 3rd Carbon request within 24h -> gracefully capped to Neon without failing the turn
+    fakeNow += 60_000;
+    const audit3Capped = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '请深度思考并穷尽审计鉴权网关的令牌吊销竞态。',
+    });
+    assert.equal(audit3Capped.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(audit3Capped.carbonCappedByFairUse, true);
+
+    // After 24h window -> Carbon budget replenishes
+    fakeNow += 24 * 60 * 60 * 1_000 + 1_000;
+    assert.equal(router.getRemainingCarbonBudget(), 2);
+    const audit4Restored = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '请深度思考并穷尽审计鉴权网关的令牌吊销竞态。',
+    });
+    assert.equal(audit4Restored.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(audit4Restored.carbonCappedByFairUse, false);
+  });
+
+  it('supports cascading tool-error escalation, gemini-decision-1 fallback, and context-aware offline fallback', async () => {
+    const triedDecisionModels: string[] = [];
+    const fallbackRouter = new GeminiDecisionRouter({
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        triedDecisionModels.push(String(body.model));
+        if (body.model === GEMINI_DECISION_PRIMARY_MODEL) {
+          return new Response(
+            JSON.stringify({ error: { message: 'Model gemini-decision-2 is not found' } }),
+            { status: 404 },
+          );
+        }
+        return makeDecisionsResponse({
+          needs_frontier_model: [0.12, 0.9],
+        });
+      },
+    });
+
+    const escalatedSimple = await fallbackRouter.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '整理当前目录下的脚本',
+      consecutiveToolErrors: 2,
+    });
+    assert.deepEqual(triedDecisionModels, [
+      GEMINI_DECISION_PRIMARY_MODEL,
+      GEMINI_DECISION_FALLBACK_MODEL,
+    ]);
+    assert.equal(escalatedSimple.decisionModelUsed, GEMINI_DECISION_FALLBACK_MODEL);
+    assert.equal(escalatedSimple.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(escalatedSimple.reason, 'tool_error_escalation');
+
+    // Subsequent turn uses cached working `gemini-decision-1` directly
+    await fallbackRouter.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '你好',
+    });
+    assert.equal(triedDecisionModels.length, 3);
+    assert.equal(triedDecisionModels[2], GEMINI_DECISION_FALLBACK_MODEL);
+
+    // Offline fallback preserves session continuation momentum when `/v1beta/decisions` is unreachable
+    const offlineRouter = new GeminiDecisionRouter({
+      timeoutMs: 300,
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    offlineRouter.recordTurnOutcome('sess_offline', {
+      userPrompt: '重构整个状态机架构',
+      assistantReply: '已完成第一阶段拆分',
+      model: GOOGLE_ROUTED_FRONTIER_MODEL,
+      effort: 'medium',
+    });
+    const offlineContinue = await offlineRouter.routeTurn({
+      sessionId: 'sess_offline',
+      apiKey: 'test-google-key',
+      promptText: '继续',
+    });
+    assert.equal(offlineContinue.source, 'heuristic_fallback');
+    assert.equal(offlineContinue.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+  });
+
+  it('keeps system_instruction 100% byte-for-byte invariant across Helium / Neon / Carbon turns on POST /v1beta/interactions and skips router for BYOK', async () => {
+    const decisionInputs: string[] = [];
+    const interactionWireModels: string[] = [];
+    const interactionSystemInstructions: string[] = [];
+
+    let activeConfig: ManagedResolvedProviderConfig = {
+      providerId: 'gemini',
+      model: 'auto',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      effortMode: 'auto_fast',
+      routingMode: 'official_google',
+      apiKey: 'test-official-key',
+    };
+
+    const events: ManagedSessionEvent[] = [];
+    const driver = new ManagedFxDriver({
+      resolveProviderConfig: () => activeConfig,
+      onEvent: (ev) => events.push(ev),
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const rawText =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                  'utf8',
+                )
+              : init?.body
+                ? String(init.body)
+                : '{}';
+        const body = JSON.parse(rawText) as Record<string, unknown>;
+
+        if (url.endsWith('/v1beta/decisions')) {
+          const routerIn = String(body.input ?? '');
+          decisionInputs.push(routerIn);
+          if (routerIn.includes('[Current User Message]\n不对，改完还是有死锁') || routerIn.endsWith('不对，改完还是有死锁')) {
+            return makeDecisionsResponse({
+              needs_frontier_model: [0.92, 0.93],
+              needs_deep_thinking_effort: [0.88, 0.9],
+              user_correction_or_retry_signal: [0.94, 0.92],
+            });
+          }
+          if (routerIn.includes('排查死锁')) {
+            return makeDecisionsResponse({
+              needs_frontier_model: [0.9, 0.91],
+              needs_deep_thinking_effort: [0.6, 0.85],
+            });
+          }
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.07, 0.94],
+          });
+        }
+
+        if (url.includes('/v1beta/interactions')) {
+          const wireModel = String(body.model ?? '');
+          if (wireModel !== 'gemini-3.5-flash-lite' && wireModel !== 'gemini-flash-lite-latest') {
+            interactionWireModels.push(wireModel);
+            interactionSystemInstructions.push(String(body.system_instruction ?? ''));
+          }
+          return makeGoogleInteractionsSseResponse(`Ack from ${wireModel}`);
+        }
+
+        return new Response('{}', { status: 200 });
+      },
+    });
+
+    try {
+      // Turn 1: simple greeting -> gemini-helium
+      const c1 = await (await driver.submitInput('sess_cache', '打个招呼')).completion;
+      assert.equal(c1.stopReason, 'end_turn');
+      assert.equal(c1.text, 'Ack from gemini-helium');
+
+      // Turn 2: complex debugging -> gemini-4-neon (and verifies Turn 1 outcome was recorded into [Session Context])
+      const c2 = await (await driver.submitInput('sess_cache', '帮我排查死锁根因')).completion;
+      assert.equal(c2.stopReason, 'end_turn');
+      assert.equal(c2.text, 'Ack from gemini-4-neon');
+      assert.match(decisionInputs[1] ?? '', /\[Session Context\]/);
+
+      // Turn 3: user pushback after Neon turn -> escalates to gemini-4-carbon
+      const c3 = await (await driver.submitInput('sess_cache', '不对，改完还是有死锁')).completion;
+      assert.equal(c3.stopReason, 'end_turn');
+      assert.equal(c3.text, 'Ack from gemini-4-carbon');
+
+      assert.equal(decisionInputs.length, 3);
+      assert.deepEqual(interactionWireModels, [
+        'gemini-helium',
+        'gemini-4-neon',
+        'gemini-4-carbon',
+      ]);
+
+      // Prefix-Cache Invariance: `system_instruction` MUST remain 100% byte-for-byte identical across all 3 turns!
+      assert.equal(interactionSystemInstructions.length, 3);
+      assert.ok(interactionSystemInstructions[0].length > 100);
+      assert.equal(interactionSystemInstructions[1], interactionSystemInstructions[0]);
+      assert.equal(interactionSystemInstructions[2], interactionSystemInstructions[0]);
+
+      const startedModels = events
+        .filter(
+          (e): e is Extract<ManagedSessionEvent, { type: 'turn.started' }> =>
+            e.type === 'turn.started',
+        )
+        .map((e) => e.model);
+      assert.deepEqual(startedModels, [
+        'gemini-helium',
+        'gemini-4-neon',
+        'gemini-4-carbon',
+      ]);
+
+      // BYOK pinned model -> 0 calls to `/v1beta/decisions`
+      activeConfig = {
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        effortMode: 'auto_fast',
+        apiKey: 'user-byok-key',
+      };
+      const c4 = await (await driver.submitInput('sess_byok', '用我自己的 BYOK Key 直接跑'))
+        .completion;
+      assert.equal(c4.stopReason, 'end_turn');
+      assert.equal(decisionInputs.length, 3, 'BYOK must never call /v1beta/decisions');
+      assert.equal(interactionWireModels[3], 'gemini-4-neon');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('removes deprecated gemini-4-argon, exposes auto routing option, and probes concrete model on auto handshake', async () => {
+    const catalogIds = new Set(BUILTIN_DEC_2026_CATALOG_MODELS.map((m) => m.id));
+    assert.equal(catalogIds.has('gemini-4-argon'), false);
+    assert.equal(catalogIds.has('gemini-helium'), true);
+    assert.equal(catalogIds.has('gemini-4-neon'), true);
+    assert.equal(catalogIds.has('gemini-4-carbon'), true);
+
+    const geminiPreset = getManagedProviderPreset('gemini');
+    assert.equal(geminiPreset.suggestedModels.includes('gemini-4-argon'), false);
+    assert.equal(geminiPreset.suggestedModels[0], 'auto');
+    assert.equal(geminiPreset.suggestedModels.includes('gemini-helium'), true);
+    assert.equal(geminiPreset.suggestedModels.includes('gemini-4-neon'), true);
+    assert.equal(geminiPreset.suggestedModels.includes('gemini-4-carbon'), true);
+
+    const probedUrls: string[] = [];
+    const probeRes = await probeProviderConnection({
+      providerId: 'gemini',
+      model: 'auto',
+      apiKey: 'test-probe-key',
+      fetchImpl: async (input) => {
+        const u = typeof input === 'string' ? input : input.toString();
+        probedUrls.push(u);
+        if (u.endsWith('/v1beta/models')) {
+          return new Response(
+            JSON.stringify({
+              models: [
+                { name: 'models/gemini-helium' },
+                { name: 'models/gemini-4-neon' },
+                { name: 'models/gemini-4-carbon' },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: 'hi' }] } }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    assert.equal(probeRes.ok, true);
+    assert.equal(probeRes.verifiedModel, 'auto');
+    assert.equal(probedUrls.some((u) => u.includes('/models/auto:')), false);
+    assert.equal(probedUrls.some((u) => u.includes('/models/gemini-helium:generateContent')), true);
+    assert.equal(probeRes.models.includes('auto'), true);
+
+    // Verify `/v1beta/models` payload filtering & priority ranking (excludes antigravity-preview, *-image, *-computer-use; ranks modern models ahead of legacy 2.5)
+    const parsedModels = extractModelInfosFromPayload(
+      {
+        models: [
+          { name: 'models/antigravity-preview-05-2026', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-computer-use-preview', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash-image', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-helium', supportedGenerationMethods: ['generateContent'] },
+        ],
+      },
+      'gemini',
+    );
+    assert.deepEqual(
+      parsedModels.map((m) => m.id),
+      ['gemini-helium', 'gemini-4-neon', 'gemini-2.5-flash'],
+    );
+  });
+});

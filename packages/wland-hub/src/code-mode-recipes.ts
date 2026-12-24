@@ -133,8 +133,8 @@ if not shutil.which("inkscape"):
         ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "inkscape"],
         check=True,
     )
-# Install Python packages quickly with preinstalled uv:
-# subprocess.run(["uv", "pip", "install", "--system", "matplotlib", "pillow"], check=True)
+# Install Python packages quickly with preinstalled uv (UV_BREAK_SYSTEM_PACKAGES=1 is preconfigured):
+# subprocess.run(["uv", "pip", "install", "--system", "--break-system-packages", "matplotlib", "pillow"], check=True)
 
 # Newly installed Wayland-native .desktop apps are auto-discovered immediately:
 hi0.app.launch("inkscape", layout="maximize")
@@ -208,20 +208,71 @@ hi0.result({
   },
   {
     id: 'gui_loop_automation',
-    title: 'Multi-Step GUI & Browser Automation with Local Control Flow',
-    keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', '点击', '抓取', '表单', '批量'],
+    title: 'Multi-Step GUI & Browser Automation with Verified Observation Loops',
+    keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', 'canvas', 'eval', 'multi-source', 'parallel', '点击', '抓取', '表单', '批量'],
     summary:
-      'Run observe -> filter -> conditional click/fill loops inside ONE hi0_execute script so large DOM/AT-SPI trees stay in the container and zero extra LLM round-trips are wasted.',
-    language: 'javascript',
-    example: `await hi0.phase("Scrape and filter page items");
-await hi0.app.launch("https://example.com", { layout: "maximize" });
-await hi0.ui.wait(800);
-const obs = await hi0.ui.observe({ app: "chromium", maxNodes: 120 });
-const links = (obs?.nodes || [])
-  .filter((n) => n.role === "link" && n.name)
-  .slice(0, 10)
-  .map((n) => ({ ref: n.ref, name: n.name }));
-return { count: links.length, links };`,
+      'Use Python (`language="python"`, always preinstalled) to run continuous observe -> act -> verify loops inside ONE hi0_execute script. For browser/<canvas> pages, read live DOM, `localStorage`, JS state, or `<canvas>` pixels in 1ms via `hi0.ui.eval(js_expr)` (never write custom Python PNG/JPEG decoders!). Check `hi0.ui.observe(...)` for modals, save helper solvers >60 lines to `/workspace/*.py` via `write_file` + `edit_file` rather than regenerating giant inline `code` strings, and pass `includeScreenshot=True` on completion.',
+    language: 'python',
+    example: `hi0.phase("Open page and inspect interactive elements")
+hi0.app.launch("https://example.com", layout="maximize")
+hi0.ui.wait(800)
+
+# Read live DOM / localStorage / <canvas> state directly over CDP in 1ms:
+page_meta = hi0.ui.eval("({ title: document.title, storageKeys: Object.keys(localStorage) })")
+
+obs = hi0.ui.observe(app="chromium", maxNodes=120)
+nodes = obs.get("nodes", []) if isinstance(obs, dict) else []
+links = [
+    {"ref": n.get("ref"), "name": (n.get("name") or "").strip()}
+    for n in nodes
+    if n.get("role") == "link" and (n.get("name") or "").strip()
+][:10]
+hi0.result({"page": page_meta, "count": len(links), "links": links})`,
+  },
+  {
+    id: 'desktop_intelligent_ui',
+    title: 'Grow Live Desktop Widgets & Intelligent UI Cards (hi0.desktop)',
+    keywords: [
+      'desktop',
+      'widget',
+      'widgets',
+      'ricing',
+      'pin',
+      'monitor',
+      'telemetry',
+      'intelligent-ui',
+      'hi0-ui',
+      '桌面',
+      '组件',
+      '小组件',
+      '监控',
+      '卡片',
+    ],
+    summary:
+      'Grow, update, or clear persistent interactive desktop widgets on the host wallpaper stage directly from Python inside `hi0_execute` via `hi0.desktop.pin_ui(...)`, `hi0.desktop.pin_widget(...)`, `hi0.desktop.list()`, `hi0.desktop.remove(id)`, and `hi0.desktop.clear()`.',
+    language: 'python',
+    example: `import os
+
+load_1m = round(os.getloadavg()[0], 2)
+hi0.desktop.pin_ui(
+    "linux-monitor",
+    {
+        "title": "Hi0 Sandbox Monitor",
+        "badge": "LIVE",
+        "root": {
+            "type": "stack",
+            "gap": "sm",
+            "children": [
+                {"type": "metric", "label": "1m Load Avg", "value": load_1m, "tone": "info"},
+                {"type": "slider", "stateKey": "workers", "label": "Worker Pool", "min": 1, "max": 16, "defaultValue": 4},
+                {"type": "metric", "label": "Throughput", "expression": "workers * 125", "unit": "req/s", "tone": "success"},
+            ],
+        },
+    },
+    slot="top-right",
+    tone="auto",
+)
+hi0.result(hi0.desktop.list())`,
   },
 ];
 

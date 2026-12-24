@@ -16,6 +16,10 @@ ETC_ENV_FILE = os.environ.get(
     "HI0_ETC_ENVIRONMENT_FILE",
     "" if "HI0_PROXY_ENV_FILE" in os.environ else "/etc/environment",
 )
+APT_PROXY_FILE = os.environ.get(
+    "HI0_APT_PROXY_CONF_FILE",
+    "" if "HI0_PROXY_ENV_FILE" in os.environ else "/etc/apt/apt.conf.d/99hi0-proxy",
+)
 RESOLV_CONF = os.environ.get("HI0_RESOLV_CONF", "/etc/resolv.conf")
 PROC_NET_ROUTE = os.environ.get("HI0_PROC_NET_ROUTE", "/proc/net/route")
 CGROUP_ROOT = os.environ.get("HI0_CGROUP_ROOT", "/sys/fs/cgroup")
@@ -240,6 +244,11 @@ def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ip
 
 def sync_proxy_env_files(proxy_host, proxy_port):
     if not proxy_host or not proxy_port:
+        if APT_PROXY_FILE and os.path.isfile(APT_PROXY_FILE) and not os.path.islink(APT_PROXY_FILE):
+            try:
+                os.remove(APT_PROXY_FILE)
+            except OSError:
+                pass
         return
     try:
         ip = ipaddress.ip_address(str(proxy_host).split("%", 1)[0])
@@ -292,6 +301,17 @@ def sync_proxy_env_files(proxy_host, proxy_port):
                 f.write("\n".join(kept) + "\n")
             os.chmod(tmp_env, 0o644)
             os.replace(tmp_env, ETC_ENV_FILE)
+        except OSError:
+            pass
+    if APT_PROXY_FILE and not os.path.islink(APT_PROXY_FILE):
+        try:
+            if os.path.dirname(APT_PROXY_FILE):
+                os.makedirs(os.path.dirname(APT_PROXY_FILE), exist_ok=True)
+            tmp_apt = f"{APT_PROXY_FILE}.tmp.{os.getpid()}"
+            with open(tmp_apt, "w", encoding="utf-8") as f:
+                f.write(f'Acquire::http::Proxy "{proxy_url}";\nAcquire::https::Proxy "{proxy_url}";\n')
+            os.chmod(tmp_apt, 0o644)
+            os.replace(tmp_apt, APT_PROXY_FILE)
         except OSError:
             pass
 

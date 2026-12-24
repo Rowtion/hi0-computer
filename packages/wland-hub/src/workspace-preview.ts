@@ -20,7 +20,7 @@ import {
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
-import { pipeline } from 'node:stream';
+import { pipeline, Transform } from 'node:stream';
 import {
   isPathEqualOrInside,
   normalizeComparablePath,
@@ -36,6 +36,10 @@ const SPACE_PREVIEW_TOKEN_RE = /^[a-f0-9]{48}$/;
 const MAX_SCOPED_PREVIEW_GRANTS = 256;
 
 const SPACE_PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm', '.xhtml']);
+const QUICKLOOK_ESCAPE_BRIDGE_BUF = Buffer.from(
+  '\n<script>(function(){window.addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&window.parent&&window.parent!==window){try{window.parent.postMessage({type:"hi0-quicklook-escape"},"*")}catch(_){}}},false);})();</script>',
+  'utf8',
+);
 
 /**
  * Strict extension -> safe MIME type allowlist for controlled read-only Space previews
@@ -965,6 +969,7 @@ export function createWorkspacePreviewController(
   const servePreviewFileAsync = async (
     req: IncomingMessage,
     res: ServerResponse,
+    url: URL,
     workspaceDir: string,
     segments: readonly string[],
     method: 'GET' | 'HEAD',
@@ -999,14 +1004,30 @@ export function createWorkspacePreviewController(
       const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
         .map((s) => s.trim())
         .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-      const cspHeader =
-        extraAncestors.length > 0
-          ? `frame-ancestors ${["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ')}`
+      const frameAncestorsList = [
+        "'self'",
+        'http://127.0.0.1:*',
+        'http://localhost:*',
+        ...extraAncestors,
+      ].join(' ');
+      const isHtmlResponse = resolved.mimeType.startsWith('text/html');
+      const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
+      // Security Gate (P1-S5): Confine HTML previews strictly to the isolated preview origin
+      // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes).
+      const cspHeader = isHtmlResponse
+        ? `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`
+        : extraAncestors.length > 0
+          ? `frame-ancestors ${frameAncestorsList}`
           : null;
+
+      const injectQuickLookEscapeBridge =
+        method === 'GET' && url.searchParams.get('hi0_ql') === '1' && isHtmlResponse;
+      const responseLength =
+        file.size + (injectQuickLookEscapeBridge ? QUICKLOOK_ESCAPE_BRIDGE_BUF.byteLength : 0);
 
       res.writeHead(200, {
         'Content-Type': resolved.mimeType,
-        'Content-Length': String(file.size),
+        'Content-Length': String(responseLength),
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store',
         'Referrer-Policy': 'no-referrer',
@@ -1017,7 +1038,11 @@ export function createWorkspacePreviewController(
         'X-Robots-Tag': 'noindex',
       });
       if (method === 'HEAD' || !handleToClose) {
-        res.end();
+        if (injectQuickLookEscapeBridge) {
+          res.end(QUICKLOOK_ESCAPE_BRIDGE_BUF);
+        } else {
+          res.end();
+        }
         return;
       }
 
@@ -1028,11 +1053,28 @@ export function createWorkspacePreviewController(
         end: file.size - 1,
       });
       handleToClose = null;
-      pipeline(readStream, res, (err) => {
-        if (err && !res.destroyed) {
-          res.destroy();
-        }
-      });
+      if (injectQuickLookEscapeBridge) {
+        const appendBridge = new Transform({
+          transform(chunk, _encoding, callback) {
+            callback(null, chunk);
+          },
+          flush(callback) {
+            this.push(QUICKLOOK_ESCAPE_BRIDGE_BUF);
+            callback();
+          },
+        });
+        pipeline(readStream, appendBridge, res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy();
+          }
+        });
+      } else {
+        pipeline(readStream, res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy();
+          }
+        });
+      }
     } finally {
       if (handleToClose) {
         await handleToClose.close().catch(() => undefined);
@@ -1141,6 +1183,7 @@ export function createWorkspacePreviewController(
     void servePreviewFileAsync(
       req,
       res,
+      url,
       workspaceDir,
       parsedPath.segments,
       method as 'GET' | 'HEAD',

@@ -1,0 +1,102 @@
+/* Hi0 HIG 2.0 Textarea — Matte Cloud & Abyss parity, 8px radius, desktop density */
+.field {
+  display: grid;
+  min-width: 0;
+}
+
+.label {
+  margin-bottom: 6px;
+  color: var(--hi0-ink, var(--foreground));
+  font-size: var(--text-control, 13px);
+  font-weight: 500;
+  line-height: var(--leading-ui, 1.42);
+}
+
+.textarea {
+  width: 100%;
+  min-height: 68px;
+  padding: 8px 11px;
+  box-sizing: border-box;
+  border: 1px solid var(--hi0-border, var(--border));
+  border-radius: var(--radius-control, 8px);
+  background: var(--hi0-control, var(--surface));
+  color: var(--hi0-ink, var(--foreground));
+  font: inherit;
+  font-size: var(--text-control, 13px);
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+  transition:
+    border-color var(--duration-fast, 120ms) var(--ease-standard),
+    background-color var(--duration-fast, 120ms) var(--ease-standard),
+    box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.compact {
+  min-height: var(--control-height-lg, 36px);
+  resize: none;
+}
+
+.textarea::placeholder {
+  color: var(--hi0-ink-tertiary, var(--text-muted));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .textarea:hover:not(:disabled, [aria-invalid="true"]) {
+    border-color: var(--hi0-border-strong, var(--border-strong));
+  }
+}
+
+.textarea:focus-visible {
+  border-color: var(--hi0-accent, var(--accent));
+  background: var(--hi0-card, var(--surface));
+  box-shadow: 0 0 0 2px var(--hi0-accent-soft, var(--accent-subtle));
+}
+
+.textarea[aria-invalid="true"] {
+  border-color: var(--hi0-danger, var(--danger));
+}
+
+.textarea[aria-invalid="true"]:focus-visible {
+  border-color: var(--hi0-danger, var(--danger));
+  box-shadow: 0 0 0 2px var(--hi0-danger-soft, rgba(201, 56, 56, 0.14));
+}
+
+.textarea:disabled {
+  cursor: not-allowed;
+  opacity: 1;
+  color: var(--hi0-ink-tertiary, var(--text-muted));
+  background: var(--hi0-sunken, var(--surface-muted));
+  border-color: var(--hi0-border, var(--border));
+}
+
+.description,
+.error {
+  display: block;
+  padding-top: 6px;
+  font-size: var(--text-caption, 12px);
+  line-height: var(--leading-ui, 1.42);
+}
+
+.description {
+  color: var(--hi0-ink-tertiary, var(--text-muted));
+}
+
+.error {
+  color: var(--hi0-danger, var(--danger));
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .textarea {
+    transition-duration: 0.01ms;
+  }
+}

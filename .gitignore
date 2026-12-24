@@ -69,6 +69,7 @@ __pycache__/
 /apps/win-installer/target/
 /scripts/*
 !/scripts/build-dmg.sh
+!/scripts/build-preview-mac-app.sh
 !/scripts/build-win.ps1
 !/scripts/e2e-win-smoke.ps1
 !/scripts/export-runtime-image.sh

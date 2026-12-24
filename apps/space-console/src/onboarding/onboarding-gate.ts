@@ -34,6 +34,15 @@ export function resolveOnboardingFromServer(probe: OnboardingServerProbe): Onboa
   const vmReady = Boolean(status.vm?.waylandReady || status.vm?.vmRunning);
   const bs = status.bootstrap;
   const phase = bs?.phase;
+  if (
+    phase === 'downloading' ||
+    phase === 'verifying' ||
+    phase === 'importing' ||
+    phase === 'need_container_cli' ||
+    phase === 'error'
+  ) {
+    return 'open';
+  }
   const runtimeReadyOrProvisioned = Boolean(
     vmReady ||
       bs?.ready ||
