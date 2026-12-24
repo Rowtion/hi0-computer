@@ -94,9 +94,11 @@ import {
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
+  fetchSpaceWithRetry,
   resolveInitialOnboardingGate,
-  resolveOnboardingFromServer,
+  runOnboardingProbe,
   type OnboardingGateState,
+  type OnboardingStatusProbe,
 } from './onboarding/onboarding-gate';
 import {
   BUILTIN_AGENT_META,
@@ -372,73 +374,44 @@ export function App() {
     [setOsOnboardingOpen],
   );
 
-  // Resolve port-independent onboarding completion against Hub `/api/space` + `/api/status`
+  // Resolve port-independent onboarding completion against unauthenticated Hub `/api/status`
   // before ever rendering first-run onboarding, so upgrades across Hub ports (e.g. 17700 -> 1108)
-  // or fresh browser visits never flash or trap already-configured users in onboarding.
+  // or fresh browser visits never flash or trap already-configured users in onboarding, while
+  // waiting through slow cold-boot WSL2 diagnostics without prematurely falling back to `done`.
   useEffect(() => {
     if (embedMode || onboardingGate !== 'checking') return;
     let cancelled = false;
     let retryTimer: number | null = null;
-    let attempts = 0;
 
-    const probe = async () => {
-      attempts += 1;
-      try {
-        const [space, status] = await Promise.all([
-          hubFetch('/api/space').then((r) =>
-            r.ok ? (r.json() as Promise<{ ok?: boolean; initialized?: boolean }>) : null,
-          ),
-          hubFetch('/api/status').then((r) =>
-            r.ok
-              ? (r.json() as Promise<{
-                  ok?: boolean;
-                  vm?: { waylandReady?: boolean; vmRunning?: boolean };
-                  bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
-                }>)
-              : null,
-          ),
-        ]);
-        if (cancelled) return;
-        const decision = resolveOnboardingFromServer({ space, status });
-        if (decision === 'skip') {
-          try {
-            localStorage.setItem('hi0.onboarding.v1.done', 'true');
-          } catch {
-            // Ignore storage errors
-          }
-          setOnboardingGate('done');
-          return;
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          resolve();
+        }, ms);
+      });
+
+    void runOnboardingProbe({
+      fetchStatus: async () => {
+        const res = await hubFetch('/api/status');
+        return res.ok ? ((await res.json()) as OnboardingStatusProbe) : null;
+      },
+      sleep,
+      isCancelled: () => cancelled,
+    }).then((decision) => {
+      if (cancelled || decision === 'cancelled') return;
+      if (decision === 'skip') {
+        try {
+          localStorage.setItem('hi0.onboarding.v1.done', 'true');
+        } catch {
+          // Ignore storage errors
         }
-        if (decision === 'open') {
-          setOnboardingGate('open');
-          return;
-        }
-        if (attempts < 12) {
-          retryTimer = window.setTimeout(() => void probe(), 180);
-        } else {
-          // If Hub already has an initialized space and bootstrap is still checking/idle, don't trap in onboarding
-          if (space?.ok && space.initialized) {
-            try {
-              localStorage.setItem('hi0.onboarding.v1.done', 'true');
-            } catch {
-              // Ignore storage errors
-            }
-            setOnboardingGate('done');
-          } else {
-            setOnboardingGate('open');
-          }
-        }
-      } catch {
-        if (cancelled) return;
-        if (attempts < 12) {
-          retryTimer = window.setTimeout(() => void probe(), 250);
-        } else {
-          setOnboardingGate('done');
-        }
+        setOnboardingGate('done');
+      } else {
+        setOnboardingGate('open');
       }
-    };
+    });
 
-    void probe();
     return () => {
       cancelled = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
@@ -892,31 +865,34 @@ export function App() {
     let cancelled = false;
     let retryTimer: number | null = null;
 
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          resolve();
+        }, ms);
+      });
+
     const checkSpace = async () => {
-      try {
-        const res = await hubFetch('/api/space');
-        if (cancelled) return;
-        if (!res.ok) return;
-        const data = (await res.json()) as SpaceStatusResponse;
-        if (cancelled || !data.ok) return;
-        if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
-        if (!data.initialized) {
-          setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
-          if (!embedMode) {
-            setOsOnboardingOpen(true);
-            try {
-              localStorage.removeItem('hi0.onboarding.v1.done');
-            } catch {
-              // Ignore storage errors
-            }
+      const data = await fetchSpaceWithRetry<SpaceStatusResponse>({
+        fetchSpace: () => hubFetch('/api/space'),
+        sleep,
+        isCancelled: () => cancelled,
+      });
+      if (cancelled || !data?.ok) return;
+      if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
+      if (!data.initialized) {
+        setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
+        if (!embedMode) {
+          setOsOnboardingOpen(true);
+          try {
+            localStorage.removeItem('hi0.onboarding.v1.done');
+          } catch {
+            // Ignore storage errors
           }
-        } else {
-          setOnboardingDefaultDir(null);
         }
-      } catch {
-        if (!cancelled) {
-          retryTimer = window.setTimeout(() => void checkSpace(), 1500);
-        }
+      } else {
+        setOnboardingDefaultDir(null);
       }
     };
 

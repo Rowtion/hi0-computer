@@ -211,6 +211,7 @@ function shallowEqualBootstrapIssue(
   return (
     a.phase === b.phase &&
     a.runtimeEngine === b.runtimeEngine &&
+    Boolean(a.needsReboot) === Boolean(b.needsReboot) &&
     a.error === b.error &&
     a.errorCode === b.errorCode &&
     a.containerDownloadUrl === b.containerDownloadUrl
@@ -344,6 +345,7 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
       ? {
           phase: data.bootstrap.phase,
           runtimeEngine: data.bootstrap.runtimeEngine,
+          needsReboot: Boolean(data.bootstrap.needsReboot),
           error: data.bootstrap.error ?? null,
           errorCode: data.bootstrap.errorCode ?? null,
           containerDownloadUrl: data.bootstrap.containerDownloadUrl,
