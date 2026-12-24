@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -48,6 +48,12 @@ import {
   type ContainerEgressProxyEndpoint,
   type DnsLookupFn,
 } from './egress-proxy.js';
+import {
+  attachServerErrorGuard,
+  guardProxySocket,
+  listenServerSafely,
+  spawnDetachedSafely,
+} from './emitter-lifecycle.js';
 import {
   installHi0Skill,
   removeHi0Skills,
@@ -354,11 +360,15 @@ export type VmController = McpVmController & {
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
+  getCachedVmRunning?: () => boolean | undefined;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  invalidateStatusCache?: () => void;
+  resetShellDispatcher?: () => void;
+  closeShellDispatcher?: () => void;
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
 };
 
@@ -382,6 +392,8 @@ export interface HubServerOptions {
   /** Idle grace period (ms) before external MCP AGENT_CONTROL auto-yields back to unlocked Idle state. */
   externalAgentIdleYieldMs?: number;
   vm?: VmController;
+  /** Optional initial VM running-state snapshot from startup probing (avoids redundant vm.status() CLI probe when known). */
+  initialVmRunning?: boolean;
   bootstrap?: RuntimeBootstrapManager;
   appleContainerInstaller?: AppleContainerInstaller;
   /** Optional pinned Chrome for Testing installer (enabled in production CLI; omitted in hermetic tests). */
@@ -2076,7 +2088,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
   devPortProxyRef = devPortProxy;
 
   const healGuestRelaysAfterVmRestart = () => {
+    shellRuns.cancelAllRunning();
+    mcpRuntime.close();
+    mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
     codeModeDispatcher?.reset();
+    void getOrCreateCodeModeDispatcher()?.warmup();
+    options.vm?.invalidateStatusCache?.();
+    options.vm?.resetShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -3298,9 +3316,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/mcp/resources') {
-      const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
       const catalog = buildMcpResourcesCatalog({
-        apps: vmSt?.apps ?? [],
         appResourceDescriptors: buildMcpAppResourceDescriptors(
           getMcpAppHttpOrigin(),
           getMcpAppExtraFrameOrigins(),
@@ -3434,8 +3450,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (req.method === 'GET' && url.pathname === '/api/mcp/connect-info') {
       const hubBase = `http://${host}:${actualPort ?? port}`;
       const stdioScript = resolveStdioScriptPath();
-      const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
-      const resourceCatalog = buildMcpResourcesCatalog({ apps: vmSt?.apps ?? [] });
+      const resourceCatalog = buildMcpResourcesCatalog();
       sendJson(res, 200, {
         ok: true,
         hubUrl: hubBase,
@@ -3515,12 +3530,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
         for (const exePath of winExes) {
           if (!existsSync(exePath)) continue;
           try {
-            const child = spawn(exePath, [], {
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: false,
-            });
-            child.unref();
+            spawnDetachedSafely(
+              exePath,
+              [],
+              {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: false,
+              },
+              {
+                subsystem: 'hub-server',
+                operation: 'mcp-client-open.exe',
+                detail: `clientId=${clientId}`,
+              },
+            );
             openedApp = exePath;
             break;
           } catch {
@@ -3534,12 +3557,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
           );
           if (pfn) {
             try {
-              const child = spawn('explorer.exe', [`shell:AppsFolder\\${pfn}!App`], {
-                detached: true,
-                stdio: 'ignore',
-                windowsHide: true,
-              });
-              child.unref();
+              spawnDetachedSafely(
+                'explorer.exe',
+                [`shell:AppsFolder\\${pfn}!App`],
+                {
+                  detached: true,
+                  stdio: 'ignore',
+                  windowsHide: true,
+                },
+                {
+                  subsystem: 'hub-server',
+                  operation: 'mcp-client-open.store-app',
+                  detail: `clientId=${clientId}`,
+                },
+              );
               openedApp = pfn;
             } catch {
               // Fall through to manual guidance
@@ -4311,6 +4342,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
+  attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
+  attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });
+  attachServerErrorGuard(activityWss, { subsystem: 'hub-server', operation: 'wss.activity' });
+  attachServerErrorGuard(hostBrowserWss, { subsystem: 'hub-server', operation: 'wss.host-browser' });
+
   activityWss.on('connection', (ws) => {
     ws.on('error', () => {
       activityClients.delete(ws);
@@ -4408,6 +4444,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
+            cachedAppsSnapshot = null;
+            iconStore.clear();
+            appliedQuota = { ...systemPreferences.resourceQuota };
+            healGuestRelaysAfterVmRestart();
           } finally {
             options.bootstrap?.setVmReconfiguring?.(false);
           }
@@ -4500,8 +4540,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
   managedLiveWsRef = managedLiveWs;
 
   httpServer.on('upgrade', (req, socket, head) => {
-    socket.on('error', () => {
-      // Prevent unhandled socket errors from crashing Hub
+    guardProxySocket(socket, {
+      subsystem: 'hub-server',
+      operation: 'http-upgrade',
     });
     // Route WebSocket upgrades (e.g. Vite / Next.js HMR) for `<name|port>.hi0.localhost` directly to guest dev server
     const portlessTarget = parsePortlessHost(req.headers.host);
@@ -4606,9 +4647,30 @@ export async function createHubServer(options: HubServerOptions = {}) {
     socket.destroy();
   });
 
-  await new Promise<void>((resolveListen) => {
-    httpServer.listen(port, host, resolveListen);
-  });
+  try {
+    await listenServerSafely(httpServer, port, host, {
+      subsystem: 'hub-server',
+      operation: 'http-server',
+    });
+  } catch (err) {
+    hubSharedCapabilities.timerManager.dispose();
+    await managedLiveWs.close().catch(() => undefined);
+    await connectorSubsystem.close().catch(() => undefined);
+    managedAgentRoutes.close();
+    await managedAgentHost.close().catch(() => undefined);
+    osUsers.close();
+    await hostBrowserRoutes.close().catch(() => undefined);
+    controlCoordinator.dispose();
+    shellRuns.dispose();
+    mcpRuntime.close();
+    await devPortProxy.close().catch(() => undefined);
+    displayMux.close();
+    controlWss.close();
+    displayWss.close();
+    activityWss.close();
+    hostBrowserWss.close();
+    throw err;
+  }
 
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
@@ -4640,15 +4702,28 @@ export async function createHubServer(options: HubServerOptions = {}) {
       options.vm.setEgressProxyEndpoint?.(gwEndpoint);
     }
     if (options.vm.applyNetworkEgressPolicy) {
-      const st = await options.vm.status().catch(() => null);
-      if (st?.vmRunning === true) {
+      const knownRunning =
+        options.initialVmRunning !== undefined
+          ? options.initialVmRunning
+          : options.vm.getCachedVmRunning?.();
+      if (knownRunning === true) {
         await applyAndRecordEgressPolicy({
           mode: systemPreferences.network.mode,
           allowedDomains: systemPreferences.network.allowedDomains,
         }).catch(() => undefined);
+      } else if (knownRunning === undefined) {
+        const st = await options.vm.status().catch(() => null);
+        if (st?.vmRunning === true) {
+          await applyAndRecordEgressPolicy({
+            mode: systemPreferences.network.mode,
+            allowedDomains: systemPreferences.network.allowedDomains,
+          }).catch(() => undefined);
+        }
       }
     }
   }
+
+  void getOrCreateCodeModeDispatcher()?.warmup();
 
   return {
     host,
@@ -4676,6 +4751,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await egressProxy.stop();
       abortActiveCodeModeRuns();
       codeModeDispatcher?.close();
+      options.vm?.closeShellDispatcher?.();
       controlCoordinator.dispose();
       cancelAllPendingFolderLinkRequests('Hub server closing', false);
       shellRuns.dispose();

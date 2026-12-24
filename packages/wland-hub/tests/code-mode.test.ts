@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
+import { MAX_TOOL_RESULT_BYTES, type FxToolResult } from '@hi0/managed-agent';
 import { InputArbiter } from '../src/arbiter.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
+import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
+import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
 import { ShellRunRegistry } from '../src/shell-stream.js';
+import { spillJsonPayloadToWorkspace, type ToolResultSpillDescriptor } from '../src/tool-result-spill.js';
 import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
@@ -882,3 +888,784 @@ hi0.result({"c1": c1, "c2": c2, "p1": p1})
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('hi0_execute spills 200 KiB hi0.result() payloads to .hi0/tool-results/<runId>.json byte-for-byte while keeping 2 KiB payloads inline and out of Outputs Library', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cm-spill-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+    codeModeSpawnSpec: localPythonSpawnSpec,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const reg = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ id: 'spill-tester', displayName: 'Spill Tester' }),
+    });
+    assert.equal(reg.ok, true);
+    const regJson = (await reg.json()) as { token?: string };
+    assert.ok(regJson.token);
+
+    const mcpPost = async (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${regJson.token}`,
+        'X-Hi0-User': 'spill-tester',
+        'X-Hi0-Client': 'Spill Tester',
+      };
+      if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+      const res = await fetch(`${hub.url}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      return {
+        status: res.status,
+        sessionId: res.headers.get('mcp-session-id') ?? sessionId ?? '',
+        body: (await res.json()) as { result?: Record<string, unknown>; error?: unknown },
+      };
+    };
+
+    const init = await mcpPost('initialize', {
+      protocolVersion: '2024-11-05',
+      clientInfo: { name: 'Spill Tester' },
+    });
+    assert.equal(init.status, 200);
+
+    // 1. Small (~2 KiB) payload stays completely inline with NO spill file created
+    const smallRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'python',
+          code: `
+payload = {"kind": "small", "rows": [{"i": i, "text": "x" * 16} for i in range(40)]}
+hi0.result(payload)
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const smallText = ((smallRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    assert.ok(Buffer.byteLength(smallText, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const smallJson = JSON.parse(smallText) as {
+      ok: boolean;
+      data?: { result?: { kind: string; rows: Array<{ i: number; text: string }> } };
+    };
+    assert.equal(smallJson.ok, true);
+    assert.equal(smallJson.data?.result?.kind, 'small');
+    assert.equal(smallJson.data?.result?.rows.length, 40);
+    assert.equal(existsSync(join(wsDir, '.hi0', 'tool-results')), false);
+
+    // 2. Oversized (~200 KiB) Python hi0.result() spills unmodified JSON and returns valid JSON <= 48 KiB
+    const largePyRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'python',
+          code: `
+payload = {"kind": "large_py", "rows": [{"i": i, "text": "a" * 200} for i in range(950)]}
+hi0.result(payload)
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const largePyText = ((largePyRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    const largePyResponseBytes = Buffer.byteLength(largePyText, 'utf8');
+    assert.ok(
+      largePyResponseBytes <= MAX_TOOL_RESULT_BYTES,
+      `Expected <= ${MAX_TOOL_RESULT_BYTES} bytes, got ${largePyResponseBytes}`,
+    );
+    const largePyJson = JSON.parse(largePyText) as {
+      ok: boolean;
+      data?: { result?: ToolResultSpillDescriptor };
+    };
+    assert.equal(largePyJson.ok, true);
+    const desc = largePyJson.data?.result;
+    assert.ok(desc && desc.truncated === true);
+    assert.match(desc.spilledTo, /^\/workspace\/\.hi0\/tool-results\/cm_[^/]+\.json$/);
+    assert.ok(desc.totalBytes > 200_000, `Expected >200 KiB totalBytes, got ${desc.totalBytes}`);
+    assert.ok(desc.preview.length > 0 && desc.preview.length <= 2_010);
+    assert.match(desc.hint, /read_file|hi0_execute/);
+    // Before-and-after benchmark assertion: inline response is >10x smaller than raw 200 KiB payload
+    assert.ok(
+      largePyResponseBytes * 10 < desc.totalBytes,
+      `Expected >10x reduction: response=${largePyResponseBytes}, total=${desc.totalBytes}`,
+    );
+
+    const expectedObj = {
+      kind: 'large_py',
+      rows: Array.from({ length: 950 }, (_, i) => ({ i, text: 'a'.repeat(200) })),
+    };
+    const hostSpillPath = join(wsDir, '.hi0', 'tool-results', basename(desc.spilledTo));
+    assert.equal(existsSync(hostSpillPath), true);
+    const spilledRaw = readFileSync(hostSpillPath, 'utf8');
+    assert.equal(Buffer.byteLength(spilledRaw, 'utf8'), desc.totalBytes);
+    assert.deepEqual(JSON.parse(spilledRaw), expectedObj);
+
+    // 3. Oversized (~200 KiB) JS return payload also spills unmodified JSON and stays <= 48 KiB
+    const largeJsRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'javascript',
+          code: `
+const rows = Array.from({ length: 950 }, (_, i) => ({ i, text: 'b'.repeat(200) }));
+return { kind: 'large_js', rows };
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const largeJsText = ((largeJsRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    assert.ok(Buffer.byteLength(largeJsText, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const largeJsJson = JSON.parse(largeJsText) as {
+      ok: boolean;
+      data?: { result?: ToolResultSpillDescriptor };
+    };
+    assert.equal(largeJsJson.ok, true);
+    const jsDesc = largeJsJson.data?.result;
+    assert.ok(jsDesc && jsDesc.truncated === true);
+    assert.match(jsDesc.spilledTo, /^\/workspace\/\.hi0\/tool-results\/cm_[^/]+\.json$/);
+    const jsHostSpillPath = join(wsDir, '.hi0', 'tool-results', basename(jsDesc.spilledTo));
+    assert.deepEqual(JSON.parse(readFileSync(jsHostSpillPath, 'utf8')), {
+      kind: 'large_js',
+      rows: Array.from({ length: 950 }, (_, i) => ({ i, text: 'b'.repeat(200) })),
+    });
+
+    // 4. Attempting to deliver a spill file is rejected and spill files never appear in Hi0 Outputs Library
+    const deliverSpillRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'python',
+          code: `
+err = None
+try:
+    hi0.deliver(${JSON.stringify(desc.spilledTo)}, "Internal Spill")
+except hi0.Hi0RpcError as exc:
+    err = str(exc)
+hi0.result({"err": err})
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const deliverSpillText = ((deliverSpillRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    const deliverSpillJson = JSON.parse(deliverSpillText) as { ok: boolean; data?: { result?: { err?: string } } };
+    assert.equal(deliverSpillJson.ok, true);
+    assert.ok(deliverSpillJson.data?.result?.err, 'Expected hi0.deliver to reject .hi0/tool-results spill file');
+
+    const activityRes = await fetch(`${hub.url}/api/activity`, { headers: authHeaders });
+    const activityJson = (await activityRes.json()) as {
+      ok: boolean;
+      recentOutputs: Array<{ path: string }>;
+    };
+    assert.equal(activityJson.ok, true);
+    assert.equal(
+      activityJson.recentOutputs.some((o) => o.path.includes('.hi0/tool-results')),
+      false,
+    );
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_search omits duplicate raw windows, built-in sdkReference, and unrequested recipes while preserving external query contract', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-search-slim-'));
+  const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+  const osUsers = new OsUserManager();
+  const shellRuns = new ShellRunRegistry();
+  const declaredOutputs = new DeclaredOutputsStore({ getSpaceDir: () => tmp });
+
+  const mockWindows = Array.from({ length: 12 }, (_, idx) => ({
+    windowId: `win-${idx + 1}`,
+    appId: idx % 2 === 0 ? 'chromium' : 'foot',
+    title: `Window ${idx + 1} - Detailed Application Workspace View`,
+    focused: idx === 0,
+    x: idx * 40,
+    y: idx * 20,
+    width: 1280,
+    height: 800,
+  }));
+
+  const fakeRuntime = {
+    executeTool: async (tool: string) => {
+      if (tool === 'app_list') {
+        return {
+          ok: true,
+          epoch: 1,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {
+            apps: [
+              { id: 'chromium', title: 'Chromium', running: true },
+              { id: 'foot', title: 'Terminal', running: true },
+            ],
+            windows: mockWindows,
+          },
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      }
+      return {
+        ok: true,
+        epoch: 1,
+        controlState: 'AGENT_CONTROL' as const,
+        data: {},
+        disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+      };
+    },
+  } as unknown as ReturnType<typeof createMcpRuntime>;
+
+  const { runMcpTool } = createMcpActionRunner({
+    workspaceDir: tmp,
+    autoYieldOnAgentTask: false,
+    arbiter,
+    osUsers,
+    shellRuns,
+    declaredOutputs,
+    outputOwners: new Map(),
+    activityLog: [],
+    activeCodeModeAborts: new Set(),
+    getMcpRuntime: () => fakeRuntime,
+    getShadow: () => undefined,
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+    getEffectiveSpaceRoots: () => [],
+    getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    getOrCreateCodeModeDispatcher: () => null,
+    recordMcpClient: () => 'test-client',
+    listOutputsWithOwners: async () => [],
+    findLinkedFolderForHostPath: () => ({ approved: false }),
+    requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+    isFolderApprovalTakeoverActive: () => false,
+    setFolderApprovalTakeoverActive: () => {},
+    hasPendingFolderLinkRequests: () => false,
+    cancelAllPendingFolderLinkRequests: () => {},
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    clearExternalAgentIdleTimer: () => {},
+    incrementActiveExternalAgentTools: () => {},
+    decrementActiveExternalAgentTools: () => 0,
+    scheduleExternalAgentIdleYield: () => {},
+    nextSeq: () => 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+  });
+
+  try {
+    // 1. Built-in Managed Agent hi0_search({}) omits raw windows, sdkReference, and recipes
+    const builtinEmpty = await runMcpTool('hi0_search', {}, { client: 'hi0-builtin', userId: 'admin', trustedInternalAdmin: true });
+    assert.equal(builtinEmpty.ok, true);
+    const builtinData = builtinEmpty.data as Record<string, unknown>;
+    assert.equal(builtinData.windows, undefined);
+    assert.equal(builtinData.sdkReference, undefined);
+    assert.equal(builtinData.recipes, undefined);
+    assert.equal(typeof builtinData.windowsText, 'string');
+    assert.match(String(builtinData.windowsText), /Window 1/);
+
+    // 2. Baseline-equivalent full payload (windows + sdkReference + recipes) is much larger than built-in hi0_search({})
+    const baselineFull = await runMcpTool(
+      'hi0_search',
+      { query: 'spreadsheet calc', includeSdk: true, includeWindows: true },
+      { client: 'external-mcp', userId: 'admin', trustedInternalAdmin: true },
+    );
+    const builtinBytes = Buffer.byteLength(JSON.stringify(builtinEmpty), 'utf8');
+    const baselineBytes = Buffer.byteLength(JSON.stringify(baselineFull), 'utf8');
+    assert.ok(
+      builtinBytes < baselineBytes * 0.5,
+      `Expected built-in hi0_search({}) (${builtinBytes} B) to be <50% of full payload (${baselineBytes} B)`,
+    );
+
+    // 3. External MCP hi0_search({ query: 'spreadsheet calc' }) preserves matching recipes and sdkReference, omits duplicate raw windows
+    const externalQuery = await runMcpTool(
+      'hi0_search',
+      { query: 'spreadsheet calc' },
+      { client: 'external-mcp', userId: 'admin', trustedInternalAdmin: true },
+    );
+    const externalQueryData = externalQuery.data as {
+      windows?: unknown;
+      windowsText?: string;
+      recipes?: Array<{ id: string }>;
+      sdkReference?: string;
+    };
+    assert.equal(externalQueryData.windows, undefined);
+    assert.equal(typeof externalQueryData.windowsText, 'string');
+    assert.equal(externalQueryData.recipes?.[0]?.id, 'spreadsheet_calc');
+    assert.match(externalQueryData.sdkReference ?? '', /hi0\.deliver/);
+
+    // 4. Explicit includeWindows: true restores raw windows array, while empty query still omits recipes
+    const externalWindows = await runMcpTool(
+      'hi0_search',
+      { includeWindows: true },
+      { client: 'external-mcp', userId: 'admin', trustedInternalAdmin: true },
+    );
+    const externalWindowsData = externalWindows.data as {
+      windows?: unknown[];
+      recipes?: unknown;
+      sdkReference?: string;
+    };
+    assert.equal(Array.isArray(externalWindowsData.windows), true);
+    assert.equal(externalWindowsData.windows?.length, 12);
+    assert.equal(externalWindowsData.recipes, undefined);
+    assert.match(externalWindowsData.sdkReference ?? '', /hi0\.deliver/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher multiplexes concurrent Python ThreadPoolExecutor RPCs with out-of-order replies', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-py-mux-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  const delaysByWindow: Record<string, number> = {
+    w0: 210,
+    w1: 150,
+    w2: 190,
+    w3: 160,
+  };
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const replyOrder: string[] = [];
+  try {
+    const res = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def call_one(idx):
+    return hi0.app.window("inspect", window_id=f"w{idx}")
+
+t0 = time.monotonic()
+with ThreadPoolExecutor(max_workers=4) as pool:
+    results = list(pool.map(call_one, range(4)))
+elapsed_ms = (time.monotonic() - t0) * 1000.0
+hi0.result({"results": results, "elapsedMs": elapsed_ms})
+`,
+      onRpcCall: async (req) => {
+        const windowId = String(req.params.windowId ?? '');
+        const delayMs = delaysByWindow[windowId] ?? 150;
+        inFlight += 1;
+        if (inFlight > maxConcurrent) {
+          maxConcurrent = inFlight;
+        }
+        try {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          replyOrder.push(windowId);
+          return { id: req.id, ok: true, data: { windowId, delayMs } };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    assert.equal(res.ok, true, `Expected ok, got stderr: ${res.stderrTail}`);
+    const out = res.result as {
+      results: Array<{ windowId: string; delayMs: number }>;
+      elapsedMs: number;
+    };
+    assert.equal(maxConcurrent, 4, `Expected 4 concurrent RPCs, saw ${maxConcurrent}`);
+    assert.deepEqual(out.results, [
+      { windowId: 'w0', delayMs: 210 },
+      { windowId: 'w1', delayMs: 150 },
+      { windowId: 'w2', delayMs: 190 },
+      { windowId: 'w3', delayMs: 160 },
+    ]);
+    assert.notDeepEqual(
+      replyOrder,
+      ['w0', 'w1', 'w2', 'w3'],
+      `Expected out-of-order replies, got ${JSON.stringify(replyOrder)}`,
+    );
+    assert.ok(
+      out.elapsedMs < 450,
+      `Expected 4 concurrent >=150ms RPCs to overlap (~210ms), took ${out.elapsedMs.toFixed(1)}ms`,
+    );
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON spill descriptor, preserves images/isError, and prunes old spill files', () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-fx-spill-'));
+  try {
+    const bigRows = Array.from({ length: 600 }, (_, i) => ({ idx: i, body: 'z'.repeat(220) }));
+
+    // 1. Oversized plain text ToolResponse spills to workspace and stays <= 48 KiB valid JSON
+    const plainRes = convertMcpToolResponseToFxResult(
+      'hi0_execute',
+      {
+        ok: true,
+        epoch: 3,
+        controlState: 'AGENT_CONTROL',
+        data: { result: { rows: bigRows } },
+        disposition: { delivery: 'confirmed', retry: 'safe' },
+      },
+      { workspaceDir: wsDir, spillId: 'fx_plain_1' },
+    );
+    assert.equal(typeof plainRes, 'string');
+    const plainText = plainRes as string;
+    assert.ok(Buffer.byteLength(plainText, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const plainParsed = JSON.parse(plainText) as { ok: boolean; data: ToolResultSpillDescriptor };
+    assert.equal(plainParsed.ok, true);
+    assert.equal(plainParsed.data.truncated, true);
+    assert.equal(plainParsed.data.spilledTo, '/workspace/.hi0/tool-results/fx_plain_1.json');
+    const recovered = JSON.parse(
+      readFileSync(join(wsDir, '.hi0', 'tool-results', 'fx_plain_1.json'), 'utf8'),
+    ) as { data: { result: { rows: Array<{ idx: number }> } } };
+    assert.equal(recovered.data.result.rows.length, 600);
+
+    // 2. Oversized multimodal image ToolResponse preserves image block while capping text <= 48 KiB
+    const tinyPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK3cAAAAASUVORK5CYII=';
+    const imgRes = convertMcpToolResponseToFxResult(
+      'hi0_execute',
+      {
+        ok: true,
+        epoch: 4,
+        controlState: 'AGENT_CONTROL',
+        data: {
+          result: { rows: bigRows },
+          screenshotBase64: tinyPngBase64,
+          screenshotMimeType: 'image/png',
+        },
+        disposition: { delivery: 'confirmed', retry: 'safe' },
+      },
+      { workspaceDir: wsDir, spillId: 'fx_img_1' },
+    ) as FxToolResult;
+    assert.equal(imgRes.type, 'libfx.tool-result');
+    assert.equal(imgRes.images.length, 1);
+    assert.equal((imgRes.images[0] as { data?: string }).data, tinyPngBase64);
+    assert.ok(Buffer.byteLength(imgRes.text, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const imgParsed = JSON.parse(imgRes.text) as { ok: boolean; data: ToolResultSpillDescriptor };
+    assert.equal(imgParsed.data.truncated, true);
+
+    // 3. Rotation/pruning caps spill file count per space
+    for (let i = 0; i < 6; i += 1) {
+      spillJsonPayloadToWorkspace(JSON.stringify({ run: i, pad: 'k'.repeat(1024) }), {
+        workspaceDir: wsDir,
+        runId: `rot_${i}`,
+        maxFiles: 3,
+      });
+    }
+    const remaining = readdirSync(join(wsDir, '.hi0', 'tool-results')).filter((f) => f.endsWith('.json'));
+    assert.ok(remaining.length <= 3, `Expected <= 3 spill files after rotation, got ${remaining.length}`);
+    assert.ok(remaining.includes('rot_5.json'));
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher Python SDK enforces PAYLOAD_TOO_LARGE, propagates Hi0RpcError, and hits RATE_LIMITED above 8 concurrent RPCs', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-py-errs-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  let sawBigCall = false;
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  try {
+    const res = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+from concurrent.futures import ThreadPoolExecutor
+
+# 1. PAYLOAD_TOO_LARGE pre-check
+payload_err = None
+try:
+    hi0.app.window("big", blob="x" * (4 * 1024 * 1024))
+except hi0.Hi0RpcError as exc:
+    payload_err = {"code": exc.code, "message": str(exc)}
+
+# 2. Hi0RpcError propagation with code and data
+rpc_err = None
+try:
+    hi0.app.window("fail_test")
+except hi0.Hi0RpcError as exc:
+    rpc_err = {"code": exc.code, "message": str(exc), "data": exc.data}
+
+# 3. RATE_LIMITED above MAX_CONCURRENT_RPCS = 8
+def hold_call(idx):
+    try:
+        data = hi0.app.window("hold", window_id=f"r{idx}")
+        return {"ok": True, "data": data}
+    except hi0.Hi0RpcError as exc:
+        return {"ok": False, "code": exc.code, "message": str(exc)}
+
+with ThreadPoolExecutor(max_workers=10) as pool:
+    hold_results = list(pool.map(hold_call, range(10)))
+
+hi0.result({
+    "payloadErr": payload_err,
+    "rpcErr": rpc_err,
+    "holdResults": hold_results,
+})
+`,
+      onRpcCall: async (req) => {
+        if (req.params.action === 'big') {
+          sawBigCall = true;
+          return { id: req.id, ok: true, data: {} };
+        }
+        if (req.params.action === 'fail_test') {
+          return {
+            id: req.id,
+            ok: false,
+            error: { code: 'CUSTOM_ERR', message: 'boom detail' },
+            data: { hint: 'retry' },
+          };
+        }
+        inFlight += 1;
+        if (inFlight > maxConcurrent) {
+          maxConcurrent = inFlight;
+        }
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          return { id: req.id, ok: true, data: { windowId: req.params.windowId } };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    assert.equal(res.ok, true, `Expected ok, got stderr: ${res.stderrTail}`);
+    const out = res.result as {
+      payloadErr: { code: string; message: string };
+      rpcErr: { code: string; message: string; data: Record<string, unknown> };
+      holdResults: Array<{ ok: boolean; code?: string; message?: string; data?: Record<string, unknown> }>;
+    };
+    assert.equal(sawBigCall, false, 'Oversized payload should be rejected client-side before sending');
+    assert.equal(out.payloadErr.code, 'PAYLOAD_TOO_LARGE');
+    assert.match(out.payloadErr.message, /3\.8 MiB/);
+    assert.deepEqual(out.rpcErr, {
+      code: 'CUSTOM_ERR',
+      message: 'boom detail',
+      data: { hint: 'retry' },
+    });
+    const succeeded = out.holdResults.filter((r) => r.ok);
+    const rateLimited = out.holdResults.filter((r) => !r.ok && r.code === 'RATE_LIMITED');
+    assert.equal(maxConcurrent, 8, `Expected maxConcurrent === 8, got ${maxConcurrent}`);
+    assert.equal(succeeded.length, 8, `Expected 8 succeeded calls, got ${succeeded.length}`);
+    assert.equal(rateLimited.length, 2, `Expected 2 RATE_LIMITED calls, got ${rateLimited.length}`);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('HI0_PYTHON_SDK_SOURCE fails in-flight callers with ConnectionError on mid-flight socket drop and reconnects cleanly', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-py-drop-'));
+  writeFileSync(join(tmp, 'hi0.py'), HI0_PYTHON_SDK_SOURCE, 'utf8');
+
+  let connCount = 0;
+  let firstConnFrames = 0;
+  const server = createServer((sock) => {
+    connCount += 1;
+    const connId = connCount;
+    let buf = '';
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl = buf.indexOf('\n');
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const req = JSON.parse(line) as { id: string; method: string };
+          if (connId === 1) {
+            firstConnFrames += 1;
+            if (firstConnFrames === 2) {
+              // Drop connection mid-flight with 2 requests pending
+              sock.destroy();
+              return;
+            }
+          } else {
+            sock.write(`${JSON.stringify({ id: req.id, ok: true, data: { reconnected: true, connId } })}\n`);
+          }
+        }
+        nl = buf.indexOf('\n');
+      }
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const script = `
+import json
+from concurrent.futures import ThreadPoolExecutor
+import hi0
+
+def call_drop(_):
+    try:
+        hi0.app.list()
+        return "ok"
+    except ConnectionError as exc:
+        return f"ConnectionError:{exc}"
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    drop_results = list(pool.map(call_drop, range(2)))
+
+after = hi0.app.list()
+print(json.dumps({"dropResults": drop_results, "after": after}))
+`;
+
+    const runResult = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('python3', ['-u', '-c', script], {
+        env: {
+          ...process.env,
+          PYTHONPATH: tmp,
+          HI0_RPC_SOCK: `tcp://127.0.0.1:${port}`,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`Python script timed out (stdout=${stdout}, stderr=${stderr})`));
+      }, 10_000);
+      child.stdout.on('data', (d) => {
+        stdout += d.toString('utf8');
+      });
+      child.stderr.on('data', (d) => {
+        stderr += d.toString('utf8');
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+
+    assert.equal(runResult.code, 0, `Expected clean exit 0, got ${runResult.code}: ${runResult.stderr}`);
+    const parsed = JSON.parse(runResult.stdout.trim()) as {
+      dropResults: string[];
+      after: { reconnected: boolean; connId: number };
+    };
+    assert.equal(firstConnFrames, 2, 'Should not retry already-sent requests after mid-flight disconnect');
+    assert.equal(parsed.dropResults.length, 2);
+    for (const item of parsed.dropResults) {
+      assert.match(item, /^ConnectionError:/, `Expected ConnectionError, got ${item}`);
+    }
+    assert.deepEqual(parsed.after, { reconnected: true, connId: 2 });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher warmup() swallows startup errors and os.killpg aborts entire process group for Python zygote and Node standby', async () => {
+  // 1. warmup() never throws when spawn fails
+  const brokenDispatcher = new CodeModeDispatcher(() => ({
+    command: 'nonexistent-hi0-binary-xyz',
+    args: [],
+  }));
+  try {
+    await assert.doesNotReject(async () => {
+      await brokenDispatcher.warmup();
+    });
+    assert.equal(brokenDispatcher.stats().alive, false);
+  } finally {
+    brokenDispatcher.close();
+  }
+
+  // 2. os.killpg abort cleans up both Python zygote child + grandchild and Node standby process, leaving dispatcher healthy
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-killpg-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+
+    // Abort a Python zygote run that spawns a sleeping grandchild process in the same process group
+    const pidFile = join(tmp, 'grandchild.pid');
+    const pyAc = new AbortController();
+    setTimeout(() => pyAc.abort(), 250);
+    const pyAbortRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: pyAc.signal,
+      code: `
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open(${JSON.stringify(pidFile)}, "w", encoding="utf-8") as f:
+    f.write(str(p.pid))
+time.sleep(30)
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(pyAbortRes.ok, false);
+    assert.equal(pyAbortRes.aborted, true);
+    assert.equal(pyAbortRes.error?.code, 'HUMAN_IN_CONTROL');
+
+    // Verify grandchild process in the same process group was also killed by os.killpg
+    const { existsSync: hasPidFile, readFileSync } = await import('node:fs');
+    if (hasPidFile(pidFile)) {
+      const grandPid = Number(readFileSync(pidFile, 'utf8').trim());
+      if (Number.isInteger(grandPid) && grandPid > 0) {
+        let alive = true;
+        for (let i = 0; i < 10; i += 1) {
+          try {
+            process.kill(grandPid, 0);
+            await new Promise((r) => setTimeout(r, 30));
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        assert.equal(alive, false, `Expected grandchild PID ${grandPid} to be killed by os.killpg`);
+      }
+    }
+
+    // Abort a Node standby run mid-flight
+    await new Promise((r) => setTimeout(r, 150));
+    const jsAc = new AbortController();
+    setTimeout(() => jsAc.abort(), 250);
+    const jsAbortRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: jsAc.signal,
+      code: `await new Promise((r) => setTimeout(r, 30000));`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(jsAbortRes.ok, false);
+    assert.equal(jsAbortRes.aborted, true);
+    assert.equal(jsAbortRes.error?.code, 'HUMAN_IN_CONTROL');
+
+    // Dispatcher and zygote remain alive and healthy after both aborts (spawns === 1)
+    const afterRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `hi0.result({"ok": True})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(afterRes.ok, true, afterRes.stderrTail);
+    assert.deepEqual(afterRes.result, { ok: true });
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
