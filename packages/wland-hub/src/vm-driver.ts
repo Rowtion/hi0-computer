@@ -425,6 +425,12 @@ export interface GuestExecSpec {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface GuestPythonSpawnOptions {
+  cwd?: string;
+  user?: 'root' | 'guiuser';
+  interactive?: boolean;
+}
+
 export interface VmStatus {
   runtime: VmRuntimeKind;
   vmName: string;
@@ -776,7 +782,7 @@ export abstract class BaseHttpGuestVmDriver {
   protected abstract buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec;
   abstract buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ): GuestExecSpec;
 
   setEgressProxyEndpoint(endpoint: ContainerEgressProxyEndpoint | null): void {
@@ -2140,14 +2146,13 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
 
   buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ): GuestExecSpec {
     const args = ['exec'];
     if (options?.interactive !== false) {
       args.push('-i');
     }
-    const requestedUser = options?.user ?? 'root';
-    const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
+    const targetUser = options?.user ?? 'root';
     const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
     args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.vmName);
     if (targetUser === 'root') {
