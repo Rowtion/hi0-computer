@@ -442,6 +442,8 @@ export interface HubServerOptions {
   requireMcpBearerToken?: boolean;
   /** Optional override for Code Mode runner spawn spec (used in isolated tests without a guest VM). */
   codeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  /** Optional pacing interval (ms) for progressive multi-chunk `renderLiveOutput` streaming (defaults to `0` for instant delivery). */
+  outputStreamIntervalMs?: number;
   /** Optional dependency overrides for clean uninstall inspection/execution (used in isolated tests). */
   uninstallerDeps?: Partial<UninstallerDeps>;
   /** Optional per-call wait chunk in ms before folder approval returns still_waiting (default 45_000). */
@@ -4576,6 +4578,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hubSharedCapabilities.runWebSearch(query, sid, maxResults),
     listRecentOutputs: () =>
       listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir, 8),
+    ...(options.outputStreamIntervalMs !== undefined
+      ? { outputStreamIntervalMs: options.outputStreamIntervalMs }
+      : {}),
     saveLiveOutput: saveCanvasOutput,
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;

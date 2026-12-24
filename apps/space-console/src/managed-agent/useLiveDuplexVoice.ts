@@ -324,6 +324,7 @@ export function buildManagedLiveWebSocketUrl(
     model?: string | null;
     binary?: boolean;
     transport?: LiveVoiceTransportMode;
+    transcriptDelta?: boolean;
   },
 ): string {
   let wsOrigin = 'ws://127.0.0.1:17700';
@@ -350,9 +351,51 @@ export function buildManagedLiveWebSocketUrl(
   if (options?.transport === 'webrtc') {
     params.set('transport', 'webrtc');
   }
+  if (options?.transcriptDelta) {
+    params.set('transcriptDelta', '1');
+  }
   const qs = params.toString();
   const raw = `${wsOrigin}/api/managed/live${qs ? `?${qs}` : ''}`;
   return appendViewerTokenToUrl(raw);
+}
+
+export interface AssistantTranscriptAccumulatorState {
+  queryId: string;
+  rawText: string;
+  turnFinal: boolean;
+}
+
+export function accumulateAssistantTranscriptOutput(
+  prev: AssistantTranscriptAccumulatorState,
+  msg: { queryId?: unknown; text?: unknown; delta?: unknown; final?: unknown },
+): {
+  nextState: AssistantTranscriptAccumulatorState;
+  turnAssistantText: string;
+  captionText: string;
+  isFinal: boolean;
+} {
+  const qid =
+    typeof msg.queryId === 'string' && msg.queryId.trim() ? msg.queryId.trim() : 'default';
+  const fullServerText = typeof msg.text === 'string' ? msg.text.trim() : '';
+  const deltaText = typeof msg.delta === 'string' ? msg.delta : '';
+  const isFinal = Boolean(msg.final);
+  const startFresh = prev.turnFinal || (prev.queryId !== '' && prev.queryId !== qid);
+  const nextRaw = fullServerText
+    ? fullServerText
+    : startFresh
+      ? deltaText
+      : `${prev.rawText}${deltaText}`;
+
+  return {
+    nextState: {
+      queryId: qid,
+      rawText: nextRaw,
+      turnFinal: isFinal,
+    },
+    turnAssistantText: normalizeLiveSpeechTranscript(nextRaw),
+    captionText: formatRollingLiveCaption(nextRaw, 900),
+    isFinal,
+  };
 }
 
 /**
@@ -589,6 +632,11 @@ export function useLiveDuplexVoice(
   const startEpochRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const assistantTurnFinalRef = useRef<boolean>(false);
+  const assistantTranscriptStateRef = useRef<AssistantTranscriptAccumulatorState>({
+    queryId: '',
+    rawText: '',
+    turnFinal: false,
+  });
   const serverConfirmedVoiceRef = useRef<Hi0ClientVoiceId>(getPreferredLiveVoice());
 
   const isOutputCurrentlyActive = useCallback((): boolean => {
@@ -1153,6 +1201,7 @@ export function useLiveDuplexVoice(
       setLiveSources([]);
       setActiveTransport(null);
       assistantTurnFinalRef.current = false;
+      assistantTranscriptStateRef.current = { queryId: '', rawText: '', turnFinal: false };
       setStatus('connecting');
 
       if (
@@ -1183,6 +1232,7 @@ export function useLiveDuplexVoice(
         model: targetModel,
         binary: true,
         transport: useWebRtcPrimary ? 'webrtc' : 'websocket',
+        transcriptDelta: true,
       });
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
@@ -1638,6 +1688,10 @@ export function useLiveDuplexVoice(
               lastBargeInAppliedAtRef.current = now;
               audioDiagRef.current.bargeInCount += 1;
               assistantTurnFinalRef.current = true;
+              assistantTranscriptStateRef.current = {
+                ...assistantTranscriptStateRef.current,
+                turnFinal: true,
+              };
               finalizeAssistantCaption();
               setStatus('listening');
               sendClientAudioDiag('barge_in', 'reason=server_event');
@@ -1652,6 +1706,11 @@ export function useLiveDuplexVoice(
               const clearCompletedPrevAssistant = assistantTurnFinalRef.current;
               if (clearCompletedPrevAssistant) {
                 assistantTurnFinalRef.current = false;
+                assistantTranscriptStateRef.current = {
+                  queryId: '',
+                  rawText: '',
+                  turnFinal: false,
+                };
               }
               const now = Date.now();
               setTurnTranscript((prev) => ({
@@ -1667,34 +1726,28 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'transcript.output': {
-            const fullServerText = typeof msg.text === 'string' ? msg.text.trim() : '';
-            const rawText = fullServerText
-              ? fullServerText
-              : typeof msg.delta === 'string'
-                ? msg.delta
-                : '';
-            const isFinal = Boolean(msg.final);
-            const startFreshAssistantTurn = assistantTurnFinalRef.current;
-            if (rawText) {
-              const cleanFull = normalizeLiveSpeechTranscript(rawText);
-              if (cleanFull) {
-                const now = Date.now();
-                setTurnTranscript((prev) => ({
-                  userText: prev?.userText ?? '',
-                  assistantText:
-                    fullServerText || startFreshAssistantTurn
-                      ? cleanFull
-                      : `${prev?.assistantText ?? ''}${cleanFull}`,
-                  updatedAt: now,
-                }));
-              }
-            }
+            const { nextState, turnAssistantText, captionText, isFinal } =
+              accumulateAssistantTranscriptOutput(
+                {
+                  ...assistantTranscriptStateRef.current,
+                  turnFinal: assistantTurnFinalRef.current,
+                },
+                msg,
+              );
+            assistantTranscriptStateRef.current = nextState;
             assistantTurnFinalRef.current = isFinal;
+            if (turnAssistantText) {
+              const now = Date.now();
+              setTurnTranscript((prev) => ({
+                userText: prev?.userText ?? '',
+                assistantText: turnAssistantText,
+                updatedAt: now,
+              }));
+            }
             // Keep full multi-sentence turn intact (900 display units ≈ ~500 CJK chars) so
             // LiveSubtitleOverlay rolls smoothly line-by-line instead of abruptly erasing earlier words.
-            const text = formatRollingLiveCaption(rawText, 900);
-            if (text) {
-              updateAssistantCaption('assistant', text, isFinal);
+            if (captionText) {
+              updateAssistantCaption('assistant', captionText, isFinal);
             } else if (isFinal) {
               finalizeAssistantCaption();
             }
@@ -2092,6 +2145,10 @@ export function useLiveDuplexVoice(
               lastBargeInAppliedAtRef.current = now;
               audioDiagRef.current.bargeInCount += 1;
               assistantTurnFinalRef.current = true;
+              assistantTranscriptStateRef.current = {
+                ...assistantTranscriptStateRef.current,
+                turnFinal: true,
+              };
               finalizeAssistantCaption();
               setStatus('listening');
               sendClientAudioDiag('barge_in', `reason=dc_${reason}`);

@@ -523,3 +523,304 @@ test('ui_screenshot with CDP sensitive fields and viewport region fuses redactio
     shutdownPngWorker();
   }
 });
+
+test('ui_screenshot default JPEG probes sensitive fields first and issues a single PNG capture on sensitive pages', async () => {
+  const whitePng = makeSolidRgbaPng(80, 60, 255, 255, 255, 255);
+  const callOrder: string[] = [];
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          callOrder.push('Runtime.evaluate');
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 80,
+                  height: 60,
+                  dpr: 1,
+                  sensitiveRects: [{ x: 10, y: 10, width: 30, height: 14 }],
+                },
+              },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          callOrder.push('Page.captureScreenshot');
+          captureCalls.push({ ...(params ?? {}) });
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: whitePng.toString('base64') },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+    assert.equal(shotRes.ok, true);
+    assert.deepEqual(callOrder, ['Runtime.evaluate', 'Page.captureScreenshot']);
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]!.format, 'png');
+    assert.equal(captureCalls[0]!.quality, undefined);
+
+    const shotData = shotRes.data as {
+      mimeType: string;
+      dataBase64: string;
+      redactedRegions?: number;
+    };
+    assert.equal(shotData.mimeType, 'image/png');
+    assert.equal(shotData.redactedRegions, 1);
+    const maskedPng = Buffer.from(shotData.dataBase64, 'base64');
+    assert.ok(maskedPng.subarray(0, 8).equals(PNG_SIG));
+    // Inside sensitive rect -> shield fill (#111827)
+    assert.deepEqual(decodeRgbaPngPixel(maskedPng, 80, 12, 12), [17, 24, 39, 255]);
+  } finally {
+    runtime.close();
+    shutdownPngWorker();
+  }
+});
+
+test('ui_screenshot default JPEG probes sensitive fields first and issues a single JPEG capture on non-sensitive pages', async () => {
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const callOrder: string[] = [];
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          callOrder.push('Runtime.evaluate');
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 1280,
+                  height: 800,
+                  dpr: 1,
+                  sensitiveRects: [],
+                },
+              },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          callOrder.push('Page.captureScreenshot');
+          captureCalls.push({ ...(params ?? {}) });
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: fakeJpeg.toString('base64') },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp', quality: 75 });
+    assert.equal(shotRes.ok, true);
+    assert.deepEqual(callOrder, ['Runtime.evaluate', 'Page.captureScreenshot']);
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]!.format, 'jpeg');
+    assert.equal(captureCalls[0]!.quality, 75);
+
+    const shotData = shotRes.data as {
+      mimeType: string;
+      dataBase64: string;
+      redactedRegions?: number;
+    };
+    assert.equal(shotData.mimeType, 'image/jpeg');
+    assert.equal(shotData.redactedRegions, undefined);
+    const jpegBuf = Buffer.from(shotData.dataBase64, 'base64');
+    assert.equal(jpegBuf[0], 0xff);
+    assert.equal(jpegBuf[1], 0xd8);
+    assert.equal(jpegBuf[jpegBuf.length - 2], 0xff);
+    assert.equal(jpegBuf[jpegBuf.length - 1], 0xd9);
+  } finally {
+    runtime.close();
+  }
+});
+
+test('ui_screenshot explicit PNG retains parallel probe and single PNG capture', async () => {
+  const whitePng = makeSolidRgbaPng(80, 60, 255, 255, 255, 255);
+  let probeStartedWhileCapturePending = false;
+  let releaseCapture: () => void = () => {};
+  const captureGate = new Promise<void>((resolve) => {
+    releaseCapture = resolve;
+  });
+  let captureInFlight = false;
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Page.captureScreenshot') {
+          captureCalls.push({ ...(params ?? {}) });
+          captureInFlight = true;
+          await captureGate;
+          captureInFlight = false;
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: whitePng.toString('base64') },
+          };
+        }
+        if (method === 'Runtime.evaluate') {
+          if (captureInFlight) {
+            probeStartedWhileCapturePending = true;
+          }
+          releaseCapture?.();
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 80,
+                  height: 60,
+                  dpr: 1,
+                  sensitiveRects: [{ x: 10, y: 10, width: 30, height: 14 }],
+                },
+              },
+            },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp', format: 'png' });
+    assert.equal(shotRes.ok, true);
+    assert.equal(probeStartedWhileCapturePending, true);
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]!.format, 'png');
+    const shotData = shotRes.data as { mimeType: string; redactedRegions?: number };
+    assert.equal(shotData.mimeType, 'image/png');
+    assert.equal(shotData.redactedRegions, 1);
+  } finally {
+    releaseCapture?.();
+    runtime.close();
+    shutdownPngWorker();
+  }
+});
+
+test('ui_screenshot default JPEG fails closed when sensitive-field probe fails or PNG capture fails on a sensitive page', async () => {
+  // Case 1: Runtime.evaluate returns CDP error -> must fail closed and never call Page.captureScreenshot
+  {
+    let captureCount = 0;
+    const runtime = createMcpRuntime({
+      arbiter: new InputArbiter(),
+      vm: {
+        cdpCommand: async (method: string) => {
+          if (method === 'Runtime.evaluate') {
+            return { ok: false, targetId: 't1', error: 'Execution context destroyed' };
+          }
+          if (method === 'Page.captureScreenshot') {
+            captureCount += 1;
+            return { ok: true, targetId: 't1', result: { data: Buffer.from('unverified').toString('base64') } };
+          }
+          return { ok: true, targetId: 't1', result: {} };
+        },
+      } as never,
+    });
+    try {
+      const res = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'SEMANTIC_UNAVAILABLE');
+      assert.equal(captureCount, 0);
+    } finally {
+      runtime.close();
+    }
+  }
+
+  // Case 2: Runtime.evaluate throws page exception -> must fail closed and never call Page.captureScreenshot
+  {
+    let captureCount = 0;
+    const runtime = createMcpRuntime({
+      arbiter: new InputArbiter(),
+      vm: {
+        cdpCommand: async (method: string) => {
+          if (method === 'Runtime.evaluate') {
+            return {
+              ok: true,
+              targetId: 't1',
+              result: { exceptionDetails: { text: 'ReferenceError: boom' } },
+            };
+          }
+          if (method === 'Page.captureScreenshot') {
+            captureCount += 1;
+            return { ok: true, targetId: 't1', result: { data: Buffer.from('unverified').toString('base64') } };
+          }
+          return { ok: true, targetId: 't1', result: {} };
+        },
+      } as never,
+    });
+    try {
+      const res = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'SEMANTIC_UNAVAILABLE');
+      assert.equal(captureCount, 0);
+    } finally {
+      runtime.close();
+    }
+  }
+
+  // Case 3: Sensitive fields detected, PNG Page.captureScreenshot fails -> must fail closed (no JPEG fallback)
+  {
+    const captureCalls: Array<Record<string, unknown>> = [];
+    const runtime = createMcpRuntime({
+      arbiter: new InputArbiter(),
+      vm: {
+        cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+          if (method === 'Runtime.evaluate') {
+            return {
+              ok: true,
+              targetId: 't1',
+              result: {
+                result: {
+                  value: {
+                    width: 1280,
+                    height: 800,
+                    dpr: 1,
+                    sensitiveRects: [{ x: 100, y: 100, width: 200, height: 32 }],
+                  },
+                },
+              },
+            };
+          }
+          if (method === 'Page.captureScreenshot') {
+            captureCalls.push({ ...(params ?? {}) });
+            return { ok: false, targetId: 't1', error: 'PNG capture timed out' };
+          }
+          return { ok: true, targetId: 't1', result: {} };
+        },
+      } as never,
+    });
+    try {
+      const res = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'SEMANTIC_UNAVAILABLE');
+      assert.equal(captureCalls.length, 1);
+      assert.equal(captureCalls[0]!.format, 'png');
+    } finally {
+      runtime.close();
+    }
+  }
+});
+

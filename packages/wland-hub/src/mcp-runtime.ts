@@ -32,6 +32,7 @@ import {
   type RedactRect,
 } from './redaction.js';
 import {
+  buildCheckSecretAndClearActiveFieldExpr,
   buildDetectDomSecretFieldExpr,
   classifyIrreversibleControlCommitment,
   isProtectedSecretControlNode,
@@ -43,6 +44,7 @@ import {
   CDP_WAIT_CONDITION_EXPRESSION,
   KEY_CODE_MAP,
   OBSERVE_EXPRESSION,
+  OBSERVE_HELPER_KEY,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
   validateWaitSelector,
@@ -1012,13 +1014,23 @@ export function createMcpRuntime(options: {
   async function ensureIsolatedWorld(
     targetId?: string,
     cdpPort?: number,
-  ): Promise<{ contextId: number; targetId?: string | null; worldKey: string } | null> {
+  ): Promise<{
+    contextId: number;
+    targetId?: string | null;
+    worldKey: string;
+    installedHelpers: Set<string>;
+  } | null> {
     const epoch = arbiter.getSnapshot().epoch;
     const portTag = cdpPort === undefined ? 'pipe' : String(cdpPort);
     const initialKey = `${portTag}:${targetId ?? 'default'}`;
     const cached = isolatedWorlds.get(initialKey);
     if (cached && cached.epoch === epoch) {
-      return { contextId: cached.contextId, targetId, worldKey: initialKey };
+      return {
+        contextId: cached.contextId,
+        targetId,
+        worldKey: initialKey,
+        installedHelpers: cached.installedHelpers,
+      };
     }
     if (cached) {
       isolatedWorlds.delete(initialKey);
@@ -1047,11 +1059,12 @@ export function createMcpRuntime(options: {
     }
     const finalTid = iw?.targetId ?? resolvedTid;
     const finalKey = `${portTag}:${finalTid ?? 'default'}`;
-    recordIsolatedWorld(finalKey, { contextId, epoch });
+    const installedHelpers = new Set<string>();
+    recordIsolatedWorld(finalKey, { contextId, epoch, installedHelpers });
     if (finalKey !== initialKey && targetId === undefined) {
-      recordIsolatedWorld(initialKey, { contextId, epoch });
+      recordIsolatedWorld(initialKey, { contextId, epoch, installedHelpers });
     }
-    return { contextId, targetId: finalTid, worldKey: finalKey };
+    return { contextId, targetId: finalTid, worldKey: finalKey, installedHelpers };
   }
 
   async function evalPage<T>(
@@ -1090,6 +1103,88 @@ export function createMcpRuntime(options: {
         throw new Error(res.result.exceptionDetails.text ?? 'Page evaluation exception');
       }
       return { targetId: res.targetId ?? evalTargetId, value: res.result?.result?.value as T };
+    }
+    throw new Error('CDP Runtime.evaluate failed after isolated world retry');
+  }
+
+  const MISSING_HELPER_SENTINEL_KEY = '__hi0MissingHelper';
+  const JS_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+  function isMissingHelperSentinel(value: unknown): boolean {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      (value as Record<string, unknown>)[MISSING_HELPER_SENTINEL_KEY] === true
+    );
+  }
+
+  function formatGlobalHelperAccess(helperKey: string): string {
+    return JS_IDENTIFIER_RE.test(helperKey)
+      ? `globalThis.${helperKey}`
+      : `globalThis[${JSON.stringify(helperKey)}]`;
+  }
+
+  async function evalPageHelper<T>(
+    helperKey: string,
+    helperExpression: string,
+    args: readonly unknown[],
+    targetId?: string,
+    cdpPort?: number,
+  ): Promise<{ targetId?: string | null; value: T }> {
+    const cdp = await requireCdp();
+    const serializedArgs = args
+      .map((arg) => (arg === undefined ? 'undefined' : JSON.stringify(arg)))
+      .join(', ');
+    const helperAccess = formatGlobalHelperAccess(helperKey);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const world = await ensureIsolatedWorld(targetId, cdpPort);
+      const evalTargetId = world?.targetId ?? targetId;
+      const useWarmHelper = Boolean(world && world.installedHelpers.has(helperKey));
+      const expression = !world
+        ? `(${helperExpression})(${serializedArgs})`
+        : useWarmHelper
+          ? `(f=>typeof f==='function'?f(${serializedArgs}):{${MISSING_HELPER_SENTINEL_KEY}:true})(${helperAccess})`
+          : `(${helperAccess}=(${helperExpression}))(${serializedArgs})`;
+
+      const res = await cdp<{ result?: { value?: T }; exceptionDetails?: { text?: string } }>(
+        'Runtime.evaluate',
+        {
+          expression,
+          ...(world ? { contextId: world.contextId } : {}),
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        evalTargetId ?? undefined,
+        cdpPort,
+      );
+      if (!res.ok) {
+        const errMsg = res.error ?? 'CDP Runtime.evaluate failed';
+        if (
+          world &&
+          attempt === 0 &&
+          /cannot find context|execution context was destroyed|context with specified id/i.test(errMsg)
+        ) {
+          invalidateIsolatedWorlds(evalTargetId ?? targetId, cdpPort);
+          continue;
+        }
+        throw new Error(errMsg);
+      }
+      if (res.result?.exceptionDetails) {
+        throw new Error(res.result.exceptionDetails.text ?? 'Page evaluation exception');
+      }
+      const value = res.result?.result?.value as T;
+      if (useWarmHelper && isMissingHelperSentinel(value)) {
+        if (attempt === 0) {
+          invalidateIsolatedWorlds(evalTargetId ?? targetId, cdpPort);
+          continue;
+        }
+        throw new Error('CDP Runtime.evaluate helper missing after isolated world retry');
+      }
+      if (world && !useWarmHelper) {
+        world.installedHelpers.add(helperKey);
+      }
+      return { targetId: res.targetId ?? evalTargetId, value };
     }
     throw new Error('CDP Runtime.evaluate failed after isolated world retry');
   }
@@ -2613,8 +2708,10 @@ export function createMcpRuntime(options: {
               app: reqApp,
               win: matchedWin,
             });
-            evaluated = await evalPage(
-              `(${OBSERVE_EXPRESSION})(${JSON.stringify(snapId)}, ${Math.round(maxNodes)}, ${JSON.stringify(reqQuery ?? '')})`,
+            evaluated = await evalPageHelper(
+              OBSERVE_HELPER_KEY,
+              OBSERVE_EXPRESSION,
+              [snapId, Math.round(maxNodes), reqQuery ?? '', reqFormat !== 'compact'],
               effectiveTargetId,
               effectiveCdpPort,
             );
@@ -2699,9 +2796,6 @@ export function createMcpRuntime(options: {
           evaluated.value.title || matchedWin?.title || evaluated.value.url || '';
 
         const filteredCdpRaw = filterObservedNodes(nodes, reqQuery, reqIncludeOffscreen);
-        const safeTextSample = evaluated.value.textSample
-          ? redactSecretText(evaluated.value.textSample)
-          : undefined;
         if (reqFormat === 'compact') {
           const snapshotText = formatCompactObserveSnapshot(
             {
@@ -2733,6 +2827,9 @@ export function createMcpRuntime(options: {
           });
         }
 
+        const safeTextSample = evaluated.value.textSample
+          ? redactSecretText(evaluated.value.textSample)
+          : undefined;
         const filteredCdpNodes = filteredCdpRaw.map(compactObservedNode);
 
         return makeOk({
@@ -2865,6 +2962,15 @@ export function createMcpRuntime(options: {
             ...(derivedLabel ? { label: derivedLabel } : {}),
           });
         };
+
+        let scrolledRefMeta:
+          | {
+              url?: string;
+              title?: string;
+              isCombobox?: boolean;
+              hitProtected?: boolean;
+            }
+          | undefined;
 
         if (effectiveRef !== undefined) {
           const parsed = parseNodeRef(effectiveRef);
@@ -3050,6 +3156,10 @@ export function createMcpRuntime(options: {
               actualRole?: string;
               expectedName?: string;
               actualName?: string;
+              isCombobox?: boolean;
+              hitProtected?: boolean;
+              url?: string;
+              title?: string;
             } | null>(
               `(${SCROLL_REF_INTO_VIEW_EXPRESSION})(${JSON.stringify(parsed.snapId)}, ${JSON.stringify(parsed.nodeId)}, ${JSON.stringify(resolvedNode.role || '')}, ${JSON.stringify(resolvedNode.name || '')})`,
               targetId,
@@ -3075,6 +3185,14 @@ export function createMcpRuntime(options: {
             if (scrolled?.value && typeof scrolled.value.x === 'number' && typeof scrolled.value.y === 'number') {
               cx = scrolled.value.x;
               cy = scrolled.value.y;
+              scrolledRefMeta = {
+                ...(typeof scrolled.value.url === 'string' ? { url: scrolled.value.url } : {}),
+                ...(typeof scrolled.value.title === 'string' ? { title: scrolled.value.title } : {}),
+                ...(typeof scrolled.value.isCombobox === 'boolean' ? { isCombobox: scrolled.value.isCombobox } : {}),
+                ...(typeof scrolled.value.hitProtected === 'boolean'
+                  ? { hitProtected: scrolled.value.hitProtected }
+                  : {}),
+              };
               if (!scrolled.value.inViewport && (action === 'click' || action === 'dblclick')) {
                 const vw = scrolled.value.viewport?.width ?? 0;
                 const vh = scrolled.value.viewport?.height ?? 0;
@@ -3266,11 +3384,13 @@ export function createMcpRuntime(options: {
         });
         const before =
           input.returnDelta !== false
-            ? await evalPage<{ url: string; title: string }>(
-                `(${PAGE_SUMMARY_EXPRESSION})()`,
-                targetId,
-                cdpPort,
-              ).catch(() => null)
+            ? action === 'fill' && typeof scrolledRefMeta?.url === 'string'
+              ? { value: { url: scrolledRefMeta.url, title: scrolledRefMeta.title ?? '' } }
+              : await evalPage<{ url: string; title: string }>(
+                  `(${PAGE_SUMMARY_EXPRESSION})()`,
+                  targetId,
+                  cdpPort,
+                ).catch(() => null)
             : null;
 
         if (action === 'click' || action === 'dblclick') {
@@ -3324,12 +3444,19 @@ export function createMcpRuntime(options: {
         } else if (action === 'fill') {
           const text = typeof input.text === 'string' ? input.text : '';
           if (cx !== undefined && cy !== undefined) {
-            const ptSecret = await evalPage<{ protected?: boolean }>(
-              buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
-              targetId,
-              cdpPort,
-            ).catch(() => null);
-            if (ptSecret?.value?.protected) {
+            const ptProtected =
+              typeof scrolledRefMeta?.hitProtected === 'boolean'
+                ? scrolledRefMeta.hitProtected
+                : Boolean(
+                    (
+                      await evalPage<{ protected?: boolean }>(
+                        buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
+                        targetId,
+                        cdpPort,
+                      ).catch(() => null)
+                    )?.value?.protected,
+                  );
+            if (ptProtected) {
               return makeFail(
                 'ACTION_BLOCKED',
                 'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
@@ -3337,22 +3464,17 @@ export function createMcpRuntime(options: {
             }
             await dispatchCdpClick(cx, cy, 'left', 1, targetId, cdpPort);
           }
-          const activeSecret = await evalPage<{ protected?: boolean }>(
-            buildDetectDomSecretFieldExpr(),
+          const activeCheck = await evalPage<{ protected?: boolean }>(
+            buildCheckSecretAndClearActiveFieldExpr(),
             targetId,
             cdpPort,
-          ).catch(() => null);
-          if (activeSecret?.value?.protected) {
+          );
+          if (activeCheck?.value?.protected) {
             return makeFail(
               'ACTION_BLOCKED',
               'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
             );
           }
-          await evalPage(
-            `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
-            targetId,
-            cdpPort,
-          );
           const cdp = await requireCdp();
           if (text) {
             await cdp('Input.insertText', { text }, targetId, cdpPort);
@@ -3401,9 +3523,9 @@ export function createMcpRuntime(options: {
         if (input.returnDelta !== false) {
           const isComboboxFill =
             action === 'fill' &&
-            (resolvedNode?.role === 'combobox' ||
-              resolvedNode?.role === 'searchbox' ||
-              resolvedNode?.tag === 'input');
+            (typeof scrolledRefMeta?.isCombobox === 'boolean'
+              ? scrolledRefMeta.isCombobox
+              : resolvedNode?.role === 'combobox');
           const after = await evalPage<{ url: string; title: string }>(
             `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(${JSON.stringify(isComboboxFill)})`,
             targetId,
@@ -4235,12 +4357,18 @@ export function createMcpRuntime(options: {
         // Instead capture full-viewport PNG without `clip` and crop locally in Node.
         const useLocalRegionCrop = Boolean(cdpRegion && !input.fullPage);
         const captureFormat: 'png' | 'jpeg' = useLocalRegionCrop ? 'png' : cdpFormat;
-        const [shot, vpEval] = await Promise.all([
+        type SensitiveProbeValue = {
+          width: number;
+          height: number;
+          dpr: number;
+          sensitiveRects?: RedactRect[];
+        };
+        const captureCdpScreenshot = (format: 'png' | 'jpeg') =>
           cdp<{ data?: string }>(
             'Page.captureScreenshot',
             {
-              format: captureFormat,
-              ...(captureFormat === 'jpeg' ? { quality: cdpQuality } : {}),
+              format,
+              ...(format === 'jpeg' ? { quality: cdpQuality } : {}),
               ...(cdpRegion && !useLocalRegionCrop
                 ? { clip: { x: cdpRegion.x, y: cdpRegion.y, width: cdpRegion.width, height: cdpRegion.height, scale: 1 } }
                 : {}),
@@ -4248,22 +4376,52 @@ export function createMcpRuntime(options: {
             },
             targetId,
             shotCdpPort,
-          ),
-          evalPage<{
-            width: number;
-            height: number;
-            dpr: number;
-            sensitiveRects?: RedactRect[];
-          }>(
-            buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
-            targetId,
-            shotCdpPort,
-          ).catch(() => null),
-        ]);
+          );
+
+        let shot: Awaited<ReturnType<typeof captureCdpScreenshot>>;
+        let vpEval: { targetId?: string | null; value: SensitiveProbeValue } | null = null;
+        let cdpFinalFormat: 'png' | 'jpeg' = captureFormat;
+        if (captureFormat === 'jpeg') {
+          // Probe sensitive inputs before capturing so pages with secrets perform a single
+          // lossless PNG capture instead of a wasted speculative JPEG + PNG recapture.
+          try {
+            vpEval = await evalPage<SensitiveProbeValue>(
+              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+              targetId,
+              shotCdpPort,
+            );
+          } catch (err) {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              err instanceof Error ? err.message : 'Failed to probe sensitive fields before screenshot',
+            );
+          }
+          if (!vpEval?.value || typeof vpEval.value !== 'object') {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              'Sensitive-field probe returned no result before screenshot',
+            );
+          }
+          const probedRects = Array.isArray(vpEval.value.sensitiveRects)
+            ? vpEval.value.sensitiveRects
+            : [];
+          cdpFinalFormat = probedRects.length > 0 ? 'png' : 'jpeg';
+          shot = await captureCdpScreenshot(cdpFinalFormat);
+        } else {
+          // Explicit PNG or viewport-local region crop already requires PNG bytes;
+          // run the DOM probe and full-viewport PNG capture in parallel.
+          [shot, vpEval] = await Promise.all([
+            captureCdpScreenshot('png'),
+            evalPage<SensitiveProbeValue>(
+              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+              targetId,
+              shotCdpPort,
+            ).catch(() => null),
+          ]);
+        }
         if (!shot.ok || !shot.result?.data) {
           return makeFail('SEMANTIC_UNAVAILABLE', shot.error ?? 'Failed to capture screenshot');
         }
-        let cdpFinalFormat: 'png' | 'jpeg' = captureFormat;
         let finalImgBuf: Buffer = Buffer.from(shot.result.data, 'base64');
         const cdpSensitiveRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval!.value.sensitiveRects
@@ -4282,30 +4440,17 @@ export function createMcpRuntime(options: {
           cdpFinalFormat = processed.format;
           redactedCount = processed.redactedCount;
         } else if (cdpSensitiveRects.length > 0) {
-          // Ensure PNG bytes when redacting sensitive inputs so pixel masking is exact
-          let rawPngBuf = finalImgBuf;
-          if (cdpFinalFormat !== 'png') {
-            const pngRetry = await cdp<{ data?: string }>(
-              'Page.captureScreenshot',
-              {
-                format: 'png',
-                ...(cdpRegion && !useLocalRegionCrop
-                  ? { clip: { x: cdpRegion.x, y: cdpRegion.y, width: cdpRegion.width, height: cdpRegion.height, scale: 1 } }
-                  : {}),
-                ...(input.fullPage ? { captureBeyondViewport: true } : {}),
-              },
-              targetId,
-              shotCdpPort,
-            );
-            if (pngRetry.ok && pngRetry.result?.data) {
-              rawPngBuf = Buffer.from(pngRetry.result.data, 'base64');
-              cdpFinalFormat = 'png';
-            }
-          }
-          if (cdpFinalFormat === 'png') {
-            const redacted = await redactPngRegionsAsync(rawPngBuf, cdpSensitiveRects);
+          // cdpFinalFormat is guaranteed to be 'png' here (probed upfront for JPEG requests,
+          // or captured directly as PNG for explicit PNG requests).
+          try {
+            const redacted = await redactPngRegionsAsync(finalImgBuf, cdpSensitiveRects);
             finalImgBuf = redacted.png;
             redactedCount = redacted.redactedCount;
+          } catch (err) {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              err instanceof Error ? err.message : 'Failed to redact sensitive regions in screenshot',
+            );
           }
         }
         const savedPath = rawCdpSaveAs ? await saveOutPng(finalImgBuf, rawCdpSaveAs) : undefined;

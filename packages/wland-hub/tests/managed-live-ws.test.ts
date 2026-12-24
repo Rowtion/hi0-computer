@@ -5,8 +5,14 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { performance } from 'node:perf_hooks';
+import {
+  StreamingHi0UiFenceExtractor,
+  StreamingLiveTranscriptSanitizer,
+} from '@hi0/managed-agent';
 import WebSocket, { WebSocketServer } from 'ws';
 import { InputArbiter } from '../src/arbiter.js';
+import { StreamingSecretRedactor } from '../src/redaction.js';
 import {
   buildReflexSearchUrl,
   createLiveReflexActuators,
@@ -1672,6 +1678,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       workspaceDir,
       initialControlLocked: false,
       hostBrowser: null,
+      outputStreamIntervalMs: 10,
       vm: mockVm as unknown as NonNullable<Parameters<typeof createHubServer>[0]>['vm'],
     });
     closers.push(() => hub.close());
@@ -1775,8 +1782,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       outputFrames.length >= 3,
       `Expected progressive multi-chunk streaming, received ${outputFrames.length} frames`,
     );
-    const nonFinalDeltas = outputFrames
-      .filter((f) => f.final !== true)
+    const nonFinalFrames = outputFrames.filter((f) => f.final !== true);
+    for (const nf of nonFinalFrames) {
+      assert.equal(
+        nf.text,
+        undefined,
+        'Paced non-final live.output frames must omit full text and emit delta only',
+      );
+    }
+    const nonFinalDeltas = nonFinalFrames
       .map((f) => String(f.delta ?? ''))
       .join('');
     assert.match(nonFinalDeltas, /Comparative Notes/);
@@ -1872,12 +1886,21 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     let prevLen = baselineLen;
     for (const frame of appendFrames) {
       assert.equal(frame.outputId, finalFrame.outputId);
-      const textStr = String(frame.text ?? '');
-      assert.ok(
-        textStr.length >= prevLen,
-        `Append frame text length (${textStr.length}) must never roll back below previous length (${prevLen})`,
-      );
-      prevLen = textStr.length;
+      if (frame.final === true) {
+        const textStr = String(frame.text ?? '');
+        assert.ok(
+          textStr.length >= prevLen,
+          `Final append frame text length (${textStr.length}) must never roll back below previous length (${prevLen})`,
+        );
+        prevLen = textStr.length;
+      } else {
+        assert.equal(
+          frame.text,
+          undefined,
+          'Intermediate append live.output frames must omit accumulated text and stream delta only',
+        );
+        prevLen += String(frame.delta ?? '').length;
+      }
     }
     const appendedDeltas = appendFrames.map((f) => String(f.delta ?? '')).join('');
     assert.doesNotMatch(
@@ -2444,7 +2467,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         browserMsgs.some(
-          (m) => m.type === 'live.output' && m.status === 'streaming' && String(m.text ?? '').includes('aborted-v1'),
+          (m) =>
+            m.type === 'live.output' &&
+            m.status === 'streaming' &&
+            m.text === undefined &&
+            String(m.delta ?? '').includes('aborted-v1'),
         ),
       2_000,
       'Synthesis #1 first streaming delta',
@@ -3950,6 +3977,1577 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'idle desktop must send zero pitch-black video frames to Gemini Live',
     );
     clientWs.close();
+  });
+
+  it('deduplicates hostBrowser.cdpTargets and skips unused preflight fetches during dashboard UI synthesis', async () => {
+    const tmpDir = makeTempDir('dedup-synth-preflight');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_preflight_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPreflightDedupTest00000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let cdpTargetsCalls = 0;
+    let listRecentOutputsCalls = 0;
+    let userContextCalls = 0;
+    let approxLocationCalls = 0;
+    let firstCdpWindow: { start: number; end: number } | null = null;
+    let firstOutputsWindow: { start: number; end: number } | null = null;
+
+    const origGetUserContextBlock = hub.managedAgentHost.getUserContextBlock?.bind(hub.managedAgentHost);
+    hub.managedAgentHost.getUserContextBlock = (lang?: string) => {
+      userContextCalls += 1;
+      return origGetUserContextBlock?.(lang) || 'User prefers concise briefings.';
+    };
+
+    let capturedSynthReq: Record<string, unknown> | null = null;
+    let synthInvokedAtMs = 0;
+    hub.managedAgentHost.synthesizeIntelligentUi = async (sid, opts) => {
+      synthInvokedAtMs = Date.now();
+      capturedSynthReq = opts as unknown as Record<string, unknown>;
+      return {
+        ok: true,
+        outputId: opts.outputId ?? 'iui_dash_dedup',
+        sessionId: sid,
+        mode: 'dashboard',
+        rawText: JSON.stringify({
+          type: 'dashboard',
+          title: 'HN Digest',
+          summary: 'Top stories summary.',
+          sections: [{ kind: 'list', title: 'Stories', items: [{ label: 'Story A', value: '120 pts' }] }],
+        }),
+        durationMs: 10,
+        model: 'gemini-3.1-pro',
+      };
+    };
+
+    const rawHostTargets = [
+      {
+        targetId: 'tab-hn',
+        type: 'page',
+        title: 'Hacker News',
+        url: 'https://news.ycombinator.com/',
+      },
+      {
+        targetId: 'tab-settings',
+        type: 'page',
+        title: 'Settings',
+        url: 'chrome://settings',
+      },
+      {
+        targetId: 'tab-devtools',
+        type: 'page',
+        title: 'DevTools',
+        url: 'devtools://devtools/bundled/inspector.html',
+      },
+      {
+        targetId: 'tab-ext',
+        type: 'page',
+        title: 'Extension Popup',
+        url: 'chrome-extension://abcdef/popup.html',
+      },
+    ];
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      stageVisionIntervalMs: 60_000,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        shouldPreferForDesktopScreenshot: () => true,
+        launchApp: async () => ({ ok: true, app: 'chromium', pid: 1234 }),
+        cdpTargets: async () => {
+          cdpTargetsCalls += 1;
+          const start = Date.now();
+          await new Promise((r) => setTimeout(r, 50));
+          const end = Date.now();
+          if (!firstCdpWindow) firstCdpWindow = { start, end };
+          return rawHostTargets;
+        },
+        cdpCommand: (async (_method: string, _params?: Record<string, unknown>, targetId?: string) => {
+          if (targetId === 'tab-hn') {
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: 'https://news.ycombinator.com/',
+                    title: 'Hacker News',
+                    headings: ['Top Stories'],
+                    topItems: ['Story A', 'Story B'],
+                  },
+                },
+              },
+            };
+          }
+          return { ok: false, error: 'unexpected target' };
+        }) as never,
+      },
+      listRecentOutputs: async () => {
+        listRecentOutputsCalls += 1;
+        const start = Date.now();
+        await new Promise((r) => setTimeout(r, 80));
+        const end = Date.now();
+        if (!firstOutputsWindow) firstOutputsWindow = { start, end };
+        return [
+          {
+            path: '/workspace/out/report.html',
+            name: 'report.html',
+            size: 128,
+            mtimeMs: Date.now(),
+          },
+        ] as never;
+      },
+      getApproximateLocation: () => {
+        approxLocationCalls += 1;
+        return 'San Francisco, CA';
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for preflight dedup test',
+    );
+
+    // Verify getStageExtras ran cdpTargets and listRecentOutputs concurrently during session startup
+    if (firstCdpWindow && firstOutputsWindow) {
+      const cdpWin = firstCdpWindow as { start: number; end: number };
+      const outWin = firstOutputsWindow as { start: number; end: number };
+      assert.ok(
+        Math.max(cdpWin.start, outWin.start) < Math.min(cdpWin.end, outWin.end),
+        `buildStageExtras should run cdpTargets and listRecentOutputs concurrently`,
+      );
+    }
+
+    // Reset counters before triggering dashboard UI synthesis
+    cdpTargetsCalls = 0;
+    listRecentOutputsCalls = 0;
+    userContextCalls = 0;
+    approxLocationCalls = 0;
+
+    const preflightStartMs = Date.now();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_dash_dedup_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Create a Hacker News digest dashboard',
+          title: 'HN Digest',
+          kind: 'dashboard',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => Boolean(capturedSynthReq) && browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      3_000,
+      'dashboard synthesis completion',
+    );
+
+    const preflightElapsedMs = synthInvokedAtMs - preflightStartMs;
+    assert.equal(cdpTargetsCalls, 1, 'dashboard synthesis must call hostBrowser.cdpTargets exactly once');
+    assert.equal(listRecentOutputsCalls, 0, 'dashboard synthesis must skip listRecentOutputs');
+    assert.equal(userContextCalls, 0, 'dashboard synthesis must skip getUserContextBlock');
+    assert.equal(approxLocationCalls, 0, 'dashboard synthesis must skip getApproximateLocation');
+    assert.ok(
+      preflightElapsedMs < 140,
+      `preflight latency (${preflightElapsedMs}ms) should avoid duplicate cdpTargets (50ms) and listRecentOutputs (80ms)`,
+    );
+
+    const req = capturedSynthReq as unknown as {
+      stageSources: Array<{ url: string; title?: string; headings?: string[] }>;
+      openWindows?: Array<{ appId?: string; title?: string; active?: boolean }>;
+    };
+    assert.equal(req.stageSources.length, 1, 'stageSources should include only http(s) hydrated tabs');
+    assert.equal(req.stageSources[0]?.url, 'https://news.ycombinator.com/');
+    assert.deepEqual(req.stageSources[0]?.headings, ['Top Stories']);
+
+    assert.ok(Array.isArray(req.openWindows), 'openWindows must be preserved');
+    assert.deepEqual(req.openWindows, [
+      { appId: 'chromium', title: 'Hacker News', active: true },
+      { appId: 'chromium', title: 'Settings', active: false },
+    ]);
+    clientWs.close();
+  });
+
+  it('skips hostBrowser.cdpTargets and falls back to vm.cdpTargets when hostBrowser is not running', async () => {
+    const tmpDir = makeTempDir('vm-fallback-synth');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_vm_fb_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyVmFallbackTest00000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let hostBrowserTargetsCalls = 0;
+    let vmTargetsCalls = 0;
+    let capturedSynthReq: Record<string, unknown> | null = null;
+
+    hub.managedAgentHost.synthesizeIntelligentUi = async (sid, opts) => {
+      capturedSynthReq = opts as unknown as Record<string, unknown>;
+      return {
+        ok: true,
+        outputId: opts.outputId ?? 'iui_vm_fb',
+        sessionId: sid,
+        mode: 'dashboard',
+        rawText: JSON.stringify({
+          type: 'dashboard',
+          title: 'VM Tab Digest',
+          summary: 'VM summary.',
+          sections: [],
+        }),
+        durationMs: 5,
+        model: 'gemini-3.1-pro',
+      };
+    };
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      stageVisionIntervalMs: 60_000,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => false,
+        launchApp: async () => ({ ok: true, app: 'chromium', pid: 1234 }),
+        cdpTargets: async () => {
+          hostBrowserTargetsCalls += 1;
+          return [];
+        },
+        cdpCommand: async () => ({ ok: false, error: 'not running' }),
+      },
+      vm: {
+        launchApp: async (app) => ({ ok: true, app, pid: 5678 }),
+        cdpTargets: async () => {
+          vmTargetsCalls += 1;
+          return [
+            {
+              targetId: 'vm-tab-1',
+              type: 'page',
+              title: 'VM Research Page',
+              url: 'https://example.org/research',
+            },
+          ];
+        },
+        cdpCommand: (async () => ({
+          ok: true,
+          result: {
+            result: {
+              value: {
+                readyState: 'complete',
+                url: 'https://example.org/research',
+                title: 'VM Research Page',
+                headings: ['Findings'],
+              },
+            },
+          },
+        })) as never,
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for vm fallback test',
+    );
+
+    hostBrowserTargetsCalls = 0;
+    vmTargetsCalls = 0;
+
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_vm_fb_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Summarize the VM research page',
+          title: 'VM Tab Digest',
+          kind: 'dashboard',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => Boolean(capturedSynthReq) && browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      3_000,
+      'vm fallback dashboard synthesis completion',
+    );
+
+    assert.equal(hostBrowserTargetsCalls, 0, 'must not call hostBrowser.cdpTargets when not running');
+    assert.equal(vmTargetsCalls, 1, 'must fall back to vm.cdpTargets');
+    const req = capturedSynthReq as unknown as {
+      stageSources: Array<{ url: string; title?: string }>;
+    };
+    assert.equal(req.stageSources.length, 1);
+    assert.equal(req.stageSources[0]?.url, 'https://example.org/research');
+    clientWs.close();
+  });
+
+  it('terminates unresponsive half-open sockets via WS ping/pong heartbeat, stops stageVisionTimer, and detaches upstream', async () => {
+    const tmpDir = makeTempDir('ws-heartbeat');
+    let upstreamClosedCount = 0;
+    let upstreamOpenCount = 0;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamOpenCount += 1;
+      ws.on('close', () => {
+        upstreamClosedCount += 1;
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: `int_hb_${upstreamOpenCount}` }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyHeartbeatTestKey0000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let stageVisionTicks = 0;
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      stageVisionIntervalMs: 30,
+      heartbeatIntervalMs: 45,
+      heartbeatMaxMissedPongs: 2,
+      getShadow: () =>
+        ({
+          screenshotEncoded: async () => {
+            stageVisionTicks += 1;
+            return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), mimeType: 'image/jpeg', width: 640, height: 400 };
+          },
+          windows: () => [{ id: 1, hidden: false, minimized: false, width: 800, height: 600 }],
+        }) as never,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // 1. Half-open client with autoPong: false stops answering protocol pings
+    let halfOpenClosed = false;
+    let receivedProtocolPings = 0;
+    const deadWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+      autoPong: false,
+    });
+    closers.push(async () => {
+      if (deadWs.readyState === WebSocket.OPEN) deadWs.terminate();
+    });
+    deadWs.on('ping', () => {
+      receivedProtocolPings += 1;
+    });
+    deadWs.on('close', () => {
+      halfOpenClosed = true;
+    });
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      deadWs.on('message', (raw) => {
+        const m = JSON.parse(String(raw)) as { type?: string; error?: string };
+        if (m.type === 'live.ready') resolveReady();
+        if (m.type === 'live.error') rejectReady(new Error(m.error));
+      });
+      deadWs.once('error', rejectReady);
+    });
+
+    await waitForCondition(
+      () => halfOpenClosed && upstreamClosedCount >= 1,
+      1_500,
+      'half-open socket terminated and upstream detached',
+    );
+    assert.ok(receivedProtocolPings >= 2, `Expected >= 2 protocol pings before terminate, got ${receivedProtocolPings}`);
+
+    // Verify stageVisionTimer stopped after teardown
+    const ticksAfterTeardown = stageVisionTicks;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      stageVisionTicks,
+      ticksAfterTeardown,
+      'stageVisionTimer must stop firing after heartbeat teardown',
+    );
+
+    // 2. Healthy client (autoPong: true) stays connected across multiple heartbeat intervals and supports JSON ping/pong
+    let healthyClosed = false;
+    let jsonPongReceived = false;
+    const healthyWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (healthyWs.readyState === WebSocket.OPEN) healthyWs.close();
+    });
+    healthyWs.on('close', () => {
+      healthyClosed = true;
+    });
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      healthyWs.on('message', (raw) => {
+        const m = JSON.parse(String(raw)) as { type?: string; error?: string };
+        if (m.type === 'live.ready') resolveReady();
+        if (m.type === 'pong') jsonPongReceived = true;
+        if (m.type === 'live.error') rejectReady(new Error(m.error));
+      });
+      healthyWs.once('error', rejectReady);
+    });
+
+    healthyWs.send(JSON.stringify({ type: 'ping' }));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(healthyClosed, false, 'Healthy client answering pongs must stay open');
+    assert.equal(jsonPongReceived, true, 'Passive JSON ping/pong handler must remain intact');
+
+    healthyWs.close();
+  });
+
+  it('drops droppable audio.output and non-final live.output above soft bufferedAmount watermark while delivering critical frames, and closes stalled sockets with 1008 above hard limit', async () => {
+    const tmpDir = makeTempDir('ws-backpressure');
+    let upstreamClient: WebSocket | null = null;
+    let upstreamClosed = false;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('close', () => {
+        upstreamClosed = true;
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_bp_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyBackpressureTestKey0000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      outputStreamIntervalMs: 10,
+      heartbeatIntervalMs: 0,
+      wsBackpressureSoftBytes: 1_024,
+      wsBackpressureHardBytes: 4_096,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // Simulate server-side socket bufferedAmount deterministically without modifying production hooks
+    let simulatedServerBufferedBytes = 0;
+    const originalBufferedDescriptor = Object.getOwnPropertyDescriptor(
+      WebSocket.prototype,
+      'bufferedAmount',
+    )!;
+    Object.defineProperty(WebSocket.prototype, 'bufferedAmount', {
+      configurable: true,
+      get(this: WebSocket & { _isServer?: boolean }) {
+        if (this._isServer) {
+          return simulatedServerBufferedBytes;
+        }
+        return originalBufferedDescriptor.get?.call(this) ?? 0;
+      },
+    });
+    closers.push(async () => {
+      Object.defineProperty(WebSocket.prototype, 'bufferedAmount', originalBufferedDescriptor);
+    });
+
+    const receivedMsgs: Record<string, unknown>[] = [];
+    const receivedBinaryFrames: Buffer[] = [];
+    let closeCode = -1;
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live?binary=1`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        receivedBinaryFrames.push(Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer));
+        return;
+      }
+      receivedMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+    clientWs.on('close', (code) => {
+      closeCode = code;
+    });
+
+    // Above soft watermark (2048 > 1024), below hard limit (2048 <= 4096):
+    // live.ready (critical) must still be delivered!
+    simulatedServerBufferedBytes = 2_048;
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'critical live.ready delivered above soft watermark',
+    );
+
+    // Emit binary audio.output (droppable) from upstream while above soft watermark -> must be dropped
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'content.delta',
+        delta: {
+          type: 'audio',
+          data: Buffer.alloc(640, 0x11).toString('base64'),
+          mime_type: 'audio/pcm;rate=24000',
+        },
+      }),
+    );
+
+    // Trigger multi-chunk render_live_output while above soft watermark:
+    // non-final live.output frames must be dropped, while final: true live.output must still be delivered!
+    const longMarkdown = `# Backpressure Test\n\n${'Chunk content for soft watermark test. '.repeat(20)}\n\n\`\`\`hi0-ui\n{"version":1,"id":"bp-card","title":"Backpressure Card","root":{"type":"text","content":"ok"}}\n\`\`\``;
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_bp_output',
+        name: 'render_live_output',
+        arguments: {
+          title: 'Backpressure Card',
+          markdown: longMarkdown,
+          saveToOutputs: false,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      2_500,
+      'final live.output delivered above soft watermark',
+    );
+
+    assert.equal(
+      receivedBinaryFrames.length,
+      0,
+      'binary audio.output frames must be dropped when bufferedAmount exceeds soft watermark',
+    );
+    assert.equal(
+      receivedMsgs.filter((m) => m.type === 'audio.output').length,
+      0,
+      'JSON audio.output frames must be dropped when bufferedAmount exceeds soft watermark',
+    );
+    assert.equal(
+      receivedMsgs.filter((m) => m.type === 'live.output' && m.final !== true).length,
+      0,
+      'non-final live.output frames must be dropped when bufferedAmount exceeds soft watermark',
+    );
+    const finalCard = receivedMsgs.find((m) => m.type === 'live.output' && m.final === true)!;
+    assert.equal(finalCard.text, longMarkdown.trim());
+
+    // Now exceed hard watermark (8192 > 4096) and send a frame -> socket must close with code 1008 and detach upstream
+    simulatedServerBufferedBytes = 8_192;
+    clientWs.send(JSON.stringify({ type: 'ping' }));
+
+    await waitForCondition(
+      () => closeCode === 1008 && upstreamClosed,
+      2_000,
+      'stalled socket closed with 1008 and upstream detached',
+    );
+    assert.equal(closeCode, 1008);
+  });
+
+  it('omits accumulated text on intermediate live.output chunks and includes full text on final: true', async () => {
+    const tmpDir = makeTempDir('ws-delta-only');
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_delta_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDeltaOnlyTestKey0000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      outputStreamIntervalMs: 10,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const receivedMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      receivedMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'live.ready received',
+    );
+
+    const expectedMarkdown = `# Linear Delta Streaming\n\n${'Alpha Beta Gamma Delta Epsilon. '.repeat(18)}\n\n\`\`\`hi0-ui\n{"version":1,"id":"delta-card","title":"Linear Delta Card","root":{"type":"text","content":"done"}}\n\`\`\``.trim();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_delta_only',
+        name: 'render_live_output',
+        arguments: {
+          title: 'Linear Delta Card',
+          markdown: expectedMarkdown,
+          saveToOutputs: false,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      2_500,
+      'final live.output received',
+    );
+
+    const outputFrames = receivedMsgs.filter((m) => m.type === 'live.output');
+    assert.ok(outputFrames.length >= 3, `Expected >= 3 chunks, got ${outputFrames.length}`);
+    const intermediateFrames = outputFrames.filter((f) => f.final !== true);
+    assert.ok(intermediateFrames.length >= 2);
+    for (const frame of intermediateFrames) {
+      assert.equal('text' in frame, false, 'Intermediate live.output frame must omit text');
+      assert.equal(typeof frame.delta, 'string');
+      assert.ok((frame.delta as string).length > 0);
+    }
+
+    const assembled = outputFrames.map((f) => String(f.delta ?? '')).join('');
+    assert.equal(assembled, expectedMarkdown);
+    const finalFrame = outputFrames[outputFrames.length - 1]!;
+    assert.equal(finalFrame.final, true);
+    assert.equal(finalFrame.text, expectedMarkdown);
+    clientWs.close();
+  });
+
+  it('deduplicates active bridges per sessionId on connect and session.switch by closing superseded bridge with code 4409', async () => {
+    const tmpDir = makeTempDir('ws-session-dedup');
+    const activeUpstreamSockets = new Set<WebSocket>();
+    let upstreamTotalConnections = 0;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamTotalConnections += 1;
+      activeUpstreamSockets.add(ws);
+      ws.on('close', () => {
+        activeUpstreamSockets.delete(ws);
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: `int_dedup_${upstreamTotalConnections}`,
+            }),
+          );
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDedupTestKey0000000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'Session A' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Session B' });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // 1. Connect ws1 to sessionA
+    let ws1CloseCode = -1;
+    let ws1Ready = false;
+    const ws1 = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (ws1.readyState === WebSocket.OPEN) ws1.close();
+    });
+    ws1.on('message', (raw) => {
+      const m = JSON.parse(String(raw)) as { type?: string };
+      if (m.type === 'live.ready') ws1Ready = true;
+    });
+    ws1.on('close', (code) => {
+      ws1CloseCode = code;
+    });
+    await waitForCondition(() => ws1Ready, 2_000, 'ws1 live.ready');
+    assert.equal(activeUpstreamSockets.size, 1);
+
+    // 2. Connect ws2 to the same sessionA -> ws1 must close with code 4409 and only 1 upstream remains
+    let ws2CloseCode = -1;
+    let ws2Ready = false;
+    const ws2 = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (ws2.readyState === WebSocket.OPEN) ws2.close();
+    });
+    ws2.on('message', (raw) => {
+      const m = JSON.parse(String(raw)) as { type?: string };
+      if (m.type === 'live.ready') ws2Ready = true;
+    });
+    ws2.on('close', (code) => {
+      ws2CloseCode = code;
+    });
+
+    await waitForCondition(
+      () => ws1CloseCode === 4409 && ws2Ready && activeUpstreamSockets.size === 1,
+      2_500,
+      'ws1 superseded with 4409 and ws2 active with single upstream',
+    );
+    assert.equal(ws1CloseCode, 4409);
+    assert.equal(ws2CloseCode, -1);
+
+    // 3. Connect ws3 to sessionB, then switch ws3 into sessionA -> ws2 must close with code 4409
+    let ws3Ready = false;
+    let ws3Switched = false;
+    const ws3 = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionB.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (ws3.readyState === WebSocket.OPEN) ws3.close();
+    });
+    ws3.on('message', (raw) => {
+      const m = JSON.parse(String(raw)) as { type?: string; sessionId?: string };
+      if (m.type === 'live.ready') ws3Ready = true;
+      if (m.type === 'session.switched' && m.sessionId === sessionA.id) ws3Switched = true;
+    });
+    await waitForCondition(() => ws3Ready, 2_000, 'ws3 live.ready on sessionB');
+    assert.equal(activeUpstreamSockets.size, 2);
+
+    ws3.send(JSON.stringify({ type: 'session.switch', sessionId: sessionA.id }));
+    await waitForCondition(
+      () => ws2CloseCode === 4409 && ws3Switched && activeUpstreamSockets.size === 1,
+      2_500,
+      'ws2 superseded with 4409 on session.switch and only ws3 upstream remains',
+    );
+    assert.equal(ws2CloseCode, 4409);
+    assert.equal(activeUpstreamSockets.size, 1);
+
+    ws3.close();
+  });
+
+  it('redacts PEM blocks, sk-proj keys, Bearer tokens, JWTs, basic-auth URLs, env assignments, and strips <hidden>/<ctrl46> tags across 3-to-7 char chunk boundaries with zero unredacted leaks', () => {
+    const pemSecret = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEA7V8zSecretPemBodyLineOne1234567890abcdef',
+      'MIIEowIBAAKCAQEA7V8zSecretPemBodyLineTwo9876543210fedcba',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+    const openaiSecret = 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+    const bearerSecret = 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SigValue987654321';
+    const authHeaderSecret = 'Authorization: Bearer topSecretHeaderToken99887766';
+    const basicAuthSecret = 'https://alice:SuperSecretPass42@internal.example.com/api';
+    const envSecret = 'OPENAI_API_KEY="myEnvSecretValue12345"';
+
+    const secretPayload = [
+      `Key: ${openaiSecret} end.`,
+      `Header: ${authHeaderSecret} end.`,
+      `Standalone: ${bearerSecret} end.`,
+      `Url: ${basicAuthSecret} end.`,
+      `Env: ${envSecret} end.`,
+      `Pem:\n${pemSecret}\ndone.`,
+    ].join('\n');
+
+    const forbiddenFragments = [
+      'AbCdEfGhIjKlMnOp',
+      'topSecretHeaderToken',
+      'SigValue987654321',
+      'SuperSecretPass42',
+      'myEnvSecretValue12345',
+      'SecretPemBodyLineOne',
+      'SecretPemBodyLineTwo',
+      'BEGIN RSA PRIVATE KEY',
+    ];
+
+    for (const chunkSize of [3, 4, 5, 6, 7]) {
+      const redactor = new StreamingSecretRedactor();
+      const emittedChunks: string[] = [];
+      for (let i = 0; i < secretPayload.length; i += chunkSize) {
+        const out = redactor.push(secretPayload.slice(i, i + chunkSize));
+        if (out) {
+          for (const frag of forbiddenFragments) {
+            assert.equal(
+              out.includes(frag),
+              false,
+              `Chunk size ${chunkSize} leaked secret fragment "${frag}" in delta: ${JSON.stringify(out)}`,
+            );
+          }
+          emittedChunks.push(out);
+        }
+      }
+      const tail = redactor.flush();
+      if (tail) emittedChunks.push(tail);
+      const combined = emittedChunks.join('');
+
+      for (const frag of forbiddenFragments) {
+        assert.equal(
+          combined.includes(frag),
+          false,
+          `Chunk size ${chunkSize} leaked secret fragment "${frag}" in final output`,
+        );
+      }
+      assert.match(combined, /\[redacted-private-key\]/);
+      assert.match(combined, /Key: \[redacted\] end\./);
+      assert.match(combined, /Header: Authorization: Bearer \[redacted\] end\./);
+      assert.match(combined, /Standalone: Bearer \[redacted\] end\./);
+      assert.match(combined, /Url: https:\/\/alice:\[redacted\]@internal\.example\.com\/api end\./);
+      assert.match(combined, /Env: OPENAI_API_KEY="\[redacted\]" end\./);
+    }
+
+    const transcriptPayload =
+      'Hello <hidden> world <ctrl46> and <noise>你好</hidden> <silence>完成。';
+    for (const chunkSize of [3, 4, 5, 6, 7]) {
+      const sanitizer = new StreamingLiveTranscriptSanitizer();
+      const emitted: string[] = [];
+      for (let i = 0; i < transcriptPayload.length; i += chunkSize) {
+        const out = sanitizer.push(transcriptPayload.slice(i, i + chunkSize));
+        if (out) {
+          assert.doesNotMatch(out, /<\/?(?:hidden|ctrl46|noise|silence)/i);
+          emitted.push(out);
+        }
+      }
+      const tail = sanitizer.flush();
+      if (tail) emitted.push(tail);
+      const finalTranscript = emitted.join('').trim();
+      assert.doesNotMatch(finalTranscript, /<[^>]*>/);
+      assert.equal(finalTranscript, 'Hello world and 你好 完成。');
+    }
+
+    // Verify StreamingHi0UiFenceExtractor emits opening fence once and suppresses closing fence
+    const fenceExtractor = new StreamingHi0UiFenceExtractor();
+    const rawFenced = '```hi0-ui\n{"version":1,"title":"Test"}\n```';
+    const extractedParts: string[] = [];
+    for (let i = 0; i < rawFenced.length; i += 4) {
+      const part = fenceExtractor.push(rawFenced.slice(i, i + 4));
+      if (part) extractedParts.push(part);
+    }
+    const reassembled = extractedParts.join('');
+    assert.equal(reassembled.match(/```hi0-ui/g)?.length, 1);
+    assert.equal(reassembled.trimEnd(), '```hi0-ui\n{"version":1,"title":"Test"}');
+  });
+
+  it('delivers a 5 KB completed renderLiveOutput markdown payload immediately in a single final frame (< 50 ms) by default', async () => {
+    const baseDir = makeTempDir('hub-instant-output');
+    const workspaceDir = makeTempDir('ws-instant-output');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_instant_out_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamWss.close();
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyInstantOutputTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for instant renderLiveOutput test',
+    );
+
+    const largeMarkdown =
+      '# Instant Delivery Report\n\n' +
+      Array.from(
+        { length: 70 },
+        (_, i) => `- Section ${i + 1}: Deterministic benchmark row verifying immediate single-frame delivery without pacing.`,
+      ).join('\n') +
+      '\n\n```hi0-ui\n{"version":1,"id":"instant-5kb","title":"Instant 5 KB Report","root":{"type":"card","title":"Summary","children":[{"type":"text","content":"Ready"}]}}\n```';
+    assert.ok(largeMarkdown.length >= 5_000, `Expected >= 5 KB payload, got ${largeMarkdown.length}`);
+
+    const startMs = performance.now();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_instant_5kb',
+        name: 'render_live_output',
+        arguments: {
+          title: 'Instant 5 KB Report',
+          markdown: largeMarkdown,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      1_000,
+      'single final live.output frame',
+    );
+    const elapsedMs = performance.now() - startMs;
+
+    const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
+    assert.equal(outFrames.length, 1, `Expected 1 immediate frame, received ${outFrames.length}`);
+    assert.equal(outFrames[0]!.final, true);
+    assert.equal(outFrames[0]!.text, largeMarkdown);
+    assert.equal(outFrames[0]!.delta, largeMarkdown);
+    assert.ok(
+      elapsedMs < 50,
+      `Expected 5 KB renderLiveOutput delivery in < 50 ms, took ${elapsedMs.toFixed(1)} ms`,
+    );
+
+    clientWs.close();
+  });
+
+  it('streams a 20 KB hi0-ui payload across 400 deltas with O(N) CPU time, delta-only non-final frames, and total text payload under 2x final document length', async () => {
+    const baseDir = makeTempDir('hub-bench-20kb');
+    const workspaceDir = makeTempDir('ws-bench-20kb');
+
+    const cards = Array.from({ length: 10 }, (_, cardIdx) => ({
+      type: 'card',
+      title: `Cluster Partition ${cardIdx + 1}`,
+      children: [
+        {
+          type: 'table',
+          columns: ['Node', 'Latency', 'Status', 'Notes'],
+          rows: Array.from({ length: 14 }, (_, rowIdx) => [
+            `Node-${cardIdx + 1}-${String(rowIdx + 1).padStart(2, '0')}`,
+            `${(rowIdx % 9) + 1}.${cardIdx} ms`,
+            rowIdx % 2 === 0 ? 'Healthy' : 'Active',
+            `Partition-${cardIdx + 1} telemetry benchmark row ${rowIdx + 1}`,
+          ]),
+        },
+      ],
+    }));
+    const largeDoc = {
+      version: 1,
+      id: 'bench-20kb-dashboard',
+      title: '20 KB Streaming Benchmark Dashboard',
+      root: {
+        type: 'stack',
+        gap: 'md',
+        children: cards,
+      },
+    };
+    const rawJson = JSON.stringify(largeDoc, null, 2);
+    assert.ok(rawJson.length >= 20_000, `Expected >= 20 KB JSON, got ${rawJson.length}`);
+
+    const totalDeltas = 400;
+    const chunkLen = Math.ceil(rawJson.length / totalDeltas);
+    const jsonChunks: string[] = [];
+    for (let i = 0; i < rawJson.length; i += chunkLen) {
+      jsonChunks.push(rawJson.slice(i, i + chunkLen));
+    }
+    assert.ok(jsonChunks.length >= 380, `Expected ~400 chunks, got ${jsonChunks.length}`);
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer((req, res) => {
+      if ((req.url ?? '').includes('/chat/completions')) {
+        req.on('data', () => undefined);
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_bench',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+            })}\n\n`,
+          );
+          for (const part of jsonChunks) {
+            res.write(
+              `data: ${JSON.stringify({
+                id: 'chatcmpl_bench',
+                object: 'chat.completion.chunk',
+                choices: [{ index: 0, delta: { content: part }, finish_reason: null }],
+              })}\n\n`,
+            );
+          }
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_bench',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_bench_20kb',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamWss.close();
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyBench20KbTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'openai',
+      apiKey: 'sk-bench-sidecar-01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      setActive: false,
+    });
+
+    const rawFrames: string[] = [];
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      const str = d.toString('utf8');
+      const parsed = JSON.parse(str) as Record<string, unknown>;
+      browserMsgs.push(parsed);
+      if (parsed.type === 'live.output') {
+        rawFrames.push(str);
+      }
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for 20 KB benchmark',
+    );
+
+    const startMs = performance.now();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_bench_20kb',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Render 20 KB cluster telemetry dashboard',
+          title: '20 KB Streaming Benchmark Dashboard',
+          saveToOutputs: false,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      5_000,
+      'final 20 KB hi0-ui live.output frame',
+    );
+    const totalMs = performance.now() - startMs;
+
+    const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
+    const streamingFrames = outFrames.filter((m) => m.status === 'streaming' && m.final === false);
+    const finalFrame = outFrames.find((m) => m.final === true)!;
+    const finalText = String(finalFrame.text ?? '');
+
+    assert.ok(streamingFrames.length >= 100, `Expected streamed delta frames, got ${streamingFrames.length}`);
+    for (const sf of streamingFrames) {
+      assert.equal(
+        sf.text,
+        undefined,
+        'Non-final synthesizeIntelligentUi live.output frames must omit full text',
+      );
+      assert.equal(typeof sf.delta, 'string');
+    }
+
+    const reassembledDeltas = streamingFrames.map((f) => String(f.delta ?? '')).join('');
+    assert.ok(reassembledDeltas.startsWith('```hi0-ui\n'), 'Opening hi0-ui fence must be emitted once');
+    assert.equal(reassembledDeltas.match(/```hi0-ui/g)?.length, 1);
+
+    const totalTextPayloadBytes = outFrames.reduce(
+      (sum, f) => sum + String(f.delta ?? '').length + String(f.text ?? '').length,
+      0,
+    );
+    assert.ok(
+      totalTextPayloadBytes <= finalText.length * 2 + 64,
+      `Expected total text payload (${totalTextPayloadBytes} B) <= 2x final length (${finalText.length * 2} B)`,
+    );
+    assert.ok(totalMs < 2_500, `Expected linear O(N) processing well under 2.5s, took ${totalMs.toFixed(1)} ms`);
+
+    // Micro-benchmark verifying linear O(N) CPU scaling for StreamingSecretRedactor + StreamingHi0UiFenceExtractor
+    const runPipeline = (chunks: string[]) => {
+      const t0 = performance.now();
+      const extractor = new StreamingHi0UiFenceExtractor();
+      const redactor = new StreamingSecretRedactor();
+      let emittedLen = 0;
+      for (const c of chunks) {
+        const f = extractor.push(c);
+        if (f) emittedLen += redactor.push(f).length;
+      }
+      emittedLen += redactor.flush().length;
+      return { ms: performance.now() - t0, emittedLen };
+    };
+    const bench400 = runPipeline(jsonChunks);
+    assert.ok(bench400.emittedLen >= rawJson.length);
+    assert.ok(bench400.ms < 150, `Expected 400-delta streaming pipeline < 150 ms, took ${bench400.ms.toFixed(2)} ms`);
+
+    clientWs.close();
+  });
+
+  it('negotiates delta-only transcript.output frames for capable clients while preserving full text for legacy clients', async () => {
+    const baseDir = makeTempDir('hub-delta-transcript');
+    const workspaceDir = makeTempDir('ws-delta-transcript');
+
+    const upstreamClients: WebSocket[] = [];
+    const upstreamHttp = createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClients.push(sock);
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: `v1_delta_tr_${upstreamClients.length}`,
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamWss.close();
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDeltaTranscriptTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // 1. Capable client with ?transcriptDelta=1
+    const deltaMsgs: Record<string, unknown>[] = [];
+    const deltaWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transcriptDelta=1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (deltaWs.readyState === WebSocket.OPEN) deltaWs.close();
+    });
+    deltaWs.on('message', (d) => {
+      deltaMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => deltaMsgs.some((m) => m.type === 'live.ready') && upstreamClients.length >= 1,
+      2_000,
+      'delta client live.ready',
+    );
+
+    const deltaUpstream = upstreamClients[0]!;
+    const chunks = ['Hello ', '<hi', 'dden>', 'world ', 'key ', 'sk-pro', 'j-1234567890abcdef1234', ' done'];
+    deltaUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_delta_1', source: 'model' }),
+    );
+    for (const c of chunks) {
+      deltaUpstream.send(
+        JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_delta_1', text: c }),
+      );
+    }
+    deltaUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_delta_1' }),
+    );
+
+    await waitForCondition(
+      () => deltaMsgs.some((m) => m.type === 'transcript.output' && m.final === true),
+      2_000,
+      'delta client final transcript.output',
+    );
+
+    const deltaTranscriptFrames = deltaMsgs.filter((m) => m.type === 'transcript.output');
+    const deltaNonFinal = deltaTranscriptFrames.filter((m) => m.final === false);
+    const deltaFinal = deltaTranscriptFrames.find((m) => m.final === true)!;
+    assert.ok(deltaNonFinal.length >= 2, `Expected multiple delta-only transcript frames, got ${deltaNonFinal.length}`);
+    for (const nf of deltaNonFinal) {
+      assert.equal(nf.text, undefined, 'Delta-capable client must not receive full text on non-final transcript.output');
+      assert.doesNotMatch(String(nf.delta ?? ''), /<hidden>|1234567890abcdef/i);
+    }
+    assert.equal(deltaFinal.text, 'Hello world key [redacted] done');
+    deltaWs.close();
+
+    // 2. Legacy client without ?transcriptDelta=1
+    const legacyMsgs: Record<string, unknown>[] = [];
+    const legacyWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (legacyWs.readyState === WebSocket.OPEN) legacyWs.close();
+    });
+    legacyWs.on('message', (d) => {
+      legacyMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => legacyMsgs.some((m) => m.type === 'live.ready') && upstreamClients.length >= 2,
+      2_000,
+      'legacy client live.ready',
+    );
+
+    const legacyUpstream = upstreamClients[1]!;
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_legacy_1', source: 'model' }),
+    );
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_legacy_1', text: 'First part ' }),
+    );
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_legacy_1', text: 'second part.' }),
+    );
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_legacy_1' }),
+    );
+
+    await waitForCondition(
+      () => legacyMsgs.some((m) => m.type === 'transcript.output' && m.final === true),
+      2_000,
+      'legacy client final transcript.output',
+    );
+
+    const legacyFrames = legacyMsgs.filter((m) => m.type === 'transcript.output');
+    const legacyNonFinal = legacyFrames.filter((m) => m.final === false);
+    assert.ok(legacyNonFinal.length >= 2);
+    for (const nf of legacyNonFinal) {
+      assert.equal(typeof nf.text, 'string', 'Legacy client must still receive full text on non-final transcript.output');
+    }
+    assert.equal(legacyNonFinal[legacyNonFinal.length - 1]!.text, 'First part second part.');
+    legacyWs.close();
   });
 
   it('aborts in-flight WebRTC setup on webrtc.fallback, retries after rejected prep, enforces handshake epochs, and hands off preroll speech once without duplication', async () => {

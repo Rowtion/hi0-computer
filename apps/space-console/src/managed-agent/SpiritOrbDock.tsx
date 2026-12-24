@@ -2545,6 +2545,7 @@ export function SpiritOrbDock({
                     voiceLevel={effectiveVoiceLevel}
                     liveVoiceActive={effectiveLiveVoiceActive}
                     voiceWakePulse={voiceWakePulseSeq}
+                    backdropOccluded={effectiveBackdropOccluded}
                   />
                 </button>
 

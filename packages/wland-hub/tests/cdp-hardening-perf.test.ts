@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
+import { createContext, runInContext } from 'node:vm';
 import { HostBrowserManager } from '../src/host-browser-manager.js';
 import {
   createHostBrowserRouteController,
@@ -14,7 +15,13 @@ import {
   validateWaitSelector,
   type McpVmController,
 } from '../src/mcp-runtime.js';
-import { OBSERVE_EXPRESSION, SCROLL_REF_INTO_VIEW_EXPRESSION } from '../src/runtime/cdp-dom-engine.js';
+import {
+  buildObserveHelperKey,
+  OBSERVE_EXPRESSION,
+  OBSERVE_HELPER_KEY,
+  SCROLL_REF_INTO_VIEW_EXPRESSION,
+} from '../src/runtime/cdp-dom-engine.js';
+import { createGuiSnapshotStore } from '../src/runtime/gui-snapshot-store.js';
 import { AppleContainerVmDriver, type CdpBatchCommand } from '../src/vm-driver.js';
 
 function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
@@ -114,7 +121,7 @@ test('evalPage executes inside cached CDP Isolated JS World, evicts on navigate/
           };
         }
         const expr = String(params?.expression ?? '');
-        if (expr.includes('window.__hi0Refs')) {
+        if (expr.includes('window.__hi0Refs') || expr.includes(OBSERVE_HELPER_KEY)) {
           return {
             ok: true,
             targetId: targetId ?? 'tab-1',
@@ -960,4 +967,776 @@ test('HostBrowserManager.hasTrackedTarget and runtimeBridge enforce running, clo
   });
   running = true;
   assert.equal(disabledController.getRuntimeBridge().hasTrackedTarget?.('session-only-tab'), false);
+});
+
+test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on includeTextSample while preserving empty-page fallback', () => {
+  const createObserveHarness = (opts: { interactiveNodes: boolean; bodyText: string }) => {
+    let treeWalkerCalls = 0;
+
+    const fakeButton = {
+      tagName: 'BUTTON',
+      id: 'btn-ok',
+      innerText: 'Continue',
+      textContent: 'Continue',
+      getAttribute: () => null,
+      hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 20, top: 20, width: 100, height: 32, right: 120, bottom: 52 }),
+      children: [],
+    };
+
+    const fakeBody = {
+      tagName: 'BODY',
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 }),
+    };
+
+    const fakeWindow = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      __hi0Refs: {} as Record<string, Record<string, unknown>>,
+      getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
+    };
+
+    const fakeDocument = {
+      title: 'Test Page',
+      body: fakeBody,
+      documentElement: fakeBody,
+      querySelectorAll: (sel: string) => {
+        if (sel === '*') return [];
+        return opts.interactiveNodes ? [fakeButton] : [];
+      },
+      querySelector: () => null,
+      getElementById: () => null,
+      createTreeWalker: () => {
+        treeWalkerCalls += 1;
+        let done = false;
+        return {
+          nextNode: () => {
+            if (done) return null;
+            done = true;
+            return { nodeType: 3, nodeValue: opts.bodyText };
+          },
+        };
+      },
+    };
+
+    const runObserve = new Function(
+      'window',
+      'document',
+      'location',
+      'Node',
+      'NodeFilter',
+      'CSS',
+      `return (${OBSERVE_EXPRESSION});`,
+    )(
+      fakeWindow,
+      fakeDocument,
+      { href: 'https://example.com/test', pathname: '/test' },
+      { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+      { escape: (s: string) => s },
+    ) as (
+      snapId: string,
+      maxNodes: number,
+      rawQuery: string,
+      includeTextSample?: boolean,
+    ) => {
+      url: string;
+      title: string;
+      textSample?: string;
+      nodes: Array<{ role: string; name: string; text: string }>;
+    };
+
+    return { runObserve, getTreeWalkerCalls: () => treeWalkerCalls };
+  };
+
+  // 1. Default 3-argument call collects body text and returns textSample
+  const defaultHarness = createObserveHarness({ interactiveNodes: true, bodyText: 'Visible page body content' });
+  const defaultRes = defaultHarness.runObserve('s1', 60, '');
+  assert.equal(defaultHarness.getTreeWalkerCalls(), 1);
+  assert.equal(defaultRes.textSample, 'Visible page body content');
+  assert.equal(defaultRes.nodes.length, 1);
+
+  // 2. Explicit includeTextSample = true collects body text and returns textSample
+  const explicitTrueHarness = createObserveHarness({ interactiveNodes: true, bodyText: 'Explicit full sample' });
+  const explicitTrueRes = explicitTrueHarness.runObserve('s2', 60, '', true);
+  assert.equal(explicitTrueHarness.getTreeWalkerCalls(), 1);
+  assert.equal(explicitTrueRes.textSample, 'Explicit full sample');
+  assert.equal(explicitTrueRes.nodes.length, 1);
+
+  // 3. includeTextSample = false with interactive nodes skips TreeWalker and omits textSample
+  const compactWithNodes = createObserveHarness({ interactiveNodes: true, bodyText: 'Should not be walked' });
+  const compactWithNodesRes = compactWithNodes.runObserve('s3', 60, '', false);
+  assert.equal(compactWithNodes.getTreeWalkerCalls(), 0);
+  assert.equal('textSample' in compactWithNodesRes, false);
+  assert.equal(compactWithNodesRes.nodes.length, 1);
+  assert.equal(compactWithNodesRes.nodes[0].name, 'Continue');
+
+  // 4. includeTextSample = false with zero interactive nodes still builds fallback document node, but omits textSample
+  const longBody = 'A'.repeat(600);
+  const compactEmpty = createObserveHarness({ interactiveNodes: false, bodyText: longBody });
+  const compactEmptyRes = compactEmpty.runObserve('s4', 60, '', false);
+  assert.equal(compactEmpty.getTreeWalkerCalls(), 1);
+  assert.equal('textSample' in compactEmptyRes, false);
+  assert.equal(compactEmptyRes.nodes.length, 1);
+  assert.equal(compactEmptyRes.nodes[0].role, 'document');
+  assert.equal(compactEmptyRes.nodes[0].text.length, 400);
+  assert.equal(compactEmptyRes.nodes[0].text, 'A'.repeat(400));
+});
+
+test('ui_observe passes includeTextSample=false in compact mode and preserves redacted textSample in full mode', async () => {
+  const arbiter = new InputArbiter();
+  const seenExpressions: string[] = [];
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-obs', type: 'page', title: 'App', url: 'https://example.com', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        seenExpressions.push(expr);
+        const includeTextSample = !expr.endsWith(', false)');
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-obs',
+          result: {
+            result: {
+              value: {
+                url: 'https://example.com',
+                title: 'App',
+                ...(includeTextSample ? { textSample: 'Token: sk-1234567890abcdef1234567890abcdef' } : {}),
+                viewport: { width: 1280, height: 800 },
+                nodes: [
+                  {
+                    tag: 'button',
+                    role: 'button',
+                    name: 'Save',
+                    text: 'Save',
+                    inViewport: true,
+                    x: 100,
+                    y: 60,
+                    width: 80,
+                    height: 32,
+                  },
+                ],
+              },
+            },
+          } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-obs', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  const compactRes = await runtime.executeTool('ui_observe', {
+    targetId: 'tab-obs',
+    format: 'compact',
+  });
+  assert.equal(compactRes.ok, true);
+  assert.ok(seenExpressions[0]?.endsWith(', false)'), `Expected compact observe to pass false, got: ${seenExpressions[0]?.slice(-40)}`);
+  assert.equal('textSample' in (compactRes.data as Record<string, unknown>), false);
+
+  const fullRes = await runtime.executeTool('ui_observe', {
+    targetId: 'tab-obs',
+  });
+  assert.equal(fullRes.ok, true);
+  assert.ok(seenExpressions[1]?.endsWith(', true)'), `Expected full observe to pass true, got: ${seenExpressions[1]?.slice(-40)}`);
+  const fullData = fullRes.data as { textSample?: string };
+  assert.ok(fullData.textSample);
+  assert.equal(fullData.textSample?.includes('sk-1234567890abcdef1234567890abcdef'), false);
+});
+
+type FakeDomEl = {
+  tagName: string;
+  id: string;
+  textContent: string;
+  children: unknown[];
+  ownerDocument: FakeDomRoot;
+  shadowRoot?: FakeDomRoot;
+  contentDocument?: FakeDomRoot;
+  getAttribute: (attr: string) => string | null;
+  hasAttribute: (attr: string) => boolean;
+  getBoundingClientRect: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  getRootNode: () => FakeDomRoot;
+  readonly innerText: string;
+};
+
+type FakeDomRoot = {
+  defaultView?: {
+    getComputedStyle: (el: FakeDomEl) => Record<string, string | undefined>;
+  };
+  title?: string;
+  body?: null;
+  documentElement?: null;
+  starQueryCount: number;
+  querySelector: (sel: string) => FakeDomEl | null;
+  querySelectorAll: (sel: string) => FakeDomEl[];
+  getElementById: () => null;
+};
+
+function makeFakeEl(opts: {
+  tagName: string;
+  id?: string;
+  textContent: string;
+  innerText?: string;
+  onInnerTextRead?: () => void;
+  childrenCount?: number;
+  rect?: { left: number; top: number; width: number; height: number };
+  ownerDocument: FakeDomRoot;
+  rootNode?: FakeDomRoot;
+  shadowRoot?: FakeDomRoot;
+  contentDocument?: FakeDomRoot;
+}): FakeDomEl {
+  const rect = opts.rect ?? { left: 10, top: 20, width: 100, height: 30 };
+  const innerTextVal = opts.innerText ?? opts.textContent;
+  const el: FakeDomEl = {
+    tagName: opts.tagName.toUpperCase(),
+    id: opts.id ?? '',
+    textContent: opts.textContent,
+    children: Array.from({ length: opts.childrenCount ?? 0 }),
+    ownerDocument: opts.ownerDocument,
+    ...(opts.shadowRoot ? { shadowRoot: opts.shadowRoot } : {}),
+    ...(opts.contentDocument ? { contentDocument: opts.contentDocument } : {}),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({
+      left: rect.left,
+      top: rect.top,
+      right: rect.left + rect.width,
+      bottom: rect.top + rect.height,
+      width: rect.width,
+      height: rect.height,
+    }),
+    getRootNode: () => opts.rootNode ?? opts.ownerDocument,
+    get innerText() {
+      opts.onInnerTextRead?.();
+      return innerTextVal;
+    },
+  };
+  return el;
+}
+
+function makeFakeRoot(opts: {
+  interactive?: FakeDomEl[];
+  extraCandidates?: FakeDomEl[];
+  allElements?: FakeDomEl[];
+  styleFor?: (el: FakeDomEl) => Record<string, string | undefined>;
+}): FakeDomRoot {
+  const root: FakeDomRoot = {
+    title: 'Test Page',
+    body: null,
+    documentElement: null,
+    starQueryCount: 0,
+    defaultView: {
+      getComputedStyle: (el: FakeDomEl) =>
+        opts.styleFor?.(el) ?? { display: 'block', visibility: 'visible', opacity: '1' },
+    },
+    querySelector: () => null,
+    getElementById: () => null,
+    querySelectorAll: (sel: string) => {
+      if (sel === '*') {
+        root.starQueryCount += 1;
+        return opts.allElements ?? [];
+      }
+      if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+        return opts.extraCandidates ?? [];
+      }
+      return opts.interactive ?? [];
+    },
+  };
+  return root;
+}
+
+function runObserveInProcess(
+  fakeDoc: FakeDomRoot,
+  fakeWindow: Record<string, unknown>,
+  snapId: string,
+  maxNodes: number,
+  rawQuery?: string,
+): { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }>; [k: string]: unknown } {
+  const fn = new Function(
+    'window',
+    'document',
+    'location',
+    'CSS',
+    'NodeFilter',
+    'Node',
+    `return (${OBSERVE_EXPRESSION});`,
+  )(
+    fakeWindow,
+    fakeDoc,
+    { href: 'https://example.test/shop', pathname: '/shop' },
+    { escape: (s: string) => s },
+    { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+    { ELEMENT_NODE: 1 },
+  ) as (
+    snapId: string,
+    maxNodes: number,
+    rawQuery?: string,
+  ) => { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }> };
+  return fn(snapId, maxNodes, rawQuery);
+}
+
+test('OBSERVE_EXPRESSION reuses pass-one traversal roots and skips innerText on non-matching candidates', () => {
+  let nonMatchingInnerTextReads = 0;
+  let deepChildrenInnerTextReads = 0;
+  let matchingInnerTextReads = 0;
+
+  const iframeDoc = makeFakeRoot({});
+  const shadowRoot = makeFakeRoot({});
+  const topDoc = makeFakeRoot({
+    styleFor: (el) =>
+      el.tagName === 'IFRAME'
+        ? {
+            display: 'block',
+            visibility: 'visible',
+            borderLeftWidth: '2px',
+            paddingLeft: '4px',
+            borderTopWidth: '3px',
+            paddingTop: '5px',
+          }
+        : { display: 'block', visibility: 'visible', opacity: '1' },
+  });
+
+  // Top document elements
+  const checkoutBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Proceed to Checkout',
+    rect: { left: 10, top: 10, width: 120, height: 30 },
+    ownerDocument: topDoc,
+  });
+  const nonMatchLight1 = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Standard catalog description',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchLight2 = makeFakeEl({
+    tagName: 'span',
+    textContent: 'In Stock',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const tooManyChildren = makeFakeEl({
+    tagName: 'div',
+    textContent: 'Checkout wrapper with 3 children',
+    childrenCount: 3,
+    onInnerTextRead: () => {
+      deepChildrenInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const tooLongMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Checkout '.repeat(30),
+    ownerDocument: topDoc,
+  });
+  const lightMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Express Checkout available',
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    rect: { left: 20, top: 60, width: 200, height: 24 },
+    ownerDocument: topDoc,
+  });
+
+  // Shadow DOM elements
+  const shadowNonMatch = makeFakeEl({
+    tagName: 'span',
+    textContent: 'Shadow unrelated text',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+    rootNode: shadowRoot,
+  });
+  const shadowMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Shadow Checkout Banner',
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    rect: { left: 30, top: 100, width: 180, height: 24 },
+    ownerDocument: topDoc,
+    rootNode: shadowRoot,
+  });
+
+  // Same-origin iframe elements
+  const iframeNonMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Iframe unrelated footer',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: iframeDoc,
+  });
+  const iframeMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Iframe Checkout Notice',
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    rect: { left: 10, top: 20, width: 100, height: 20 },
+    ownerDocument: iframeDoc,
+  });
+
+  const shadowHost = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    ownerDocument: topDoc,
+    shadowRoot,
+  });
+  const iframeEl = makeFakeEl({
+    tagName: 'iframe',
+    textContent: '',
+    rect: { left: 100, top: 200, width: 300, height: 150 },
+    ownerDocument: topDoc,
+    contentDocument: iframeDoc,
+  });
+
+  // Wire query responses
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return [checkoutBtn, nonMatchLight1, nonMatchLight2, tooManyChildren, tooLongMatch, lightMatch, shadowHost, iframeEl];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [nonMatchLight1, nonMatchLight2, tooManyChildren, tooLongMatch, lightMatch];
+    }
+    return [checkoutBtn];
+  };
+  shadowRoot.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      shadowRoot.starQueryCount += 1;
+      return [shadowNonMatch, shadowMatch];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [shadowNonMatch, shadowMatch];
+    }
+    return [];
+  };
+  iframeDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      iframeDoc.starQueryCount += 1;
+      return [iframeNonMatch, iframeMatch];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [iframeNonMatch, iframeMatch];
+    }
+    return [];
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const result = runObserveInProcess(topDoc, fakeWindow, 'snap-q1', 60, 'Checkout');
+
+  // querySelectorAll('*') must run at most once per visited root
+  assert.equal(topDoc.starQueryCount, 1);
+  assert.equal(shadowRoot.starQueryCount, 1);
+  assert.equal(iframeDoc.starQueryCount, 1);
+
+  // innerText must NEVER be read on non-matching candidates or >2 children candidates
+  assert.equal(nonMatchingInnerTextReads, 0);
+  assert.equal(deepChildrenInnerTextReads, 0);
+  assert.ok(matchingInnerTextReads > 0);
+
+  // Verify exact node results across light DOM, shadow DOM, and iframe with frame offset
+  assert.deepEqual(
+    result.nodes.map((n) => ({ tag: n.tag, text: n.text, x: n.x, y: n.y })),
+    [
+      { tag: 'button', text: 'Proceed to Checkout', x: 70, y: 25 },
+      { tag: 'p', text: 'Express Checkout available', x: 120, y: 72 },
+      { tag: 'p', text: 'Shadow Checkout Banner', x: 120, y: 112 },
+      // iframe offset: left(100)+border(2)+pad(4)=106, top(200)+border(3)+pad(5)=208
+      // element center: x = 106 + 10 + 100/2 = 166, y = 208 + 20 + 20/2 = 238
+      { tag: 'p', text: 'Iframe Checkout Notice', x: 166, y: 238 },
+    ],
+  );
+
+  // Verify window.__hi0Refs registration
+  const refs = (fakeWindow.__hi0Refs as Record<string, Record<string, unknown>>)['snap-q1'];
+  assert.equal(Object.keys(refs).length, 4);
+  assert.equal(refs.n4, iframeMatch);
+});
+
+test('OBSERVE_EXPRESSION matches multi-word queries across <br>/inline children and enforces 12-match cap', () => {
+  let partialTokenInnerTextReads = 0;
+  let beyondCapInnerTextReads = 0;
+
+  const topDoc = makeFakeRoot({});
+  const brSplitParagraph = makeFakeEl({
+    tagName: 'p',
+    // <p>Checkout<br>Summary</p>: textContent has no whitespace between tokens, innerText has newline
+    textContent: 'CheckoutSummary',
+    innerText: 'Checkout\nSummary',
+    childrenCount: 1,
+    ownerDocument: topDoc,
+  });
+  const inlineChildrenDiv = makeFakeEl({
+    tagName: 'div',
+    // <div><span>Checkout</span><span>Summary</span></div>
+    textContent: 'CheckoutSummary',
+    innerText: 'Checkout Summary',
+    childrenCount: 2,
+    ownerDocument: topDoc,
+  });
+  const partialTokenOnly = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Checkout details only',
+    onInnerTextRead: () => {
+      partialTokenInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return [brSplitParagraph, inlineChildrenDiv, partialTokenOnly];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [brSplitParagraph, inlineChildrenDiv, partialTokenOnly];
+    }
+    return [];
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const multiWordRes = runObserveInProcess(topDoc, fakeWindow, 'snap-mw', 60, 'Checkout Summary');
+  assert.equal(topDoc.starQueryCount, 1);
+  assert.equal(partialTokenInnerTextReads, 0);
+  assert.deepEqual(
+    multiWordRes.nodes.map((n) => ({ tag: n.tag, text: n.text })),
+    [
+      { tag: 'p', text: 'Checkout Summary' },
+      { tag: 'div', text: 'Checkout Summary' },
+    ],
+  );
+
+  // Verify 12-match cap stops extra candidate scanning and innerText reads after 12 matches
+  const capDoc = makeFakeRoot({});
+  const manyMatches = Array.from({ length: 15 }, (_, idx) =>
+    makeFakeEl({
+      tagName: 'p',
+      textContent: `Checkout item ${idx + 1}`,
+      onInnerTextRead: () => {
+        if (idx >= 12) beyondCapInnerTextReads += 1;
+      },
+      ownerDocument: capDoc,
+    }),
+  );
+  capDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      capDoc.starQueryCount += 1;
+      return manyMatches;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return manyMatches;
+    }
+    return [];
+  };
+
+  const capRes = runObserveInProcess(capDoc, fakeWindow, 'snap-cap', 60, 'Checkout');
+  assert.equal(capDoc.starQueryCount, 1);
+  assert.equal(capRes.nodes.length, 12);
+  assert.equal(beyondCapInnerTextReads, 0);
+});
+
+test('buildObserveHelperKey is deterministic and versions on expression changes', () => {
+  assert.match(OBSERVE_HELPER_KEY, /^__hi0Observe_[0-9a-f]{12}$/);
+  assert.equal(buildObserveHelperKey(OBSERVE_EXPRESSION), OBSERVE_HELPER_KEY);
+  const nextKey = buildObserveHelperKey(`${OBSERVE_EXPRESSION}\n// v2`);
+  assert.match(nextKey, /^__hi0Observe_[0-9a-f]{12}$/);
+  assert.notEqual(nextKey, OBSERVE_HELPER_KEY);
+});
+
+test('gui-snapshot-store tracks installedHelpers per isolated world and clears on invalidation', () => {
+  const arbiter = new InputArbiter();
+  const store = createGuiSnapshotStore({ arbiter, getShadowWindowKeys: () => [] });
+  const helpers = new Set<string>();
+  store.recordIsolatedWorld('pipe:tab-1', { contextId: 101, epoch: 1, installedHelpers: helpers });
+  store.recordIsolatedWorld('pipe:default', { contextId: 101, epoch: 1, installedHelpers: helpers });
+
+  helpers.add(OBSERVE_HELPER_KEY);
+  assert.equal(store.isolatedWorlds.get('pipe:tab-1')?.installedHelpers.has(OBSERVE_HELPER_KEY), true);
+  assert.equal(store.isolatedWorlds.get('pipe:default')?.installedHelpers.has(OBSERVE_HELPER_KEY), true);
+
+  store.invalidateIsolatedWorlds('tab-1');
+  assert.equal(store.isolatedWorlds.has('pipe:tab-1'), false);
+  assert.equal(store.isolatedWorlds.has('pipe:default'), false);
+});
+
+test('ui_observe caches versioned helper lazily per isolated world, recovers on missing helper or destroyed context, and never pollutes main world', async () => {
+  const arbiter = new InputArbiter();
+  let createWorldCalls = 0;
+  let nextContextId = 200;
+  let failStaleContextOnce = false;
+  let failCreateWorld = false;
+  const evalLog: Array<{ contextId?: number; expression: string }> = [];
+  const worldContexts = new Map<number, Record<string, unknown>>();
+
+  const makeObserveSandbox = () => {
+    const fakeBtn = {
+      tagName: 'BUTTON',
+      id: 'btn-ok',
+      innerText: 'Continue',
+      textContent: 'Continue',
+      children: [],
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 110, bottom: 42, width: 100, height: 32 }),
+      closest: () => null,
+      getRootNode: () => fakeDoc,
+      ownerDocument: null as unknown,
+      contains: () => false,
+    };
+    const fakeDoc: Record<string, unknown> = {
+      title: 'Cached Helper Test',
+      body: { innerText: 'Continue' },
+      querySelectorAll: (sel: string) => (sel === '*' ? [fakeBtn] : [fakeBtn]),
+      querySelector: () => null,
+      getElementById: () => null,
+      elementFromPoint: () => fakeBtn,
+    };
+    fakeBtn.ownerDocument = fakeDoc;
+    const fakeWin: Record<string, unknown> = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ visibility: 'visible', display: 'inline-block', opacity: '1', pointerEvents: 'auto' }),
+    };
+    fakeDoc.defaultView = fakeWin;
+    const sandbox: Record<string, unknown> = {
+      window: fakeWin,
+      document: fakeDoc,
+      location: { href: 'https://example.com/app' },
+      CSS: { escape: (s: string) => s },
+    };
+    createContext(sandbox);
+    return sandbox;
+  };
+
+  const mainWorldSandbox = makeObserveSandbox();
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-cache', type: 'page', title: 'Cached Helper Test', url: 'https://example.com/app', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-cache',
+          result: { frameTree: { frame: { id: 'frame-1' } } } as T,
+        };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        if (failCreateWorld) {
+          return { ok: false, targetId: targetId ?? 'tab-cache', error: 'Isolated world unavailable' };
+        }
+        createWorldCalls += 1;
+        nextContextId += 1;
+        worldContexts.set(nextContextId, makeObserveSandbox());
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-cache',
+          result: { executionContextId: nextContextId } as T,
+        };
+      }
+      if (method === 'Runtime.evaluate') {
+        const ctxId = typeof params?.contextId === 'number' ? params.contextId : undefined;
+        const expression = String(params?.expression ?? '');
+        evalLog.push({ contextId: ctxId, expression });
+        if (failStaleContextOnce) {
+          failStaleContextOnce = false;
+          return {
+            ok: false,
+            targetId: targetId ?? 'tab-cache',
+            error: 'Execution context was destroyed.',
+          };
+        }
+        const sandbox = ctxId !== undefined ? worldContexts.get(ctxId) : mainWorldSandbox;
+        assert.ok(sandbox, `Expected sandbox for contextId=${String(ctxId)}`);
+        const value = runInContext(expression, sandbox);
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-cache',
+          result: { result: { value } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-cache', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // 1. Cold call installs helper and executes in a single Runtime.evaluate
+  const r1 = await runtime.executeTool('ui_observe', {});
+  assert.equal(r1.ok, true);
+  assert.equal(createWorldCalls, 1);
+  assert.equal(evalLog.length, 1);
+  assert.equal(evalLog[0].contextId, 201);
+  assert.ok(evalLog[0].expression.includes(OBSERVE_HELPER_KEY));
+  assert.ok(evalLog[0].expression.includes('window.__hi0Refs'));
+  assert.equal(typeof worldContexts.get(201)?.[OBSERVE_HELPER_KEY], 'function');
+  assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
+
+  // 2. Warm call (even with omitted targetId using default alias) sends compact invocation (< 120 bytes)
+  const r2 = await runtime.executeTool('ui_observe', {});
+  assert.equal(r2.ok, true);
+  assert.equal(createWorldCalls, 1);
+  assert.equal(evalLog.length, 2);
+  assert.equal(evalLog[1].contextId, 201);
+  assert.ok(evalLog[1].expression.includes(OBSERVE_HELPER_KEY));
+  assert.equal(evalLog[1].expression.includes('deepQueryAllWithOffsets'), false);
+  assert.ok(
+    Buffer.byteLength(evalLog[1].expression, 'utf8') < 120,
+    `Expected warm payload < 120 bytes, got ${Buffer.byteLength(evalLog[1].expression, 'utf8')}: ${evalLog[1].expression}`,
+  );
+  // Only the latest snapshot key remains in window.__hi0Refs
+  const refsAfterR2 = (worldContexts.get(201)?.window as { __hi0Refs?: Record<string, unknown> })?.__hi0Refs ?? {};
+  assert.deepEqual(Object.keys(refsAfterR2), ['s2']);
+
+  // 3. Deleting globalThis[OBSERVE_HELPER_KEY] triggers missing-helper sentinel -> invalidates world & reinstalls
+  runInContext(`delete globalThis.${OBSERVE_HELPER_KEY}`, worldContexts.get(201)!);
+  const r3 = await runtime.executeTool('ui_observe', { targetId: 'tab-cache' });
+  assert.equal(r3.ok, true);
+  assert.equal(createWorldCalls, 2);
+  assert.equal(evalLog.length, 4);
+  assert.equal(evalLog[2].contextId, 201); // warm attempt returned sentinel
+  assert.equal(evalLog[3].contextId, 202); // cold reinstall on fresh world
+  assert.ok(evalLog[3].expression.includes('window.__hi0Refs'));
+  assert.equal(typeof worldContexts.get(202)?.[OBSERVE_HELPER_KEY], 'function');
+
+  // 4. Destroyed execution context on warm call invalidates world, reinstalls helper, and succeeds
+  failStaleContextOnce = true;
+  const r4 = await runtime.executeTool('ui_observe', { targetId: 'tab-cache' });
+  assert.equal(r4.ok, true);
+  assert.equal(createWorldCalls, 3);
+  assert.equal(evalLog.length, 6);
+  assert.equal(evalLog[4].contextId, 202); // warm attempt hit destroyed context
+  assert.equal(evalLog[5].contextId, 203); // cold reinstall on fresh world
+
+  // 5. Main-world fallback (no isolated world) must NOT pollute globalThis
+  arbiter.takeover('human-fallback-check');
+  arbiter.handback('human-fallback-check');
+  failCreateWorld = true;
+  const r5 = await runtime.executeTool('ui_observe', { targetId: 'tab-cache' });
+  assert.equal(r5.ok, true);
+  assert.equal(evalLog[evalLog.length - 1].contextId, undefined);
+  assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
 });
