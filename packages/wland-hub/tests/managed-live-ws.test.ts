@@ -3979,6 +3979,163 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     clientWs.close();
   });
 
+  it('forwards live.reconnecting and recovers transient upstream drops without closing clientWs, closes with 1011 on abnormal upstream termination, and keeps 1000 for clean client close', async () => {
+    const baseDir = makeTempDir('hub-reconnect');
+    const workspaceDir = makeTempDir('ws-reconnect');
+
+    let upstreamConnections = 0;
+    let activeUpstreamSock: WebSocket | null = null;
+    let failAllSubsequentUpstream = false;
+    const upstreamAudioReceived: string[] = [];
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamConnections += 1;
+      if (failAllSubsequentUpstream) {
+        sock.close(1008, 'API key revoked');
+        return;
+      }
+      activeUpstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: `v1_hub_recon_${upstreamConnections}`,
+              event_type: 'interaction.created',
+            }),
+          );
+        } else if (parsed.event_type === 'input.audio.append' && typeof parsed.data === 'string') {
+          upstreamAudioReceived.push(parsed.data);
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyHubReconnectTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveWsUrl = `ws://127.0.0.1:${hub.port}/api/managed/live`;
+
+    // 1. Transient upstream drop -> client receives live.reconnecting + live.ready without closing clientWs
+    const browserMsgs: Record<string, unknown>[] = [];
+    let clientCloseEvent: { code: number; reason: string } | null = null;
+    const clientWs = new WebSocket(liveWsUrl, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+    clientWs.on('close', (code, reason) => {
+      clientCloseEvent = { code, reason: reason.toString('utf8') };
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'initial live.ready',
+    );
+    assert.ok(activeUpstreamSock);
+
+    // Drop upstream socket unexpectedly; hub transport should reconnect automatically
+    (activeUpstreamSock as WebSocket).close(1011, 'Transient upstream drop');
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.reconnecting'),
+      2_500,
+      'live.reconnecting forwarded to client',
+    );
+    await waitForCondition(
+      () => browserMsgs.filter((m) => m.type === 'live.ready').length >= 2,
+      3_000,
+      'second live.ready after transient recovery',
+    );
+    assert.equal(clientCloseEvent, null, 'clientWs must remain open during transient upstream recovery');
+    assert.equal(clientWs.readyState, WebSocket.OPEN);
+
+    // Send mic audio after recovery and confirm delivery to new upstream socket
+    const postRecoveryPcm = Buffer.alloc(640, 0x42);
+    clientWs.send(postRecoveryPcm, { binary: true });
+    await waitForCondition(
+      () => upstreamAudioReceived.includes(postRecoveryPcm.toString('base64')),
+      2_000,
+      'audio delivered after transient reconnect',
+    );
+
+    // 2. Non-retryable abnormal upstream close -> live.closed(abnormal) + clientWs closed with code 1011
+    failAllSubsequentUpstream = true;
+    (activeUpstreamSock as WebSocket).close(1008, 'API key revoked');
+
+    await waitForCondition(
+      () => clientCloseEvent !== null,
+      3_000,
+      'clientWs closed on abnormal upstream close',
+    );
+    const closedMsg = browserMsgs.find((m) => m.type === 'live.closed');
+    assert.ok(closedMsg, 'Expected live.closed frame before abnormal close');
+    assert.equal(closedMsg.closeKind, 'abnormal');
+    assert.equal(
+      (clientCloseEvent as unknown as { code: number }).code,
+      1011,
+      'Abnormal upstream close must close clientWs with code 1011',
+    );
+
+    // 3. Clean client-initiated close still uses code 1000
+    failAllSubsequentUpstream = false;
+    const cleanMsgs: Record<string, unknown>[] = [];
+    let cleanCloseCode: number | null = null;
+    const cleanClientWs = new WebSocket(liveWsUrl, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (cleanClientWs.readyState === WebSocket.OPEN) cleanClientWs.close();
+    });
+    cleanClientWs.on('message', (raw) => {
+      cleanMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+    cleanClientWs.on('close', (code) => {
+      cleanCloseCode = code;
+    });
+
+    await waitForCondition(
+      () => cleanMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'clean session live.ready',
+    );
+    cleanClientWs.close(1000, 'Client finished');
+    await waitForCondition(() => cleanCloseCode !== null, 2_000, 'clean client close');
+    assert.equal(cleanCloseCode, 1000);
+  });
+
   it('deduplicates hostBrowser.cdpTargets and skips unused preflight fetches during dashboard UI synthesis', async () => {
     const tmpDir = makeTempDir('dedup-synth-preflight');
 

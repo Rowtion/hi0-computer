@@ -82,12 +82,23 @@ export interface ManagedPcmAudioFrame {
   timestamp: number;
 }
 
+export type ManagedDuplexAudioCloseKind = 'clean' | 'abnormal';
+
 export type ManagedDuplexAudioEvent =
   | {
       type: 'audio.ready';
       sessionId: string;
       transportId: string;
       sampleRateHz: number;
+      timestamp: number;
+    }
+  | {
+      type: 'audio.reconnecting';
+      sessionId: string;
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      reason: string;
       timestamp: number;
     }
   | {
@@ -119,6 +130,8 @@ export type ManagedDuplexAudioEvent =
       type: 'audio.closed';
       sessionId: string;
       reason?: string;
+      closeKind?: ManagedDuplexAudioCloseKind;
+      code?: number;
       timestamp: number;
     }
   | {
@@ -146,7 +159,9 @@ export interface ManagedDuplexAudioTransport {
   readonly connected: boolean;
   attach(
     options: ManagedDuplexAudioAttachOptions,
-    getSnapshot: () => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
+    getSnapshot: (
+      options?: { includeStageFrame?: boolean },
+    ) => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
   ): Promise<void>;
   sendAudioFrame(frame: ManagedPcmAudioFrame): void | Promise<void>;
   interruptOutput(): void | Promise<void>;

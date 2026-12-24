@@ -2533,9 +2533,15 @@ export function createManagedLiveWebSocketController(
     };
     activeStageControllers.add(handleStageControlPush);
 
+    const truncateWsCloseReason = (reason: string, maxBytes = 120): string => {
+      const buf = Buffer.from(reason, 'utf8');
+      if (buf.byteLength <= maxBytes) return reason;
+      return buf.subarray(0, maxBytes).toString('utf8');
+    };
+
     const teardownClient = async (closeOptions?: {
-      code: number;
-      reason: string;
+      code?: number;
+      reason?: string;
     }): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
@@ -2578,7 +2584,11 @@ export function createManagedLiveWebSocketController(
           clientWs.readyState === WebSocket.CONNECTING)
       ) {
         try {
-          clientWs.close(closeOptions.code, closeOptions.reason);
+          const closeCode = closeOptions.code ?? 1000;
+          const closeReason = truncateWsCloseReason(
+            closeOptions.reason?.trim() || 'Session closed',
+          );
+          clientWs.close(closeCode, closeReason);
         } catch {
           // Ignore close error
         }
@@ -2589,7 +2599,11 @@ export function createManagedLiveWebSocketController(
         clientWs.readyState === WebSocket.CONNECTING
       ) {
         try {
-          clientWs.close(1000, 'Session closed');
+          const closeCode = closeOptions?.code ?? 1000;
+          const closeReason = truncateWsCloseReason(
+            closeOptions?.reason?.trim() || 'Session closed',
+          );
+          clientWs.close(closeCode, closeReason);
         } catch {
           // Ignore close error
         }
@@ -2890,6 +2904,18 @@ export function createManagedLiveWebSocketController(
           });
           return;
         }
+        case 'audio.reconnecting': {
+          sendClientJson({
+            type: 'live.reconnecting',
+            sessionId: activeSessionId,
+            attempt: ev.attempt,
+            maxAttempts: ev.maxAttempts,
+            delayMs: ev.delayMs,
+            reason: redactSecretText(ev.reason),
+            timestamp: ev.timestamp,
+          });
+          return;
+        }
         case 'audio.error': {
           sendClientJson({
             type: 'live.error',
@@ -2900,12 +2926,21 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.closed': {
           if (!cleanedUp) {
+            const closeKind = ev.closeKind ?? 'clean';
+            const safeReason = redactSecretText(ev.reason ?? 'closed');
             sendClientJson({
               type: 'live.closed',
               sessionId: activeSessionId,
-              reason: redactSecretText(ev.reason ?? 'closed'),
+              reason: safeReason,
+              closeKind,
+              ...(ev.code !== undefined ? { code: ev.code } : {}),
             });
-            void teardownClient();
+            const wsCloseCode = closeKind === 'abnormal' ? 1011 : 1000;
+            const wsCloseReason =
+              closeKind === 'abnormal'
+                ? safeReason || 'Upstream live transport closed abnormally'
+                : 'Session closed';
+            void teardownClient({ code: wsCloseCode, reason: wsCloseReason });
           }
           return;
         }
