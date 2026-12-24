@@ -417,13 +417,13 @@ interface ManagedHostBrowserSocketOptions {
   onSocketClosed?: (socket: WebSocket) => void;
   onCloseQuietly?: () => void;
   onScheduleReconnect?: () => void;
-  onBeforeWakeReconnect?: () => void;
+  onBeforeWakeReconnect?: (force: boolean) => void;
   onVisibleWhileConnected?: () => void;
   onTokenChange?: () => void;
 }
 
 interface ManagedHostBrowserSocketHandle {
-  wake: () => void;
+  wake: (force?: boolean) => void;
   dispose: () => void;
 }
 
@@ -531,9 +531,10 @@ export function createManagedHostBrowserSocket(
     };
   };
 
-  const wake = (notifyWhenConnected = false) => {
+  const wake = (notifyWhenConnected = false, force = false) => {
     if (disposed) return;
     if (
+      !force &&
       typeof document !== 'undefined' &&
       shouldSleepHostBrowserStream(document.visibilityState)
     ) {
@@ -543,6 +544,14 @@ export function createManagedHostBrowserSocket(
       window.clearTimeout(hiddenSleepTimer);
       hiddenSleepTimer = null;
     }
+    if (force) {
+      sleeping = false;
+      closeSocketQuietly();
+      attempt = 0;
+      opts.onBeforeWakeReconnect?.(true);
+      connect();
+      return;
+    }
     if (sleeping || !activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
       sleeping = false;
       if (reconnectTimer !== null) {
@@ -550,7 +559,7 @@ export function createManagedHostBrowserSocket(
         reconnectTimer = null;
       }
       attempt = 0;
-      opts.onBeforeWakeReconnect?.();
+      opts.onBeforeWakeReconnect?.(false);
       connect();
       return;
     }
@@ -592,7 +601,7 @@ export function createManagedHostBrowserSocket(
     if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
       closeSocketQuietly();
       attempt = 0;
-      opts.onBeforeWakeReconnect?.();
+      opts.onBeforeWakeReconnect?.(false);
       connect();
     }
   });
@@ -605,7 +614,7 @@ export function createManagedHostBrowserSocket(
   document.addEventListener('visibilitychange', onVisibilityOrOnline);
 
   return {
-    wake: () => wake(false),
+    wake: (force = false) => wake(false, force),
     dispose: () => {
       disposed = true;
       unsubToken();

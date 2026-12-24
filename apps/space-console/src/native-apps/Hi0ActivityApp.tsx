@@ -33,6 +33,7 @@ import {
   formatDurationMs,
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
+import { OutputThumbnail } from '../components/OutputThumbnail';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -602,10 +603,10 @@ export function Hi0ActivityApp({
           >
             {item.isImage ? (
               <span className="hi0-act-deliverable__thumb">
-                <img
+                <OutputThumbnail
                   src={buildOutputThumbUrl(item.relPath, item.mtimeMs, 160)}
-                  alt=""
-                  loading="lazy"
+                  name={item.name}
+                  iconSize={14.5}
                 />
               </span>
             ) : (

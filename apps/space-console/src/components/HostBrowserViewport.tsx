@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { Button } from '../ui';
 import {
   buildHostBrowserWsUrl,
   computeContainedRect,
@@ -740,6 +741,34 @@ const HOST_BROWSER_IME_SINK_STYLE: React.CSSProperties = {
   caretColor: 'transparent',
 };
 
+export type HostBrowserStatusPillState =
+  | { visible: false }
+  | {
+      visible: true;
+      mode: 'connecting' | 'reconnecting';
+      showReconnectAction: boolean;
+    };
+
+export const HOST_BROWSER_CONNECT_STALL_MS = 4000;
+
+export function resolveHostBrowserStatusPill(
+  connectionState: 'connecting' | 'connected' | 'reconnecting',
+  hasFrame: boolean,
+  connectionStalled: boolean,
+): HostBrowserStatusPillState {
+  if (connectionState === 'reconnecting') {
+    return { visible: true, mode: 'reconnecting', showReconnectAction: true };
+  }
+  if (connectionState === 'connecting' && !hasFrame) {
+    return {
+      visible: true,
+      mode: 'connecting',
+      showReconnectAction: connectionStalled,
+    };
+  }
+  return { visible: false };
+}
+
 export function HostBrowserViewport({
   interactive,
   clientId = 'local-console',
@@ -758,7 +787,7 @@ export function HostBrowserViewport({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const wakeReconnectRef = useRef<() => void>(() => {});
+  const wakeReconnectRef = useRef<(force?: boolean) => void>(() => {});
 
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
@@ -788,6 +817,21 @@ export function HostBrowserViewport({
   }, []);
   const [hasFrame, setHasFrame] = useState(false);
   const hasFrameRef = useRef(false);
+  const [connectionStalled, setConnectionStalled] = useState(false);
+
+  useEffect(() => {
+    if (connectionState !== 'connecting' || hasFrame) {
+      setConnectionStalled(false);
+      return;
+    }
+    setConnectionStalled(false);
+    const timer = window.setTimeout(() => {
+      setConnectionStalled(true);
+    }, HOST_BROWSER_CONNECT_STALL_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [connectionState, hasFrame]);
 
   const [containerSize, setContainerSize] = useState<ViewportSizeLike>({ width: 0, height: 0 });
   const [serverViewport, setServerViewport] = useState<HostBrowserViewportSize | null>(remoteViewport);
@@ -1192,8 +1236,11 @@ export function HostBrowserViewport({
       onScheduleReconnect: () => {
         setConnectionState('reconnecting');
       },
-      onBeforeWakeReconnect: () => {
+      onBeforeWakeReconnect: (force) => {
         lastSentResizeSigRef.current = '';
+        if (force) {
+          setConnectionStalled(false);
+        }
       },
       onVisibleWhileConnected: () => {
         sendCurrentViewportResizeRef.current(false);
@@ -1597,12 +1644,45 @@ export function HostBrowserViewport({
         onBlur={handleImeBlur}
       />
 
-      {connectionState === 'reconnecting' ? (
-        <div className="hi0-host-browser-status" role="status">
-          <span className="hi0-host-browser-status__dot" aria-hidden="true" />
-          <span>{t('stage.status.reconnecting')}</span>
-        </div>
-      ) : null}
+      {(() => {
+        const statusPill = resolveHostBrowserStatusPill(
+          connectionState,
+          hasFrame,
+          connectionStalled,
+        );
+        if (!statusPill.visible) return null;
+        return (
+          <div
+            className={
+              statusPill.showReconnectAction
+                ? 'hi0-host-browser-status hi0-host-browser-status--action'
+                : 'hi0-host-browser-status'
+            }
+            role="status"
+            aria-live="polite"
+          >
+            <span className="hi0-host-browser-status__dot" aria-hidden="true" />
+            <span>
+              {statusPill.mode === 'reconnecting'
+                ? t('stage.status.reconnecting')
+                : t('stage.status.connecting')}
+            </span>
+            {statusPill.showReconnectAction ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="hi0-host-browser-status__action"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  wakeReconnectRef.current(true);
+                }}
+              >
+                {t('stage.status.reconnect')}
+              </Button>
+            ) : null}
+          </div>
+        );
+      })()}
     </div>
   );
 }
