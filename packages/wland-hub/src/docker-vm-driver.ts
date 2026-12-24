@@ -75,6 +75,9 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       '-v',
       `${this.appsDir}:/opt/hi0-apps`,
     ];
+    if (this.launcherToken) {
+      args.push('-v', `${this.getLauncherSecretDirPath()}:/run/hi0-launcher-secrets:ro`);
+    }
 
     if (typeof process.getuid === 'function') {
       args.push('-e', `HI0_HOST_UID=${process.getuid()}`);
@@ -83,9 +86,6 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       args.push('-e', `HI0_HOST_GID=${process.getgid()}`);
     }
     args.push('-e', `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || 'auto').trim() || 'auto'}`);
-    if (this.launcherToken) {
-      args.push('-e', `HI0_LAUNCHER_TOKEN=${this.launcherToken}`);
-    }
     if (this.egressPolicy) {
       args.push(
         '-e',
@@ -237,12 +237,19 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
         // Ignore
       }
       this.rotateLauncherToken();
+      this.writeLauncherSecretFile();
       await this.refreshEgressProxyEndpoint();
-      await this.execCliFn(this.buildContainerRunArgs(), 60_000);
+      try {
+        await this.execCliFn(this.buildContainerRunArgs(), 60_000);
+      } catch (err) {
+        this.cleanupLauncherSecretFile();
+        throw err;
+      }
     }
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.cleanupLauncherSecretFile();
     try {
       await this.execCliFn(['stop', '-t', '5', this.vmName], 20_000);
     } catch {

@@ -669,7 +669,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       ((command, args, env) =>
         spawn(command, args, {
           env,
-          stdio: ['ignore', 'ignore', 'pipe'],
+          stdio: ['pipe', 'ignore', 'pipe'],
           windowsHide: true,
         }));
   }
@@ -1191,7 +1191,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       `HI0_CHROMIUM_LODPI=${chromiumLodpi}`,
       `HI0_DISPLAY_PORT=${this.displayPort}`,
       `HI0_LAUNCHER_PORT=${this.launcherPort}`,
-      ...(this.launcherToken ? [`HI0_LAUNCHER_TOKEN=${this.launcherToken}`] : []),
+      ...(this.launcherToken ? ['HI0_LAUNCHER_TOKEN_STDIN=1'] : []),
       `HI0_SHM_SIZE=${this.shmSize}`,
       ...(this.egressPolicy
         ? [
@@ -1234,6 +1234,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await this.refreshEgressProxyEndpoint();
     const args = this.buildEntrypointCommandArgs();
     const proc = this.spawnWslFn(this.activeWslBin(), args, this.wslEnv());
+    if (this.launcherToken && proc.stdin) {
+      proc.stdin.on('error', () => {
+        // Ignore EPIPE if WSL exits before reading stdin
+      });
+      proc.stdin.end(`${this.launcherToken}\n`);
+    }
     this.guestEntryProc = proc;
     this.activeMappedPorts = { displayPort: this.displayPort, launcherPort: this.launcherPort };
     this.writePersistedPorts(this.displayPort, this.launcherPort);
