@@ -1739,33 +1739,6 @@
   box-shadow: 0 0 0 2px var(--hi0-accent-soft);
 }
 
-.hi0-macset__theme-grid.hi0-macset__orb-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.hi0-macset__orb-preview {
-  background: linear-gradient(155deg, #273244 0%, #141a24 100%);
-}
-
-.hi0-macset__orb-preview--auto {
-  background: linear-gradient(90deg, #e8eef6 0%, #e8eef6 50%, #161d29 50%, #161d29 100%);
-}
-
-.hi0-macset__orb-preview--cloud {
-  background: linear-gradient(155deg, #243043 0%, #121822 100%);
-}
-
-.hi0-macset__orb-preview--ink,
-.hi0-macset__orb-preview--nebula {
-  background: linear-gradient(155deg, #eef3f9 0%, #dce5f1 100%);
-}
-
-:root[data-theme='dark'] .hi0-macset__orb-preview--ink,
-:root[data-theme='dark'] .hi0-macset__orb-preview--nebula {
-  background: linear-gradient(155deg, #1b2433 0%, #0d121b 100%);
-}
-
 /* ── Voice Persona 2x4 Card Studio & Live Subtitle Preview ── */
 .hi0-macset__voice-section {
   padding: 13px 14px 14px;
@@ -1898,31 +1871,6 @@
 .hi0-macset__subtitle-muted {
   font-size: 12px;
   color: rgba(234, 240, 247, 0.56);
-}
-
-.hi0-macset__orb-swatch {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  box-shadow: 0 6px 14px rgb(0 0 0 / 26%);
-  flex-shrink: 0;
-}
-
-.hi0-macset__orb-swatch--single {
-  width: 40px;
-  height: 40px;
-}
-
-.hi0-macset__orb-auto-pair {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-@media (max-width: 620px) {
-  .hi0-macset__theme-grid.hi0-macset__orb-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 .hi0-macset__theme-preview--light {

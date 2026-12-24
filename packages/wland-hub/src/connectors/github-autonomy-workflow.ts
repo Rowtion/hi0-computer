@@ -33,20 +33,6 @@ export function buildGitHubIssueRoutingTag(repoFullName: string, issueNumber: nu
   return `[github:${repoFullName.trim()}#${issueNumber}]`;
 }
 
-export function parseGitHubRoutingTagFromTitle(
-  title: string,
-): { connector: 'github'; repo: string; issueNumber: number } | null {
-  const m = title.match(/\[github:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\]/);
-  if (!m || !m[1] || !m[2]) return null;
-  const num = Number(m[2]);
-  if (!Number.isInteger(num) || num <= 0) return null;
-  return {
-    connector: 'github',
-    repo: m[1],
-    issueNumber: num,
-  };
-}
-
 export function extractIssueNumberFromGitHubUrl(url: string | null | undefined): number | null {
   if (!url || typeof url !== 'string') return null;
   const m = url.match(/\/(?:issues|pulls|pull)\/(\d+)(?:$|[/?#])/i);
