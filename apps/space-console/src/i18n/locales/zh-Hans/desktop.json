@@ -451,5 +451,10 @@
   "feedback.wallpaperRemoveFailed": "无法移除自定义壁纸",
   "feedback.updateCheckFailed": "无法检查更新",
   "feedback.languageSaveFailed": "无法保存语言偏好",
-  "feedback.allowDomainFailed": "无法放行已拦截域名"
+  "feedback.allowDomainFailed": "无法放行已拦截域名",
+  "catalog.app.browser": "Chromium",
+  "desktop.launcher.keywords.activity": "activity 活动 执行流 产物 监控 board 灵动岛",
+  "desktop.launcher.keywords.settings": "设置 系统设置 settings 偏好 preferences",
+  "desktop.timer.dueTitle": "提醒时间到了",
+  "desktop.timer.defaultLabel": "计时器"
 }

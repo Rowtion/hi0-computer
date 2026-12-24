@@ -22,7 +22,7 @@ import {
 import { openInFinder } from '../settings/space-types';
 import { MacScrollArea } from '../components/MacScrollArea';
 import { OutputFileIcon } from '../components/OutputFileIcon';
-import { useI18n } from '../i18n';
+import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { hubFetch } from '../lib/hub-auth';
@@ -185,9 +185,10 @@ export async function allowBlockedEgressDomainViaApi(
 
 function resolveUserMeta(
   entry: Pick<LiveActivityEntry, 'userId' | 'userDisplayName' | 'userColor' | 'client'>,
+  defaultAdminLabel = i18nT('activity.adminName'),
 ): { id: string; label: string; color: string } {
   const id = entry.userId || entry.client || 'admin';
-  const label = entry.userDisplayName || entry.client || 'Hi0 Admin';
+  const label = entry.userDisplayName || entry.client || defaultAdminLabel;
   const color = entry.userColor || '#64748b';
   return { id, label, color };
 }
@@ -627,10 +628,10 @@ export function AgentActivityDrawer({
   );
 
   const pillUser = runningEntry
-    ? resolveUserMeta(runningEntry)
+    ? resolveUserMeta(runningEntry, t('activity.adminName'))
     : entries[0]
-      ? resolveUserMeta(entries[0])
-      : { id: 'admin', label: recentClientCount > 0 ? 'Agent' : 'Hi0', color: '#14b8a6' };
+      ? resolveUserMeta(entries[0], t('activity.adminName'))
+      : { id: 'admin', label: recentClientCount > 0 ? t('activity.defaultAgentName') : 'Hi0', color: '#14b8a6' };
 
   const reducedMotion = useReducedMotion() ?? false;
   const diSpring = reducedMotion

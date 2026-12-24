@@ -1933,7 +1933,7 @@ export function WlandStage({
       ...entries,
       createHostBrowserWindowEntry({
         key: HOST_BROWSER_WINDOW_KEY,
-        title: activeTab?.title || 'Chromium',
+        title: activeTab?.title || t('catalog.app.browser'),
         focused: isBrowserSpotlightFocused,
         maximized: browserMaximizedRef.current,
         minimized: hidden,

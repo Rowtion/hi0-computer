@@ -1,7 +1,7 @@
 import { Component, Fragment, type ErrorInfo, type ReactNode } from 'react';
-import { getLocale, t, type MessageKey } from '../i18n';
-import { formatCrashDetails } from '../lib/crash-report';
+import { useI18n, type LocaleId } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { formatCrashDetails } from '../lib/crash-report';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { HI0_ISSUES_URL } from '../settings/diagnostics-helpers';
@@ -24,12 +24,225 @@ interface AppErrorBoundaryState {
   retryNonce: number;
 }
 
-function safeTranslate(key: MessageKey, fallbackEn: string, fallbackZh: string): string {
-  try {
-    return t(key);
-  } catch {
-    return getLocale() === 'zh-Hans' ? fallbackZh : fallbackEn;
+export function AppErrorBoundaryFallback({
+  reloading,
+  isStaleChunk,
+  errorMessage = '',
+  errorStack = '',
+  componentStack = '',
+  copied = false,
+  onTryAgain,
+  onCopyDetails,
+  onReportIssue,
+}: {
+  reloading: boolean;
+  isStaleChunk: boolean;
+  errorMessage?: string;
+  errorStack?: string;
+  componentStack?: string;
+  copied?: boolean;
+  onTryAgain?: () => void;
+  onCopyDetails?: (locale: LocaleId) => void;
+  onReportIssue?: () => void;
+}) {
+  const { t, locale } = useI18n();
+
+  if (reloading) {
+    return (
+      <>
+        <ShellWindowChrome />
+        <div
+          role="status"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            display: 'grid',
+            placeItems: 'center',
+            background: 'var(--hi0-canvas, #f9f9fa)',
+            color: 'var(--hi0-ink-secondary, #525866)',
+            fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
+            fontSize: 13,
+          }}
+        >
+          {t('errorBoundary.refreshing')}
+        </div>
+      </>
+    );
   }
+
+  const title = isStaleChunk ? t('errorBoundary.staleChunk') : t('errorBoundary.unexpected');
+  const hint = t('errorBoundary.rootHint');
+  const diagnosticText =
+    errorMessage || errorStack || componentStack
+      ? formatCrashDetails({
+          version: HI0_APP_VERSION,
+          locale,
+          message: errorMessage,
+          stack: errorStack,
+          componentStack,
+        })
+      : '';
+
+  const secondaryButtonStyle = {
+    height: 30,
+    padding: '0 10px',
+    borderRadius: 8,
+    border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))',
+    background: 'var(--hi0-control, #f3f4f6)',
+    color: 'var(--hi0-ink, #111318)',
+    fontSize: 12.5,
+    fontWeight: 520,
+    cursor: 'pointer',
+  } as const;
+
+  const canTryAgain = !isStaleChunk && typeof onTryAgain === 'function';
+
+  return (
+    <>
+      <ShellWindowChrome />
+      <div
+        role="alert"
+        data-app-error-boundary="true"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          display: 'grid',
+          placeItems: 'center',
+          padding: 24,
+          background: 'var(--hi0-canvas, #f9f9fa)',
+          color: 'var(--hi0-ink, #111318)',
+          fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
+        }}
+      >
+        <div
+          style={{
+            width: 'min(440px, calc(100vw - 32px))',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+            padding: '16px 18px',
+            borderRadius: 12,
+            background: 'var(--hi0-card, #ffffff)',
+            border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.12))',
+            boxShadow: 'var(--hi0-shadow-resting)',
+            fontSize: 13,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <strong
+              style={{ fontSize: 14, fontWeight: 600, color: 'var(--hi0-ink-strong, #111318)' }}
+            >
+              {title}
+            </strong>
+            {!isStaleChunk ? (
+              <span
+                style={{ fontSize: 12.5, color: 'var(--hi0-ink-secondary, #525866)', lineHeight: 1.45 }}
+              >
+                {hint}
+              </span>
+            ) : null}
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            {canTryAgain ? (
+              <button
+                type="button"
+                onClick={onTryAgain}
+                style={{
+                  height: 30,
+                  padding: '0 13px',
+                  borderRadius: 8,
+                  border: 'none',
+                  background: 'var(--hi0-accent, #1868c4)',
+                  color: 'var(--hi0-accent-on, #ffffff)',
+                  fontSize: 12.5,
+                  fontWeight: 560,
+                  cursor: 'pointer',
+                }}
+              >
+                {t('errorBoundary.tryAgain')}
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => requestAppReload(true)}
+              style={{
+                height: 30,
+                padding: '0 13px',
+                borderRadius: 8,
+                border: canTryAgain
+                  ? '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))'
+                  : 'none',
+                background: canTryAgain
+                  ? 'var(--hi0-control, transparent)'
+                  : 'var(--hi0-accent, #1868c4)',
+                color: canTryAgain
+                  ? 'var(--hi0-ink-strong, #111318)'
+                  : 'var(--hi0-accent-on, #ffffff)',
+                fontSize: 12.5,
+                fontWeight: 550,
+                cursor: 'pointer',
+              }}
+            >
+              {t('errorBoundary.reload')}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onCopyDetails?.(locale)}
+              style={secondaryButtonStyle}
+            >
+              {copied ? t('errorBoundary.copiedDetails') : t('errorBoundary.copyDetails')}
+            </button>
+
+            <button type="button" onClick={onReportIssue} style={secondaryButtonStyle}>
+              {t('errorBoundary.reportIssue')}
+            </button>
+          </div>
+
+          {diagnosticText ? (
+            <details
+              style={{
+                borderTop: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
+                paddingTop: 10,
+              }}
+            >
+              <summary
+                style={{
+                  fontSize: 12,
+                  color: 'var(--hi0-ink-secondary, #525866)',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                {t('errorBoundary.detailsShow')}
+              </summary>
+              <pre
+                style={{
+                  margin: '8px 0 0',
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--hi0-canvas, #f5f6f8)',
+                  border: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
+                  color: 'var(--hi0-ink-secondary, #525866)',
+                  fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+                  fontSize: 11,
+                  lineHeight: 1.45,
+                  maxHeight: 160,
+                  overflow: 'auto',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                }}
+              >
+                {diagnosticText}
+              </pre>
+            </details>
+          ) : null}
+        </div>
+      </div>
+    </>
+  );
 }
 
 export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
@@ -100,16 +313,6 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
     }
   }
 
-  private buildCrashReport(): string {
-    return formatCrashDetails({
-      version: HI0_APP_VERSION,
-      locale: getLocale(),
-      message: this.state.errorMessage,
-      stack: this.state.errorStack,
-      componentStack: this.state.componentStack,
-    });
-  }
-
   private readonly handleTryAgain = (): void => {
     this.clearCopyTimer();
     this.setState((prev) => ({
@@ -124,9 +327,15 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
     }));
   };
 
-  private readonly handleCopyDetails = async (): Promise<void> => {
+  private readonly handleCopyDetails = async (locale: LocaleId): Promise<void> => {
     try {
-      const report = this.buildCrashReport();
+      const report = formatCrashDetails({
+        version: HI0_APP_VERSION,
+        locale,
+        message: this.state.errorMessage,
+        stack: this.state.errorStack,
+        componentStack: this.state.componentStack,
+      });
       const ok = await copyTextToClipboard(report);
       if (ok) {
         this.clearCopyTimer();
@@ -155,205 +364,20 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
     if (!this.state.hasError) {
       return <Fragment key={this.state.retryNonce}>{this.props.children}</Fragment>;
     }
-
-    if (this.state.reloading) {
-      return (
-        <>
-          <ShellWindowChrome />
-          <div
-            role="status"
-            style={{
-              position: 'fixed',
-              inset: 0,
-              display: 'grid',
-              placeItems: 'center',
-              background: 'var(--hi0-canvas, #f9f9fa)',
-              color: 'var(--hi0-ink-secondary, #525866)',
-              fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
-              fontSize: 13,
-            }}
-          >
-            {safeTranslate('errorBoundary.rootRefreshing', 'Refreshing interface…', '正在更新界面…')}
-          </div>
-        </>
-      );
-    }
-
-    const title = this.state.isStaleChunk
-      ? safeTranslate(
-          'errorBoundary.rootStaleTitle',
-          'Interface updated — reload required',
-          '界面版本已更新，需要重新加载',
-        )
-      : safeTranslate('errorBoundary.rootTitle', 'Something went wrong', '界面遇到意外错误');
-
-    const hint = safeTranslate(
-      'errorBoundary.rootHint',
-      'Try recovering the interface first, or reload if the issue persists.',
-      '你可以先尝试恢复界面；如果问题仍存在，再重新加载。',
-    );
-
-    const diagnosticText = this.buildCrashReport();
-
-    const secondaryButtonStyle = {
-      height: 30,
-      padding: '0 10px',
-      borderRadius: 8,
-      border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))',
-      background: 'var(--hi0-control, #f3f4f6)',
-      color: 'var(--hi0-ink, #111318)',
-      fontSize: 12.5,
-      fontWeight: 520,
-      cursor: 'pointer',
-    } as const;
-
     return (
-      <>
-        <ShellWindowChrome />
-        <div
-          role="alert"
-          data-app-error-boundary="true"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            display: 'grid',
-            placeItems: 'center',
-            padding: 24,
-            background: 'var(--hi0-canvas, #f9f9fa)',
-            color: 'var(--hi0-ink, #111318)',
-            fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
-          }}
-        >
-          <div
-            style={{
-              width: 'min(440px, calc(100vw - 32px))',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-              padding: '16px 18px',
-              borderRadius: 12,
-              background: 'var(--hi0-card, #ffffff)',
-              border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.12))',
-              boxShadow: 'var(--hi0-shadow-resting)',
-              fontSize: 13,
-            }}
-          >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <strong style={{ fontSize: 14, fontWeight: 600, color: 'var(--hi0-ink-strong, #111318)' }}>
-                {title}
-              </strong>
-              {!this.state.isStaleChunk ? (
-                <span style={{ fontSize: 12.5, color: 'var(--hi0-ink-secondary, #525866)', lineHeight: 1.45 }}>
-                  {hint}
-                </span>
-              ) : null}
-            </div>
-
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-              {!this.state.isStaleChunk ? (
-                <button
-                  type="button"
-                  onClick={this.handleTryAgain}
-                  style={{
-                    height: 30,
-                    padding: '0 13px',
-                    borderRadius: 8,
-                    border: 'none',
-                    background: 'var(--hi0-accent, #1868c4)',
-                    color: 'var(--hi0-accent-on, #ffffff)',
-                    fontSize: 12.5,
-                    fontWeight: 560,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {safeTranslate('errorBoundary.tryAgain', 'Try again', '重试')}
-                </button>
-              ) : null}
-
-              <button
-                type="button"
-                onClick={() => requestAppReload(true)}
-                style={{
-                  height: 30,
-                  padding: '0 13px',
-                  borderRadius: 8,
-                  border: this.state.isStaleChunk
-                    ? 'none'
-                    : '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))',
-                  background: this.state.isStaleChunk
-                    ? 'var(--hi0-accent, #1868c4)'
-                    : 'var(--hi0-control, transparent)',
-                  color: this.state.isStaleChunk
-                    ? 'var(--hi0-accent-on, #ffffff)'
-                    : 'var(--hi0-ink-strong, #111318)',
-                  fontSize: 12.5,
-                  fontWeight: 550,
-                  cursor: 'pointer',
-                }}
-              >
-                {safeTranslate('errorBoundary.reload', 'Reload', '重新加载')}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void this.handleCopyDetails()}
-                style={secondaryButtonStyle}
-              >
-                {this.state.copied
-                  ? safeTranslate('common.copied', 'Copied', '已复制')
-                  : safeTranslate('errorBoundary.copyDetails', 'Copy details', '复制详情')}
-              </button>
-
-              <button
-                type="button"
-                onClick={this.handleReportIssue}
-                style={secondaryButtonStyle}
-              >
-                {safeTranslate('settings.support.reportIssue', 'Report Issue', '反馈问题')}
-              </button>
-            </div>
-
-            {diagnosticText ? (
-              <details
-                style={{
-                  borderTop: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
-                  paddingTop: 10,
-                }}
-              >
-                <summary
-                  style={{
-                    fontSize: 12,
-                    color: 'var(--hi0-ink-secondary, #525866)',
-                    cursor: 'pointer',
-                    userSelect: 'none',
-                  }}
-                >
-                  {safeTranslate('errorBoundary.detailsShow', 'Technical details', '技术详情')}
-                </summary>
-                <pre
-                  style={{
-                    margin: '8px 0 0',
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    background: 'var(--hi0-canvas, #f5f6f8)',
-                    border: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
-                    color: 'var(--hi0-ink-secondary, #525866)',
-                    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-                    fontSize: 11,
-                    lineHeight: 1.45,
-                    maxHeight: 160,
-                    overflow: 'auto',
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
-                  }}
-                >
-                  {diagnosticText}
-                </pre>
-              </details>
-            ) : null}
-          </div>
-        </div>
-      </>
+      <AppErrorBoundaryFallback
+        reloading={this.state.reloading}
+        isStaleChunk={this.state.isStaleChunk}
+        errorMessage={this.state.errorMessage}
+        errorStack={this.state.errorStack}
+        componentStack={this.state.componentStack}
+        copied={this.state.copied}
+        onTryAgain={this.handleTryAgain}
+        onCopyDetails={(locale) => {
+          void this.handleCopyDetails(locale);
+        }}
+        onReportIssue={this.handleReportIssue}
+      />
     );
   }
 }
