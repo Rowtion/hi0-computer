@@ -288,7 +288,7 @@
   align-items: center;
   justify-content: center;
   background: rgba(24, 104, 196, 0.12);
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
 }
 
 :root[data-theme='dark'] .hi0-stage-dropzone__icon {
