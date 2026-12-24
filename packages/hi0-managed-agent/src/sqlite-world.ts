@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { world, type Durability, type World, type WorldLease, type WorldOptions } from 'libfx/durable-world';
 
 const encoder = new TextEncoder();
@@ -174,8 +174,23 @@ export interface SqliteDurableWorldOptions {
   storeKey?: string;
   /** Poll interval in ms for cross-connection stream tailing fallback. Default 200ms. */
   streamPollMs?: number;
+  /** Flush window in ms for batching stream chunk writes. Default 30ms. */
+  streamFlushWindowMs?: number;
+  /** Max buffered bytes per stream before flushing immediately. Default 2048 bytes. */
+  streamFlushMaxBytes?: number;
   /** Maximum queue delivery attempts before marking a poisoned message failed. Default 16. */
   maxQueueAttempts?: number;
+}
+
+const DEFAULT_STREAM_FLUSH_WINDOW_MS = 30;
+const DEFAULT_STREAM_FLUSH_MAX_BYTES = 2048;
+
+interface PendingStreamBatch {
+  runId: string;
+  name: string;
+  chunks: Array<string | Uint8Array>;
+  bytes: number;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 interface EventRow {
@@ -256,8 +271,15 @@ export class SqliteDurableWorld implements World {
   private readonly handlers = new Map<string, (request: Request) => Promise<Response>>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly inFlight = new Set<Promise<void>>();
+  private readonly pendingStreamBatches = new Map<string, PendingStreamBatch>();
+  private readonly closedStreams = new Set<string>();
   private readonly streamPollMs: number;
+  private readonly streamFlushWindowMs: number;
+  private readonly streamFlushMaxBytes: number;
   private readonly maxQueueAttempts: number;
+  private readonly stmtSelectStreamMeta: StatementSync;
+  private readonly stmtInsertStreamChunk: StatementSync;
+  private readonly stmtUpsertStreamMeta: StatementSync;
   private closed = false;
   private txCounter = 0;
   private drainErrorStreak = 0;
@@ -291,9 +313,32 @@ export class SqliteDurableWorld implements World {
     this.bootId = options.bootId ?? randomUUID();
     this.streamBus.setMaxListeners(0);
     this.streamPollMs = options.streamPollMs ?? 200;
+    this.streamFlushWindowMs = Math.max(
+      0,
+      options.streamFlushWindowMs ?? DEFAULT_STREAM_FLUSH_WINDOW_MS,
+    );
+    this.streamFlushMaxBytes = Math.max(
+      1,
+      options.streamFlushMaxBytes ?? DEFAULT_STREAM_FLUSH_MAX_BYTES,
+    );
     this.maxQueueAttempts = options.maxQueueAttempts ?? 16;
 
     this.initSchema();
+    this.stmtSelectStreamMeta = this.db.prepare(
+      'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
+    );
+    this.stmtInsertStreamChunk = this.db.prepare(
+      `INSERT INTO fx_world_stream_chunks (
+        run_id, stream_name, chunk_index, is_text, data, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpsertStreamMeta = this.db.prepare(
+      `INSERT INTO fx_world_streams (run_id, stream_name, next_index, closed, updated_at)
+       VALUES (?, ?, ?, 0, ?)
+       ON CONFLICT(run_id, stream_name) DO UPDATE SET
+         next_index = excluded.next_index,
+         updated_at = excluded.updated_at`,
+    );
     this.recoverOrphanedQueueDeliveries();
 
     this.events = {
@@ -780,6 +825,52 @@ export class SqliteDurableWorld implements World {
     return `stream:${runId}:${name}`;
   }
 
+  private streamBatchKey(runId: string, name: string): string {
+    return `${runId}\0${name}`;
+  }
+
+  private flushStreamChunksSync(runId: string, name: string): void {
+    const key = this.streamBatchKey(runId, name);
+    const batch = this.pendingStreamBatches.get(key);
+    if (!batch || batch.chunks.length === 0) return;
+
+    if (batch.timer !== null) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+    this.pendingStreamBatches.delete(key);
+
+    this.runInSavepoint(() => {
+      const now = Date.now();
+      const meta = this.stmtSelectStreamMeta.get(runId, name) as
+        | { next_index: number; closed: number }
+        | undefined;
+
+      if (meta?.closed === 1) {
+        this.closedStreams.add(key);
+        throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
+      }
+
+      let nextIndex = meta?.next_index ?? 0;
+      for (const chunk of batch.chunks) {
+        const isText = typeof chunk === 'string' ? 1 : 0;
+        const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
+        this.stmtInsertStreamChunk.run(runId, name, nextIndex, isText, bytes, now);
+        nextIndex += 1;
+      }
+
+      this.stmtUpsertStreamMeta.run(runId, name, nextIndex, now);
+    });
+
+    this.streamBus.emit(this.streamChannel(runId, name));
+  }
+
+  private flushAllPendingStreamChunks(): void {
+    for (const batch of [...this.pendingStreamBatches.values()]) {
+      this.flushStreamChunksSync(batch.runId, batch.name);
+    }
+  }
+
   private async writeStreamChunks(
     runId: string,
     name: string,
@@ -790,47 +881,47 @@ export class SqliteDurableWorld implements World {
     }
     if (chunks.length === 0) return;
 
-    this.runInSavepoint(() => {
-      const now = Date.now();
-      const meta = this.db
-        .prepare(
-          'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
-        )
-        .get(runId, name) as { next_index: number; closed: number } | undefined;
+    const key = this.streamBatchKey(runId, name);
+    if (this.closedStreams.has(key)) {
+      throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
+    }
 
-      if (meta?.closed === 1) {
-        throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
-      }
+    let batch = this.pendingStreamBatches.get(key);
+    if (!batch) {
+      batch = { runId, name, chunks: [], bytes: 0, timer: null };
+      this.pendingStreamBatches.set(key, batch);
+    }
 
-      let nextIndex = meta?.next_index ?? 0;
-      const insertChunk = this.db.prepare(
-        `INSERT INTO fx_world_stream_chunks (
-          run_id, stream_name, chunk_index, is_text, data, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)`,
-      );
+    for (const chunk of chunks) {
+      batch.chunks.push(chunk);
+      batch.bytes +=
+        typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.byteLength;
+    }
 
-      for (const chunk of chunks) {
-        const isText = typeof chunk === 'string' ? 1 : 0;
-        const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
-        insertChunk.run(runId, name, nextIndex, isText, bytes, now);
-        nextIndex += 1;
-      }
+    if (
+      this.streamFlushWindowMs <= 0 ||
+      batch.bytes >= this.streamFlushMaxBytes ||
+      this.streamBus.listenerCount(this.streamChannel(runId, name)) > 0
+    ) {
+      this.flushStreamChunksSync(runId, name);
+      return;
+    }
 
-      this.db
-        .prepare(
-          `INSERT INTO fx_world_streams (run_id, stream_name, next_index, closed, updated_at)
-           VALUES (?, ?, ?, 0, ?)
-           ON CONFLICT(run_id, stream_name) DO UPDATE SET
-             next_index = excluded.next_index,
-             updated_at = excluded.updated_at`,
-        )
-        .run(runId, name, nextIndex, now);
-    });
-
-    this.streamBus.emit(this.streamChannel(runId, name));
+    if (batch.timer === null) {
+      batch.timer = setTimeout(() => {
+        if (this.closed) return;
+        try {
+          this.flushStreamChunksSync(runId, name);
+        } catch {
+          // Stream may have been closed concurrently
+        }
+      }, this.streamFlushWindowMs);
+      batch.timer.unref?.();
+    }
   }
 
   private async closeStream(runId: string, name: string): Promise<void> {
+    this.flushStreamChunksSync(runId, name);
     const now = Date.now();
     this.db
       .prepare(
@@ -841,6 +932,7 @@ export class SqliteDurableWorld implements World {
            updated_at = excluded.updated_at`,
       )
       .run(runId, name, now);
+    this.closedStreams.add(this.streamBatchKey(runId, name));
     this.streamBus.emit(this.streamChannel(runId, name));
   }
 
@@ -848,11 +940,10 @@ export class SqliteDurableWorld implements World {
     runId: string,
     name: string,
   ): Promise<{ tailIndex: number; done: boolean }> {
-    const meta = this.db
-      .prepare(
-        'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
-      )
-      .get(runId, name) as { next_index: number; closed: number } | undefined;
+    this.flushStreamChunksSync(runId, name);
+    const meta = this.stmtSelectStreamMeta.get(runId, name) as
+      | { next_index: number; closed: number }
+      | undefined;
 
     if (!meta) {
       return { tailIndex: -1, done: false };
@@ -873,17 +964,16 @@ export class SqliteDurableWorld implements World {
     hasMore: boolean;
     done: boolean;
   }> {
+    this.flushStreamChunksSync(runId, name);
     const limit = Math.max(1, Math.min(1000, options?.limit ?? 100));
     const startIndex =
       options?.cursor !== undefined && options.cursor !== ''
         ? Math.max(0, Number(options.cursor) || 0)
         : 0;
 
-    const meta = this.db
-      .prepare(
-        'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
-      )
-      .get(runId, name) as { next_index: number; closed: number } | undefined;
+    const meta = this.stmtSelectStreamMeta.get(runId, name) as
+      | { next_index: number; closed: number }
+      | undefined;
 
     if (!meta) {
       return { data: [], cursor: null, hasMore: false, done: false };
@@ -948,11 +1038,10 @@ export class SqliteDurableWorld implements World {
       },
       pull: async (controller) => {
         while (!cancelled && !this.closed) {
-          const meta = this.db
-            .prepare(
-              'SELECT next_index, closed FROM fx_world_streams WHERE run_id = ? AND stream_name = ?',
-            )
-            .get(runId, name) as { next_index: number; closed: number } | undefined;
+          this.flushStreamChunksSync(runId, name);
+          const meta = this.stmtSelectStreamMeta.get(runId, name) as
+            | { next_index: number; closed: number }
+            | undefined;
 
           if (cursor === null) {
             const total = meta?.next_index ?? 0;
@@ -1434,13 +1523,26 @@ export class SqliteDurableWorld implements World {
   }
 
   async flush(): Promise<void> {
+    this.flushAllPendingStreamChunks();
     while (this.inFlight.size > 0) {
       await Promise.allSettled([...this.inFlight]);
+      this.flushAllPendingStreamChunks();
     }
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
+    try {
+      this.flushAllPendingStreamChunks();
+    } catch {
+      // Ignore flush failures during shutdown
+    }
+    for (const batch of this.pendingStreamBatches.values()) {
+      if (batch.timer !== null) {
+        clearTimeout(batch.timer);
+      }
+    }
+    this.pendingStreamBatches.clear();
     this.closed = true;
     for (const timer of this.timers) {
       clearTimeout(timer);
