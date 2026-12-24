@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import type { ToolResponse } from '@hi0/protocol';
 import { createMcpHttpRouteHandler, type McpHttpRouteDeps } from '../src/routes/mcp-http-routes.js';
 import type { OsUser } from '../src/users.js';
+import { AppleContainerVmDriver, type VmStatus } from '../src/vm-driver.js';
 
 function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
   const endedSessions: string[] = [];
@@ -710,5 +714,340 @@ test('POST /mcp notifications/cancelled requires auth, enforces session ownershi
     for (const resolve of resolvers.values()) resolve();
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('MCP HTTP initialize and static resource discovery never block on vm.status(), use cached status hints when warm, and keep live vm.status() for resources/read', async () => {
+  let liveStatusCalls = 0;
+  let cachedStatus: VmStatus | null = null;
+  let releaseDelayedStatus = () => {};
+  let shouldDelayStatus = true;
+
+  const liveVmStatus: VmStatus = {
+    runtime: 'docker',
+    vmName: 'hi0-computer',
+    image: 'hi0-runtime:v1',
+    guestArch: 'amd64',
+    vmRunning: true,
+    waylandReady: true,
+    firewallActive: true,
+    blockedCidrs: [],
+    resources: {
+      cpuCores: 4,
+      memoryTotalMb: 4096,
+      memoryAvailableMb: 2048,
+      diskTotalGb: 100,
+      diskFreeGb: 42,
+    },
+    workspaceDir: '/workspace',
+    linkedFolders: [],
+    apps: [
+      {
+        id: 'chromium',
+        title: 'Chromium',
+        kind: 'desktop',
+        installed: true,
+        preinstalled: true,
+        running: true,
+        pid: 1234,
+      },
+    ],
+  };
+
+  const { handler } = createHarness({
+    maxSessions: 10,
+    vm: {
+      status: async () => {
+        liveStatusCalls += 1;
+        if (shouldDelayStatus) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 4_000);
+            timer.unref?.();
+            releaseDelayedStatus = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+        }
+        return liveVmStatus;
+      },
+      getCachedStatus: () => cachedStatus,
+    },
+  });
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const handled = await handler.handleRequest(req, res, url);
+    if (!handled) {
+      res.writeHead(404);
+      res.end('not handled');
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer valid-tok',
+  };
+
+  try {
+    // 1. Cold cache: initialize returns immediately without awaiting vm.status() and omits resource hints
+    const coldStart = Date.now();
+    const coldInitRes = await fetch(`${baseUrl}/mcp?user=codex`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'codex' } },
+      }),
+    });
+    const coldElapsedMs = Date.now() - coldStart;
+    assert.equal(coldInitRes.status, 200);
+    assert.ok(coldElapsedMs < 500, `Cold initialize must return immediately, took ${coldElapsedMs}ms`);
+    assert.equal(liveStatusCalls, 0, 'initialize must not await live vm.status()');
+    const sid = coldInitRes.headers.get('mcp-session-id');
+    assert.ok(sid);
+    const coldInitJson = (await coldInitRes.json()) as {
+      jsonrpc: string;
+      id: number;
+      result: {
+        protocolVersion: string;
+        capabilities: Record<string, unknown>;
+        serverInfo: { name: string };
+        instructions: string;
+      };
+    };
+    assert.equal(coldInitJson.jsonrpc, '2.0');
+    assert.equal(coldInitJson.id, 1);
+    assert.equal(coldInitJson.result.protocolVersion, '2025-03-26');
+    assert.equal(coldInitJson.result.serverInfo.name, 'hi0-computer');
+    assert.doesNotMatch(coldInitJson.result.instructions, /resources:/);
+
+    // 2. Warm cache: initialize returns immediately and includes CPU, memory, and disk hints
+    cachedStatus = liveVmStatus;
+    const warmStart = Date.now();
+    const warmInitRes = await fetch(`${baseUrl}/mcp?user=codex`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'codex' } },
+      }),
+    });
+    const warmElapsedMs = Date.now() - warmStart;
+    assert.equal(warmInitRes.status, 200);
+    assert.ok(warmElapsedMs < 500, `Warm initialize must return immediately, took ${warmElapsedMs}ms`);
+    assert.equal(liveStatusCalls, 0);
+    const warmInitJson = (await warmInitRes.json()) as {
+      result: { instructions: string };
+    };
+    assert.match(
+      warmInitJson.result.instructions,
+      /resources: 4 vCPU, 4096 MB RAM \(2048 MB free\), 42 GB disk free/,
+    );
+
+    // 3. Static resources/list and resources/templates/list return immediately without calling vm.status()
+    const listStart = Date.now();
+    const listRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} }),
+    });
+    const listElapsedMs = Date.now() - listStart;
+    assert.equal(listRes.status, 200);
+    assert.ok(listElapsedMs < 500, `resources/list must return immediately, took ${listElapsedMs}ms`);
+    const listJson = (await listRes.json()) as {
+      jsonrpc: string;
+      id: number;
+      result: { resources: Array<{ uri: string; name: string; mimeType: string }> };
+    };
+    assert.equal(listJson.jsonrpc, '2.0');
+    assert.equal(listJson.id, 3);
+    assert.deepEqual(
+      listJson.result.resources.map((r) => r.uri),
+      ['hi0://space/overview'],
+    );
+
+    const templatesRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'resources/templates/list',
+        params: {},
+      }),
+    });
+    assert.equal(templatesRes.status, 200);
+    assert.deepEqual(await templatesRes.json(), {
+      jsonrpc: '2.0',
+      id: 4,
+      result: { resourceTemplates: [] },
+    });
+    assert.equal(liveStatusCalls, 0, 'Static resource discovery must not call vm.status()');
+
+    // 4. resources/read for hi0://space/overview still queries live vm.status()
+    shouldDelayStatus = false;
+    const readRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'resources/read',
+        params: { uri: 'hi0://space/overview' },
+      }),
+    });
+    assert.equal(readRes.status, 200);
+    assert.equal(liveStatusCalls, 1, 'resources/read for hi0://space/overview must query live vm.status()');
+    const readJson = (await readRes.json()) as {
+      result: { contents: Array<{ uri: string; text: string }> };
+    };
+    const overview = JSON.parse(readJson.result.contents[0]?.text ?? '{}') as {
+      vmRunning: boolean;
+      waylandReady: boolean;
+      resources?: { cpuCores?: number; memoryTotalMb?: number; diskFreeGb?: number };
+      installedApps?: Array<{ id: string }>;
+    };
+    assert.equal(overview.vmRunning, true);
+    assert.equal(overview.waylandReady, true);
+    assert.equal(overview.resources?.cpuCores, 4);
+    assert.equal(overview.resources?.memoryTotalMb, 4096);
+    assert.equal(overview.resources?.diskFreeGb, 42);
+    assert.ok(overview.installedApps?.some((a) => a.id === 'chromium'));
+  } finally {
+    releaseDelayedStatus();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('BaseHttpGuestVmDriver.getCachedStatus caches snapshots with TTL, coalesces background refreshes, and clears on reset/restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-vm-status-cache-'));
+  let healthCalls = 0;
+  let failHealth = false;
+  let hasSlowHealthPending = false;
+  let resolveSlowHealth = () => {};
+  let slowHealth = false;
+
+  const launcher = createServer((_req, res) => {
+    healthCalls += 1;
+    const finish = () => {
+      if (failHealth) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          waylandReady: true,
+          firewallActive: true,
+          blockedCidrs: [],
+          resources: {
+            cpuCores: 4,
+            memoryTotalMb: 4096,
+            memoryAvailableMb: 3000,
+            diskTotalGb: 100,
+            diskFreeGb: 64,
+          },
+          apps: [],
+        }),
+      );
+    };
+    if (slowHealth) {
+      hasSlowHealthPending = true;
+      resolveSlowHealth = () => {
+        hasSlowHealthPending = false;
+        finish();
+      };
+      return;
+    }
+    finish();
+  });
+  await new Promise<void>((resolve) => launcher.listen(0, '127.0.0.1', resolve));
+  const launcherAddr = launcher.address();
+  assert.ok(launcherAddr && typeof launcherAddr === 'object');
+
+  try {
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcherAddr.port,
+      cpus: 4,
+      memory: '4G',
+      execContainer: async (args) => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') return '[]';
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // 1. Cold cache: repeated getCachedStatus() calls return null immediately and coalesce into one background status() refresh
+    slowHealth = true;
+    assert.equal(vm.getCachedStatus(), null);
+    assert.equal(vm.getCachedStatus(), null);
+    assert.equal(vm.getCachedStatus(), null);
+    const deadline = Date.now() + 2000;
+    while (!hasSlowHealthPending && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(healthCalls, 1, 'Repeated cold getCachedStatus() calls must coalesce into one /health request');
+    resolveSlowHealth();
+    resolveSlowHealth = () => {};
+    slowHealth = false;
+
+    const warmDeadline = Date.now() + 2000;
+    while (vm.getCachedStatus() === null && Date.now() < warmDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const cached = vm.getCachedStatus();
+    assert.ok(cached, 'Background refresh should warm the status cache');
+    assert.equal(cached.vmRunning, true);
+    assert.equal(cached.resources?.cpuCores, 4);
+    assert.equal(cached.resources?.memoryTotalMb, 4096);
+    assert.equal(cached.resources?.diskFreeGb, 64);
+
+    // 2. Warm cache hit within TTL does not issue another /health request
+    const callsBeforeHit = healthCalls;
+    assert.equal(vm.getCachedStatus(15_000)?.resources?.diskFreeGb, 64);
+    assert.equal(healthCalls, callsBeforeHit);
+
+    // 3. Expired TTL (maxAgeMs=0) returns null and triggers one background refresh
+    assert.equal(vm.getCachedStatus(0), null);
+    const refreshDeadline = Date.now() + 2000;
+    while (healthCalls === callsBeforeHit && Date.now() < refreshDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(healthCalls, callsBeforeHit + 1);
+
+    // 4. Lifecycle reset clears the cached status before repopulating via waitForGuestReadyUnlocked()
+    const resetStatus = await vm.reset();
+    assert.equal(resetStatus.waylandReady, true);
+    assert.equal(vm.getCachedStatus()?.waylandReady, true);
+
+    // 5. Failed background refresh is swallowed without throwing
+    failHealth = true;
+    assert.equal(vm.getCachedStatus(0), null);
+    await new Promise((r) => setTimeout(r, 50));
+  } finally {
+    if (hasSlowHealthPending) resolveSlowHealth();
+    launcher.closeAllConnections?.();
+    await new Promise<void>((resolve) => launcher.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
   }
 });

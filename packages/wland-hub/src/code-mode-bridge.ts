@@ -211,7 +211,7 @@ export class CodeModeDispatcher {
     opts?: { idleTimeoutMs?: number },
   ) {
     this.buildSpawnSpec = buildSpawnSpec;
-    this.idleTimeoutMs = opts?.idleTimeoutMs ?? 5 * 60_000;
+    this.idleTimeoutMs = opts?.idleTimeoutMs ?? 30 * 60_000;
   }
 
   stats(): { spawns: number; executions: number; alive: boolean } {
@@ -556,6 +556,23 @@ export class CodeModeDispatcher {
         }
       }, 900);
       run.abortFallbackTimer.unref();
+    }
+  }
+
+  /**
+   * Eagerly boots the persistent Code Mode dispatcher in the background so the first
+   * `hi0_execute` call avoids cold-start latency. Swallows startup errors so background
+   * warmup never crashes the hub.
+   */
+  async warmup(): Promise<void> {
+    if (this.closed) return;
+    try {
+      await this.ensureReady();
+      if (!this.closed && this.runs.size === 0) {
+        this.scheduleIdleReap();
+      }
+    } catch {
+      // Non-fatal: next execute() will retry ensureReady() on demand
     }
   }
 

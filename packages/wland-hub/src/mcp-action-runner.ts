@@ -171,8 +171,10 @@ export function createMcpActionRunner(deps: {
     trigger: ShellWakeTrigger;
     sessionKey?: string;
   }) => void;
+  snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
 }) {
   let actionSeq = 0;
+  const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
 
   function redactArbitraryValue(value: unknown, depth = 0): unknown {
     if (depth > 8 || value === null || value === undefined) return value;
@@ -436,13 +438,15 @@ export function createMcpActionRunner(deps: {
       tool === 'ui_screenshot' &&
       typeof effectiveInput.saveAs === 'string' &&
       effectiveInput.saveAs.trim().length > 0;
+    const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
     const shouldDiffWorkspace =
-      tool === 'shell_exec' ||
-      tool === 'hi0_execute' ||
-      isMutatingWorkspaceFiles ||
-      hasScreenshotSaveAs;
+      !isNestedCodeMode &&
+      (tool === 'shell_exec' ||
+        tool === 'hi0_execute' ||
+        isMutatingWorkspaceFiles ||
+        hasScreenshotSaveAs);
     const wsBefore = shouldDiffWorkspace
-      ? snapshotWorkspaceTree(currentSpaceState.spaceDir || deps.workspaceDir)
+      ? await takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir)
       : null;
 
     deps.broadcastControlEvent({
@@ -529,7 +533,6 @@ export function createMcpActionRunner(deps: {
     }
 
     const isBuiltinToolCall = meta?.client === 'hi0-builtin';
-    const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
 
     {
       const preSnap = deps.arbiter.getSnapshot();
@@ -2409,7 +2412,7 @@ export function createMcpActionRunner(deps: {
     const elapsedMs = resAt - startedAt;
     const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
     const workspaceDiff = wsBefore
-      ? diffWorkspaceTree(wsBefore, snapshotWorkspaceTree(wsRoot))
+      ? diffWorkspaceTree(wsBefore, await takeWorkspaceSnapshot(wsRoot))
       : [];
 
     entry.finishedAt = Date.now();
