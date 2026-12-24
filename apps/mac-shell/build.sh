@@ -73,6 +73,8 @@ swiftc -O -target arm64-apple-macosx15.0 \
   -framework WebKit \
   -framework AVFoundation \
   -framework Security \
+  "$ROOT_DIR/apps/mac-shell/Sources/MacShellCore/"*.swift \
+  "$ROOT_DIR/apps/mac-shell/Sources/LifecycleGuards.swift" \
   "$ROOT_DIR/apps/mac-shell/Sources/main.swift" \
   -o "$MACOS_DIR/Hi0"
 
@@ -204,7 +206,7 @@ PY
       ]);
       if (typeof srv.createHubServer !== "function") throw new Error("missing createHubServer");
       if (typeof mcp !== "object" || !mcp) throw new Error("missing mcp-server export");
-      const ok = managed.smokeTestInteractiveHtmlApp("<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>");
+      const ok = await managed.smokeTestInteractiveHtmlApp("<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>");
       if (!ok || !ok.ok) throw new Error("bundled smokeTestInteractiveHtmlApp failed: " + JSON.stringify(ok));
       // Boot a real ephemeral Hub on port:0 using the bundled Node binary to catch runtime incompatibilities (e.g. SQLite modules) at build time
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hi0-bundle-boot-"));

@@ -1,15 +1,12 @@
-import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import {
   computeFileSha256,
   downloadSingleStream,
   downloadVerifiedFile,
 } from './download-manager.js';
-
-const execFileAsync = promisify(execFile);
+import { execHostCommand } from './platform.js';
 
 export const APPLE_CONTAINER_VERSION = '1.7.1';
 export const APPLE_CONTAINER_PKG_FILENAME = `container-${APPLE_CONTAINER_VERSION}-installer-signed.pkg`;
@@ -67,16 +64,24 @@ export interface AppleContainerKernelMirrorOptions {
   binaryName?: string;
   expectedBinarySha256?: string;
   fetchFn?: typeof fetch;
-  extractTarGzFn?: (archivePath: string, targetDir: string) => Promise<void>;
-  runContainer: (args: string[], timeoutMs?: number) => Promise<string>;
+  extractTarGzFn?: (archivePath: string, targetDir: string, signal?: AbortSignal) => Promise<void>;
+  runContainer: (args: string[], timeoutMs?: number, signal?: AbortSignal) => Promise<string>;
+  signal?: AbortSignal;
 }
 
 async function defaultOpenPkg(pkgPath: string): Promise<void> {
-  await execFileAsync('open', [pkgPath], { timeout: 15_000 });
+  await execHostCommand('open', [pkgPath], { timeout: 15_000 });
 }
 
-async function defaultExtractTarGz(archivePath: string, targetDir: string): Promise<void> {
-  await execFileAsync('tar', ['-xzf', archivePath, '-C', targetDir], { timeout: 30_000 });
+async function defaultExtractTarGz(
+  archivePath: string,
+  targetDir: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await execHostCommand('tar', ['-xzf', archivePath, '-C', targetDir], {
+    timeout: 30_000,
+    signal,
+  });
 }
 
 export class AppleContainerInstaller {
@@ -207,6 +212,7 @@ export class AppleContainerInstaller {
 export async function ensureAppleContainerKernelFromMirror(
   options: AppleContainerKernelMirrorOptions,
 ): Promise<{ installed: boolean; skipped: boolean }> {
+  options.signal?.throwIfAborted();
   const homeDir = options.homeDir ?? homedir();
   const defaultKernelLink = join(
     homeDir,
@@ -239,6 +245,7 @@ export async function ensureAppleContainerKernelFromMirror(
       destPath: archivePath,
       fetchFn,
       stallTimeoutMs: 30_000,
+      signal: options.signal,
     });
 
     const archiveSha = await computeFileSha256(archivePath);
@@ -248,7 +255,8 @@ export async function ensureAppleContainerKernelFromMirror(
       );
     }
 
-    await extractTarGzFn(archivePath, workDir);
+    options.signal?.throwIfAborted();
+    await extractTarGzFn(archivePath, workDir, options.signal);
     const extractedBinaryPath = join(workDir, binaryName);
     if (!existsSync(extractedBinaryPath)) {
       throw new Error(`Extracted kernel binary missing: ${binaryName}`);
@@ -261,9 +269,11 @@ export async function ensureAppleContainerKernelFromMirror(
       );
     }
 
+    options.signal?.throwIfAborted();
     await options.runContainer(
       ['system', 'kernel', 'set', '--binary', extractedBinaryPath, '--arch', 'arm64', '--force'],
       30_000,
+      options.signal,
     );
     return { installed: true, skipped: false };
   } finally {

@@ -1654,3 +1654,751 @@ test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFa
   assert.deepEqual(replacedTracks, [rawTrack], 'replaceTrack must hot-swap raw hardware mic at 0ms');
   bridge.dispose();
 });
+
+test('LoopbackWebRtcPcmSink routes post-failure PCM to fallback BufferSource when audioWorklet.addModule rejects, and cleans up on flush/dispose/close', async () => {
+  const { LoopbackWebRtcPcmSink } = await import('../src/managed-agent/live-audio-output');
+
+  const createMockAudioCtx = (addModuleImpl: (url: string) => Promise<void>) => {
+    const startedSources: Array<{ startAt: number; firstSample: number; duration: number }> = [];
+    const stoppedSources: number[] = [];
+    let currentTime = 10.0;
+    const ctx = {
+      state: 'running' as AudioContextState,
+      get currentTime() {
+        return currentTime;
+      },
+      set currentTime(t: number) {
+        currentTime = t;
+      },
+      destination: {},
+      audioWorklet: {
+        addModule: addModuleImpl,
+      },
+      resume: async () => undefined,
+      createGain: () => ({
+        gain: {
+          value: 1.0,
+          setTargetAtTime: () => undefined,
+        },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        connect: () => undefined,
+        disconnect: () => undefined,
+        getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+      }),
+      createBuffer: (_ch: number, len: number, rate: number) => {
+        const data = new Float32Array(len);
+        return {
+          duration: len / rate,
+          getChannelData: () => data,
+        };
+      },
+      createBufferSource: () => {
+        const src = {
+          buffer: null as { duration: number; getChannelData: () => Float32Array } | null,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: (when = 0) => {
+            startedSources.push({
+              startAt: when,
+              firstSample: src.buffer?.getChannelData()[0] ?? 0,
+              duration: src.buffer?.duration ?? 0,
+            });
+          },
+          stop: (when = 0) => {
+            stoppedSources.push(when);
+          },
+        };
+        return src;
+      },
+    };
+    return { ctx: ctx as unknown as AudioContext, rawCtx: ctx, startedSources, stoppedSources };
+  };
+
+  const createDeferredAddModule = () => {
+    let resolveCalled!: () => void;
+    let rejectModule!: (err: Error) => void;
+    const called = new Promise<void>((resolve) => {
+      resolveCalled = resolve;
+    });
+    const addModule = () => {
+      resolveCalled();
+      return new Promise<void>((_resolve, reject) => {
+        rejectModule = reject;
+      });
+    };
+    return { addModule, called, reject: (err: Error) => rejectModule(err) };
+  };
+
+  const prevAudioWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+  (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = class MockAudioWorkletNode {};
+
+  try {
+    // 1. Pre-failure queued chunks AND all 10 post-failure chunks play in arrival order after addModule rejects
+    const mod1 = createDeferredAddModule();
+    const deferred = createMockAudioCtx(mod1.addModule);
+    const transitions: boolean[] = [];
+    const sink = new LoopbackWebRtcPcmSink({
+      audioCtx: deferred.ctx,
+      initialVolume: 0.85,
+      onPlaybackActiveChange: (active) => transitions.push(active),
+    });
+
+    const initPromise = sink.init();
+    await mod1.called;
+    // Queue 2 chunks while addModule is still pending
+    sink.enqueuePcm(new Float32Array(2_400).fill(0.11), 24_000);
+    sink.enqueuePcm(new Float32Array(2_400).fill(0.12), 24_000);
+    assert.equal(deferred.startedSources.length, 0, 'chunks wait in pendingBeforeWorklet while addModule is pending');
+
+    // Reject addModule -> pre-failure chunks drain immediately to fallback BufferSource
+    mod1.reject(new Error('AudioWorklet addModule blocked'));
+    await initPromise;
+    assert.equal(deferred.startedSources.length, 2);
+    assert.ok(Math.abs(deferred.startedSources[0]!.firstSample - 0.11) < 1e-6);
+    assert.ok(Math.abs(deferred.startedSources[1]!.firstSample - 0.12) < 1e-6);
+
+    // Enqueue 10 post-failure chunks -> none trap in pendingBeforeWorklet; all 10 start immediately
+    for (let i = 1; i <= 10; i += 1) {
+      sink.enqueuePcm(new Float32Array(2_400).fill(0.2 + i * 0.01), 24_000);
+    }
+    assert.equal(deferred.startedSources.length, 12);
+    assert.equal(sink.isOutputActive(), true);
+    assert.deepEqual(transitions, [true]);
+    for (let i = 1; i <= 10; i += 1) {
+      assert.ok(
+        Math.abs(deferred.startedSources[1 + i]!.firstSample - (0.2 + i * 0.01)) < 1e-5,
+        `post-failure chunk #${i} must play in strict arrival order`,
+      );
+    }
+
+    // flush() after worklet failure stops all 12 active fallbackSources and resets fallbackNextPlaySec
+    sink.flush();
+    assert.equal(deferred.stoppedSources.length, 12);
+    assert.equal(sink.isOutputActive(), false);
+    assert.deepEqual(transitions, [true, false]);
+
+    // Next chunk after flush schedules at currentTime + 0.02 (not after previously flushed 1.2s schedule)
+    deferred.rawCtx.currentTime = 10.05;
+    sink.enqueuePcm(new Float32Array(2_400).fill(0.55), 24_000);
+    assert.equal(deferred.startedSources.length, 13);
+    assert.ok(Math.abs(deferred.startedSources[12]!.startAt - 10.07) < 1e-6);
+    sink.dispose();
+
+    // 2. flush() while addModule is pending clears pendingBeforeWorklet so stale chunks never play on rejection
+    const mod2 = createDeferredAddModule();
+    const flushPending = createMockAudioCtx(mod2.addModule);
+    const flushSink = new LoopbackWebRtcPcmSink({
+      audioCtx: flushPending.ctx,
+      initialVolume: 0.8,
+    });
+    const flushInit = flushSink.init();
+    await mod2.called;
+    flushSink.enqueuePcm(new Float32Array(2_400).fill(0.31), 24_000);
+    flushSink.flush();
+    mod2.reject(new Error('addModule failed after flush'));
+    await flushInit;
+    assert.equal(flushPending.startedSources.length, 0, 'flushed pre-worklet chunks must not play when addModule rejects');
+    flushSink.enqueuePcm(new Float32Array(2_400).fill(0.41), 24_000);
+    assert.equal(flushPending.startedSources.length, 1, 'new post-failure chunks play immediately via fallback BufferSource');
+    flushSink.dispose();
+
+    // 3. dispose() while addModule is pending skips fallback buffer creation when addModule rejects
+    const mod3 = createDeferredAddModule();
+    const disposePending = createMockAudioCtx(mod3.addModule);
+    const disposedSink = new LoopbackWebRtcPcmSink({
+      audioCtx: disposePending.ctx,
+      initialVolume: 0.8,
+    });
+    const disposeInit = disposedSink.init();
+    await mod3.called;
+    disposedSink.enqueuePcm(new Float32Array(2_400).fill(0.51), 24_000);
+    disposedSink.dispose();
+    mod3.reject(new Error('addModule failed after dispose'));
+    await disposeInit;
+    assert.equal(disposePending.startedSources.length, 0, 'disposed sink must not create fallback buffers');
+
+    // 4. Context closure while addModule is pending skips fallback buffer creation when addModule rejects
+    const mod4 = createDeferredAddModule();
+    const closePending = createMockAudioCtx(mod4.addModule);
+    const closedSink = new LoopbackWebRtcPcmSink({
+      audioCtx: closePending.ctx,
+      initialVolume: 0.8,
+    });
+    const closeInit = closedSink.init();
+    await mod4.called;
+    closedSink.enqueuePcm(new Float32Array(2_400).fill(0.61), 24_000);
+    closePending.rawCtx.state = 'closed';
+    mod4.reject(new Error('addModule failed after context close'));
+    await closeInit;
+    assert.equal(closePending.startedSources.length, 0, 'closed AudioContext must not create fallback buffers');
+  } finally {
+    if (prevAudioWorkletNode === undefined) {
+      delete (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+    } else {
+      (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAudioWorkletNode;
+    }
+  }
+});
+
+test('useLiveDuplexVoice assigns fallbackSinkRef after sink.init() and clears preSinkOutputQueueRef on audio.barge_in', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const src = readFileSync(
+    resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+
+  // 1. activateWebSocketFallback awaits sink.init() and checks epoch before assigning fallbackSinkRef.current
+  //    and immediately drains preSinkOutputQueueRef.current afterward so chunks stay in arrival order.
+  const initMatch = src.match(
+    /const sink = new LoopbackWebRtcPcmSink\([\s\S]*?const route = await sink\.init\(\);[\s\S]*?if \(startEpochRef\.current !== myEpoch \|\| !mountedRef\.current\) \{[\s\S]*?sink\.dispose\(\);[\s\S]*?return;[\s\S]*?\}\s*fallbackSinkRef\.current = sink;\s*if \(preSinkOutputQueueRef\.current\.length > 0\)/,
+  );
+  assert.ok(
+    initMatch,
+    'fallbackSinkRef.current must be assigned after await sink.init() and epoch check, immediately before draining preSinkOutputQueueRef',
+  );
+  const beforeInitBlock = src.slice(
+    src.indexOf('const sink = new LoopbackWebRtcPcmSink('),
+    src.indexOf('const route = await sink.init();'),
+  );
+  assert.equal(
+    beforeInitBlock.includes('fallbackSinkRef.current = sink'),
+    false,
+    'fallbackSinkRef.current must not be assigned before await sink.init()',
+  );
+
+  // 2. audio.barge_in clears preSinkOutputQueueRef.current before flushing fallbackSinkRef.current
+  const bargeInMatch = src.match(
+    /case 'audio\.barge_in': \{\s*if \(transportModeRef\.current === 'websocket'\) \{\s*preSinkOutputQueueRef\.current\.length = 0;\s*fallbackSinkRef\.current\?\.flush\(\);/,
+  );
+  assert.ok(
+    bargeInMatch,
+    'audio.barge_in websocket handler must clear preSinkOutputQueueRef.current.length = 0 before flushing fallbackSinkRef.current',
+  );
+});
+
+async function loadWorkletProcessor(relativePath: string, sampleRateHz: number) {
+  const { readFileSync } = await import('node:fs');
+  const vm = await import('node:vm');
+  const fileUrl = new URL(relativePath, import.meta.url);
+  const code = readFileSync(fileUrl, 'utf8');
+  const registered = new Map<string, new () => unknown>();
+  const posted: unknown[] = [];
+
+  class MockAudioWorkletProcessor {
+    port = {
+      onmessage: null as ((ev: { data: unknown }) => void) | null,
+      postMessage: (msg: unknown) => {
+        posted.push(msg);
+      },
+    };
+  }
+
+  const context = vm.createContext({
+    AudioWorkletProcessor: MockAudioWorkletProcessor,
+    registerProcessor: (name: string, ctor: new () => unknown) => {
+      registered.set(name, ctor);
+    },
+    sampleRate: sampleRateHz,
+    Float32Array,
+    Int16Array,
+    Math,
+  });
+  vm.runInContext(code, context);
+  return { registered, posted };
+}
+
+test('live-mic-capture worklet: 8kHz upsampling, 48kHz downsampling, and full-frame 320-sample RMS', async () => {
+  // 1. 8 kHz Bluetooth HFP upsampling -> 2:1 linear interpolation across quanta (no 2x-speed audio)
+  {
+    const { registered, posted } = await loadWorkletProcessor(
+      '../public/worklets/live-mic-capture.js',
+      8_000,
+    );
+    const Ctor = registered.get('hi0-live-mic-capture') as new () => {
+      process: (inputs: Float32Array[][]) => boolean;
+    };
+    assert.ok(Ctor, 'hi0-live-mic-capture processor must register');
+    const proc = new Ctor();
+
+    // Feed 10 quanta (1280 samples @ 8 kHz = 160 ms) of a 400 Hz sine wave -> expect ~2560 samples @ 16 kHz = 7-8 frames
+    const totalInputSamples = 128 * 10;
+    const allInput = new Float32Array(totalInputSamples);
+    for (let i = 0; i < totalInputSamples; i += 1) {
+      allInput[i] = Math.sin((2 * Math.PI * 400 * i) / 8_000) * 0.5;
+    }
+    for (let offset = 0; offset < totalInputSamples; offset += 128) {
+      proc.process([[allInput.subarray(offset, offset + 128)]]);
+    }
+    const frames = posted as Array<{ pcmBuffer: ArrayBuffer; rms: number }>;
+    // 1280 input samples @ 8kHz = 2559 output samples @ 16kHz -> floor(2559 / 320) = 7 full 320-sample frames
+    // (old broken worklet emitted at most 1280 samples = 4 frames, playing at 2x speed)
+    assert.equal(frames.length, 7);
+    for (const f of frames) {
+      assert.equal(f.pcmBuffer.byteLength, 640);
+    }
+
+    // Verify 400 Hz sine periodicity at 16 kHz (period = 40 samples) and smooth interpolation at quantum boundary
+    const firstFrame = new Int16Array(frames[0]!.pcmBuffer);
+    // Sample 1 should be interpolated midpoint between input[0] (0) and input[1] (sin(2*pi*400/8000)*0.5)
+    const expectedMid = Math.round(((allInput[0]! + allInput[1]!) / 2) * 32767);
+    assert.ok(
+      Math.abs((firstFrame[1] ?? 0) - expectedMid) <= 2,
+      `Expected linear midpoint ${expectedMid}, got ${firstFrame[1]}`,
+    );
+    // Check quantum boundary interpolation (index 255 in first frame = midpoint between input[127] and input[128])
+    const expectedSeam = Math.round(((allInput[127]! + allInput[128]!) / 2) * 32767);
+    assert.ok(
+      Math.abs((firstFrame[255] ?? 0) - expectedSeam) <= 2,
+      `Expected smooth quantum-boundary interpolation ${expectedSeam}, got ${firstFrame[255]}`,
+    );
+  }
+
+  // 2. 48 kHz downsampling -> exact 3:1 rate (960 input samples -> 320 output samples = 1 frame)
+  {
+    const { registered, posted } = await loadWorkletProcessor(
+      '../public/worklets/live-mic-capture.js',
+      48_000,
+    );
+    const Ctor = registered.get('hi0-live-mic-capture') as new () => {
+      process: (inputs: Float32Array[][]) => boolean;
+    };
+    const proc = new Ctor();
+
+    // Feed 15 quanta (1920 samples @ 48 kHz = 40 ms) -> exact 640 output samples = 2 frames
+    for (let q = 0; q < 15; q += 1) {
+      const quantum = new Float32Array(128);
+      for (let i = 0; i < 128; i += 1) {
+        const idx = q * 128 + i;
+        quantum[i] = Math.sin((2 * Math.PI * 440 * idx) / 48_000) * 0.5;
+      }
+      proc.process([[quantum]]);
+    }
+    const frames = posted as Array<{ pcmBuffer: ArrayBuffer; rms: number }>;
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0]!.pcmBuffer.byteLength, 640);
+    assert.equal(frames[1]!.pcmBuffer.byteLength, 640);
+    // RMS of 0.5-amplitude sine wave is ~0.3535
+    assert.ok(
+      frames[0]!.rms > 0.33 && frames[0]!.rms < 0.38,
+      `Expected 48kHz sine RMS ~0.3535, got ${frames[0]!.rms}`,
+    );
+  }
+
+  // 3. Full-frame RMS accumulates across all 320 output samples (not reset per 128-sample quantum)
+  {
+    const { registered, posted } = await loadWorkletProcessor(
+      '../public/worklets/live-mic-capture.js',
+      16_000,
+    );
+    const Ctor = registered.get('hi0-live-mic-capture') as new () => {
+      process: (inputs: Float32Array[][]) => boolean;
+    };
+    const proc = new Ctor();
+
+    // Quantum 1 (128 samples): loud 0.5 DC
+    // Quantum 2 (128 samples): loud 0.5 DC
+    // Quantum 3 (128 samples): silence 0.0 (first 64 samples finish frame 1, remaining 64 start frame 2)
+    proc.process([[new Float32Array(128).fill(0.5)]]);
+    proc.process([[new Float32Array(128).fill(0.5)]]);
+    proc.process([[new Float32Array(128).fill(0.0)]]);
+
+    const frames = posted as Array<{ pcmBuffer: ArrayBuffer; rms: number }>;
+    assert.equal(frames.length, 1);
+    // Expected full-frame RMS = sqrt((256 * 0.5^2 + 64 * 0) / 320) = sqrt(0.2) ~= 0.4472
+    // (old broken worklet reset sumSq per quantum and would have reported 0!)
+    const expectedRms = Math.sqrt((256 * 0.25) / 320);
+    assert.ok(
+      Math.abs(frames[0]!.rms - expectedRms) < 1e-4,
+      `Expected full-frame RMS ${expectedRms.toFixed(4)}, got ${frames[0]!.rms.toFixed(4)}`,
+    );
+
+    // Next frame should have sumSq cleanly reset (320 silent samples -> RMS = 0)
+    proc.process([[new Float32Array(128).fill(0.0)]]);
+    proc.process([[new Float32Array(128).fill(0.0)]]);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1]!.rms, 0);
+  }
+});
+
+test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and instant barge-in flush', async () => {
+  const { registered, posted } = await loadWorkletProcessor(
+    '../public/worklets/live-pcm-player.js',
+    48_000,
+  );
+  const Ctor = registered.get('hi0-live-pcm-player') as new () => {
+    port: { onmessage: ((ev: { data: unknown }) => void) | null };
+    process: (_inputs: Float32Array[][], outputs: Float32Array[][]) => boolean;
+  };
+  assert.ok(Ctor, 'hi0-live-pcm-player processor must register');
+  const proc = new Ctor();
+  const stateEvents = () =>
+    (posted as Array<{ type?: string; playing?: boolean }>)
+      .filter((m) => m.type === 'state')
+      .map((m) => ({ type: m.type, playing: m.playing }));
+
+  // 1. Enqueue 30ms @ 48 kHz (1440 samples > 1200 start threshold) -> starts playing
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(1440).fill(0.4), sampleRateHz: 48_000 },
+  });
+  const out = new Float32Array(128);
+  for (let q = 0; q < 12; q += 1) {
+    proc.process([], [[out]]);
+  }
+  assert.deepEqual(stateEvents(), [{ type: 'state', playing: true }]);
+
+  // 2. Brief underrun (5 empty quanta < 15 grace quanta) must NOT emit playing: false
+  for (let q = 0; q < 5; q += 1) {
+    proc.process([], [[out]]);
+  }
+  assert.deepEqual(
+    stateEvents(),
+    [{ type: 'state', playing: true }],
+    'Brief underrun inside grace window must keep playing=true',
+  );
+
+  // 3. Tiny 5ms tail (240 samples < 1200 startThreshold) arrives during grace window -> drains immediately!
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(240).fill(0.3), sampleRateHz: 48_000 },
+  });
+  let tailEnergy = 0;
+  for (let q = 0; q < 2; q += 1) {
+    proc.process([], [[out]]);
+    for (let i = 0; i < out.length; i += 1) tailEnergy += Math.abs(out[i] ?? 0);
+  }
+  assert.ok(tailEnergy > 50, 'Tail audio arriving during grace window must drain instead of being stranded');
+
+  // 4. Sustained silence past grace window eventually emits playing: false
+  for (let q = 0; q < 20; q += 1) {
+    proc.process([], [[out]]);
+  }
+  assert.deepEqual(stateEvents(), [
+    { type: 'state', playing: true },
+    { type: 'state', playing: false },
+  ]);
+
+  // 5. Short <25ms ending arriving while stopped drains after short wait instead of staying trapped
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(300).fill(0.25), sampleRateHz: 48_000 },
+  });
+  let shortTailEnergy = 0;
+  for (let q = 0; q < 20; q += 1) {
+    proc.process([], [[out]]);
+    for (let i = 0; i < out.length; i += 1) shortTailEnergy += Math.abs(out[i] ?? 0);
+  }
+  assert.ok(shortTailEnergy > 10, 'Short <25ms tail must drain instead of remaining stranded');
+
+  // 6. Instant 0ms barge-in flush still stops playback immediately
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(2400).fill(0.5), sampleRateHz: 48_000 },
+  });
+  proc.process([], [[out]]);
+  const beforeFlushCount = stateEvents().length;
+  proc.port.onmessage?.({ data: { type: 'flush' } });
+  const afterFlush = stateEvents();
+  assert.equal(afterFlush.length, beforeFlushCount + 1);
+  assert.equal(afterFlush[afterFlush.length - 1]?.playing, false);
+});
+
+test('useLiveDuplexVoice recovery helpers: mic disconnect/devicechange, AudioContext suspended/interrupted resume, and graceful hangup cancellation', async () => {
+  const {
+    attachAudioContextResumeGuard,
+    attachMicDisconnectRecovery,
+    isResumableAudioContextState,
+    syncGracefulHangupOnPlaybackTransition,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  // 1. AudioContext resume guard handles both 'suspended' and 'interrupted' states
+  assert.equal(isResumableAudioContextState('suspended'), true);
+  assert.equal(isResumableAudioContextState('interrupted'), true);
+  assert.equal(isResumableAudioContextState('running'), false);
+  assert.equal(isResumableAudioContextState('closed'), false);
+
+  let resumeCount = 0;
+  let guardActive = true;
+  const observedStates: string[] = [];
+  const fakeCtx = {
+    state: 'suspended' as string,
+    onstatechange: null as (() => void) | null,
+    resume: async () => {
+      resumeCount += 1;
+      fakeCtx.state = 'running';
+    },
+  };
+  const detachGuard = attachAudioContextResumeGuard(fakeCtx as unknown as AudioContext, {
+    isActive: () => guardActive,
+    onStateChange: (s) => observedStates.push(s),
+  });
+  assert.equal(resumeCount, 1, 'Initial suspended state triggers resume');
+
+  fakeCtx.state = 'interrupted';
+  fakeCtx.onstatechange?.();
+  assert.equal(resumeCount, 2, 'Interrupted state triggers resume via onstatechange');
+  assert.deepEqual(observedStates, ['interrupted']);
+
+  guardActive = false;
+  fakeCtx.state = 'suspended';
+  fakeCtx.onstatechange?.();
+  assert.equal(resumeCount, 2, 'Stale/inactive guard must not resume');
+  detachGuard();
+  assert.equal(fakeCtx.onstatechange, null);
+
+  // 2. Mic disconnect recovery: track.onended + debounced devicechange + failure without infinite retries + stale epoch abort
+  const makeMockTrack = (id: string, deviceId: string) => {
+    const track = {
+      id,
+      kind: 'audio',
+      readyState: 'live' as 'live' | 'ended',
+      onended: null as (() => void) | null,
+      stopped: false,
+      getSettings: () => ({ deviceId }),
+      stop: () => {
+        track.stopped = true;
+        track.readyState = 'ended';
+      },
+    };
+    return track;
+  };
+  const makeMockStream = (track: ReturnType<typeof makeMockTrack>) =>
+    ({
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+    }) as unknown as MediaStream;
+
+  const track1 = makeMockTrack('t1', 'dev-1');
+  const stream1 = makeMockStream(track1);
+  const track2 = makeMockTrack('t2', 'dev-2');
+  const stream2 = makeMockStream(track2);
+  const track3 = makeMockTrack('t3', 'dev-3');
+  const stream3 = makeMockStream(track3);
+
+  const listeners = new Map<string, Set<() => void>>();
+  const gumQueue: Array<() => Promise<MediaStream>> = [
+    async () => stream2,
+    async () => stream3,
+    async () => {
+      throw new Error('No microphone found');
+    },
+  ];
+  let gumCalls = 0;
+  const mockMediaDevices = {
+    getUserMedia: async () => {
+      gumCalls += 1;
+      const next = gumQueue.shift();
+      if (!next) throw new Error('Unexpected getUserMedia call');
+      return next();
+    },
+    addEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn as () => void);
+    },
+    removeEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+      listeners.get(type)?.delete(fn as () => void);
+    },
+  };
+
+  let epochActive = true;
+  const replaced: Array<{ nextId: string; reason: string }> = [];
+  const failures: Array<{ msg: string; reason: string }> = [];
+  const cleanupMic = attachMicDisconnectRecovery({
+    initialStream: stream1,
+    mediaDevices: mockMediaDevices as unknown as MediaDevices,
+    isActive: () => epochActive,
+    deviceChangeDebounceMs: 20,
+    onStreamReplaced: (nextStream, _prevStream, reason) => {
+      replaced.push({ nextId: nextStream.getAudioTracks()[0]?.id ?? '', reason });
+    },
+    onRecoveryFailed: (err, reason) => {
+      failures.push({ msg: err instanceof Error ? err.message : String(err), reason });
+    },
+  });
+
+  // Trigger track.onended -> recovers to stream2 & stops old track1
+  track1.readyState = 'ended';
+  track1.onended?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(replaced, [{ nextId: 't2', reason: 'track_ended' }]);
+  assert.equal(track1.stopped, true);
+
+  // Trigger rapid devicechange burst -> debounced into single recovery to stream3
+  for (const fn of listeners.get('devicechange') ?? []) fn();
+  for (const fn of listeners.get('devicechange') ?? []) fn();
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(replaced, [
+    { nextId: 't2', reason: 'track_ended' },
+    { nextId: 't3', reason: 'devicechange' },
+  ]);
+  assert.equal(gumCalls, 2);
+  assert.equal(track2.stopped, true);
+
+  // Hardware disconnect where getUserMedia fails -> surfaces failure once and removes listeners (no infinite retries)
+  track3.readyState = 'ended';
+  track3.onended?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(failures, [{ msg: 'No microphone found', reason: 'track_ended' }]);
+  assert.equal(listeners.get('devicechange')?.size ?? 0, 0, 'devicechange listener removed after failure');
+  cleanupMic();
+
+  // Stale epoch cancels pending debounced devicechange recovery
+  const trackStale = makeMockTrack('t_stale', 'dev-stale');
+  let staleGumCalls = 0;
+  const cleanupStale = attachMicDisconnectRecovery({
+    initialStream: makeMockStream(trackStale),
+    mediaDevices: {
+      getUserMedia: async () => {
+        staleGumCalls += 1;
+        return makeMockStream(makeMockTrack('t_new', 'dev-new'));
+      },
+      addEventListener: mockMediaDevices.addEventListener,
+      removeEventListener: mockMediaDevices.removeEventListener,
+    } as unknown as MediaDevices,
+    isActive: () => epochActive,
+    deviceChangeDebounceMs: 25,
+    onStreamReplaced: () => undefined,
+    onRecoveryFailed: () => undefined,
+  });
+  for (const fn of listeners.get('devicechange') ?? []) fn();
+  epochActive = false; // Simulate startEpochRef advancing before debounce fires
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(staleGumCalls, 0, 'Stale epoch must abort pending devicechange recovery');
+  cleanupStale();
+
+  // 3. Graceful hangup timer is cancelled when playback resumes (isActive becomes true)
+  const hangupState: { pending: boolean; timer: ReturnType<typeof setTimeout> | null } = {
+    pending: true,
+    timer: null,
+  };
+  let hangupCalls = 0;
+  syncGracefulHangupOnPlaybackTransition(hangupState, false, () => {
+    hangupCalls += 1;
+  }, 40);
+  assert.ok(hangupState.timer !== null, 'Pause with pending graceful hangup schedules timer');
+
+  // Playback resumes after brief underrun -> timer must be cancelled
+  syncGracefulHangupOnPlaybackTransition(hangupState, true, () => {
+    hangupCalls += 1;
+  }, 40);
+  assert.equal(hangupState.timer, null, 'Resuming playback must clear gracefulHangupTimerRef');
+  await new Promise((r) => setTimeout(r, 65));
+  assert.equal(hangupCalls, 0, 'Cancelled graceful hangup must not fire mid-sentence');
+
+  // Final pause without resume -> fires hangup cleanly
+  syncGracefulHangupOnPlaybackTransition(hangupState, false, () => {
+    hangupCalls += 1;
+  }, 25);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hangupCalls, 1);
+  assert.equal(hangupState.pending, false);
+
+  // 4. GeminiLiveWebRtcClient.replaceLocalMediaStream swaps active WebRTC sender track via replaceTrack
+  const { GeminiLiveWebRtcClient } = await import('../src/managed-agent/gemini-live-webrtc-client');
+  const { WebRtcAudioPlaybackSink } = await import('../src/managed-agent/live-audio-output');
+  const swappedTracks: unknown[] = [];
+  const rtcClient = new GeminiLiveWebRtcClient({
+    mediaStream: makeMockStream(makeMockTrack('rtc_t1', 'dev-rtc-1')),
+    audioSink: new WebRtcAudioPlaybackSink(1.0),
+    sendSignaling: () => true,
+    peerConnectionFactory: () =>
+      ({
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        localDescription: null,
+        sctp: { maxMessageSize: 65_536 },
+        ontrack: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        addTrack: () => ({
+          replaceTrack: async (trk: unknown) => {
+            swappedTracks.push(trk);
+          },
+        }),
+        addTransceiver: () => ({}),
+        createDataChannel: (label: string) => ({
+          label,
+          readyState: 'open',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: () => undefined,
+          close: () => undefined,
+        }),
+        createOffer: async () => ({ type: 'offer', sdp: 'v=0\r\nm=audio 9\r\n' }),
+        setLocalDescription: async () => undefined,
+        setRemoteDescription: async () => undefined,
+        close: () => undefined,
+      }) as unknown as RTCPeerConnection,
+  });
+  await rtcClient.start();
+  const replacementTrack = makeMockTrack('rtc_t2', 'dev-rtc-2');
+  const didSwap = await rtcClient.replaceLocalMediaStream(makeMockStream(replacementTrack));
+  assert.equal(didSwap, true);
+  assert.deepEqual(swappedTracks, [replacementTrack]);
+  rtcClient.close();
+});
+
+test('useLiveDuplexVoice accumulates delta-only transcript.output frames in turnTranscript and assistantCaption and negotiates transcriptDelta=1', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    accumulateAssistantTranscriptOutput,
+    buildManagedLiveWebSocketUrl,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  setMcpViewerTokenForTest(null);
+  assert.equal(
+    buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+      sessionId: 'msess_42',
+      transcriptDelta: true,
+    }),
+    'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42&binary=1&transcriptDelta=1',
+  );
+
+  let state = { queryId: '', rawText: '', turnFinal: false };
+
+  const step1 = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_1',
+    delta: 'Hello',
+    final: false,
+  });
+  state = step1.nextState;
+  assert.equal(step1.turnAssistantText, 'Hello');
+  assert.equal(step1.captionText, 'Hello');
+  assert.equal(step1.isFinal, false);
+
+  const step2 = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_1',
+    delta: ' from delta captions',
+    final: false,
+  });
+  state = step2.nextState;
+  assert.equal(step2.turnAssistantText, 'Hello from delta captions');
+  assert.equal(step2.captionText, 'Hello from delta captions');
+  assert.equal(step2.isFinal, false);
+
+  const step3 = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_1',
+    delta: '!',
+    text: 'Hello from delta captions!',
+    final: true,
+  });
+  state = step3.nextState;
+  assert.equal(step3.turnAssistantText, 'Hello from delta captions!');
+  assert.equal(step3.captionText, 'Hello from delta captions!');
+  assert.equal(step3.isFinal, true);
+
+  // Next turn starts fresh cleanly
+  const nextTurn = accumulateAssistantTranscriptOutput(state, {
+    queryId: 'tr_2',
+    delta: 'Second turn',
+    final: false,
+  });
+  assert.equal(nextTurn.turnAssistantText, 'Second turn');
+  assert.equal(nextTurn.captionText, 'Second turn');
+});
