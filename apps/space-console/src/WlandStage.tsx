@@ -1,6 +1,7 @@
 import { memo, Suspense, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Upload } from 'lucide-react';
+import { useLiveAnnouncer } from './ui';
 import {
   createWland,
   createWsLink,
@@ -3466,6 +3467,50 @@ export const WlandStage = memo(function WlandStage({
     hasOpenWaylandSurfaces,
   });
 
+  const { announce } = useLiveAnnouncer();
+  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill
+    ? null
+    : systemWaking && !hasEverBeenReady && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized)
+      ? { key: 'waking', text: t('stage.status.waking') }
+      : linkStatus === 'error'
+        ? {
+            key: takenOver ? 'taken-over' : 'disconnected',
+            text: takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected'),
+          }
+        : linkStatus === 'reconnecting'
+          ? { key: 'reconnecting', text: t('stage.status.reconnecting') }
+          : null;
+
+  const lastStageStatusKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!stageStatusNotice) {
+      lastStageStatusKeyRef.current = null;
+      return;
+    }
+    if (lastStageStatusKeyRef.current === stageStatusNotice.key) return;
+    lastStageStatusKeyRef.current = stageStatusNotice.key;
+    announce(stageStatusNotice.text, {
+      politeness: 'polite',
+      dedupeKey: `stage-status:${stageStatusNotice.key}`,
+      throttleMs: 1200,
+    });
+  }, [announce, stageStatusNotice?.key, stageStatusNotice?.text]);
+
+  useEffect(() => {
+    if (!uploadProgress) return;
+    announce(
+      t('outputs.upload.uploading', {
+        completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
+        total: uploadProgress.total,
+      }),
+      {
+        politeness: 'polite',
+        dedupeKey: 'stage-upload',
+        throttleMs: 800,
+      },
+    );
+  }, [announce, t, uploadProgress?.completed, uploadProgress?.total]);
+
   return (
     <div
       className="hi0-live-stage"
@@ -3763,12 +3808,12 @@ export const WlandStage = memo(function WlandStage({
             </div>
           );
         })() : systemWaking && !hasEverBeenReady && !hideWaylandDisplayPill && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
-          <div className="hi0-stage-pill" role="status">
+          <div className="hi0-stage-pill">
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>
           </div>
       ) : linkStatus === 'error' && !hideWaylandDisplayPill ? (
-        <div className="hi0-stage-pill hi0-stage-pill--action" role="status">
+        <div className="hi0-stage-pill hi0-stage-pill--action">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>
           <button
             type="button"
@@ -3783,14 +3828,14 @@ export const WlandStage = memo(function WlandStage({
           </button>
         </div>
       ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill ? (
-        <div className="hi0-stage-pill" role="status">
+        <div className="hi0-stage-pill">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
         </div>
       ) : null}
 
       {uploadProgress ? (
-        <div className="hi0-stage-pill hi0-stage-upload-pill" role="status" aria-live="polite">
+        <div className="hi0-stage-pill hi0-stage-upload-pill">
           <Upload size={13} aria-hidden="true" />
           <span>
             {t('outputs.upload.uploading', {

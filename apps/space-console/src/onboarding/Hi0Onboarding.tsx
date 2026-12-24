@@ -32,7 +32,7 @@ import {
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, Dialog, DialogContent, Input } from '../ui';
+import { Badge, Dialog, DialogContent, Input, useLiveAnnouncer } from '../ui';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
@@ -771,6 +771,7 @@ export function Hi0Onboarding({
   const [editingDir, setEditingDir] = useState(false);
   const [draftDir, setDraftDir] = useState<string>(initialDir);
   const [wsError, setWsError] = useState<string | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     const next = workspaceDir || defaultSpaceDir || '';
@@ -807,6 +808,18 @@ export function Hi0Onboarding({
     open && setupStep === 'byo-agent-handoff',
   );
   const hostClients = mcpClientsStore.clients;
+
+  useEffect(() => {
+    if (engineError) {
+      announce(engineError, { politeness: 'assertive' });
+    }
+  }, [announce, engineError]);
+
+  useEffect(() => {
+    if (wsError) {
+      announce(wsError, { politeness: 'assertive' });
+    }
+  }, [announce, wsError]);
   const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
   const selectionInitializedRef = useRef(false);
   const [showAllConnectClients, setShowAllConnectClients] = useState(false);
