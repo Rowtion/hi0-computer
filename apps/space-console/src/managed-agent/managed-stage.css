@@ -3746,7 +3746,7 @@
 }
 
 .hi0-iui__list-btn:hover .hi0-iui__list-link-icon {
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
   transform: translate(1px, -1px);
 }
 
@@ -4211,7 +4211,7 @@
 }
 
 .hi0-iui__table tr[data-has-source='true']:hover .hi0-iui__table-link-icon {
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
   transform: translate(1px, -1px);
 }
 
