@@ -1598,8 +1598,10 @@
   cursor: default;
 }
 
-.hi0-di-spin-icon {
-  animation: hi0-di-spin 0.85s linear infinite;
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-di-spin-icon {
+    animation: hi0-di-spin 0.85s linear infinite;
+  }
 }
 
 /* History-preserving quiet connect banner (0 agents + existing history/outputs) */

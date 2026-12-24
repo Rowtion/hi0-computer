@@ -2221,3 +2221,48 @@ test('Dark-mode Quick Look preserves readable preview canvases and rim-lit float
     );
   }
 });
+
+test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinners, wraps root in MotionConfig, and guards Arc transitions', () => {
+  // 1. global.css caps animation-iteration-count while keeping 1ms duration so animationend/transitionend still fire
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  const globalReducedBlock = globalCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(globalReducedBlock, 'global.css must define @media (prefers-reduced-motion: reduce)');
+  assert.match(globalReducedBlock[0], /animation-duration:\s*1ms\s*!important;/);
+  assert.match(globalReducedBlock[0], /animation-iteration-count:\s*1\s*!important;/);
+  assert.match(globalReducedBlock[0], /transition-duration:\s*1ms\s*!important;/);
+
+  // 2. console.css disables .hi0-spin under prefers-reduced-motion: reduce
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const consoleReducedBlocks = consoleCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g) ?? [];
+  assert.ok(
+    consoleReducedBlocks.some((block) => /\.hi0-spin\s*\{[^}]*animation:\s*none;/s.test(block)),
+    'console.css must disable .hi0-spin animation under prefers-reduced-motion: reduce',
+  );
+
+  // 3. dynamic-island-morph.css gates .hi0-di-spin-icon behind prefers-reduced-motion: no-preference
+  const diCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
+  const diNoPrefBlocks = diCss.match(/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[\s\S]*?\n\}/g) ?? [];
+  assert.ok(
+    diNoPrefBlocks.some((block) => /\.hi0-di-spin-icon\s*\{[^}]*animation:\s*hi0-di-spin/s.test(block)),
+    'dynamic-island-morph.css must wrap .hi0-di-spin-icon in @media (prefers-reduced-motion: no-preference)',
+  );
+
+  // 4. main.tsx imports MotionConfig from motion/react and wraps <App /> with reducedMotion="user"
+  const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
+  assert.match(mainSrc, /import\s*\{[^}]*\bMotionConfig\b[^}]*\}\s*from\s*['"]motion\/react['"]/);
+  assert.match(mainSrc, /<MotionConfig\s+reducedMotion="user">[\s\S]*?<App\s*\/>[\s\S]*?<\/MotionConfig>/);
+
+  // 5. Arc primitives honor reduced motion without running animations
+  const expandingSearchSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/expanding-search/expanding-search.tsx'),
+    'utf8',
+  );
+  assert.match(expandingSearchSrc, /duration:\s*reduced\s*\?\s*0\s*:\s*0\.12/);
+  assert.match(expandingSearchSrc, /if\s*\(!reduced\s*&&\s*width\.isAnimating\(\)\)\s*animate\(width,\s*goal,\s*ES_OPEN_SPRING\)/);
+
+  const tooltipSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/tooltip/tooltip.tsx'), 'utf8');
+  assert.match(tooltipSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
+
+  const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
+  assert.match(dialogSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
+});
