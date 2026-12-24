@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowUpRight,
@@ -17,6 +17,11 @@ import { formatDuration, useI18n, type LocaleId } from '../i18n';
 import { formatActivitySummary, formatMcpToolName } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
+import {
+  useActivityEntries,
+  useActivityOutputTail,
+  useLiveHierarchies,
+} from '../stores/activity-store';
 import { MorphingLabel, RollingNumber } from './MotionPrimitives';
 import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
 import './activity-hierarchy.css';
@@ -274,8 +279,8 @@ function AgentAvatarSmall({
 
 export interface CompactActivityTimelineProps {
   variant: 'compact';
-  hierarchies: readonly LiveActivityHierarchy[];
-  entries: readonly LiveActivityEntry[];
+  hierarchies?: readonly LiveActivityHierarchy[];
+  entries?: readonly LiveActivityEntry[];
   onOpenRun?: (traceId: string) => void;
   onOpenOutput: (path: string) => void;
 }
@@ -305,11 +310,15 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
 }
 
 function CompactActivityTimeline({
-  hierarchies,
-  entries,
+  hierarchies: hierarchiesProp,
+  entries: entriesProp,
   onOpenRun,
   onOpenOutput,
 }: CompactActivityTimelineProps) {
+  const storeEntries = useActivityEntries();
+  const storeHierarchies = useLiveHierarchies();
+  const entries = entriesProp ?? storeEntries;
+  const hierarchies = hierarchiesProp ?? storeHierarchies;
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const [expandedPhaseId, setExpandedPhaseId] = useState<string | null>(null);
@@ -631,6 +640,264 @@ function CompactActivityTimeline({
   );
 }
 
+interface FullActivityStepNodeProps {
+  step: LiveActivityEntry;
+  standalone: boolean;
+  expandedOverride?: boolean;
+  activeTabOverride?: ConsolePaneTab;
+  copiedOutput: boolean;
+  copiedScript: boolean;
+  reducedMotion: boolean;
+  onToggleExpanded: (actionId: string, nextOpen: boolean) => void;
+  onSelectTab: (actionId: string, tab: ConsolePaneTab) => void;
+  onCopy: (key: string, text: string) => void;
+}
+
+const FullActivityStepNode = memo(function FullActivityStepNode({
+  step,
+  standalone,
+  expandedOverride,
+  activeTabOverride,
+  copiedOutput,
+  copiedScript,
+  reducedMotion,
+  onToggleExpanded,
+  onSelectTab,
+  onCopy,
+}: FullActivityStepNodeProps) {
+  const { t, locale } = useI18n();
+  const drawerPreferredOpen =
+    expandedOverride !== undefined ? expandedOverride : step.status === 'running';
+  // Subscribe to live outputTail only when this leaf step is running or expanded.
+  const subscribeOutputId =
+    drawerPreferredOpen || step.status === 'running' ? step.actionId : null;
+  const liveOutputTail = useActivityOutputTail(subscribeOutputId, step.outputTail ?? '');
+
+  const summary = formatActivitySummary(step, locale);
+  const toolLabel = formatMcpToolName(step.tool, locale);
+  const elapsed = formatDurationMs(step.elapsedMs, step.status === 'running');
+
+  const cleanedTail = liveOutputTail.trim();
+  const cleanedResult = step.resultPreview?.trim() ?? '';
+  const outputSpans = useMemo(
+    () => (cleanedTail ? parseAnsiSpans(cleanedTail) : []),
+    [cleanedTail],
+  );
+
+  const hasOutput = Boolean(
+    step.command || outputSpans.length > 0 || cleanedResult || step.status === 'running',
+  );
+  const scriptText = (step.code || step.inputPreview || '').trim();
+  const hasScript = scriptText.length > 0;
+  const inspectable = hasOutput || hasScript;
+  const drawerOpen = inspectable && drawerPreferredOpen;
+
+  const activePane: ConsolePaneTab =
+    hasOutput && hasScript
+      ? activeTabOverride ?? 'output'
+      : hasScript && !hasOutput
+        ? 'script'
+        : 'output';
+
+  const copyContent =
+    activePane === 'script'
+      ? scriptText
+      : [step.command ? `$ ${step.command}` : '', cleanedTail || cleanedResult]
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+
+  const isCopied = activePane === 'script' ? copiedScript : copiedOutput;
+
+  return (
+    <div
+      className={standalone ? 'hi0-act-step hi0-act-step--standalone' : 'hi0-act-step'}
+      data-status={step.status}
+      data-open={drawerOpen}
+    >
+      <div
+        role={inspectable ? 'button' : undefined}
+        tabIndex={inspectable ? 0 : undefined}
+        aria-expanded={inspectable ? drawerOpen : undefined}
+        className="hi0-act-step__row"
+        data-clickable={inspectable}
+        onClick={
+          inspectable
+            ? () => onToggleExpanded(step.actionId, !drawerOpen)
+            : undefined
+        }
+        onKeyDown={
+          inspectable
+            ? (ev) => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                  ev.preventDefault();
+                  onToggleExpanded(step.actionId, !drawerOpen);
+                }
+              }
+            : undefined
+        }
+      >
+        {standalone ? (
+          <PhaseStatusCircle
+            status={step.status}
+            kind={step.tool.includes('exec') ? 'run' : undefined}
+            size={18}
+            reducedMotion={reducedMotion}
+          />
+        ) : (
+          <span
+            className="hi0-act-step__dot"
+            data-status={step.status === 'running' ? 'running' : 'done'}
+            aria-hidden="true"
+          />
+        )}
+
+        <span className="hi0-act-step__summary">{summary}</span>
+
+        <span className="hi0-act-step__meta">
+          <span className="hi0-act-step__tool">{toolLabel}</span>
+          {typeof step.exitCode === 'number' && step.exitCode !== 0 ? (
+            <span className="hi0-act-step__exit">exit {step.exitCode}</span>
+          ) : null}
+          {elapsed ? <span className="hi0-act-step__time">{elapsed}</span> : null}
+          {inspectable ? (
+            <Terminal
+              size={12}
+              className="hi0-act-step__console-hint"
+              data-open={drawerOpen}
+              aria-hidden="true"
+            />
+          ) : null}
+        </span>
+      </div>
+
+      {step.errorMessage ? (
+        <div className="hi0-act-step__error" role="status">
+          <span className="hi0-act-step__error-tag">{step.errorCode || 'ERROR'}</span>
+          <span>{step.errorMessage}</span>
+        </div>
+      ) : null}
+
+      <AnimatePresence initial={false}>
+        {drawerOpen ? (
+          <motion.div
+            key={`console-${step.actionId}`}
+            className="hi0-act-console-wrap"
+            initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+            animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
+            exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+            transition={
+              reducedMotion
+                ? { duration: 0.1 }
+                : {
+                    height: EXPAND_SPRING,
+                    opacity: { duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                  }
+            }
+          >
+            <div className="hi0-act-console">
+              <div className="hi0-act-console__bar">
+                {hasOutput && hasScript ? (
+                  <LayoutGroup id={`console-tabs-${step.actionId}`}>
+                    <div className="hi0-act-console__tabs" role="tablist">
+                      {(['output', 'script'] as const).map((tab) => {
+                        const selected = activePane === tab;
+                        const tabLabel =
+                          tab === 'output'
+                            ? t('activity.console.output')
+                            : step.code
+                              ? (step.language ?? 'python').toLowerCase()
+                              : t('activity.console.params');
+                        return (
+                          <button
+                            key={tab}
+                            type="button"
+                            role="tab"
+                            aria-selected={selected}
+                            className="hi0-act-console__tab"
+                            data-active={selected}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onSelectTab(step.actionId, tab);
+                            }}
+                          >
+                            {selected ? (
+                              <motion.span
+                                layoutId={`console-pill-${step.actionId}`}
+                                className="hi0-act-console__tab-pill"
+                                transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <span className="hi0-act-console__tab-label">{tabLabel}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </LayoutGroup>
+                ) : (
+                  <span className="hi0-act-console__caption">
+                    {activePane === 'script'
+                      ? step.language ?? 'python'
+                      : step.command
+                        ? `$ ${step.command}`
+                        : step.cwd || toolLabel}
+                  </span>
+                )}
+
+                {copyContent ? (
+                  <SpamSafeCopyButton
+                    copied={isCopied}
+                    compact
+                    title={t('activity.console.copy')}
+                    reducedMotion={reducedMotion}
+                    onCopy={() => onCopy(`step:${step.actionId}:${activePane}`, copyContent)}
+                  />
+                ) : null}
+              </div>
+
+              {activePane === 'output' ? (
+                <div className="hi0-act-console__body">
+                  {hasOutput && hasScript && step.command ? (
+                    <div className="hi0-act-console__cmd">$ {step.command}</div>
+                  ) : null}
+                  {outputSpans.length > 0 || step.status === 'running' ? (
+                    <StreamingConsolePre
+                      running={step.status === 'running'}
+                      tailLen={cleanedTail.length}
+                    >
+                      {outputSpans.map((span, idx) => (
+                        <span
+                          key={idx}
+                          style={{
+                            ...(span.color ? { color: span.color } : {}),
+                            ...(span.bold ? { fontWeight: 600 } : {}),
+                          }}
+                        >
+                          {span.text}
+                        </span>
+                      ))}
+                      {step.status === 'running' ? (
+                        <span className="hi0-act-cursor" aria-hidden="true" />
+                      ) : null}
+                    </StreamingConsolePre>
+                  ) : cleanedResult ? (
+                    <pre className="hi0-act-console__pre">{cleanedResult}</pre>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="hi0-act-console__body">
+                  <pre className="hi0-act-console__pre">{scriptText}</pre>
+                </div>
+              )}
+            </div>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+    </div>
+  );
+});
+
 function FullActivityTimeline({
   runId,
   phases,
@@ -640,7 +907,7 @@ function FullActivityTimeline({
   copiedKeys,
   onCopy,
 }: FullActivityTimelineProps) {
-  const { t, tp, locale } = useI18n();
+  const { t, tp } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const [toggledPhases, setToggledPhases] = useState<Record<string, boolean>>({});
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -663,230 +930,29 @@ function FullActivityTimeline({
     setToggledPhases((prev) => ({ ...prev, [key]: !currentOpen }));
   }
 
-  function isStepDrawerOpen(step: LiveActivityEntry): boolean {
-    if (step.actionId in expandedSteps) return expandedSteps[step.actionId];
-    return step.status === 'running';
-  }
+  const handleToggleStepExpanded = useCallback((actionId: string, nextOpen: boolean) => {
+    setExpandedSteps((prev) => ({ ...prev, [actionId]: nextOpen }));
+  }, []);
+
+  const handleSelectStepTab = useCallback((actionId: string, tab: ConsolePaneTab) => {
+    setStepConsoleTabs((prev) => ({ ...prev, [actionId]: tab }));
+  }, []);
 
   function renderStepNode(step: LiveActivityEntry, standalone = false): ReactNode {
-    const summary = formatActivitySummary(step, locale);
-    const toolLabel = formatMcpToolName(step.tool, locale);
-    const elapsed = formatDurationMs(step.elapsedMs, step.status === 'running');
-
-    const cleanedTail = step.outputTail?.trim() ?? '';
-    const cleanedResult = step.resultPreview?.trim() ?? '';
-    const outputSpans = cleanedTail ? parseAnsiSpans(cleanedTail) : [];
-
-    const hasOutput = Boolean(
-      step.command || outputSpans.length > 0 || cleanedResult || step.status === 'running',
-    );
-    const scriptText = (step.code || step.inputPreview || '').trim();
-    const hasScript = scriptText.length > 0;
-    const inspectable = hasOutput || hasScript;
-    const drawerOpen = inspectable && isStepDrawerOpen(step);
-
-    const activePane: ConsolePaneTab =
-      hasOutput && hasScript
-        ? stepConsoleTabs[step.actionId] ?? 'output'
-        : hasScript && !hasOutput
-          ? 'script'
-          : 'output';
-
-    const copyContent =
-      activePane === 'script'
-        ? scriptText
-        : [step.command ? `$ ${step.command}` : '', cleanedTail || cleanedResult]
-            .filter(Boolean)
-            .join('\n')
-            .trim();
-
     return (
-      <div
+      <FullActivityStepNode
         key={step.actionId}
-        className={standalone ? 'hi0-act-step hi0-act-step--standalone' : 'hi0-act-step'}
-        data-status={step.status}
-        data-open={drawerOpen}
-      >
-        <div
-          role={inspectable ? 'button' : undefined}
-          tabIndex={inspectable ? 0 : undefined}
-          aria-expanded={inspectable ? drawerOpen : undefined}
-          className="hi0-act-step__row"
-          data-clickable={inspectable}
-          onClick={
-            inspectable
-              ? () => setExpandedSteps((prev) => ({ ...prev, [step.actionId]: !drawerOpen }))
-              : undefined
-          }
-          onKeyDown={
-            inspectable
-              ? (ev) => {
-                  if (ev.key === 'Enter' || ev.key === ' ') {
-                    ev.preventDefault();
-                    setExpandedSteps((prev) => ({ ...prev, [step.actionId]: !drawerOpen }));
-                  }
-                }
-              : undefined
-          }
-        >
-          {standalone ? (
-            <PhaseStatusCircle
-              status={step.status}
-              kind={step.tool.includes('exec') ? 'run' : undefined}
-              size={18}
-              reducedMotion={reducedMotion}
-            />
-          ) : (
-            <span
-              className="hi0-act-step__dot"
-              data-status={step.status === 'running' ? 'running' : 'done'}
-              aria-hidden="true"
-            />
-          )}
-
-          <span className="hi0-act-step__summary">{summary}</span>
-
-          <span className="hi0-act-step__meta">
-            <span className="hi0-act-step__tool">{toolLabel}</span>
-            {typeof step.exitCode === 'number' && step.exitCode !== 0 ? (
-              <span className="hi0-act-step__exit">exit {step.exitCode}</span>
-            ) : null}
-            {elapsed ? <span className="hi0-act-step__time">{elapsed}</span> : null}
-            {inspectable ? (
-              <Terminal
-                size={12}
-                className="hi0-act-step__console-hint"
-                data-open={drawerOpen}
-                aria-hidden="true"
-              />
-            ) : null}
-          </span>
-        </div>
-
-        {step.errorMessage ? (
-          <div className="hi0-act-step__error" role="status">
-            <span className="hi0-act-step__error-tag">{step.errorCode || 'ERROR'}</span>
-            <span>{step.errorMessage}</span>
-          </div>
-        ) : null}
-
-        <AnimatePresence initial={false}>
-          {drawerOpen ? (
-            <motion.div
-              key={`console-${step.actionId}`}
-              className="hi0-act-console-wrap"
-              initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
-              animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
-              exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
-              transition={
-                reducedMotion
-                  ? { duration: 0.1 }
-                  : {
-                      height: EXPAND_SPRING,
-                      opacity: { duration: 0.16, ease: [0.16, 1, 0.3, 1] },
-                    }
-              }
-            >
-              <div className="hi0-act-console">
-                <div className="hi0-act-console__bar">
-                  {hasOutput && hasScript ? (
-                    <LayoutGroup id={`console-tabs-${step.actionId}`}>
-                      <div className="hi0-act-console__tabs" role="tablist">
-                        {(['output', 'script'] as const).map((tab) => {
-                          const selected = activePane === tab;
-                          const tabLabel =
-                            tab === 'output'
-                              ? t('activity.console.output')
-                              : step.code
-                                ? (step.language ?? 'python').toLowerCase()
-                                : t('activity.console.params');
-                          return (
-                            <button
-                              key={tab}
-                              type="button"
-                              role="tab"
-                              aria-selected={selected}
-                              className="hi0-act-console__tab"
-                              data-active={selected}
-                              onClick={(ev) => {
-                                ev.stopPropagation();
-                                setStepConsoleTabs((prev) => ({ ...prev, [step.actionId]: tab }));
-                              }}
-                            >
-                              {selected ? (
-                                <motion.span
-                                  layoutId={`console-pill-${step.actionId}`}
-                                  className="hi0-act-console__tab-pill"
-                                  transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
-                                  aria-hidden="true"
-                                />
-                              ) : null}
-                              <span className="hi0-act-console__tab-label">{tabLabel}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </LayoutGroup>
-                  ) : (
-                    <span className="hi0-act-console__caption">
-                      {activePane === 'script'
-                        ? step.language ?? 'python'
-                        : step.command
-                          ? `$ ${step.command}`
-                          : step.cwd || toolLabel}
-                    </span>
-                  )}
-
-                  {copyContent ? (
-                    <SpamSafeCopyButton
-                      copied={Boolean(copiedKeys[`step:${step.actionId}:${activePane}`])}
-                      compact
-                      title={t('activity.console.copy')}
-                      reducedMotion={reducedMotion}
-                      onCopy={() => onCopy(`step:${step.actionId}:${activePane}`, copyContent)}
-                    />
-                  ) : null}
-                </div>
-
-                {activePane === 'output' ? (
-                  <div className="hi0-act-console__body">
-                    {hasOutput && hasScript && step.command ? (
-                      <div className="hi0-act-console__cmd">$ {step.command}</div>
-                    ) : null}
-                    {outputSpans.length > 0 || step.status === 'running' ? (
-                      <StreamingConsolePre
-                        running={step.status === 'running'}
-                        tailLen={cleanedTail.length}
-                      >
-                        {outputSpans.map((span, idx) => (
-                          <span
-                            key={idx}
-                            style={{
-                              ...(span.color ? { color: span.color } : {}),
-                              ...(span.bold ? { fontWeight: 600 } : {}),
-                            }}
-                          >
-                            {span.text}
-                          </span>
-                        ))}
-                        {step.status === 'running' ? (
-                          <span className="hi0-act-cursor" aria-hidden="true" />
-                        ) : null}
-                      </StreamingConsolePre>
-                    ) : cleanedResult ? (
-                      <pre className="hi0-act-console__pre">{cleanedResult}</pre>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="hi0-act-console__body">
-                    <pre className="hi0-act-console__pre">{scriptText}</pre>
-                  </div>
-                )}
-              </div>
-            </motion.div>
-          ) : null}
-        </AnimatePresence>
-      </div>
+        step={step}
+        standalone={standalone}
+        expandedOverride={step.actionId in expandedSteps ? expandedSteps[step.actionId] : undefined}
+        activeTabOverride={stepConsoleTabs[step.actionId]}
+        copiedOutput={Boolean(copiedKeys[`step:${step.actionId}:output`])}
+        copiedScript={Boolean(copiedKeys[`step:${step.actionId}:script`])}
+        reducedMotion={reducedMotion}
+        onToggleExpanded={handleToggleStepExpanded}
+        onSelectTab={handleSelectStepTab}
+        onCopy={onCopy}
+      />
     );
   }
 

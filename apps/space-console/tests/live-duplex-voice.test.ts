@@ -958,7 +958,10 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   assert.match(archivedMdHtml, /hi0-iui/);
   assert.match(archivedMdHtml, /8\.33/);
   assert.doesNotMatch(archivedMdHtml, /hi0-md-codeblock__lang">hi0-ui/);
-  assert.ok(typeof SpaceQuickLookOverlay === 'function');
+  assert.ok(
+    typeof SpaceQuickLookOverlay === 'function' ||
+      typeof (SpaceQuickLookOverlay as unknown as { type?: unknown })?.type === 'function',
+  );
 });
 
 test('Live voice persona store and bilingual subtitle style patch normalization sync cleanly', async () => {

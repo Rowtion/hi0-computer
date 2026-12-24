@@ -1,4 +1,4 @@
-import { startTransition, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AnimatePresence,
   LayoutGroup,
@@ -28,6 +28,7 @@ import { formatActivitySummary } from '../lib/activity-summary';
 import { hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { formatByteSize } from '../native-apps/activity-helpers';
+import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
 import {
   BUILTIN_AGENT_META,
@@ -72,8 +73,8 @@ export interface AgentActivityDrawerProps {
   controlState: ControlState;
   controlLocked?: boolean;
   agentStageActive?: boolean;
-  entries: LiveActivityEntry[];
-  liveHierarchies?: LiveActivityHierarchy[];
+  entries?: readonly LiveActivityEntry[];
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   recentOutputs: LiveWorkspaceOutput[];
   unseenOutputsCount?: number;
   recentClientCount: number;
@@ -226,7 +227,7 @@ function AgentPillIcon({
   );
 }
 
-export function AgentActivityDrawer({
+export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   embedMode = false,
   ambientHidden = false,
   handoffActive = false,
@@ -236,7 +237,7 @@ export function AgentActivityDrawer({
   controlState,
   controlLocked = false,
   agentStageActive = false,
-  entries,
+  entries: entriesProp,
   recentOutputs,
   unseenOutputsCount = 0,
   recentClientCount,
@@ -269,12 +270,16 @@ export function AgentActivityDrawer({
   onOpenOutput,
   onViewOutputs,
   onExpandWindow,
-  liveHierarchies = [],
+  liveHierarchies: liveHierarchiesProp,
   toasts = [],
   onDismissToast,
 }: AgentActivityDrawerProps) {
   const { t, tp, locale } = useI18n();
   const { notifyWarning } = useActionFeedback();
+  const storeEntries = useActivityEntries();
+  const storeHierarchies = useLiveHierarchies();
+  const entries = entriesProp ?? storeEntries;
+  const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const egressMode = useHubStatusSelector((s) => s.egressMode);
   const [activeTab, setActiveTab] = useState<'stream' | 'outputs'>('stream');
   const [expandedView, setExpandedView] = useState<'activity' | 'connect'>('activity');
@@ -1508,4 +1513,4 @@ export function AgentActivityDrawer({
       </div>
     </div>
   );
-}
+});

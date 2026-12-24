@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Upload } from 'lucide-react';
 import {
@@ -931,7 +931,7 @@ function syncAllWindows(
   });
 }
 
-export function WlandStage({
+export const WlandStage = memo(function WlandStage({
   waylandReady,
   systemWaking = false,
   controlState,
@@ -3801,4 +3801,4 @@ export function WlandStage({
       ) : null}
     </div>
   );
-}
+});

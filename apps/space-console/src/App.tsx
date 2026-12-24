@@ -139,6 +139,16 @@ import {
   updateMcpViewerToken,
 } from './lib/hub-auth';
 import {
+  appendActivityChunk,
+  applyActivityDone,
+  applyActivitySnapshot,
+  applyActivityStart,
+  getActivityEntriesSnapshot,
+  useActivityEntries,
+  useActivitySummaryMeta,
+  useLiveHierarchies,
+} from './stores/activity-store';
+import {
   getHubStatusSnapshot,
   isWaylandSystemWaking,
   refreshHubStatus,
@@ -146,7 +156,8 @@ import {
   setHubBootstrapIssue,
   setHubControlPatch,
   setHubWorkspaceDir,
-  useHubStatusPolling,
+  useHubStatusAppSlice,
+  useHubStatusPollingLifecycle,
 } from './stores/hub-status-store';
 import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
 import {
@@ -416,7 +427,8 @@ export function App() {
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
 
-  const hubStatus = useHubStatusPolling(true);
+  useHubStatusPollingLifecycle(true);
+  const hubStatus = useHubStatusAppSlice();
   const statusReady = hubStatus.loaded;
   const controlState = hubStatus.controlState;
   const controlLocked = hubStatus.controlLocked;
@@ -425,10 +437,10 @@ export function App() {
   const waylandReady = hubStatus.waylandReady;
   const vmRunning = hubStatus.vmRunning;
   const bootstrapIssue = hubStatus.bootstrapIssue;
-  const vmResources = hubStatus.resources;
-  const vmGpu = hubStatus.gpu;
   const workspaceDir = hubStatus.workspaceDir;
   const apps = hubStatus.apps;
+  const needsOnboardingReset = hubStatus.needsOnboardingReset;
+  const recentLaunchIssues = hubStatus.recentLaunchIssues;
 
   const [hubOffline, setHubOffline] = useState(false);
   const [retryingOffline, setRetryingOffline] = useState(false);
@@ -594,8 +606,13 @@ export function App() {
 
   const [windows, setWindows] = useState<WindowEntry[]>([]);
   const [agentActivity, setAgentActivity] = useState<LocalizableActivitySummary | null>(null);
-  const [activityEntries, setActivityEntries] = useState<LiveActivityEntry[]>([]);
-  const [liveHierarchies, setLiveHierarchies] = useState<LiveActivityHierarchy[]>([]);
+  const {
+    runningActivityEntry,
+    latestActivityEntry,
+    hasEntries: hasActivityEntries,
+  } = useActivitySummaryMeta();
+  const activityEntries = useActivityEntries();
+  const liveHierarchies = useLiveHierarchies();
   const [recentOutputs, setRecentOutputs] = useState<LiveWorkspaceOutput[]>([]);
   const [outputsSeenAtMs, setOutputsSeenAtMs] = useState<number | null>(() => readOutputsSeenAtMs());
   const recentOutputsRef = useRef<LiveWorkspaceOutput[]>([]);
@@ -826,7 +843,7 @@ export function App() {
 
   // Sync onboarding reset & launch compatibility notifications from shared hub-status store
   useEffect(() => {
-    if (hubStatus.needsOnboardingReset && !embedMode && !settingsOpenRef.current) {
+    if (needsOnboardingReset && !embedMode && !settingsOpenRef.current) {
       try {
         localStorage.removeItem('hi0.onboarding.v1.done');
       } catch {
@@ -834,10 +851,10 @@ export function App() {
       }
       setOsOnboardingOpen(true);
     }
-  }, [hubStatus.needsOnboardingReset, embedMode]);
+  }, [needsOnboardingReset, embedMode]);
 
   useEffect(() => {
-    for (const issue of hubStatus.recentLaunchIssues) {
+    for (const issue of recentLaunchIssues) {
       if (issue.code !== 'WAYLAND_INCOMPATIBLE') continue;
       const dedupeKey = `${issue.app}:${issue.detectedAt ?? ''}`;
       if (seenLaunchIssuesRef.current.has(dedupeKey)) continue;
@@ -854,7 +871,7 @@ export function App() {
         11000,
       );
     }
-  }, [hubStatus.recentLaunchIssues, pushDesktopToast, t]);
+  }, [recentLaunchIssues, pushDesktopToast, t]);
 
   const refreshStatus = useCallback(async () => {
     await refreshHubStatus();
@@ -1441,7 +1458,10 @@ export function App() {
               };
 
           if (msg.type === 'activity.snapshot') {
-            setActivityEntries(Array.isArray(msg.entries) ? msg.entries : []);
+            applyActivitySnapshot(
+              Array.isArray(msg.entries) ? msg.entries : [],
+              Array.isArray(msg.liveHierarchies) ? msg.liveHierarchies : undefined,
+            );
             const incomingOutputs = Array.isArray(msg.recentOutputs) ? msg.recentOutputs : [];
             recentOutputsRef.current = incomingOutputs;
             setRecentOutputs(incomingOutputs);
@@ -1467,9 +1487,6 @@ export function App() {
             if (Array.isArray(msg.pendingFolderLinkRequests)) {
               setPendingFolderLinks(msg.pendingFolderLinkRequests);
             }
-            if (Array.isArray(msg.liveHierarchies)) {
-              setLiveHierarchies(msg.liveHierarchies);
-            }
           } else if (msg.type === 'space.folder_link.requested') {
             setPendingFolderLinks((prev) => [
               ...prev.filter((r) => r.id !== msg.request.id),
@@ -1481,11 +1498,7 @@ export function App() {
               void refreshStatus();
             }
           } else if (msg.type === 'activity.start') {
-            setActivityEntries((prev) => [msg.entry, ...prev.filter((e) => e.actionId !== msg.entry.actionId)].slice(0, 500));
-            if (msg.liveHierarchy) {
-              const incomingH = msg.liveHierarchy;
-              setLiveHierarchies((prev) => [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12));
-            }
+            applyActivityStart(msg.entry, msg.liveHierarchy);
             if (msg.entry.client !== 'hi0-builtin') {
               setRecentMcpClients((prev) => [
                 { name: msg.entry.client, lastSeenAt: Date.now() },
@@ -1493,13 +1506,7 @@ export function App() {
               ].slice(0, 8));
             }
           } else if (msg.type === 'activity.chunk') {
-            setActivityEntries((prev) =>
-              prev.map((ent) =>
-                ent.actionId === msg.actionId
-                  ? { ...ent, outputTail: `${ent.outputTail}${msg.chunk}`.slice(-16_000) }
-                  : ent,
-              ),
-            );
+            appendActivityChunk(msg.actionId, msg.chunk);
           } else if (msg.type === 'activity.highlight') {
             const incoming: LiveActivityHighlight = {
               ...msg.highlight,
@@ -1526,14 +1533,7 @@ export function App() {
               highlightTimerRef.current = null;
             }, holdMs);
           } else if (msg.type === 'activity.done') {
-            setActivityEntries((prev) => [
-              msg.entry,
-              ...prev.filter((e) => e.actionId !== msg.entry.actionId),
-            ].slice(0, 500));
-            if (msg.liveHierarchy) {
-              const incomingH = msg.liveHierarchy;
-              setLiveHierarchies((prev) => [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12));
-            }
+            applyActivityDone(msg.entry, msg.liveHierarchy);
             if (Array.isArray(msg.recentOutputs)) {
               setRecentOutputs(msg.recentOutputs);
             }
@@ -1709,7 +1709,7 @@ export function App() {
     if (managedRunning) {
       void managedAgent.cancel();
     }
-    const hasRunningExternalMcp = activityEntries.some(
+    const hasRunningExternalMcp = getActivityEntriesSnapshot().some(
       (entry) => entry.status === 'running' && Boolean(entry.client) && entry.client !== 'hi0-builtin',
     );
     if (managedRunning && !hasRunningExternalMcp) {
@@ -1742,7 +1742,7 @@ export function App() {
         }
       })();
     }
-  }, [activityEntries, consoleClientId, handleTakeover, managedAgent, notifyWarning, sendControl, t]);
+  }, [consoleClientId, handleTakeover, managedAgent, notifyWarning, sendControl, t]);
 
   const handleResumeAgent = useCallback(() => {
     const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
@@ -2793,11 +2793,6 @@ export function App() {
   );
 
   const agentActive = controlState === 'AGENT_CONTROL';
-  const runningActivityEntry = useMemo(
-    () => activityEntries.find((entry) => entry.status === 'running') ?? null,
-    [activityEntries],
-  );
-  const latestActivityEntry = runningActivityEntry ?? activityEntries[0] ?? null;
   const agentWorking = agentActive;
   const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
   // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
@@ -3144,6 +3139,144 @@ export function App() {
     }
   }, [retryingOffline, refreshStatus, refreshWallpaper]);
 
+  const asyncHandlersRef = useRef({
+    handleRetryBootstrapFromStage,
+    handleChangeSpaceDir,
+    handleOpenExternalUrl,
+    handleOpenWorkspaceOutput,
+    handleOpenSpaceFinder,
+  });
+  asyncHandlersRef.current = {
+    handleRetryBootstrapFromStage,
+    handleChangeSpaceDir,
+    handleOpenExternalUrl,
+    handleOpenWorkspaceOutput,
+    handleOpenSpaceFinder,
+  };
+
+  const handleStageRetryBootstrap = useCallback(() => {
+    void asyncHandlersRef.current.handleRetryBootstrapFromStage();
+  }, []);
+
+  const handleStageChooseSpaceFolder = useCallback(() => {
+    if (typeof window.hi0Native?.pickFolder === 'function') {
+      void asyncHandlersRef.current.handleChangeSpaceDir();
+    } else {
+      setSettingsRequestedRoute((prev) => ({ route: 'general', seq: (prev?.seq ?? 0) + 1 }));
+      setSettingsOpen(true);
+      void asyncHandlersRef.current.handleChangeSpaceDir();
+    }
+  }, []);
+
+  const handleStageOpenExternalUrl = useCallback((url: string) => {
+    void asyncHandlersRef.current.handleOpenExternalUrl(url);
+  }, []);
+
+  const handleStageWaylandWindowFocus = useCallback(() => {
+    setFocusedNativeApp(null);
+  }, []);
+
+  const handleStageWlandReady = useCallback((wl: Wland | null) => {
+    wlandRef.current = wl;
+  }, []);
+
+  const handleStageHostBrowserOpenReady = useCallback(
+    (openHostBrowser: ((url?: string) => Promise<boolean>) | null) => {
+      hostBrowserOpenRef.current = openHostBrowser;
+    },
+    [],
+  );
+
+  const handleStageWindowsChange = useCallback(
+    (list: WindowEntry[]) => {
+      setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
+      if (list.length < prevWindowCountRef.current) {
+        if (closeRefreshTimerRef.current !== null) {
+          window.clearTimeout(closeRefreshTimerRef.current);
+        }
+        closeRefreshTimerRef.current = window.setTimeout(() => {
+          closeRefreshTimerRef.current = null;
+          void refreshStatus();
+        }, 350);
+      }
+      prevWindowCountRef.current = list.length;
+    },
+    [refreshStatus],
+  );
+
+  const handleDrawerAgentChanged = useCallback(() => {
+    void refreshMcpClients();
+  }, []);
+
+  const handleDrawerOpenNetworkSettings = useCallback(() => {
+    openSettingsAt('network');
+  }, [openSettingsAt]);
+
+  const handleDrawerDismissBlocked = useCallback(() => {
+    setBlockedNotice(null);
+  }, []);
+
+  const handleDrawerOpenOutput = useCallback((path: string) => {
+    void asyncHandlersRef.current.handleOpenWorkspaceOutput(path);
+  }, []);
+
+  const handleDrawerViewOutputs = useCallback(() => {
+    markOutputsSeen();
+  }, [markOutputsSeen]);
+
+  const handleDrawerExpandWindow = useCallback(() => {
+    setActivityDrawerOpen(false);
+    openNativeApp('activity');
+  }, [openNativeApp]);
+
+  const handleDrawerDismissToast = useCallback(
+    (id: string) => {
+      dismissToast(id);
+    },
+    [dismissToast],
+  );
+
+  const handleStreamOpenActivity = useCallback(() => {
+    setActivityDrawerOpen(false);
+    openNativeApp('activity');
+  }, [openNativeApp]);
+
+  const handleNativeOpenQuickLook = useCallback(
+    (
+      relPath: string,
+      siblings?: LiveWorkspaceOutput[],
+      originRect?: QuickLookOriginRect | null,
+    ) => {
+      openQuickLook(relPath, siblings, originRect);
+    },
+    [openQuickLook],
+  );
+
+  const handleNativeOpenHostFileManager = useCallback(() => {
+    void asyncHandlersRef.current.handleOpenSpaceFinder();
+  }, []);
+
+  const handleNativeOpenMcpSettings = useCallback(() => {
+    openSettingsAt('mcp');
+  }, [openSettingsAt]);
+
+  const handleNativeOpenAgentSettings = useCallback(() => {
+    openSettingsAt('agent');
+  }, [openSettingsAt]);
+
+  const handleQuickLookClose = useCallback(() => {
+    quickLookAutoOpenedRef.current = false;
+    setQuickLookPath(null);
+    setQuickLookSiblings(null);
+    setQuickLookOriginRect(null);
+  }, []);
+
+  const handleQuickLookSelectPath = useCallback((rel: string) => {
+    quickLookAutoOpenedRef.current = false;
+    setQuickLookOriginRect(null);
+    setQuickLookPath(rel);
+  }, []);
+
   if (hubOffline) {
     return (
       <>
@@ -3300,48 +3433,24 @@ export function App() {
         clientId={consoleClientId}
         bootstrapIssue={bootstrapIssue}
         retryingBootstrap={retryingBootstrap}
-        onRetryBootstrap={() => void handleRetryBootstrapFromStage()}
-        onChooseSpaceFolder={() => {
-          if (typeof window.hi0Native?.pickFolder === 'function') {
-            void handleChangeSpaceDir();
-          } else {
-            setSettingsRequestedRoute((prev) => ({ route: 'general', seq: (prev?.seq ?? 0) + 1 }));
-            setSettingsOpen(true);
-            void handleChangeSpaceDir();
-          }
-        }}
-        onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+        onRetryBootstrap={handleStageRetryBootstrap}
+        onChooseSpaceFolder={handleStageChooseSpaceFolder}
+        onOpenExternalUrl={handleStageOpenExternalUrl}
         apps={apps}
         agentIdentity={activeAgentIdentity}
         actionHighlight={actionHighlight}
         nativeFocused={focusedNativeApp !== null}
         allocateWindowZ={allocateWindowZ}
         getTopWindowZ={getTopWindowZ}
-        onWaylandWindowFocus={() => setFocusedNativeApp(null)}
-        onWlandReady={(wl) => {
-          wlandRef.current = wl;
-        }}
-        onHostBrowserOpenReady={(openHostBrowser) => {
-          hostBrowserOpenRef.current = openHostBrowser;
-        }}
+        onWaylandWindowFocus={handleStageWaylandWindowFocus}
+        onWlandReady={handleStageWlandReady}
+        onHostBrowserOpenReady={handleStageHostBrowserOpenReady}
         onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
         floatingObstacleRect={orbObstacleRect}
         highlightedSourceUrl={hoveredStageUrl}
         spatialTaskWindow={spatialTaskWindowData}
         onFilesUploaded={handleSpaceFilesUploaded}
-        onWindowsChange={(list) => {
-          setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
-          if (list.length < prevWindowCountRef.current) {
-            if (closeRefreshTimerRef.current !== null) {
-              window.clearTimeout(closeRefreshTimerRef.current);
-            }
-            closeRefreshTimerRef.current = window.setTimeout(() => {
-              closeRefreshTimerRef.current = null;
-              void refreshStatus();
-            }, 350);
-          }
-          prevWindowCountRef.current = list.length;
-        }}
+        onWindowsChange={handleStageWindowsChange}
       />
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
@@ -3463,8 +3572,6 @@ export function App() {
             controlState={controlState}
             controlLocked={controlLocked}
             agentStageActive={agentStageMode}
-            entries={activityEntries}
-            liveHierarchies={liveHierarchies}
             recentOutputs={recentOutputs}
             unseenOutputsCount={unseenOutputsCount}
             recentClientCount={recentMcpClients.length}
@@ -3472,7 +3579,7 @@ export function App() {
             connectedAgentCount={connectedAgentCount}
             hostMcpClients={hostMcpClients}
             customAgentUsers={customAgentUsers}
-            onAgentChanged={() => void refreshMcpClients()}
+            onAgentChanged={handleDrawerAgentChanged}
             managedRunning={managedIsRunning}
             managedStatusSummary={managedStatusSummary}
             onStopManaged={() => void managedAgent.cancel()}
@@ -3488,25 +3595,22 @@ export function App() {
             onNeedsYouCountChange={setIslandNeedsYouCount}
             takeoverReason={takeoverReason}
             blockedNotice={blockedNotice}
-            onOpenNetworkSettings={() => openSettingsAt('network')}
-            onDismissBlocked={() => setBlockedNotice(null)}
+            onOpenNetworkSettings={handleDrawerOpenNetworkSettings}
+            onDismissBlocked={handleDrawerDismissBlocked}
             onHandback={handleHandback}
             onLockHuman={handleLockHuman}
             onUnlockHuman={handleUnlockHuman}
             onPauseAgent={handlePauseAgent}
             onResumeAgent={handleResumeAgent}
-            onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-            onViewOutputs={() => markOutputsSeen()}
-            onExpandWindow={() => {
-              setActivityDrawerOpen(false);
-              openNativeApp('activity');
-            }}
+            onOpenOutput={handleDrawerOpenOutput}
+            onViewOutputs={handleDrawerViewOutputs}
+            onExpandWindow={handleDrawerExpandWindow}
             toasts={toasts}
-            onDismissToast={dismissToast}
+            onDismissToast={handleDrawerDismissToast}
           />
         </>
       ) : null}
-      {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && activityEntries.length === 0 ? (
+      {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && !hasActivityEntries ? (
         <div className="hi0-stage-pill" role="status">
           <span className="hi0-pill-dot hi0-pill-dot--agent" />
           <span>{formatActivitySummary(agentActivity, locale)}</span>
@@ -3609,10 +3713,7 @@ export function App() {
       <StageLiveStreamStrip
         entry={runningActivityEntry}
         visible={liveStreamVisible}
-        onOpenActivity={() => {
-          setActivityDrawerOpen(false);
-          openNativeApp('activity');
-        }}
+        onOpenActivity={handleStreamOpenActivity}
       />
 
       {/* Fullscreen Top Edge Exit Bar & Bottom Dock Reveal Sensor */}
@@ -3978,20 +4079,16 @@ export function App() {
           windows={nativeApps}
           focusedId={focusedNativeApp}
           recentOutputs={recentOutputs}
-          activityEntries={activityEntries}
-          liveHierarchies={liveHierarchies}
           agentControlActive={agentActive}
           overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
           onFocus={focusNativeApp}
           onMinimize={minimizeNativeApp}
           onClose={closeNativeApp}
-          onOpenQuickLook={(relPath, siblings, originRect) =>
-            openQuickLook(relPath, siblings, originRect)
-          }
-          onOpenHostFileManager={() => void handleOpenSpaceFinder()}
+          onOpenQuickLook={handleNativeOpenQuickLook}
+          onOpenHostFileManager={handleNativeOpenHostFileManager}
           onFilesUploaded={handleSpaceFilesUploaded}
-          onOpenMcpSettings={() => openSettingsAt('mcp')}
-          onOpenAgentSettings={() => openSettingsAt('agent')}
+          onOpenMcpSettings={handleNativeOpenMcpSettings}
+          onOpenAgentSettings={handleNativeOpenAgentSettings}
         />
       </SurfaceErrorBoundary>
 
@@ -4000,29 +4097,15 @@ export function App() {
         surfaceName="Quick Look"
         presentation="overlay"
         resetKey={quickLookPath ?? ''}
-        onClose={() => {
-          quickLookAutoOpenedRef.current = false;
-          setQuickLookPath(null);
-          setQuickLookSiblings(null);
-          setQuickLookOriginRect(null);
-        }}
+        onClose={handleQuickLookClose}
       >
         <SpaceQuickLookOverlay
           filePath={quickLookPath}
           recentOutputs={quickLookSiblings ?? recentOutputs}
           originRect={quickLookOriginRect}
           canvasBackdrop={activityFullscreenOpen}
-          onClose={() => {
-            quickLookAutoOpenedRef.current = false;
-            setQuickLookPath(null);
-            setQuickLookSiblings(null);
-            setQuickLookOriginRect(null);
-          }}
-          onSelectPath={(rel) => {
-            quickLookAutoOpenedRef.current = false;
-            setQuickLookOriginRect(null);
-            setQuickLookPath(rel);
-          }}
+          onClose={handleQuickLookClose}
+          onSelectPath={handleQuickLookSelectPath}
         />
       </SurfaceErrorBoundary>
 
@@ -4053,8 +4136,6 @@ export function App() {
             onResetVm={() => void handleResetVm()}
             workspaceDir={workspaceDir}
             egressMode={hubStatus.egressMode}
-            vmResources={vmResources}
-            vmGpu={vmGpu}
             onAgentChanged={() => {
               void refreshMcpClients();
               void managedAgent.refreshStatus();

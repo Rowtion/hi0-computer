@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Check,
@@ -300,15 +300,28 @@ function stripDuplicateDeliverableTitleHeading(source: string, metaTitle: string
   return source;
 }
 
-export function SpaceQuickLookOverlay({
-  filePath,
+export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
+  props: SpaceQuickLookOverlayProps,
+) {
+  const normRel = props.filePath ? normalizeWorkspaceRel(props.filePath) : null;
+  return (
+    <AnimatePresence>
+      {normRel ? (
+        <SpaceQuickLookOverlayBody key="hi0-quick-look" {...props} normRel={normRel} />
+      ) : null}
+    </AnimatePresence>
+  );
+});
+
+function SpaceQuickLookOverlayBody({
+  normRel,
   recentOutputs = [],
   originRect = null,
   canvasBackdrop = false,
   onClose,
   onSelectPath,
   onOutputDeleted,
-}: SpaceQuickLookOverlayProps) {
+}: SpaceQuickLookOverlayProps & { normRel: string }) {
   const { t } = useI18n();
   const { notifyWarning } = useActionFeedback();
   const hostOs = detectClientHostOs();
@@ -365,8 +378,6 @@ export function SpaceQuickLookOverlay({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  const normRel = filePath ? normalizeWorkspaceRel(filePath) : null;
 
   const browsableList = useMemo(
     () =>
@@ -787,26 +798,26 @@ export function SpaceQuickLookOverlay({
       ? activeXlsxSheets[Math.min(activeSheetIdx, activeXlsxSheets.length - 1)]
       : null;
 
+  if (!activeMeta) return null;
+
   return (
-    <AnimatePresence>
-      {activeMeta ? (
-        <motion.div
-          ref={dialogRef}
-          key="hi0-quick-look"
-          className="hi0-ql-backdrop"
-          data-canvas-backdrop={canvasBackdrop || undefined}
-          role="dialog"
-          aria-modal="true"
-          aria-label={activeMeta.title}
-          tabIndex={-1}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
-          onClick={(ev) => {
-            if (ev.target === ev.currentTarget) onClose();
-          }}
-        >
+    <motion.div
+      ref={dialogRef}
+      key="hi0-quick-look"
+      className="hi0-ql-backdrop"
+      data-canvas-backdrop={canvasBackdrop || undefined}
+      role="dialog"
+      aria-modal="true"
+      aria-label={activeMeta.title}
+      tabIndex={-1}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
+      onClick={(ev) => {
+        if (ev.target === ev.currentTarget) onClose();
+      }}
+    >
           {/* Close button */}
           <button
             type="button"
@@ -1241,7 +1252,6 @@ export function SpaceQuickLookOverlay({
               <span>{t('quickLook.delete')}</span>
             </button>
           </motion.div>
-
           <Dialog
             open={deleteConfirmOpen}
             onOpenChange={(nextOpen) => {
@@ -1346,8 +1356,6 @@ export function SpaceQuickLookOverlay({
               </div>
             </DialogContent>
           </Dialog>
-        </motion.div>
-      ) : null}
-    </AnimatePresence>
+    </motion.div>
   );
 }
