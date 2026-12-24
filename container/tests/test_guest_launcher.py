@@ -1458,8 +1458,8 @@ Exec={plain_bin} --foo %U
                         f"CONNECT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Hi0-Launcher-Token: {test_token}\r\n\r\n".encode("ascii")
                     )
                     buf = bytearray()
-                    while b"\r\n\r\n" not in buf:
-                        chunk = s.recv(4096)
+                    while not buf.endswith(b"\r\n\r\n") and len(buf) < 16384:
+                        chunk = s.recv(1)
                         if not chunk:
                             break
                         buf.extend(chunk)
