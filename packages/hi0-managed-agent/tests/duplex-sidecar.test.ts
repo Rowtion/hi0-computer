@@ -696,4 +696,53 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.equal(detached, true);
     assert.equal(sidecar.getAudioTransport(), null);
   });
+
+  it('uses the resilient fetch wrapper in ManagedDuplexSidecar to recover from transient HTTP 503', async () => {
+    let attempts = 0;
+    const server = createServer(async (req, res) => {
+      await readJsonBody(req);
+      attempts += 1;
+      if (attempts === 1) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'temporary_unavailable' }));
+        return;
+      }
+      sendOpenAiSse(res, { content: 'Sidecar recovered cleanly after 503.' });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        effortMode: 'low',
+        apiKey: 'sk-sidecar-resilient',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      resilientFetch: {
+        maxRetries: 2,
+        sleep: async () => {},
+      },
+    });
+
+    try {
+      const result = await sidecar.askWhileRunning({
+        sessionId: 'sess_sidecar_resilient',
+        question: 'What is the worker doing?',
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.answer, 'Sidecar recovered cleanly after 503.');
+      assert.equal(attempts, 2);
+    } finally {
+      await sidecar.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

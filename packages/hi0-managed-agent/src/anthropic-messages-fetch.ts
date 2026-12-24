@@ -1,4 +1,12 @@
 import type { FxFetch } from 'libfx';
+import {
+  DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS,
+  ensureResilientFetch,
+  readWithIdleTimeout,
+  sanitizeUrlForLog,
+  type ResilientFetchDiagnosticEvent,
+  type ResilientFetchOptions,
+} from './resilient-fetch.js';
 
 export const ANTHROPIC_API_VERSION = '2023-06-01';
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16384;
@@ -19,6 +27,10 @@ export interface AnthropicMessagesFetchOptions {
   extraHeaders?: Record<string, string>;
   /** Also attach `Authorization: Bearer <key>` alongside `x-api-key` for third-party Anthropic-compatible relays. */
   sendBearerAuthorization?: boolean;
+  /** Per-chunk SSE idle timeout in ms (defaults to `resilientFetch.streamIdleTimeoutMs` or 45_000 ms). */
+  streamIdleTimeoutMs?: number;
+  /** Optional resilient fetch overrides (applied when `upstreamFetch` is omitted or not already resilient). */
+  resilientFetch?: ResilientFetchOptions;
 }
 
 interface CacheControlEphemeral {
@@ -833,13 +845,26 @@ type ActiveStreamBlock =
       sawJsonDelta: boolean;
     };
 
+interface TranslateAnthropicSseStreamOptions {
+  streamIdleTimeoutMs?: number;
+  signal?: AbortSignal;
+  urlForLog?: string;
+  onDiagnostic?: (event: ResilientFetchDiagnosticEvent) => void;
+}
+
 function translateAnthropicSseStream(
   upstreamBody: ReadableStream<Uint8Array>,
   fallbackModel: string,
   signatureCache: ThinkingSignatureCache,
+  streamOptions: TranslateAnthropicSseStreamOptions = {},
 ): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
+  const idleTimeoutMs =
+    streamOptions.streamIdleTimeoutMs !== undefined
+      ? Math.max(0, streamOptions.streamIdleTimeoutMs)
+      : DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS;
+  const safeUrl = streamOptions.urlForLog ?? 'anthropic:/v1/messages';
 
   let messageId = `chatcmpl_${Date.now()}`;
   let model = fallbackModel;
@@ -1197,7 +1222,21 @@ function translateAnthropicSseStream(
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithIdleTimeout(reader, idleTimeoutMs, {
+          signal: streamOptions.signal,
+          label: safeUrl,
+          onTimeout: () => {
+            try {
+              streamOptions.onDiagnostic?.({
+                type: 'stream_idle_timeout',
+                url: safeUrl,
+                timeoutMs: idleTimeoutMs,
+              });
+            } catch {
+              // Ignore diagnostic hook errors.
+            }
+          },
+        });
         if (done) {
           buffer += decoder.decode();
           drainLines(true, controller);
@@ -1208,6 +1247,7 @@ function translateAnthropicSseStream(
         buffer += decoder.decode(value, { stream: true });
         drainLines(false, controller);
       } catch (err) {
+        await reader.cancel(err).catch(() => {});
         controller.error(err);
       }
     },
@@ -1225,9 +1265,22 @@ function translateAnthropicSseStream(
 export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOptions): FxFetch {
   const { chatEndpoint, messagesUrl, isOfficialAnthropic } = normalizeEndpoint(options.baseUrl);
   const anthropicVersion = options.anthropicVersion ?? ANTHROPIC_API_VERSION;
-  const upstream: FxFetch = options.upstreamFetch
-    ? (input, init) => (options.upstreamFetch as FxFetch)(input, init)
-    : (input, init) => globalThis.fetch(input, init);
+  const upstream: FxFetch = ensureResilientFetch(
+    options.upstreamFetch,
+    options.resilientFetch,
+  );
+  const streamIdleTimeoutMs =
+    options.streamIdleTimeoutMs !== undefined
+      ? options.streamIdleTimeoutMs
+      : options.resilientFetch?.streamIdleTimeoutMs ?? DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS;
+  const safeMessagesUrl = sanitizeUrlForLog(messagesUrl);
+  const emitDiagnostic = (event: ResilientFetchDiagnosticEvent) => {
+    try {
+      options.resilientFetch?.onDiagnostic?.(event);
+    } catch {
+      // Ignore diagnostic hook errors.
+    }
+  };
   const signatureCache = new ThinkingSignatureCache();
 
   return async (input: string, init: RequestInit = {}): Promise<Response> => {
@@ -1290,14 +1343,81 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
 
     const contentType = (anthropicRes.headers.get('content-type') ?? '').toLowerCase();
     if (!translated.stream || contentType.includes('application/json')) {
-      const jsonPayload = (await anthropicRes.json()) as Record<string, unknown>;
-      return translateAnthropicJsonResponse(jsonPayload, fallbackModel, signatureCache);
+      let rawText = '';
+      let parsedPayload: unknown;
+      try {
+        rawText = await anthropicRes.text();
+        parsedPayload = JSON.parse(rawText);
+      } catch (err) {
+        const parseMessage = err instanceof Error ? err.message : String(err);
+        emitDiagnostic({
+          type: 'json_parse_error',
+          url: safeMessagesUrl,
+          status: anthropicRes.status,
+          error: parseMessage,
+          bodyLength: rawText.length,
+        });
+        return new Response(
+          JSON.stringify({
+            error: {
+              type: 'upstream_invalid_json',
+              code: 'anthropic_invalid_json',
+              message: `Invalid JSON in Anthropic upstream response (HTTP ${anthropicRes.status}): ${parseMessage}`,
+              upstream_status: anthropicRes.status,
+              body_length: rawText.length,
+            },
+          }),
+          {
+            status: 502,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          },
+        );
+      }
+      if (
+        !parsedPayload ||
+        typeof parsedPayload !== 'object' ||
+        Array.isArray(parsedPayload)
+      ) {
+        emitDiagnostic({
+          type: 'json_parse_error',
+          url: safeMessagesUrl,
+          status: anthropicRes.status,
+          error: 'Expected JSON object payload',
+          bodyLength: rawText.length,
+        });
+        return new Response(
+          JSON.stringify({
+            error: {
+              type: 'upstream_invalid_json',
+              code: 'anthropic_invalid_json',
+              message: `Invalid JSON object in Anthropic upstream response (HTTP ${anthropicRes.status})`,
+              upstream_status: anthropicRes.status,
+              body_length: rawText.length,
+            },
+          }),
+          {
+            status: 502,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          },
+        );
+      }
+      return translateAnthropicJsonResponse(
+        parsedPayload as Record<string, unknown>,
+        fallbackModel,
+        signatureCache,
+      );
     }
 
     const sseStream = translateAnthropicSseStream(
       anthropicRes.body,
       fallbackModel,
       signatureCache,
+      {
+        streamIdleTimeoutMs,
+        signal: init.signal ?? undefined,
+        urlForLog: safeMessagesUrl,
+        onDiagnostic: options.resilientFetch?.onDiagnostic,
+      },
     );
     return new Response(sseStream, {
       status: 200,
