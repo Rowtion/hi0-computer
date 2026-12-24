@@ -15,6 +15,7 @@ import {
   Link2,
   Lock,
   Maximize2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCw,
@@ -23,15 +24,38 @@ import {
   X,
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
+import { ChromeButton } from '../ui';
 import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import {
+  buildWindowActionMenuItems,
+  computeNudgedWindowRect,
+  computeResizedWindowRect,
+} from '../lib/window-actions';
+import type { ContextMenuState } from '../SystemContextMenu';
+import { computeSnapRect, type SnapSide } from '../window-layout';
+import {
+  buildBrowserTabSnapshotUrl,
+  isNewTabBrowserUrl,
+  makeSpatialWaylandCardId,
+  NEW_TAB_PATH_RE,
+  resolveEffectiveBrowserLayoutMode,
+  type BrowserContextMenuState,
+  type BrowserHistoryAction,
+  type BrowserRect,
+  type BrowserStageLayoutMode,
+  type BrowserTabItem,
+  type SpatialWaylandCardItem,
+  type WaylandCanvasProjection,
+  type WaylandCardScreenPlacement,
+} from './hi0-browser-helpers';
 import type {
   HostBrowserDownloadNotice,
   HostBrowserUnavailableReason,
-} from './HostBrowserViewport';
+} from './host-browser-helpers';
 import {
   makeSpatialDeliverableCardId,
   useLiveCanvasActivity,
@@ -76,13 +100,17 @@ import {
 import './hi0-browser.css';
 
 export {
+  buildBrowserTabSnapshotUrl,
   computeNiriStripLayout,
   computeSpatialCanvasLayout,
   computeSpatialWorkArea,
   computeSpotlightCanvasLayout,
   isCameraAtFitAll,
+  isNewTabBrowserUrl,
+  makeSpatialWaylandCardId,
   matchBrowserTabBySourceUrl,
   panSpatialCamera,
+  resolveEffectiveBrowserLayoutMode,
   resolveOptimalSafeInsetsForObstacle,
   SPATIAL_MAX_ZOOM,
   SPATIAL_MIN_ZOOM,
@@ -92,117 +120,22 @@ export {
   SPATIAL_WINDOW_BODY_HEIGHT,
   SPATIAL_WINDOW_BODY_WIDTH,
   zoomSpatialCameraAtPoint,
+  type BrowserContextMenuState,
+  type BrowserHistoryAction,
+  type BrowserRect,
+  type BrowserStageLayoutMode,
+  type BrowserTabItem,
   type MatchBrowserTabOptions,
   type NiriStripLayoutOptions,
   type SpatialCanvasCamera,
   type SpatialCanvasLayout,
   type SpatialSafeInsets,
+  type SpatialWaylandCardItem,
   type SpatialWindowPlacement,
   type ViewportObstacleBox,
+  type WaylandCanvasProjection,
+  type WaylandCardScreenPlacement,
 };
-
-export interface BrowserTabItem {
-  id: string;
-  appId: string;
-  targetId?: string | null;
-  title: string;
-  url: string;
-  canGoBack?: boolean;
-  canGoForward?: boolean;
-  loading?: boolean;
-  snapshotSeq?: number;
-}
-
-export type BrowserStageLayoutMode = 'overview' | 'single' | 'strip';
-
-export interface SpatialWaylandCardItem {
-  key: string;
-  cardId: string;
-  appId: string;
-  title: string;
-  app?: GuestAppInfo | null;
-  bodyWidth: number;
-  bodyHeight: number;
-}
-
-export interface WaylandCardScreenPlacement {
-  screenX: number;
-  screenY: number;
-  screenWidth: number;
-  screenHeight: number;
-  bodyWidth: number;
-  bodyHeight: number;
-  scale: number;
-  interactive: boolean;
-  stripNeighbor: boolean;
-  enterFromScreenX?: number;
-  enterFromScreenY?: number;
-}
-
-export type WaylandCanvasProjection =
-  | { mode: 'hidden' }
-  | {
-      mode: 'canvas';
-      focusedKey: string | null;
-      panning: boolean;
-      placements: ReadonlyMap<string, WaylandCardScreenPlacement>;
-    };
-
-export function makeSpatialWaylandCardId(key: string): string {
-  return `wayland:${key}`;
-}
-
-export function resolveEffectiveBrowserLayoutMode(
-  tabCount: number,
-  preferred?: BrowserStageLayoutMode | null,
-  hasDeliverableCard = false,
-  waylandCardCount = 0,
-): 'overview' | 'single' {
-  const safeTabCount = Number.isFinite(tabCount) && tabCount > 0 ? Math.floor(tabCount) : 0;
-  const safeWaylandCount =
-    Number.isFinite(waylandCardCount) && waylandCardCount > 0 ? Math.floor(waylandCardCount) : 0;
-  const totalCanvasCards = safeTabCount + safeWaylandCount + (hasDeliverableCard ? 1 : 0);
-  if (hasDeliverableCard && safeTabCount === 0 && safeWaylandCount === 0) {
-    return 'overview';
-  }
-  if (totalCanvasCards <= 1) {
-    return 'single';
-  }
-  if (preferred === 'single') {
-    return 'single';
-  }
-  return 'overview';
-}
-
-export function buildBrowserTabSnapshotUrl(
-  tab: Pick<BrowserTabItem, 'id' | 'targetId' | 'snapshotSeq'>,
-): string {
-  const target = (tab.targetId || tab.id || '').trim();
-  const seq =
-    typeof tab.snapshotSeq === 'number' && Number.isFinite(tab.snapshotSeq) && tab.snapshotSeq >= 0
-      ? Math.floor(tab.snapshotSeq)
-      : 0;
-  return appendViewerTokenToUrl(
-    `/api/browser/tabs/snapshot?id=${encodeURIComponent(target)}&v=${seq}`,
-  );
-}
-
-export interface BrowserRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface BrowserContextMenuState {
-  clientX: number;
-  clientY: number;
-  linkUrl?: string;
-  selectionText?: string;
-  isEditable?: boolean;
-}
-
-export type BrowserHistoryAction = 'back' | 'forward' | 'reload' | 'stop';
 
 export interface Hi0BrowserWindowProps {
   tabs: BrowserTabItem[];
@@ -211,10 +144,12 @@ export interface Hi0BrowserWindowProps {
   maximized: boolean;
   focused: boolean;
   agentControlActive?: boolean;
+  awaitingHuman?: boolean;
   zIndex: number;
   lastDownload?: HostBrowserDownloadNotice | null;
   contextMenu?: BrowserContextMenuState | null;
   onDismissContextMenu?: () => void;
+  onOpenContextMenu?: (menu: ContextMenuState) => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
   viewportSlot?: React.ReactNode;
   viewportOverlay?: React.ReactNode;
@@ -262,7 +197,6 @@ export interface Hi0BrowserWindowProps {
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
 const LEGACY_SPACE_PREVIEW_PATH_RE = /^\/api\/space-preview\/[^/]+\/(.+)$/;
-const NEW_TAB_PATH_RE = /^\/new-tab\/?$/;
 const DEV_PORT_PROXY_HOST_RE = /^(\d+)\.hi0\.localhost$/i;
 const NAMED_DEV_PORT_PROXY_HOST_RE = /^([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\.hi0\.localhost$/i;
 const AUTOMATED_SERP_HOST_RE = /(?:^|\.)duckduckgo\.com$/i;
@@ -286,23 +220,6 @@ const HOST_BROWSER_INSTALL_OPTIONS = [
   { id: 'edge', label: 'Microsoft Edge', url: 'https://www.microsoft.com/edge' },
   { id: 'brave', label: 'Brave', url: 'https://brave.com/download/' },
 ] as const;
-
-export function isNewTabBrowserUrl(rawUrl: string | null | undefined): boolean {
-  if (!rawUrl || rawUrl === 'about:blank') return true;
-  try {
-    const u = new URL(rawUrl);
-    if (
-      (u.protocol === 'http:' || u.protocol === 'https:') &&
-      (u.hostname === '127.0.0.1' || u.hostname === 'localhost') &&
-      NEW_TAB_PATH_RE.test(u.pathname)
-    ) {
-      return true;
-    }
-  } catch {
-    // Non-URL string
-  }
-  return false;
-}
 
 export function splitDisplayUrl(rawUrl: string): {
   host: string;
@@ -630,10 +547,12 @@ export function Hi0BrowserWindow({
   maximized,
   focused,
   agentControlActive = false,
+  awaitingHuman = false,
   zIndex,
   lastDownload = null,
   contextMenu = null,
   onDismissContextMenu,
+  onOpenContextMenu,
   viewportRef,
   viewportSlot,
   viewportOverlay,
@@ -2140,7 +2059,7 @@ export function Hi0BrowserWindow({
     window.addEventListener('pointercancel', cleanup);
   };
 
-  const handleSubmitUrl = (ev: React.FormEvent) => {
+  const handleSubmitUrl = (ev: React.SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const trimmed = draftUrl.trim();
     setEditingUrl(false);
@@ -2149,7 +2068,7 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const handleSubmitNewTabSearch = (ev: React.FormEvent) => {
+  const handleSubmitNewTabSearch = (ev: React.SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const trimmed = newTabQuery.trim();
     if (!trimmed || !activeTab) return;
@@ -2204,6 +2123,70 @@ export function Hi0BrowserWindow({
     return { left, top };
   })();
 
+  const windowActionsDisabled = agentControlActive || awaitingHuman;
+  const windowMenuBtnRef = useRef<HTMLButtonElement>(null);
+
+  const openWindowActionMenu = (anchor: { x: number; y: number }, triggerEl: HTMLElement | null) => {
+    if (windowActionsDisabled || !onOpenContextMenu) return;
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    const snapBrowser = (side: SnapSide) => {
+      onFocus();
+      if (maximized) {
+        onToggleMaximize();
+      }
+      const snap = computeSnapRect(side, viewport);
+      const topShift = Math.min(34, Math.max(0, snap.y - 60));
+      onRectChange({
+        x: snap.x,
+        y: snap.y - topShift,
+        width: snap.width,
+        height: snap.height + topShift,
+      });
+    };
+    const nudgeBrowser = (dx: number, dy: number) => {
+      if (maximized) return;
+      onFocus();
+      onRectChange(
+        computeNudgedWindowRect(rect, dx, dy, viewport, {
+          minTop: 60,
+          minWidth: 320,
+          minHeight: 300,
+          bottomInset: 120,
+        }),
+      );
+    };
+    const resizeBrowser = (dw: number, dh: number) => {
+      if (maximized) return;
+      onFocus();
+      onRectChange(
+        computeResizedWindowRect(rect, dw, dh, viewport, {
+          minTop: 60,
+          minWidth: 320,
+          minHeight: 300,
+          bottomInset: 96,
+          sideInset: 8,
+        }),
+      );
+    };
+
+    onOpenContextMenu({
+      x: anchor.x,
+      y: anchor.y,
+      triggerEl,
+      ariaLabel: t('stage.window.actionsMenuAria'),
+      items: buildWindowActionMenuItems({
+        maximized,
+        t: (key) => t(key as Parameters<typeof t>[0]),
+        onSnap: snapBrowser,
+        onNudge: nudgeBrowser,
+        onResize: resizeBrowser,
+        onToggleMaximize,
+        onMinimize,
+        onClose: onCloseAll,
+      }),
+    });
+  };
+
   return (
     <div
       ref={winRef}
@@ -2230,6 +2213,20 @@ export function Hi0BrowserWindow({
           onDoubleClick={(ev) => {
             if ((ev.target as HTMLElement).closest('button, input, form')) return;
             onToggleMaximize();
+          }}
+          onKeyDown={(ev) => {
+            if (windowActionsDisabled || !onOpenContextMenu) return;
+            if (!((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu')) return;
+            const target = ev.target as HTMLElement | null;
+            if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const anchorEl = target ?? windowMenuBtnRef.current ?? ev.currentTarget;
+            const bounds = anchorEl.getBoundingClientRect();
+            openWindowActionMenu(
+              { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+              target ?? windowMenuBtnRef.current,
+            );
           }}
         >
           {showInstallGuide ? (
@@ -2444,6 +2441,27 @@ export function Hi0BrowserWindow({
             ) : null}
 
             <div className="hi0-win-controls">
+              {onOpenContextMenu ? (
+                <ChromeButton
+                  ref={windowMenuBtnRef}
+                  className="hi0-win-ghost hi0-win-ghost--menu"
+                  aria-label={t('stage.window.actionsMenuAria')}
+                  aria-haspopup="menu"
+                  title={t('stage.window.actionsMenuAria')}
+                  disabled={windowActionsDisabled}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    const bounds = ev.currentTarget.getBoundingClientRect();
+                    openWindowActionMenu(
+                      { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+                      ev.currentTarget,
+                    );
+                  }}
+                >
+                  <MoreHorizontal size={13} strokeWidth={2} aria-hidden="true" />
+                </ChromeButton>
+              ) : null}
               {!spatialStageMode ? (
                 <button
                   type="button"

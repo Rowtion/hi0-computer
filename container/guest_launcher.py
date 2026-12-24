@@ -2,13 +2,11 @@
 """Minimal guest app launcher & AT-SPI2 / dev-port bridge for Hi0 App Runtime."""
 
 import argparse
-import concurrent.futures
 import contextlib
 import glob
 import hashlib
 import hmac
 import http.client
-import importlib.metadata
 import json
 import os
 import re
@@ -24,7 +22,6 @@ import threading
 import time
 import urllib.parse
 from collections import deque
-from email.parser import HeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -1724,8 +1721,6 @@ CURATED_CLI_TOOLS = [
 ]
 
 
-from hi0_guest.theme_sync import apply_theme
-
 MAX_VENV_METADATA_BYTES = 64 * 1024
 MAX_VENV_PACKAGES = 2000
 
@@ -1813,6 +1808,8 @@ def _read_metadata_file_safely(path: str, allowed_root: str) -> dict | None:
                     pass
     except OSError:
         return None
+    from email.parser import HeaderParser
+
     try:
         msg = HeaderParser().parsestr(raw.decode("utf-8", errors="replace"))
     except (UnicodeError, ValueError):
@@ -1914,6 +1911,8 @@ def _collect_cli_tools() -> list[dict]:
     if not tools:
         cli_tools: list[dict] = []
     else:
+        import concurrent.futures
+
         max_workers = min(8, len(tools))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             cli_tools = list(
@@ -1931,6 +1930,8 @@ def inspect_environment() -> dict:
     """Return a rich live inventory of Python libraries, CLI tools, listening services, and system packages."""
     by_pkg: dict[str, dict] = {}
     with contextlib.suppress(OSError, ValueError, KeyError, AttributeError):
+        import importlib.metadata
+
         for dist in importlib.metadata.distributions():
             name = dist.metadata.get("Name") or getattr(dist, "name", None)
             if not name:
@@ -1958,11 +1959,17 @@ def inspect_environment() -> dict:
 
     services: list[dict] = []
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-        entries = _parse_proc_net_listen_inodes(include_all=True)[:24]
+        entries = _load_hi0_guest_symbol("_parse_proc_net_listen_inodes")(
+            include_all=True
+        )[:24]
         all_inodes: set[int] = set()
         for entry in entries:
             all_inodes.update(entry.get("inodes") or ())
-        proc_map = _map_inodes_to_processes(all_inodes) if all_inodes else {}
+        proc_map = (
+            _load_hi0_guest_symbol("_map_inodes_to_processes")(all_inodes)
+            if all_inodes
+            else {}
+        )
         for entry in entries:
             proc_info = None
             for ino in entry.get("inodes") or ():
@@ -2073,26 +2080,79 @@ def set_clipboard(text: str) -> dict:
         return {"ok": False, "error": str(err)}
 
 
-from hi0_guest.atspi_bridge import AtspiBridge
-from hi0_guest.dev_ports import (
-    _is_allowed_dev_port,
-    _map_inodes_to_processes,
-    _parse_proc_net_listen_inodes,
-    _relay_bidirectional_sockets,
-    discover_dev_ports,
-)
+_LAZY_HI0_GUEST_EXPORTS: dict[str, tuple[str, str]] = {
+    "AtspiBridge": ("hi0_guest.atspi_bridge", "AtspiBridge"),
+    "_is_allowed_dev_port": ("hi0_guest.dev_ports", "_is_allowed_dev_port"),
+    "_map_inodes_to_processes": ("hi0_guest.dev_ports", "_map_inodes_to_processes"),
+    "_parse_proc_net_listen_inodes": (
+        "hi0_guest.dev_ports",
+        "_parse_proc_net_listen_inodes",
+    ),
+    "_relay_bidirectional_sockets": (
+        "hi0_guest.dev_ports",
+        "_relay_bidirectional_sockets",
+    ),
+    "apply_theme": ("hi0_guest.theme_sync", "apply_theme"),
+    "discover_dev_ports": ("hi0_guest.dev_ports", "discover_dev_ports"),
+}
+_LAZY_LOAD_LOCK = threading.RLock()
+
+
+def _load_hi0_guest_symbol(name: str):
+    cached = globals().get(name)
+    if cached is not None:
+        return cached
+    target = _LAZY_HI0_GUEST_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _LAZY_LOAD_LOCK:
+        cached = globals().get(name)
+        if cached is not None:
+            return cached
+        import importlib
+
+        mod_name, attr_name = target
+        mod = importlib.import_module(mod_name)
+        value = getattr(mod, attr_name)
+        globals()[name] = value
+        return value
+
+
+def _get_atspi_bridge():
+    cached = globals().get("ATSPI_BRIDGE")
+    if cached is not None:
+        return cached
+    with _LAZY_LOAD_LOCK:
+        cached = globals().get("ATSPI_BRIDGE")
+        if cached is not None:
+            return cached
+        bridge_cls = _load_hi0_guest_symbol("AtspiBridge")
+        bridge = bridge_cls()
+        globals()["ATSPI_BRIDGE"] = bridge
+        return bridge
+
+
+def __getattr__(name: str):
+    if name == "ATSPI_BRIDGE":
+        return _get_atspi_bridge()
+    if name in _LAZY_HI0_GUEST_EXPORTS:
+        return _load_hi0_guest_symbol(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | {"ATSPI_BRIDGE"})
+
 
 __all__ = [
-    "AtspiBridge",
-    "_is_allowed_dev_port",
-    "_map_inodes_to_processes",
-    "_parse_proc_net_listen_inodes",
-    "_relay_bidirectional_sockets",
-    "apply_theme",
-    "discover_dev_ports",
+    "AtspiBridge",  # noqa: F822
+    "_is_allowed_dev_port",  # noqa: F822
+    "_map_inodes_to_processes",  # noqa: F822
+    "_parse_proc_net_listen_inodes",  # noqa: F822
+    "_relay_bidirectional_sockets",  # noqa: F822
+    "apply_theme",  # noqa: F822
+    "discover_dev_ports",  # noqa: F822
 ]
-
-ATSPI_BRIDGE = AtspiBridge()
 
 
 def _connect_guest_loopback(port_num: int, timeout: float = 3.0) -> socket.socket:
@@ -2350,7 +2410,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/dev/ports":
             try:
-                self._send_json(200, {"ok": True, "ports": discover_dev_ports()})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "ports": _load_hi0_guest_symbol("discover_dev_ports")(),
+                    },
+                )
             except (OSError, ValueError, RuntimeError) as err:
                 self._send_json(500, {"ok": False, "error": str(err), "ports": []})
             return
@@ -2372,7 +2438,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/atspi/apps":
             try:
-                apps = ATSPI_BRIDGE.list_apps()
+                apps = _get_atspi_bridge().list_apps()
                 self._send_json(200, {"ok": True, "apps": apps})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err), "apps": []})
@@ -2525,7 +2591,7 @@ class Handler(BaseHTTPRequestHandler):
                     else None
                 )
                 include_offscreen = bool(body.get("includeOffscreen", False))
-                out = ATSPI_BRIDGE.observe(
+                out = _get_atspi_bridge().observe(
                     str(app_name) if isinstance(app_name, str) and app_name else None,
                     str(win_title)
                     if isinstance(win_title, str) and win_title
@@ -2572,7 +2638,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             try:
-                out = ATSPI_BRIDGE.act(
+                out = _get_atspi_bridge().act(
                     node_path,
                     action,
                     str(text) if text is not None else None,
@@ -2602,7 +2668,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/theme":
             mode = str(body.get("theme") or "dark")
-            res = apply_theme(mode)
+            res = _load_hi0_guest_symbol("apply_theme")(mode)
             self._send_json(200 if res.get("ok") else 500, res)
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
@@ -2629,7 +2695,9 @@ class Handler(BaseHTTPRequestHandler):
             if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
                 port_num = int(port_part)
 
-        if port_num is None or not _is_allowed_dev_port(port_num):
+        if port_num is None or not _load_hi0_guest_symbol("_is_allowed_dev_port")(
+            port_num
+        ):
             self.close_connection = True
             self.send_error(403, "Forbidden tunnel target")
             return
@@ -2647,7 +2715,9 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 client_sock.settimeout(None)
-                _relay_bidirectional_sockets(client_sock, upstream)
+                _load_hi0_guest_symbol("_relay_bidirectional_sockets")(
+                    client_sock, upstream
+                )
         finally:
             with contextlib.suppress(OSError):
                 upstream.close()

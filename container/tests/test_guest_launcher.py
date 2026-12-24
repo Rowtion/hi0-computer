@@ -560,7 +560,12 @@ Categories=TextEditor;
         os.makedirs(os.path.dirname(gtk3_ini), exist_ok=True)
         with open(gtk3_ini, "w", encoding="utf-8") as f:
             f.write(
-                "[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n"
+                "[Settings]\n"
+                "gtk-icon-theme-name=Adwaita\n"
+                "gtk-application-prefer-dark-theme=1\n"
+                "gtk-enable-animations=1\n"
+                "gtk-cursor-blink=1\n"
+                "gtk-cursor-blink-time=1200\n"
             )
 
         real_isdir = os.path.isdir
@@ -582,17 +587,28 @@ Categories=TextEditor;
             self.assertNotIn("gsettingsSynced", res_light)
             gtk4 = os.path.join(self.tmp.name, ".config", "gtk-4.0", "settings.ini")
             with open(gtk4, "r", encoding="utf-8") as f:
-                self.assertIn("gtk-application-prefer-dark-theme=0", f.read())
+                gtk4_text = f.read()
+            self.assertIn("gtk-application-prefer-dark-theme=0", gtk4_text)
+            self.assertIn("gtk-enable-animations=0", gtk4_text)
+            self.assertIn("gtk-cursor-blink=0", gtk4_text)
             with open(gtk3_ini, "r", encoding="utf-8") as f:
                 gtk3_text = f.read()
             self.assertIn("gtk-application-prefer-dark-theme=0", gtk3_text)
             self.assertIn("gtk-icon-theme-name=hicolor", gtk3_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", gtk3_text)
+            self.assertIn("gtk-enable-animations=0", gtk3_text)
+            self.assertIn("gtk-cursor-blink=0", gtk3_text)
+            self.assertNotIn("gtk-enable-animations=1", gtk3_text)
+            self.assertNotIn("gtk-cursor-blink=1", gtk3_text)
+            self.assertNotIn("gtk-cursor-blink-time", gtk3_text)
 
             res_dark = guest_launcher.apply_theme("dark")
             self.assertEqual(res_dark["theme"], "dark")
             with open(gtk4, "r", encoding="utf-8") as f:
-                self.assertIn("gtk-application-prefer-dark-theme=1", f.read())
+                gtk4_dark_text = f.read()
+            self.assertIn("gtk-application-prefer-dark-theme=1", gtk4_dark_text)
+            self.assertIn("gtk-enable-animations=0", gtk4_dark_text)
+            self.assertIn("gtk-cursor-blink=0", gtk4_dark_text)
 
             for forbidden in (
                 os.path.join(self.tmp.name, ".config", "Code", "User", "settings.json"),
@@ -3438,6 +3454,268 @@ Exec={plain_bin} --foo %U
         self.assertEqual(obs_modal.get("modalTitle"), "Nested Confirm")
         self.assertIn("Confirm Modal", [n["name"] for n in obs_modal["nodes"]])
         self.assertNotIn("Deep Action", [n["name"] for n in obs_modal["nodes"]])
+
+    def test_lazy_imports_deferred_on_cold_start_and_auth_proxy_isolation(self) -> None:
+        """Cold importing guest_launcher or hi0_guest must defer heavy stdlib and subsystem modules."""
+        probe_launcher = f"""
+import json, sys
+sys.path.insert(0, {CONTAINER_DIR!r})
+import guest_launcher
+
+forbidden = [
+    "concurrent.futures",
+    "importlib.metadata",
+    "hi0_guest",
+    "hi0_guest.atspi_bridge",
+    "hi0_guest.dev_ports",
+    "hi0_guest.theme_sync",
+    "gi",
+]
+initial_loaded = [m for m in forbidden if m in sys.modules]
+has_header_parser_binding = "HeaderParser" in guest_launcher.__dict__
+has_bridge_initially = "ATSPI_BRIDGE" in guest_launcher.__dict__
+has_auth_proxy = hasattr(guest_launcher, "AuthProxyHandler") and hasattr(
+    guest_launcher, "_UnixHTTPConnection"
+)
+
+# Accessing dev_ports symbol loads only dev_ports and caches it
+fn1 = guest_launcher.discover_dev_ports
+fn2 = guest_launcher.discover_dev_ports
+from hi0_guest import dev_ports
+dev_port_identity = (fn1 is fn2) and (fn1 is dev_ports.discover_dev_ports)
+after_dev_ports_forbidden = [
+    m
+    for m in (
+        "concurrent.futures",
+        "importlib.metadata",
+        "hi0_guest.atspi_bridge",
+        "hi0_guest.theme_sync",
+    )
+    if m in sys.modules
+]
+
+# Accessing ATSPI_BRIDGE lazily creates and caches singleton
+b1 = guest_launcher.ATSPI_BRIDGE
+b2 = guest_launcher.ATSPI_BRIDGE
+from hi0_guest import atspi_bridge
+bridge_ok = (b1 is b2) and isinstance(b1, atspi_bridge.AtspiBridge)
+
+# Unknown attribute raises AttributeError
+try:
+    _ = guest_launcher.__NON_EXISTENT_LAZY_ATTR__
+    unknown_raised = False
+except AttributeError:
+    unknown_raised = True
+
+print(json.dumps({{
+    "initial_loaded": initial_loaded,
+    "has_header_parser_binding": has_header_parser_binding,
+    "has_bridge_initially": has_bridge_initially,
+    "has_auth_proxy": has_auth_proxy,
+    "dev_port_identity": dev_port_identity,
+    "after_dev_ports_forbidden": after_dev_ports_forbidden,
+    "bridge_ok": bridge_ok,
+    "unknown_raised": unknown_raised,
+}}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-I", "-c", probe_launcher],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["initial_loaded"], [])
+        self.assertFalse(data["has_header_parser_binding"])
+        self.assertFalse(data["has_bridge_initially"])
+        self.assertTrue(data["has_auth_proxy"])
+        self.assertTrue(data["dev_port_identity"])
+        self.assertEqual(data["after_dev_ports_forbidden"], [])
+        self.assertTrue(data["bridge_ok"])
+        self.assertTrue(data["unknown_raised"])
+
+        probe_pkg = f"""
+import json, sys
+sys.path.insert(0, {CONTAINER_DIR!r})
+import hi0_guest
+
+initial_submods = [
+    m
+    for m in ("hi0_guest.atspi_bridge", "hi0_guest.dev_ports", "hi0_guest.theme_sync")
+    if m in sys.modules
+]
+fn = hi0_guest.apply_theme
+from hi0_guest import theme_sync
+identity_ok = (fn is theme_sync.apply_theme) and ("apply_theme" in hi0_guest.__dict__)
+remaining_unloaded = [
+    m
+    for m in ("hi0_guest.atspi_bridge", "hi0_guest.dev_ports")
+    if m in sys.modules
+]
+try:
+    _ = hi0_guest.__NON_EXISTENT_PKG_ATTR__
+    unknown_raised = False
+except AttributeError:
+    unknown_raised = True
+
+print(json.dumps({{
+    "initial_submods": initial_submods,
+    "identity_ok": identity_ok,
+    "remaining_unloaded": remaining_unloaded,
+    "unknown_raised": unknown_raised,
+}}))
+"""
+        proc_pkg = subprocess.run(
+            [sys.executable, "-B", "-I", "-c", probe_pkg],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        pkg_data = json.loads(proc_pkg.stdout)
+        self.assertEqual(pkg_data["initial_submods"], [])
+        self.assertTrue(pkg_data["identity_ok"])
+        self.assertEqual(pkg_data["remaining_unloaded"], [])
+        self.assertTrue(pkg_data["unknown_raised"])
+
+    def test_lazy_endpoints_and_thread_safe_atspi_bridge_init(self) -> None:
+        """Lazy helpers must be thread-safe for ATSPI_BRIDGE and honor endpoint monkeypatches."""
+        created: list[object] = []
+        barrier = threading.Barrier(6)
+
+        class CountingBridge:
+            def __init__(self) -> None:
+                guest_launcher.time.sleep(0.02)
+                created.append(self)
+
+            def list_apps(self) -> list[dict]:
+                return [{"name": "lazy-app", "pid": 42}]
+
+            def observe(self, *args, **kwargs) -> dict:
+                return {"app": "lazy-app", "nodes": []}
+
+            def act(self, *args, **kwargs) -> dict:
+                return {"ok": True, "acted": True}
+
+        had_bridge = "ATSPI_BRIDGE" in guest_launcher.__dict__
+        prev_bridge = guest_launcher.__dict__.pop("ATSPI_BRIDGE", None)
+        try:
+            with mock.patch.object(guest_launcher, "AtspiBridge", CountingBridge):
+                results: list[object] = []
+                errors: list[Exception] = []
+
+                def worker() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        results.append(guest_launcher._get_atspi_bridge())
+                    except (
+                        threading.BrokenBarrierError,
+                        RuntimeError,
+                        AttributeError,
+                    ) as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(created), 1)
+                self.assertEqual(len(results), 6)
+                for item in results:
+                    self.assertIs(item, created[0])
+                self.assertIs(guest_launcher.ATSPI_BRIDGE, created[0])
+        finally:
+            if had_bridge:
+                guest_launcher.__dict__["ATSPI_BRIDGE"] = prev_bridge
+            else:
+                guest_launcher.__dict__.pop("ATSPI_BRIDGE", None)
+
+        # Verify HTTP endpoints route through lazy helpers and honor patched symbols
+        fake_bridge = CountingBridge()
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with (
+                mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", "lazy-tok"),
+                mock.patch.object(guest_launcher, "ATSPI_BRIDGE", fake_bridge),
+                mock.patch.object(
+                    guest_launcher,
+                    "apply_theme",
+                    return_value={"ok": True, "theme": "light"},
+                ) as theme_mock,
+                mock.patch.object(
+                    guest_launcher,
+                    "discover_dev_ports",
+                    return_value=[{"port": 5173, "alias": "vite"}],
+                ) as ports_mock,
+            ):
+                headers = {"X-Hi0-Launcher-Token": "lazy-tok"}
+                req_apps = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/atspi/apps", headers=headers
+                )
+                with urllib.request.urlopen(req_apps, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["apps"],
+                        [{"name": "lazy-app", "pid": 42}],
+                    )
+
+                req_obs = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/atspi/observe",
+                    data=b"{}",
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_obs, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["app"], "lazy-app"
+                    )
+
+                req_act = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/atspi/act",
+                    data=json.dumps({"path": [0], "action": "click"}).encode("utf-8"),
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_act, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["acted"])
+
+                req_theme = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/theme",
+                    data=json.dumps({"theme": "light"}).encode("utf-8"),
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_theme, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["theme"], "light"
+                    )
+                theme_mock.assert_called_once_with("light")
+
+                req_ports = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/dev/ports", headers=headers
+                )
+                with urllib.request.urlopen(req_ports, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["ports"],
+                        [{"port": 5173, "alias": "vite"}],
+                    )
+                ports_mock.assert_called_once_with()
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
