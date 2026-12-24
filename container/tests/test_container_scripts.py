@@ -394,6 +394,10 @@ class TestContainerScriptsHardening(unittest.TestCase):
         end_idx = text.index("# WSL2 mode:")
         helpers_src = text[start_idx:end_idx]
 
+        persist_start_idx = text.index("link_persist_dir() {")
+        persist_end_idx = text.index("link_persist_dir /workspace/downloads")
+        persist_helpers_src = text[persist_start_idx:persist_end_idx]
+
         with tempfile.TemporaryDirectory() as tmp:
             base = os.path.realpath(tmp)
             outside = os.path.join(base, "outside")
@@ -416,14 +420,39 @@ class TestContainerScriptsHardening(unittest.TestCase):
             os.symlink(outside, symlinked_parent)
             normal_dir = os.path.join(user_root, "python", "bin")
             normal_file = os.path.join(dotfiles_dir, "npmrc")
+            valid_link_dst = os.path.join(user_root, "linked-python-bin")
 
             script = (
                 "set -eu\n"
                 + helpers_src
-                + f'\nsafe_mkdir "{symlinked_parent}/newdir" "{normal_dir}"\n'
+                + "\n"
+                + persist_helpers_src
+                + f'\nsafe_mkdir "{symlinked_parent}/newdir" "{symlinked_parent}/trailing_dir/" "{normal_dir}"\n'
                 + f'safe_chmod 0755 "{symlinked_parent}/bin" "{normal_dir}"\n'
                 + f'safe_ensure_user_file 0600 "{symlinked_file}" "{normal_file}"\n'
                 + f'safe_chmod 0600 "{symlinked_file}"\n'
+                # Trailing and repeated slashes must not bypass symlink detection
+                + f'if path_has_no_symlinks "{symlinked_parent}/"; then exit 11; fi\n'
+                + f'if path_has_no_symlinks "{symlinked_parent}///"; then exit 12; fi\n'
+                + f'if path_has_no_symlinks "{symlinked_parent}//newdir/"; then exit 13; fi\n'
+                + f'path_has_no_symlinks "{normal_dir}/"\n'
+                # Root-level paths resolve parent to "/" and terminate cleanly
+                + 'path_has_no_symlinks "/"\n'
+                + 'path_has_no_symlinks "///"\n'
+                + 'path_has_no_symlinks "/hi0_nonexistent_root_probe"\n'
+                + '_resolve_parent_dir "/foo"; [ "$_parent_dir" = "/" ]\n'
+                + '_resolve_parent_dir "/foo/"; [ "$_parent_dir" = "/" ]\n'
+                + '_resolve_parent_dir "/"; [ "$_parent_dir" = "/" ]\n'
+                # Relative paths without slashes must terminate cleanly and still reject symlinks
+                + f'cd "{user_root}"\n'
+                + 'if path_has_no_symlinks "npm-global"; then exit 14; fi\n'
+                + 'if path_has_no_symlinks "npm-global/"; then exit 15; fi\n'
+                + 'path_has_no_symlinks "dotfiles"\n'
+                + 'path_has_no_symlinks "."\n'
+                + '_resolve_parent_dir "dotfiles"; [ "$_parent_dir" = "." ]\n'
+                # link_persist_dir must refuse symlinked parent dirs and allow valid parent dirs
+                + f'link_persist_dir "{normal_dir}" "{symlinked_parent}/persisted_escape"\n'
+                + f'link_persist_dir "{normal_dir}" "{valid_link_dst}"\n'
             )
             res = subprocess.run(
                 ["sh", "-c", script],
@@ -439,6 +468,10 @@ class TestContainerScriptsHardening(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(victim).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(outside_bin).st_mode), 0o700)
             self.assertFalse(os.path.exists(os.path.join(outside, "newdir")))
+            self.assertFalse(os.path.exists(os.path.join(outside, "trailing_dir")))
+            self.assertFalse(os.path.exists(os.path.join(outside, "persisted_escape")))
+            self.assertTrue(os.path.islink(valid_link_dst))
+            self.assertEqual(os.readlink(valid_link_dst), normal_dir)
             self.assertTrue(
                 os.path.isdir(normal_dir) and not os.path.islink(normal_dir)
             )
