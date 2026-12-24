@@ -148,6 +148,8 @@
   "activity.run.copyLog": "复制运行记录",
   "activity.run.deliverables_one": "{{count}} 产出",
   "activity.run.deliverables_other": "{{count}} 产出",
+  "activity.run.moreDeliverables_one": "还有 {{count}} 个文件",
+  "activity.run.moreDeliverables_other": "还有 {{count}} 个文件",
   "activity.history.earlier": "更早记录",
   "activity.fullscreen.closeAria": "关闭活动视图 (Esc)",
   "activity.defaultRunTitle": "Agent 运行",
