@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
   type Stats,
@@ -1157,6 +1158,65 @@ export function writeWorkspaceSubpathNoSymlink(
     return opened.filePath;
   } finally {
     closeSync(opened.fd);
+  }
+}
+
+/**
+ * Safely unlink a regular file at `rootDir/<relSegments>` without following any symlink
+ * ancestor or leaf, and without creating missing directories. Returns `true` if a file was
+ * removed, or `false` if any path component did not exist.
+ */
+export function unlinkWorkspaceSubpathNoSymlink(
+  rootDir: string,
+  relSegments: readonly string[],
+): boolean {
+  if (relSegments.length === 0) {
+    throw new Error('relSegments must not be empty');
+  }
+  const root = resolve(rootDir);
+  const rootStat = lstatOrNull(root);
+  if (!rootStat) {
+    return false;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`ELOOP: Workspace root is a symlink or non-directory: ${root}`);
+  }
+
+  let cur = root;
+  for (const seg of relSegments.slice(0, -1)) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\')) {
+      throw new Error(`Invalid workspace subpath segment: ${seg}`);
+    }
+    cur = join(cur, seg);
+    const st = lstatOrNull(cur);
+    if (!st) {
+      return false;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`ELOOP: Refusing symlink or non-directory in workspace subpath: ${cur}`);
+    }
+  }
+
+  const leaf = relSegments[relSegments.length - 1];
+  if (!leaf || leaf === '.' || leaf === '..' || leaf.includes('/') || leaf.includes('\\')) {
+    throw new Error(`Invalid workspace filename: ${leaf}`);
+  }
+  const filePath = join(cur, leaf);
+  const leafStat = lstatOrNull(filePath);
+  if (!leafStat) {
+    return false;
+  }
+  if (leafStat.isSymbolicLink() || leafStat.isDirectory()) {
+    throw new Error(`ELOOP: Refusing to unlink symlink or directory: ${filePath}`);
+  }
+  try {
+    unlinkSync(filePath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return false;
+    }
+    throw err;
   }
 }
 

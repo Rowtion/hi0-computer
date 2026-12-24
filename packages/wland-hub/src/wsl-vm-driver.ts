@@ -1381,12 +1381,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     ];
   }
 
-  protected async ensureGuestStartedUnlocked(): Promise<void> {
+  protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
     const health = await this.fetchGuestHealth();
     if (health?.waylandReady) {
       this.activeMappedPorts = { displayPort: this.displayPort, launcherPort: this.launcherPort };
       this.writePersistedPorts(this.displayPort, this.launcherPort);
-      return;
+      return { recreated: false };
     }
 
     // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
@@ -1428,6 +1428,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     proc.on('exit', (code) => {
       if (this.guestEntryProc === proc) {
         this.guestEntryProc = null;
+        this.clearCachedStatus();
+        this.resetShellDispatcher();
       }
       if (typeof code === 'number' && code !== 0 && this.lastEntryStderr.trim()) {
         console.error(
@@ -1435,6 +1437,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         );
       }
     });
+    return { recreated: true };
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
@@ -1446,6 +1449,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');
     }
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     await this.unregisterDistro();
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
@@ -1457,6 +1462,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
       this.guestEntryProc = null;

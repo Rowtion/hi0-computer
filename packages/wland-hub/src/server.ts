@@ -379,6 +379,9 @@ export type VmController = McpVmController & {
     runnerPyCode: string,
     cwd: string,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  invalidateStatusCache?: () => void;
+  resetShellDispatcher?: () => void;
+  closeShellDispatcher?: () => void;
   installWslEngine?: (opts?: {
     preDownloadedMsiPath?: string;
   }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
@@ -2123,7 +2126,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
   devPortProxyRef = devPortProxy;
 
   const healGuestRelaysAfterVmRestart = () => {
+    shellRuns.cancelAllRunning();
+    mcpRuntime.close();
+    mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
     codeModeDispatcher?.reset();
+    void getOrCreateCodeModeDispatcher()?.warmup();
+    options.vm?.invalidateStatusCache?.();
+    options.vm?.resetShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -3394,9 +3403,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/mcp/resources') {
-      const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
       const catalog = buildMcpResourcesCatalog({
-        apps: vmSt?.apps ?? [],
         appResourceDescriptors: buildMcpAppResourceDescriptors(
           getMcpAppHttpOrigin(),
           getMcpAppExtraFrameOrigins(),
@@ -3536,8 +3543,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (req.method === 'GET' && url.pathname === '/api/mcp/connect-info') {
       const hubBase = `http://${host}:${actualPort ?? port}`;
       const stdioScript = resolveStdioScriptPath();
-      const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
-      const resourceCatalog = buildMcpResourcesCatalog({ apps: vmSt?.apps ?? [] });
+      const resourceCatalog = buildMcpResourcesCatalog();
       sendJson(res, 200, {
         ok: true,
         hubUrl: hubBase,
@@ -4527,6 +4533,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
+            cachedAppsSnapshot = null;
+            iconStore.clear();
+            appliedQuota = { ...systemPreferences.resourceQuota };
+            healGuestRelaysAfterVmRestart();
           } finally {
             options.bootstrap?.setVmReconfiguring?.(false);
           }
@@ -4769,6 +4779,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
+  void getOrCreateCodeModeDispatcher()?.warmup();
+
   return {
     host,
     port: actualPort,
@@ -4795,6 +4807,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await egressProxy.stop();
       abortActiveCodeModeRuns();
       codeModeDispatcher?.close();
+      options.vm?.closeShellDispatcher?.();
       controlCoordinator.dispose();
       cancelAllPendingFolderLinkRequests('Hub server closing', false);
       shellRuns.dispose();

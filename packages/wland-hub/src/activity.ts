@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { type Dirent, existsSync, readdirSync, statSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { extname, join, posix } from 'node:path';
 import type {
   ActionTier,
@@ -625,18 +626,18 @@ const IGNORED_OUTPUT_DIRS = new Set([
   'build',
 ]);
 
-export function snapshotWorkspaceTree(
+export async function snapshotWorkspaceTree(
   workspaceDir: string | undefined,
-): Map<string, { mtimeMs: number; size: number }> {
+): Promise<Map<string, { mtimeMs: number; size: number }>> {
   const map = new Map<string, { mtimeMs: number; size: number }>();
   if (!workspaceDir) return map;
   let scanned = 0;
 
-  const walk = (absDir: string, relPrefix: string, depth: number) => {
-    if (depth > MAX_SCAN_DEPTH || scanned >= MAX_SCAN_ENTRIES || !existsSync(absDir)) return;
+  const walk = async (absDir: string, relPrefix: string, depth: number): Promise<void> => {
+    if (depth > MAX_SCAN_DEPTH || scanned >= MAX_SCAN_ENTRIES) return;
     let entries: Dirent[];
     try {
-      entries = readdirSync(absDir, { withFileTypes: true });
+      entries = await readdir(absDir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -648,9 +649,9 @@ export function snapshotWorkspaceTree(
       const relPath = posix.join('/workspace', relPrefix, ent.name);
       scanned += 1;
       try {
-        const st = statSync(absPath);
+        const st = await stat(absPath);
         if (ent.isDirectory()) {
-          walk(absPath, posix.join(relPrefix, ent.name), depth + 1);
+          await walk(absPath, posix.join(relPrefix, ent.name), depth + 1);
         } else if (ent.isFile()) {
           map.set(relPath, { mtimeMs: Math.round(st.mtimeMs), size: st.size });
         }
@@ -660,8 +661,8 @@ export function snapshotWorkspaceTree(
     }
   };
 
-  walk(join(workspaceDir, 'out'), 'out', 0);
-  walk(join(workspaceDir, 'downloads'), 'downloads', 0);
+  await walk(join(workspaceDir, 'out'), 'out', 0);
+  await walk(join(workspaceDir, 'downloads'), 'downloads', 0);
   return map;
 }
 

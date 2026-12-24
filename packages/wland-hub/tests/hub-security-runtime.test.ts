@@ -318,6 +318,15 @@ test('P0-6 & P0-8: VmDriver boot HI0_EGRESS_* env vars and UTF-8 safe 4MiB execS
 
     // 2. execShell 4MiB UTF-8 / surrogate-pair safe truncation + stdoutTruncated flag
     class TestLocalExecDriver extends AppleContainerVmDriver {
+      override buildGuestPythonSpawnSpec() {
+        // Isolate unit test from any live local `hi0-computer` container so ShellDispatcher
+        // falls back deterministically to the local buildShellExecSpec path under test.
+        return {
+          command: '/nonexistent/hi0-unit-test-no-shell-dispatcher',
+          args: [],
+          env: process.env,
+        };
+      }
       protected override buildShellExecSpec(command: string, _resolvedCwd: string) {
         return {
           command: 'python3',
@@ -328,26 +337,33 @@ test('P0-6 & P0-8: VmDriver boot HI0_EGRESS_* env vars and UTF-8 safe 4MiB execS
     }
 
     const execDriver = new TestLocalExecDriver({
+      vmName: 'hi0-unit-test-nonexistent',
       baseDataDir: dir,
       workspaceDir: join(dir, 'space'),
     });
-    // Emit 1 byte 'A' + 1,050,000 4-byte emojis ('🚀') so byte 4,194,304 lands mid-emoji!
-    const pyEmit =
-      'import sys; sys.stdout.buffer.write(b"A" + ("\\U0001f680".encode("utf-8") * 1050000)); sys.stdout.buffer.flush()';
-    const execRes = await execDriver.execShell(pyEmit, { timeoutMs: 15_000 });
-    assert.equal(execRes.exitCode, 0);
-    assert.equal((execRes as { stdoutTruncated?: boolean }).stdoutTruncated, true);
-    assert.ok(Buffer.byteLength(execRes.stdout, 'utf8') <= 4 * 1024 * 1024);
-    assert.equal(
-      execRes.stdout.includes('\uFFFD'),
-      false,
-      'Must not contain UTF-8 replacement character',
-    );
-    assert.equal(
-      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(execRes.stdout),
-      false,
-      'Must not contain lone UTF-16 surrogates',
-    );
+    try {
+      // Emit 1 byte 'A' + 1,050,000 4-byte emojis ('🚀') so byte 4,194,304 lands mid-emoji!
+      const pyEmit =
+        'import sys; sys.stdout.buffer.write(b"A" + ("\\U0001f680".encode("utf-8") * 1050000)); sys.stdout.buffer.flush()';
+      const execRes = await execDriver.execShell(pyEmit, { timeoutMs: 15_000 });
+      assert.equal(execRes.exitCode, 0);
+      assert.equal((execRes as { stdoutTruncated?: boolean }).stdoutTruncated, true);
+      assert.ok(Buffer.byteLength(execRes.stdout, 'utf8') <= 4 * 1024 * 1024);
+      assert.equal(
+        execRes.stdout.includes('\uFFFD'),
+        false,
+        'Must not contain UTF-8 replacement character',
+      );
+      assert.equal(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+          execRes.stdout,
+        ),
+        false,
+        'Must not contain lone UTF-16 surrogates',
+      );
+    } finally {
+      execDriver.closeShellDispatcher();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

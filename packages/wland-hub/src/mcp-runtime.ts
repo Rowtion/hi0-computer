@@ -117,6 +117,7 @@ function sampleStrokeHighlightPoints(
 
 export interface McpVmController {
   status(): Promise<VmStatus>;
+  getCachedStatus?(maxAgeMs?: number): VmStatus | null;
   ensureRunning(): Promise<VmStatus>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult>;
   getLaunchIssues?(app?: string): Promise<LaunchCompatibilityIssue[]>;

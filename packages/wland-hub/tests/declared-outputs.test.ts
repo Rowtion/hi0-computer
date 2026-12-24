@@ -31,6 +31,9 @@ test('normalizeDeclaredOutputPath normalizes workspace, host, and projects paths
   });
   assert.equal(normalizeDeclaredOutputPath('../etc/passwd'), null);
   assert.equal(normalizeDeclaredOutputPath('/workspace/out/../../secret'), null);
+  assert.equal(normalizeDeclaredOutputPath('/workspace/.hi0/tool-results/cm_1.json'), null);
+  assert.equal(normalizeDeclaredOutputPath('.hi0/tool-results/cm_1.json'), null);
+  assert.equal(normalizeDeclaredOutputPath('/workspace/.hi0/tool-results'), null);
 });
 
 test('parseWorkDeclaration accepts outputs with or without explicit action', () => {

@@ -805,3 +805,950 @@ test('stdio server aborts in-flight human_takeover on notifications/cancelled an
     await hub.close();
   }
 });
+
+test('stdio dispatches read-only hi0_search and hi0_screenshot concurrently with slow hi0_execute and isolates cancellations', async () => {
+  const { createServer } = await import('node:http');
+
+  interface HeldRequest {
+    tool: string;
+    input: Record<string, unknown>;
+    aborted: boolean;
+    release: (payload: Record<string, unknown>) => void;
+    abortedPromise: Promise<void>;
+  }
+
+  const heldRequests: HeldRequest[] = [];
+  const arrivalLog: Array<{ tool: string; code?: string; query?: string }> = [];
+  const waiters = new Map<string, Array<(req: HeldRequest) => void>>();
+
+  const notifyArrival = (key: string, held: HeldRequest) => {
+    const queue = waiters.get(key);
+    if (queue && queue.length > 0) {
+      const next = queue.shift()!;
+      next(held);
+    }
+  };
+
+  const waitForHeld = (key: string, timeoutMs = 4000): Promise<HeldRequest> => {
+    const existing = heldRequests.find((item) => {
+      const tag =
+        item.tool === 'hi0_execute'
+          ? `exec:${String(item.input.code ?? '')}`
+          : `${item.tool}:${String(item.input.query ?? '')}`;
+      return tag === key;
+    });
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolveHeld, rejectHeld) => {
+      const timer = setTimeout(
+        () => rejectHeld(new Error(`Timeout waiting for mock hub request ${key}`)),
+        timeoutMs,
+      );
+      const list = waiters.get(key) ?? [];
+      list.push((req) => {
+        clearTimeout(timer);
+        resolveHeld(req);
+      });
+      waiters.set(key, list);
+    });
+  };
+
+  const mockHub = createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/api/mcp/call') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+      return;
+    }
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}') as {
+        tool?: string;
+        input?: Record<string, unknown>;
+      };
+      const tool = parsed.tool ?? '';
+      const input = parsed.input ?? {};
+      arrivalLog.push({
+        tool,
+        code: typeof input.code === 'string' ? input.code : undefined,
+        query: typeof input.query === 'string' ? input.query : undefined,
+      });
+
+      const shouldHold =
+        (tool === 'hi0_execute' && typeof input.code === 'string' && input.code.includes('HOLD')) ||
+        (tool === 'hi0_search' && typeof input.query === 'string' && input.query.includes('HOLD'));
+
+      if (shouldHold) {
+        let resolveAborted!: () => void;
+        const abortedPromise = new Promise<void>((r) => {
+          resolveAborted = r;
+        });
+        let settled = false;
+        const held: HeldRequest = {
+          tool,
+          input,
+          aborted: false,
+          abortedPromise,
+          release: (payload) => {
+            if (settled || res.writableEnded) return;
+            settled = true;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(payload));
+          },
+        };
+        res.on('close', () => {
+          if (!settled) {
+            settled = true;
+            held.aborted = true;
+            resolveAborted();
+          }
+        });
+        heldRequests.push(held);
+        const key =
+          tool === 'hi0_execute'
+            ? `exec:${String(input.code ?? '')}`
+            : `${tool}:${String(input.query ?? '')}`;
+        notifyArrival(key, held);
+        return;
+      }
+
+      if (tool === 'hi0_search') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            data: { query: input.query ?? '', controlState: 'AGENT_CONTROL' },
+          }),
+        );
+        return;
+      }
+
+      if (tool === 'hi0_screenshot') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            data: { dataBase64: 'iVBORw0KGgo=', mimeType: 'image/png' },
+          }),
+        );
+        return;
+      }
+
+      if (tool === 'hi0_execute') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, data: { result: input.code ?? 'ok' } }));
+        return;
+      }
+
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: `Unexpected tool: ${tool}` }));
+    });
+  });
+
+  await new Promise<void>((resolveListen) => mockHub.listen(0, '127.0.0.1', resolveListen));
+  const addr = mockHub.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const mockHubUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: mockHubUrl },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const rl = createInterface({ input: child.stdout });
+  const rawLines: string[] = [];
+  const parsedResponses: Array<Record<string, unknown>> = [];
+  const completionOrder: number[] = [];
+  const pending = new Map<number, PendingRpcEntry>();
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    rawLines.push(trimmed);
+    const msg = JSON.parse(trimmed) as Record<string, unknown>;
+    parsedResponses.push(msg);
+    if (typeof msg.id === 'number') {
+      completionOrder.push(msg.id);
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>, timeoutMs = 4000) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method} (id=${id})`));
+      }, timeoutMs);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'stdio-concurrency-test' },
+    });
+
+    // 1. Start a slow hi0_execute and verify concurrent hi0_search + hi0_screenshot finish before it
+    const slowExecPromise = rpc(10, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'HOLD_1' },
+    });
+    const heldExec1 = await waitForHeld('exec:HOLD_1');
+
+    const [searchRes, screenshotRes] = await Promise.all([
+      rpc(11, 'tools/call', { name: 'hi0_search', arguments: { query: 'browser' } }),
+      rpc(12, 'tools/call', { name: 'hi0_screenshot', arguments: { target: 'desktop' } }),
+    ]);
+
+    assert.equal((searchRes.result as { isError?: boolean })?.isError, false);
+    assert.match(
+      (searchRes.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? '',
+      /browser/,
+    );
+    assert.equal((screenshotRes.result as { isError?: boolean })?.isError, false);
+    assert.equal(
+      (screenshotRes.result as { content?: Array<{ type?: string }> })?.content?.[0]?.type,
+      'image',
+    );
+    // Both read-only responses must have completed while hi0_execute (id=10) is still pending
+    assert.equal(pending.has(10), true);
+
+    heldExec1.release({ ok: true, data: { result: 'exec-1-done' } });
+    const exec1Res = await slowExecPromise;
+    assert.equal((exec1Res.result as { isError?: boolean })?.isError, false);
+    assert.ok(completionOrder.indexOf(11) < completionOrder.indexOf(10));
+    assert.ok(completionOrder.indexOf(12) < completionOrder.indexOf(10));
+
+    // 2. Verify notifications/cancelled aborts only the targeted in-flight request
+    const exec2Promise = rpc(20, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'HOLD_2' },
+    });
+    const heldExec2 = await waitForHeld('exec:HOLD_2');
+
+    // Start a slow read-only hi0_search (id=21) concurrently and cancel only id=21
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'hi0_search', arguments: { query: 'HOLD_SEARCH' } },
+      }) + '\n',
+    );
+    const heldSearch = await waitForHeld('hi0_search:HOLD_SEARCH');
+
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 21, reason: 'Cancel read-only only' },
+      }) + '\n',
+    );
+    await heldSearch.abortedPromise;
+    assert.equal(heldSearch.aborted, true);
+    assert.equal(heldExec2.aborted, false);
+
+    heldExec2.release({ ok: true, data: { result: 'exec-2-done' } });
+    const exec2Res = await exec2Promise;
+    assert.equal((exec2Res.result as { isError?: boolean })?.isError, false);
+
+    // 3. Verify cancelling an in-flight mutating hi0_execute does not block concurrent read-only calls or corrupt writeChain
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 30,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: { code: 'HOLD_3' } },
+      }) + '\n',
+    );
+    const heldExec3 = await waitForHeld('exec:HOLD_3');
+
+    const concurrentSearchDuringCancel = await rpc(31, 'tools/call', {
+      name: 'hi0_search',
+      arguments: { query: 'still-fast' },
+    });
+    assert.equal((concurrentSearchDuringCancel.result as { isError?: boolean })?.isError, false);
+
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 30, reason: 'Cancel slow execute' },
+      }) + '\n',
+    );
+    await heldExec3.abortedPromise;
+    assert.equal(heldExec3.aborted, true);
+
+    // Subsequent mutating hi0_execute on writeChain still works cleanly
+    const execAfterCancel = await rpc(32, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'after-cancel' },
+    });
+    assert.equal((execAfterCancel.result as { isError?: boolean })?.isError, false);
+
+    // 4. Verify mutating hi0_execute calls remain serialized on writeChain
+    const exec4aPromise = rpc(40, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'HOLD_4A' },
+    });
+    const heldExec4a = await waitForHeld('exec:HOLD_4A');
+    const exec4bPromise = rpc(41, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'SERIAL_4B' },
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      arrivalLog.some((entry) => entry.code === 'SERIAL_4B'),
+      false,
+      'Second mutating hi0_execute must wait for the first on writeChain',
+    );
+
+    heldExec4a.release({ ok: true, data: { result: 'exec-4a-done' } });
+    const [exec4aRes, exec4bRes] = await Promise.all([exec4aPromise, exec4bPromise]);
+    assert.equal((exec4aRes.result as { isError?: boolean })?.isError, false);
+    assert.equal((exec4bRes.result as { isError?: boolean })?.isError, false);
+    assert.ok(completionOrder.indexOf(40) < completionOrder.indexOf(41));
+
+    // Cancelled requests must never emit JSON-RPC responses
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(
+      parsedResponses.some((r) => r.id === 21),
+      false,
+    );
+    assert.equal(
+      parsedResponses.some((r) => r.id === 30),
+      false,
+    );
+
+    // Every emitted stdout line must be valid JSON-RPC 2.0
+    assert.ok(rawLines.length > 0);
+    for (const line of rawLines) {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      assert.equal(parsed.jsonrpc, '2.0');
+      assert.ok('result' in parsed || 'error' in parsed);
+    }
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await new Promise<void>((resolveClose) => mockHub.close(() => resolveClose()));
+  }
+});
+
+test('isPreConnectionFetchError classifies pre-connection codes and AggregateError without matching mid-flight resets', async () => {
+  const { isPreConnectionFetchError } = await import('../src/stdio.js');
+
+  for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH']) {
+    const cause = Object.assign(new Error(code), { code });
+    const fetchErr = new TypeError('fetch failed', { cause });
+    assert.equal(
+      isPreConnectionFetchError(fetchErr),
+      true,
+      `Expected ${code} to be pre-connection`,
+    );
+  }
+
+  const dualStackAggregate = new AggregateError(
+    [
+      Object.assign(new Error('connect ECONNREFUSED ::1:38421'), { code: 'ECONNREFUSED' }),
+      Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:38421'), { code: 'ECONNREFUSED' }),
+    ],
+    'AggregateError',
+  );
+  assert.equal(
+    isPreConnectionFetchError(new TypeError('fetch failed', { cause: dualStackAggregate })),
+    true,
+  );
+
+  const mixedAggregate = new AggregateError(
+    [
+      Object.assign(new Error('connect ECONNREFUSED ::1:38421'), { code: 'ECONNREFUSED' }),
+      Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+    ],
+    'AggregateError',
+  );
+  assert.equal(
+    isPreConnectionFetchError(new TypeError('fetch failed', { cause: mixedAggregate })),
+    false,
+  );
+  assert.equal(
+    isPreConnectionFetchError(new TypeError('fetch failed', { cause: new AggregateError([]) })),
+    false,
+  );
+
+  for (const code of ['ECONNRESET', 'UND_ERR_SOCKET', 'ETIMEDOUT', 'EPIPE']) {
+    const cause = Object.assign(new Error(code), { code });
+    const fetchErr = new TypeError('fetch failed', { cause });
+    assert.equal(
+      isPreConnectionFetchError(fetchErr),
+      false,
+      `Expected ${code} not to be pre-connection`,
+    );
+  }
+
+  const cyclic: { cause?: unknown } = {};
+  cyclic.cause = cyclic;
+  assert.equal(isPreConnectionFetchError(cyclic), false);
+  assert.equal(isPreConnectionFetchError(null), false);
+  assert.equal(isPreConnectionFetchError(new Error('generic failure')), false);
+});
+
+test('stdio server does not retry mutating hi0_execute on mid-flight connection reset and sends X-Hi0-Idempotency-Key', async () => {
+  const { createServer } = await import('node:http');
+  let callCount = 0;
+  const idempotencyKeys: string[] = [];
+
+  const mockHub = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/mcp/call') {
+      callCount += 1;
+      const key = req.headers['x-hi0-idempotency-key'];
+      if (typeof key === 'string') idempotencyKeys.push(key);
+      req.resume();
+      req.once('end', () => {
+        req.socket.destroy();
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolveListen) => mockHub.listen(0, '127.0.0.1', resolveListen));
+  const addr = mockHub.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const hubUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: hubUrl },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc(1, 'initialize', { protocolVersion: '2025-03-26' });
+    const execRes = (await rpc(2, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'return 1;' },
+    })) as { result?: { isError: boolean; content?: Array<{ text?: string }> } };
+
+    assert.equal(execRes.result?.isError, true);
+    assert.match(execRes.result?.content?.[0]?.text ?? '', /Failed to reach Hi0 Hub/);
+
+    // Wait past the 400ms retry backoff to ensure no second attempt is sent
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(callCount, 1, 'Mutating hi0_execute must not retry after mid-flight reset');
+    assert.equal(idempotencyKeys.length, 1);
+    assert.match(
+      idempotencyKeys[0] ?? '',
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await new Promise<void>((resolveClose) => mockHub.close(() => resolveClose()));
+  }
+});
+
+test('stdio server retries mutating hi0_execute on ECONNREFUSED pre-connection failure', async () => {
+  const { createServer: createNetServer } = await import('node:net');
+  const { createServer: createHttpServer } = await import('node:http');
+
+  const reservedPort = await new Promise<number>((resolvePort, rejectPort) => {
+    const srv = createNetServer();
+    srv.once('error', rejectPort);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolvePort(port));
+    });
+  });
+  const hubUrl = `http://127.0.0.1:${reservedPort}`;
+
+  let callCount = 0;
+  const idempotencyKeys: string[] = [];
+  const mockHub = createHttpServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/mcp/call') {
+      callCount += 1;
+      const key = req.headers['x-hi0-idempotency-key'];
+      if (typeof key === 'string') idempotencyKeys.push(key);
+      req.resume();
+      req.once('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { value: 42 } }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: hubUrl },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  let hubListening = false;
+  try {
+    await rpc(1, 'initialize', { protocolVersion: '2025-03-26' });
+
+    // Send hi0_execute while port is closed (triggers ECONNREFUSED on 1st attempt),
+    // then start listening before the 400ms retry fires.
+    const execPromise = rpc(2, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'return 42;' },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    await new Promise<void>((resolveListen) =>
+      mockHub.listen(reservedPort, '127.0.0.1', resolveListen),
+    );
+    hubListening = true;
+
+    const execRes = (await execPromise) as {
+      result?: { isError: boolean; content?: Array<{ text?: string }> };
+    };
+    assert.equal(execRes.result?.isError, false);
+    assert.match(execRes.result?.content?.[0]?.text ?? '', /42/);
+    assert.equal(callCount, 1);
+    assert.equal(idempotencyKeys.length, 1);
+    assert.match(
+      idempotencyKeys[0] ?? '',
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    if (hubListening) {
+      await new Promise<void>((resolveClose) => mockHub.close(() => resolveClose()));
+    }
+  }
+});
+
+test('stdio server retries read-only hi0_search on transient error with same X-Hi0-Idempotency-Key', async () => {
+  const { createServer } = await import('node:http');
+  let callCount = 0;
+  const idempotencyKeys: string[] = [];
+
+  const mockHub = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/mcp/call') {
+      callCount += 1;
+      const key = req.headers['x-hi0-idempotency-key'];
+      if (typeof key === 'string') idempotencyKeys.push(key);
+      req.resume();
+      req.once('end', () => {
+        if (callCount === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { matches: ['browser'] } }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolveListen) => mockHub.listen(0, '127.0.0.1', resolveListen));
+  const addr = mockHub.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const hubUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: hubUrl },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc(1, 'initialize', { protocolVersion: '2025-03-26' });
+    const searchRes = (await rpc(2, 'tools/call', {
+      name: 'hi0_search',
+      arguments: { query: 'browser' },
+    })) as { result?: { isError: boolean; content?: Array<{ text?: string }> } };
+
+    assert.equal(searchRes.result?.isError, false);
+    assert.match(searchRes.result?.content?.[0]?.text ?? '', /browser/);
+    assert.equal(callCount, 2, 'Read-only hi0_search should retry once on transient reset');
+    assert.equal(idempotencyKeys.length, 2);
+    assert.equal(idempotencyKeys[0], idempotencyKeys[1]);
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await new Promise<void>((resolveClose) => mockHub.close(() => resolveClose()));
+  }
+});
+
+test('stdio server exits cleanly without EPIPE crash and aborts in-flight Hub request when client closes stdout', async () => {
+  const { createServer } = await import('node:http');
+  let resolveHubReceived!: () => void;
+  const hubReceivedPromise = new Promise<void>((r) => {
+    resolveHubReceived = r;
+  });
+  let resolveHubAborted!: () => void;
+  const hubAbortedPromise = new Promise<void>((r) => {
+    resolveHubAborted = r;
+  });
+
+  const mockHub = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/mcp/call') {
+      req.resume();
+      req.once('end', () => {
+        resolveHubReceived();
+      });
+      req.once('close', () => {
+        if (!res.writableEnded) {
+          resolveHubAborted();
+        }
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolveListen) => mockHub.listen(0, '127.0.0.1', resolveListen));
+  const addr = mockHub.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const hubUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: hubUrl },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderrText = '';
+  child.stderr.on('data', (chunk) => {
+    stderrText += chunk.toString('utf8');
+  });
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc(1, 'initialize', { protocolVersion: '2025-03-26' });
+
+    // Start an in-flight tool call that the mock Hub holds open
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: { code: 'await new Promise(() => {})' } },
+      }) + '\n',
+    );
+    await hubReceivedPromise;
+
+    // Close the client's read end of stdout while stdin remains open
+    rl.close();
+    child.stdout.destroy();
+
+    // Trigger a stdout write from the stdio server (out-of-band ping) to provoke EPIPE
+    const exitPromise = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }) + '\n');
+
+    const [exitCode, signalCode] = await Promise.race([
+      exitPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('Timed out waiting for stdio server to exit on EPIPE')),
+          5000,
+        ),
+      ),
+    ]);
+    await Promise.race([
+      hubAbortedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('Timed out waiting for in-flight Hub request to abort')),
+          5000,
+        ),
+      ),
+    ]);
+
+    assert.equal(
+      exitCode,
+      0,
+      `Expected clean exit code 0 on EPIPE, got ${exitCode} (stderr: ${stderrText})`,
+    );
+    assert.equal(signalCode, null);
+    assert.equal(stderrText.includes('EPIPE'), false, `Unexpected EPIPE on stderr: ${stderrText}`);
+    assert.equal(stderrText.includes('ERR_STREAM_DESTROYED'), false);
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await new Promise<void>((resolveClose) => mockHub.close(() => resolveClose()));
+  }
+});
+
+test('MCP stdio and Hub REST discovery return immediately when vm.status() is slow or failing, while resources/read queries live vm.status()', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-stdio-fast-'));
+  let vmStatusCalls = 0;
+  let statusMode: 'fail' | 'live' = 'fail';
+
+  const liveVmStatus = {
+    runtime: 'docker' as const,
+    vmName: 'hi0-computer',
+    image: 'hi0-runtime:v1',
+    guestArch: 'amd64' as const,
+    vmRunning: true,
+    waylandReady: true,
+    firewallActive: true,
+    blockedCidrs: [],
+    resources: {
+      cpuCores: 4,
+      memoryTotalMb: 4096,
+      memoryAvailableMb: 2048,
+      diskTotalGb: 100,
+      diskFreeGb: 50,
+    },
+    workspaceDir: wsDir,
+    linkedFolders: [],
+    apps: [
+      {
+        id: 'foot',
+        title: 'Foot Terminal',
+        kind: 'builtin' as const,
+        installed: true,
+        preinstalled: true,
+        running: true,
+        pid: 42,
+      },
+    ],
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+    vm: {
+      status: async () => {
+        vmStatusCalls += 1;
+        if (statusMode === 'fail') {
+          await new Promise((r) => setTimeout(r, 4_000));
+          throw new Error('simulated guest /health timeout');
+        }
+        return liveVmStatus;
+      },
+      getCachedStatus: () => null,
+      ensureRunning: async () => liveVmStatus,
+      launchApp: async () => ({ ok: true }),
+      reset: async () => liveVmStatus,
+    },
+  });
+  const agentToken = await registerTestAgent(hub, 'stdio-fast', 'Stdio Fast');
+
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 2000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    // 1. REST /api/mcp/resources and /api/mcp/connect-info return immediately without calling vm.status()
+    const restStart = Date.now();
+    const restResourcesRes = await fetch(`${hub.url}/api/mcp/resources`, {
+      headers: { Authorization: `Bearer ${agentToken}` },
+    });
+    assert.equal(restResourcesRes.status, 200);
+    const restResourcesJson = (await restResourcesRes.json()) as {
+      ok: boolean;
+      resources: Array<{ uri: string }>;
+      resourceTemplates: unknown[];
+    };
+    assert.equal(restResourcesJson.ok, true);
+    assert.ok(restResourcesJson.resources.some((r) => r.uri === 'hi0://space/overview'));
+    assert.deepEqual(restResourcesJson.resourceTemplates, []);
+
+    const connectInfoRes = await fetch(`${hub.url}/api/mcp/connect-info`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(connectInfoRes.status, 200);
+    const connectInfoJson = (await connectInfoRes.json()) as {
+      ok: boolean;
+      resourceCount: number;
+    };
+    assert.equal(connectInfoJson.ok, true);
+    assert.equal(connectInfoJson.resourceCount, 1);
+    const restElapsedMs = Date.now() - restStart;
+    assert.ok(
+      restElapsedMs < 1000,
+      `REST discovery must return immediately, took ${restElapsedMs}ms`,
+    );
+    assert.equal(vmStatusCalls, 0, 'REST discovery must not call vm.status()');
+
+    // 2. Stdio initialize, resources/list, and resources/templates/list return immediately without calling vm.status()
+    const stdioStart = Date.now();
+    const initRes = (await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'stdio-fast' },
+    })) as { result?: { serverInfo?: { name: string } } };
+    assert.equal(initRes.result?.serverInfo?.name, 'hi0-computer');
+
+    const resourcesRes = (await rpc(2, 'resources/list')) as {
+      result?: { resources?: Array<{ uri: string }> };
+    };
+    assert.ok(resourcesRes.result?.resources?.some((r) => r.uri === 'hi0://space/overview'));
+
+    const templatesRes = (await rpc(3, 'resources/templates/list')) as {
+      result?: { resourceTemplates?: unknown[] };
+    };
+    assert.deepEqual(templatesRes.result?.resourceTemplates, []);
+    const stdioElapsedMs = Date.now() - stdioStart;
+    assert.ok(
+      stdioElapsedMs < 1500,
+      `Stdio discovery must return immediately, took ${stdioElapsedMs}ms`,
+    );
+    assert.equal(
+      vmStatusCalls,
+      0,
+      'Stdio initialize/resources discovery must not call vm.status()',
+    );
+
+    // 3. Stdio resources/read for hi0://space/overview still queries live vm.status()
+    statusMode = 'live';
+    const readRes = (await rpc(4, 'resources/read', {
+      uri: 'hi0://space/overview',
+    })) as { result?: { contents?: Array<{ text: string }> } };
+    assert.equal(
+      vmStatusCalls,
+      1,
+      'resources/read for hi0://space/overview must query live vm.status()',
+    );
+    const overview = JSON.parse(readRes.result?.contents?.[0]?.text ?? '{}') as {
+      vmRunning: boolean;
+      waylandReady: boolean;
+      resources?: { cpuCores?: number; diskFreeGb?: number };
+    };
+    assert.equal(overview.vmRunning, true);
+    assert.equal(overview.waylandReady, true);
+    assert.equal(overview.resources?.cpuCores, 4);
+    assert.equal(overview.resources?.diskFreeGb, 50);
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});

@@ -30,8 +30,52 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+let stdoutClosed = false;
+
 function sendMessage(payload: Record<string, unknown>): void {
-  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  if (stdoutClosed || process.stdout.destroyed || !process.stdout.writable) {
+    return;
+  }
+  try {
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') {
+      stdoutClosed = true;
+      return;
+    }
+    throw err;
+  }
+}
+
+const PRE_CONNECTION_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+
+export function isPreConnectionFetchError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const inspect = (node: unknown): boolean => {
+    if (!node || typeof node !== 'object' || seen.has(node)) {
+      return false;
+    }
+    seen.add(node);
+    const record = node as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof record.code === 'string' && PRE_CONNECTION_ERROR_CODES.has(record.code)) {
+      return true;
+    }
+    if (Array.isArray(record.errors)) {
+      return record.errors.length > 0 && record.errors.every((entry) => inspect(entry));
+    }
+    if (record.cause !== undefined) {
+      return inspect(record.cause);
+    }
+    return false;
+  };
+  return inspect(err);
 }
 
 function sendResult(id: string | number | null, result: unknown): void {
@@ -103,9 +147,11 @@ async function handleToolCall(
     : timeoutSignal;
 
   try {
+    const idempotencyKey = randomUUID();
     const headers = buildStdioAuthHeaders({
       'Content-Type': 'application/json',
       'X-Hi0-Client': clientName,
+      'X-Hi0-Idempotency-Key': idempotencyKey,
     });
     if (userId) {
       headers['X-Hi0-User'] = userId;
@@ -124,11 +170,17 @@ async function handleToolCall(
         signal: requestSignal,
       });
 
+    const isReadOnlyToolCall = isConcurrentReadOnlyMcpRequest({
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+
     let res: Response;
     try {
       res = await fetchOnce();
     } catch (firstErr) {
-      if (cancelSignal?.aborted || requestSignal.aborted) {
+      const canRetry = isReadOnlyToolCall || isPreConnectionFetchError(firstErr);
+      if (cancelSignal?.aborted || requestSignal.aborted || !canRetry) {
         throw firstErr;
       }
       await new Promise((resolve) => setTimeout(resolve, 400));
@@ -266,6 +318,7 @@ function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
 }
 
 export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL): void {
+  stdoutClosed = false;
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let writeChain = Promise.resolve();
   const explicitUser = (process.env.HI0_USER ?? '').trim().slice(0, 64);
@@ -273,6 +326,42 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
   const stdioSessionId = `stdio_${randomUUID().slice(0, 12)}`;
   let mcpAppHostProfile: McpAppHostProfile = 'none';
   const inFlightRequests = new Map<string, AbortController>();
+  let transportShutDown = false;
+
+  const shutdownTransport = (reason: string, closeReadline: boolean): void => {
+    stdoutClosed = true;
+    if (transportShutDown) {
+      return;
+    }
+    transportShutDown = true;
+    for (const ctrl of inFlightRequests.values()) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(new Error(reason));
+      }
+    }
+    inFlightRequests.clear();
+    if (closeReadline) {
+      rl.close();
+    }
+  };
+
+  const onStdoutError = (err: NodeJS.ErrnoException): void => {
+    const code = err?.code;
+    if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') {
+      shutdownTransport(`MCP stdio stdout closed (${code})`, true);
+      return;
+    }
+    try {
+      process.stderr.write(
+        `[hi0-mcp] Unexpected stdout error: ${err?.stack ?? err?.message ?? String(err)}\n`,
+      );
+    } catch {
+      // Ignore stderr write failures during shutdown
+    }
+    shutdownTransport(`MCP stdio stdout error (${code ?? 'UNKNOWN'})`, true);
+  };
+
+  process.stdout.on('error', onStdoutError);
 
   const dispatchMessage = async (msg: JsonRpcRequest): Promise<void> => {
     const id = msg.id !== undefined ? msg.id : null;
@@ -536,23 +625,16 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
         }
       });
 
-    if (isOutOfBandStdioRequest(msg)) {
+    if (isOutOfBandStdioRequest(msg) || isConcurrentReadOnlyMcpRequest(msg)) {
       void safeDispatch();
-    } else if (isConcurrentReadOnlyMcpRequest(msg)) {
-      const barrier = writeChain;
-      void barrier.then(safeDispatch).catch(() => {});
     } else {
       writeChain = writeChain.then(safeDispatch).catch(() => {});
     }
   });
 
   rl.on('close', () => {
-    for (const ctrl of inFlightRequests.values()) {
-      if (!ctrl.signal.aborted) {
-        ctrl.abort(new Error('MCP stdio transport closed'));
-      }
-    }
-    inFlightRequests.clear();
+    process.stdout.off('error', onStdoutError);
+    shutdownTransport('MCP stdio transport closed', false);
   });
 }
 

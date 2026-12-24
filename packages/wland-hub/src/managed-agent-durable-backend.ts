@@ -2,17 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import {
   AdaptiveEffortPolicy,
-  BUILTIN_DEC_2026_CATALOG_MODELS,
   classifyRunningInputIntent,
   composeManagedAgentInstructions,
   createSqliteDurability,
   EXTERNAL_CATALOG_CACHE_TTL_MS,
-  fetchProviderModels as fetchUpstreamProviderModels,
   forgetUserProfileFact,
   formatUserMemoryContextBlock,
-  getExternalCatalogSnapshot,
   getManagedProviderPreset,
-  inferModelCapabilities,
   inferPrimarySpokenLanguage,
   isGoogleAutoModelAlias,
   isNativeGoogleGeminiUrl,
@@ -25,7 +21,6 @@ import {
   mintCustomProfileId,
   normalizeRelayProtocol,
   openManagedSqliteDb,
-  probeProviderConnection,
   readUserProfileEntries,
   rememberUserProfileFact,
   SqliteDurableWorld,
@@ -40,31 +35,26 @@ import {
   type RememberUserProfileResult,
   type ResolvedProviderCredentials,
 } from '@hi0/managed-agent';
-import {
-  MANAGED_EFFORT_MODES,
-  type ManagedAskResponse,
-  type ManagedCatalogResponse,
-  type ManagedEffortMode,
-  type ManagedInputMode,
-  type ManagedMessage,
-  type ManagedProviderId,
-  type ManagedSessionStatus,
-  type ManagedToolTrace,
+import type {
+  ManagedAskResponse,
+  ManagedInputMode,
+  ManagedMessage,
+  ManagedProviderId,
+  ManagedSessionStatus,
+  ManagedToolTrace,
 } from '@hi0/protocol';
+import {
+  createSharedManagedProviderOps,
+  formatManagedTurnTitle,
+  formatOAuthStartResult,
+  isValidManagedEffortMode,
+} from './managed-agent-backend-helpers.js';
 import { redactSecretText } from './redaction.js';
 import type {
   DefaultManagedBackendHooks,
   ManagedAgentBackend,
   ManagedAgentBackendFactoryContext,
-  ManagedOAuthProviderId,
-  ManagedOAuthStartResult,
 } from './managed-agent-host.js';
-
-const VALID_EFFORT_MODE_SET = new Set<string>(MANAGED_EFFORT_MODES);
-
-function isValidEffortMode(val: unknown): val is ManagedEffortMode {
-  return typeof val === 'string' && VALID_EFFORT_MODE_SET.has(val);
-}
 
 export interface DurableManagedAgentBackendOptions {
   /** Override SQLite file path (defaults to `<baseDataDir>/managed-agent/managed-agent.sqlite` or `':memory:'`). */
@@ -116,42 +106,6 @@ function toDriverProviderConfig(
   };
 }
 
-function normalizeComparableProviderUrl(raw: string | null | undefined): string {
-  const cleaned = (raw ?? '').trim().replace(/\/+$/, '');
-  if (!cleaned) return '';
-  try {
-    const u = new URL(cleaned);
-    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
-  } catch {
-    return cleaned.toLowerCase();
-  }
-}
-
-function resolveProbeCredentialsForBaseUrl(input: {
-  requestedBaseUrl?: string;
-  savedBaseUrl: string;
-  requestedApiKey?: string;
-  savedApiKey?: string;
-}): { baseUrl: string; apiKey?: string; baseUrlOverridden: boolean } {
-  const trimmedReqUrl =
-    typeof input.requestedBaseUrl === 'string' ? input.requestedBaseUrl.trim() : '';
-  const baseUrl = trimmedReqUrl || input.savedBaseUrl;
-  const baseUrlOverridden =
-    Boolean(trimmedReqUrl) &&
-    normalizeComparableProviderUrl(trimmedReqUrl) !==
-      normalizeComparableProviderUrl(input.savedBaseUrl);
-  const explicitKey = typeof input.requestedApiKey === 'string' ? input.requestedApiKey.trim() : '';
-  // Security Gate (P1-S1): Never attach saved secrets when probing an overridden/untrusted baseUrl
-  const apiKey = explicitKey || (baseUrlOverridden ? undefined : input.savedApiKey);
-  return { baseUrl, ...(apiKey ? { apiKey } : {}), baseUrlOverridden };
-}
-
-function deriveTurnTitle(rawText: string): string {
-  const clean = rawText.replace(/\s+/g, ' ').trim();
-  if (!clean) return 'Managed Turn';
-  return clean.length <= 56 ? clean : `${clean.slice(0, 55)}…`;
-}
-
 /**
  * Production SQLite WAL + `libfx@0.0.20` (`SqliteDurableWorld` + `ManagedSessionStore` + `ManagedFxDriver`)
  * backend for `ManagedAgentHost`.
@@ -178,11 +132,6 @@ export function createDurableManagedAgentBackend(
 
   const effortPolicy = new AdaptiveEffortPolicy();
   const hooks = options.hooks;
-
-  const hookOAuthFlows = new Map<
-    string,
-    { flowId: string; providerId: ManagedOAuthProviderId; mode: 'pkce' | 'device' }
-  >();
 
   const oauthManager = new ManagedOAuthSessionManager({
     fetchImpl: options.fetchImpl,
@@ -262,7 +211,7 @@ export function createDurableManagedAgentBackend(
           sessionId,
           sessionTitle: updated?.title || 'Managed Session',
           turnTitle: userMsg?.text
-            ? deriveTurnTitle(userMsg.text)
+            ? formatManagedTurnTitle(userMsg.text, 'Managed Turn')
             : updated?.title || 'Managed Turn',
         });
 
@@ -783,6 +732,92 @@ export function createDurableManagedAgentBackend(
       .catch(() => undefined);
   };
 
+  const sharedProviderOps = createSharedManagedProviderOps({
+    presets: MANAGED_PROVIDER_PRESETS,
+    hooks,
+    fetchImpl: options.fetchImpl,
+    getActiveProvider: () => store.getPublicConfig().activeProvider,
+    getPublicConfig: () => store.getPublicConfig(),
+    syncCatalog: async (refresh) => {
+      if (refresh) {
+        await maybeSyncCatalogInBackground(true);
+      } else {
+        void maybeSyncCatalogInBackground(false);
+      }
+    },
+    getProviderProbeState: (targetProvider) => {
+      const saved = store.getProviderCredentials(targetProvider);
+      return {
+        preset: getManagedProviderPreset(targetProvider),
+        protocol: saved.protocol,
+        model: saved.model,
+        baseUrl: saved.baseUrl,
+        apiKey: saved.apiKey,
+        oauthConnected: Boolean(saved.oauth?.accessToken),
+        oauthCredentials: saved.oauth
+          ? {
+              accessToken: saved.oauth.accessToken,
+              ...(saved.oauth.refreshToken ? { refreshToken: saved.oauth.refreshToken } : {}),
+              ...(saved.oauth.accountLabel ? { accountId: saved.oauth.accountLabel } : {}),
+              ...(saved.oauth.expiresAt !== undefined ? { expiresAt: saved.oauth.expiresAt } : {}),
+            }
+          : null,
+      };
+    },
+    saveRefreshedOAuthCredentials: (targetProvider, refreshed) => {
+      const saved = store.getProviderCredentials(targetProvider);
+      store.setOAuthCredentials(targetProvider, {
+        accessToken: refreshed.accessToken,
+        ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+        ...(refreshed.accountId || saved.oauth?.accountLabel
+          ? { accountLabel: refreshed.accountId ?? saved.oauth?.accountLabel }
+          : {}),
+        ...(refreshed.expiresAt !== undefined ? { expiresAt: refreshed.expiresAt } : {}),
+        setActive: false,
+      });
+    },
+    recordProbeResult: (targetProvider, result) => {
+      if (result.fromHook && !result.ok) {
+        return store.getPublicConfig();
+      }
+      return store.recordProviderProbe(targetProvider, {
+        ...(result.models && result.models.length > 0 && result.modelInfos
+          ? { models: result.models, modelInfos: result.modelInfos }
+          : {}),
+        ...(result.ok && result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}),
+      });
+    },
+    startNativeOAuth: async (providerId, mode) => {
+      const started = await oauthManager.start(providerId, mode ? { mode } : {});
+      return formatOAuthStartResult(providerId, started);
+    },
+    saveHookOAuthAuthorized: (providerId, accountLabel) => {
+      store.setOAuthCredentials(providerId, {
+        accessToken: `oauth_hook_token_${randomBytes(8).toString('hex')}`,
+        accountLabel: accountLabel ?? `${providerId}-plan`,
+        setActive: true,
+      });
+    },
+    completeNativeOAuth: async (input) => {
+      const completed = await oauthManager.complete(input.flowId, {
+        ...(input.callbackUrl ? { callbackAddress: input.callbackUrl } : {}),
+      });
+      return {
+        ok: true,
+        status: completed.status,
+        provider: completed.providerId,
+        providerId: completed.providerId,
+        accountLabel:
+          completed.accountId ??
+          (completed.status === 'authorized' ? `${completed.providerId}-plan` : null),
+        config: store.getPublicConfig(),
+      };
+    },
+    clearOAuth: async (providerId) => {
+      await oauthManager.disconnect(providerId);
+    },
+  });
+
   return {
     getPresets: () => MANAGED_PROVIDER_PRESETS,
     getPublicConfig: () => store.getPublicConfig(),
@@ -802,7 +837,7 @@ export function createDurableManagedAgentBackend(
       if (!isValidManagedProviderId(targetProvider)) {
         throw new Error(`Unsupported managed provider: ${String(targetProvider)}`);
       }
-      if (patch.effortMode !== undefined && !isValidEffortMode(patch.effortMode)) {
+      if (patch.effortMode !== undefined && !isValidManagedEffortMode(patch.effortMode)) {
         throw new Error(`Invalid effortMode: ${String(patch.effortMode)}`);
       }
       const nextActive =
@@ -841,312 +876,7 @@ export function createDurableManagedAgentBackend(
       return store.deleteProvider(providerId);
     },
 
-    async fetchProviderModels(input) {
-      const fallbackActive = store.getPublicConfig().activeProvider;
-      const targetProvider =
-        input.provider ?? input.providerId ?? input.activeProvider ?? fallbackActive;
-      if (!isValidManagedProviderId(targetProvider)) {
-        return {
-          ok: false,
-          provider: fallbackActive,
-          providerId: fallbackActive,
-          models: [],
-          modelInfos: [],
-          latencyMs: 0,
-          source: 'preset',
-          error: `Unsupported provider: ${String(targetProvider)}`,
-        };
-      }
-
-      const saved = store.getProviderCredentials(targetProvider);
-      const protocol =
-        input.protocol !== undefined
-          ? normalizeRelayProtocol(input.protocol, targetProvider)
-          : saved.protocol;
-      const { baseUrl, apiKey } = resolveProbeCredentialsForBaseUrl({
-        requestedBaseUrl: input.baseUrl,
-        savedBaseUrl: saved.baseUrl,
-        requestedApiKey: input.apiKey,
-        savedApiKey: saved.apiKey,
-      });
-
-      const fetched = await fetchUpstreamProviderModels({
-        providerId: targetProvider,
-        ...(protocol ? { protocol } : {}),
-        baseUrl,
-        ...(apiKey ? { apiKey } : {}),
-        fetchImpl: options.fetchImpl,
-      });
-
-      const config = fetched.ok
-        ? store.recordProviderProbe(targetProvider, {
-            models: fetched.models,
-            modelInfos: fetched.modelInfos,
-          })
-        : store.getPublicConfig();
-
-      return {
-        ok: fetched.ok,
-        provider: targetProvider,
-        providerId: targetProvider,
-        models: fetched.models,
-        modelInfos: fetched.modelInfos,
-        latencyMs: fetched.latencyMs,
-        source: fetched.source,
-        config,
-        ...(fetched.error ? { error: fetched.error } : {}),
-      };
-    },
-
-    async getCatalog(catalogOpts) {
-      if (catalogOpts?.refresh) {
-        await maybeSyncCatalogInBackground(true);
-      } else {
-        void maybeSyncCatalogInBackground(false);
-      }
-
-      const ext = getExternalCatalogSnapshot();
-      const modelsByProvider: ManagedCatalogResponse['modelsByProvider'] = {};
-      for (const preset of MANAGED_PROVIDER_PRESETS) {
-        modelsByProvider[preset.id] = preset.suggestedModels.map((m) =>
-          inferModelCapabilities(m, preset.id, preset.protocol, 'preset'),
-        );
-      }
-      return {
-        ok: true,
-        updatedAt: ext.updatedAt || Date.now(),
-        source: ext.hasSyncedData ? 'synced' : 'builtin',
-        presets: MANAGED_PROVIDER_PRESETS,
-        modelsByProvider,
-        catalogModels: ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
-      };
-    },
-
-    async testProviderConnection(input) {
-      const started = Date.now();
-      const fallbackActive = store.getPublicConfig().activeProvider;
-      const targetProvider =
-        input.provider ?? input.providerId ?? input.activeProvider ?? fallbackActive;
-      if (!isValidManagedProviderId(targetProvider)) {
-        return {
-          ok: false,
-          provider: fallbackActive,
-          providerId: fallbackActive,
-          model: '',
-          verifiedModel: '',
-          latencyMs: Math.max(0, Date.now() - started),
-          models: [],
-          modelInfos: [],
-          stage: 'models',
-          error: `Unsupported provider: ${String(targetProvider)}`,
-        };
-      }
-
-      const saved = store.getProviderCredentials(targetProvider);
-      const preset = getManagedProviderPreset(targetProvider);
-      const protocol =
-        input.protocol !== undefined
-          ? normalizeRelayProtocol(input.protocol, targetProvider)
-          : (saved.protocol ?? preset.protocol);
-      const model =
-        typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
-      const { baseUrl, apiKey, baseUrlOverridden } = resolveProbeCredentialsForBaseUrl({
-        requestedBaseUrl: input.baseUrl,
-        savedBaseUrl: saved.baseUrl,
-        requestedApiKey: input.apiKey,
-        savedApiKey: saved.apiKey,
-      });
-
-      if (hooks?.probeProvider) {
-        const probeRes = await hooks.probeProvider({
-          provider: targetProvider,
-          model,
-          baseUrl,
-          apiKey,
-          oauthConnected: !baseUrlOverridden && Boolean(saved.oauth?.accessToken),
-        });
-        const latencyMs = Math.max(1, Date.now() - started);
-        const fallbackInfos = preset.suggestedModels.map((m) =>
-          inferModelCapabilities(m, targetProvider, protocol, 'preset'),
-        );
-        const config = probeRes.ok
-          ? store.recordProviderProbe(targetProvider, {
-              models: fallbackInfos.map((m) => m.id),
-              modelInfos: fallbackInfos,
-              latencyMs,
-            })
-          : store.getPublicConfig();
-        return {
-          ok: probeRes.ok,
-          provider: targetProvider,
-          providerId: targetProvider,
-          model,
-          verifiedModel: model,
-          latencyMs,
-          models: fallbackInfos.map((m) => m.id),
-          modelInfos: fallbackInfos,
-          stage: preset.authKind === 'oauth' ? 'oauth' : 'inference',
-          config,
-          ...(probeRes.message ? { message: probeRes.message } : {}),
-          ...(probeRes.error ? { error: probeRes.error } : {}),
-        };
-      }
-
-      const probe = await probeProviderConnection({
-        providerId: targetProvider,
-        ...(protocol ? { protocol } : {}),
-        model,
-        baseUrl,
-        ...(apiKey ? { apiKey } : {}),
-        ...(typeof input.verifyInference === 'boolean'
-          ? { verifyInference: input.verifyInference }
-          : {}),
-        oauthCredentials:
-          !baseUrlOverridden && saved.oauth
-            ? {
-                accessToken: saved.oauth.accessToken,
-                ...(saved.oauth.refreshToken ? { refreshToken: saved.oauth.refreshToken } : {}),
-                ...(saved.oauth.accountLabel ? { accountId: saved.oauth.accountLabel } : {}),
-                ...(saved.oauth.expiresAt !== undefined
-                  ? { expiresAt: saved.oauth.expiresAt }
-                  : {}),
-              }
-            : null,
-        fetchImpl: options.fetchImpl,
-      });
-
-      if (probe.refreshedCredentials) {
-        const refreshed = probe.refreshedCredentials;
-        store.setOAuthCredentials(targetProvider, {
-          accessToken: refreshed.accessToken,
-          ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
-          ...(refreshed.accountId || saved.oauth?.accountLabel
-            ? { accountLabel: refreshed.accountId ?? saved.oauth?.accountLabel }
-            : {}),
-          ...(refreshed.expiresAt !== undefined ? { expiresAt: refreshed.expiresAt } : {}),
-          setActive: false,
-        });
-      }
-
-      const config = store.recordProviderProbe(targetProvider, {
-        ...(probe.models.length > 0 ? { models: probe.models, modelInfos: probe.modelInfos } : {}),
-        ...(probe.ok ? { latencyMs: Math.max(1, probe.latencyMs) } : {}),
-      });
-
-      return {
-        ok: probe.ok,
-        provider: targetProvider,
-        providerId: targetProvider,
-        model: probe.verifiedModel || model,
-        verifiedModel: probe.verifiedModel || model,
-        latencyMs: Math.max(1, probe.latencyMs),
-        models: probe.models,
-        modelInfos: probe.modelInfos,
-        stage: probe.stage,
-        config,
-        ...(probe.ok ? { message: 'Connection verified.' } : {}),
-        ...(probe.error ? { error: probe.error } : {}),
-      };
-    },
-
-    async startOAuth(providerId, mode) {
-      if (providerId !== 'codex' && providerId !== 'grok') {
-        throw new Error(`Provider "${String(providerId)}" does not use OAuth sign-in.`);
-      }
-      if (hooks?.oauthDriver?.start) {
-        const custom = await hooks.oauthDriver.start(providerId, mode);
-        hookOAuthFlows.set(custom.flowId, {
-          flowId: custom.flowId,
-          providerId,
-          mode: custom.mode,
-        });
-        return {
-          ok: true,
-          provider: providerId,
-          providerId,
-          ...custom,
-        } as ManagedOAuthStartResult;
-      }
-
-      const started = await oauthManager.start(providerId, mode ? { mode } : {});
-      if (started.mode === 'device') {
-        return {
-          ok: true,
-          flowId: started.flowId,
-          provider: providerId,
-          providerId,
-          mode: 'device',
-          verificationUrl: started.verificationUrl,
-          url: started.verificationUrl,
-          authUrl: started.verificationUrl,
-          userCode: started.userCode,
-          intervalMs: started.intervalMs,
-          expiresAt: started.expiresAt,
-        };
-      }
-      return {
-        ok: true,
-        flowId: started.flowId,
-        provider: providerId,
-        providerId,
-        mode: 'pkce',
-        url: started.url,
-        authUrl: started.url,
-      };
-    },
-
-    async completeOAuth(input) {
-      const hookFlow = hookOAuthFlows.get(input.flowId);
-      if (hookFlow && hooks?.oauthDriver?.complete) {
-        if (hookFlow.mode === 'pkce' && (!input.callbackUrl || !input.callbackUrl.trim())) {
-          throw new Error('callbackUrl is required to complete PKCE OAuth sign-in.');
-        }
-        const res = await hooks.oauthDriver.complete({
-          flowId: hookFlow.flowId,
-          providerId: hookFlow.providerId,
-          mode: hookFlow.mode,
-          callbackUrl: input.callbackUrl,
-        });
-        if (res.status === 'authorized') {
-          hookOAuthFlows.delete(hookFlow.flowId);
-          store.setOAuthCredentials(hookFlow.providerId, {
-            accessToken: `oauth_hook_token_${randomBytes(8).toString('hex')}`,
-            accountLabel: res.accountLabel ?? `${hookFlow.providerId}-plan`,
-            setActive: true,
-          });
-        }
-        return {
-          ok: true,
-          status: res.status,
-          provider: hookFlow.providerId,
-          providerId: hookFlow.providerId,
-          accountLabel: res.accountLabel ?? null,
-          config: store.getPublicConfig(),
-        };
-      }
-
-      const completed = await oauthManager.complete(input.flowId, {
-        ...(input.callbackUrl ? { callbackAddress: input.callbackUrl } : {}),
-      });
-      return {
-        ok: true,
-        status: completed.status,
-        provider: completed.providerId,
-        providerId: completed.providerId,
-        accountLabel:
-          completed.accountId ??
-          (completed.status === 'authorized' ? `${completed.providerId}-plan` : null),
-        config: store.getPublicConfig(),
-      };
-    },
-
-    async logoutOAuth(providerId) {
-      if (providerId !== 'codex' && providerId !== 'grok') {
-        throw new Error(`Provider "${String(providerId)}" is not an OAuth provider.`);
-      }
-      await oauthManager.disconnect(providerId);
-      return store.getPublicConfig();
-    },
+    ...sharedProviderOps,
 
     listSessions(limit = 50) {
       return store.listSessions({ limit });
