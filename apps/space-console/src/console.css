@@ -288,7 +288,7 @@
   align-items: center;
   justify-content: center;
   background: rgba(24, 104, 196, 0.12);
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
 }
 
 :root[data-theme='dark'] .hi0-stage-dropzone__icon {
@@ -1209,12 +1209,8 @@
 }
 
 .hi0-launcher__spotlight-input::placeholder {
-  color: rgb(255 255 255 / 0.44);
+  color: var(--hi0-ink-tertiary);
   font-weight: 500;
-}
-
-:root[data-theme='light'] .hi0-launcher__spotlight-input::placeholder {
-  color: rgb(22 25 34 / 0.46);
 }
 
 .hi0-launcher__spotlight-clear {

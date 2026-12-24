@@ -1429,3 +1429,83 @@ test('mac-shell hi0SetTheme resets NSWindow.appearance to nil for system theme',
     'mac-shell hi0SetTheme must pin darkAqua/aqua only for explicit dark/light and reset appearance to nil otherwise',
   );
 });
+
+test('mac-shell runQuickCommand drains stdout asynchronously with a bounded timeout and pipe cleanup', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  const fnMatch = swiftSrc.match(/private func runQuickCommand\([\s\S]*?\n    \}/);
+  assert.ok(fnMatch, 'runQuickCommand must exist in mac-shell/Sources/main.swift');
+  const fnBody = fnMatch[0];
+  assert.doesNotMatch(
+    fnBody,
+    /proc\.waitUntilExit\(\)/,
+    'runQuickCommand must not call blocking proc.waitUntilExit() before draining stdout',
+  );
+  assert.match(
+    fnBody,
+    /readHandle\.readToEnd\(\)/,
+    'runQuickCommand must drain stdout asynchronously via readHandle.readToEnd()',
+  );
+  assert.match(
+    fnBody,
+    /timeout:\s*TimeInterval/,
+    'runQuickCommand must accept a bounded timeout parameter',
+  );
+  assert.match(
+    fnBody,
+    /proc\.terminate\(\)[\s\S]*?kill\(pid,\s*SIGKILL\)/,
+    'runQuickCommand must terminate and force-kill hung child processes on timeout',
+  );
+  assert.match(
+    fnBody,
+    /defer\s*\{[\s\S]*?closeWriteHandle\(\)[\s\S]*?closeReadHandle\(\)/,
+    'runQuickCommand must close both pipe handles on every exit path',
+  );
+});
+
+test('mac-shell isLocalPortAvailable does not set SO_REUSEADDR and startHubProcess enables HI0_HUB_PORT_STRICT', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  const portFnMatch = swiftSrc.match(/private func isLocalPortAvailable\([\s\S]*?\n    \}/);
+  assert.ok(portFnMatch, 'isLocalPortAvailable must exist in mac-shell/Sources/main.swift');
+  assert.doesNotMatch(
+    portFnMatch[0],
+    /SO_REUSEADDR/,
+    'isLocalPortAvailable must not set SO_REUSEADDR before Darwin.bind',
+  );
+
+  const startFnMatch = swiftSrc.match(/private func startHubProcess\(\) -> Bool \{[\s\S]*?\n    \}/);
+  assert.ok(startFnMatch, 'startHubProcess must exist in mac-shell/Sources/main.swift');
+  assert.match(
+    startFnMatch[0],
+    /env\["HI0_HUB_PORT_STRICT"\]\s*=\s*"1"/,
+    'startHubProcess must set HI0_HUB_PORT_STRICT=1',
+  );
+  assert.match(
+    startFnMatch[0],
+    /if self\.hubRestartAttempts < 3/,
+    'startHubProcess terminationHandler must preserve the hubRestartAttempts < 3 crash-loop cap',
+  );
+});
+
+test('mac-shell stops managed Hub on terminate, readiness timeout, and hi0Retry without affecting external Hub mode', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  assert.match(
+    swiftSrc,
+    /private func stopManagedHubProcess\([\s\S]*?guard !isExternalHubMode else[\s\S]*?hubProcess = nil[\s\S]*?shellOwnsHub = false[\s\S]*?proc\.terminate\(\)[\s\S]*?kill\(pid,\s*SIGKILL\)/,
+    'stopManagedHubProcess must guard !isExternalHubMode, clear hubProcess/shellOwnsHub, and send SIGTERM then SIGKILL',
+  );
+  assert.match(
+    swiftSrc,
+    /func applicationWillTerminate\([\s\S]*?stopManagedHubProcess\(reason:\s*"application terminating",\s*synchronous:\s*true\)/,
+    'applicationWillTerminate must delegate to stopManagedHubProcess synchronously',
+  );
+  assert.match(
+    swiftSrc,
+    /if attemptsRemaining <= 0[\s\S]*?if self\.isExternalHubMode[\s\S]*?\} else \{\s*self\.stopManagedHubProcess\(reason:\s*"startup readiness timed out"\)/,
+    'waitForHubAndLoad must stop managed Hub on readiness timeout while leaving external Hub mode untouched',
+  );
+  assert.match(
+    swiftSrc,
+    /if message\.name == "hi0Retry"[\s\S]*?if self\.isExternalHubMode \{\s*self\.ensureHubAndLoad\(\)\s*return\s*\}[\s\S]*?self\.stopManagedHubProcess\(reason:\s*"user retry"\)[\s\S]*?!self\.isLocalPortAvailable\(self\.hubPort\)[\s\S]*?self\.pickNonReservedFreeLocalPort\(\)[\s\S]*?self\.ensureHubAndLoad\(\)/,
+    'hi0Retry must stop managed Hub, switch to a free port when occupied, and call ensureHubAndLoad without stopping external Hubs',
+  );
+});
