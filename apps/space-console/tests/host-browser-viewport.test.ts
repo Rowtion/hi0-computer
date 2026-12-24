@@ -755,17 +755,156 @@ test('HostBrowserViewport IME composition controller dispatches CJK/dead-key cha
   ime.onPaste('粘贴', sink);
   assert.equal(sent.length, 0);
 
-  // 8. SSR includes accessible hidden IME textarea sink
+  // 8. SSR includes accessible hidden IME textarea sink and keyboard hint aria-describedby
   const interactiveHtml = renderToStaticMarkup(
     React.createElement(HostBrowserViewport, { interactive: true }),
   );
   assert.match(interactiveHtml, /<textarea[^>]*class="hi0-host-browser-ime-input"/);
   assert.match(interactiveHtml, /data-ime-sink="true"/);
+  const hintIdMatch = interactiveHtml.match(
+    /<div[^>]*id="([^"]+)"[^>]*class="hi0-host-browser-kbd-hint"/,
+  );
+  assert.ok(hintIdMatch, 'interactive viewport should render keyboard hint element with id');
+  const hintId = hintIdMatch[1];
+  assert.match(
+    interactiveHtml,
+    new RegExp(`<canvas[^>]*aria-describedby="${hintId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
+  );
+  assert.match(
+    interactiveHtml,
+    new RegExp(`<textarea[^>]*aria-describedby="${hintId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
+  );
 
   const readOnlyHtml = renderToStaticMarkup(
     React.createElement(HostBrowserViewport, { interactive: false }),
   );
   assert.match(readOnlyHtml, /<textarea[^>]*class="hi0-host-browser-ime-input"[^>]*readonly=""/i);
+  assert.doesNotMatch(readOnlyHtml, /class="hi0-host-browser-kbd-hint"/);
+});
+
+test('HostBrowserViewport IME controller exits capture on Shift+Escape without breaking Tab, plain Escape, or active IME composition', async () => {
+  const { createHostBrowserImeController, isHostBrowserExitShortcut } = await import(
+    '../src/components/HostBrowserViewport'
+  );
+
+  assert.equal(isHostBrowserExitShortcut({ key: 'Escape', code: 'Escape', shiftKey: true }), true);
+  assert.equal(isHostBrowserExitShortcut({ key: 'Escape', code: 'Escape', shiftKey: false }), false);
+  assert.equal(
+    isHostBrowserExitShortcut({ key: 'Escape', code: 'Escape', shiftKey: true, ctrlKey: true }),
+    false,
+  );
+  assert.equal(
+    isHostBrowserExitShortcut({ key: 'Escape', code: 'Escape', shiftKey: true, metaKey: true }),
+    false,
+  );
+  assert.equal(isHostBrowserExitShortcut({ key: 'Tab', code: 'Tab', shiftKey: true }), false);
+
+  let exitCount = 0;
+  const sent: Array<Record<string, unknown>> = [];
+  const ime = createHostBrowserImeController({
+    isInteractive: () => true,
+    sendMessage: (msg) => {
+      sent.push(msg as unknown as Record<string, unknown>);
+      return true;
+    },
+    onExitCapture: () => {
+      exitCount += 1;
+    },
+  });
+
+  const makeKeyEvent = (
+    overrides: Partial<{
+      key: string;
+      code: string;
+      keyCode: number;
+      altKey: boolean;
+      ctrlKey: boolean;
+      metaKey: boolean;
+      shiftKey: boolean;
+      isComposing: boolean;
+    }>,
+  ) => {
+    let prevented = false;
+    let stopped = false;
+    return {
+      key: 'Escape',
+      code: 'Escape',
+      keyCode: 27,
+      ...overrides,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+      get prevented() {
+        return prevented;
+      },
+      get stopped() {
+        return stopped;
+      },
+    };
+  };
+
+  // 1. Shift+Escape triggers exit callback without sending CDP key messages and suppresses trailing keyUp
+  const exitDown = makeKeyEvent({ key: 'Escape', code: 'Escape', keyCode: 27, shiftKey: true });
+  const exitUp = makeKeyEvent({ key: 'Escape', code: 'Escape', keyCode: 27, shiftKey: true });
+  ime.onKeyDown(exitDown);
+  ime.onKeyUp(exitUp);
+  assert.equal(exitCount, 1);
+  assert.equal(exitDown.prevented, true);
+  assert.equal(exitDown.stopped, true);
+  assert.equal(sent.length, 0);
+
+  // 2. Plain Escape, Tab, and Shift+Tab still forward to CDP while captured
+  const plainEsc = makeKeyEvent({ key: 'Escape', code: 'Escape', keyCode: 27, shiftKey: false });
+  const tabKey = makeKeyEvent({ key: 'Tab', code: 'Tab', keyCode: 9, shiftKey: false });
+  const shiftTabKey = makeKeyEvent({ key: 'Tab', code: 'Tab', keyCode: 9, shiftKey: true });
+  ime.onKeyDown(plainEsc);
+  ime.onKeyDown(tabKey);
+  ime.onKeyDown(shiftTabKey);
+  assert.equal(exitCount, 1);
+  assert.equal(plainEsc.prevented, true);
+  assert.equal(tabKey.prevented, true);
+  assert.equal(shiftTabKey.prevented, true);
+  assert.deepEqual(
+    sent.map((m) => ({ eventType: m.eventType, key: m.key, modifiers: m.modifiers })),
+    [
+      { eventType: 'keyDown', key: 'Escape', modifiers: 0 },
+      { eventType: 'keyDown', key: 'Tab', modifiers: 0 },
+      { eventType: 'keyDown', key: 'Tab', modifiers: 8 },
+    ],
+  );
+
+  // 3. Active IME composition ignores Shift+Escape so CJK composition is not broken
+  sent.length = 0;
+  const sink = { value: 'zhong' };
+  ime.onCompositionStart();
+  const composingExit = makeKeyEvent({
+    key: 'Escape',
+    code: 'Escape',
+    keyCode: 27,
+    shiftKey: true,
+    isComposing: true,
+  });
+  ime.onKeyDown(composingExit);
+  assert.equal(exitCount, 1, 'must not exit capture while composing');
+  assert.equal(composingExit.prevented, false);
+  assert.equal(ime.isComposing, true);
+  assert.equal(sent.length, 0);
+
+  // Finishing composition commits cleanly, and subsequent Shift+Escape exits again
+  ime.onCompositionEnd('中', sink);
+  assert.deepEqual(sent, [{ type: 'key', eventType: 'char', text: '中' }]);
+  sent.length = 0;
+  const postComposeExit = makeKeyEvent({ key: 'Escape', code: 'Escape', keyCode: 27, shiftKey: true });
+  ime.onKeyDown(postComposeExit);
+  assert.equal(exitCount, 2);
+  assert.equal(sent.length, 0);
+
+  // 4. CSS defines a visible 2px inset focus ring on :focus-within using var(--hi0-accent)
+  const css = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  assert.match(css, /\.hi0-host-browser-viewport:focus-within(?:::after)?\s*\{[\s\S]*?2px var\(--hi0-accent\)/);
 });
 
 test('resolveHostBrowserTargetViewport computes aspect-matched >=1024px desktop viewport for narrow sidebars with zero black letterbox bars', async () => {
@@ -1217,10 +1356,17 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
     'WlandStage must deduplicate POST /api/windows/state payloads',
   );
 
-  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
-  assert.match(vpSrc, /stateOnly:\s*true/, 'Hidden Host Browser controller must use lightweight stateOnly=1 WS');
+  const controllerSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/host-browser-helpers.ts'),
+    'utf8',
+  );
+  assert.match(
+    controllerSrc,
+    /stateOnly:\s*true/,
+    'Hidden Host Browser controller must use lightweight stateOnly=1 WS',
+  );
   assert.doesNotMatch(
-    vpSrc,
+    controllerSrc,
     /setInterval\([\s\S]{0,180}refreshStatusRef/,
     'useHostBrowserController must not poll /api/browser/status on a 200ms timer',
   );
@@ -1337,12 +1483,17 @@ test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey syn
   }
 
   const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  const helperSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/host-browser-helpers.ts'),
+    'utf8',
+  );
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
 
-  assert.match(vpSrc, /window\.addEventListener\('focus',\s*onVisibilityOrOnline\)/);
-  assert.match(vpSrc, /onMcpViewerTokenChange\(/);
-  assert.match(vpSrc, /requestMcpViewerTokenRefresh\(/);
+  assert.match(helperSrc, /window\.addEventListener\('focus',\s*onVisibilityOrOnline\)/);
+  assert.match(helperSrc, /onMcpViewerTokenChange\(/);
+  assert.match(helperSrc, /requestMcpViewerTokenRefresh\(/);
+  assert.match(vpSrc, /createManagedHostBrowserSocket\(/);
   assert.match(vpSrc, /reconnectWakeKey\?:/);
   assert.match(stageSrc, /reconnectWakeKey=\{controlState\}/);
   assert.match(appSrc, /updateMcpViewerToken\(msg\.viewerToken\.trim\(\)\)/);

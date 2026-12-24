@@ -14,9 +14,11 @@
 .secondary { color: var(--hi0-ink, var(--foreground)); background: var(--hi0-control, var(--surface)); border-color: var(--hi0-border, var(--border)); box-shadow: inset 0 1px 0 var(--hi0-rim, rgb(255 255 255 / 0.12)); }
 .ghost { color: var(--hi0-ink-secondary, var(--text-secondary)); background: transparent; border-color: transparent; }
 .danger { color: var(--hi0-danger, var(--danger)); background: var(--hi0-control, var(--surface)); border-color: color-mix(in oklab, var(--hi0-danger, var(--danger)) 28%, var(--hi0-border, var(--border))); }
+.chip { min-height: 24px; padding-inline: 10px; border-radius: var(--radius-pill, 9999px); font-size: var(--text-caption, 12px); font-weight: 500; color: var(--hi0-ink-secondary, var(--text-secondary)); background: var(--hi0-control, var(--surface)); border-color: var(--hi0-border, var(--border)); }
+.chip:is([data-active="true"], [data-on="true"], [aria-pressed="true"]) { color: var(--hi0-accent-text, var(--accent)); background: var(--hi0-accent-soft, var(--accent-subtle)); border-color: color-mix(in oklab, var(--hi0-accent, var(--accent)) 36%, var(--hi0-border, var(--border))); }
 /* A disabled outlined button keeps its shape and legible ink, so it still reads cleanly in both Light and Dark themes. */
 .primary:disabled { opacity: 1; color: color-mix(in oklab, var(--hi0-ink, var(--foreground)) 46%, transparent); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); box-shadow: none; }
-.secondary:disabled, .danger:disabled { opacity: 1; color: color-mix(in oklab, var(--hi0-ink, var(--foreground)) 46%, transparent); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); box-shadow: none; }
+.secondary:disabled, .danger:disabled, .chip:disabled { opacity: 1; color: color-mix(in oklab, var(--hi0-ink, var(--foreground)) 46%, transparent); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); box-shadow: none; }
 .danger:disabled { color: color-mix(in oklab, var(--hi0-danger, var(--danger)) 54%, var(--hi0-ink-tertiary, var(--text-muted))); }
 .ghost:disabled { opacity: 1; color: color-mix(in oklab, var(--hi0-ink, var(--foreground)) 38%, transparent); }
 @media (hover: hover) and (pointer: fine) {
@@ -24,15 +26,25 @@
   .secondary:hover:not(:disabled) { background: var(--hi0-control-hover, var(--surface-muted)); border-color: var(--hi0-border-strong, var(--border-strong)); }
   .ghost:hover:not(:disabled) { color: var(--hi0-ink-strong, var(--foreground)); background: var(--hi0-control-hover, var(--surface-muted)); }
   .danger:hover:not(:disabled) { border-color: var(--hi0-danger, var(--danger)); background: var(--hi0-danger-soft, var(--surface-muted)); }
+  .chip:hover:not(:disabled) { color: var(--hi0-ink-strong, var(--foreground)); background: var(--hi0-control-hover, var(--surface-muted)); border-color: var(--hi0-border-strong, var(--border-strong)); }
+  .chip:is([data-active="true"], [data-on="true"], [aria-pressed="true"]):hover:not(:disabled) { color: var(--hi0-accent-text, var(--accent)); background: var(--hi0-accent-soft, var(--accent-subtle)); border-color: var(--hi0-accent, var(--accent)); }
 }
 /* Color + micro-press feedback on active (floating triggers keep transform: none above). */
 .button:active:not(:disabled) { transform: scale(0.985); }
 .primary:active:not(:disabled) { filter: brightness(0.95); }
-.secondary:active:not(:disabled), .ghost:active:not(:disabled) { color: var(--hi0-ink-strong, var(--foreground)); background: var(--hi0-control-active, var(--surface-muted)); }
+.secondary:active:not(:disabled), .ghost:active:not(:disabled), .chip:active:not(:disabled) { color: var(--hi0-ink-strong, var(--foreground)); background: var(--hi0-control-active, var(--surface-muted)); }
 .danger:active:not(:disabled) { border-color: var(--hi0-danger, var(--danger)); background: var(--hi0-danger-soft, var(--surface-muted)); }
 .sm { min-height: 28px; padding-inline: 11px; font-size: var(--text-control, 13px); border-radius: var(--radius-sm, 8px); }
 .md { min-height: 32px; padding-inline: 14px; font-size: var(--text-control, 13px); border-radius: var(--radius-sm, 8px); }
 .lg { min-height: 36px; padding-inline: 18px; font-size: var(--text-small, 14px); border-radius: var(--radius-sm, 8px); }
+.icon { width: var(--control-height-md, 32px); min-width: var(--control-height-md, 32px); height: var(--control-height-md, 32px); min-height: var(--control-height-md, 32px); padding: 0; border-radius: var(--radius-sm, 8px); }
+.iconOnly { padding: 0; aspect-ratio: 1; }
+.iconOnly.sm { width: var(--control-height-sm, 28px); min-width: var(--control-height-sm, 28px); height: var(--control-height-sm, 28px); }
+.iconOnly.md { width: var(--control-height-md, 32px); min-width: var(--control-height-md, 32px); height: var(--control-height-md, 32px); }
+.iconOnly.lg { width: var(--control-height-lg, 36px); min-width: var(--control-height-lg, 36px); height: var(--control-height-lg, 36px); }
+.chip.sm { min-height: 24px; padding-inline: 9px; border-radius: var(--radius-pill, 9999px); }
+.chip.md { min-height: 28px; padding-inline: 12px; border-radius: var(--radius-pill, 9999px); }
+.chip.lg { min-height: 32px; padding-inline: 14px; border-radius: var(--radius-pill, 9999px); }
 .loader { position: absolute; left: 50%; top: 50%; display: grid; width: var(--space-4); height: var(--space-4); margin: calc(var(--space-4) / -2); }
 .spinner { border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
 .loadingLabel { opacity: 0; }

@@ -6,6 +6,7 @@ export interface MacScrollAreaProps {
   className?: string;
   style?: CSSProperties;
   children: ReactNode;
+  ariaLabel?: string;
   onWheel?: WheelEventHandler<HTMLDivElement>;
   onScrollNearBottom?: () => void;
   nearBottomThreshold?: number;
@@ -15,10 +16,25 @@ export function MacScrollArea({
   className,
   style,
   children,
+  ariaLabel,
   onWheel,
   onScrollNearBottom,
   nearBottomThreshold = 120,
 }: MacScrollAreaProps) {
+  const applyViewportA11y = (viewport: HTMLElement | null | undefined) => {
+    if (!viewport) return;
+    if (viewport.tabIndex !== 0) {
+      viewport.tabIndex = 0;
+    }
+    if (ariaLabel) {
+      viewport.setAttribute('role', 'region');
+      viewport.setAttribute('aria-label', ariaLabel);
+    } else if (viewport.getAttribute('role') === 'region') {
+      viewport.removeAttribute('role');
+      viewport.removeAttribute('aria-label');
+    }
+  };
+
   return (
     <OverlayScrollbarsComponent
       defer
@@ -40,8 +56,14 @@ export function MacScrollArea({
           clickScroll: true,
         },
       }}
-      events={
-        onScrollNearBottom
+      events={{
+        initialized: (instance) => {
+          applyViewportA11y(instance.elements().viewport);
+        },
+        updated: (instance) => {
+          applyViewportA11y(instance.elements().viewport);
+        },
+        ...(onScrollNearBottom
           ? {
               scroll: (instance) => {
                 const viewport = instance.elements().viewport;
@@ -53,8 +75,8 @@ export function MacScrollArea({
                 }
               },
             }
-          : undefined
-      }
+          : {}),
+      }}
     >
       {children}
     </OverlayScrollbarsComponent>
