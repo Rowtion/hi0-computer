@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   formatLiveExecutionSnapshot,
   type ManagedDuplexAudioAttachOptions,
+  type ManagedDuplexAudioCloseKind,
   type ManagedDuplexAudioEvent,
   type ManagedDuplexAudioTransport,
   type ManagedLiveExecutionSnapshot,
@@ -66,6 +67,33 @@ const PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES = 1_280;
 const PRECONNECT_PACED_FLUSH_INTERVAL_MS = 16;
 const PRECONNECT_PACED_THRESHOLD_BYTES = 6_400;
 const VERIFIED_CANDIDATE_CACHE_TTL_MS = 10 * 60 * 1_000;
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
+const DEFAULT_MAX_RECONNECT_ELAPSED_MS = 15_000;
+const DEFAULT_RECONNECT_BASE_DELAY_MS = 250;
+const DEFAULT_RECONNECT_MAX_DELAY_MS = 4_000;
+const DEFAULT_RECONNECT_JITTER_RATIO = 0.25;
+
+const NON_RETRYABLE_ERROR_RE =
+  /\b(?:401|403|unauthenticated|unauthorized|forbidden|permission[_\s-]?denied)\b|api[\s_-]*key|invalid[\s_-]*(?:api[\s_-]*)?key|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
+
+function isNonRetryableErrorMessage(message: string): boolean {
+  return NON_RETRYABLE_ERROR_RE.test(message);
+}
+
+function isNonRetryableCloseCode(code: number, reason: string): boolean {
+  if (code === 1008 || code === 4001 || code === 4003 || code === 4401 || code === 4403) {
+    return true;
+  }
+  return isNonRetryableErrorMessage(reason);
+}
+
+export type GeminiLiveTransportLifecycleState =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'closed'
+  | 'detaching';
 
 interface VerifiedLiveCandidateEntry {
   mode: GeminiLiveWireProtocolMode;
@@ -343,6 +371,16 @@ export interface GeminiLiveDuplexTransportOptions {
   keepaliveCheckIntervalMs?: number;
   /** Initial WebSocket + session creation handshake timeout (default `8000` ms). */
   handshakeTimeoutMs?: number;
+  /** Maximum bounded reconnect attempts for transient upstream drops (default `3`). */
+  maxReconnectAttempts?: number;
+  /** Maximum total elapsed time budget (ms) for a reconnect sequence (default `15000` ms). */
+  maxReconnectElapsedMs?: number;
+  /** Base exponential backoff delay (ms) for reconnect retries (default `250` ms). */
+  reconnectBaseDelayMs?: number;
+  /** Maximum exponential backoff delay cap (ms) between retries (default `4000` ms). */
+  reconnectMaxDelayMs?: number;
+  /** Jitter ratio in `[0, 1]` applied to reconnect backoff delays (default `0.25`). */
+  reconnectJitterRatio?: number;
   /** Minimum interval between `1 FPS` live stage JPEG frames (default `900` ms). */
   minVideoIntervalMs?: number;
   /** Maximum decoded byte size for a single live stage JPEG frame (default `44 KiB`). */
@@ -1089,9 +1127,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private externalEventSender: ((payload: Record<string, unknown>) => boolean) | null = null;
   private activeModel: string = GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
   private interactionId: string | null = null;
-  private isConnected = false;
-  private detaching = false;
-  private reconnecting = false;
+  private lifecycleState: GeminiLiveTransportLifecycleState = 'idle';
+  private closedEventEmitted = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelReconnectWait: (() => void) | null = null;
+  private activeHandshakeAbort: (() => void) | null = null;
+  private activeWebRtcAbortController: AbortController | null = null;
   private pendingVoiceSwitch: {
     voiceName: string;
     announce: boolean;
@@ -1131,11 +1172,23 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       });
   }
 
+  get state(): GeminiLiveTransportLifecycleState {
+    return this.lifecycleState;
+  }
+
   get connected(): boolean {
-    if (!this.isConnected) return false;
+    if (this.lifecycleState !== 'connected') return false;
     return this.activeTransportKind === 'webrtc'
       ? Boolean(this.externalEventSender)
       : this.ws?.readyState === WS_OPEN_STATE;
+  }
+
+  private isTearingDown(): boolean {
+    return this.lifecycleState === 'detaching' || this.lifecycleState === 'closed';
+  }
+
+  private isConnectedState(): boolean {
+    return this.lifecycleState === 'connected';
   }
 
   get transportKind(): 'websocket' | 'webrtc' {
@@ -1273,16 +1326,22 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     options: ManagedDuplexAudioAttachOptions,
     getSnapshot: () => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
   ): Promise<{ interactionId: string; model: string; voice: string }> {
-    if (options.signal?.aborted) {
+    if (options.signal?.aborted || this.isTearingDown()) {
       throw new Error('Live WebRTC interaction setup aborted.');
     }
-    this.detaching = false;
+    if (this.lifecycleState === 'idle') {
+      this.lifecycleState = 'connecting';
+      this.closedEventEmitted = false;
+    }
     this.attachedOptions = options;
     this.snapshotGetter = getSnapshot;
     this.currentOutputSampleRateHz =
       options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
 
     const creds = await this.options.resolveCredentials(options.sessionId);
+    if (options.signal?.aborted || this.isTearingDown()) {
+      throw new Error('Live WebRTC interaction setup aborted.');
+    }
     const apiKey = creds.apiKey?.trim() ?? '';
     if (!apiKey) {
       throw new Error('Google Gemini API key is not configured on the host.');
@@ -1297,6 +1356,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
         .catch(() => null),
     ]);
+    if (options.signal?.aborted || this.isTearingDown()) {
+      throw new Error('Live WebRTC interaction setup aborted.');
+    }
 
     const model = this.resolveWebRtcModel(this.options.model ?? creds.model ?? '');
     const voiceName = options.voiceName?.trim() || '';
@@ -1307,6 +1369,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
 
     const controller = new AbortController();
+    this.activeWebRtcAbortController = controller;
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
     const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
@@ -1337,6 +1402,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         signal: controller.signal,
       });
     } catch (err) {
+      if (this.isTearingDown() || options.signal?.aborted) {
+        throw new Error('Live WebRTC interaction setup aborted.');
+      }
       throw new Error(
         scrubSecretText(
           `Failed to create Live WebRTC interaction: ${err instanceof Error ? err.message : String(err)}`,
@@ -1345,6 +1413,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       );
     } finally {
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeWebRtcAbortController === controller) {
+        this.activeWebRtcAbortController = null;
+      }
+    }
+
+    if (options.signal?.aborted || this.isTearingDown()) {
+      throw new Error('Live WebRTC interaction setup aborted.');
     }
 
     let payload: Record<string, unknown> = {};
@@ -1352,6 +1428,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       payload = (await res.json()) as Record<string, unknown>;
     } catch {
       // Non-JSON error body handled below
+    }
+
+    if (options.signal?.aborted || this.isTearingDown()) {
+      throw new Error('Live WebRTC interaction setup aborted.');
     }
 
     if (!res.ok || typeof payload.id !== 'string' || !payload.id.trim()) {
@@ -1456,6 +1536,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     sendJson: (payload: Record<string, unknown>) => boolean,
     options?: { emitReady?: boolean },
   ): void {
+    if (this.isTearingDown()) {
+      return;
+    }
     this.cleanupSocketOnly();
     this.clearPreConnectAudioQueue();
     this.transcripts.clear();
@@ -1464,13 +1547,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.lastBargeInEmitAt = 0;
     this.webrtcInteractionConnected = false;
     this.clearPendingWebRtcAnnounce();
-    this.detaching = false;
-    this.reconnecting = false;
     this.reconnectAttempts = 0;
+    this.closedEventEmitted = false;
     this.activeTransportKind = 'webrtc';
     this.activeMode = 'interactions_live';
     this.externalEventSender = sendJson;
-    this.isConnected = true;
+    this.lifecycleState = 'connected';
 
     if (options?.emitReady !== false && this.attachedOptions?.sessionId) {
       this.emit({
@@ -1487,7 +1569,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   resetWebRtcBridgeOnly(): void {
     this.externalEventSender = null;
     this.activeTransportKind = 'websocket';
-    this.isConnected = false;
+    if (!this.isTearingDown()) {
+      this.lifecycleState = 'idle';
+    }
     this.modelAudioActive = false;
     this.lastModelOutputAt = 0;
     this.lastBargeInEmitAt = 0;
@@ -1511,7 +1595,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    */
   queueWebRtcAnnouncePrompt(prompt: string): boolean {
     const clean = prompt.trim();
-    if (!clean || this.detaching || this.activeTransportKind !== 'webrtc') return false;
+    if (!clean || this.isTearingDown() || this.activeTransportKind !== 'webrtc') return false;
     if (this.webrtcInteractionConnected && this.connected) {
       this.clearPendingWebRtcAnnounce();
       return this.notifySystemEvent(clean);
@@ -1522,7 +1606,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.pendingAnnounceFallbackTimer = null;
       const queued = this.pendingWebRtcAnnouncePrompt;
       this.pendingWebRtcAnnouncePrompt = null;
-      if (queued && !this.detaching && this.activeTransportKind === 'webrtc' && this.connected) {
+      if (queued && !this.isTearingDown() && this.activeTransportKind === 'webrtc' && this.connected) {
         this.notifySystemEvent(queued);
       }
     }, 2_800);
@@ -1532,60 +1616,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
   /** Feeds a JSON event received on the browser's `"events"` RTCDataChannel into the unified handler. */
   handleExternalUpstreamEvent(msg: Record<string, unknown>): void {
-    if (this.detaching || this.activeTransportKind !== 'webrtc') return;
+    if (this.isTearingDown() || this.activeTransportKind !== 'webrtc') return;
     this.handleUpstreamEvent(msg);
   }
 
-  async attach(
-    options: ManagedDuplexAudioAttachOptions,
-    getSnapshot: () => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
-  ): Promise<void> {
-    if (this.isConnected || this.ws || this.externalEventSender) {
-      await this.detach();
-    }
-    this.activeTransportKind = 'websocket';
-    this.externalEventSender = null;
-    if (options.signal?.aborted) {
-      throw new Error('Live Duplex Voice attach aborted.');
-    }
-
-    this.detaching = false;
-    this.reconnecting = false;
-    this.reconnectAttempts = 0;
-    this.bidiUserTranscriptBuf = '';
-    this.bidiUserTurnDone = false;
-    this.bidiModelTranscriptBuf = '';
-    this.bidiModelQueryId = '';
-    this.activeVisualOutput = null;
-    this.attachedOptions = options;
-    this.snapshotGetter = getSnapshot;
-    this.currentOutputSampleRateHz =
-      options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
-
-    if (options.signal) {
-      const onAbort = () => {
-        void this.detach();
-      };
-      options.signal.addEventListener('abort', onAbort, { once: true });
-      this.abortCleanup = () => options.signal?.removeEventListener('abort', onAbort);
-    }
-
-    const creds = await this.options.resolveCredentials(options.sessionId);
-    const apiKey = creds.apiKey?.trim() ?? '';
-    if (!apiKey) {
-      throw new Error('Google Gemini API key is not configured on the host.');
-    }
-    this.activeCreds = { ...creds, apiKey };
-
-    const [initialSnapshot, initialExtras] = await Promise.all([
-      Promise.resolve()
-        .then(() => getSnapshot())
-        .catch(() => null),
-      Promise.resolve()
-        .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
-        .catch(() => null),
-    ]);
-
+  private buildConnectionCandidates(
+    creds: GeminiLiveDuplexCredentials,
+  ): {
+    candidates: Array<{ mode: GeminiLiveWireProtocolMode; model: string }>;
+    cacheKey: string;
+    preferredMode: 'auto' | GeminiLiveWireProtocolMode;
+  } {
     const requestedModel = (this.options.model ?? creds.model ?? '').trim();
     const preferredMode = this.options.preferredMode ?? 'auto';
     const candidates: Array<{ mode: GeminiLiveWireProtocolMode; model: string }> = [];
@@ -1621,7 +1662,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
     }
 
-    const cacheKey = buildCandidateCacheKey(creds.baseUrl, apiKey, requestedModel);
+    const cacheKey = buildCandidateCacheKey(creds.baseUrl, creds.apiKey, requestedModel);
     if (preferredMode === 'auto' && candidates.length > 1) {
       const cached = verifiedCandidateCache.get(cacheKey);
       if (cached && Date.now() - cached.verifiedAt <= VERIFIED_CANDIDATE_CACHE_TTL_MS) {
@@ -1639,9 +1680,75 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
     }
 
+    return { candidates, cacheKey, preferredMode };
+  }
+
+  async attach(
+    options: ManagedDuplexAudioAttachOptions,
+    getSnapshot: () => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
+  ): Promise<void> {
+    if (
+      this.lifecycleState === 'connected' ||
+      this.lifecycleState === 'connecting' ||
+      this.lifecycleState === 'reconnecting' ||
+      this.ws ||
+      this.externalEventSender
+    ) {
+      await this.detach();
+    }
+    this.activeTransportKind = 'websocket';
+    this.externalEventSender = null;
+    if (options.signal?.aborted) {
+      throw new Error('Live Duplex Voice attach aborted.');
+    }
+
+    this.lifecycleState = 'connecting';
+    this.closedEventEmitted = false;
+    this.reconnectAttempts = 0;
+    this.bidiUserTranscriptBuf = '';
+    this.bidiUserTurnDone = false;
+    this.bidiModelTranscriptBuf = '';
+    this.bidiModelQueryId = '';
+    this.activeVisualOutput = null;
+    this.attachedOptions = options;
+    this.snapshotGetter = getSnapshot;
+    this.currentOutputSampleRateHz =
+      options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+
+    if (options.signal) {
+      const onAbort = () => {
+        void this.detach();
+      };
+      options.signal.addEventListener('abort', onAbort, { once: true });
+      this.abortCleanup = () => options.signal?.removeEventListener('abort', onAbort);
+    }
+
+    const creds = await this.options.resolveCredentials(options.sessionId);
+    if (this.isTearingDown() || options.signal?.aborted) {
+      this.clearPreConnectAudioQueue();
+      throw new Error('Live Duplex Voice attach cancelled.');
+    }
+    const apiKey = creds.apiKey?.trim() ?? '';
+    if (!apiKey) {
+      this.lifecycleState = 'closed';
+      throw new Error('Google Gemini API key is not configured on the host.');
+    }
+    this.activeCreds = { ...creds, apiKey };
+
+    const [initialSnapshot, initialExtras] = await Promise.all([
+      Promise.resolve()
+        .then(() => getSnapshot())
+        .catch(() => null),
+      Promise.resolve()
+        .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
+        .catch(() => null),
+    ]);
+
+    const { candidates, cacheKey, preferredMode } = this.buildConnectionCandidates(this.activeCreds);
+
     const errors: string[] = [];
     for (const candidate of candidates) {
-      if (this.detaching || options.signal?.aborted) {
+      if (this.isTearingDown() || options.signal?.aborted) {
         this.clearPreConnectAudioQueue();
         throw new Error('Live Duplex Voice attach cancelled.');
       }
@@ -1649,7 +1756,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         await this.connectCandidate(
           candidate.mode,
           candidate.model,
-          creds,
+          this.activeCreds,
           initialSnapshot,
           initialExtras,
         );
@@ -1674,10 +1781,16 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           apiKey,
         );
         errors.push(`${candidate.mode}(${candidate.model}): ${safeMsg}`);
+        if (isNonRetryableErrorMessage(safeMsg)) {
+          break;
+        }
       }
     }
 
     this.clearPreConnectAudioQueue();
+    if (!this.isTearingDown()) {
+      this.lifecycleState = 'closed';
+    }
     const combinedError = errors.join(' | ') || 'Failed to connect Gemini Live Duplex transport.';
     this.emit({
       type: 'audio.error',
@@ -1695,6 +1808,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     initialSnapshot: ManagedLiveExecutionSnapshot | null,
     initialExtras?: GeminiLiveStageExtras | null,
   ): Promise<void> {
+    if (this.isTearingDown()) {
+      throw new Error('Live Duplex Voice transport is detaching.');
+    }
     this.cleanupSocketOnly();
     this.transcripts.clear();
     this.bidiModelTranscriptBuf = '';
@@ -1722,20 +1838,33 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        try {
-          ws.close(1000, 'Handshake timeout');
-        } catch {
-          // Ignore close error
-        }
+        clearActiveAbort();
+        this.cleanupSocketOnly();
         rejectHandshake(new Error(`Live handshake timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
 
+      const abortHandshake = () => {
+        finishErr('Live Duplex Voice handshake aborted.');
+      };
+      this.activeHandshakeAbort = abortHandshake;
+
+      const clearActiveAbort = () => {
+        if (this.activeHandshakeAbort === abortHandshake) {
+          this.activeHandshakeAbort = null;
+        }
+      };
+
       const finishOk = () => {
         if (settled) return;
+        if (this.isTearingDown() || this.ws !== ws) {
+          finishErr('Live Duplex Voice transport is detaching.');
+          return;
+        }
         settled = true;
         clearTimeout(timer);
-        this.isConnected = true;
+        clearActiveAbort();
+        this.lifecycleState = 'connected';
         this.lastAudioInputAt = Date.now();
         if (mode === 'interactions_live') {
           this.primeInteractionsLiveVadBaseline();
@@ -1751,6 +1880,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearActiveAbort();
         this.cleanupSocketOnly();
         rejectHandshake(new Error(scrubSecretText(reason, creds.apiKey)));
       };
@@ -1881,16 +2011,34 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           }
           if (this.ws !== ws) return;
           this.stopSilenceKeepaliveLoop();
-          this.isConnected = false;
-          if (!this.detaching && !this.reconnecting) {
-            const sessionId = this.attachedOptions?.sessionId ?? '';
-            this.emit({
-              type: 'audio.closed',
-              sessionId,
-              reason: cleanReason,
-              timestamp: Date.now(),
-            });
+          this.stopPreConnectFlushTimer();
+          this.ws = null;
+          const unbind = this.unbindWs;
+          this.unbindWs = null;
+          try {
+            unbind?.();
+          } catch {
+            // Ignore listener detach errors
           }
+          if (this.isTearingDown() || this.lifecycleState === 'reconnecting') {
+            return;
+          }
+          if (isNonRetryableCloseCode(code, cleanReason)) {
+            const sessionId = this.attachedOptions?.sessionId ?? '';
+            if (sessionId) {
+              this.emit({
+                type: 'audio.error',
+                sessionId,
+                error: cleanReason,
+                timestamp: Date.now(),
+              });
+            }
+            this.transitionToClosed(cleanReason, 'abnormal', code);
+            return;
+          }
+          void this.runBoundedReconnect(`upstream_closed:${code}:${cleanReason}`, {
+            immediateFirstAttempt: false,
+          });
         },
         onError: (errText) => {
           const cleanErr = scrubSecretText(errText, creds.apiKey);
@@ -1898,7 +2046,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             finishErr(cleanErr);
             return;
           }
-          if (this.ws !== ws || this.detaching) return;
+          if (this.ws !== ws || this.isTearingDown()) return;
           const sessionId = this.attachedOptions?.sessionId ?? '';
           this.emit({
             type: 'audio.error',
@@ -1927,8 +2075,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
     this.keepaliveTimer = setInterval(() => {
       if (
-        this.detaching ||
-        !this.isConnected ||
+        this.isTearingDown() ||
+        !this.isConnectedState() ||
         this.activeMode !== 'interactions_live' ||
         !this.ws ||
         this.ws.readyState !== WS_OPEN_STATE
@@ -1974,7 +2122,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   private enqueuePreConnectAudioFrame(frame: ManagedPcmAudioFrame): void {
-    if (this.detaching) return;
+    if (this.isTearingDown()) return;
     const pcmBytes = decodePcmFrameToAlignedBytes(frame.pcm16);
     if (!pcmBytes) return;
     const sampleRateHz = frame.sampleRateHz || GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ;
@@ -1992,7 +2140,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   private sendEncodedPcmBase64(base64: string, sampleRateHz: number): void {
-    if (!this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE || !base64) {
+    if (!this.isConnectedState() || !this.ws || this.ws.readyState !== WS_OPEN_STATE || !base64) {
       return;
     }
     this.lastAudioInputAt = Date.now();
@@ -2023,7 +2171,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private drainOnePreConnectChunk(): boolean {
     if (
       this.preConnectAudioQueue.length === 0 ||
-      !this.isConnected ||
+      !this.isConnectedState() ||
       !this.ws ||
       this.ws.readyState !== WS_OPEN_STATE
     ) {
@@ -2075,7 +2223,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    */
   private primeInteractionsLiveVadBaseline(): void {
     if (
-      !this.isConnected ||
+      !this.isConnectedState() ||
       this.activeMode !== 'interactions_live' ||
       !this.ws ||
       this.ws.readyState !== WS_OPEN_STATE
@@ -2100,7 +2248,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private flushPreConnectAudioQueue(): void {
     if (
       this.preConnectAudioQueue.length === 0 ||
-      !this.isConnected ||
+      !this.isConnectedState() ||
       !this.ws ||
       this.ws.readyState !== WS_OPEN_STATE
     ) {
@@ -2121,8 +2269,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       if (this.preConnectAudioQueue.length === 0) return;
       this.preConnectFlushTimer = setInterval(() => {
         if (
-          this.detaching ||
-          !this.isConnected ||
+          this.isTearingDown() ||
+          !this.isConnectedState() ||
           !this.ws ||
           this.ws.readyState !== WS_OPEN_STATE ||
           this.preConnectAudioQueue.length === 0
@@ -2145,8 +2293,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   sendAudioFrame(frame: ManagedPcmAudioFrame): void {
-    if (this.detaching) return;
-    if (!this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+    if (this.isTearingDown()) return;
+    if (!this.isConnectedState() || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
       this.enqueuePreConnectAudioFrame(frame);
       return;
     }
@@ -2246,7 +2394,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.options.onMilestone?.(entry);
 
     if (
-      this.isConnected &&
+      this.isConnectedState() &&
       this.activeMode === 'bidi' &&
       this.ws &&
       this.ws.readyState === WS_OPEN_STATE
@@ -2282,7 +2430,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    */
   notifySystemEvent(text: string): boolean {
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
-    if (!clean || this.detaching || !this.connected) {
+    if (!clean || this.isTearingDown() || !this.connected) {
       return false;
     }
     try {
@@ -2507,7 +2655,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         }
         return;
       }
-      void this.handleRequiresReconnection();
+      void this.handleRequiresReconnection('interaction.requires_reconnection');
       return;
     }
 
@@ -2517,13 +2665,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         eventType === 'interaction.cancelled' ||
         eventType === 'interaction.canceled')
     ) {
-      this.isConnected = false;
-      this.emit({
-        type: 'audio.closed',
-        sessionId,
-        reason: eventType,
-        timestamp: Date.now(),
-      });
+      this.transitionToClosed(
+        eventType,
+        eventType === 'interaction.completed' ? 'clean' : 'abnormal',
+      );
       return;
     }
 
@@ -2578,7 +2723,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if ('goAway' in msg || 'go_away' in msg) {
-      void this.handleRequiresReconnection();
+      void this.handleRequiresReconnection('go_away');
     }
   }
 
@@ -2770,7 +2915,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
     if (callTransportKind === 'webrtc') {
       if (
-        !this.isConnected ||
+        !this.isConnectedState() ||
         this.activeTransportKind !== 'webrtc' ||
         !this.externalEventSender ||
         this.externalEventSender !== callExternalSender
@@ -2794,7 +2939,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     // If the tool hot-swapped the upstream WebSocket (e.g. `configure_system` voice switch),
     // never send the old interaction's `call_id` onto the brand-new socket or speak with the old voice.
     if (
-      !this.isConnected ||
+      !this.isConnectedState() ||
       !this.ws ||
       this.ws !== callSocket ||
       this.ws.readyState !== WS_OPEN_STATE
@@ -3292,7 +3437,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const cleanVoice = nextVoiceName.trim();
     if (
       !cleanVoice ||
-      this.detaching ||
+      this.isTearingDown() ||
       !this.attachedOptions ||
       !this.snapshotGetter ||
       !this.activeCreds
@@ -3302,13 +3447,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const announce = options?.announce !== false;
     if (
       this.attachedOptions.voiceName?.trim() === cleanVoice &&
-      (this.connected || this.reconnecting) &&
+      (this.connected || this.lifecycleState === 'reconnecting') &&
       (!this.pendingVoiceSwitch || this.pendingVoiceSwitch.voiceName === cleanVoice)
     ) {
       return true;
     }
 
-    if (this.reconnecting) {
+    if (this.lifecycleState === 'reconnecting') {
       this.pendingVoiceSwitch = {
         voiceName: cleanVoice,
         announce,
@@ -3317,7 +3462,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return true;
     }
 
-    this.reconnecting = true;
+    this.lifecycleState = 'reconnecting';
     let target: { voiceName: string; announce: boolean; userTranscript?: string } | null = {
       voiceName: cleanVoice,
       announce,
@@ -3326,7 +3471,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     let lastOk = false;
 
     try {
-      while (target && !this.detaching && this.attachedOptions && this.activeCreds) {
+      while (target && !this.isTearingDown() && this.attachedOptions && this.activeCreds) {
         this.pendingVoiceSwitch = null;
         this.attachedOptions = {
           ...this.attachedOptions,
@@ -3343,8 +3488,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
               this.attachedOptions,
               this.snapshotGetter,
             );
+            if (this.isTearingDown()) {
+              lastOk = false;
+              break;
+            }
             this.externalEventSender = null;
-            this.isConnected = false;
+            this.lifecycleState = 'connecting';
             this.webrtcInteractionConnected = false;
             this.clearPendingWebRtcAnnounce();
             lastOk = true;
@@ -3359,16 +3508,20 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             });
           } catch (err) {
             lastOk = false;
-            if (!this.detaching && activeSessionId) {
-              this.emit({
-                type: 'audio.error',
-                sessionId: activeSessionId,
-                error: scrubSecretText(
-                  err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
-                  this.activeCreds.apiKey,
-                ),
-                timestamp: Date.now(),
-              });
+            if (!this.isTearingDown()) {
+              const safeErr = scrubSecretText(
+                err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
+                this.activeCreds?.apiKey,
+              );
+              if (activeSessionId) {
+                this.emit({
+                  type: 'audio.error',
+                  sessionId: activeSessionId,
+                  error: safeErr,
+                  timestamp: Date.now(),
+                });
+              }
+              this.transitionToClosed(safeErr, 'abnormal', 1011);
             }
           }
           target = null;
@@ -3388,10 +3541,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         const latestExtras = await Promise.resolve(
           this.options.workerBridge?.getStageExtras?.(this.attachedOptions.sessionId),
         ).catch(() => null);
+        if (this.isTearingDown() || !this.activeCreds) {
+          lastOk = false;
+          break;
+        }
 
         let connectedOk = false;
         let lastConnectErr: unknown = null;
-        for (let attempt = 0; attempt < 2 && !this.detaching; attempt += 1) {
+        for (let attempt = 0; attempt < 2 && !this.isTearingDown(); attempt += 1) {
           try {
             await this.connectCandidate(
               this.activeMode,
@@ -3404,23 +3561,34 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             break;
           } catch (err) {
             lastConnectErr = err;
+            const safeMsg = scrubSecretText(
+              err instanceof Error ? err.message : String(err),
+              this.activeCreds.apiKey,
+            );
+            if (isNonRetryableErrorMessage(safeMsg)) {
+              break;
+            }
           }
         }
 
         if (!connectedOk) {
           lastOk = false;
-          if (!this.detaching && activeSessionId) {
-            this.emit({
-              type: 'audio.error',
-              sessionId: activeSessionId,
-              error: scrubSecretText(
-                lastConnectErr instanceof Error
-                  ? lastConnectErr.message
-                  : 'Failed to switch Live voice upstream',
-                this.activeCreds.apiKey,
-              ),
-              timestamp: Date.now(),
-            });
+          if (!this.isTearingDown()) {
+            const safeErr = scrubSecretText(
+              lastConnectErr instanceof Error
+                ? lastConnectErr.message
+                : 'Failed to switch Live voice upstream',
+              this.activeCreds?.apiKey,
+            );
+            if (activeSessionId) {
+              this.emit({
+                type: 'audio.error',
+                sessionId: activeSessionId,
+                error: safeErr,
+                timestamp: Date.now(),
+              });
+            }
+            this.transitionToClosed(safeErr, 'abnormal', 1011);
           }
           break;
         }
@@ -3435,6 +3603,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         } | null;
         if (queued && queued.voiceName !== target.voiceName) {
           target = queued;
+          this.lifecycleState = 'reconnecting';
           continue;
         }
 
@@ -3476,50 +3645,265 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return lastOk;
     } finally {
       this.pendingVoiceSwitch = null;
-      this.reconnecting = false;
+      if (this.lifecycleState === 'reconnecting') {
+        this.transitionToClosed('voice_switch_aborted', 'abnormal', 1011);
+      }
     }
   }
 
-  private async handleRequiresReconnection(): Promise<void> {
+  private cancelPendingReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const cancel = this.cancelReconnectWait;
+    this.cancelReconnectWait = null;
+    cancel?.();
+  }
+
+  private computeReconnectDelayMs(attempt: number, remainingBudgetMs: number): number {
+    const baseDelay = Math.max(0, this.options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS);
+    const maxDelay = Math.max(baseDelay, this.options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS);
+    const jitterRatio = Math.max(
+      0,
+      Math.min(1, this.options.reconnectJitterRatio ?? DEFAULT_RECONNECT_JITTER_RATIO),
+    );
+    const expDelay = Math.min(maxDelay, baseDelay * 2 ** Math.max(0, attempt - 1));
+    const jitterOffset = expDelay * jitterRatio * (Math.random() * 2 - 1);
+    const jittered = Math.max(0, Math.min(maxDelay, Math.round(expDelay + jitterOffset)));
+    return Math.max(0, Math.min(jittered, Math.max(0, remainingBudgetMs)));
+  }
+
+  private waitForReconnectDelay(delayMs: number): Promise<boolean> {
+    if (delayMs <= 0) {
+      return Promise.resolve(!this.isTearingDown());
+    }
+    return new Promise<boolean>((resolveWait) => {
+      let settled = false;
+      const finish = (proceed: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        if (this.cancelReconnectWait === cancelFn) {
+          this.cancelReconnectWait = null;
+        }
+        resolveWait(proceed);
+      };
+      const cancelFn = () => finish(false);
+      this.cancelReconnectWait = cancelFn;
+      this.reconnectTimer = setTimeout(() => {
+        finish(!this.isTearingDown());
+      }, delayMs);
+      this.reconnectTimer.unref?.();
+    });
+  }
+
+  private transitionToClosed(
+    reason: string,
+    closeKind: ManagedDuplexAudioCloseKind,
+    code?: number,
+  ): void {
+    const prevSessionId = this.attachedOptions?.sessionId ?? '';
+    this.cancelPendingReconnectTimer();
+    const abortHandshake = this.activeHandshakeAbort;
+    this.activeHandshakeAbort = null;
+    abortHandshake?.();
+    this.activeWebRtcAbortController?.abort();
+    this.activeWebRtcAbortController = null;
+    this.cleanupSocketOnly();
+    this.clearPreConnectAudioQueue();
+    this.clearPendingWebRtcAnnounce();
+    this.externalEventSender = null;
+    this.lifecycleState = 'closed';
+
+    if (!this.closedEventEmitted && prevSessionId) {
+      this.closedEventEmitted = true;
+      this.emit({
+        type: 'audio.closed',
+        sessionId: prevSessionId,
+        reason: scrubSecretText(reason, this.activeCreds?.apiKey),
+        closeKind,
+        ...(code !== undefined ? { code } : {}),
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  private async handleRequiresReconnection(
+    triggerReason = 'interaction.requires_reconnection',
+  ): Promise<void> {
+    await this.runBoundedReconnect(triggerReason, { immediateFirstAttempt: true });
+  }
+
+  private async runBoundedReconnect(
+    triggerReason: string,
+    options?: { immediateFirstAttempt?: boolean },
+  ): Promise<void> {
     if (
-      this.detaching ||
-      this.reconnecting ||
+      this.isTearingDown() ||
+      this.lifecycleState === 'reconnecting' ||
       !this.attachedOptions ||
       !this.snapshotGetter ||
-      !this.activeCreds ||
-      this.reconnectAttempts >= 3
+      !this.activeCreds
     ) {
       return;
     }
-    this.reconnecting = true;
-    this.reconnectAttempts += 1;
-    try {
-      const latestSnap = await Promise.resolve(this.snapshotGetter()).catch(() => null);
-      const latestExtras = await Promise.resolve(
-        this.options.workerBridge?.getStageExtras?.(this.attachedOptions.sessionId),
-      ).catch(() => null);
-      await this.connectCandidate(
-        this.activeMode,
-        this.activeModel,
-        this.activeCreds,
-        latestSnap,
-        latestExtras ?? null,
-      );
-      this.reconnectAttempts = 0;
-    } catch (err) {
-      const sessionId = this.attachedOptions?.sessionId ?? '';
+
+    const sessionId = this.attachedOptions.sessionId;
+    const creds = this.activeCreds;
+    const safeTriggerReason = scrubSecretText(triggerReason, creds.apiKey);
+    const maxAttempts = Math.max(
+      0,
+      Math.floor(this.options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS),
+    );
+    const maxElapsedMs = Math.max(
+      100,
+      this.options.maxReconnectElapsedMs ?? DEFAULT_MAX_RECONNECT_ELAPSED_MS,
+    );
+
+    this.lifecycleState = 'reconnecting';
+    this.cleanupSocketOnly();
+
+    if (maxAttempts === 0) {
       this.emit({
         type: 'audio.error',
         sessionId,
-        error: scrubSecretText(
-          err instanceof Error ? err.message : String(err),
-          this.activeCreds?.apiKey,
-        ),
+        error: safeTriggerReason,
         timestamp: Date.now(),
       });
-    } finally {
-      this.reconnecting = false;
+      this.transitionToClosed(safeTriggerReason, 'abnormal', 1011);
+      return;
     }
+
+    const startedAt = Date.now();
+    let lastErrorMessage = safeTriggerReason;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (this.isTearingDown()) {
+        return;
+      }
+      const elapsedMs = Date.now() - startedAt;
+      const remainingBudgetMs = maxElapsedMs - elapsedMs;
+      if (attempt > 1 && remainingBudgetMs <= 0) {
+        lastErrorMessage = `Reconnect time budget exhausted after ${elapsedMs}ms (${lastErrorMessage})`;
+        break;
+      }
+
+      const delayMs =
+        attempt === 1 && options?.immediateFirstAttempt
+          ? 0
+          : this.computeReconnectDelayMs(attempt, remainingBudgetMs);
+
+      this.reconnectAttempts = attempt;
+      this.emit({
+        type: 'audio.reconnecting',
+        sessionId,
+        attempt,
+        maxAttempts,
+        delayMs,
+        reason: safeTriggerReason,
+        timestamp: Date.now(),
+      });
+
+      const shouldProceed = await this.waitForReconnectDelay(delayMs);
+      if (!shouldProceed || this.isTearingDown() || !this.attachedOptions || !this.snapshotGetter || !this.activeCreds) {
+        return;
+      }
+
+      const [latestSnap, latestExtras] = await Promise.all([
+        Promise.resolve()
+          .then(() => this.snapshotGetter?.() ?? null)
+          .catch(() => null),
+        Promise.resolve()
+          .then(() => this.options.workerBridge?.getStageExtras?.(sessionId) ?? null)
+          .catch(() => null),
+      ]);
+
+      if (this.isTearingDown() || !this.activeCreds) {
+        return;
+      }
+
+      // Try current active candidate first, then fallback candidates from buildConnectionCandidates
+      const { candidates: configuredCandidates, cacheKey, preferredMode } =
+        this.buildConnectionCandidates(this.activeCreds);
+      const attemptCandidates: Array<{ mode: GeminiLiveWireProtocolMode; model: string }> = [
+        { mode: this.activeMode, model: this.activeModel },
+      ];
+      for (const candidate of configuredCandidates) {
+        if (
+          !attemptCandidates.some(
+            (c) => c.mode === candidate.mode && c.model === candidate.model,
+          )
+        ) {
+          attemptCandidates.push(candidate);
+        }
+      }
+
+      let nonRetryable = false;
+      for (const candidate of attemptCandidates) {
+        if (this.isTearingDown()) {
+          return;
+        }
+        try {
+          await this.connectCandidate(
+            candidate.mode,
+            candidate.model,
+            this.activeCreds,
+            latestSnap,
+            latestExtras,
+          );
+          if (this.isTearingDown()) {
+            this.cleanupSocketOnly();
+            return;
+          }
+          if (preferredMode === 'auto') {
+            verifiedCandidateCache.set(cacheKey, {
+              mode: candidate.mode,
+              model: candidate.model,
+              verifiedAt: Date.now(),
+            });
+          }
+          this.reconnectAttempts = 0;
+          this.emit({
+            type: 'audio.ready',
+            sessionId,
+            transportId: this.id,
+            sampleRateHz: this.currentOutputSampleRateHz,
+            timestamp: Date.now(),
+          });
+          return;
+        } catch (err) {
+          const safeErr = scrubSecretText(
+            err instanceof Error ? err.message : String(err),
+            this.activeCreds?.apiKey,
+          );
+          lastErrorMessage = safeErr;
+          if (isNonRetryableErrorMessage(safeErr)) {
+            nonRetryable = true;
+            break;
+          }
+        }
+      }
+
+      if (nonRetryable) {
+        break;
+      }
+    }
+
+    if (this.isTearingDown()) {
+      return;
+    }
+
+    this.emit({
+      type: 'audio.error',
+      sessionId,
+      error: lastErrorMessage,
+      timestamp: Date.now(),
+    });
+    this.transitionToClosed(lastErrorMessage, 'abnormal', 1011);
   }
 
   private cleanupSocketOnly(): void {
@@ -3534,7 +3918,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
     const prev = this.ws;
     this.ws = null;
-    this.isConnected = false;
     if (prev) {
       try {
         prev.close(1000, 'Detached');
@@ -3545,9 +3928,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   async detach(): Promise<void> {
-    this.detaching = true;
+    const prevState = this.lifecycleState;
     const prevSessionId = this.attachedOptions?.sessionId;
-    const wasConnected = this.isConnected;
+    this.lifecycleState = 'detaching';
+    this.cancelPendingReconnectTimer();
+    const abortHandshake = this.activeHandshakeAbort;
+    this.activeHandshakeAbort = null;
+    abortHandshake?.();
+    this.activeWebRtcAbortController?.abort();
+    this.activeWebRtcAbortController = null;
+    this.pendingVoiceSwitch = null;
+    this.clearPendingWebRtcAnnounce();
     if (this.externalEventSender) {
       try {
         this.externalEventSender({ event_type: 'interaction.complete' });
@@ -3571,11 +3962,19 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.activeVisualOutput = null;
     this.attachedOptions = null;
     this.snapshotGetter = null;
-    if (wasConnected && prevSessionId) {
+    this.lifecycleState = 'closed';
+    if (
+      (prevState === 'connected' || prevState === 'reconnecting') &&
+      prevSessionId &&
+      !this.closedEventEmitted
+    ) {
+      this.closedEventEmitted = true;
       this.emit({
         type: 'audio.closed',
         sessionId: prevSessionId,
         reason: 'client_detached',
+        closeKind: 'clean',
+        code: 1000,
         timestamp: Date.now(),
       });
     }
