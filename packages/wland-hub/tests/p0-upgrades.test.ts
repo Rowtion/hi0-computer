@@ -17,6 +17,7 @@ import {
   normalizeNetworkEgressPolicy,
   resolveFirewallScriptPath,
   sanitizeAllowedDomain,
+  type NetworkEgressApplyOptions,
   type NetworkEgressApplyStatus,
   type NetworkEgressPolicy,
 } from '../src/network-egress.js';
@@ -456,6 +457,138 @@ test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin
     assert.deepEqual(call.args.slice(0, 3), ['/bin/sh', '-s', '--']);
     assert.ok(call.args.every((arg) => arg.length < 4096), 'argv must never carry the full firewall script');
     assert.equal(call.stdin, loadFirewallScript());
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-3f: waitForGuestReadyUnlocked uses progressive 50ms->250ms backoff and passes refreshIfChanged + skipRunningCheck', async () => {
+  const baseDir = makeTmpDir('hi0-ready-backoff-');
+  const recordedSleeps: number[] = [];
+  const recordedApplyCalls: Array<{
+    policy: NetworkEgressPolicy;
+    options?: NetworkEgressApplyOptions;
+  }> = [];
+  let healthAttempts = 0;
+
+  class BackoffInspectVmDriver extends AppleContainerVmDriver {
+    override async ensureSystemStarted(): Promise<void> {}
+    protected override async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
+      return { recreated: false };
+    }
+
+    protected override async sleep(ms: number): Promise<void> {
+      recordedSleeps.push(ms);
+    }
+
+    protected override async fetchGuestHealth() {
+      healthAttempts += 1;
+      if (healthAttempts <= 5) {
+        return null;
+      }
+      return {
+        waylandReady: true,
+        firewallActive: true,
+        blockedCidrs: ['10.0.0.0/8'],
+        apps: [],
+      };
+    }
+
+    override async applyNetworkEgressPolicy(
+      policy: NetworkEgressPolicy,
+      applyOptions?: NetworkEgressApplyOptions,
+    ): Promise<NetworkEgressApplyStatus> {
+      recordedApplyCalls.push({ policy, options: applyOptions });
+      return {
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        blockedCidrs: ['10.0.0.0/8'],
+        applyMethod: 'unchanged',
+        unchanged: true,
+        appliedAt: Date.now(),
+      };
+    }
+  }
+
+  try {
+    const driver = new BackoffInspectVmDriver({
+      baseDataDir: baseDir,
+      workspaceDir: join(baseDir, 'space'),
+      localMode: false,
+    });
+    const status = await driver.ensureRunning();
+    assert.equal(status.waylandReady, true);
+    assert.equal(status.firewallActive, true);
+    assert.deepEqual(recordedSleeps, [50, 100, 200, 250, 250]);
+    assert.equal(recordedApplyCalls.length, 1);
+    assert.deepEqual(recordedApplyCalls[0]?.options, {
+      refreshIfChanged: true,
+      skipRunningCheck: true,
+    });
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-3g: applyNetworkEgressPolicy bypasses isVmRunning() only when skipRunningCheck is true', async () => {
+  const baseDir = makeTmpDir('hi0-skip-running-check-');
+  let runningCheckCount = 0;
+  const observedPayloads: Array<Record<string, unknown>> = [];
+
+  class RunningCheckVmDriver extends AppleContainerVmDriver {
+    override async isVmRunning(): Promise<boolean> {
+      runningCheckCount += 1;
+      return false;
+    }
+
+    override async execGuestRootCommand(
+      guestArgs: readonly string[],
+    ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
+      const payload = JSON.parse(guestArgs[3] ?? '{}') as Record<string, unknown>;
+      observedPayloads.push(payload);
+      return {
+        ok: true,
+        exitCode: 0,
+        stdout: `${JSON.stringify({
+          ok: true,
+          firewallActive: true,
+          mode: payload.mode ?? 'all',
+          allowedDomains: [],
+          applyMethod: 'unchanged',
+          unchanged: true,
+        })}\n`,
+        stderr: '',
+      };
+    }
+  }
+
+  try {
+    const driver = new RunningCheckVmDriver({
+      baseDataDir: baseDir,
+      workspaceDir: join(baseDir, 'space'),
+      localMode: false,
+    });
+
+    const skippedBecauseStopped = await driver.applyNetworkEgressPolicy({
+      mode: 'all',
+      allowedDomains: [],
+    });
+    assert.equal(runningCheckCount, 1);
+    assert.equal(skippedBecauseStopped.firewallActive, false);
+    assert.equal(observedPayloads.length, 0);
+
+    const fastPath = await driver.applyNetworkEgressPolicy(
+      { mode: 'all', allowedDomains: [] },
+      { refreshIfChanged: true, skipRunningCheck: true },
+    );
+    assert.equal(runningCheckCount, 1, 'skipRunningCheck: true must bypass isVmRunning()');
+    assert.equal(fastPath.ok, true);
+    assert.equal(fastPath.firewallActive, true);
+    assert.equal(fastPath.applyMethod, 'unchanged');
+    assert.equal(observedPayloads.length, 1);
+    assert.equal(observedPayloads[0]?.refreshIfChanged, true);
   } finally {
     rmSync(baseDir, { recursive: true, force: true });
   }
