@@ -1,4 +1,43 @@
-export type OnboardingGateState = 'checking' | 'open' | 'done';
+export type OnboardingGateState = 'checking' | 'waiting_for_hub' | 'open' | 'done';
+
+export const FAST_STARTUP_PROBE_ATTEMPTS = 12;
+
+export function isOnboardingGateBlocking(state: OnboardingGateState): boolean {
+  return state === 'checking' || state === 'waiting_for_hub';
+}
+
+/**
+ * Compute retry delay for startup Hub probes.
+ * Uses fast 250ms polling during the initial startup window (~3s), then bounded
+ * exponential backoff (500ms -> 1000ms -> 2000ms -> 4000ms -> 5000ms cap).
+ */
+export function getStartupProbeDelayMs(attempt: number): number {
+  if (attempt < FAST_STARTUP_PROBE_ATTEMPTS) {
+    return 250;
+  }
+  const slowStep = Math.min(Math.max(attempt - FAST_STARTUP_PROBE_ATTEMPTS, 0), 4);
+  return Math.min(5000, 500 * 2 ** slowStep);
+}
+
+/**
+ * Determine the gate state once initial fast startup probes time out without a
+ * conclusive skip/open decision. Network failures or non-OK Hub responses must
+ * never transition to 'done'; they enter 'waiting_for_hub' and keep retrying.
+ */
+export function resolveStartupProbeTimeout(
+  probe: OnboardingServerProbe | null,
+): OnboardingGateState {
+  if (!probe?.space?.ok) {
+    return 'waiting_for_hub';
+  }
+  if (!probe.space.initialized) {
+    return 'open';
+  }
+  if (probe.status?.ok) {
+    return 'done';
+  }
+  return 'waiting_for_hub';
+}
 
 export interface OnboardingServerProbe {
   space: { ok?: boolean; initialized?: boolean } | null;

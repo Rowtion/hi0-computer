@@ -94,8 +94,12 @@ import {
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
+  FAST_STARTUP_PROBE_ATTEMPTS,
+  getStartupProbeDelayMs,
+  isOnboardingGateBlocking,
   resolveInitialOnboardingGate,
   resolveOnboardingFromServer,
+  resolveStartupProbeTimeout,
   type OnboardingGateState,
 } from './onboarding/onboarding-gate';
 import {
@@ -330,6 +334,14 @@ export function App() {
       return false;
     }
   }, []);
+  const onboardingDisabledByQuery = useMemo(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('onboarding') === '0';
+    } catch {
+      return false;
+    }
+  }, []);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(null);
   const updateCheckedOnBootRef = useRef(false);
   const hasUpdateAvailable = Boolean(
@@ -346,11 +358,20 @@ export function App() {
       return 'done';
     }
   });
+  const onboardingGateRef = useRef<OnboardingGateState>(onboardingGate);
+  onboardingGateRef.current = onboardingGate;
+  const [startupProbeSeq, setStartupProbeSeq] = useState(0);
+  const [retryingStartup, setRetryingStartup] = useState(false);
   const setOsOnboardingOpen = useCallback((open: boolean) => {
     setOnboardingGate(open ? 'open' : 'done');
   }, []);
+  const handleRetryStartupProbe = useCallback(() => {
+    if (retryingStartup) return;
+    setRetryingStartup(true);
+    setStartupProbeSeq((prev) => prev + 1);
+  }, [retryingStartup]);
   const osOnboardingOpen = onboardingGate === 'open';
-  const onboardingChecking = onboardingGate === 'checking';
+  const onboardingChecking = isOnboardingGateBlocking(onboardingGate);
   const [onboardingStepReq, setOnboardingStepReq] = useState<{
     step: OnboardingSetupStep;
     seq: number;
@@ -371,79 +392,6 @@ export function App() {
     },
     [setOsOnboardingOpen],
   );
-
-  // Resolve port-independent onboarding completion against Hub `/api/space` + `/api/status`
-  // before ever rendering first-run onboarding, so upgrades across Hub ports (e.g. 17700 -> 1108)
-  // or fresh browser visits never flash or trap already-configured users in onboarding.
-  useEffect(() => {
-    if (embedMode || onboardingGate !== 'checking') return;
-    let cancelled = false;
-    let retryTimer: number | null = null;
-    let attempts = 0;
-
-    const probe = async () => {
-      attempts += 1;
-      try {
-        const [space, status] = await Promise.all([
-          hubFetch('/api/space').then((r) =>
-            r.ok ? (r.json() as Promise<{ ok?: boolean; initialized?: boolean }>) : null,
-          ),
-          hubFetch('/api/status').then((r) =>
-            r.ok
-              ? (r.json() as Promise<{
-                  ok?: boolean;
-                  vm?: { waylandReady?: boolean; vmRunning?: boolean };
-                  bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
-                }>)
-              : null,
-          ),
-        ]);
-        if (cancelled) return;
-        const decision = resolveOnboardingFromServer({ space, status });
-        if (decision === 'skip') {
-          try {
-            localStorage.setItem('hi0.onboarding.v1.done', 'true');
-          } catch {
-            // Ignore storage errors
-          }
-          setOnboardingGate('done');
-          return;
-        }
-        if (decision === 'open') {
-          setOnboardingGate('open');
-          return;
-        }
-        if (attempts < 12) {
-          retryTimer = window.setTimeout(() => void probe(), 180);
-        } else {
-          // If Hub already has an initialized space and bootstrap is still checking/idle, don't trap in onboarding
-          if (space?.ok && space.initialized) {
-            try {
-              localStorage.setItem('hi0.onboarding.v1.done', 'true');
-            } catch {
-              // Ignore storage errors
-            }
-            setOnboardingGate('done');
-          } else {
-            setOnboardingGate('open');
-          }
-        }
-      } catch {
-        if (cancelled) return;
-        if (attempts < 12) {
-          retryTimer = window.setTimeout(() => void probe(), 250);
-        } else {
-          setOnboardingGate('done');
-        }
-      }
-    };
-
-    void probe();
-    return () => {
-      cancelled = true;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-    };
-  }, [embedMode, onboardingGate]);
 
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
@@ -469,7 +417,7 @@ export function App() {
 
   // Silently check for app updates on boot and surface a macOS-style red badge on Settings (never auto-popup).
   useEffect(() => {
-    if (embedMode || osOnboardingOpen || updateCheckedOnBootRef.current) {
+    if (embedMode || osOnboardingOpen || onboardingChecking || updateCheckedOnBootRef.current) {
       return;
     }
     updateCheckedOnBootRef.current = true;
@@ -489,7 +437,7 @@ export function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [embedMode, osOnboardingOpen]);
+  }, [embedMode, osOnboardingOpen, onboardingChecking]);
 
   useEffect(() => {
     if (mcpEmbedMode) return;
@@ -887,44 +835,171 @@ export function App() {
     };
   }, []);
 
+  // Coordinated startup probe for `/api/space` + `/api/status`:
+  // - When the onboarding gate is blocking ('checking' | 'waiting_for_hub'), keeps the desktop hidden
+  //   until Hub confirms workspace & runtime state, transitioning to 'waiting_for_hub' after the fast
+  //   startup window and continuing retries with bounded backoff on both network errors and non-OK HTTP.
+  // - When the gate is already 'done' or 'open' (returning user, embed=1, or query override), probes
+  //   `/api/space` in the background with bounded backoff to hydrate workspace dir and detect external
+  //   workspace resets without blocking normal launches.
   useEffect(() => {
     let cancelled = false;
     let retryTimer: number | null = null;
+    let attempts = 0;
 
-    const checkSpace = async () => {
-      try {
-        const res = await hubFetch('/api/space');
-        if (cancelled) return;
-        if (!res.ok) return;
-        const data = (await res.json()) as SpaceStatusResponse;
-        if (cancelled || !data.ok) return;
-        if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
-        if (!data.initialized) {
-          setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
-          if (!embedMode) {
-            setOsOnboardingOpen(true);
+    const clearHubOfflineOnRecovery = () => {
+      if (hubOfflineRef.current) {
+        hubOfflineRef.current = false;
+        setHubOffline(false);
+        void refreshStatus();
+        void refreshWallpaper();
+      }
+    };
+
+    const applySpaceDetails = (space: SpaceStatusResponse) => {
+      if (space.spaceDir) setHubWorkspaceDir(space.spaceDir);
+      if (!space.initialized) {
+        setOnboardingDefaultDir(space.defaultSpaceDir || space.spaceDir);
+      } else {
+        setOnboardingDefaultDir(null);
+      }
+    };
+
+    const probeStartup = async () => {
+      attempts += 1;
+      const isGating = !embedMode && isOnboardingGateBlocking(onboardingGateRef.current);
+
+      if (isGating) {
+        try {
+          const [space, status] = await Promise.all([
+            hubFetch('/api/space', { cache: 'no-store' }).then((r) =>
+              r.ok ? (r.json() as Promise<SpaceStatusResponse>) : null,
+            ),
+            hubFetch('/api/status', { cache: 'no-store' }).then((r) =>
+              r.ok
+                ? (r.json() as Promise<{
+                    ok?: boolean;
+                    vm?: { waylandReady?: boolean; vmRunning?: boolean };
+                    bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
+                  }>)
+                : null,
+            ),
+          ]);
+          if (cancelled) return;
+          if (!isOnboardingGateBlocking(onboardingGateRef.current)) {
+            setRetryingStartup(false);
+            return;
+          }
+          if (space?.ok) {
+            applySpaceDetails(space);
+          }
+
+          const decision = resolveOnboardingFromServer({ space, status });
+          if (decision === 'skip') {
             try {
-              localStorage.removeItem('hi0.onboarding.v1.done');
+              localStorage.setItem('hi0.onboarding.v1.done', 'true');
             } catch {
               // Ignore storage errors
             }
+            setOnboardingDefaultDir(null);
+            clearHubOfflineOnRecovery();
+            setRetryingStartup(false);
+            setOnboardingGate('done');
+            return;
           }
-        } else {
-          setOnboardingDefaultDir(null);
+          if (decision === 'open') {
+            clearHubOfflineOnRecovery();
+            setRetryingStartup(false);
+            setOnboardingGate('open');
+            return;
+          }
+
+          setRetryingStartup(false);
+          if (attempts >= FAST_STARTUP_PROBE_ATTEMPTS) {
+            const timeoutState = resolveStartupProbeTimeout({ space, status });
+            if (timeoutState === 'done') {
+              try {
+                localStorage.setItem('hi0.onboarding.v1.done', 'true');
+              } catch {
+                // Ignore storage errors
+              }
+              clearHubOfflineOnRecovery();
+              setOnboardingGate('done');
+              return;
+            }
+            if (timeoutState === 'open') {
+              clearHubOfflineOnRecovery();
+              setOnboardingGate('open');
+              return;
+            }
+            setOnboardingGate('waiting_for_hub');
+          }
+          const delayMs =
+            onboardingGateRef.current === 'waiting_for_hub'
+              ? getStartupProbeDelayMs(Math.max(attempts, FAST_STARTUP_PROBE_ATTEMPTS))
+              : getStartupProbeDelayMs(attempts);
+          retryTimer = window.setTimeout(() => void probeStartup(), delayMs);
+        } catch {
+          if (cancelled) return;
+          setRetryingStartup(false);
+          if (!isOnboardingGateBlocking(onboardingGateRef.current)) return;
+          if (attempts >= FAST_STARTUP_PROBE_ATTEMPTS) {
+            setOnboardingGate(resolveStartupProbeTimeout(null));
+          }
+          const delayMs =
+            onboardingGateRef.current === 'waiting_for_hub'
+              ? getStartupProbeDelayMs(Math.max(attempts, FAST_STARTUP_PROBE_ATTEMPTS))
+              : getStartupProbeDelayMs(attempts);
+          retryTimer = window.setTimeout(() => void probeStartup(), delayMs);
+        }
+        return;
+      }
+
+      // Background workspace check for returning users, embed=1, or explicit query overrides
+      try {
+        const res = await hubFetch('/api/space', { cache: 'no-store' });
+        if (cancelled) return;
+        if (!res.ok) {
+          retryTimer = window.setTimeout(
+            () => void probeStartup(),
+            getStartupProbeDelayMs(FAST_STARTUP_PROBE_ATTEMPTS + attempts - 1),
+          );
+          return;
+        }
+        const data = (await res.json()) as SpaceStatusResponse;
+        if (cancelled) return;
+        if (!data.ok) {
+          retryTimer = window.setTimeout(
+            () => void probeStartup(),
+            getStartupProbeDelayMs(FAST_STARTUP_PROBE_ATTEMPTS + attempts - 1),
+          );
+          return;
+        }
+        applySpaceDetails(data);
+        if (!data.initialized && !embedMode && !onboardingDisabledByQuery) {
+          setOsOnboardingOpen(true);
+          try {
+            localStorage.removeItem('hi0.onboarding.v1.done');
+          } catch {
+            // Ignore storage errors
+          }
         }
       } catch {
         if (!cancelled) {
-          retryTimer = window.setTimeout(() => void checkSpace(), 1500);
+          retryTimer = window.setTimeout(
+            () => void probeStartup(),
+            getStartupProbeDelayMs(FAST_STARTUP_PROBE_ATTEMPTS + attempts - 1),
+          );
         }
       }
     };
 
-    void checkSpace();
+    void probeStartup();
     return () => {
       cancelled = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [embedMode]);
+  }, [embedMode, onboardingDisabledByQuery, startupProbeSeq, refreshStatus, refreshWallpaper, setOsOnboardingOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1522,7 +1597,7 @@ export function App() {
       if (
         controlState === 'AGENT_CONTROL' ||
         controlState === 'AWAITING_HUMAN' ||
-        (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen))
+        (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen || onboardingChecking))
       ) {
         return;
       }
@@ -1536,7 +1611,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [controlState, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingDefaultDir]);
+  }, [controlState, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingChecking, onboardingDefaultDir]);
 
   useEffect(() => {
     if (controlState !== 'AGENT_CONTROL') return;
@@ -2945,6 +3020,44 @@ export function App() {
       setRetryingOffline(false);
     }
   }, [retryingOffline, refreshStatus, refreshWallpaper]);
+
+  if (!embedMode && onboardingGate === 'checking') {
+    return (
+      <>
+        <ShellWindowChrome windowsShell={windowsShell} showDragStrip />
+        <div className="hi0-hub-offline" role="status" aria-live="polite" data-onboarding-gate="checking">
+          <div className="hi0-hub-offline__card">
+            <RefreshCw size={18} className="hi0-spin" aria-hidden="true" />
+            <span className="hi0-hub-offline__label">{t('hub.starting.title')}</span>
+            <p className="hi0-hub-offline__hint">{t('hub.starting.hint')}</p>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  if (!embedMode && onboardingGate === 'waiting_for_hub') {
+    return (
+      <>
+        <ShellWindowChrome windowsShell={windowsShell} showDragStrip />
+        <div className="hi0-hub-offline" role="status" aria-live="polite" data-onboarding-gate="waiting_for_hub">
+          <div className="hi0-hub-offline__card">
+            <span className="hi0-hub-offline__label">{t('hub.waiting.title')}</span>
+            <p className="hi0-hub-offline__hint">{t('hub.waiting.hint')}</p>
+            <button
+              type="button"
+              className="hi0-hub-offline__retry"
+              disabled={retryingStartup}
+              onClick={handleRetryStartupProbe}
+            >
+              <RefreshCw size={13.5} className={retryingStartup ? 'hi0-spin' : undefined} aria-hidden="true" />
+              <span>{t('stage.status.retry')}</span>
+            </button>
+          </div>
+        </div>
+      </>
+    );
+  }
 
   if (hubOffline) {
     return (
