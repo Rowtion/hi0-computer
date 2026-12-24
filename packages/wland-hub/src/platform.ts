@@ -4,6 +4,7 @@ import { realpath as realpathAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
+import { spawnDetachedSafely } from './emitter-lifecycle.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -297,11 +298,19 @@ export function killProcessTree(
   const pid = child.pid;
   if (platform === 'win32' && typeof pid === 'number' && pid > 0) {
     try {
-      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      killer.unref();
+      spawnDetachedSafely(
+        'taskkill',
+        ['/PID', String(pid), '/T', '/F'],
+        {
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+        {
+          subsystem: 'platform',
+          operation: 'kill-process-tree-taskkill',
+          detail: `pid=${pid}`,
+        },
+      );
     } catch {
       // Fallback below
     }

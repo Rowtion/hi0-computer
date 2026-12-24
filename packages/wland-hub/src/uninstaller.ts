@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   existsSync,
@@ -12,6 +11,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import { EXPECTED_BUNDLE_IDENTIFIER } from './app-updater.js';
+import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import { HostMcpRegistry, type HostMcpClientId } from './host-mcp.js';
 import {
   buildHostToolEnv,
@@ -608,7 +608,7 @@ function defaultSpawnDetachedMacCleanup(args: {
     '',
   ].join('\n');
   writeFileSync(scriptPath, script, { flag: 'wx', mode: 0o700 });
-  const child = spawn(
+  spawnDetachedSafely(
     '/bin/sh',
     [
       scriptPath,
@@ -621,8 +621,11 @@ function defaultSpawnDetachedMacCleanup(args: {
       detached: true,
       stdio: 'ignore',
     },
+    {
+      subsystem: 'uninstaller',
+      operation: 'spawn-mac-uninstall-script',
+    },
   );
-  child.unref();
 }
 
 export async function inspectUninstallPlan(
