@@ -38,6 +38,14 @@ import {
   GUEST_USER_NAME,
   resolveLocalSetprivBin,
 } from './vm-exec-security.js';
+import {
+  ShellExecDispatcher,
+  ShellWorkerStartupError,
+  type ShellExecDispatcherStats,
+} from './shell-exec-dispatcher.js';
+
+const DEFAULT_STATUS_CACHE_TTL_MS = 3_000;
+const DEFAULT_SHELL_WORKER_IDLE_TIMEOUT_MS = 5 * 60_000;
 
 const LIBREOFFICE_DEFAULTS_XCD = [
   '<?xml version="1.0" encoding="UTF-8"?>',
@@ -476,6 +484,10 @@ export interface VmDriverOptions {
    * `wlandr` (:48080) and `guest_launcher.py` (:48081), skipping container CLI.
    */
   localMode?: boolean;
+  /** Optional positive `/health` cache TTL in ms (default: 3000ms). Set 0 to disable. */
+  statusCacheTtlMs?: number;
+  /** Optional idle timeout in ms before reaping the persistent `guiuser` shell worker (default: 5 minutes). */
+  shellWorkerIdleTimeoutMs?: number;
 }
 
 export const DEFAULT_APPS: GuestAppInfo[] = [
@@ -639,6 +651,11 @@ export abstract class BaseHttpGuestVmDriver {
   protected appliedMemory: string;
   protected launcherToken: string;
   protected hasPersistedLauncherToken = false;
+  private readonly statusCacheTtlMs: number;
+  private readonly shellWorkerIdleTimeoutMs: number;
+  private cachedPositiveStatus: { status: VmStatus; expiresAt: number } | null = null;
+  private statusCacheEpoch = 0;
+  private shellDispatcher: ShellExecDispatcher | null = null;
   private pendingStatus: Promise<VmStatus> | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
 
@@ -668,6 +685,18 @@ export abstract class BaseHttpGuestVmDriver {
     this.appsDir = join(this.baseDataDir, 'apps');
     this.userStateDir = join(this.baseDataDir, 'user-state');
     this.localMode = Boolean(options.localMode);
+    this.statusCacheTtlMs =
+      typeof options.statusCacheTtlMs === 'number' &&
+      Number.isFinite(options.statusCacheTtlMs) &&
+      options.statusCacheTtlMs >= 0
+        ? options.statusCacheTtlMs
+        : DEFAULT_STATUS_CACHE_TTL_MS;
+    this.shellWorkerIdleTimeoutMs =
+      typeof options.shellWorkerIdleTimeoutMs === 'number' &&
+      Number.isFinite(options.shellWorkerIdleTimeoutMs) &&
+      options.shellWorkerIdleTimeoutMs >= 0
+        ? options.shellWorkerIdleTimeoutMs
+        : DEFAULT_SHELL_WORKER_IDLE_TIMEOUT_MS;
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
     if (options.launcherToken !== undefined) {
@@ -1015,6 +1044,61 @@ export abstract class BaseHttpGuestVmDriver {
     return { available };
   }
 
+  invalidateStatusCache(): void {
+    this.statusCacheEpoch += 1;
+    this.cachedPositiveStatus = null;
+  }
+
+  resetShellDispatcher(): void {
+    this.shellDispatcher?.reset();
+  }
+
+  getShellDispatcherStats(): ShellExecDispatcherStats | null {
+    return this.shellDispatcher ? this.shellDispatcher.stats() : null;
+  }
+
+  close(): void {
+    this.invalidateStatusCache();
+    if (this.shellDispatcher) {
+      this.shellDispatcher.close();
+      this.shellDispatcher = null;
+    }
+  }
+
+  protected onGuestLifecycleInvalidated(): void {
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+  }
+
+  private cachePositiveStatus(status: VmStatus, epoch: number): void {
+    if (this.statusCacheTtlMs <= 0 || this.statusCacheEpoch !== epoch) return;
+    if (!status.vmRunning || !status.waylandReady) return;
+    this.cachedPositiveStatus = {
+      status: { ...status },
+      expiresAt: Date.now() + this.statusCacheTtlMs,
+    };
+  }
+
+  private getOrCreateShellDispatcher(): ShellExecDispatcher {
+    if (!this.shellDispatcher) {
+      this.shellDispatcher = new ShellExecDispatcher(
+        (workerPyCode, cwd) =>
+          this.buildGuestPythonSpawnSpec(['-u', '-c', workerPyCode], {
+            cwd,
+            user: 'guiuser',
+            interactive: true,
+          }),
+        {
+          idleTimeoutMs: this.shellWorkerIdleTimeoutMs,
+          onWorkerExit: () => {
+            this.invalidateStatusCache();
+          },
+        },
+      );
+    }
+    return this.shellDispatcher;
+  }
+
   async setLinkedFolders(
     folders: readonly LinkedHostFolder[],
   ): Promise<{ changed: boolean; recreated: boolean }> {
@@ -1026,6 +1110,7 @@ export abstract class BaseHttpGuestVmDriver {
       if (!changed) {
         return { changed: false, recreated: false };
       }
+      this.invalidateStatusCache();
       const running = await this.isVmRunning();
       if (running) {
         await this.recreateGuestUnlocked();
@@ -1045,6 +1130,7 @@ export abstract class BaseHttpGuestVmDriver {
       if (!changed) {
         return { changed: false, recreated: false };
       }
+      this.invalidateStatusCache();
       const running = await this.isVmRunning();
       if (running) {
         await this.recreateGuestUnlocked();
@@ -1115,6 +1201,7 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   protected async ensureRunningUnlocked(): Promise<VmStatus> {
+    this.invalidateStatusCache();
     if (!this.localMode) {
       this.shellPromptApplied = false;
       this.ensureHostDirs();
@@ -1130,6 +1217,7 @@ export abstract class BaseHttpGuestVmDriver {
   protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
+      const epoch = this.statusCacheEpoch;
       const health = await this.fetchGuestHealth();
       if (health?.waylandReady) {
         if (!this.localMode) {
@@ -1155,7 +1243,7 @@ export abstract class BaseHttpGuestVmDriver {
             }
           }
         }
-        return {
+        const readyStatus: VmStatus = {
           runtime: this.runtime,
           vmName: this.vmName,
           image: this.image,
@@ -1170,6 +1258,8 @@ export abstract class BaseHttpGuestVmDriver {
           linkedFolders: this.linkedFolders,
           apps: health.apps,
         };
+        this.cachePositiveStatus(readyStatus, epoch);
+        return readyStatus;
       }
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -1185,19 +1275,24 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
+    this.onGuestLifecycleInvalidated();
     await this.stopAndRemoveGuestUnlocked();
     return this.ensureRunningUnlocked();
   }
 
   async status(): Promise<VmStatus> {
+    if (this.cachedPositiveStatus && Date.now() < this.cachedPositiveStatus.expiresAt) {
+      return { ...this.cachedPositiveStatus.status };
+    }
     if (this.pendingStatus) {
       return this.pendingStatus;
     }
 
+    const epoch = this.statusCacheEpoch;
     const job = (async (): Promise<VmStatus> => {
       const health = await this.fetchGuestHealth();
       if (health !== null) {
-        return {
+        const result: VmStatus = {
           runtime: this.runtime,
           vmName: this.vmName,
           image: this.image,
@@ -1213,8 +1308,15 @@ export abstract class BaseHttpGuestVmDriver {
           apps: health.apps,
           ...(health.recentLaunchIssues?.length ? { recentLaunchIssues: health.recentLaunchIssues } : {}),
         };
+        if (result.waylandReady) {
+          this.cachePositiveStatus(result, epoch);
+        }
+        return result;
       }
 
+      if (this.statusCacheEpoch === epoch) {
+        this.cachedPositiveStatus = null;
+      }
       const running = await this.isVmRunning();
       return {
         runtime: this.runtime,
@@ -1411,6 +1513,26 @@ export abstract class BaseHttpGuestVmDriver {
       typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
         ? Math.min(64 * 1024 * 1024, Math.floor(options.maxBytes))
         : 4 * 1024 * 1024;
+
+    if (!this.localMode) {
+      try {
+        return await this.getOrCreateShellDispatcher().execute(command, {
+          cwd: resolvedCwd,
+          timeoutMs,
+          maxBytes,
+          stdin: options.stdin,
+          signal: options.signal,
+          onChunk: options.onChunk,
+        });
+      } catch (err) {
+        if (!(err instanceof ShellWorkerStartupError)) {
+          throw err;
+        }
+        // Worker failed to start; invalidate cached health and fall back to cold buildShellExecSpec.
+        this.invalidateStatusCache();
+      }
+    }
+
     const hasStdin = options.stdin !== undefined;
     const stdioMode: ['pipe' | 'ignore', 'pipe', 'pipe'] = [
       hasStdin ? 'pipe' : 'ignore',
@@ -1605,6 +1727,7 @@ export abstract class BaseHttpGuestVmDriver {
         if (settled) return;
         settled = true;
         cleanup();
+        this.invalidateStatusCache();
         const { stdout, stderr } = decodeCollected();
         resolveResult({
           exitCode: 1,
@@ -1935,6 +2058,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
+    this.onGuestLifecycleInvalidated();
     this.shellPromptApplied = false;
     this.ensureHostDirs();
     await this.ensureSystemStarted();
@@ -1952,6 +2076,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');
     }
+    this.onGuestLifecycleInvalidated();
     await this.stopAndRemoveGuestUnlocked();
     return this.ensureRunningUnlocked();
   }
@@ -2060,6 +2185,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (wasRunning && !already) {
+      this.onGuestLifecycleInvalidated();
       try {
         await this.execContainerCli([...this.stopCommandArgs, this.vmName], 15_000);
       } catch {
@@ -2085,6 +2211,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
+    this.onGuestLifecycleInvalidated();
     if (this.hasPendingQuotaChange()) {
       await this.stopAndRemoveGuestUnlocked();
       await this.ensureGuestStartedUnlocked();
@@ -2106,6 +2233,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.onGuestLifecycleInvalidated();
     this.cleanupLauncherSecretFile();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);

@@ -1450,6 +1450,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.onGuestLifecycleInvalidated();
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
       this.guestEntryProc = null;

@@ -360,6 +360,7 @@ export type VmController = McpVmController & {
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
+  close?: () => void;
 };
 
 export interface HubServerOptions {
@@ -4676,6 +4677,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await egressProxy.stop();
       abortActiveCodeModeRuns();
       codeModeDispatcher?.close();
+      options.vm?.close?.();
       controlCoordinator.dispose();
       cancelAllPendingFolderLinkRequests('Hub server closing', false);
       shellRuns.dispose();
