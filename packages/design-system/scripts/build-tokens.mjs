@@ -76,6 +76,38 @@ function renderThemeVars(t, mode) {
     `  --hi0-icon-neutral: ${t.icon.neutral};`,
     `  --hi0-icon-terminal: ${t.icon.terminal};`,
     `  --hi0-icon-fill-opacity: ${t.icon.fillOpacity};`,
+    ...(t.handoff
+      ? [
+          `  /* Warning Handoff & Approval Banner Tokens (${mode}) */`,
+          `  --hi0-handoff-bar-bg: ${t.handoff.barBg};`,
+          `  --hi0-handoff-bar-ink: ${t.handoff.barInk};`,
+          `  --hi0-handoff-bar-shadow: ${t.handoff.barShadow};`,
+          `  --hi0-handoff-icon: ${t.handoff.icon};`,
+          `  --hi0-handoff-target-bg: ${t.handoff.targetBg};`,
+          `  --hi0-handoff-target-border: ${t.handoff.targetBorder};`,
+          `  --hi0-handoff-target-ink: ${t.handoff.targetInk};`,
+          `  --hi0-handoff-orb-bg: ${t.handoff.orbBg};`,
+          `  --hi0-handoff-orb-ink: ${t.handoff.orbInk};`,
+          `  --hi0-handoff-orb-shadow: ${t.handoff.orbShadow};`,
+          `  --hi0-handoff-orb-hover-bg: ${t.handoff.orbHoverBg};`,
+          `  --hi0-handoff-orb-hover-ink: ${t.handoff.orbHoverInk};`,
+          `  --hi0-handoff-orb-hover-shadow: ${t.handoff.orbHoverShadow};`,
+          `  --hi0-handoff-orb-focus-shadow: ${t.handoff.orbFocusShadow};`,
+          `  --hi0-handoff-secondary-bg: ${t.handoff.secondaryBg};`,
+          `  --hi0-handoff-secondary-ink: ${t.handoff.secondaryInk};`,
+          `  --hi0-handoff-secondary-shadow: ${t.handoff.secondaryShadow};`,
+          `  --hi0-handoff-secondary-hover-bg: ${t.handoff.secondaryHoverBg};`,
+          `  --hi0-handoff-secondary-hover-ink: ${t.handoff.secondaryHoverInk};`,
+          `  --hi0-handoff-secondary-hover-shadow: ${t.handoff.secondaryHoverShadow};`,
+          `  --hi0-handoff-secondary-focus-shadow: ${t.handoff.secondaryFocusShadow};`,
+          `  --hi0-handoff-timer-warn-bg: ${t.handoff.timerWarnBg};`,
+          `  --hi0-handoff-timer-warn-border: ${t.handoff.timerWarnBorder};`,
+          `  --hi0-handoff-timer-warn-ink: ${t.handoff.timerWarnInk};`,
+          `  --hi0-handoff-timer-expired-bg: ${t.handoff.timerExpiredBg};`,
+          `  --hi0-handoff-timer-expired-border: ${t.handoff.timerExpiredBorder};`,
+          `  --hi0-handoff-timer-expired-ink: ${t.handoff.timerExpiredInk};`,
+        ]
+      : []),
   ].join('\n');
 }
 
@@ -120,8 +152,40 @@ function renderArcBridgeVars(t, mode) {
   ].join('\n');
 }
 
+function renderDarkObsidianScopeVars(darkTheme, obsidian) {
+  return [
+    `  color-scheme: dark;`,
+    `  /* Canonical Dark-Obsidian Scope (Abyss semantic tokens + obsidian shell elevation) */`,
+    `  --hi0-obsidian-bg: ${obsidian.shellBg};`,
+    `  --hi0-obsidian-shadow: ${obsidian.shellShadow};`,
+    `  --hi0-obsidian-ink: ${obsidian.shellInk};`,
+    `  --hi0-card: ${darkTheme.surface.card};`,
+    `  --hi0-overlay: ${obsidian.overlay};`,
+    `  --hi0-sunken: ${obsidian.sunken};`,
+    `  --hi0-control-hover: ${obsidian.controlHover};`,
+    `  --hi0-ink: ${darkTheme.ink.primary};`,
+    `  --hi0-ink-strong: ${darkTheme.ink.strong};`,
+    `  --hi0-ink-secondary: ${darkTheme.ink.secondary};`,
+    `  --hi0-ink-tertiary: ${darkTheme.ink.tertiary};`,
+    `  --hi0-border-subtle: ${obsidian.borderSubtle};`,
+    `  --hi0-border: ${obsidian.border};`,
+    `  --hi0-border-strong: ${obsidian.borderStrong};`,
+    `  --hi0-accent: ${darkTheme.accent.base};`,
+    `  --hi0-accent-hover: ${darkTheme.accent.hover};`,
+    `  --hi0-accent-text: ${darkTheme.accent.text || darkTheme.accent.base};`,
+    `  --hi0-accent-soft: ${obsidian.accentSoft};`,
+    `  --hi0-accent-on: ${darkTheme.accent.on};`,
+    `  --hi0-danger: ${darkTheme.signal.danger};`,
+    `  --hi0-danger-soft: ${darkTheme.signal.dangerSoft};`,
+    `  --hi0-warning: ${darkTheme.signal.warning};`,
+    `  --hi0-warning-soft: ${darkTheme.signal.warningSoft};`,
+    `  --hi0-success: ${darkTheme.signal.success};`,
+    `  --hi0-success-soft: ${darkTheme.signal.successSoft};`,
+  ].join('\n');
+}
+
 function buildConsoleTokensCss() {
-  const { typography, space, radius, control, layout, motion, signature, themes } = tokens;
+  const { typography, space, radius, control, layout, motion, signature, themes, scopes } = tokens;
   const localeBlocks = Object.entries(typography.locales || {})
     .map(
       ([lang, fonts]) => `:root:lang(${lang}) {
@@ -218,7 +282,7 @@ ${renderThemeVars(themes.dark, 'dark')}
 ${renderThemeVars(themes.light, 'light')}
 }
 
-.arc-ui {
+${scopes?.darkObsidian ? `[data-hi0-scope="dark-obsidian"] {\n${renderDarkObsidianScopeVars(themes.dark, scopes.darkObsidian)}\n}\n\n` : ''}.arc-ui {
 ${renderArcBridgeVars(themes.light, 'light')}
 }
 
