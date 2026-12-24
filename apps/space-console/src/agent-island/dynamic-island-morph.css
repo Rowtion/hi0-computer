@@ -18,6 +18,14 @@
   top: 64px;
 }
 
+:root[data-hi0-shell='windows'] .hi0-di-anchor {
+  top: calc(var(--hi0-win-caption-height) + 6px);
+}
+
+:root[data-hi0-shell='windows'] .hi0-di-anchor[data-handoff-active='true'] {
+  top: calc(var(--hi0-win-caption-height) + 58px);
+}
+
 .hi0-di-cluster {
   position: relative;
   display: flex;

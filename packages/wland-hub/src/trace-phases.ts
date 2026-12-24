@@ -14,18 +14,6 @@ export type VisualTracePhaseKind =
   | 'takeover'
   | 'custom';
 
-interface VisualTracePlanStep {
-  index: number;
-  title: string;
-  status: 'pending' | 'active' | 'done' | 'error';
-}
-
-export interface VisualTracePlan {
-  steps: VisualTracePlanStep[];
-  currentStepIndex: number;
-  totalSteps: number;
-}
-
 export interface VisualTracePhase {
   id: string;
   index: number;

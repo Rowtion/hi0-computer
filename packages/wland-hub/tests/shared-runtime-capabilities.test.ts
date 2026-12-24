@@ -108,8 +108,9 @@ describe('Hub shared runtime capabilities', () => {
     assert.equal(primary.engine, 'gemini_google_search');
     assert.equal(geminiHit, 1);
     assert.match(seenUrl, /gemini-3\.5-flash-lite:generateContent/);
+    const capturedBody = seenBody as Record<string, unknown> | null;
     assert.deepEqual(
-      (seenBody?.generationConfig as { thinkingConfig?: unknown } | undefined)?.thinkingConfig,
+      (capturedBody?.generationConfig as { thinkingConfig?: unknown } | undefined)?.thinkingConfig,
       { thinkingLevel: 'MINIMAL' },
     );
     assert.match(String(primary.answer), /12°C/);

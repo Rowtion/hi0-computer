@@ -8,7 +8,9 @@ import re
 from . import launcher_attr, set_launcher_attr
 
 DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
-LOCAL_THEMES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs")
+LOCAL_THEMES_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs"
+)
 
 
 def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
@@ -31,7 +33,10 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
         if stripped.startswith("gtk-application-prefer-dark-theme"):
             out_lines.append(f"gtk-application-prefer-dark-theme={val}")
             replaced = True
-        elif not adwaita_icons_present and stripped.lower() == "gtk-icon-theme-name=adwaita":
+        elif (
+            not adwaita_icons_present
+            and stripped.lower() == "gtk-icon-theme-name=adwaita"
+        ):
             out_lines.append("gtk-icon-theme-name=hicolor")
         else:
             out_lines.append(line)
@@ -140,7 +145,12 @@ def _discover_foot_ptys() -> list[str]:
         if not name.isdigit():
             continue
         try:
-            with open(os.path.join(proc_root, name, "comm"), "r", encoding="utf-8", errors="ignore") as f:
+            with open(
+                os.path.join(proc_root, name, "comm"),
+                "r",
+                encoding="utf-8",
+                errors="ignore",
+            ) as f:
                 if f.read().strip() == "foot":
                     foot_pids.add(int(name))
         except OSError:
@@ -153,7 +163,12 @@ def _discover_foot_ptys() -> list[str]:
         if not name.isdigit() or int(name) in foot_pids:
             continue
         try:
-            with open(os.path.join(proc_root, name, "stat"), "r", encoding="utf-8", errors="ignore") as f:
+            with open(
+                os.path.join(proc_root, name, "stat"),
+                "r",
+                encoding="utf-8",
+                errors="ignore",
+            ) as f:
                 stat_text = f.read()
             rparen = stat_text.rfind(")")
             if rparen == -1:
@@ -202,7 +217,9 @@ def apply_theme(mode: str) -> dict:
     normalized = "light" if str(mode).strip().lower() == "light" else "dark"
     prefer_dark = normalized == "dark"
     set_launcher_attr("CURRENT_THEME", normalized)
-    home_dir = "/home/guiuser" if os.path.isdir("/home/guiuser") else os.path.expanduser("~")
+    home_dir = (
+        "/home/guiuser" if os.path.isdir("/home/guiuser") else os.path.expanduser("~")
+    )
     updated_files: list[str] = []
 
     for rel in ("gtk-3.0/settings.ini", "gtk-4.0/settings.ini"):
@@ -214,8 +231,16 @@ def apply_theme(mode: str) -> dict:
             pass
 
     foot_ini_target = os.path.join(home_dir, ".config", "foot", "foot.ini")
-    _copy_theme_asset(f"gtk-4.0-{normalized}.css", [os.path.join(home_dir, ".config", "gtk-4.0", "gtk.css")], updated_files)
-    _copy_theme_asset(f"gtk-{normalized}.css", [os.path.join(home_dir, ".config", "gtk-3.0", "gtk.css")], updated_files)
+    _copy_theme_asset(
+        f"gtk-4.0-{normalized}.css",
+        [os.path.join(home_dir, ".config", "gtk-4.0", "gtk.css")],
+        updated_files,
+    )
+    _copy_theme_asset(
+        f"gtk-{normalized}.css",
+        [os.path.join(home_dir, ".config", "gtk-3.0", "gtk.css")],
+        updated_files,
+    )
     _copy_theme_asset(f"foot-{normalized}.ini", [foot_ini_target], updated_files)
 
     foot_ptys_synced = _sync_foot_ptys_osc(normalized, home_dir)

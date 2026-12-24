@@ -14,7 +14,7 @@ import {
   type McpVmController,
 } from '../src/mcp-runtime.js';
 import { computeExternalAgentIdleYieldMs, createHubServer } from '../src/server.js';
-import { classifyFloatingDialogs } from '../src/shadow-compositor.js';
+import { classifyFloatingDialogs, type ShadowCompositor } from '../src/shadow-compositor.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1114,18 +1114,24 @@ test('runtime matches chromium chrome-* tabs, prefers focused window, falls back
           {
             role: 'button',
             name: 'Trace Bitmap',
+            description: '',
             text: '',
             actions: ['click'],
+            states: [],
             path: [1, 0, 54, 0, 23],
             bounds: { x: -2147483648, y: -2147483648, width: 1, height: 1 },
+            screenBounds: null,
           },
           {
             role: 'label',
             name: 'Unmapped Label',
+            description: '',
             text: 'Unmapped',
             actions: [],
+            states: [],
             path: [1, 0, 55],
             bounds: { x: -2147483648, y: -2147483648, width: 1, height: 1 },
+            screenBounds: null,
           },
         ],
       };

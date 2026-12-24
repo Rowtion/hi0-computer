@@ -1,0 +1,18 @@
+[tool.ruff]
+target-version = "py313"
+line-length = 88
+src = ["container"]
+
+[tool.ruff.lint]
+# Uses Ruff's default strict rule set across container/ without broad ignores.
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.13"
+mypy_path = "container"
+ignore_missing_imports = true
+pretty = true

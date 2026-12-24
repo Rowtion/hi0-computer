@@ -673,7 +673,7 @@ test('stdio server aborts in-flight human_takeover on notifications/cancelled an
     host: '127.0.0.1',
     initialControlState: 'AGENT_CONTROL',
     autoYieldOnAgentTask: true,
-    requireBearerTokenOnMcp: false,
+    requireMcpBearerToken: false,
     vm: {
       runtime: 'apple-container',
       vmName: 'test-vm',

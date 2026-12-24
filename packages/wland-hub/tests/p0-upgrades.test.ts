@@ -20,8 +20,8 @@ import {
   type NetworkEgressApplyStatus,
   type NetworkEgressPolicy,
 } from '../src/network-egress.js';
-import { createHubServer } from '../src/server.js';
-import { AppleContainerVmDriver, type GuestExecSpec } from '../src/vm-driver.js';
+import { createHubServer, type VmController } from '../src/server.js';
+import { AppleContainerVmDriver } from '../src/vm-driver.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 import {
   canonicalizeReleaseManifest,
@@ -161,24 +161,30 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress and persists 
   const spaceDir = join(baseDir, 'space');
   const appliedPolicies: NetworkEgressPolicy[] = [];
 
-  const mockVm = {
-    async ensureReady() {
-      return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081 };
+  const mockVmStatus = {
+    runtime: 'apple-container' as const,
+    vmName: 'test-vm',
+    image: 'hi0-runtime:v1',
+    vmRunning: false,
+    waylandReady: true,
+    workspaceDir: spaceDir,
+    apps: [],
+  };
+  const mockVm: VmController = {
+    async ensureRunning() {
+      return mockVmStatus;
     },
     async status() {
-      return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081, apps: [] };
+      return mockVmStatus;
     },
     async reset() {
-      return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081 };
-    },
-    async listApps() {
-      return [];
+      return mockVmStatus;
     },
     async launchApp() {
       return { ok: true };
     },
     async execShell() {
-      return { ok: true, exitCode: 0, stdout: '', stderr: '', timedOut: false };
+      return { exitCode: 0, stdout: '', stderr: '', cwd: '/workspace', user: 'guiuser' };
     },
     async applyNetworkEgressPolicy(policy: NetworkEgressPolicy): Promise<NetworkEgressApplyStatus> {
       appliedPolicies.push(policy);
@@ -187,7 +193,6 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress and persists 
         firewallActive: true,
         mode: policy.mode,
         allowedDomains: policy.allowedDomains,
-        resolvedIpCount: policy.mode === 'allowlist' ? policy.allowedDomains.length * 2 : 0,
         appliedAt: Date.now(),
       };
     },
@@ -399,10 +404,11 @@ test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin
       return true;
     }
 
-    protected override async execGuestRootCommand(
+    override async execGuestRootCommand(
       guestArgs: readonly string[],
-      opts?: { timeoutMs?: number; stdin?: string; maxBufferBytes?: number },
+      timeoutOrOptions: number | { timeoutMs?: number; stdin?: string; maxBufferBytes?: number } = 360_000,
     ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
+      const opts = typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
       observedSpecs.push({ args: [...guestArgs], stdin: opts?.stdin });
       const payload = JSON.parse(guestArgs[3] ?? '{}') as {
         mode?: string;
