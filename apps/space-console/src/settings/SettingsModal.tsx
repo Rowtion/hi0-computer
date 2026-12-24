@@ -169,6 +169,8 @@ export interface SettingsModalProps {
   uploadingWallpaper: boolean;
   onUploadWallpaper: (file: File | undefined) => void;
   onRemoveCustomWallpaper: () => void;
+  restarting?: boolean;
+  onRestartVm?: () => void;
   resetting: boolean;
   onResetVm: () => void;
   workspaceDir?: string;
@@ -195,6 +197,8 @@ export function SettingsModal({
   uploadingWallpaper,
   onUploadWallpaper,
   onRemoveCustomWallpaper,
+  restarting = false,
+  onRestartVm,
   resetting,
   onResetVm,
   workspaceDir = '',
@@ -744,7 +748,11 @@ export function SettingsModal({
                     </section>
 
                     {ENABLE_LEGACY_GUI_PREFS ? (
-                      <ResourcesSettingsSection active={open && currentRoute === 'general'} />
+                      <ResourcesSettingsSection
+                        active={open && currentRoute === 'general'}
+                        restarting={restarting}
+                        onRestartVm={onRestartVm}
+                      />
                     ) : null}
 
                     {/* 3. Maintenance & Reset */}
@@ -766,7 +774,7 @@ export function SettingsModal({
                           <Button
                             size="sm"
                             variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
-                            disabled={clearingBrowserData || resetting}
+                            disabled={clearingBrowserData || resetting || restarting}
                             onClick={() => {
                               setBrowserClearStatus('idle');
                               setClearBrowserConfirmOpen((prev) => !prev);
@@ -852,6 +860,37 @@ export function SettingsModal({
                         ) : null}
                       </AnimatePresence>
 
+                      {onRestartVm ? (
+                        <div className="hi0-macset__row">
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title">
+                              {t('settings.general.restartContainer')}
+                            </span>
+                            <span className="hi0-macset__row-sub">
+                              {t('settings.general.restartContainerDesc')}
+                            </span>
+                          </div>
+                          <div className="hi0-macset__row-right">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              loading={restarting}
+                              disabled={resetting || restarting}
+                              onClick={() => {
+                                setResetConfirmOpen(false);
+                                onRestartVm();
+                              }}
+                            >
+                              <span>
+                                {restarting
+                                  ? t('settings.general.restarting')
+                                  : t('settings.general.restartButton')}
+                              </span>
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
+
                       <div className="hi0-macset__row">
                         <div className="hi0-macset__row-text">
                           <span className="hi0-macset__row-title">
@@ -865,7 +904,7 @@ export function SettingsModal({
                           <Button
                             size="sm"
                             variant="danger"
-                            disabled={resetting}
+                            disabled={resetting || restarting}
                             onClick={() => setResetConfirmOpen((prev) => !prev)}
                           >
                             <span>
@@ -944,7 +983,7 @@ export function SettingsModal({
                         ) : null}
                       </AnimatePresence>
 
-                      <UninstallSection disabled={resetting} onUninstalled={onUninstalled} />
+                      <UninstallSection disabled={resetting || restarting} onUninstalled={onUninstalled} />
                       </div>
                     </section>
                   </>

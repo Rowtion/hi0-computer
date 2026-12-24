@@ -3188,6 +3188,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/session/restart') {
+      if (!options.vm) {
+        sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
+        return;
+      }
+      try {
+        options.bootstrap?.setVmReconfiguring?.(true);
+        const vm = options.vm.restart
+          ? await options.vm.restart()
+          : await options.vm.reset();
+        cachedAppsSnapshot = null;
+        iconStore.clear();
+        appliedQuota = { ...systemPreferences.resourceQuota };
+        healGuestRelaysAfterVmRestart();
+        sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: (err as Error).message });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
+      }
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/session/reset') {
       if (!options.vm) {
         sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
