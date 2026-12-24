@@ -51,6 +51,8 @@
   "onboarding.os.wslBtn": "开启 WSL 2",
   "onboarding.os.wslInstalling": "正在开启 WSL 2…",
   "onboarding.os.wslReboot": "WSL 2 已开启，重启电脑后重新打开 Hi0 Computer 即可自动继续。",
+  "onboarding.os.linuxDockerDesc": "未检测到正在运行的 Docker，请先安装或启动 Docker，然后点击重新检测继续。",
+  "onboarding.os.linuxPodmanDesc": "未检测到正在运行的 Podman，请先安装或启动 Podman，然后点击重新检测继续。",
   "onboarding.os.engineRecheck": "重新检测",
   "onboarding.os.langAria": "切换界面语言",
   "onboarding.os.sDoneConnect": "选择要接入的 AI 应用，稍后也可在设置中修改。",

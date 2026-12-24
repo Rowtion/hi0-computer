@@ -66,7 +66,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     connectHintKey: 'onboarding.agents.connectHint.restart',
   },
   cursor: {
-    name: 'Grok Build',
+    name: 'Cursor',
     avClass: 'hi0-ob-av-dark',
     iconUrl: cursorIconUrl,
     invertIcon: true,

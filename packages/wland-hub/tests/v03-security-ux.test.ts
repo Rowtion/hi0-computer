@@ -552,13 +552,14 @@ test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-drive
   }
 });
 
-test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rejects admin in resolveOrCreate, preserves Grok Build, and blocks evil WS Origin + retired /ws/mcp-viewer', async () => {
+test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rejects admin in resolveOrCreate, normalizes grok-build alias to Cursor, and blocks evil WS Origin + retired /ws/mcp-viewer', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-mcp-'));
   try {
     const users = new OsUserManager({ storePath: join(tmpDir, 'users.json') });
-    // Grok Build display name preserved
+    // grok-build alias maps to cursor with canonical Cursor display name
     const grok = users.resolveOrCreate('grok-build');
-    assert.equal(grok.displayName, 'Grok Build');
+    assert.equal(grok.id, 'cursor');
+    assert.equal(grok.displayName, 'Cursor');
 
     // resolveOrCreate('admin') rejected
     assert.throws(() => users.resolveOrCreate('admin'), /admin|reserved|forbidden/i);

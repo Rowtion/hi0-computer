@@ -295,3 +295,44 @@ test('Hub server exposes GET /api/system/bootstrap and POST /api/system/bootstra
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('RuntimeBootstrapManager defaults to docker on Linux when driver.runtime is unset and recheck advances past need_container_cli', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-linux-recheck-'));
+  let cliReady = false;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return cliReady;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+  const bootstrap = new RuntimeBootstrapManager({ driver, cacheDir: dir });
+  try {
+    const initialSnap = bootstrap.getSnapshot();
+    if (process.platform === 'linux') {
+      assert.equal(initialSnap.runtimeEngine, 'docker');
+    } else if (process.platform === 'win32') {
+      assert.equal(initialSnap.runtimeEngine, 'wsl2');
+    } else if (process.platform === 'darwin') {
+      assert.equal(initialSnap.runtimeEngine, 'apple-container');
+    }
+
+    const first = await bootstrap.start();
+    assert.equal(first.phase, 'need_container_cli');
+    assert.equal(first.ready, false);
+
+    cliReady = true;
+    const retried = await bootstrap.start({ forceRetry: true });
+    assert.equal(retried.phase, 'ready');
+    assert.equal(retried.ready, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

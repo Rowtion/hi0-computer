@@ -715,11 +715,11 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
   },
   {
     id: 'cursor',
-    name: 'Grok Build',
+    name: 'Cursor',
     transport: 'http',
     format: 'json',
     jsonKeyPath: ['mcpServers'],
-    openApps: ['Grok Build', 'Cursor'],
+    openApps: ['Cursor', 'Grok Build'],
     winExecutables: (home) =>
       winProgramPaths(home, ['cursor\\Cursor.exe', 'Grok Build\\Grok Build.exe']),
     resolveConfigPath: (home) => join(home, '.cursor', 'mcp.json'),
