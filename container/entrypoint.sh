@@ -873,6 +873,51 @@ fi
 
 exec dbus-run-session -- sh -c '
   set -eu
+  WLANDR_PID=""
+  LAUNCHER_PID=""
+
+  is_pid_alive() {
+    _pid="$1"
+    [ -n "$_pid" ] || return 1
+    if [ -r "/proc/${_pid}/stat" ]; then
+      _stat=$(cat "/proc/${_pid}/stat" 2>/dev/null) || return 1
+      _rest=${_stat##*) }
+      _state=${_rest%% *}
+      [ "$_state" != "Z" ] && [ "$_state" != "X" ] && [ "$_state" != "x" ]
+      return $?
+    fi
+    if [ -d /proc/self ]; then
+      return 1
+    fi
+    kill -0 "$_pid" 2>/dev/null
+  }
+
+  _cleanup_children() {
+    if [ -n "$LAUNCHER_PID" ]; then
+      kill -TERM "$LAUNCHER_PID" 2>/dev/null || true
+    fi
+    if [ -n "$WLANDR_PID" ]; then
+      kill -TERM "$WLANDR_PID" 2>/dev/null || true
+    fi
+  }
+
+  _fail_session() {
+    _daemon="$1"
+    printf "[hi0-session] core daemon exited unexpectedly: %s\n" "$_daemon" >&2
+    _cleanup_children
+    if [ -n "$LAUNCHER_PID" ]; then
+      wait "$LAUNCHER_PID" 2>/dev/null || true
+    fi
+    if [ -n "$WLANDR_PID" ]; then
+      wait "$WLANDR_PID" 2>/dev/null || true
+    fi
+    exit 1
+  }
+
+  trap "_cleanup_children; exit 143" TERM
+  trap "_cleanup_children; exit 130" INT
+  trap "_cleanup_children; exit 129" HUP
+
   if [ -x /usr/libexec/at-spi-bus-launcher ]; then
     /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/hi0-atspi.log 2>&1 &
     sleep 0.2
@@ -881,14 +926,36 @@ exec dbus-run-session -- sh -c '
   fi
 
   wlandr --profile session --lodpi --host 0.0.0.0 --port "${HI0_DISPLAY_PORT:-48080}" --display wayland-0 --xwayland off >/tmp/hi0-wlandr.log 2>&1 &
+  WLANDR_PID=$!
 
+  _wayland_sock="${XDG_RUNTIME_DIR:-/run/hi0-gui}/wayland-0"
   i=0
-  while [ ! -S /run/hi0-gui/wayland-0 ] && [ "$i" -lt 100 ]; do
+  while [ ! -S "$_wayland_sock" ] && [ "$i" -lt 100 ]; do
+    if ! is_pid_alive "$WLANDR_PID"; then
+      _fail_session "wlandr"
+    fi
+    if [ -n "${HI0_AUTH_PROXY_PID:-}" ] && ! is_pid_alive "$HI0_AUTH_PROXY_PID"; then
+      _fail_session "auth-proxy"
+    fi
     sleep 0.1
     i=$((i + 1))
   done
 
-  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
+  env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001 &
+  LAUNCHER_PID=$!
+
+  while true; do
+    if ! is_pid_alive "$WLANDR_PID"; then
+      _fail_session "wlandr"
+    fi
+    if ! is_pid_alive "$LAUNCHER_PID"; then
+      _fail_session "guest-launcher"
+    fi
+    if [ -n "${HI0_AUTH_PROXY_PID:-}" ] && ! is_pid_alive "$HI0_AUTH_PROXY_PID"; then
+      _fail_session "auth-proxy"
+    fi
+    sleep "${HI0_SUPERVISOR_POLL_SEC:-0.5}"
+  done
 '
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
@@ -904,6 +971,7 @@ fi
 # it, validates X-Hi0-Launcher-Token, and forwards authenticated requests to the guiuser
 # Unix socket backend (which verifies SO_PEERCRED UID 1001).
 setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock python3 /usr/local/lib/hi0/guest_launcher.py --auth-proxy >/run/hi0-launcher-auth.log 2>&1 &
+export HI0_AUTH_PROXY_PID=$!
 
 # Plan A: Permanently drop CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF (uid/gid 1000)
 # WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process
@@ -915,6 +983,7 @@ fi
 
 exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- python3 -c '
 import os, signal, subprocess, sys
+auth_proxy_pid = int(os.environ.get("HI0_AUTH_PROXY_PID") or "0")
 child = subprocess.Popen(["/bin/sh", "/run/hi0-gui-session.sh"])
 def _forward(sig, _frame):
     try:
@@ -924,6 +993,7 @@ def _forward(sig, _frame):
 for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(_s, _forward)
 exit_code = 0
+auth_proxy_failed = False
 while True:
     try:
         pid, status = os.waitpid(-1, 0)
@@ -931,8 +1001,16 @@ while True:
         continue
     except ChildProcessError:
         break
-    if pid == child.pid:
+    if auth_proxy_pid and pid == auth_proxy_pid:
+        auth_proxy_failed = True
+        try:
+            child.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+    elif pid == child.pid:
         exit_code = os.waitstatus_to_exitcode(status)
         break
+if auth_proxy_failed and exit_code == 0:
+    exit_code = 1
 sys.exit(exit_code)
 '

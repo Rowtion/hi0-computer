@@ -448,6 +448,138 @@ class TestContainerScriptsHardening(unittest.TestCase):
             )
             self.assertEqual(stat.S_IMODE(os.lstat(normal_file).st_mode), 0o600)
 
+    def test_entrypoint_fails_fast_when_core_daemons_exit_and_preserves_token_unlink(
+        self,
+    ) -> None:
+        import signal
+        import sys
+        import time
+
+        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+            ep_text = f.read()
+
+        # Token isolation & unlink invariant remains intact
+        self.assertIn("HI0_LAUNCHER_TOKEN_UNLINK=1", ep_text)
+        self.assertIn("export HI0_AUTH_PROXY_PID=$!", ep_text)
+
+        # Extract the exact session supervision script embedded inside dbus-run-session -- sh -c '...'
+        marker = "exec dbus-run-session -- sh -c '\n"
+        start_idx = ep_text.index(marker) + len(marker)
+        end_idx = ep_text.index("\n'\nHI0_GUI_SESSION_EOF", start_idx)
+        session_script = ep_text[start_idx:end_idx]
+
+        for victim in ("wlandr", "guest-launcher", "auth-proxy"):
+            with self.subTest(victim=victim), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = os.path.join(tmp, "bin")
+                runtime_dir = os.path.join(tmp, "runtime")
+                os.makedirs(bin_dir, exist_ok=True)
+                os.makedirs(runtime_dir, exist_ok=True)
+
+                wlandr_pid_file = os.path.join(tmp, "wlandr.pid")
+                launcher_pid_file = os.path.join(tmp, "launcher.pid")
+
+                # Stub wlandr: creates a listening AF_UNIX socket at $XDG_RUNTIME_DIR/wayland-0 and sleeps
+                wlandr_stub = os.path.join(bin_dir, "wlandr")
+                with open(wlandr_stub, "w", encoding="utf-8") as f:
+                    f.write(
+                        f"#!{sys.executable}\n"
+                        "import os, signal, socket, sys, time\n"
+                        f"with open({wlandr_pid_file!r}, 'w') as pf:\n"
+                        "    pf.write(str(os.getpid()))\n"
+                        "sock_path = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'wayland-0')\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "s.bind(sock_path)\n"
+                        "s.listen(2)\n"
+                        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                        "while True:\n"
+                        "    time.sleep(0.1)\n"
+                    )
+                os.chmod(wlandr_stub, 0o755)
+
+                # Stub python3: intercepts guest_launcher.py --unix-socket and sleeps until killed
+                python_stub = os.path.join(bin_dir, "python3")
+                with open(python_stub, "w", encoding="utf-8") as f:
+                    f.write(
+                        f"#!{sys.executable}\n"
+                        "import os, signal, sys, time\n"
+                        f"with open({launcher_pid_file!r}, 'w') as pf:\n"
+                        "    pf.write(str(os.getpid()))\n"
+                        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                        "while True:\n"
+                        "    time.sleep(0.1)\n"
+                    )
+                os.chmod(python_stub, 0o755)
+
+                # Stub --auth-proxy process
+                auth_proxy_proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time\nwhile True: time.sleep(0.1)"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+                env = os.environ.copy()
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+                env["XDG_RUNTIME_DIR"] = runtime_dir
+                env["HI0_AUTH_PROXY_PID"] = str(auth_proxy_proc.pid)
+                env["HI0_SUPERVISOR_POLL_SEC"] = "0.05"
+
+                session_proc = subprocess.Popen(
+                    ["/bin/sh", "-c", session_script],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+                try:
+                    # Wait for both stub wlandr and stub Unix-socket backend to start
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if (
+                            os.path.exists(wlandr_pid_file)
+                            and os.path.exists(launcher_pid_file)
+                            and os.path.getsize(wlandr_pid_file) > 0
+                            and os.path.getsize(launcher_pid_file) > 0
+                        ):
+                            break
+                        time.sleep(0.05)
+
+                    self.assertTrue(
+                        os.path.exists(wlandr_pid_file)
+                        and os.path.exists(launcher_pid_file),
+                        f"Stub daemons did not start (rc={session_proc.poll()})",
+                    )
+                    with open(wlandr_pid_file, "r", encoding="utf-8") as f:
+                        wlandr_pid = int(f.read().strip())
+                    with open(launcher_pid_file, "r", encoding="utf-8") as f:
+                        launcher_pid = int(f.read().strip())
+
+                    if victim == "wlandr":
+                        os.kill(wlandr_pid, signal.SIGKILL)
+                    elif victim == "guest-launcher":
+                        os.kill(launcher_pid, signal.SIGKILL)
+                    else:
+                        auth_proxy_proc.kill()
+                        auth_proxy_proc.wait(timeout=5)
+
+                    rc = session_proc.wait(timeout=5)
+                    self.assertNotEqual(
+                        rc,
+                        0,
+                        f"Expected non-zero exit when {victim} dies, got {rc}",
+                    )
+                    stderr_out = (
+                        session_proc.stderr.read() if session_proc.stderr else ""
+                    )
+                    self.assertIn(victim, stderr_out)
+                finally:
+                    if session_proc.poll() is None:
+                        session_proc.kill()
+                        session_proc.wait(timeout=5)
+                    if auth_proxy_proc.poll() is None:
+                        auth_proxy_proc.kill()
+                        auth_proxy_proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

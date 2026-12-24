@@ -25,6 +25,7 @@ import time
 import urllib.parse
 from email.parser import HeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 try:
     import pwd
@@ -36,6 +37,8 @@ if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
 
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
+WAYLAND_PROBE_TIMEOUT_SEC = 0.5
+HTTP_CLIENT_SOCKET_TIMEOUT_SEC = 30.0
 
 PROC_ROOT = "/proc"
 DPKG_STATUS_PATH = "/var/lib/dpkg/status"
@@ -1997,6 +2000,24 @@ def inspect_environment() -> dict:
     }
 
 
+def _probe_wayland_socket(
+    socket_path: str | None = None, timeout: float = WAYLAND_PROBE_TIMEOUT_SEC
+) -> bool:
+    target = WAYLAND_SOCKET if socket_path is None else socket_path
+    if not target:
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(target)
+        return True
+    except OSError:
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            sock.close()
+
+
 def status_payload() -> dict:
     reap_retired_procs()
     entries, _ = _resolve_all_apps()
@@ -2029,9 +2050,10 @@ def status_payload() -> dict:
 
     fw = read_firewall_status()
     recent_issues = get_recent_launch_issues()
+    wayland_ready = _probe_wayland_socket(WAYLAND_SOCKET)
     out: dict = {
-        "ok": True,
-        "waylandReady": os.path.exists(WAYLAND_SOCKET),
+        "ok": wayland_ready,
+        "waylandReady": wayland_ready,
         "firewallActive": fw["firewallActive"],
         "blockedCidrs": fw["blockedCidrs"],
         "theme": CURRENT_THEME,
@@ -2225,6 +2247,14 @@ def _get_unix_peer_uid(sock: socket.socket) -> int | None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = HTTP_CLIENT_SOCKET_TIMEOUT_SEC
+
+    def setup(self) -> None:
+        super().setup()
+        server_timeout = getattr(self.server, "request_timeout", None)
+        if isinstance(server_timeout, (int, float)) and server_timeout > 0:
+            self.connection.settimeout(float(server_timeout))
+
     def log_message(self, format: str, *args) -> None:
         return
 
@@ -2727,24 +2757,34 @@ class AuthProxyHandler(Handler):
         try:
             conn.request(method, self.path, body=body_bytes, headers=fwd_headers)
             resp = conn.getresponse()
+            resp_status = resp.status
+            resp_reason = resp.reason
+            resp_headers = resp.getheaders()
             resp_body = resp.read()
-            self.send_response(resp.status, resp.reason)
-            for k, v in resp.getheaders():
-                lk = k.lower()
-                if lk in _HOP_BY_HOP_HEADERS or lk == "content-length":
-                    continue
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            if method != "HEAD" and resp_body:
-                self.wfile.write(resp_body)
+        except http.client.HTTPException as err:
+            self._send_json(
+                502, {"ok": False, "error": f"Launcher backend protocol error: {err}"}
+            )
+            return
         except OSError as err:
             self._send_json(
                 503, {"ok": False, "error": f"Launcher backend unavailable: {err}"}
             )
+            return
         finally:
             with contextlib.suppress(OSError, http.client.HTTPException):
                 conn.close()
+
+        self.send_response(resp_status, resp_reason)
+        for k, v in resp_headers:
+            lk = k.lower()
+            if lk in _HOP_BY_HOP_HEADERS or lk == "content-length":
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        if method != "HEAD" and resp_body:
+            self.wfile.write(resp_body)
 
     def do_GET(self) -> None:
         self._proxy_to_backend("GET")
@@ -2768,6 +2808,13 @@ class AuthProxyHandler(Handler):
 class AuthProxyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     backend_socket: str = ""
+    request_timeout: float = HTTP_CLIENT_SOCKET_TIMEOUT_SEC
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        conn, addr = super().get_request()
+        if self.request_timeout > 0:
+            conn.settimeout(self.request_timeout)
+        return conn, addr
 
 
 class ThreadingUnixStreamHTTPServer(
@@ -2776,6 +2823,13 @@ class ThreadingUnixStreamHTTPServer(
     daemon_threads = True
     allow_reuse_address = True
     allowed_peer_uid: int | None = None
+    request_timeout: float = HTTP_CLIENT_SOCKET_TIMEOUT_SEC
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        conn, addr = super().get_request()
+        if self.request_timeout > 0:
+            conn.settimeout(self.request_timeout)
+        return conn, addr
 
     def server_bind(self) -> None:
         super().server_bind()

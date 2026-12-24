@@ -291,7 +291,8 @@ Exec={py_bin}
                 with urllib.request.urlopen(health_req, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     health = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(health["ok"])
+                self.assertFalse(health["waylandReady"])
+                self.assertFalse(health["ok"])
                 self.assertTrue(health["firewallActive"])
                 self.assertNotIn("cdpReady", health)
                 self.assertEqual(
@@ -3174,6 +3175,254 @@ Exec={plain_bin} --foo %U
         self.assertEqual(obs_modal.get("modalTitle"), "Nested Confirm")
         self.assertIn("Confirm Modal", [n["name"] for n in obs_modal["nodes"]])
         self.assertNotIn("Deep Action", [n["name"] for n in obs_modal["nodes"]])
+
+    def test_status_payload_active_wayland_socket_probe_rejects_stale_and_accepts_live(
+        self,
+    ) -> None:
+        import socket
+
+        wayland_sock_path = os.path.join(self.runtime_dir, "wayland-0")
+
+        # 1. Missing socket -> waylandReady=False, ok=False
+        st_missing = guest_launcher.status_payload()
+        self.assertFalse(st_missing["waylandReady"])
+        self.assertFalse(st_missing["ok"])
+
+        # 2. Stale regular file at WAYLAND_SOCKET -> waylandReady=False, ok=False
+        with open(wayland_sock_path, "w", encoding="utf-8") as f:
+            f.write("stale")
+        st_file = guest_launcher.status_payload()
+        self.assertFalse(st_file["waylandReady"])
+        self.assertFalse(st_file["ok"])
+        os.unlink(wayland_sock_path)
+
+        # 3. Stale AF_UNIX socket file (server closed) -> waylandReady=False, ok=False
+        stale_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale_srv.bind(wayland_sock_path)
+        stale_srv.listen(1)
+        stale_srv.close()
+        self.assertTrue(os.path.exists(wayland_sock_path))
+        st_stale = guest_launcher.status_payload()
+        self.assertFalse(st_stale["waylandReady"])
+        self.assertFalse(st_stale["ok"])
+        os.unlink(wayland_sock_path)
+
+        # 4. Listening AF_UNIX socket -> waylandReady=True, ok=True, probe closes socket promptly
+        live_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        live_srv.bind(wayland_sock_path)
+        live_srv.listen(4)
+        accepted_closed = threading.Event()
+
+        def _accept_once() -> None:
+            live_srv.settimeout(2.0)
+            try:
+                conn, _ = live_srv.accept()
+                try:
+                    conn.settimeout(2.0)
+                    data = conn.recv(16)
+                    if data == b"":
+                        accepted_closed.set()
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+
+        accept_thread = threading.Thread(target=_accept_once, daemon=True)
+        accept_thread.start()
+        try:
+            st_live = guest_launcher.status_payload()
+            self.assertTrue(st_live["waylandReady"])
+            self.assertTrue(st_live["ok"])
+            self.assertTrue(
+                accepted_closed.wait(timeout=2.0),
+                "Wayland probe did not close its test socket immediately after connecting",
+            )
+        finally:
+            live_srv.close()
+            accept_thread.join(timeout=2.0)
+
+        # 5. Immediately after server stops (leaving stale socket file) -> False again
+        st_after_stop = guest_launcher.status_payload()
+        self.assertFalse(st_after_stop["waylandReady"])
+        self.assertFalse(st_after_stop["ok"])
+
+    def test_auth_proxy_handles_backend_http_exceptions_with_502_json(self) -> None:
+        import http.client
+        import socket
+
+        token_val = "proxy-http-exc-token-0123456789"
+        sock_path = os.path.join(self.tmp.name, "faulty-backend.sock")
+        mode_box = ["remote_disconnect"]
+        stop_event = threading.Event()
+
+        backend_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        backend_sock.bind(sock_path)
+        backend_sock.listen(8)
+        backend_sock.settimeout(0.2)
+
+        def _faulty_backend() -> None:
+            while not stop_event.is_set():
+                try:
+                    conn, _ = backend_sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(1.0)
+                    _ = conn.recv(4096)
+                    if mode_box[0] == "bad_status":
+                        conn.sendall(b"NOT-HTTP-STATUS-LINE\r\n\r\n")
+                    # remote_disconnect: close without sending any response bytes
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        backend_thread = threading.Thread(target=_faulty_backend, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = guest_launcher.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = sock_path
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": token_val}):
+                # 1. Backend closes mid-response -> RemoteDisconnected -> 502 JSON
+                mode_box[0] = "remote_disconnect"
+                req1 = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/health",
+                    headers={"X-Hi0-Launcher-Token": token_val},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx1:
+                    urllib.request.urlopen(req1, timeout=5)
+                self.assertIn(ctx1.exception.code, (502, 503))
+                body1 = json.loads(ctx1.exception.read().decode("utf-8"))
+                self.assertFalse(body1["ok"])
+                self.assertIn("error", body1)
+
+                # 2. Backend sends malformed HTTP status line -> BadStatusLine -> 502 JSON
+                mode_box[0] = "bad_status"
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/health",
+                    headers={"X-Hi0-Launcher-Token": token_val},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req2, timeout=5)
+                self.assertIn(ctx2.exception.code, (502, 503))
+                body2 = json.loads(ctx2.exception.read().decode("utf-8"))
+                self.assertFalse(body2["ok"])
+                self.assertIn("error", body2)
+
+                # 3. Direct mock raising RemoteDisconnected and BadStatusLine
+                for exc in (
+                    http.client.RemoteDisconnected("closed"),
+                    http.client.BadStatusLine("GARBAGE"),
+                ):
+                    with mock.patch.object(
+                        guest_launcher._UnixHTTPConnection,
+                        "getresponse",
+                        side_effect=exc,
+                    ):
+                        req3 = urllib.request.Request(
+                            f"http://127.0.0.1:{proxy_port}/health",
+                            headers={"X-Hi0-Launcher-Token": token_val},
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                            urllib.request.urlopen(req3, timeout=5)
+                        self.assertEqual(ctx3.exception.code, 502)
+                        body3 = json.loads(ctx3.exception.read().decode("utf-8"))
+                        self.assertFalse(body3["ok"])
+        finally:
+            stop_event.set()
+            backend_sock.close()
+            backend_thread.join(timeout=2.0)
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+
+    def test_http_servers_enforce_client_socket_timeouts_and_release_workers(
+        self,
+    ) -> None:
+        import socket
+
+        self.assertIsNotNone(guest_launcher.Handler.timeout)
+        self.assertGreater(guest_launcher.Handler.timeout or 0.0, 0.0)
+        self.assertGreater(guest_launcher.AuthProxyHTTPServer.request_timeout, 0.0)
+        self.assertGreater(
+            guest_launcher.ThreadingUnixStreamHTTPServer.request_timeout, 0.0
+        )
+
+        # 1. AuthProxyHTTPServer releases worker thread on stalled TCP client
+        proxy_done = threading.Event()
+        proxy_started = threading.Event()
+
+        class TrackingProxyHandler(guest_launcher.AuthProxyHandler):
+            def handle(self) -> None:
+                proxy_started.set()
+                try:
+                    super().handle()
+                finally:
+                    proxy_done.set()
+
+        proxy_srv = guest_launcher.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), TrackingProxyHandler
+        )
+        proxy_srv.request_timeout = 0.2
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+        try:
+            stalled_tcp = socket.create_connection(("127.0.0.1", proxy_port), timeout=2)
+            try:
+                self.assertTrue(proxy_started.wait(timeout=2.0))
+                self.assertTrue(
+                    proxy_done.wait(timeout=2.0),
+                    "AuthProxyHTTPServer worker thread did not time out on stalled client",
+                )
+            finally:
+                stalled_tcp.close()
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+
+        # 2. ThreadingUnixStreamHTTPServer releases worker thread on stalled AF_UNIX client
+        unix_done = threading.Event()
+        unix_started = threading.Event()
+
+        class TrackingUnixHandler(guest_launcher.Handler):
+            def handle(self) -> None:
+                unix_started.set()
+                try:
+                    super().handle()
+                finally:
+                    unix_done.set()
+
+        sock_path = os.path.join(self.tmp.name, "timeout-backend.sock")
+        unix_srv = guest_launcher.ThreadingUnixStreamHTTPServer(
+            sock_path, TrackingUnixHandler
+        )
+        unix_srv.request_timeout = 0.2
+        unix_thread = threading.Thread(target=unix_srv.serve_forever, daemon=True)
+        unix_thread.start()
+        try:
+            stalled_unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stalled_unix.settimeout(2.0)
+            stalled_unix.connect(sock_path)
+            try:
+                self.assertTrue(unix_started.wait(timeout=2.0))
+                self.assertTrue(
+                    unix_done.wait(timeout=2.0),
+                    "ThreadingUnixStreamHTTPServer worker thread did not time out on stalled client",
+                )
+            finally:
+                stalled_unix.close()
+        finally:
+            unix_srv.shutdown()
+            unix_srv.server_close()
 
 
 if __name__ == "__main__":
