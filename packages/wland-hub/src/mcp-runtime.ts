@@ -32,6 +32,7 @@ import {
   type RedactRect,
 } from './redaction.js';
 import {
+  buildCheckSecretAndClearActiveFieldExpr,
   buildDetectDomSecretFieldExpr,
   classifyIrreversibleControlCommitment,
   isProtectedSecretControlNode,
@@ -2862,6 +2863,15 @@ export function createMcpRuntime(options: {
           });
         };
 
+        let scrolledRefMeta:
+          | {
+              url?: string;
+              title?: string;
+              isCombobox?: boolean;
+              hitProtected?: boolean;
+            }
+          | undefined;
+
         if (effectiveRef !== undefined) {
           const parsed = parseNodeRef(effectiveRef);
           snapRecord = parsed ? snapshots.get(parsed.snapId) : undefined;
@@ -3046,6 +3056,10 @@ export function createMcpRuntime(options: {
               actualRole?: string;
               expectedName?: string;
               actualName?: string;
+              isCombobox?: boolean;
+              hitProtected?: boolean;
+              url?: string;
+              title?: string;
             } | null>(
               `(${SCROLL_REF_INTO_VIEW_EXPRESSION})(${JSON.stringify(parsed.snapId)}, ${JSON.stringify(parsed.nodeId)}, ${JSON.stringify(resolvedNode.role || '')}, ${JSON.stringify(resolvedNode.name || '')})`,
               targetId,
@@ -3071,6 +3085,14 @@ export function createMcpRuntime(options: {
             if (scrolled?.value && typeof scrolled.value.x === 'number' && typeof scrolled.value.y === 'number') {
               cx = scrolled.value.x;
               cy = scrolled.value.y;
+              scrolledRefMeta = {
+                ...(typeof scrolled.value.url === 'string' ? { url: scrolled.value.url } : {}),
+                ...(typeof scrolled.value.title === 'string' ? { title: scrolled.value.title } : {}),
+                ...(typeof scrolled.value.isCombobox === 'boolean' ? { isCombobox: scrolled.value.isCombobox } : {}),
+                ...(typeof scrolled.value.hitProtected === 'boolean'
+                  ? { hitProtected: scrolled.value.hitProtected }
+                  : {}),
+              };
               if (!scrolled.value.inViewport && (action === 'click' || action === 'dblclick')) {
                 const vw = scrolled.value.viewport?.width ?? 0;
                 const vh = scrolled.value.viewport?.height ?? 0;
@@ -3262,11 +3284,13 @@ export function createMcpRuntime(options: {
         });
         const before =
           input.returnDelta !== false
-            ? await evalPage<{ url: string; title: string }>(
-                `(${PAGE_SUMMARY_EXPRESSION})()`,
-                targetId,
-                cdpPort,
-              ).catch(() => null)
+            ? action === 'fill' && typeof scrolledRefMeta?.url === 'string'
+              ? { value: { url: scrolledRefMeta.url, title: scrolledRefMeta.title ?? '' } }
+              : await evalPage<{ url: string; title: string }>(
+                  `(${PAGE_SUMMARY_EXPRESSION})()`,
+                  targetId,
+                  cdpPort,
+                ).catch(() => null)
             : null;
 
         if (action === 'click' || action === 'dblclick') {
@@ -3320,12 +3344,19 @@ export function createMcpRuntime(options: {
         } else if (action === 'fill') {
           const text = typeof input.text === 'string' ? input.text : '';
           if (cx !== undefined && cy !== undefined) {
-            const ptSecret = await evalPage<{ protected?: boolean }>(
-              buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
-              targetId,
-              cdpPort,
-            ).catch(() => null);
-            if (ptSecret?.value?.protected) {
+            const ptProtected =
+              typeof scrolledRefMeta?.hitProtected === 'boolean'
+                ? scrolledRefMeta.hitProtected
+                : Boolean(
+                    (
+                      await evalPage<{ protected?: boolean }>(
+                        buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
+                        targetId,
+                        cdpPort,
+                      ).catch(() => null)
+                    )?.value?.protected,
+                  );
+            if (ptProtected) {
               return makeFail(
                 'ACTION_BLOCKED',
                 'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
@@ -3333,22 +3364,17 @@ export function createMcpRuntime(options: {
             }
             await dispatchCdpClick(cx, cy, 'left', 1, targetId, cdpPort);
           }
-          const activeSecret = await evalPage<{ protected?: boolean }>(
-            buildDetectDomSecretFieldExpr(),
+          const activeCheck = await evalPage<{ protected?: boolean }>(
+            buildCheckSecretAndClearActiveFieldExpr(),
             targetId,
             cdpPort,
-          ).catch(() => null);
-          if (activeSecret?.value?.protected) {
+          );
+          if (activeCheck?.value?.protected) {
             return makeFail(
               'ACTION_BLOCKED',
               'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
             );
           }
-          await evalPage(
-            `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
-            targetId,
-            cdpPort,
-          );
           const cdp = await requireCdp();
           if (text) {
             await cdp('Input.insertText', { text }, targetId, cdpPort);
@@ -3397,9 +3423,9 @@ export function createMcpRuntime(options: {
         if (input.returnDelta !== false) {
           const isComboboxFill =
             action === 'fill' &&
-            (resolvedNode?.role === 'combobox' ||
-              resolvedNode?.role === 'searchbox' ||
-              resolvedNode?.tag === 'input');
+            (typeof scrolledRefMeta?.isCombobox === 'boolean'
+              ? scrolledRefMeta.isCombobox
+              : resolvedNode?.role === 'combobox');
           const after = await evalPage<{ url: string; title: string }>(
             `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(${JSON.stringify(isComboboxFill)})`,
             targetId,

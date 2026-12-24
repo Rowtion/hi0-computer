@@ -1,3 +1,5 @@
+import { DOM_SECRET_FIELD_CHECK_HELPER } from '../ui-commitment-guard.js';
+
 const DOM_DEEP_TRAVERSAL_SNIPPET = `
   const MAX_TRAVERSE_DEPTH = 8;
   const getFrameContentOffset = (frameEl) => {
@@ -528,8 +530,9 @@ ${DOM_DEEP_TRAVERSAL_SNIPPET}
   const tag = (el.tagName || '').toLowerCase();
   const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
 ${DOM_IDENTITY_HELPERS_SNIPPET}
+${DOM_SECRET_FIELD_CHECK_HELPER}
+  const liveRole = resolveDomRole(el, tag, inputType);
   if (typeof expectedRole === 'string' && expectedRole) {
-    const liveRole = resolveDomRole(el, tag, inputType);
     if (liveRole && liveRole.toLowerCase() !== expectedRole.toLowerCase()) {
       return { mismatch: true, expectedRole, actualRole: liveRole };
     }
@@ -570,33 +573,63 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     }
   }
   const waitFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  for (const frameEl of ancestorFrames) {
-    if (typeof frameEl.scrollIntoView === 'function') {
-      frameEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    }
-  }
-  if (typeof target.scrollIntoView === 'function') {
-    target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  }
-  await waitFrame();
   let off = getViewportOffsetForElement(target);
   let r = target.getBoundingClientRect();
   let vw = window.innerWidth || 0;
   let vh = window.innerHeight || 0;
   let cx = Math.round(r.left + off.x + r.width / 2);
   let cy = Math.round(r.top + off.y + r.height / 2);
-  if (cy < 0 || cy > vh || cx < 0 || cx > vw) {
-    window.scrollBy({ left: cx - vw / 2, top: cy - vh / 2, behavior: 'instant' });
+  let inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
+  let hit = inViewport ? deepElementFromPoint(cx, cy) : null;
+  let hitMatches = !hit || hit === target || deepContains(target, hit) || deepContains(hit, target) || hit === el;
+  const alreadyVisible =
+    ancestorFrames.length === 0 &&
+    inViewport &&
+    hitMatches &&
+    r.left + off.x >= 0 &&
+    r.top + off.y >= 0 &&
+    r.right + off.x <= vw &&
+    r.bottom + off.y <= vh;
+  if (!alreadyVisible) {
+    for (const frameEl of ancestorFrames) {
+      if (typeof frameEl.scrollIntoView === 'function') {
+        frameEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      }
+    }
+    if (typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    }
     await waitFrame();
     off = getViewportOffsetForElement(target);
     r = target.getBoundingClientRect();
+    vw = window.innerWidth || 0;
+    vh = window.innerHeight || 0;
     cx = Math.round(r.left + off.x + r.width / 2);
     cy = Math.round(r.top + off.y + r.height / 2);
+    if (cy < 0 || cy > vh || cx < 0 || cx > vw) {
+      window.scrollBy({ left: cx - vw / 2, top: cy - vh / 2, behavior: 'instant' });
+      await waitFrame();
+      off = getViewportOffsetForElement(target);
+      r = target.getBoundingClientRect();
+      cx = Math.round(r.left + off.x + r.width / 2);
+      cy = Math.round(r.top + off.y + r.height / 2);
+    }
+    inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
+    hit = inViewport ? deepElementFromPoint(cx, cy) : null;
+    hitMatches = !hit || hit === target || deepContains(target, hit) || deepContains(hit, target) || hit === el;
   }
-  const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
-  const hit = inViewport ? deepElementFromPoint(cx, cy) : null;
-  const hitMatches = !hit || hit === target || deepContains(target, hit) || deepContains(hit, target) || hit === el;
-  return { x: cx, y: cy, inViewport, hitMatches, viewport: { width: vw, height: vh } };
+  const ariaAutocomplete = String(el.getAttribute('aria-autocomplete') || '').trim().toLowerCase();
+  const isCombobox =
+    String(liveRole || '').trim().toLowerCase() === 'combobox' ||
+    (Boolean(ariaAutocomplete) && ariaAutocomplete !== 'none') ||
+    Boolean(String(el.getAttribute('aria-controls') || '').trim()) ||
+    Boolean(String(el.getAttribute('aria-owns') || '').trim()) ||
+    String(el.getAttribute('aria-haspopup') || '').trim().toLowerCase() === 'listbox' ||
+    Boolean(String(el.getAttribute('list') || '').trim());
+  const hitProtected = Boolean(classifyDomSecretElement(hit).protected || classifyDomSecretElement(el).protected);
+  const url = (window.location && window.location.href) || '';
+  const title = (document && document.title) || '';
+  return { x: cx, y: cy, inViewport, hitMatches, viewport: { width: vw, height: vh }, isCombobox, hitProtected, url, title };
 }`;
 
 export const PAGE_SUMMARY_EXPRESSION = `() => ({
