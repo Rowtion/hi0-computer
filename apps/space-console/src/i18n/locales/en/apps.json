@@ -54,7 +54,7 @@
   "mcpTool.workspace_files": "Files",
   "mcpTool.human_takeover": "Takeover",
   "mcpTool.hi0_search": "Discover",
-  "mcpTool.hi0_execute": "Code Mode",
+  "mcpTool.hi0_execute": "Run Code",
   "mcpTool.hi0_screenshot": "Screenshot",
   "outputs.kind.web": "Web Pages",
   "outputs.kind.webShort": "Web",
