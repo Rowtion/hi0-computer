@@ -559,12 +559,22 @@ ensure_host_group() {
   fi
 }
 
+run_as_user_check() {
+  _user="$1"
+  shift
+  if [ "$_user" = "guiuser" ] && command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid=1000 --regid=1000 --init-groups -- "$@"
+  else
+    runuser -u "$_user" -- "$@"
+  fi
+}
+
 can_rw_dir() {
-  su -s /bin/sh "$1" -c "test -r '$2' && test -w '$2' && test -x '$2'" >/dev/null 2>&1
+  run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -w "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
 can_rx_dir() {
-  su -s /bin/sh "$1" -c "test -r '$2' && test -x '$2'" >/dev/null 2>&1
+  run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
 ensure_host_group "${HI0_HOST_GID:-}"
@@ -577,28 +587,55 @@ done
 
 # Non-invasive /workspace permissions alignment for unified guiuser:
 # On VirtioFS (apple/container), guiuser already passes r/w checks without touching host modes.
-# Only adjust the two writable output directories (non-recursively, refusing symlinks) if access is actually blocked.
-for ws_dir in /workspace/downloads /workspace/out; do
-  if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir" && ! can_rw_dir guiuser "$ws_dir"; then
-    chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
-    if ! can_rw_dir guiuser "$ws_dir"; then
-      chgrp -h guiuser "$ws_dir" >/dev/null 2>&1 || true
-      chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
-    fi
-    if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
-      setfacl -m u:guiuser:rwx "$ws_dir" >/dev/null 2>&1 || true
-    fi
-    if ! can_rw_dir guiuser "$ws_dir"; then
-      chmod 0777 "$ws_dir" >/dev/null 2>&1 || true
-    fi
-  fi
-done
+# Batch the fast-path check across all present workspace dirs into a single setpriv call,
+# and only adjust directories (non-recursively, refusing symlinks) if access is actually blocked.
+_ws_dl_ok=0
+_ws_out_ok=0
+_ws_in_ok=0
+if [ -d /workspace/downloads ] && [ ! -L /workspace/downloads ] && path_has_no_symlinks /workspace/downloads; then
+  _ws_dl_ok=1
+fi
+if [ -d /workspace/out ] && [ ! -L /workspace/out ] && path_has_no_symlinks /workspace/out; then
+  _ws_out_ok=1
+fi
+if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks /workspace/input; then
+  _ws_in_ok=1
+fi
 
-if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks /workspace/input && ! can_rx_dir guiuser /workspace/input; then
-  chmod g+rx /workspace/input >/dev/null 2>&1 || true
-  if ! can_rx_dir guiuser /workspace/input; then
-    chgrp -h guiuser /workspace/input >/dev/null 2>&1 || true
-    chmod 0755 /workspace/input >/dev/null 2>&1 || true
+_ws_fast_ok=0
+if [ "$_ws_dl_ok" = "0" ] && [ "$_ws_out_ok" = "0" ] && [ "$_ws_in_ok" = "0" ]; then
+  _ws_fast_ok=1
+elif run_as_user_check guiuser /bin/sh -c '
+  if [ "$1" = "1" ]; then test -r /workspace/downloads && test -w /workspace/downloads && test -x /workspace/downloads || exit 1; fi
+  if [ "$2" = "1" ]; then test -r /workspace/out && test -w /workspace/out && test -x /workspace/out || exit 1; fi
+  if [ "$3" = "1" ]; then test -r /workspace/input && test -x /workspace/input || exit 1; fi
+' -- "$_ws_dl_ok" "$_ws_out_ok" "$_ws_in_ok" >/dev/null 2>&1; then
+  _ws_fast_ok=1
+fi
+
+if [ "$_ws_fast_ok" = "0" ]; then
+  for ws_dir in /workspace/downloads /workspace/out; do
+    if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir" && ! can_rw_dir guiuser "$ws_dir"; then
+      chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
+      if ! can_rw_dir guiuser "$ws_dir"; then
+        chgrp -h guiuser "$ws_dir" >/dev/null 2>&1 || true
+        chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
+      fi
+      if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
+        setfacl -m u:guiuser:rwx "$ws_dir" >/dev/null 2>&1 || true
+      fi
+      if ! can_rw_dir guiuser "$ws_dir"; then
+        chmod 0777 "$ws_dir" >/dev/null 2>&1 || true
+      fi
+    fi
+  done
+
+  if [ "$_ws_in_ok" = "1" ] && ! can_rx_dir guiuser /workspace/input; then
+    chmod g+rx /workspace/input >/dev/null 2>&1 || true
+    if ! can_rx_dir guiuser /workspace/input; then
+      chgrp -h guiuser /workspace/input >/dev/null 2>&1 || true
+      chmod 0755 /workspace/input >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
@@ -611,193 +648,248 @@ fi
 HI0_GPU_MODE="${HI0_GPU:-auto}"
 export HI0_GPU="$HI0_GPU_MODE"
 if [ -d /usr/lib/wsl/lib ]; then
+  _wsl_ldconf_changed=0
   if [ ! -f /etc/ld.so.conf.d/hi0-wsl-gpu.conf ] || ! grep -qx '/usr/lib/wsl/lib' /etc/ld.so.conf.d/hi0-wsl-gpu.conf 2>/dev/null; then
     printf '/usr/lib/wsl/lib\n' > /etc/ld.so.conf.d/hi0-wsl-gpu.conf
+    _wsl_ldconf_changed=1
   fi
-  ldconfig >/dev/null 2>&1 || true
+  if [ "$_wsl_ldconf_changed" = "1" ] \
+    || [ ! -s /etc/ld.so.cache ] \
+    || [ /etc/ld.so.conf.d/hi0-wsl-gpu.conf -nt /etc/ld.so.cache ] \
+    || [ /usr/lib/wsl/lib -nt /etc/ld.so.cache ]; then
+    ldconfig >/dev/null 2>&1 || true
+  fi
 fi
 if [ -c /dev/dxg ]; then
   dxg_gid="$(stat -c '%g' /dev/dxg 2>/dev/null || true)"
   ensure_host_group "$dxg_gid"
 fi
-# Detect WSL2 vGPU/CUDA and propagate Host Egress Proxy env (HI0_EGRESS_PROXY_URL / HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY)
-# into /run/hi0-gui/gpu.json, /etc/environment, and /run/hi0-proxy.env in a single Python invocation.
+# Detect WSL2 vGPU/CUDA and persist /run/hi0-gui/gpu.json.
 python3 - "$HI0_GPU_MODE" <<'PY' || true
-import glob, json, os, shlex, subprocess, sys
+import glob, json, os, shutil, subprocess, sys
 
-
-def _detect_gpu() -> None:
-    mode = (sys.argv[1] or "auto").strip().lower()
-    has_dxg = os.path.exists("/dev/dxg")
-    wsl_lib = "/usr/lib/wsl/lib" if os.path.isdir("/usr/lib/wsl/lib") else None
-    has_d3d12_lib = bool(wsl_lib and os.path.isfile(os.path.join(wsl_lib, "libd3d12.so")))
-    has_cuda_lib = bool(
-        wsl_lib
-        and (
-            os.path.isfile(os.path.join(wsl_lib, "libcuda.so"))
-            or os.path.isfile(os.path.join(wsl_lib, "libcuda.so.1"))
-        )
+mode = (sys.argv[1] or "auto").strip().lower()
+has_dxg = os.path.exists("/dev/dxg")
+wsl_lib = "/usr/lib/wsl/lib" if os.path.isdir("/usr/lib/wsl/lib") else None
+has_d3d12_lib = bool(wsl_lib and os.path.isfile(os.path.join(wsl_lib, "libd3d12.so")))
+has_cuda_lib = bool(
+    wsl_lib
+    and (
+        os.path.isfile(os.path.join(wsl_lib, "libcuda.so"))
+        or os.path.isfile(os.path.join(wsl_lib, "libcuda.so.1"))
     )
-    has_mesa_dri = bool(
-        glob.glob("/usr/lib/*/dri/libdril_dri.so")
-        or glob.glob("/usr/lib/*/dri/d3d12_dri.so")
-        or glob.glob("/usr/lib/*/libgallium-*.so")
+)
+has_mesa_dri = bool(
+    glob.glob("/usr/lib/*/dri/libdril_dri.so")
+    or glob.glob("/usr/lib/*/dri/d3d12_dri.so")
+    or glob.glob("/usr/lib/*/libgallium-*.so")
+)
+gui_can_access = False
+if has_dxg:
+    dxg_cmd = (
+        [
+            "setpriv",
+            "--reuid=1000",
+            "--regid=1000",
+            "--init-groups",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -r /dev/dxg && test -w /dev/dxg",
+        ]
+        if shutil.which("setpriv")
+        else [
+            "runuser",
+            "-u",
+            "guiuser",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -r /dev/dxg && test -w /dev/dxg",
+        ]
     )
-    gui_can_access = False
-    if has_dxg:
-        res = subprocess.run(
-            ["su", "-s", "/bin/sh", "guiuser", "-c", "test -r /dev/dxg && test -w /dev/dxg"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        gui_can_access = res.returncode == 0
+    res = subprocess.run(
+        dxg_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    gui_can_access = res.returncode == 0
 
-    adapter = None
-    nvidia_smi = os.path.join(wsl_lib, "nvidia-smi") if wsl_lib else None
-    if has_dxg and nvidia_smi and os.path.isfile(nvidia_smi) and os.access(nvidia_smi, os.X_OK):
-        try:
-            smi = subprocess.run(
-                [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-            )
-            if smi.returncode == 0:
-                first_line = next((ln.strip() for ln in smi.stdout.splitlines() if ln.strip()), "")
-                if first_line:
-                    adapter = first_line[:120]
-        except Exception:
-            pass
+adapter = None
+available = has_dxg and has_d3d12_lib and has_mesa_dri and gui_can_access
+reason = None
+if mode in ("software", "off", "0", "false"):
+    active = False
+    backend = "software"
+    reason = f"disabled by HI0_GPU={mode}"
+elif available:
+    active = True
+    backend = "d3d12"
+else:
+    active = False
+    backend = "software"
+    if not has_dxg:
+        reason = "no /dev/dxg device"
+    elif not has_d3d12_lib:
+        reason = "missing /usr/lib/wsl/lib/libd3d12.so"
+    elif not has_mesa_dri:
+        reason = "missing Mesa Gallium DRI driver"
+    elif not gui_can_access:
+        reason = "guiuser lacks read/write access to /dev/dxg"
 
-    available = has_dxg and has_d3d12_lib and has_mesa_dri and gui_can_access
-    reason = None
-    if mode in ("software", "off", "0", "false"):
-        active = False
-        backend = "software"
-        reason = f"disabled by HI0_GPU={mode}"
-    elif available:
-        active = True
-        backend = "d3d12"
-    else:
-        active = False
-        backend = "software"
-        if not has_dxg:
-            reason = "no /dev/dxg device"
-        elif not has_d3d12_lib:
-            reason = "missing /usr/lib/wsl/lib/libd3d12.so"
-        elif not has_mesa_dri:
-            reason = "missing Mesa Gallium DRI driver"
-        elif not gui_can_access:
-            reason = "guiuser lacks read/write access to /dev/dxg"
-
-    payload = {
-        "mode": mode,
-        "available": available,
-        "active": active,
-        "backend": backend,
-        "device": "/dev/dxg" if has_dxg else None,
-        "wslLibDir": wsl_lib,
-        "cudaAvailable": bool(has_dxg and has_cuda_lib and gui_can_access),
-        "adapter": adapter,
-        "reason": reason,
-    }
-    gpu_dir = "/run/hi0-gui"
-    gpu_json = os.path.join(gpu_dir, "gpu.json")
-    if os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir):
-        tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
+payload = {
+    "mode": mode,
+    "available": available,
+    "active": active,
+    "backend": backend,
+    "device": "/dev/dxg" if has_dxg else None,
+    "wslLibDir": wsl_lib,
+    "cudaAvailable": bool(has_dxg and has_cuda_lib and gui_can_access),
+    "adapter": adapter,
+    "reason": reason,
+}
+gpu_dir = "/run/hi0-gui"
+gpu_json = os.path.join(gpu_dir, "gpu.json")
+if os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir):
+    tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
+    try:
+        os.unlink(tmp_path)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.write("\n")
+        if os.geteuid() == 0:
+            os.lchown(tmp_path, 1000, 1000)
+        os.replace(tmp_path, gpu_json)
+    except Exception:
         try:
             os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-                f.write("\n")
-            if os.geteuid() == 0:
-                os.lchown(tmp_path, 1000, 1000)
-            os.replace(tmp_path, gpu_json)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-
-
-def _sync_proxy_env() -> None:
-    def _clean(val):
-        s = (val or "").strip()
-        if not s or any(ord(c) < 32 or ord(c) == 127 for c in s):
-            return ""
-        return s
-
-    base = _clean(os.environ.get("HI0_EGRESS_PROXY_URL")) or _clean(os.environ.get("HTTP_PROXY")) or _clean(os.environ.get("http_proxy"))
-    http_p = _clean(os.environ.get("HTTP_PROXY")) or _clean(os.environ.get("http_proxy")) or base
-    https_p = _clean(os.environ.get("HTTPS_PROXY")) or _clean(os.environ.get("https_proxy")) or base
-    all_p = _clean(os.environ.get("ALL_PROXY")) or _clean(os.environ.get("all_proxy")) or base
-    no_p = _clean(os.environ.get("NO_PROXY")) or _clean(os.environ.get("no_proxy")) or "localhost,127.0.0.1,::1,.localhost"
-    proxy_active = bool(http_p or https_p or all_p)
-
-    proxy_keys = {
-        "HI0_EGRESS_PROXY_URL",
-        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-    }
-
-    pairs = []
-    if proxy_active:
-        if base:
-            pairs.append(("HI0_EGRESS_PROXY_URL", base))
-        if http_p:
-            pairs.extend([("HTTP_PROXY", http_p), ("http_proxy", http_p)])
-        if https_p:
-            pairs.extend([("HTTPS_PROXY", https_p), ("https_proxy", https_p)])
-        if all_p:
-            pairs.extend([("ALL_PROXY", all_p), ("all_proxy", all_p)])
-        pairs.extend([("NO_PROXY", no_p), ("no_proxy", no_p)])
-
-    env_file = "/etc/environment"
-    if not os.path.islink(env_file):
-        kept = []
-        if os.path.isfile(env_file):
-            with open(env_file, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    k = line.split("=", 1)[0].strip() if "=" in line else ""
-                    if k not in proxy_keys:
-                        kept.append(line.rstrip("\r\n"))
-        for k, v in pairs:
-            kept.append(f"{k}={v}")
-        tmp_env = f"{env_file}.tmp.{os.getpid()}"
-        with open(tmp_env, "w", encoding="utf-8") as f:
-            f.write("\n".join(kept) + "\n")
-        os.chmod(tmp_env, 0o644)
-        os.replace(tmp_env, env_file)
-
-    proxy_env_sh = "/run/hi0-proxy.env"
-    if proxy_active:
-        tmp_sh = f"{proxy_env_sh}.tmp.{os.getpid()}"
-        with open(tmp_sh, "w", encoding="utf-8") as f:
-            for k, v in pairs:
-                f.write(f"export {k}={shlex.quote(v)}\n")
-        os.chmod(tmp_sh, 0o644)
-        os.replace(tmp_sh, proxy_env_sh)
-    elif os.path.exists(proxy_env_sh) and not os.path.islink(proxy_env_sh):
-        try:
-            os.unlink(proxy_env_sh)
         except OSError:
             pass
+        raise
+PY
 
+# Enrich /run/hi0-gui/gpu.json with the cosmetic nvidia-smi adapter name asynchronously
+# off the boot critical path, under a capability-dropped guiuser process.
+if [ -e /dev/dxg ] && [ -f /usr/lib/wsl/lib/nvidia-smi ] && [ -x /usr/lib/wsl/lib/nvidia-smi ] && [ -d /run/hi0-gui ] && [ ! -L /run/hi0-gui ]; then
+  setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all -- \
+    env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN \
+    python3 -c '
+import json, os, subprocess, sys
 
+nvidia_smi, gpu_json = sys.argv[1], sys.argv[2]
+gpu_dir = os.path.dirname(gpu_json)
 try:
-    _detect_gpu()
+    smi = subprocess.run(
+        [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        timeout=2.0,
+    )
+    if smi.returncode != 0:
+        sys.exit(0)
+    first_line = next((ln.strip() for ln in smi.stdout.splitlines() if ln.strip()), "")
+    if not first_line:
+        sys.exit(0)
+    adapter = first_line[:120]
+    if not (os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir)):
+        sys.exit(0)
+    rfd = os.open(gpu_json, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(rfd, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        sys.exit(0)
+    data["adapter"] = adapter
+    tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
+    try:
+        os.unlink(tmp_path)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, gpu_json)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 except Exception:
     pass
+' /usr/lib/wsl/lib/nvidia-smi /run/hi0-gui/gpu.json </dev/null >/dev/null 2>&1 &
+fi
 
-try:
-    _sync_proxy_env()
-except Exception:
-    pass
+# Propagate Host Egress Proxy env (HI0_EGRESS_PROXY_URL / HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY)
+# into /etc/environment and /run/hi0-proxy.env so shells, sudo apt-get, and GUI apps traverse HostEgressProxy.
+python3 - <<'PY' || true
+import os, shlex
+
+def _clean(val):
+    s = (val or "").strip()
+    if not s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return ""
+    return s
+
+base = _clean(os.environ.get("HI0_EGRESS_PROXY_URL")) or _clean(os.environ.get("HTTP_PROXY")) or _clean(os.environ.get("http_proxy"))
+http_p = _clean(os.environ.get("HTTP_PROXY")) or _clean(os.environ.get("http_proxy")) or base
+https_p = _clean(os.environ.get("HTTPS_PROXY")) or _clean(os.environ.get("https_proxy")) or base
+all_p = _clean(os.environ.get("ALL_PROXY")) or _clean(os.environ.get("all_proxy")) or base
+no_p = _clean(os.environ.get("NO_PROXY")) or _clean(os.environ.get("no_proxy")) or "localhost,127.0.0.1,::1,.localhost"
+proxy_active = bool(http_p or https_p or all_p)
+
+proxy_keys = {
+    "HI0_EGRESS_PROXY_URL",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+}
+
+pairs = []
+if proxy_active:
+    if base:
+        pairs.append(("HI0_EGRESS_PROXY_URL", base))
+    if http_p:
+        pairs.extend([("HTTP_PROXY", http_p), ("http_proxy", http_p)])
+    if https_p:
+        pairs.extend([("HTTPS_PROXY", https_p), ("https_proxy", https_p)])
+    if all_p:
+        pairs.extend([("ALL_PROXY", all_p), ("all_proxy", all_p)])
+    pairs.extend([("NO_PROXY", no_p), ("no_proxy", no_p)])
+
+env_file = "/etc/environment"
+if not os.path.islink(env_file):
+    kept = []
+    if os.path.isfile(env_file):
+        with open(env_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                k = line.split("=", 1)[0].strip() if "=" in line else ""
+                if k not in proxy_keys:
+                    kept.append(line.rstrip("\r\n"))
+    for k, v in pairs:
+        kept.append(f"{k}={v}")
+    tmp_env = f"{env_file}.tmp.{os.getpid()}"
+    with open(tmp_env, "w", encoding="utf-8") as f:
+        f.write("\n".join(kept) + "\n")
+    os.chmod(tmp_env, 0o644)
+    os.replace(tmp_env, env_file)
+
+proxy_env_sh = "/run/hi0-proxy.env"
+if proxy_active:
+    tmp_sh = f"{proxy_env_sh}.tmp.{os.getpid()}"
+    with open(tmp_sh, "w", encoding="utf-8") as f:
+        for k, v in pairs:
+            f.write(f"export {k}={shlex.quote(v)}\n")
+    os.chmod(tmp_sh, 0o644)
+    os.replace(tmp_sh, proxy_env_sh)
+elif os.path.exists(proxy_env_sh) and not os.path.islink(proxy_env_sh):
+    try:
+        os.unlink(proxy_env_sh)
+    except OSError:
+        pass
 PY
 
 # WSL2 cgroupv2 confinement: prepare dedicated cgroup before firewall rules reference it
