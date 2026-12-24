@@ -118,13 +118,6 @@ export interface AgentActivityDrawerProps {
   onOpenOutput: (path: string) => void;
   onViewOutputs?: () => void;
   onExpandWindow?: (initialView?: 'stream' | 'gallery') => void;
-  toasts?: ReadonlyArray<{
-    id: string;
-    title: string;
-    body?: string;
-    tone: 'info' | 'success' | 'warning';
-  }>;
-  onDismissToast?: (id: string) => void;
 }
 
 const DRAWER_FILE_PREVIEW_LIMIT = 12;
@@ -274,8 +267,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   onViewOutputs,
   onExpandWindow,
   liveHierarchies: liveHierarchiesProp,
-  toasts = [],
-  onDismissToast,
 }: AgentActivityDrawerProps) {
   const { t, tp, locale } = useI18n();
   const { notifyWarning } = useActionFeedback();
@@ -775,7 +766,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     isBlocked,
     isPaused,
     isLockedMode,
-    toastCount: toasts.length,
+    toastCount: 0,
   });
 
   if (!shouldRenderIsland) {
@@ -1479,43 +1470,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                 )}
               </m.button>
             ) : null}
-          </AnimatePresence>
-        </div>
-
-        <div className="hi0-di-toast-tray" aria-live="polite" aria-label={t('desktop.notifications.aria')}>
-          <AnimatePresence initial={false}>
-            {toasts.map((toast) => (
-              <m.div
-                key={toast.id}
-                layout={reducedMotion ? false : 'position'}
-                className="hi0-di-toast"
-                data-tone={toast.tone}
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -12, scale: 0.94 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -10, scale: 0.92 }}
-                transition={
-                  reducedMotion
-                    ? { duration: 0.1 }
-                    : { type: 'spring', stiffness: 380, damping: 30, mass: 0.78 }
-                }
-              >
-                <span className="hi0-di-toast__dot" data-tone={toast.tone} aria-hidden="true" />
-                <div className="hi0-di-toast__copy">
-                  <strong className="hi0-di-toast__title">{toast.title}</strong>
-                  {toast.body ? <span className="hi0-di-toast__body">{toast.body}</span> : null}
-                </div>
-                {onDismissToast ? (
-                  <button
-                    type="button"
-                    className="hi0-di-micro-btn"
-                    aria-label={t('notifications.closeAria')}
-                    onClick={() => onDismissToast(toast.id)}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                ) : null}
-              </m.div>
-            ))}
           </AnimatePresence>
         </div>
       </div>

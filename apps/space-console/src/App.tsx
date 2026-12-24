@@ -67,7 +67,12 @@ import {
   SystemLauncherIcon,
   SystemSettingsIcon,
 } from './AppIcon';
-import { AgentActivityDrawer } from './agent-island';
+import {
+  AgentActivityDrawer,
+  DesktopToastLayer,
+  shouldShowFullscreenExitZone,
+  type DesktopToastOffset,
+} from './agent-island';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import type {
   BlockedAgentNotice,
@@ -131,7 +136,7 @@ import {
   type GuestAppInfo,
 } from './app-catalog';
 import { applyHostSuggestedLocale, formatTime, setLocale, t as i18nT, useI18n } from './i18n';
-import { useActionFeedback } from './lib/action-feedback';
+import { useActionFeedback, type DesktopToastInput } from './lib/action-feedback';
 import {
   appendViewerTokenToUrl,
   hubFetch,
@@ -670,11 +675,29 @@ export function App() {
   }, []);
   const {
     toasts,
-    pushToast: pushDesktopToast,
+    pushToast: pushFeedbackToast,
     dismissToast,
     notifyWarning,
   } = useActionFeedback();
+  const setupModalOpenRef = useRef(false);
+  const pendingSetupToastsRef = useRef<
+    Array<{ toast: DesktopToastInput; durationMs: number }>
+  >([]);
   const seenLaunchIssuesRef = useRef<Set<string>>(new Set());
+
+  const pushDesktopToast = useCallback(
+    (toast: DesktopToastInput, durationMs = 5500) => {
+      if (setupModalOpenRef.current) {
+        pendingSetupToastsRef.current = [
+          ...pendingSetupToastsRef.current.slice(-2),
+          { toast, durationMs },
+        ];
+        return;
+      }
+      pushFeedbackToast(toast, durationMs);
+    },
+    [pushFeedbackToast],
+  );
 
   const handleSpaceFilesUploaded = useCallback(
     (result: SpaceUploadBatchResult) => {
@@ -2801,6 +2824,16 @@ export function App() {
   const agentActive = controlState === 'AGENT_CONTROL';
   const agentWorking = agentActive;
   const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
+  setupModalOpenRef.current = setupModalOpen;
+
+  useEffect(() => {
+    if (setupModalOpen || pendingSetupToastsRef.current.length === 0) return;
+    const queued = pendingSetupToastsRef.current;
+    pendingSetupToastsRef.current = [];
+    for (const entry of queued) {
+      pushDesktopToast(entry.toast, entry.durationMs);
+    }
+  }, [setupModalOpen, pushDesktopToast]);
   // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
   // unlocks pointer/keyboard interaction in-place without switching back to classic desktop.
   const agentStageMode =
@@ -3097,6 +3130,49 @@ export function App() {
     (controlState === 'HUMAN_TAKEOVER' && controlLocked) ||
     toasts.length > 0;
 
+  const fsExitZoneVisible = shouldShowFullscreenExitZone({
+    hasFullscreenWindow: Boolean(fullscreenWindow),
+    settingsOpen,
+    launcherOpen,
+    quickLookOpen: Boolean(quickLookPath),
+    activityOpen: activityFullscreenOpen,
+    handoffVisible,
+    folderApprovalVisible,
+    setupModalOpen,
+    confirmUninstallOpen: confirmUninstallApp !== null,
+  });
+
+  useEffect(() => {
+    if (!fsExitZoneVisible) {
+      setFsBarPeek(false);
+    }
+  }, [fsExitZoneVisible]);
+
+  const toastTopOffset: DesktopToastOffset = (() => {
+    if (
+      settingsOpen ||
+      launcherOpen ||
+      Boolean(quickLookPath) ||
+      activityFullscreenOpen ||
+      confirmUninstallApp !== null
+    ) {
+      return 'none';
+    }
+    if (handoffVisible || folderApprovalVisible) {
+      return 'handoff';
+    }
+    const islandVisible =
+      !fullscreenWindow &&
+      !setupModalOpen &&
+      (!ambientDynamicIslandHidden ||
+        activityDrawerOpen ||
+        stageNeedsYouCount > 0 ||
+        Boolean(blockedNotice) ||
+        controlState === 'PAUSED' ||
+        (controlState === 'HUMAN_TAKEOVER' && controlLocked));
+    return islandVisible ? 'island' : 'none';
+  })();
+
   const shownWallpaper = useWallpaper((s) => s.shown);
   const wallpaperAmbientAccent = useMemo(
     () => resolveWallpaperAmbientAccent(shownWallpaper, theme),
@@ -3234,13 +3310,6 @@ export function App() {
     setActivityDrawerOpen(false);
     openNativeApp('activity');
   }, [openNativeApp]);
-
-  const handleDrawerDismissToast = useCallback(
-    (id: string) => {
-      dismissToast(id);
-    },
-    [dismissToast],
-  );
 
   const handleStreamOpenActivity = useCallback(() => {
     setActivityDrawerOpen(false);
@@ -3612,10 +3681,16 @@ export function App() {
             onOpenOutput={handleDrawerOpenOutput}
             onViewOutputs={handleDrawerViewOutputs}
             onExpandWindow={handleDrawerExpandWindow}
-            toasts={toasts}
-            onDismissToast={handleDrawerDismissToast}
           />
         </>
+      ) : null}
+
+      {!setupModalOpen ? (
+        <DesktopToastLayer
+          toasts={toasts}
+          topBarOffset={toastTopOffset}
+          onDismissToast={dismissToast}
+        />
       ) : null}
       {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && !hasActivityEntries ? (
         <div className="hi0-stage-pill" role="status">
@@ -3726,33 +3801,35 @@ export function App() {
       {/* Fullscreen Top Edge Exit Bar & Bottom Dock Reveal Sensor */}
       {fullscreenWindow ? (
         <>
-          <div
-            className="hi0-fs-exit-zone"
-            data-visible={fsBarPeek}
-            onMouseEnter={() => setFsBarPeek(true)}
-            onMouseLeave={() => setFsBarPeek(false)}
-          >
-            <div className="hi0-fs-exit-pill">
-              <span className="hi0-fs-exit-pill__title">
-                {fullscreenWindow.title || fullscreenWindow.appId || t('desktop.fullscreen.fallbackTitle')}
-              </span>
-              <button
-                type="button"
-                className="hi0-fs-exit-pill__btn"
-                onClick={() => fullscreenWindow.setFullscreen(false)}
-              >
-                {t('desktop.fullscreen.exit')}
-              </button>
-              <button
-                type="button"
-                className="hi0-fs-exit-pill__close"
-                aria-label={t('desktop.fullscreen.closeAria')}
-                onClick={() => fullscreenWindow.close()}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
+          {fsExitZoneVisible ? (
+            <div
+              className="hi0-fs-exit-zone"
+              data-visible={fsBarPeek}
+              onMouseEnter={() => setFsBarPeek(true)}
+              onMouseLeave={() => setFsBarPeek(false)}
+            >
+              <div className="hi0-fs-exit-pill">
+                <span className="hi0-fs-exit-pill__title">
+                  {fullscreenWindow.title || fullscreenWindow.appId || t('desktop.fullscreen.fallbackTitle')}
+                </span>
+                <button
+                  type="button"
+                  className="hi0-fs-exit-pill__btn"
+                  onClick={() => fullscreenWindow.setFullscreen(false)}
+                >
+                  {t('desktop.fullscreen.exit')}
+                </button>
+                <button
+                  type="button"
+                  className="hi0-fs-exit-pill__close"
+                  aria-label={t('desktop.fullscreen.closeAria')}
+                  onClick={() => fullscreenWindow.close()}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </div>
             </div>
-          </div>
+          ) : null}
           <div
             className="hi0-dock-reveal-zone"
             aria-hidden="true"
