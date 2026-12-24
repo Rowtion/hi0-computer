@@ -739,6 +739,7 @@ export function App() {
   const managedAgent = useManagedAgent(!embedMode);
   const desktopCustom = useDesktopCustomization(!embedMode);
   const [liveVoiceActive, setLiveVoiceActive] = useState(false);
+  const [autoStartVoiceSeq, setAutoStartVoiceSeq] = useState(0);
   const [browserCanvasSummary, setBrowserCanvasSummary] = useState<ActiveBrowserCanvasSummary>({
     tabCount: 0,
     minimized: false,
@@ -3416,6 +3417,7 @@ export function App() {
         heartbeat={managedAgent.stageHeartbeat}
         sidecarStream={managedAgent.stageSidecar}
         requestedStage={orbRequestedStage}
+        autoStartVoiceSeq={autoStartVoiceSeq}
         onObstacleRectChange={handleOrbObstacleRectChange}
         onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
@@ -3950,6 +3952,21 @@ export function App() {
               void refreshMcpClients();
               void refreshStatus();
               void managedAgent.refreshStatus();
+            }}
+            onStartVoiceSession={() => {
+              try {
+                localStorage.setItem('hi0.onboarding.v1.done', 'true');
+              } catch {
+                // Ignore
+              }
+              setDesktopRevealing(true);
+              window.setTimeout(() => setDesktopRevealing(false), 640);
+              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+              setOsOnboardingOpen(false);
+              void refreshMcpClients();
+              void refreshStatus();
+              void managedAgent.refreshStatus();
+              setAutoStartVoiceSeq((prev) => prev + 1);
             }}
             onClose={() => {
               setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));

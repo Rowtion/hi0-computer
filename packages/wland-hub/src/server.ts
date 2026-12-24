@@ -123,6 +123,8 @@ import {
 } from './connectors/index.js';
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
+import { GeminiKeyVault, type GeminiKeyVaultOptions } from './gemini-key-vault.js';
+import { createGeminiKeyRouteController } from './routes/gemini-key-routes.js';
 import {
   createManagedLiveWebSocketController,
   type ManagedLiveWebSocketController,
@@ -421,6 +423,10 @@ export interface HubServerOptions {
   managedAgentHooks?: DefaultManagedBackendHooks;
   managedSseHeartbeatMs?: number;
   connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
+  /** Optional GeminiKeyVault overrides (e.g. native helper path or masterKey in tests). */
+  geminiKeyVaultOptions?: Omit<GeminiKeyVaultOptions, 'baseDataDir'>;
+  /** Optional fetch override for `/api/gemini/key` validation in isolated tests. */
+  geminiFetchImpl?: typeof fetch;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -2572,6 +2578,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       },
   });
 
+  const geminiKeyVault = new GeminiKeyVault({
+    baseDataDir: options.baseDataDir,
+    ...options.geminiKeyVaultOptions,
+  });
+
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
@@ -2608,6 +2619,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     },
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
+    secretStore: geminiKeyVault.toProviderSecretStore(),
     sharedCapabilities: hubSharedCapabilities.registry,
     extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });
@@ -2616,6 +2628,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
     host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+  });
+  const geminiKeyRoutes = createGeminiKeyRouteController({
+    vault: geminiKeyVault,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    fetchImpl: options.geminiFetchImpl,
   });
   const connectorRoutes = createConnectorRouteController({
     connectors: connectorSubsystem,
@@ -4057,6 +4076,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (await handleSpaceRoutes(req, res, url)) {
       return;
     }
+
+    if (await geminiKeyRoutes.handleRequest(req, res, url)) return;
 
     if (await managedAgentRoutes.handleRequest(req, res, url)) return;
 

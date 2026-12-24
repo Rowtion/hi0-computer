@@ -548,6 +548,8 @@ export interface SpiritOrbDockProps {
   onObstacleRectChange?: (rect: ViewportObstacleBox | null) => void;
   initialStage?: SpiritOrbStage | 'voice';
   requestedStage?: { stage: SpiritOrbStage | 'voice'; seq: number } | null;
+  /** Monotonically incremented sequence number to trigger starting a Gemini Live voice session (e.g. from onboarding). */
+  autoStartVoiceSeq?: number;
   onStageChange?: (stage: SpiritOrbStage) => void;
   onDismissSidecar?: (queryId?: string) => void;
   onSendPrompt: (
@@ -600,6 +602,7 @@ export function SpiritOrbDock({
   onObstacleRectChange,
   initialStage = 'orb',
   requestedStage,
+  autoStartVoiceSeq = 0,
   onStageChange,
   onDismissSidecar,
   onSendPrompt,
@@ -769,6 +772,21 @@ export function SpiritOrbDock({
       liveVoice.stop();
     }
   }, [liveVoice, suspendVoice]);
+
+  const lastHandledAutoStartVoiceSeqRef = useRef<number>(autoStartVoiceSeq);
+  useEffect(() => {
+    if (
+      autoStartVoiceSeq > 0 &&
+      autoStartVoiceSeq !== lastHandledAutoStartVoiceSeqRef.current &&
+      !suspendVoice &&
+      visible
+    ) {
+      lastHandledAutoStartVoiceSeqRef.current = autoStartVoiceSeq;
+      if (!liveVoice.active) {
+        liveVoice.start();
+      }
+    }
+  }, [autoStartVoiceSeq, liveVoice, suspendVoice, visible]);
 
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
 

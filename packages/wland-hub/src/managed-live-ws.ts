@@ -2939,7 +2939,7 @@ export function createManagedLiveWebSocketController(
   return {
     path: MANAGED_LIVE_WS_PATH,
     handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): boolean {
-      if (url.pathname !== MANAGED_LIVE_WS_PATH) {
+      if (url.pathname !== MANAGED_LIVE_WS_PATH && url.pathname !== '/ws/gemini/live') {
         return false;
       }
       if (closed) {

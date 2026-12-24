@@ -960,6 +960,128 @@
   color: var(--ob-ink-strong);
 }
 
+.hi0-os-ob__vault-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ob-ink-muted);
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--ob-ghost-hover);
+  width: fit-content;
+}
+
+.hi0-os-ob__voice-key-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ob-ink-muted);
+}
+
+.hi0-os-ob__voice-key-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.hi0-os-ob__voice-key-masked {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: var(--ob-ink-strong);
+  opacity: 0.85;
+}
+
+.hi0-os-ob__mic-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--ob-ghost-hover);
+  border: 1px solid var(--ob-border-subtle, rgba(128, 128, 128, 0.16));
+}
+
+.hi0-os-ob__mic-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hi0-os-ob__mic-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__mic-meter-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ob-border-subtle, rgba(128, 128, 128, 0.2));
+  overflow: hidden;
+}
+
+.hi0-os-ob__mic-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--hi0-accent, #1868c4);
+  transition: width 70ms linear;
+}
+
+.hi0-os-ob__mic-hint {
+  font-size: 12px;
+  color: var(--ob-ink-muted);
+  line-height: 1.45;
+}
+
+.hi0-os-ob__mic-denied {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--hi0-danger-border, rgba(220, 38, 38, 0.35));
+  background: var(--hi0-danger-bg, rgba(220, 38, 38, 0.08));
+}
+
+.hi0-os-ob__mic-denied-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__mic-denied-body {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ob-ink-muted);
+}
+
+.hi0-os-ob__mic-denied-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.hi0-os-ob__voice-cta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .hi0-os-ob__mcp-link {
   border: 0;
   background: transparent;
