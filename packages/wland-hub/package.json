@@ -23,7 +23,7 @@
     "build": "tsc -p tsconfig.json && node scripts/build-mcp-app.mjs",
     "build:mcp-app": "node scripts/build-mcp-app.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test tests/*.test.ts",
+    "test": "node scripts/run-tests.mjs",
     "start": "node dist/cli.js"
   },
   "dependencies": {

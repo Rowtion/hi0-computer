@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
@@ -328,11 +337,25 @@ export function upsertTomlStdioMcpServer(
 function writeFileAtomic(filePath: string, content: string): void {
   const dir = dirname(filePath);
   if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  const tmp = `${filePath}.hi0tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
-  writeFileSync(tmp, content, 'utf8');
+  const tmp = `${filePath}.hi0tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      // Non-fatal on restricted filesystems
+    }
+  }
   renameSync(tmp, filePath);
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // Non-fatal on restricted filesystems
+    }
+  }
 }
 
 function stripJsonComments(input: string): string {
