@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AnimatePresence,
+  LayoutGroup,
   m,
   useReducedMotion,
 } from 'motion/react';
@@ -34,7 +35,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Tooltip } from '../ui';
+import { Button, Tooltip } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import {
   DynamicIslandConnectView,
@@ -64,6 +65,8 @@ export interface AgentActivityDrawerProps {
   fullscreenOverlayActive?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  requestedTab?: { tab: 'stream' | 'connect'; seq: number } | null;
+  onOpenMcpSettings?: () => void;
   controlState: ControlState;
   controlLocked?: boolean;
   agentStageActive?: boolean;
@@ -217,6 +220,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   fullscreenOverlayActive = false,
   open,
   onOpenChange,
+  requestedTab = null,
+  onOpenMcpSettings,
   controlState,
   controlLocked = false,
   agentStageActive = false,
@@ -260,9 +265,22 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   const entries = entriesProp ?? storeEntries;
   const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const egressMode = useHubStatusSelector((s) => s.egressMode);
-  const [expandedView, setExpandedView] = useState<'activity' | 'connect'>('activity');
+  const [expandedView, setExpandedView] = useState<'activity' | 'connect'>(() => {
+    if (requestedTab?.tab === 'connect') return 'connect';
+    if (
+      open &&
+      mcpClientsLoaded &&
+      connectedAgentCount === 0 &&
+      entries.length === 0 &&
+      recentOutputs.length === 0
+    ) {
+      return 'connect';
+    }
+    return 'activity';
+  });
   const [userFilter, setUserFilter] = useState<string>('all');
   const prevOpenRef = useRef(open);
+  const lastRequestedTabSeqRef = useRef<number | null>(requestedTab?.seq ?? null);
   const islandRef = useRef<HTMLDivElement>(null);
 
   const runningEntry = useMemo(
@@ -481,13 +499,22 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     !isUnconnectedSystem;
 
   useEffect(() => {
+    const hasNewRequest =
+      Boolean(requestedTab) && requestedTab!.seq !== lastRequestedTabSeqRef.current;
+    if (hasNewRequest && requestedTab) {
+      lastRequestedTabSeqRef.current = requestedTab.seq;
+      setExpandedView(requestedTab.tab === 'connect' ? 'connect' : 'activity');
+      prevOpenRef.current = open;
+      return;
+    }
+
     if (open && !prevOpenRef.current) {
       setExpandedView(isEmptyUnconnected ? 'connect' : 'activity');
     } else if (!open) {
       setExpandedView('activity');
     }
     prevOpenRef.current = open;
-  }, [open, isEmptyUnconnected]);
+  }, [open, isEmptyUnconnected, requestedTab]);
 
   const islandState:
     | 'blocked'
@@ -715,6 +742,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     <div
       ref={islandRef}
       className="hi0-di-anchor arc-ui"
+      data-open={open ? 'true' : undefined}
       data-handoff-active={handoffActive ? 'true' : undefined}
       data-fullscreen-overlay={fullscreenOverlayActive ? 'true' : undefined}
       role="region"
@@ -968,31 +996,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     </button>
                   ) : null}
                 </m.div>
-              ) : expandedView === 'connect' ? (
-                <m.div
-                  key="mode-expanded-connect"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-expanded"
-                  style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
-                  initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
-                  animate={{
-                    opacity: 1,
-                    scale: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
-                  }}
-                  exit={{
-                    opacity: 0,
-                    scale: reducedMotion ? 1 : 0.97,
-                    transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
-                  }}
-                >
-                  <DynamicIslandConnectView
-                    clients={hostMcpClients}
-                    customUsers={customAgentUsers}
-                    onClose={() => onOpenChange(false)}
-                    onAgentChanged={onAgentChanged}
-                  />
-                </m.div>
               ) : (
                 <m.div
                   key="mode-expanded"
@@ -1012,32 +1015,74 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   }}
                 >
                   <div className="hi0-di-expanded__bar">
-                    <div className="hi0-di-expanded__heading">
-                      <span
-                        className="hi0-di-status-dot"
-                        data-tone={
-                          isPaused || isLockedMode
-                            ? 'amber'
-                            : isUnconnectedSystem
-                              ? 'red'
-                              : 'ready'
-                        }
-                        aria-hidden="true"
-                      />
-                      <span className="hi0-di-expanded__title">
-                        {isVisuallyWorking || entries.length > 0
-                          ? pillUser.label
-                          : t('drawer.tab.stream')}
-                      </span>
-                      {visibleEntries.length > 0 ? (
-                        <span className="hi0-di-pill-badge">
-                          <RollingNumber value={String(visibleEntries.length)} />
-                        </span>
-                      ) : null}
-                    </div>
+                    <LayoutGroup id="hi0-di-tabs">
+                      <div className="hi0-di-tabs" role="tablist" aria-label={t('drawer.viewSwitchAria')}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          role="tab"
+                          aria-selected={expandedView === 'activity'}
+                          className="hi0-di-tab"
+                          data-active={expandedView === 'activity'}
+                          onClick={() => setExpandedView('activity')}
+                        >
+                          {expandedView === 'activity' ? (
+                            <m.span
+                              layoutId="hi0-di-tab-thumb"
+                              className="hi0-di-tab__thumb"
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0 }
+                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                              }
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                          <span className="hi0-di-tab__label">
+                            {visibleEntries.length > 0
+                              ? t('drawer.tab.streamCount', { count: visibleEntries.length })
+                              : t('drawer.tab.stream')}
+                          </span>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          role="tab"
+                          aria-selected={expandedView === 'connect'}
+                          className="hi0-di-tab"
+                          data-active={expandedView === 'connect'}
+                          data-action="open-connect"
+                          onClick={() => setExpandedView('connect')}
+                        >
+                          {expandedView === 'connect' ? (
+                            <m.span
+                              layoutId="hi0-di-tab-thumb"
+                              className="hi0-di-tab__thumb"
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0 }
+                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                              }
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                          <span className="hi0-di-tab__label">
+                            <span>{t('drawer.tab.agents')}</span>
+                            {connectedAgentCount > 0 ? (
+                              <>
+                                <span className="hi0-di-tab__agent-dot" aria-hidden="true" />
+                                <span className="hi0-di-tab__agent-count tabular-nums">
+                                  {connectedAgentCount}
+                                </span>
+                              </>
+                            ) : null}
+                          </span>
+                        </Button>
+                      </div>
+                    </LayoutGroup>
 
                     <div className="hi0-di-expanded__tools">
-                      {isPaused && onResumeAgent ? (
+                      {expandedView === 'activity' && isPaused && onResumeAgent ? (
                         <Tooltip content={t('drawer.action.resume')}>
                           <button
                             type="button"
@@ -1051,7 +1096,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                           </button>
                         </Tooltip>
                       ) : null}
-                      {isVisuallyWorking && !isPaused && stopActionHandler ? (
+                      {expandedView === 'activity' && isVisuallyWorking && !isPaused && stopActionHandler ? (
                         <Tooltip content={t('drawer.action.stop')}>
                           <button
                             type="button"
@@ -1064,7 +1109,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                           </button>
                         </Tooltip>
                       ) : null}
-                      {isAwaitingHuman ? (
+                      {expandedView === 'activity' && isAwaitingHuman ? (
                         <Tooltip content={t('drawer.action.handBack')}>
                           <button
                             type="button"
@@ -1077,7 +1122,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                             <span>{t('drawer.action.handBack')}</span>
                           </button>
                         </Tooltip>
-                      ) : isHumanLocked ? (
+                      ) : expandedView === 'activity' && isHumanLocked ? (
                         <Tooltip content={t('drawer.action.unlock')}>
                           <m.button
                             key="lock-active"
@@ -1099,7 +1144,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                             <Lock size={11.5} strokeWidth={2.35} aria-hidden="true" />
                           </m.button>
                         </Tooltip>
-                      ) : !isVisuallyWorking && !isPaused && onLockHuman ? (
+                      ) : expandedView === 'activity' && !isVisuallyWorking && !isPaused && onLockHuman ? (
                         <Tooltip content={t('drawer.action.lockTitle')}>
                           <button
                             type="button"
@@ -1138,6 +1183,18 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       </Tooltip>
                     </div>
                   </div>
+
+                  {expandedView === 'connect' ? (
+                    <DynamicIslandConnectView
+                      clients={hostMcpClients}
+                      customUsers={customAgentUsers}
+                      onClose={() => onOpenChange(false)}
+                      onManageInSettings={onOpenMcpSettings}
+                      onAgentChanged={onAgentChanged}
+                      hideHeaderBar
+                    />
+                  ) : (
+                    <>
 
                   <AnimatePresence mode="popLayout" initial={false}>
                     {isLockedMode || isPaused ? (
@@ -1230,6 +1287,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       </button>
                     </div>
                   ) : null}
+                    </>
+                  )}
                 </m.div>
               )}
             </AnimatePresence>
