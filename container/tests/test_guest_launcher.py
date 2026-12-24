@@ -2204,6 +2204,177 @@ Exec={plain_bin} --foo %U
             self.assertEqual(env_missing["services"], [])
             self.assertEqual(env_missing["systemPackageCount"], 0)
 
+    def test_token_file_and_fd_loading_refuses_symlinks_and_scrubs_environ(self) -> None:
+        token_val = "file-loaded-secret-token-123456"
+        token_path = os.path.join(self.tmp.name, "launcher.token")
+        with open(token_path, "w", encoding="utf-8") as f:
+            f.write(token_val + "\n")
+        os.chmod(token_path, 0o600)
+
+        # Symlink target must be refused
+        symlink_path = os.path.join(self.tmp.name, "launcher-link.token")
+        os.symlink(token_path, symlink_path)
+        self.assertEqual(guest_launcher._read_token_file_no_symlink(symlink_path), "")
+
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HI0_LAUNCHER_TOKEN_FILE": token_path,
+                    "HI0_LAUNCHER_TOKEN_UNLINK": "1",
+                    "HI0_LAUNCHER_TOKEN": "should-be-scrubbed",
+                },
+            ):
+                loaded = guest_launcher.init_launcher_token()
+                self.assertEqual(loaded, token_val)
+                self.assertNotIn("HI0_LAUNCHER_TOKEN", os.environ)
+                self.assertNotIn("HI0_LAUNCHER_TOKEN_FILE", os.environ)
+                self.assertNotIn("HI0_LAUNCHER_TOKEN_UNLINK", os.environ)
+                self.assertFalse(os.path.exists(token_path), "Token file must be unlinked when unlink=1")
+
+            # FD loading reads token from pipe and closes FD
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, b"fd-secret-token-789\n")
+            os.close(w_fd)
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN_FD": str(r_fd)}):
+                loaded_fd = guest_launcher.init_launcher_token()
+                self.assertEqual(loaded_fd, "fd-secret-token-789")
+                self.assertNotIn("HI0_LAUNCHER_TOKEN_FD", os.environ)
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+
+    def test_auth_proxy_unix_backend_so_peercred_and_proc_environ_isolation(self) -> None:
+        import socket
+        import subprocess
+        import time
+
+        token_val = "proxy-secret-token-abcdef0123456789"
+        sock_path = os.path.join(self.tmp.name, "backend.sock")
+        seen_headers: list[dict[str, str]] = []
+
+        class RecordingBackendHandler(guest_launcher.Handler):
+            def do_GET(self) -> None:
+                if not self._authorize_request():
+                    return
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                self._send_json(200, {"ok": True, "waylandReady": True})
+
+        backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(sock_path, RecordingBackendHandler)
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.AuthProxyHandler)
+        proxy_srv.daemon_threads = True
+        setattr(proxy_srv, "backend_socket", sock_path)
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        token_path = os.path.join(self.tmp.name, "proxy.token")
+        with open(token_path, "w", encoding="utf-8") as f:
+            f.write(token_val + "\n")
+        os.chmod(token_path, 0o600)
+
+        try:
+            guest_launcher.init_launcher_token(token_file=token_path, unlink=True)
+            self.assertFalse(os.path.exists(token_path))
+
+            # Unauthenticated request -> 403
+            with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                urllib.request.urlopen(f"http://127.0.0.1:{proxy_port}/health", timeout=5)
+            self.assertEqual(ctx_unauth.exception.code, 403)
+
+            # Authenticated request -> 200 and X-Hi0-Launcher-Token stripped before reaching backend
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{proxy_port}/health",
+                headers={"X-Hi0-Launcher-Token": token_val},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                payload = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            self.assertEqual(len(seen_headers), 1)
+            self.assertNotIn("x-hi0-launcher-token", seen_headers[0])
+
+            # Backend Unix socket rejects mismatched SO_PEERCRED UID with 403
+            if hasattr(socket, "SO_PEERCRED"):
+                backend_srv.allowed_peer_uid = os.geteuid() + 1
+                conn = guest_launcher._UnixHTTPConnection(sock_path, timeout=5)
+                try:
+                    conn.request("GET", "/health")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 403)
+                finally:
+                    conn.close()
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
+        # Live subprocess check: spawned guest_launcher.py with HI0_LAUNCHER_TOKEN_FILE has NO
+        # HI0_LAUNCHER_TOKEN in /proc/<pid>/environ and enforces token auth over HTTP
+        live_token = "live-procfs-canary-token-9876543210"
+        live_tok_file = os.path.join(self.tmp.name, "live.token")
+        with open(live_tok_file, "w", encoding="utf-8") as f:
+            f.write(live_token + "\n")
+        os.chmod(live_tok_file, 0o600)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            live_port = s.getsockname()[1]
+
+        child_env = {k: v for k, v in os.environ.items() if k != "HI0_LAUNCHER_TOKEN"}
+        child_env["HI0_GUEST_LAUNCHER_PORT"] = str(live_port)
+        child_env["HI0_LAUNCHER_TOKEN_FILE"] = live_tok_file
+        child_env["HI0_LAUNCHER_TOKEN_UNLINK"] = "1"
+        launcher_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guest_launcher.py")
+        proc = subprocess.Popen(
+            [sys.executable, launcher_script],
+            env=child_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # Wait for server to bind
+            deadline = time.monotonic() + 5.0
+            ready = False
+            while time.monotonic() < deadline:
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{live_port}/health", timeout=1)
+                except urllib.error.HTTPError as err:
+                    if err.code == 403:
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            self.assertTrue(ready, "Standalone guest_launcher.py did not start and return 403 unauthenticated")
+
+            # Verify /proc/<pid>/environ does NOT contain HI0_LAUNCHER_TOKEN or the token value
+            proc_env_path = f"/proc/{proc.pid}/environ"
+            if os.path.exists(proc_env_path):
+                with open(proc_env_path, "rb") as f:
+                    raw_env = f.read().decode("utf-8", errors="ignore")
+                self.assertNotIn("HI0_LAUNCHER_TOKEN=", raw_env)
+                self.assertNotIn(live_token, raw_env)
+
+            # Verify authenticated request succeeds
+            ok_req = urllib.request.Request(
+                f"http://127.0.0.1:{live_port}/health",
+                headers={"X-Hi0-Launcher-Token": live_token},
+            )
+            with urllib.request.urlopen(ok_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

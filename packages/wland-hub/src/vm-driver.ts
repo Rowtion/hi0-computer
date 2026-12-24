@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -686,6 +686,48 @@ export abstract class BaseHttpGuestVmDriver {
     return join(this.baseDataDir, '.launcher-token');
   }
 
+  protected getLauncherSecretDirPath(): string {
+    return join(this.baseDataDir, '.launcher-secrets');
+  }
+
+  protected getLauncherSecretFilePath(): string {
+    return join(this.getLauncherSecretDirPath(), 'token');
+  }
+
+  protected writeLauncherSecretFile(): string {
+    const secretDir = this.getLauncherSecretDirPath();
+    mkdirSync(secretDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(secretDir, 0o700);
+      } catch {
+        // Non-fatal on filesystems that disallow chmod
+      }
+    }
+    const secretFile = this.getLauncherSecretFilePath();
+    if (this.launcherToken) {
+      writeFileSync(secretFile, `${this.launcherToken}\n`, { encoding: 'utf8', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(secretFile, 0o600);
+        } catch {
+          // Non-fatal on filesystems that disallow chmod
+        }
+      }
+    } else {
+      this.cleanupLauncherSecretFile();
+    }
+    return secretDir;
+  }
+
+  protected cleanupLauncherSecretFile(): void {
+    try {
+      rmSync(this.getLauncherSecretFilePath(), { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
   protected readPersistedLauncherToken(): string | null {
     try {
       const tokPath = this.getLauncherTokenFilePath();
@@ -1069,6 +1111,9 @@ export abstract class BaseHttpGuestVmDriver {
     while (Date.now() < deadline) {
       const health = await this.fetchGuestHealth();
       if (health?.waylandReady) {
+        if (!this.localMode) {
+          this.cleanupLauncherSecretFile();
+        }
         let firewallActive = health.firewallActive;
         let blockedCidrs = health.blockedCidrs;
         if (!this.localMode) {
@@ -1898,7 +1943,6 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       `HI0_HOST_GID=${hostGid}`,
       '-e',
       `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || '1').trim() || '1'}`,
-      ...(this.launcherToken ? ['-e', `HI0_LAUNCHER_TOKEN=${this.launcherToken}`] : []),
       ...(this.egressPolicy
         ? [
             '-e',
@@ -1912,6 +1956,12 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       `type=virtiofs,source=${this.workspaceDir},target=/workspace`,
       '--mount',
       `type=virtiofs,source=${this.appsDir},target=/opt/hi0-apps`,
+      ...(this.launcherToken
+        ? [
+            '--mount',
+            `type=virtiofs,source=${this.getLauncherSecretDirPath()},target=/run/hi0-launcher-secrets,readonly`,
+          ]
+        : []),
     ];
     for (const folder of this.linkedFolders) {
       if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
@@ -2088,12 +2138,19 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
         // Ignore if not found
       }
       this.rotateLauncherToken();
+      this.writeLauncherSecretFile();
       await this.refreshEgressProxyEndpoint();
-      await this.runContainer(this.buildContainerRunArgs(), 60_000);
+      try {
+        await this.runContainer(this.buildContainerRunArgs(), 60_000);
+      } catch (err) {
+        this.cleanupLauncherSecretFile();
+        throw err;
+      }
     }
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.cleanupLauncherSecretFile();
     try {
       await this.runContainer(['stop', this.vmName], 20_000);
     } catch {

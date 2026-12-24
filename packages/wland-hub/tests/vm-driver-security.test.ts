@@ -31,11 +31,16 @@ test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, expo
 
     assert.deepEqual(vm1.getLauncherAuthHeaders(), { 'X-Hi0-Launcher-Token': tok1 });
 
-    // Passed into container env in buildContainerRunArgs
+    // Passed via read-only host secret dir mount (NEVER plaintext -e HI0_LAUNCHER_TOKEN in argv)
     const runArgs = vm1.buildContainerRunArgs();
+    assert.equal(
+      runArgs.some((arg) => arg.includes(tok1) || arg.includes('HI0_LAUNCHER_TOKEN=')),
+      false,
+      'buildContainerRunArgs must NEVER include plaintext launcherToken in CLI argv',
+    );
     assert.ok(
-      runArgs.includes(`HI0_LAUNCHER_TOKEN=${tok1}`),
-      'buildContainerRunArgs must pass -e HI0_LAUNCHER_TOKEN=<token>',
+      runArgs.some((arg) => arg.includes('target=/run/hi0-launcher-secrets,readonly')),
+      'buildContainerRunArgs must mount the 0600 launcher secret dir read-only',
     );
 
     // guiuser spawns scrub HI0_LAUNCHER_TOKEN so unprivileged guiuser never inherits it
@@ -179,7 +184,15 @@ test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN,
   try {
     const dockerVm = new DockerVmDriver({ baseDataDir: dir, launcherToken: expectedToken });
     const dockerRunArgs = dockerVm.buildContainerRunArgs();
-    assert.ok(dockerRunArgs.includes(`HI0_LAUNCHER_TOKEN=${expectedToken}`));
+    assert.equal(
+      dockerRunArgs.some((arg) => arg.includes(expectedToken) || arg.includes('HI0_LAUNCHER_TOKEN=')),
+      false,
+      'DockerVmDriver.buildContainerRunArgs must NEVER include plaintext launcherToken in argv',
+    );
+    assert.ok(
+      dockerRunArgs.some((arg) => arg.endsWith(':/run/hi0-launcher-secrets:ro')),
+      'DockerVmDriver.buildContainerRunArgs must mount the 0600 launcher secret dir read-only',
+    );
     const dockerGuiPy = dockerVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'guiuser' });
     const dockerEnvIdx = dockerGuiPy.args.indexOf('/usr/bin/env');
     assert.ok(dockerEnvIdx >= 0);
@@ -197,7 +210,15 @@ test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN,
       launcherToken: expectedToken,
     });
     const wslEntryArgs = wslVm.buildEntrypointCommandArgs();
-    assert.ok(wslEntryArgs.includes(`HI0_LAUNCHER_TOKEN=${expectedToken}`));
+    assert.equal(
+      wslEntryArgs.some((arg) => arg.includes(expectedToken) || arg.includes('HI0_LAUNCHER_TOKEN=')),
+      false,
+      'WslVmDriver.buildEntrypointCommandArgs must NEVER include plaintext launcherToken in argv',
+    );
+    assert.ok(
+      wslEntryArgs.includes('HI0_LAUNCHER_TOKEN_STDIN=1'),
+      'WslVmDriver.buildEntrypointCommandArgs must signal stdin token delivery via HI0_LAUNCHER_TOKEN_STDIN=1',
+    );
     const wslGuiPy = wslVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'guiuser' });
     const wslEnvIdx = wslGuiPy.args.indexOf('/usr/bin/env');
     assert.ok(wslEnvIdx >= 0);
@@ -681,5 +702,98 @@ test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy passes -w /
     if (prevWslMode === undefined) delete process.env.HI0_WSL_MODE;
     else process.env.HI0_WSL_MODE = prevWslMode;
     rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+test('Token argv redaction: Apple, Docker, and WSL drivers omit launcherToken from CLI argv and deliver via 0600 secret mount / stdin', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-token-argv-redaction-'));
+  const canaryToken = 'f0e1d2c3b4a5968778695a4b3c2d1e0f102132435465768798a9bacbdcedfe01';
+  const workspaceDir = join(dir, 'workspace');
+  mkdirSync(workspaceDir, { recursive: true });
+
+  try {
+    const appleDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      workspaceDir,
+      launcherToken: canaryToken,
+    });
+    const appleArgs = appleDriver.buildContainerRunArgs();
+    assert.equal(
+      appleArgs.some((arg) => arg.includes(canaryToken)),
+      false,
+      'AppleContainerVmDriver.buildContainerRunArgs must not include launcherToken value',
+    );
+    assert.ok(
+      appleArgs.some((arg) => arg.includes('target=/run/hi0-launcher-secrets,readonly')),
+      'AppleContainerVmDriver must mount read-only launcher secrets dir',
+    );
+
+    const dockerArgsSeen: string[][] = [];
+    const dockerDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      workspaceDir,
+      launcherToken: canaryToken,
+      execCli: async (args) => {
+        dockerArgsSeen.push(args);
+        if (args[0] === 'inspect') throw new Error('not running');
+        return '';
+      },
+    });
+    const dockerArgs = dockerDriver.buildContainerRunArgs();
+    assert.equal(
+      dockerArgs.some((arg) => arg.includes(canaryToken)),
+      false,
+      'DockerVmDriver.buildContainerRunArgs must not include launcherToken value',
+    );
+    assert.ok(
+      dockerArgs.some((arg) => arg.endsWith(':/run/hi0-launcher-secrets:ro')),
+      'DockerVmDriver must mount read-only launcher secrets dir',
+    );
+
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    let capturedWslArgs: string[] = [];
+    let capturedStdin = '';
+    const wslDriver = new WslVmDriver({
+      baseDataDir: dir,
+      workspaceDir,
+      launcherToken: canaryToken,
+      execWsl: async () => '',
+      spawnWsl: (_cmd, args) => {
+        capturedWslArgs = args;
+        const fakeProc = new EventEmitter() as unknown as import('node:child_process').ChildProcess;
+        const stdinStream = new PassThrough();
+        stdinStream.on('data', (chunk: Buffer) => {
+          capturedStdin += chunk.toString('utf8');
+        });
+        Object.assign(fakeProc, {
+          stdin: stdinStream,
+          stdout: null,
+          stderr: new PassThrough(),
+          exitCode: null,
+          kill: () => true,
+        });
+        return fakeProc;
+      },
+    });
+    const wslArgs = wslDriver.buildEntrypointCommandArgs();
+    assert.equal(
+      wslArgs.some((arg) => arg.includes(canaryToken)),
+      false,
+      'WslVmDriver.buildEntrypointCommandArgs must not include launcherToken value',
+    );
+    assert.ok(wslArgs.includes('HI0_LAUNCHER_TOKEN_STDIN=1'));
+
+    // Trigger ensureGuestStartedUnlocked via cast to verify stdin token delivery
+    await (wslDriver as unknown as { ensureGuestStartedUnlocked(): Promise<void> }).ensureGuestStartedUnlocked();
+    const rotatedWslToken = wslDriver.getLauncherToken();
+    assert.equal(
+      capturedWslArgs.some((arg) => arg.includes(rotatedWslToken)),
+      false,
+      'spawned wsl.exe argv must never include the rotated launcher token',
+    );
+    assert.equal(capturedStdin.trim(), rotatedWslToken, 'WSL entrypoint must receive rotated launcher token via stdin');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
