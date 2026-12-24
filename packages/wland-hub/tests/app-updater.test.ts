@@ -404,6 +404,80 @@ test('buildMacAtomicSwapScript safely quotes paths containing spaces', () => {
   assert.match(script, /\/usr\/bin\/open -n "\$TARGET" --args --show-window/);
 });
 
+test('buildMacAtomicSwapScript re-verifies bundle inside a root-owned directory in the elevated block before swap', () => {
+  const script = buildMacAtomicSwapScript({
+    stagedAppPath: '/tmp/hi0-stage/Hi0.app',
+    targetAppPath: '/Applications/Hi0.app',
+    stagingRootDir: '/tmp/hi0-stage',
+    shellPid: 4321,
+    expectedTeamId: 'ABCD123456',
+    expectedBundleId: 'app.hi0.custom',
+  });
+
+  assert.match(script, /EXPECTED_TEAM_ID='ABCD123456'/);
+  assert.match(script, /EXPECTED_BUNDLE_ID='app\.hi0\.custom'/);
+
+  const elevatedMatch = script.match(/osascript[\s\S]*?\nAPPLESCRIPT\b/);
+  assert.ok(elevatedMatch, 'expected elevated osascript block');
+  const elevatedBlock = elevatedMatch[0];
+
+  // Must NOT move user-writable $STAGED directly into $TARGET
+  assert.equal(/mv\s+"\s*&\s*qStaged\s*&\s*"\s+"\s*&\s*qTarget/.test(elevatedBlock), false);
+  assert.equal(/mv\s+\\?"\$STAGED\\?"\s+\\?"\$TARGET\\?"/.test(elevatedBlock), false);
+
+  // Must stage into a root-owned 0700 directory on the same volume, reject symlinks, and clean up via trap
+  assert.match(elevatedBlock, /with administrator privileges/);
+  assert.match(elevatedBlock, /umask 077/);
+  assert.match(elevatedBlock, /\[ ! -L \\"\$STAGED\\" \]/);
+  assert.match(elevatedBlock, /\/usr\/bin\/mktemp -d \\"\$TARGET_DIR\/\.hi0-root-stage\.XXXXXX\\"/);
+  assert.match(elevatedBlock, /trap 'rm -rf \\"\$ROOT_STAGE\\"' EXIT/);
+  assert.match(elevatedBlock, /chmod 700 \\"\$ROOT_STAGE\\"/);
+  assert.match(elevatedBlock, /chown root:wheel \\"\$ROOT_STAGE\\"/);
+  assert.match(elevatedBlock, /\/usr\/bin\/ditto \\"\$STAGED\\" \\"\$ROOT_APP\\"/);
+  assert.match(elevatedBlock, /chown -R root:wheel \\"\$ROOT_APP\\"/);
+
+  // Must re-verify codesign, pinned Bundle ID, pinned Team ID, and spctl before moving $ROOT_APP to $TARGET
+  const verifyIdx = elevatedBlock.indexOf('/usr/bin/codesign --verify --deep --strict');
+  const dvvIdx = elevatedBlock.indexOf('/usr/bin/codesign -dvv');
+  const idIdx = elevatedBlock.indexOf('Identifier=$EXPECTED_BUNDLE_ID');
+  const teamIdx = elevatedBlock.indexOf('TeamIdentifier=$EXPECTED_TEAM_ID');
+  const spctlIdx = elevatedBlock.indexOf('/usr/sbin/spctl -a -vvv -t exec');
+  const swapIdx = elevatedBlock.indexOf('if mv \\"$ROOT_APP\\" \\"$TARGET\\"');
+
+  assert.ok(verifyIdx > 0, 'elevated block must run codesign --verify --deep --strict');
+  assert.ok(dvvIdx > verifyIdx, 'elevated block must run codesign -dvv after --verify');
+  assert.ok(idIdx > dvvIdx, 'elevated block must check exact Identifier line');
+  assert.ok(teamIdx > dvvIdx, 'elevated block must check exact TeamIdentifier line');
+  assert.ok(spctlIdx > teamIdx, 'elevated block must run spctl before swap');
+  assert.ok(swapIdx > spctlIdx, 'elevated block must swap $ROOT_APP into $TARGET only after all checks pass');
+});
+
+test('buildMacAtomicSwapScript rejects invalid expectedTeamId and expectedBundleId values', () => {
+  assert.throws(
+    () =>
+      buildMacAtomicSwapScript({
+        stagedAppPath: '/tmp/stage/Hi0.app',
+        targetAppPath: '/Applications/Hi0.app',
+        stagingRootDir: '/tmp/stage',
+        shellPid: 1234,
+        expectedTeamId: 'bad-team;id',
+      }),
+    /Invalid Apple Team ID/,
+  );
+
+  assert.throws(
+    () =>
+      buildMacAtomicSwapScript({
+        stagedAppPath: '/tmp/stage/Hi0.app',
+        targetAppPath: '/Applications/Hi0.app',
+        stagingRootDir: '/tmp/stage',
+        shellPid: 1234,
+        expectedBundleId: 'app.hi0.space$(whoami)',
+      }),
+    /Invalid Bundle Identifier/,
+  );
+});
+
 test('Windows self-update uses Inno Setup flags, reports canSelfUpdate=false when unsigned, enforces Authenticode, and writes win-shell handoff file', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-win-p09-'));
   const installDir = join(root, 'Program Files', 'Hi0');
