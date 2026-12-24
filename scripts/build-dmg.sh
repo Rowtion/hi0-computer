@@ -120,10 +120,37 @@ if command -v SetFile >/dev/null 2>&1; then
   fi
 fi
 
-# Apply pixel-exact Finder window layout via AppleScript
-# Always address the exact mounted folder by POSIX path (never ambiguous by volume name if another Hi0 DMG is mounted).
-echo "Applying custom Finder DMG layout on $MOUNT_DIR..."
-osascript - "$MOUNT_DIR" <<'APPLESCRIPT'
+# Determine headless mode: explicit HI0_DMG_HEADLESS overrides, otherwise auto-enable on CI=true/1
+RAW_DMG_HEADLESS="${HI0_DMG_HEADLESS:-}"
+if [[ -z "$RAW_DMG_HEADLESS" ]]; then
+  RAW_CI="$(printf '%s' "${CI:-}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$RAW_CI" == "true" || "$RAW_CI" == "1" ]]; then
+    DMG_HEADLESS=1
+  else
+    DMG_HEADLESS=0
+  fi
+else
+  case "$(printf '%s' "$RAW_DMG_HEADLESS" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes)
+      DMG_HEADLESS=1
+      ;;
+    0|false|no)
+      DMG_HEADLESS=0
+      ;;
+    *)
+      echo "Error: HI0_DMG_HEADLESS must be '1'/'true' or '0'/'false' (got '$RAW_DMG_HEADLESS')." >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [[ "$DMG_HEADLESS" -eq 1 ]]; then
+  echo "Headless mode enabled (HI0_DMG_HEADLESS/CI); skipping Finder AppleScript DMG layout and .DS_Store requirement."
+else
+  # Apply pixel-exact Finder window layout via AppleScript
+  # Always address the exact mounted folder by POSIX path (never ambiguous by volume name if another Hi0 DMG is mounted).
+  echo "Applying custom Finder DMG layout on $MOUNT_DIR..."
+  osascript - "$MOUNT_DIR" <<'APPLESCRIPT'
 on run argv
   set mountPath to item 1 of argv
   set mountAlias to (POSIX file mountPath as alias)
@@ -162,9 +189,10 @@ on run argv
 end run
 APPLESCRIPT
 
-if [[ ! -f "$MOUNT_DIR/.DS_Store" ]]; then
-  echo "Error: Finder did not write $MOUNT_DIR/.DS_Store; DMG layout would be lost." >&2
-  exit 1
+  if [[ ! -f "$MOUNT_DIR/.DS_Store" ]]; then
+    echo "Error: Finder did not write $MOUNT_DIR/.DS_Store; DMG layout would be lost." >&2
+    exit 1
+  fi
 fi
 
 # Clean Spotlight/Trashes metadata & flush disk buffers before detaching

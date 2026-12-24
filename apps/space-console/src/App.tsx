@@ -1348,6 +1348,7 @@ export function App() {
   }, [mcpEmbedMode, consoleClientId]);
 
   useEffect(() => {
+    if (mcpEmbedMode) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
@@ -1531,7 +1532,7 @@ export function App() {
       if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
       ws?.close();
     };
-  }, []);
+  }, [mcpEmbedMode]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {

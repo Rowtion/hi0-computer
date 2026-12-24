@@ -699,7 +699,7 @@ export function runInit(options: RunInitOptions = {}, deps: Hi0CliDeps = {}): In
         .map((c) => c.id);
       if (selectedIds.length === 0) {
         warnings.push(
-          `No MCP clients auto-detected. Pass --clients <id> (e.g. --clients claude-code,codex,cursor) or point your client to ${hubUrl}/mcp.`,
+          `No MCP clients auto-detected. Pass --clients <id> (e.g. --clients claude-code,codex,cursor,gemini-cli) or point your client to ${hubUrl}/mcp.`,
         );
       }
     }
@@ -971,7 +971,7 @@ export function formatHelpText(): string {
     '      Diagnose Node.js, VM runtime, Hub health, connected MCP clients, and Agent Skill.',
     '',
     '  hi0 init [--url <hubUrl>] [--clients <id1,id2>] [--force] [--no-skill] [--skill-only] [--dry-run] [--json]',
-    '      Auto-configure detected MCP clients (Claude Code, Codex, Cursor, Antigravity, ...)',
+    '      Auto-configure detected MCP clients (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, ...)',
     '      and install the official hi0-computer Code Mode Agent Skill.',
     '',
     '  hi0 status [--url <hubUrl>] [--json]',
@@ -985,7 +985,7 @@ export function formatHelpText(): string {
     '  hi0 update sign <manifest.json> --private-key <path> [--out <path>]',
     '      Generate Ed25519 release signing keys or sign a latest.json update manifest.',
     '',
-    '  hi0 uninstall [--yes] [--all] [--dry-run] [--keep-runtime] [--keep-mcp] [--keep-data] [--remove-workspace] [--stop-engine] [--remove-app] [--json]',
+    '  hi0 uninstall [--yes] [--all] [--dry-run] [--keep-runtime] [--keep-mcp] [--keep-data] [--remove-workspace] [--stop-engine] [--remove-app] [--external-uninstall] [--json]',
     '      Cleanly remove Hi0 containers, runtime images, MCP configs, skills, and app caches.',
     '      Runs in preview mode unless --yes is passed.',
     '',
@@ -1014,6 +1014,7 @@ export interface ParsedCliArgs {
   removeWorkspace: boolean;
   stopEngine: boolean;
   removeApp: boolean;
+  externalUninstall: boolean;
   privateKey?: string;
   outPath?: string;
 }
@@ -1038,6 +1039,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     removeWorkspace: false,
     stopEngine: false,
     removeApp: false,
+    externalUninstall: false,
   };
 
   let positionalSet = false;
@@ -1138,6 +1140,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
     if (arg === '--remove-app') {
       result.removeApp = true;
+      continue;
+    }
+    if (arg === '--external-uninstall') {
+      result.externalUninstall = true;
       continue;
     }
     if (arg === '--url' && argv[i + 1]) {
@@ -1347,9 +1353,12 @@ export async function runCli(
       removeWorkspace: parsed.removeWorkspace,
       stopContainerEngine: parsed.stopEngine || parsed.all,
       removeAppBundle: parsed.removeApp || parsed.all,
+      externalUninstall: parsed.externalUninstall,
       dryRun: effectiveDryRun,
     };
-    const plan = await inspectUninstallPlan(uninstallerDeps);
+    const plan = await inspectUninstallPlan(uninstallerDeps, {
+      externalUninstall: parsed.externalUninstall,
+    });
     const result = await executeUninstall(uninstallOptions, uninstallerDeps);
     const out = parsed.json
       ? `${JSON.stringify({ ok: result.ok, dryRun: effectiveDryRun, requiresConfirmation, plan, result }, null, 2)}\n`
