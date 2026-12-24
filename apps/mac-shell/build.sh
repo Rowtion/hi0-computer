@@ -72,6 +72,7 @@ swiftc -O -target arm64-apple-macosx15.0 \
   -framework Cocoa \
   -framework WebKit \
   -framework AVFoundation \
+  -framework Security \
   "$ROOT_DIR/apps/mac-shell/Sources/main.swift" \
   -o "$MACOS_DIR/Hi0"
 

@@ -465,3 +465,34 @@
 .hi0-ql-tool-btn[data-tone='primary']:hover {
   background: var(--hi0-accent-hover, #1459ac);
 }
+
+.hi0-ql-tool-btn[data-tone='danger'] {
+  color: var(--hi0-danger, #dc2626);
+}
+
+.hi0-ql-tool-btn[data-tone='danger']:hover {
+  background: color-mix(in srgb, var(--hi0-danger, #dc2626) 11%, transparent);
+}
+
+.hi0-ql-tool-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hi0-ql-delete-error {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--hi0-danger, #dc2626);
+  background: color-mix(in srgb, var(--hi0-danger, #dc2626) 10%, var(--hi0-card, #ffffff));
+}
+
+.hi0-ql-delete-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}

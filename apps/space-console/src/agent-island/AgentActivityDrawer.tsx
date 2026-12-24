@@ -94,6 +94,7 @@ export interface AgentActivityDrawerProps {
   blockedNotice: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
   onQuickAllowDomain?: (domain: string) => Promise<void> | void;
+  onOpenNetworkSettings?: () => void;
   onDismissBlocked: () => void;
   onHandback: () => void;
   onLockHuman: () => void;
@@ -241,6 +242,7 @@ export function AgentActivityDrawer({
   blockedNotice,
   blockedEgressDomain,
   onQuickAllowDomain,
+  onOpenNetworkSettings,
   onDismissBlocked,
   onHandback,
   onLockHuman,
@@ -781,6 +783,7 @@ export function AgentActivityDrawer({
                     allowingDomain={allowingDomain}
                     onAllowDomain={(domain) => void handleAllowBlockedDomain(domain)}
                     onDismissDomain={(domain) => setDismissedBlockedDomain(domain)}
+                    onOpenNetworkSettings={onOpenNetworkSettings}
                     pendingApprovals={activeApprovals}
                     decidingApprovalId={decidingApprovalId}
                     onDecideApproval={handleDecideApproval}

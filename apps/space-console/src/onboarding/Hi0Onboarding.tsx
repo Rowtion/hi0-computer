@@ -11,23 +11,42 @@ import {
   EyeOff,
   Globe,
   KeyRound,
+  LoaderCircle,
+  Mic,
+  MicOff,
   PlugZap,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { SUPPORTED_LOCALES, useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
-import { applyMcpClientsPayload } from '../stores/mcp-clients-store';
+import {
+  applyMcpClientsPayload,
+  useMcpClientsLease,
+  type McpOsUser,
+} from '../stores/mcp-clients-store';
 import { Badge } from '../ui';
 import {
   BUILTIN_AGENT_META,
   filterTier1Clients,
+  isBuiltinClientConfigured,
+  resolveBuiltinClientState,
   TIER1_AGENT_IDS,
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from './ai-agents';
+import {
+  computeOnboardingErrorVisibility,
+  requestBootstrapStart,
+  shouldClearBootstrapStartError,
+  type BootstrapStartResult,
+  type RuntimeBootstrapPhase,
+  type RuntimeBootstrapSnapshot,
+} from './bootstrap-start';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -39,51 +58,15 @@ export type OnboardingSetupStep =
   | 'login'
   | 'choose'
   | 'byo-agent'
+  | 'byo-agent-handoff'
   | 'byok-brain'
   | 'byok-models'
   | 'byok-voice';
-
-type RuntimeBootstrapPhase =
-  | 'idle'
-  | 'checking'
-  | 'need_container_cli'
-  | 'starting_engine'
-  | 'downloading'
-  | 'verifying'
-  | 'importing'
-  | 'starting_vm'
-  | 'ready'
-  | 'error';
-
-interface RuntimeBootstrapSnapshot {
-  phase: RuntimeBootstrapPhase;
-  ready: boolean;
-  hostPlatform?: string;
-  runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
-  needsReboot?: boolean;
-  containerCliInstalled?: boolean | null;
-  imagePresent?: boolean | null;
-  downloadedBytes: number;
-  totalBytes: number;
-  percent: number;
-  speedBps: number;
-  containerDownloadUrl?: string;
-  error: string | null;
-  errorCode?: string | null;
-}
 
 interface AppleContainerInstallSnapshot {
   phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
   percent: number;
   speedBps: number;
-  error: string | null;
-}
-
-interface WslInstallSnapshot {
-  phase: 'idle' | 'downloading' | 'verifying' | 'installing' | 'done' | 'needs_reboot' | 'error';
-  percent: number;
-  speedBps: number;
-  needsReboot: boolean;
   error: string | null;
 }
 
@@ -98,6 +81,7 @@ export interface Hi0OnboardingProps {
   onSpaceInitialized: (spaceDir: string) => void;
   onAgentChanged?: () => void;
   onComplete: () => void;
+  onStartVoiceSession?: () => void;
   onClose?: () => void;
 }
 
@@ -313,12 +297,14 @@ export function selectOnboardingClients(
   clients: readonly HostMcpClientStatus[],
 ): HostMcpClientStatus[] {
   return filterTier1Clients(clients)
-    .filter((c) => c.detected || c.connected)
+    .filter((c) => c.detected || isBuiltinClientConfigured(c))
     .sort((a, b) => {
       const aRank = TIER1_AGENT_IDS.indexOf(a.id);
       const bRank = TIER1_AGENT_IDS.indexOf(b.id);
       if (aRank !== bRank) return aRank - bRank;
-      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      const aConfigured = isBuiltinClientConfigured(a);
+      const bConfigured = isBuiltinClientConfigured(b);
+      if (aConfigured !== bConfigured) return aConfigured ? -1 : 1;
       return 0;
     });
 }
@@ -329,7 +315,7 @@ export function computeDefaultSelectedClientIds(
   return selectOnboardingClients(clients)
     .filter(
       (c) =>
-        !c.connected &&
+        !isBuiltinClientConfigured(c) &&
         (Boolean(c.needsUpgrade) || ONBOARDING_PRECHECK_CLIENT_IDS.has(c.id)),
     )
     .map((c) => c.id);
@@ -745,6 +731,7 @@ export function Hi0Onboarding({
   onSpaceInitialized,
   onAgentChanged,
   onComplete,
+  onStartVoiceSession,
   onClose,
 }: Hi0OnboardingProps) {
   const { t, locale, setLocale } = useI18n();
@@ -817,11 +804,9 @@ export function Hi0Onboarding({
         }
       : null,
   );
+  const [bootstrapStartError, setBootstrapStartError] = useState<string | null>(null);
   const [appleInstaller, setAppleInstaller] = useState<AppleContainerInstallSnapshot | null>(null);
-  const [wslInstaller, setWslInstaller] = useState<WslInstallSnapshot | null>(null);
-  const wslDoneHandledRef = useRef(false);
   const [engineBusy, setEngineBusy] = useState(false);
-  const [wslNeedsReboot, setWslNeedsReboot] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
   const [hostClients, setHostClients] = useState<HostMcpClientStatus[]>([]);
   const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
@@ -829,6 +814,8 @@ export function Hi0Onboarding({
   const [showAllConnectClients, setShowAllConnectClients] = useState(false);
   const [connectingClients, setConnectingClients] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [handoffClientIds, setHandoffClientIds] = useState<BuiltinClientId[]>([]);
+  const [openingClientId, setOpeningClientId] = useState<BuiltinClientId | null>(null);
 
   const [setupStep, setSetupStep] = useState<OnboardingSetupStep>(initialStep);
   const [emailDraft, setEmailDraft] = useState('');
@@ -840,7 +827,80 @@ export function Hi0Onboarding({
   const [showVoiceKey, setShowVoiceKey] = useState(false);
   const [editingVoiceKey, setEditingVoiceKey] = useState(false);
   const [savingVoiceKey, setSavingVoiceKey] = useState(false);
+  const [clearingVoiceKey, setClearingVoiceKey] = useState(false);
   const [voiceKeyError, setVoiceKeyError] = useState<string | null>(null);
+  const [voiceKeyErrorCode, setVoiceKeyErrorCode] = useState<string | null>(null);
+  const [geminiVaultStatus, setGeminiVaultStatus] = useState<{
+    configured: boolean;
+    maskedKey?: string;
+    storageBackend?: string;
+    verifiedAt?: number;
+  } | null>(null);
+  const [micCheckState, setMicCheckState] = useState<'idle' | 'checking' | 'ready' | 'denied'>('idle');
+  const [micLevel, setMicLevel] = useState(0);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micRafRef = useRef<number | null>(null);
+
+  const stopMicCheck = useCallback(() => {
+    if (micRafRef.current !== null) {
+      window.cancelAnimationFrame(micRafRef.current);
+      micRafRef.current = null;
+    }
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      micStreamRef.current = null;
+    }
+    if (micAudioCtxRef.current) {
+      void micAudioCtxRef.current.close().catch(() => undefined);
+      micAudioCtxRef.current = null;
+    }
+    setMicLevel(0);
+  }, []);
+
+  useEffect(() => {
+    if (!open || setupStep !== 'byok-voice') {
+      stopMicCheck();
+      setMicCheckState((prev) => (prev === 'ready' ? 'idle' : prev));
+    }
+  }, [open, setupStep, stopMicCheck]);
+
+  useEffect(() => () => stopMicCheck(), [stopMicCheck]);
+
+  const refreshGeminiVaultStatus = useCallback(async () => {
+    try {
+      const res = await hubFetch('/api/gemini/key');
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        configured?: boolean;
+        maskedKey?: string;
+        storageBackend?: string;
+        verifiedAt?: number;
+      } | null;
+      if (data?.ok) {
+        setGeminiVaultStatus({
+          configured: Boolean(data.configured),
+          maskedKey: data.maskedKey,
+          storageBackend: data.storageBackend,
+          verifiedAt: data.verifiedAt,
+        });
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshGeminiVaultStatus();
+  }, [open, refreshGeminiVaultStatus]);
 
   useEffect(() => {
     if (!open) return;
@@ -867,9 +927,15 @@ export function Hi0Onboarding({
   const isNeedEngine = !reconfigureMode && confirmed && bootstrap?.phase === 'need_container_cli';
   const engineState = resolveOnboardingEngineState(bootstrap);
   const { isAppleEngine, isWslEngine } = engineState;
-  const isReady =
-    reconfigureMode || (confirmed && Boolean(bootstrap?.ready || bootstrap?.phase === 'ready'));
-  const isError = !reconfigureMode && confirmed && bootstrap?.phase === 'error';
+  const { isReady, isError, errorBarMessage, hidePrimaryFooterCta } =
+    computeOnboardingErrorVisibility({
+      reconfigureMode,
+      confirmed,
+      bootstrap,
+      bootstrapStartError,
+      wsError,
+      setupStep,
+    });
 
   const handleCloseToDesktop = useCallback(() => {
     if (exiting) return;
@@ -919,11 +985,17 @@ export function Hi0Onboarding({
           if (bootData?.ok && bootData.bootstrap) {
             if (vmAlreadyLive && bootData.bootstrap.phase === 'idle' && !bootData.bootstrap.ready) {
               setBootstrap({ ...bootData.bootstrap, phase: 'ready', ready: true });
+              setWsError(null);
+              setBootstrapStartError(null);
               setConfirmed(true);
               return;
             }
             setBootstrap(bootData.bootstrap);
             if (bootData.bootstrap.phase !== 'idle') {
+              setWsError(null);
+              if (shouldClearBootstrapStartError(bootData.bootstrap)) {
+                setBootstrapStartError(null);
+              }
               setConfirmed(true);
             }
           } else if (vmAlreadyLive) {
@@ -936,6 +1008,8 @@ export function Hi0Onboarding({
               speedBps: 0,
               error: null,
             });
+            setWsError(null);
+            setBootstrapStartError(null);
             setConfirmed(true);
           }
         },
@@ -964,6 +1038,12 @@ export function Hi0Onboarding({
         const data = (await res.json()) as { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot };
         if (!cancelled && data.ok && data.bootstrap) {
           setBootstrap(data.bootstrap);
+          if (data.bootstrap.phase !== 'idle') {
+            setWsError(null);
+          }
+          if (shouldClearBootstrapStartError(data.bootstrap)) {
+            setBootstrapStartError(null);
+          }
           if (data.bootstrap.ready || data.bootstrap.phase === 'ready') {
             stopTimer();
           }
@@ -982,24 +1062,34 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady]);
 
+  // Fast-poll `/api/mcp/clients` while the onboarding handoff step is open so status badges
+  // flip from Awaiting Handshake to Connected immediately when `lastSeenAt` arrives.
+  const mcpStore = useMcpClientsLease(
+    open && isReady && (setupStep === 'byo-agent' || setupStep === 'byo-agent-handoff'),
+    setupStep === 'byo-agent-handoff',
+  );
+
   // Prefetch detected host AI clients during setup and refresh when ready so the checklist is instant
   useEffect(() => {
     if (!open || (!confirmed && !reconfigureMode)) return;
     let cancelled = false;
     void hubFetch('/api/mcp/clients')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; clients?: HostMcpClientStatus[] } | null) => {
+      .then((data: { ok?: boolean; clients?: HostMcpClientStatus[]; users?: McpOsUser[] } | null) => {
         if (cancelled || !data?.ok || !Array.isArray(data.clients)) return;
-        applyMcpClientsPayload({ clients: data.clients });
+        applyMcpClientsPayload({
+          clients: data.clients,
+          ...(Array.isArray(data.users) ? { users: data.users } : {}),
+        });
         setHostClients(data.clients);
         if (!selectionInitializedRef.current) {
           selectionInitializedRef.current = true;
           setSelectedClientIds(computeDefaultSelectedClientIds(data.clients));
         } else {
-          const connectedSet = new Set(
-            data.clients.filter((c) => c.connected).map((c) => c.id),
+          const configuredSet = new Set(
+            data.clients.filter((c) => isBuiltinClientConfigured(c)).map((c) => c.id),
           );
-          setSelectedClientIds((prev) => prev.filter((id) => !connectedSet.has(id)));
+          setSelectedClientIds((prev) => prev.filter((id) => !configuredSet.has(id)));
         }
       })
       .catch(() => null);
@@ -1057,16 +1147,21 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady, reconfigureMode]);
 
+  const effectiveHostClients = mcpStore.loaded ? mcpStore.clients : hostClients;
   const onboardingClients = useMemo(
-    () => selectOnboardingClients(hostClients),
-    [hostClients],
+    () => selectOnboardingClients(effectiveHostClients),
+    [effectiveHostClients],
   );
   const connectableClients = useMemo(
-    () => onboardingClients.filter((c) => !c.connected),
+    () => onboardingClients.filter((c) => !isBuiltinClientConfigured(c)),
     [onboardingClients],
   );
   const alreadyConnectedClients = useMemo(
-    () => onboardingClients.filter((c) => c.connected),
+    () => onboardingClients.filter((c) => resolveBuiltinClientState(c) === 'connected'),
+    [onboardingClients],
+  );
+  const awaitingHandshakeClients = useMemo(
+    () => onboardingClients.filter((c) => resolveBuiltinClientState(c) === 'awaiting_handshake'),
     [onboardingClients],
   );
   const pendingSelectedClients = useMemo(
@@ -1085,6 +1180,21 @@ export function Hi0Onboarding({
       .map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name)
       .join(sep);
   }, [alreadyConnectedClients, locale]);
+  const awaitingHandshakeSummary = useMemo(() => {
+    if (awaitingHandshakeClients.length === 0) return '';
+    const sep = locale === 'zh-Hans' ? '、' : ', ';
+    return awaitingHandshakeClients
+      .map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name)
+      .join(sep);
+  }, [awaitingHandshakeClients, locale]);
+  const handoffClients = useMemo(() => {
+    const byId = new Map(effectiveHostClients.map((c) => [c.id, c]));
+    return handoffClientIds.map((id) => ({
+      id,
+      client: byId.get(id) ?? null,
+      meta: BUILTIN_AGENT_META[id],
+    }));
+  }, [effectiveHostClients, handoffClientIds]);
 
   // Poll Apple Container .pkg installer status & auto-recheck when user returns from macOS Installer
   useEffect(() => {
@@ -1157,69 +1267,45 @@ export function Hi0Onboarding({
     setEditingDir(true);
   }, [chosenDir]);
 
-  const triggerBootstrapStart = useCallback(async () => {
-    setEngineError(null);
-    const res = await hubFetch('/api/system/bootstrap/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ forceRetry: true }),
-    });
-    const data = (await res.json().catch(() => ({ ok: false }))) as {
-      ok?: boolean;
-      bootstrap?: RuntimeBootstrapSnapshot;
-    };
-    if (data.ok && data.bootstrap) {
-      setBootstrap(data.bootstrap);
-    }
-  }, []);
-
-  // Poll Windows WSL 2 streaming/parallel MSI installer status
-  useEffect(() => {
-    if (!open || !isNeedEngine || !isWslEngine) return;
-    let cancelled = false;
-    const pollWsl = async () => {
-      try {
-        const res = await hubFetch('/api/system/bootstrap/wsl');
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { ok?: boolean; installer?: WslInstallSnapshot };
-        if (cancelled || !data.ok || !data.installer) return;
-        setWslInstaller(data.installer);
-        if (data.installer.phase === 'error') {
-          setEngineError(data.installer.error || t('onboarding.os.sError'));
-          setEngineBusy(false);
-        } else if (data.installer.phase === 'needs_reboot') {
-          setWslNeedsReboot(true);
-          setEngineBusy(false);
-        } else if (data.installer.phase === 'done') {
-          setEngineBusy(false);
-          if (!wslDoneHandledRef.current) {
-            wslDoneHandledRef.current = true;
-            void triggerBootstrapStart();
-          }
+  const triggerBootstrapStart = useCallback(
+    async (options?: { recordStartError?: boolean }): Promise<BootstrapStartResult> => {
+      setEngineError(null);
+      setWsError(null);
+      setBootstrapStartError(null);
+      const result = await requestBootstrapStart(hubFetch, t('onboarding.os.sError'));
+      if (result.ok) {
+        if (result.bootstrap) {
+          setBootstrap(result.bootstrap);
         }
-      } catch {
-        // Ignore transient errors
+        return result;
       }
-    };
-    void pollWsl();
-    const timer = window.setInterval(() => void pollWsl(), 450);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [open, isNeedEngine, isWslEngine, t, triggerBootstrapStart]);
+      if (options?.recordStartError !== false) {
+        setBootstrapStartError(result.error);
+      }
+      return result;
+    },
+    [t],
+  );
+
+  const wsl = useWslInstaller({
+    enabled: open && isNeedEngine && isWslEngine,
+    bootstrap,
+    onInstallDone: async () => {
+      await triggerBootstrapStart();
+    },
+  });
 
   const handleStartConfirm = useCallback(async () => {
     if (startingAction) return;
     setStartingAction(true);
     setWsError(null);
+    setBootstrapStartError(null);
     try {
       const targetDir = (editingDir ? draftDir : chosenDir).trim();
       if (!spaceInitialized || (targetDir && targetDir !== workspaceDir)) {
         const res = await selectSpaceDir(targetDir);
         if (!res.ok) {
           setWsError(res.error || t('onboarding.os.sError'));
-          setStartingAction(false);
           return;
         }
         const resolvedDir = res.spaceDir || targetDir;
@@ -1228,8 +1314,12 @@ export function Hi0Onboarding({
         setEditingDir(false);
         onSpaceInitialized(resolvedDir);
       }
+      const startResult = await triggerBootstrapStart({ recordStartError: false });
+      if (!startResult.ok) {
+        setWsError(startResult.error || t('onboarding.os.sError'));
+        return;
+      }
       setConfirmed(true);
-      await triggerBootstrapStart();
     } catch {
       setWsError(t('onboarding.os.sError'));
     } finally {
@@ -1247,47 +1337,25 @@ export function Hi0Onboarding({
     workspaceDir,
   ]);
 
+  const handleRetryBootstrap = useCallback(async () => {
+    if (startingAction) return;
+    setStartingAction(true);
+    try {
+      await triggerBootstrapStart();
+    } finally {
+      setStartingAction(false);
+    }
+  }, [startingAction, triggerBootstrapStart]);
+
   const handleInstallEngine = useCallback(async () => {
-    setEngineBusy(true);
-    setEngineError(null);
+    if (!isWslEngine) {
+      setEngineBusy(true);
+      setEngineError(null);
+    }
     try {
       if (isWslEngine) {
-        wslDoneHandledRef.current = false;
-        const res = await hubFetch('/api/system/bootstrap/install-wsl', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ async: true }),
-        });
-        const data = (await res.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          installer?: WslInstallSnapshot;
-          needsReboot?: boolean;
-          error?: string;
-          output?: string;
-        };
-        if (data.ok && data.installer) {
-          setWslInstaller(data.installer);
-          if (data.installer.phase === 'needs_reboot') {
-            setWslNeedsReboot(true);
-            setEngineBusy(false);
-          } else if (data.installer.phase === 'done') {
-            wslDoneHandledRef.current = true;
-            setEngineBusy(false);
-            await triggerBootstrapStart();
-          } else if (data.installer.phase === 'error') {
-            setEngineError(data.installer.error || t('onboarding.os.sError'));
-            setEngineBusy(false);
-          }
-        } else if (data.needsReboot) {
-          setWslNeedsReboot(true);
-          setEngineBusy(false);
-        } else if (data.ok) {
-          setEngineBusy(false);
-          await triggerBootstrapStart();
-        } else {
-          setEngineError(data.error || data.output || t('onboarding.os.sError'));
-          setEngineBusy(false);
-        }
+        await wsl.startInstall();
+        return;
       } else if (isAppleEngine) {
         const res = await hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' });
         const data = (await res.json().catch(() => ({ ok: false }))) as {
@@ -1309,10 +1377,12 @@ export function Hi0Onboarding({
         await triggerBootstrapStart();
       }
     } catch {
-      setEngineError(t('onboarding.os.sError'));
-      setEngineBusy(false);
+      if (!isWslEngine) {
+        setEngineError(t('onboarding.os.sError'));
+        setEngineBusy(false);
+      }
     }
-  }, [isAppleEngine, isWslEngine, t, triggerBootstrapStart]);
+  }, [isAppleEngine, isWslEngine, t, triggerBootstrapStart, wsl.startInstall]);
 
   const downloadPct = useMemo(
     () => resolveDownloadPercent(bootstrap, confirmed),
@@ -1375,17 +1445,24 @@ export function Hi0Onboarding({
       ? 'error'
       : 'active';
 
+  const wslInstaller = wsl.installer;
   const activeEngineSnap = isWslEngine ? wslInstaller : isAppleEngine ? appleInstaller : null;
   const activeEngineSpeed = formatSpeed(activeEngineSnap?.speedBps ?? 0);
   const row0Sub =
     row0State === 'warn'
-      ? activeEngineSnap?.phase === 'downloading'
-        ? activeEngineSpeed
-          ? `${Math.round(activeEngineSnap.percent)}% · ${activeEngineSpeed}`
-          : `${Math.round(activeEngineSnap.percent)}%`
-        : activeEngineSnap?.phase === 'verifying'
-          ? t('onboarding.os.subVerifying')
-          : t('onboarding.os.subNeedInstall')
+      ? isWslEngine
+        ? formatWslRowSub({
+            phase: wsl.phase,
+            percent: wsl.percent,
+            speedLabel: activeEngineSpeed,
+          })
+        : appleInstaller?.phase === 'downloading'
+          ? activeEngineSpeed
+            ? `${Math.round(appleInstaller.percent)}% · ${activeEngineSpeed}`
+            : `${Math.round(appleInstaller.percent)}%`
+          : appleInstaller?.phase === 'verifying'
+            ? t('onboarding.os.subVerifying')
+            : t('onboarding.os.subNeedInstall')
       : row0State === 'active'
         ? t('onboarding.os.subChecking')
         : '';
@@ -1435,11 +1512,13 @@ export function Hi0Onboarding({
           ? t('onboarding.os.chooseTitle')
           : setupStep === 'byo-agent'
             ? t('onboarding.os.connectTitle')
-            : setupStep === 'byok-brain'
-              ? t('onboarding.os.brainTitle')
-              : setupStep === 'byok-models'
-                ? t('onboarding.os.modelSysTitle')
-                : t('onboarding.os.voiceStepTitle')
+            : setupStep === 'byo-agent-handoff'
+              ? t('onboarding.os.handoffTitle')
+              : setupStep === 'byok-brain'
+                ? t('onboarding.os.brainTitle')
+                : setupStep === 'byok-models'
+                  ? t('onboarding.os.modelSysTitle')
+                  : t('onboarding.os.voiceStepTitle')
       : isNeedEngine
         ? t('onboarding.os.hNeedEngine')
         : isError
@@ -1455,7 +1534,9 @@ export function Hi0Onboarding({
           ? t('onboarding.os.chooseSubtitle')
           : setupStep === 'byo-agent'
             ? t('onboarding.os.sDoneConnect')
-            : setupStep === 'byok-brain'
+            : setupStep === 'byo-agent-handoff'
+              ? t('onboarding.os.handoffSubtitle')
+              : setupStep === 'byok-brain'
               ? t('onboarding.os.brainSubtitle')
               : setupStep === 'byok-models'
                 ? t('onboarding.os.modelSysSubtitle')
@@ -1476,24 +1557,28 @@ export function Hi0Onboarding({
           : t('onboarding.os.appleBtn');
 
   const wslBtnText =
-    wslInstaller?.phase === 'downloading'
-      ? `${t('onboarding.os.wslInstalling')} ${Math.round(wslInstaller.percent)}%`
-      : wslInstaller?.phase === 'verifying'
+    wsl.phase === 'downloading'
+      ? `${t('onboarding.os.wslInstalling')} ${wsl.percent}%`
+      : wsl.phase === 'verifying'
         ? t('onboarding.os.subVerifying')
-        : wslInstaller?.phase === 'installing' || engineBusy
+        : wsl.phase === 'installing' || wsl.busy
           ? t('onboarding.os.wslInstalling')
           : t('onboarding.os.wslBtn');
 
   const engineDescText = t(
     resolveEngineDescKey(engineState, {
-      wslNeedsReboot,
       appleInstallerPhase: appleInstaller?.phase,
+      wslNeedsReboot: wsl.needsReboot,
     }),
   );
+  const inlineEngineDescText = isWslEngine
+    ? wsl.diagnosticText || engineDescText
+    : engineError || engineDescText;
 
   useEffect(() => {
     if (!open) {
       setExiting(false);
+      setBootstrapStartError(null);
       setConnectingClients(false);
       setConnectError(null);
       setShowAllConnectClients(false);
@@ -1558,25 +1643,46 @@ export function Hi0Onboarding({
     }
     setSavingVoiceKey(true);
     setVoiceKeyError(null);
+    setVoiceKeyErrorCode(null);
     try {
-      const res = await hubFetch('/api/managed/providers/config', {
-        method: 'PUT',
+      const res = await hubFetch('/api/gemini/key', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          provider: 'gemini',
-          providerId: 'gemini',
           apiKey: trimmedKey,
+          validate: true,
           setActive: false,
         }),
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
+        code?: string;
         error?: string;
+        configured?: boolean;
+        maskedKey?: string;
+        storageBackend?: string;
+        verifiedAt?: number;
       };
       if (!res.ok || data.ok === false) {
-        setVoiceKeyError(data.error || t('onboarding.os.voiceSaveError'));
+        const code = data.code || '';
+        setVoiceKeyErrorCode(code || null);
+        if (code === 'INVALID_KEY') {
+          setVoiceKeyError(t('onboarding.os.voiceErrInvalidKey'));
+        } else if (code === 'QUOTA_EXCEEDED') {
+          setVoiceKeyError(t('onboarding.os.voiceErrQuota'));
+        } else if (code === 'NETWORK_ERROR') {
+          setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
+        } else {
+          setVoiceKeyError(data.error || t('onboarding.os.voiceSaveError'));
+        }
         return;
       }
+      setGeminiVaultStatus({
+        configured: Boolean(data.configured ?? true),
+        maskedKey: data.maskedKey,
+        storageBackend: data.storageBackend,
+        verifiedAt: data.verifiedAt ?? Date.now(),
+      });
       setManagedProbe((prev) => ({
         configured: true,
         geminiConfigured: true,
@@ -1587,13 +1693,111 @@ export function Hi0Onboarding({
       setEditingVoiceKey(false);
       void refreshManagedStatus();
       onAgentChanged?.();
-      handleEnterDesktop();
     } catch {
-      setVoiceKeyError(t('onboarding.os.voiceSaveError'));
+      setVoiceKeyErrorCode('NETWORK_ERROR');
+      setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
     } finally {
       setSavingVoiceKey(false);
     }
   }, [exiting, handleEnterDesktop, onAgentChanged, savingVoiceKey, t, voiceKeyDraft]);
+
+  const handleClearVoiceKey = useCallback(async () => {
+    if (exiting || clearingVoiceKey) return;
+    setClearingVoiceKey(true);
+    setVoiceKeyError(null);
+    setVoiceKeyErrorCode(null);
+    stopMicCheck();
+    setMicCheckState('idle');
+    try {
+      const res = await hubFetch('/api/gemini/key', { method: 'DELETE' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        storageBackend?: string;
+      };
+      if (res.ok && data.ok !== false) {
+        setGeminiVaultStatus({
+          configured: false,
+          storageBackend: data.storageBackend,
+        });
+        setManagedProbe((prev) =>
+          prev ? { ...prev, geminiConfigured: false } : prev,
+        );
+        setEditingVoiceKey(false);
+        setVoiceKeyDraft('');
+        void refreshManagedStatus();
+        onAgentChanged?.();
+      }
+    } finally {
+      setClearingVoiceKey(false);
+    }
+  }, [clearingVoiceKey, exiting, onAgentChanged, stopMicCheck]);
+
+  const startMicCheck = useCallback(async (): Promise<boolean> => {
+    stopMicCheck();
+    setMicCheckState('checking');
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      setMicCheckState('denied');
+      return false;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        micAudioCtxRef.current = ctx;
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const dataArray = new Uint8Array(analyser.fftSize);
+        const tick = () => {
+          analyser.getByteTimeDomainData(dataArray);
+          let sum = 0;
+          for (let i = 0; i < dataArray.length; i += 1) {
+            const v = (dataArray[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / dataArray.length);
+          setMicLevel(Math.min(100, Math.round(rms * 280)));
+          micRafRef.current = window.requestAnimationFrame(tick);
+        };
+        micRafRef.current = window.requestAnimationFrame(tick);
+      }
+      setMicCheckState('ready');
+      return true;
+    } catch {
+      stopMicCheck();
+      setMicCheckState('denied');
+      return false;
+    }
+  }, [stopMicCheck]);
+
+  const handleStartVoiceFromOnboarding = useCallback(async () => {
+    if (exiting) return;
+    if (micCheckState !== 'ready') {
+      const granted = await startMicCheck();
+      if (!granted) return;
+    }
+    stopMicCheck();
+    setExiting(true);
+    if (exitTimerRef.current !== null) {
+      window.clearTimeout(exitTimerRef.current);
+    }
+    exitTimerRef.current = window.setTimeout(() => {
+      if (onStartVoiceSession) {
+        onStartVoiceSession();
+      } else {
+        onComplete();
+      }
+    }, reducedMotion ? 16 : 220);
+  }, [exiting, micCheckState, onComplete, onStartVoiceSession, reducedMotion, startMicCheck, stopMicCheck]);
 
   const handleUseExternalAgentEnter = useCallback(async () => {
     if (exiting || connectingClients) return;
@@ -1611,6 +1815,20 @@ export function Hi0Onboarding({
     handleEnterDesktop();
   }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged]);
 
+  const handleOpenHandoffClient = useCallback(async (clientId: BuiltinClientId) => {
+    if (openingClientId) return;
+    setOpeningClientId(clientId);
+    try {
+      await hubFetch(`/api/mcp/clients/${encodeURIComponent(clientId)}/open`, {
+        method: 'POST',
+      }).catch(() => null);
+    } finally {
+      window.setTimeout(() => {
+        setOpeningClientId((prev) => (prev === clientId ? null : prev));
+      }, 600);
+    }
+  }, [openingClientId]);
+
   const handleConnectAgentsContinue = useCallback(async () => {
     if (exiting || connectingClients) return;
     if (pendingSelectedClients.length === 0) {
@@ -1620,8 +1838,9 @@ export function Hi0Onboarding({
     setConnectingClients(true);
     setConnectError(null);
     const failedNames: string[] = [];
-    const succeededIds = new Set<BuiltinClientId>();
+    const succeededIds: BuiltinClientId[] = [];
     let latestClients: HostMcpClientStatus[] | null = null;
+    let latestUsers: McpOsUser[] | null = null;
     try {
       for (const client of pendingSelectedClients) {
         const displayName = BUILTIN_AGENT_META[client.id]?.name ?? client.name;
@@ -1632,11 +1851,15 @@ export function Hi0Onboarding({
           const data = (await res.json().catch(() => ({ ok: false }))) as {
             ok?: boolean;
             clients?: HostMcpClientStatus[];
+            users?: McpOsUser[];
           };
           if (res.ok && data.ok) {
-            succeededIds.add(client.id);
+            succeededIds.push(client.id);
             if (Array.isArray(data.clients)) {
               latestClients = data.clients;
+            }
+            if (Array.isArray(data.users)) {
+              latestUsers = data.users;
             }
           } else {
             failedNames.push(displayName);
@@ -1646,23 +1869,34 @@ export function Hi0Onboarding({
         }
       }
 
-      if (latestClients) {
-        applyMcpClientsPayload({ clients: latestClients });
-        setHostClients(latestClients);
-      } else if (succeededIds.size > 0) {
+      const succeededSet = new Set<BuiltinClientId>(succeededIds);
+      if (latestClients || latestUsers) {
+        applyMcpClientsPayload({
+          ...(latestClients ? { clients: latestClients } : {}),
+          ...(latestUsers ? { users: latestUsers } : {}),
+        });
+        if (latestClients) {
+          setHostClients(latestClients);
+        }
+      } else if (succeededIds.length > 0) {
         setHostClients((prev) =>
-          prev.map((c) => (succeededIds.has(c.id) ? { ...c, connected: true } : c)),
+          prev.map((c) =>
+            succeededSet.has(c.id)
+              ? { ...c, configured: true, connected: true, liveHandshake: false, lastSeenAt: null }
+              : c,
+          ),
         );
       }
-      if (succeededIds.size > 0) {
-        setSelectedClientIds((prev) => prev.filter((id) => !succeededIds.has(id)));
+      if (succeededIds.length > 0) {
+        setSelectedClientIds((prev) => prev.filter((id) => !succeededSet.has(id)));
         onAgentChanged?.();
       }
       if (failedNames.length > 0) {
         setConnectError(t('onboarding.os.connectError', { names: failedNames.join(', ') }));
         return;
       }
-      handleEnterDesktop();
+      setHandoffClientIds(succeededIds);
+      setSetupStep('byo-agent-handoff');
     } finally {
       setConnectingClients(false);
     }
@@ -1670,20 +1904,43 @@ export function Hi0Onboarding({
 
   if (!open) return null;
 
-  const geminiVoiceAlreadyReady = Boolean(managedProbe?.geminiConfigured) && !editingVoiceKey;
+  const geminiVoiceAlreadyReady =
+    Boolean(geminiVaultStatus?.configured || managedProbe?.geminiConfigured) && !editingVoiceKey;
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
-  const hidePrimaryFooterCta =
-    (confirmed && !isReady && !isError) ||
-    (isReady && setupStep !== 'byo-agent');
+  const hostPlatform =
+    typeof document !== 'undefined' ? document.documentElement.dataset.hi0Shell : undefined;
+  const micDeniedInstructions =
+    hostPlatform === 'macos'
+      ? t('onboarding.os.voiceMicDeniedMac')
+      : hostPlatform === 'windows'
+        ? t('onboarding.os.voiceMicDeniedWin')
+        : t('onboarding.os.voiceMicDeniedLinux');
+  const vaultBackend =
+    geminiVaultStatus?.storageBackend ??
+    (typeof window !== 'undefined' ? window.hi0Native?.secretStorageBackend : undefined);
+  const voiceVaultBadgeKey: MessageKey =
+    vaultBackend === 'macos-keychain'
+      ? 'onboarding.os.voiceVaultBadge'
+      : vaultBackend === 'windows-dpapi'
+        ? 'onboarding.os.voiceVaultBadgeWin'
+        : vaultBackend === 'encrypted-vault'
+          ? 'onboarding.os.voiceVaultBadgeEncrypted'
+          : hostPlatform === 'macos'
+            ? 'onboarding.os.voiceVaultBadge'
+            : hostPlatform === 'windows'
+              ? 'onboarding.os.voiceVaultBadgeWin'
+              : 'onboarding.os.voiceVaultBadgeEncrypted';
 
   const primaryCtaLabel = isReady
-    ? connectingClients
-      ? t('onboarding.os.ctaConnecting')
-      : pendingSelectedClients.length > 0
-        ? t('onboarding.os.ctaConnectEnter')
-        : reconfigureMode
-          ? t('onboarding.os.ctaFinishDone')
-          : t('onboarding.os.ctaEnter')
+    ? setupStep === 'byo-agent-handoff'
+      ? t('onboarding.os.handoffContinueDesktop')
+      : connectingClients
+        ? t('onboarding.os.ctaConnecting')
+        : pendingSelectedClients.length > 0
+          ? t('onboarding.os.ctaConnectEnter')
+          : reconfigureMode
+            ? t('onboarding.os.ctaFinishDone')
+            : t('onboarding.os.ctaEnter')
     : isError
       ? t('onboarding.os.ctaRetry')
       : t('onboarding.os.ctaStart');
@@ -1842,17 +2099,20 @@ export function Hi0Onboarding({
                           <div className="hi0-os-ob__inline-inner">
                             <div className="hi0-os-ob__inline-box">
                               <p className="hi0-os-ob__inline-desc">
-                                {engineError ? engineError : engineDescText}
+                                {inlineEngineDescText}
                               </p>
                               <div className="hi0-os-ob__inline-actions">
                                 {shouldShowEngineRecheckAction(engineState, {
                                   appleInstallerPhase: appleInstaller?.phase,
-                                  wslNeedsReboot,
+                                  wslNeedsReboot: wsl.needsReboot,
                                 }) ? (
                                   <button
                                     type="button"
                                     className="hi0-os-ob__sm-btn"
-                                    onClick={() => void triggerBootstrapStart()}
+                                    onClick={() => {
+                                      if (isWslEngine) wsl.clearError();
+                                      void triggerBootstrapStart();
+                                    }}
                                   >
                                     {t('onboarding.os.engineRecheck')}
                                   </button>
@@ -1861,12 +2121,11 @@ export function Hi0Onboarding({
                                     type="button"
                                     className="hi0-os-ob__sm-btn"
                                     disabled={
-                                      engineBusy ||
-                                      appleInstaller?.phase === 'downloading' ||
-                                      appleInstaller?.phase === 'verifying' ||
-                                      wslInstaller?.phase === 'downloading' ||
-                                      wslInstaller?.phase === 'verifying' ||
-                                      wslInstaller?.phase === 'installing'
+                                      isWslEngine
+                                        ? wsl.busy
+                                        : engineBusy ||
+                                          appleInstaller?.phase === 'downloading' ||
+                                          appleInstaller?.phase === 'verifying'
                                     }
                                     onClick={() => void handleInstallEngine()}
                                   >
@@ -1935,9 +2194,9 @@ export function Hi0Onboarding({
                     </div>
                   </div>
 
-                  {isError && bootstrap?.error ? (
+                  {isError && errorBarMessage ? (
                     <div className="hi0-os-ob__error-bar" role="alert">
-                      {bootstrap.error}
+                      {errorBarMessage}
                     </div>
                   ) : null}
                 </div>
@@ -2152,7 +2411,7 @@ export function Hi0Onboarding({
                         );
                       })}
                     </div>
-                  ) : !alreadyConnectedSummary ? (
+                  ) : !alreadyConnectedSummary && !awaitingHandshakeSummary ? (
                     <p className="hi0-os-ob__agent-empty">{t('onboarding.os.agentEmptyHint')}</p>
                   ) : null}
 
@@ -2173,18 +2432,141 @@ export function Hi0Onboarding({
                   ) : null}
                 </div>
 
-                {alreadyConnectedSummary ? (
+                {alreadyConnectedSummary || awaitingHandshakeSummary ? (
                   <div className="hi0-os-ob__connect-footer">
-                    <div className="hi0-os-ob__connected-note">
-                      <Check size={13} strokeWidth={2.4} aria-hidden="true" />
-                      <span>
-                        {t('onboarding.os.connectConnectedSummary', {
-                          names: alreadyConnectedSummary,
-                        })}
-                      </span>
-                    </div>
+                    {alreadyConnectedSummary ? (
+                      <div className="hi0-os-ob__connected-note">
+                        <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                        <span>
+                          {t('onboarding.os.connectConnectedSummary', {
+                            names: alreadyConnectedSummary,
+                          })}
+                        </span>
+                      </div>
+                    ) : null}
+                    {awaitingHandshakeSummary ? (
+                      <div className="hi0-os-ob__awaiting-note">
+                        <LoaderCircle size={12.5} className="hi0-os-ob__spin" aria-hidden="true" />
+                        <span>
+                          {t('settings.mcp.status.awaitingHandshake')}: {awaitingHandshakeSummary}
+                        </span>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
+              </section>
+            ) : setupStep === 'byo-agent-handoff' ? (
+              /* Step 2A-2: Non-blocking Activation Handoff with Per-Client Reload Steps */
+              <section
+                className="hi0-os-ob__connect-card hi0-os-ob__handoff-card"
+                aria-label={t('onboarding.os.handoffTitle')}
+              >
+                <div className="hi0-os-ob__connect-head">
+                  <div className="hi0-os-ob__connect-head-left">
+                    <button
+                      type="button"
+                      className="hi0-os-ob__back-chip"
+                      onClick={() => setSetupStep('byo-agent')}
+                    >
+                      <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>{t('onboarding.os.backPrev')}</span>
+                    </button>
+                    <span className="hi0-os-ob__card-title">
+                      {t('onboarding.os.handoffTitle')}
+                    </span>
+                  </div>
+                  <Badge
+                    size="sm"
+                    tone={
+                      handoffClients.length > 0 &&
+                      handoffClients.every(
+                        (item) =>
+                          item.client && resolveBuiltinClientState(item.client) === 'connected',
+                      )
+                        ? 'success'
+                        : 'warning'
+                    }
+                  >
+                    {handoffClients.length > 0 &&
+                    handoffClients.every(
+                      (item) =>
+                        item.client && resolveBuiltinClientState(item.client) === 'connected',
+                    )
+                      ? t('settings.mcp.status.connected')
+                      : t('settings.mcp.status.awaitingHandshake')}
+                  </Badge>
+                </div>
+
+                <div className="hi0-os-ob__handoff-list">
+                  {handoffClients.map(({ id, client, meta }) => {
+                    const state = client
+                      ? resolveBuiltinClientState(client)
+                      : 'awaiting_handshake';
+                    const isLive = state === 'connected';
+                    const isAwaiting = state === 'awaiting_handshake';
+                    const isOpening = openingClientId === id;
+                    return (
+                      <div
+                        key={id}
+                        className="hi0-os-ob__handoff-row"
+                        data-client-id={id}
+                        data-state={state}
+                      >
+                        <div className="hi0-os-ob__handoff-lead">
+                          <span
+                            className={`hi0-os-ob__handoff-orb ${meta.avClass}`}
+                            aria-hidden="true"
+                          >
+                            <img
+                              src={meta.iconUrl}
+                              alt=""
+                              className={
+                                meta.invertIcon
+                                  ? 'hi0-os-ob__handoff-icon hi0-os-ob__orb-icon--invert'
+                                  : 'hi0-os-ob__handoff-icon'
+                              }
+                            />
+                          </span>
+                          <div className="hi0-os-ob__handoff-copy">
+                            <div className="hi0-os-ob__handoff-head">
+                              <span className="hi0-os-ob__handoff-name">{meta.name}</span>
+                              <Badge
+                                size="sm"
+                                tone={isLive ? 'success' : isAwaiting ? 'warning' : 'neutral'}
+                              >
+                                {isLive
+                                  ? t('settings.mcp.status.connected')
+                                  : isAwaiting
+                                    ? t('settings.mcp.status.awaitingHandshake')
+                                    : t('settings.mcp.status.notConnected')}
+                              </Badge>
+                            </div>
+                            <p className="hi0-os-ob__handoff-tip">
+                              {t(meta.openTipKey, { name: meta.name })}
+                            </p>
+                            <p className="hi0-os-ob__handoff-hint">
+                              {t(meta.connectHintKey, { name: meta.name })}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="hi0-os-ob__handoff-open-btn"
+                          data-action="open-handoff-client"
+                          disabled={isOpening}
+                          onClick={() => void handleOpenHandoffClient(id)}
+                        >
+                          <ExternalLink size={12.5} strokeWidth={2} aria-hidden="true" />
+                          <span>
+                            {isOpening
+                              ? t('onboarding.os.handoffOpeningClient')
+                              : t('onboarding.os.handoffOpenClient')}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </section>
             ) : setupStep === 'byok-brain' ? (
               /* Step 2B-1: Dedicated Provider Authentication */
@@ -2283,30 +2665,140 @@ export function Hi0Onboarding({
                   ) : null}
 
                   {geminiVoiceAlreadyReady ? (
-                    <div className="hi0-os-ob__voice-form">
+                    <div className="hi0-os-ob__voice-form" data-testid="gemini-voice-activation-card">
                       <div className="hi0-os-ob__voice-ready-row">
                         <span className="hi0-os-ob__voice-ready-title">
                           <CheckBadge />
                           <span>{t('onboarding.os.voiceAlreadyActive')}</span>
                         </span>
+                        <div className="hi0-os-ob__voice-key-actions">
+                          <button
+                            type="button"
+                            className="hi0-os-ob__quiet-link"
+                            disabled={clearingVoiceKey}
+                            onClick={() => {
+                              setVoiceKeyError(null);
+                              setVoiceKeyErrorCode(null);
+                              setEditingVoiceKey(true);
+                            }}
+                          >
+                            {t('onboarding.os.voiceChangeKey')}
+                          </button>
+                          <button
+                            type="button"
+                            className="hi0-os-ob__quiet-link"
+                            disabled={clearingVoiceKey}
+                            onClick={() => void handleClearVoiceKey()}
+                          >
+                            {clearingVoiceKey
+                              ? t('onboarding.os.voiceClearingKey')
+                              : t('onboarding.os.voiceClearKey')}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="hi0-os-ob__voice-key-meta">
+                        <span className="hi0-os-ob__vault-badge">
+                          <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+                          <span>{t(voiceVaultBadgeKey)}</span>
+                        </span>
+                        {geminiVaultStatus?.maskedKey ? (
+                          <span className="hi0-os-ob__voice-key-masked">
+                            {geminiVaultStatus.maskedKey}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {micCheckState === 'denied' ? (
+                        <div className="hi0-os-ob__mic-denied" role="alert">
+                          <span className="hi0-os-ob__mic-denied-title">
+                            <MicOff size={14} strokeWidth={2} aria-hidden="true" />
+                            <span>{t('onboarding.os.voiceMicDeniedTitle')}</span>
+                          </span>
+                          <span className="hi0-os-ob__mic-denied-body">
+                            {micDeniedInstructions}
+                          </span>
+                          <div className="hi0-os-ob__mic-denied-actions">
+                            <button
+                              type="button"
+                              className="hi0-os-ob__quiet-link"
+                              onClick={() => void startMicCheck()}
+                            >
+                              {t('onboarding.os.voiceMicRetry')}
+                            </button>
+                            <button
+                              type="button"
+                              className="hi0-os-ob__quiet-link"
+                              onClick={handleEnterDesktop}
+                            >
+                              {t('onboarding.os.voiceFallbackText')}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="hi0-os-ob__mic-card">
+                          <div className="hi0-os-ob__mic-head">
+                            <span className="hi0-os-ob__mic-label">
+                              <Mic size={14} strokeWidth={2} aria-hidden="true" />
+                              <span>{t('onboarding.os.voiceMicCheckTitle')}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="hi0-os-ob__quiet-link"
+                              disabled={micCheckState === 'checking'}
+                              onClick={() => {
+                                if (micCheckState === 'ready') {
+                                  stopMicCheck();
+                                  setMicCheckState('idle');
+                                } else {
+                                  void startMicCheck();
+                                }
+                              }}
+                            >
+                              {micCheckState === 'ready'
+                                ? t('onboarding.os.voiceMicStopBtn')
+                                : t('onboarding.os.voiceMicTestBtn')}
+                            </button>
+                          </div>
+                          <div
+                            className="hi0-os-ob__mic-meter-track"
+                            role="progressbar"
+                            aria-label={t('onboarding.os.voiceMicCheckTitle')}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={micLevel}
+                          >
+                            <div
+                              className="hi0-os-ob__mic-meter-fill"
+                              style={{ width: `${micLevel}%` }}
+                            />
+                          </div>
+                          {micCheckState === 'ready' ? (
+                            <span className="hi0-os-ob__mic-hint">
+                              {t('onboarding.os.voiceMicReady')}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+
+                      <div className="hi0-os-ob__voice-cta-stack">
                         <button
                           type="button"
-                          className="hi0-os-ob__quiet-link"
-                          onClick={() => {
-                            setVoiceKeyError(null);
-                            setEditingVoiceKey(true);
-                          }}
+                          className="hi0-os-ob__email-submit"
+                          disabled={exiting || micCheckState === 'checking'}
+                          onClick={() => void handleStartVoiceFromOnboarding()}
                         >
-                          {t('onboarding.os.voiceChangeKey')}
+                          {t('onboarding.os.voiceStartSession')}
+                        </button>
+                        <button
+                          type="button"
+                          className="hi0-os-ob__quiet-skip"
+                          disabled={exiting}
+                          onClick={handleEnterDesktop}
+                        >
+                          {t('onboarding.os.voiceFallbackText')}
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        className="hi0-os-ob__email-submit"
-                        onClick={handleEnterDesktop}
-                      >
-                        {t('onboarding.os.ctaFinishDone')}
-                      </button>
                     </div>
                   ) : (
                     <form
@@ -2343,7 +2835,10 @@ export function Hi0Onboarding({
                             placeholder="AIzaSy…"
                             onChange={(ev) => {
                               setVoiceKeyDraft(ev.target.value);
-                              if (voiceKeyError) setVoiceKeyError(null);
+                              if (voiceKeyError) {
+                                setVoiceKeyError(null);
+                                setVoiceKeyErrorCode(null);
+                              }
                             }}
                           />
                           <button
@@ -2364,10 +2859,19 @@ export function Hi0Onboarding({
                             )}
                           </button>
                         </div>
+
+                        <span className="hi0-os-ob__vault-badge">
+                          <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+                          <span>{t(voiceVaultBadgeKey)}</span>
+                        </span>
                       </div>
 
                       {voiceKeyError ? (
-                        <div className="hi0-os-ob__connect-err" role="alert">
+                        <div
+                          className="hi0-os-ob__connect-err"
+                          role="alert"
+                          data-error-code={voiceKeyErrorCode ?? undefined}
+                        >
                           {voiceKeyError}
                         </div>
                       ) : null}
@@ -2378,9 +2882,9 @@ export function Hi0Onboarding({
                         disabled={savingVoiceKey || exiting}
                       >
                         {savingVoiceKey
-                          ? t('onboarding.os.ctaSavingKey')
+                          ? t('onboarding.os.voiceValidating')
                           : hasVoiceDraft
-                            ? t('onboarding.os.brainFinishGemini')
+                            ? t('onboarding.os.voiceValidateBtn')
                             : t('onboarding.os.voiceSkipFinish')}
                       </button>
 
@@ -2414,9 +2918,11 @@ export function Hi0Onboarding({
             if (isReady) {
               if (setupStep === 'byo-agent') {
                 void handleConnectAgentsContinue();
+              } else if (setupStep === 'byo-agent-handoff') {
+                handleEnterDesktop();
               }
             } else if (isError) {
-              void triggerBootstrapStart();
+              void handleRetryBootstrap();
             } else {
               void handleStartConfirm();
             }

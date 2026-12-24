@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { Upload } from 'lucide-react';
 import {
   createWland,
   createWsLink,
@@ -65,6 +66,13 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
+import { useWslInstaller } from './lib/use-wsl-installer';
+import {
+  hasDraggedFiles,
+  uploadSpaceFiles,
+  type SpaceUploadBatchResult,
+  type SpaceUploadProgress,
+} from './lib/space-upload';
 import {
   dismissSpatialDeliverable,
   useSpatialDeliverables,
@@ -87,6 +95,7 @@ export interface AgentStageIdentity {
 export interface StageBootstrapIssue {
   phase: 'error' | 'need_container_cli';
   runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
+  needsReboot?: boolean;
   error: string | null;
   errorCode: string | null;
   containerDownloadUrl?: string;
@@ -128,6 +137,8 @@ export interface WlandStageProps {
   highlightedSourceUrl?: string | null;
   /** Optional live window-level Agent Task Card sharing the Unified Spatial Canvas strip. */
   spatialTaskWindow?: SpatialTaskWindowData | null;
+  /** Callback invoked after OS files are dropped and uploaded to /workspace/input. */
+  onFilesUploaded?: (result: SpaceUploadBatchResult) => void;
 }
 
 type DragSnapZone = 'left' | 'right' | 'maximize' | null;
@@ -943,12 +954,105 @@ export function WlandStage({
   floatingObstacleRect = null,
   highlightedSourceUrl = null,
   spatialTaskWindow = null,
+  onFilesUploaded,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
+  const [fileDropActive, setFileDropActive] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<SpaceUploadProgress | null>(null);
+  const fileDragDepthRef = useRef(0);
+  const onFilesUploadedRef = useRef(onFilesUploaded);
+  onFilesUploadedRef.current = onFilesUploaded;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onWindowDragEnter = (ev: DragEvent) => {
+      if (!hasDraggedFiles(ev.dataTransfer)) return;
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest?.('.hi0-orb-dock, .hi0-act-fullscreen, .hi0-settings-modal')) return;
+      setFileDropActive(true);
+    };
+    const onWindowDragEnd = () => {
+      fileDragDepthRef.current = 0;
+      setFileDropActive(false);
+    };
+    window.addEventListener('dragenter', onWindowDragEnter);
+    window.addEventListener('dragend', onWindowDragEnd);
+    window.addEventListener('drop', onWindowDragEnd);
+    return () => {
+      window.removeEventListener('dragenter', onWindowDragEnter);
+      window.removeEventListener('dragend', onWindowDragEnd);
+      window.removeEventListener('drop', onWindowDragEnd);
+    };
+  }, []);
+
+  const handleStageDragEnter = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    fileDragDepthRef.current += 1;
+    setFileDropActive(true);
+  }, []);
+
+  const handleStageDragOver = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'copy';
+    if (!fileDropActive) setFileDropActive(true);
+  }, [fileDropActive]);
+
+  const handleStageDragLeave = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(ev.dataTransfer)) return;
+    fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+    if (
+      fileDragDepthRef.current === 0 ||
+      !ev.relatedTarget ||
+      !ev.currentTarget.contains(ev.relatedTarget as Node)
+    ) {
+      fileDragDepthRef.current = 0;
+      setFileDropActive(false);
+    }
+  }, []);
+
+  const handleStageDrop = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.nativeEvent.stopPropagation();
+    fileDragDepthRef.current = 0;
+    setFileDropActive(false);
+    const dropped = Array.from(ev.dataTransfer.files ?? []);
+    if (dropped.length === 0) return;
+    setUploadProgress({
+      completed: 0,
+      total: dropped.length,
+      currentFile: dropped[0]?.name || 'upload',
+    });
+    void uploadSpaceFiles(dropped, {
+      onProgress: (progress) => setUploadProgress(progress),
+    })
+      .then((summary) => {
+        onFilesUploadedRef.current?.(summary);
+      })
+      .finally(() => {
+        setUploadProgress(null);
+      });
+  }, []);
   const [stageAppleInst, setStageAppleInst] = useState<{
     phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
     percent: number;
   } | null>(null);
+  const isStageWslMissingCli =
+    bootstrapIssue?.phase === 'need_container_cli' &&
+    bootstrapIssue.runtimeEngine === 'wsl2';
+  const stageWsl = useWslInstaller({
+    enabled: isStageWslMissingCli,
+    bootstrap: bootstrapIssue,
+    onInstallDone: onRetryBootstrap,
+    onInstallFailed: () => {
+      if (bootstrapIssue?.containerDownloadUrl && onOpenExternalUrl) {
+        onOpenExternalUrl(bootstrapIssue.containerDownloadUrl);
+      }
+    },
+  });
   const stageRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const wlandRef = useRef<Wland | null>(null);
@@ -3354,7 +3458,12 @@ export function WlandStage({
   return (
     <div
       className="hi0-live-stage"
+      data-file-drag-active={fileDropActive ? 'true' : 'false'}
       ref={stageRef}
+      onDragEnter={handleStageDragEnter}
+      onDragOver={handleStageDragOver}
+      onDragLeave={handleStageDragLeave}
+      onDrop={handleStageDrop}
       onPointerDown={(ev) => {
         if (
           !unifiedSpatialStage ||
@@ -3512,15 +3621,19 @@ export function WlandStage({
 
       {bootstrapIssue && (!hasEverBeenReady || !isAgentControl) ? (() => {
           const isMissingCli = bootstrapIssue.phase === 'need_container_cli';
+          const isWslMissingCli = isMissingCli && bootstrapIssue.runtimeEngine === 'wsl2';
           const isSpaceConflict = Boolean(
             bootstrapIssue.error?.includes('SPACE_DIR_NOT_EMPTY') ||
               bootstrapIssue.error?.includes('SPACE_DIR_FORBIDDEN'),
           );
-          const message = isMissingCli
-            ? t('stage.status.needContainerCli')
-            : isSpaceConflict
-              ? t('stage.status.spaceConflict')
-              : t('stage.status.wakeFailed');
+          const message = isWslMissingCli
+            ? stageWsl.diagnosticText ||
+              (stageWsl.needsReboot ? t('onboarding.os.wslReboot') : t('onboarding.os.wslDesc'))
+            : isMissingCli
+              ? t('stage.status.needContainerCli')
+              : isSpaceConflict
+                ? t('stage.status.spaceConflict')
+                : t('stage.status.wakeFailed');
           return (
             <div className="hi0-stage-pill hi0-stage-pill--action" role="alert">
               <span
@@ -3577,7 +3690,28 @@ export function WlandStage({
                     {label}
                   </button>
                 );
-              })() : isMissingCli && bootstrapIssue.containerDownloadUrl && onOpenExternalUrl ? (
+              })() : isWslMissingCli ? (
+                stageWsl.needsReboot ? null : (() => {
+                  const label =
+                    stageWsl.phase === 'downloading'
+                      ? t('stage.status.downloadingEngine', { percent: stageWsl.percent })
+                      : stageWsl.phase === 'verifying'
+                        ? t('stage.status.verifyingEngine')
+                        : stageWsl.phase === 'installing' || stageWsl.busy
+                          ? t('onboarding.os.wslInstalling')
+                          : t('onboarding.os.wslBtn');
+                  return (
+                    <button
+                      type="button"
+                      className="hi0-pill-retry hi0-pill-retry--primary"
+                      disabled={stageWsl.busy}
+                      onClick={() => void stageWsl.startInstall()}
+                    >
+                      {label}
+                    </button>
+                  );
+                })()
+              ) : isMissingCli && bootstrapIssue.containerDownloadUrl && onOpenExternalUrl ? (
                 <button
                   type="button"
                   className="hi0-pill-retry hi0-pill-retry--primary"
@@ -3589,11 +3723,20 @@ export function WlandStage({
               {onRetryBootstrap ? (
                 <button
                   type="button"
-                  className="hi0-pill-retry"
+                  className={
+                    isWslMissingCli && stageWsl.needsReboot
+                      ? 'hi0-pill-retry hi0-pill-retry--primary'
+                      : 'hi0-pill-retry'
+                  }
                   disabled={retryingBootstrap}
-                  onClick={onRetryBootstrap}
+                  onClick={() => {
+                    if (isWslMissingCli) stageWsl.clearError();
+                    onRetryBootstrap();
+                  }}
                 >
-                  {t('stage.status.retry')}
+                  {isWslMissingCli && stageWsl.needsReboot
+                    ? t('onboarding.os.engineRecheck')
+                    : t('stage.status.retry')}
                 </button>
               ) : null}
             </div>
@@ -3622,6 +3765,30 @@ export function WlandStage({
         <div className="hi0-stage-pill" role="status">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
+        </div>
+      ) : null}
+
+      {uploadProgress ? (
+        <div className="hi0-stage-pill hi0-stage-upload-pill" role="status" aria-live="polite">
+          <Upload size={13} aria-hidden="true" />
+          <span>
+            {t('outputs.upload.uploading', {
+              completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
+              total: uploadProgress.total,
+            })}
+          </span>
+        </div>
+      ) : null}
+
+      {fileDropActive ? (
+        <div className="hi0-stage-dropzone" role="region" aria-label={t('outputs.upload.dropTitle')}>
+          <div className="hi0-stage-dropzone__card">
+            <div className="hi0-stage-dropzone__icon" aria-hidden="true">
+              <Upload size={22} strokeWidth={1.9} />
+            </div>
+            <div className="hi0-stage-dropzone__title">{t('outputs.upload.dropTitle')}</div>
+            <div className="hi0-stage-dropzone__dest">{t('outputs.upload.dropSubtitle')}</div>
+          </div>
         </div>
       ) : null}
     </div>
