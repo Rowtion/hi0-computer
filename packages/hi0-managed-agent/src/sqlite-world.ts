@@ -8,6 +8,45 @@ import { world, type Durability, type World, type WorldLease, type WorldOptions 
 
 const encoder = new TextEncoder();
 
+const SQLITE_BUSY_PRIMARY_CODE = 5;
+const SQLITE_IOERR_PRIMARY_CODE = 10;
+const QUEUE_TRANSIENT_BACKOFF_BASE_MS = 50;
+const QUEUE_TRANSIENT_BACKOFF_MAX_MS = 5000;
+const QUEUE_WRITE_MAX_TRANSIENT_RETRIES = 5;
+
+function isTransientSqliteError(err: unknown): boolean {
+  if (typeof err === 'string') {
+    return /SQLITE_BUSY|SQLITE_IOERR|database(?: table)? is locked|disk I\/O error/i.test(err);
+  }
+  if (!err || typeof err !== 'object') return false;
+  const record = err as {
+    errcode?: unknown;
+    code?: unknown;
+    errstr?: unknown;
+    message?: unknown;
+  };
+  if (typeof record.errcode === 'number') {
+    const primary = record.errcode & 0xff;
+    if (primary === SQLITE_BUSY_PRIMARY_CODE || primary === SQLITE_IOERR_PRIMARY_CODE) {
+      return true;
+    }
+  }
+  for (const field of [record.code, record.errstr, record.message]) {
+    if (
+      typeof field === 'string' &&
+      /SQLITE_BUSY|SQLITE_IOERR|database(?: table)? is locked|disk I\/O error/i.test(field)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function computeTransientBackoffMs(attempt: number): number {
+  const exponent = Math.max(0, Math.min(attempt, 7));
+  return Math.min(QUEUE_TRANSIENT_BACKOFF_MAX_MS, QUEUE_TRANSIENT_BACKOFF_BASE_MS * 2 ** exponent);
+}
+
 export interface OpenSqliteOptions {
   /** Absolute or relative path to SQLite DB file, or `':memory:'` for ephemeral tests. */
   dbPath: string;
@@ -221,6 +260,7 @@ export class SqliteDurableWorld implements World {
   private readonly maxQueueAttempts: number;
   private closed = false;
   private txCounter = 0;
+  private drainErrorStreak = 0;
 
   readonly events: World['events'];
   readonly streams: World['streams'] & {
@@ -1139,61 +1179,147 @@ export class SqliteDurableWorld implements World {
     this.timers.add(timer);
   }
 
+  private sleepWithShutdown(delayMs: number): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const onClose = () => {
+        clearTimeout(timer);
+        this.timers.delete(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        this.timers.delete(timer);
+        this.streamBus.off('close', onClose);
+        resolve(!this.closed);
+      }, delayMs);
+      timer.unref?.();
+      this.timers.add(timer);
+      this.streamBus.once('close', onClose);
+    });
+  }
+
+  private handleDrainError(stage: 'claim' | 'peek', err: unknown): void {
+    if (this.closed) return;
+    if (isTransientSqliteError(err)) {
+      const delayMs = computeTransientBackoffMs(this.drainErrorStreak);
+      this.drainErrorStreak += 1;
+      console.warn(
+        `[hi0-sqlite-world] transient SQLite error during queue drain (${stage}); retrying in ${delayMs}ms:`,
+        err,
+      );
+      this.scheduleDrain(delayMs);
+      return;
+    }
+    this.drainErrorStreak = 0;
+    console.error(`[hi0-sqlite-world] queue drain failed (${stage}):`, err);
+  }
+
+  private async runQueueWriteWithRetry(label: string, fn: () => void): Promise<boolean> {
+    for (let retry = 0; ; retry += 1) {
+      if (this.closed) return false;
+      try {
+        fn();
+        return true;
+      } catch (err) {
+        if (this.closed) return false;
+        if (isTransientSqliteError(err) && retry < QUEUE_WRITE_MAX_TRANSIENT_RETRIES) {
+          const delayMs = computeTransientBackoffMs(retry);
+          console.warn(
+            `[hi0-sqlite-world] transient SQLite error during ${label} (retry ${retry + 1}/${QUEUE_WRITE_MAX_TRANSIENT_RETRIES}); retrying in ${delayMs}ms:`,
+            err,
+          );
+          const shouldContinue = await this.sleepWithShutdown(delayMs);
+          if (!shouldContinue) return false;
+          continue;
+        }
+        console.error(`[hi0-sqlite-world] failed SQLite write during ${label}:`, err);
+        return false;
+      }
+    }
+  }
+
   private drainReadyQueue(): void {
     if (this.closed || this.handlers.size === 0) return;
 
     const now = Date.now();
-    const claimed = this.runInSavepoint(() => {
-      const candidates = this.db
-        .prepare(
-          `SELECT seq, message_id, queue_name, idempotency_key, payload_json,
-                  status, attempt, available_at, created_at
-           FROM fx_world_queue
-           WHERE status = 'pending' AND available_at <= ?
-           ORDER BY available_at ASC, seq ASC
-           LIMIT 32`,
-        )
-        .all(now) as unknown as QueueRow[];
+    let claimed: Array<{
+      row: QueueRow;
+      handler: (request: Request) => Promise<Response>;
+      attempt: number;
+    }>;
+    try {
+      claimed = this.runInSavepoint(() => {
+        const candidates = this.db
+          .prepare(
+            `SELECT seq, message_id, queue_name, idempotency_key, payload_json,
+                    status, attempt, available_at, created_at
+             FROM fx_world_queue
+             WHERE status = 'pending' AND available_at <= ?
+             ORDER BY available_at ASC, seq ASC
+             LIMIT 32`,
+          )
+          .all(now) as unknown as QueueRow[];
 
-      const ready: Array<{
-        row: QueueRow;
-        handler: (request: Request) => Promise<Response>;
-        attempt: number;
-      }> = [];
+        const ready: Array<{
+          row: QueueRow;
+          handler: (request: Request) => Promise<Response>;
+          attempt: number;
+        }> = [];
 
-      const markDelivering = this.db.prepare(
-        `UPDATE fx_world_queue
-         SET status = 'delivering', attempt = ?, boot_id = ?, updated_at = ?
-         WHERE seq = ? AND status = 'pending'`,
-      );
+        const markDelivering = this.db.prepare(
+          `UPDATE fx_world_queue
+           SET status = 'delivering', attempt = ?, boot_id = ?, updated_at = ?
+           WHERE seq = ? AND status = 'pending'`,
+        );
 
-      for (const row of candidates) {
-        const handler = this.resolveHandler(row.queue_name);
-        if (!handler) continue;
-        const nextAttempt = row.attempt + 1;
-        const res = markDelivering.run(nextAttempt, this.bootId, now, row.seq);
-        if (res.changes > 0) {
-          ready.push({ row, handler, attempt: nextAttempt });
+        for (const row of candidates) {
+          const handler = this.resolveHandler(row.queue_name);
+          if (!handler) continue;
+          const nextAttempt = row.attempt + 1;
+          const res = markDelivering.run(nextAttempt, this.bootId, now, row.seq);
+          if (res.changes > 0) {
+            ready.push({ row, handler, attempt: nextAttempt });
+          }
         }
-      }
-      return ready;
-    });
+        return ready;
+      });
+    } catch (err) {
+      this.handleDrainError('claim', err);
+      return;
+    }
 
     for (const item of claimed) {
-      const task = this.deliverQueueItem(item.row, item.handler, item.attempt).finally(() => {
-        this.inFlight.delete(task);
-      });
+      const task = this.deliverQueueItem(item.row, item.handler, item.attempt)
+        .catch((err) => {
+          if (!this.closed) {
+            console.error(
+              `[hi0-sqlite-world] unexpected queue delivery error for seq=${item.row.seq} message=${item.row.message_id}:`,
+              err,
+            );
+          }
+        })
+        .finally(() => {
+          this.inFlight.delete(task);
+        });
       this.inFlight.add(task);
     }
 
     // Check if any delayed pending message remains so we schedule a wakeup timer for the earliest one
-    const nextPending = this.db
-      .prepare(
-        `SELECT MIN(available_at) AS next_at
-         FROM fx_world_queue
-         WHERE status = 'pending'`,
-      )
-      .get() as { next_at: number | null } | undefined;
+    let nextPending: { next_at: number | null } | undefined;
+    try {
+      nextPending = this.db
+        .prepare(
+          `SELECT MIN(available_at) AS next_at
+           FROM fx_world_queue
+           WHERE status = 'pending'`,
+        )
+        .get() as { next_at: number | null } | undefined;
+    } catch (err) {
+      this.handleDrainError('peek', err);
+      return;
+    }
+
+    this.drainErrorStreak = 0;
 
     if (nextPending?.next_at !== null && nextPending?.next_at !== undefined) {
       const waitMs = Math.max(1, nextPending.next_at - Date.now());
@@ -1225,7 +1351,7 @@ export class SqliteDurableWorld implements World {
     try {
       response = await handler(request);
     } catch {
-      this.requeueOrFail(row.seq, attempt);
+      await this.requeueOrFail(row.seq, attempt);
       return;
     }
 
@@ -1242,55 +1368,69 @@ export class SqliteDurableWorld implements World {
         // Empty or non-JSON 200 response means completed
       }
 
+      if (this.closed) return;
+
       const now = Date.now();
       if (timeoutSeconds !== null) {
         const delayMs = Math.round(timeoutSeconds * 1000);
-        this.db
-          .prepare(
-            `UPDATE fx_world_queue
-             SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
-             WHERE seq = ?`,
-          )
-          .run(now + delayMs, now, row.seq);
-        this.scheduleDrain(delayMs);
+        const updated = await this.runQueueWriteWithRetry(`queue requeue (seq=${row.seq})`, () => {
+          this.db
+            .prepare(
+              `UPDATE fx_world_queue
+               SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
+               WHERE seq = ?`,
+            )
+            .run(now + delayMs, now, row.seq);
+        });
+        if (updated && !this.closed) {
+          this.scheduleDrain(delayMs);
+        }
         return;
       }
 
-      this.db
-        .prepare(
-          `UPDATE fx_world_queue
-           SET status = 'completed', boot_id = NULL, updated_at = ?
-           WHERE seq = ?`,
-        )
-        .run(now, row.seq);
+      await this.runQueueWriteWithRetry(`queue complete (seq=${row.seq})`, () => {
+        this.db
+          .prepare(
+            `UPDATE fx_world_queue
+             SET status = 'completed', boot_id = NULL, updated_at = ?
+             WHERE seq = ?`,
+          )
+          .run(now, row.seq);
+      });
       return;
     }
 
-    this.requeueOrFail(row.seq, attempt);
+    await this.requeueOrFail(row.seq, attempt);
   }
 
-  private requeueOrFail(seq: number, attempt: number): void {
+  private async requeueOrFail(seq: number, attempt: number): Promise<void> {
     if (this.closed) return;
     const now = Date.now();
     if (attempt >= this.maxQueueAttempts) {
-      this.db
-        .prepare(
-          `UPDATE fx_world_queue
-           SET status = 'failed', boot_id = NULL, updated_at = ?
-           WHERE seq = ?`,
-        )
-        .run(now, seq);
+      await this.runQueueWriteWithRetry(`queue fail (seq=${seq})`, () => {
+        this.db
+          .prepare(
+            `UPDATE fx_world_queue
+             SET status = 'failed', boot_id = NULL, updated_at = ?
+             WHERE seq = ?`,
+          )
+          .run(now, seq);
+      });
       return;
     }
     const backoffMs = Math.min(2000, 25 * 2 ** Math.min(attempt, 6));
-    this.db
-      .prepare(
-        `UPDATE fx_world_queue
-         SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
-         WHERE seq = ?`,
-      )
-      .run(now + backoffMs, now, seq);
-    this.scheduleDrain(backoffMs);
+    const updated = await this.runQueueWriteWithRetry(`queue retry backoff (seq=${seq})`, () => {
+      this.db
+        .prepare(
+          `UPDATE fx_world_queue
+           SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
+           WHERE seq = ?`,
+        )
+        .run(now + backoffMs, now, seq);
+    });
+    if (updated && !this.closed) {
+      this.scheduleDrain(backoffMs);
+    }
   }
 
   async flush(): Promise<void> {
