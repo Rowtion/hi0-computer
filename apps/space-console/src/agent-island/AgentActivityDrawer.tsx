@@ -797,6 +797,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
           <m.div
             layout={!reducedMotion}
             className="hi0-di-shell"
+            data-hi0-scope="dark-obsidian"
             data-state={islandState}
             data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
             data-serene={isSereneIdle ? 'true' : undefined}
