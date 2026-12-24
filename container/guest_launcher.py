@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import deque
 from email.parser import HeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -36,6 +37,10 @@ if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
 
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
+HTTP_KEEPALIVE_TIMEOUT_SEC = 30.0
+UNIX_POOL_MAX_SIZE = 16
+UNIX_POOL_IDLE_TTL_SEC = 20.0
+UNIX_BACKEND_TIMEOUT_SEC = 60.0
 
 PROC_ROOT = "/proc"
 DPKG_STATUS_PATH = "/var/lib/dpkg/status"
@@ -2225,6 +2230,15 @@ def _get_unix_peer_uid(sock: socket.socket) -> int | None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = HTTP_KEEPALIVE_TIMEOUT_SEC
+
+    def setup(self) -> None:
+        super().setup()
+        if self.connection.family in (socket.AF_INET, socket.AF_INET6):
+            with contextlib.suppress(OSError):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
     def log_message(self, format: str, *args) -> None:
         return
 
@@ -2233,11 +2247,24 @@ class Handler(BaseHTTPRequestHandler):
             return str(self.client_address[0])
         return "unix-peer"
 
+    def _has_unread_request_body(self) -> bool:
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            return True
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return False
+        try:
+            return int(raw_len) != 0
+        except ValueError:
+            return True
+
     def _reject_forbidden(self, message: str, *, is_connect: bool = False) -> None:
         if is_connect:
-            self.send_error(403, message)
             self.close_connection = True
+            self.send_error(403, message)
         else:
+            if self._has_unread_request_body():
+                self.close_connection = True
             self._send_json(403, {"ok": False, "error": message})
 
     def _authorize_request(self, *, is_connect: bool = False) -> bool:
@@ -2274,12 +2301,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
     def _read_json_body(
         self, allow_empty: bool = False
     ) -> tuple[dict | None, str | None, int]:
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            return None, "Transfer-Encoding is not supported", 501
         raw_len = (self.headers.get("Content-Length") or "").strip()
         if not raw_len:
             return {}, None, 200
@@ -2301,6 +2333,9 @@ class Handler(BaseHTTPRequestHandler):
         if length == 0:
             return {}, None, 200
         raw = self.rfile.read(length)
+        if len(raw) < length:
+            self.close_connection = True
+            return None, "Incomplete request body", 400
         try:
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -2595,6 +2630,7 @@ class Handler(BaseHTTPRequestHandler):
                 port_num = int(port_part)
 
         if port_num is None or not _is_allowed_dev_port(port_num):
+            self.close_connection = True
             self.send_error(403, "Forbidden tunnel target")
             return
 
@@ -2602,6 +2638,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             upstream = _connect_guest_loopback(port_num)
         except OSError as err:
+            self.close_connection = True
             self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
             return
 
@@ -2657,7 +2694,9 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path: str, timeout: float = 60.0) -> None:
+    def __init__(
+        self, socket_path: str, timeout: float = UNIX_BACKEND_TIMEOUT_SEC
+    ) -> None:
         super().__init__("localhost", timeout=timeout)
         self._socket_path = socket_path
 
@@ -2666,6 +2705,96 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         sock.settimeout(self.timeout)
         sock.connect(self._socket_path)
         self.sock = sock
+
+
+_RETRYABLE_STALE_SOCKET_ERRORS: tuple[type[BaseException], ...] = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+
+
+class _UnixConnectionPool:
+    """Bounded, thread-safe pool of persistent _UnixHTTPConnection instances."""
+
+    def __init__(
+        self,
+        socket_path: str,
+        *,
+        max_size: int = UNIX_POOL_MAX_SIZE,
+        idle_ttl: float = UNIX_POOL_IDLE_TTL_SEC,
+        timeout: float = UNIX_BACKEND_TIMEOUT_SEC,
+    ) -> None:
+        self._socket_path = socket_path
+        self._max_size = max(1, max_size)
+        self._idle_ttl = max(0.0, idle_ttl)
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._idle: deque[tuple[_UnixHTTPConnection, float]] = deque()
+        self._closed = False
+
+    @property
+    def socket_path(self) -> str:
+        return self._socket_path
+
+    def acquire(self) -> tuple[_UnixHTTPConnection, bool]:
+        """Borrow an idle Unix HTTP connection or construct a fresh one.
+
+        Returns ``(conn, reused)`` where ``reused`` is True iff ``conn`` came
+        from the idle pool.
+        """
+        now = time.monotonic()
+        expired: list[_UnixHTTPConnection] = []
+        reused_conn: _UnixHTTPConnection | None = None
+        with self._lock:
+            while self._idle:
+                conn, idle_since = self._idle.pop()
+                if (
+                    self._closed
+                    or (now - idle_since) >= self._idle_ttl
+                    or conn.sock is None
+                ):
+                    expired.append(conn)
+                else:
+                    reused_conn = conn
+                    break
+        for stale in expired:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                stale.close()
+        if reused_conn is not None:
+            return reused_conn, True
+        return _UnixHTTPConnection(self._socket_path, timeout=self._timeout), False
+
+    def release(self, conn: _UnixHTTPConnection) -> None:
+        """Return a healthy persistent connection to the pool, or close it."""
+        if conn.sock is None:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
+            return
+        now = time.monotonic()
+        to_close: list[_UnixHTTPConnection] = []
+        with self._lock:
+            while self._idle and (now - self._idle[0][1]) >= self._idle_ttl:
+                old_conn, _ = self._idle.popleft()
+                to_close.append(old_conn)
+            if self._closed or len(self._idle) >= self._max_size:
+                to_close.append(conn)
+            else:
+                self._idle.append((conn, now))
+        for stale in to_close:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                stale.close()
+
+    def close_all(self) -> None:
+        """Close all idle pooled sockets and prevent further pooling."""
+        with self._lock:
+            self._closed = True
+            drained = [conn for conn, _ in self._idle]
+            self._idle.clear()
+        for conn in drained:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
 
 
 class AuthProxyHandler(Handler):
@@ -2678,6 +2807,13 @@ class AuthProxyHandler(Handler):
 
     def _proxy_to_backend(self, method: str) -> None:
         if not self._authorize_request():
+            return
+
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            self._send_json(
+                501, {"ok": False, "error": "Transfer-Encoding is not supported"}
+            )
             return
 
         raw_len = (self.headers.get("Content-Length") or "").strip()
@@ -2707,7 +2843,16 @@ class AuthProxyHandler(Handler):
                     },
                 )
                 return
-            body_bytes = self.rfile.read(length) if length > 0 else b""
+            if length > 0:
+                body_bytes = self.rfile.read(length)
+                if len(body_bytes) < length:
+                    self.close_connection = True
+                    self._send_json(
+                        400, {"ok": False, "error": "Incomplete request body"}
+                    )
+                    return
+            else:
+                body_bytes = b""
 
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
@@ -2720,31 +2865,93 @@ class AuthProxyHandler(Handler):
                 continue
             fwd_headers[k] = v
 
+        pool: _UnixConnectionPool | None = (
+            self.server.get_backend_pool()
+            if isinstance(self.server, AuthProxyHTTPServer)
+            else None
+        )
         backend_socket = getattr(
             self.server, "backend_socket", DEFAULT_LAUNCHER_BACKEND_SOCKET
         )
-        conn = _UnixHTTPConnection(backend_socket, timeout=60.0)
+
+        resp_status = 502
+        resp_reason = ""
+        resp_headers: list[tuple[str, str]] = []
+        backend_content_length: str | None = None
+        resp_body = b""
+
+        conn: _UnixHTTPConnection | None = None
+        reusable = False
         try:
-            conn.request(method, self.path, body=body_bytes, headers=fwd_headers)
-            resp = conn.getresponse()
-            resp_body = resp.read()
-            self.send_response(resp.status, resp.reason)
+            resp: http.client.HTTPResponse | None = None
+            for attempt in range(2):
+                if attempt == 0 and pool is not None:
+                    conn, reused = pool.acquire()
+                else:
+                    conn = _UnixHTTPConnection(
+                        backend_socket, timeout=UNIX_BACKEND_TIMEOUT_SEC
+                    )
+                    reused = False
+                try:
+                    conn.request(
+                        method, self.path, body=body_bytes, headers=fwd_headers
+                    )
+                    resp = conn.getresponse()
+                    break
+                except _RETRYABLE_STALE_SOCKET_ERRORS:
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        conn.close()
+                    conn = None
+                    if reused and attempt == 0:
+                        continue
+                    raise
+
+            assert conn is not None and resp is not None
+            resp_status = resp.status
+            resp_reason = resp.reason
             for k, v in resp.getheaders():
                 lk = k.lower()
-                if lk in _HOP_BY_HOP_HEADERS or lk == "content-length":
+                if lk == "content-length":
+                    if backend_content_length is None:
+                        backend_content_length = v
                     continue
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            if method != "HEAD" and resp_body:
-                self.wfile.write(resp_body)
-        except OSError as err:
+                if lk in _HOP_BY_HOP_HEADERS:
+                    continue
+                resp_headers.append((k, v))
+            resp_body = resp.read()
+            reusable = (not resp.will_close) and (conn.sock is not None)
+        except (OSError, http.client.HTTPException) as err:
+            if conn is not None:
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    conn.close()
+                conn = None
             self._send_json(
                 503, {"ok": False, "error": f"Launcher backend unavailable: {err}"}
             )
+            return
         finally:
-            with contextlib.suppress(OSError, http.client.HTTPException):
-                conn.close()
+            if conn is not None:
+                if reusable and pool is not None:
+                    pool.release(conn)
+                else:
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        conn.close()
+
+        self.send_response(resp_status, resp_reason)
+        for k, v in resp_headers:
+            self.send_header(k, v)
+        if method == "HEAD":
+            self.send_header(
+                "Content-Length",
+                backend_content_length if backend_content_length is not None else "0",
+            )
+        else:
+            self.send_header("Content-Length", str(len(resp_body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if method != "HEAD" and resp_body:
+            self.wfile.write(resp_body)
 
     def do_GET(self) -> None:
         self._proxy_to_backend("GET")
@@ -2768,6 +2975,34 @@ class AuthProxyHandler(Handler):
 class AuthProxyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     backend_socket: str = ""
+    backend_pool: _UnixConnectionPool | None = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._pool_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def get_backend_pool(self) -> _UnixConnectionPool:
+        socket_path = self.backend_socket or DEFAULT_LAUNCHER_BACKEND_SOCKET
+        pool = self.backend_pool
+        if pool is not None and pool.socket_path == socket_path:
+            return pool
+        old_pool: _UnixConnectionPool | None = None
+        with self._pool_lock:
+            pool = self.backend_pool
+            if pool is not None and pool.socket_path == socket_path:
+                return pool
+            old_pool = pool
+            pool = _UnixConnectionPool(socket_path)
+            self.backend_pool = pool
+        if old_pool is not None:
+            old_pool.close_all()
+        return pool
+
+    def server_close(self) -> None:
+        pool = self.backend_pool
+        if pool is not None:
+            pool.close_all()
+        super().server_close()
 
 
 class ThreadingUnixStreamHTTPServer(
@@ -2830,7 +3065,11 @@ def main(argv: list[str] | None = None) -> None:
         init_launcher_token()
         proxy_server = AuthProxyHTTPServer(("0.0.0.0", LAUNCHER_PORT), AuthProxyHandler)
         proxy_server.backend_socket = args.backend_socket
-        proxy_server.serve_forever()
+        proxy_server.backend_pool = _UnixConnectionPool(args.backend_socket)
+        try:
+            proxy_server.serve_forever()
+        finally:
+            proxy_server.server_close()
         return
 
     _enable_child_subreaper()
