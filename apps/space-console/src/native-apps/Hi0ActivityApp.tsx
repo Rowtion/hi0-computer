@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, LayoutGroup, m, useReducedMotion } from 'motion/react';
 import {
   Activity,
   ArrowUpRight,
@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { Tooltip } from '../ui';
-import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
 import { OutputsGalleryView } from './OutputsGalleryView';
@@ -752,7 +752,7 @@ export function Hi0ActivityApp({
 
         <AnimatePresence initial={false}>
           {open ? (
-            <motion.div
+            <m.div
               key={`hist-body-${story.traceId}`}
               className="hi0-act-history-item__body"
               initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
@@ -779,7 +779,7 @@ export function Hi0ActivityApp({
                   onCopy={triggerCopy}
                 />
               </div>
-            </motion.div>
+            </m.div>
           ) : null}
         </AnimatePresence>
       </div>
@@ -836,7 +836,7 @@ export function Hi0ActivityApp({
       onClick={opts.onClick}
     >
       {opts.active ? (
-        <motion.span
+        <m.span
           layoutId="hi0-act-rail-active-pill"
           className="hi0-act-rail__pill"
           transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
@@ -853,7 +853,7 @@ export function Hi0ActivityApp({
 
       <AnimatePresence initial={false}>
         {!railCollapsed ? (
-          <motion.span
+          <m.span
             key="label"
             className="hi0-act-rail__label-row"
             initial={reducedMotion ? false : { opacity: 0, x: -6 }}
@@ -863,7 +863,7 @@ export function Hi0ActivityApp({
           >
             <span className="hi0-act-rail__label">{opts.label}</span>
             {opts.live ? <span className="hi0-act-rail__pip" aria-hidden="true" /> : null}
-          </motion.span>
+          </m.span>
         ) : null}
       </AnimatePresence>
     </button>
@@ -871,7 +871,7 @@ export function Hi0ActivityApp({
 
   return (
     <div ref={shellRef} className="hi0-act-shell" data-collapsed={railCollapsed}>
-      <motion.aside
+      <m.aside
         className="hi0-act-rail"
         aria-label={t('activity.historyPanel.title')}
         initial={false}
@@ -1002,7 +1002,7 @@ export function Hi0ActivityApp({
                         }}
                       >
                         {isActive ? (
-                          <motion.span
+                          <m.span
                             layoutId="hi0-act-rail-active-pill"
                             className="hi0-act-rail__pill"
                             transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
@@ -1083,7 +1083,7 @@ export function Hi0ActivityApp({
             ) : null}
           </nav>
         </LayoutGroup>
-      </motion.aside>
+      </m.aside>
 
       <main
         className="hi0-act-sheet"
@@ -1098,7 +1098,7 @@ export function Hi0ActivityApp({
         ) : (
         <div className="hi0-act-sheet__scroll">
           <AnimatePresence mode="wait" initial={false}>
-            <motion.div
+            <m.div
               key={
                 managedViewId !== null
                   ? `pane-managed-${managedViewId}`
@@ -1184,7 +1184,7 @@ export function Hi0ActivityApp({
                   </div>
                 </div>
               )}
-            </motion.div>
+            </m.div>
           </AnimatePresence>
         </div>
         )}
