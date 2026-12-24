@@ -117,12 +117,65 @@ function sendErrorFromException(
   sendJson(res, status, { ok: false, error: message });
 }
 
+type SharedSseFrameGetter = (namedEvents: boolean) => string;
+
+function createSharedSseFrameGetter(ev: ManagedSessionEvent): SharedSseFrameGetter {
+  let serializedPayload: string | null = null;
+  let defaultFrame: string | null = null;
+  let namedFrame: string | null = null;
+  return (namedEvents: boolean): string => {
+    if (namedEvents) {
+      if (namedFrame === null) {
+        if (serializedPayload === null) {
+          serializedPayload = JSON.stringify(ev);
+        }
+        namedFrame = `id: ${ev.seq}\nevent: ${ev.type}\ndata: ${serializedPayload}\n\n`;
+      }
+      return namedFrame;
+    }
+    if (defaultFrame === null) {
+      if (serializedPayload === null) {
+        serializedPayload = JSON.stringify(ev);
+      }
+      defaultFrame = `id: ${ev.seq}\ndata: ${serializedPayload}\n\n`;
+    }
+    return defaultFrame;
+  };
+}
+
 export function createManagedAgentRouteController(
   deps: ManagedAgentRouteDeps,
 ): ManagedAgentRouteController {
   const { host, readJsonBody, sendJson } = deps;
   const heartbeatMs = Math.max(100, deps.sseHeartbeatMs ?? DEFAULT_MANAGED_SSE_HEARTBEAT_MS);
   const activeSseCleanups = new Set<() => void>();
+  const sseSubscribers = new Set<
+    (ev: ManagedSessionEvent, getFrame: SharedSseFrameGetter) => void
+  >();
+  let unsubscribeSharedEvents: (() => void) | null = null;
+
+  const subscribeSharedEvents = (
+    listener: (ev: ManagedSessionEvent, getFrame: SharedSseFrameGetter) => void,
+  ): (() => void) => {
+    sseSubscribers.add(listener);
+    if (unsubscribeSharedEvents === null) {
+      unsubscribeSharedEvents = host.subscribeEvents((ev) => {
+        if (sseSubscribers.size === 0) return;
+        const getFrame = createSharedSseFrameGetter(ev);
+        for (const subscriber of [...sseSubscribers]) {
+          subscriber(ev, getFrame);
+        }
+      });
+    }
+    return () => {
+      sseSubscribers.delete(listener);
+      if (sseSubscribers.size === 0 && unsubscribeSharedEvents !== null) {
+        const unsub = unsubscribeSharedEvents;
+        unsubscribeSharedEvents = null;
+        unsub();
+      }
+    };
+  };
 
   async function handleRequest(
     req: IncomingMessage,
@@ -676,24 +729,29 @@ export function createManagedAgentRouteController(
       let closed = false;
       let replaying = afterSeq !== null;
       let lastSentSeq = afterSeq ?? -1;
-      const bufferedDuringReplay: ManagedSessionEvent[] = [];
+      const bufferedDuringReplay: Array<{
+        ev: ManagedSessionEvent;
+        getFrame: SharedSseFrameGetter;
+      }> = [];
 
-      const writeEventFrame = (ev: ManagedSessionEvent) => {
+      const writeEventFrame = (ev: ManagedSessionEvent, getFrame?: SharedSseFrameGetter) => {
         if (closed || res.writableEnded || res.destroyed) return;
         if (filterSessionId && ev.sessionId !== filterSessionId) return;
         if (ev.seq <= lastSentSeq) return;
         lastSentSeq = ev.seq;
-        const prefix = namedEvents ? `id: ${ev.seq}\nevent: ${ev.type}\n` : `id: ${ev.seq}\n`;
-        res.write(`${prefix}data: ${JSON.stringify(ev)}\n\n`);
+        const frame = getFrame
+          ? getFrame(namedEvents)
+          : createSharedSseFrameGetter(ev)(namedEvents);
+        res.write(frame);
       };
 
-      const unsubscribe = host.subscribeEvents((ev) => {
+      const unsubscribe = subscribeSharedEvents((ev, getFrame) => {
         if (closed) return;
         if (replaying) {
-          bufferedDuringReplay.push(ev);
+          bufferedDuringReplay.push({ ev, getFrame });
           return;
         }
-        writeEventFrame(ev);
+        writeEventFrame(ev, getFrame);
       });
 
       if (afterSeq !== null) {
@@ -702,8 +760,8 @@ export function createManagedAgentRouteController(
           writeEventFrame(ev);
         }
         replaying = false;
-        for (const ev of bufferedDuringReplay) {
-          writeEventFrame(ev);
+        for (const item of bufferedDuringReplay) {
+          writeEventFrame(item.ev, item.getFrame);
         }
         bufferedDuringReplay.length = 0;
       }
@@ -978,6 +1036,12 @@ export function createManagedAgentRouteController(
       closeClient();
     }
     activeSseCleanups.clear();
+    sseSubscribers.clear();
+    if (unsubscribeSharedEvents !== null) {
+      const unsub = unsubscribeSharedEvents;
+      unsubscribeSharedEvents = null;
+      unsub();
+    }
   }
 
   return {

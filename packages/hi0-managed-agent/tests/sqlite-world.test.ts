@@ -484,3 +484,76 @@ test('Simulated process crash lease takeover (bootId change) immediately frees o
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('SqliteDurableWorld batches stream writes and flushes buffered chunks before getStreamInfo, getStreamChunks, and closeStream', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-batch-'));
+  const dbPath = join(dir, 'batch.sqlite');
+  const world = new SqliteDurableWorld({
+    dbPath,
+    streamFlushWindowMs: 60_000,
+    streamFlushMaxBytes: 64 * 1024,
+  });
+
+  try {
+    const runId = world.newSessionId();
+
+    // Write multiple small chunks well below the flush threshold and window
+    await world.streams.write(runId, 'delta_stream', 'chunk-0|');
+    await world.streams.write(runId, 'delta_stream', 'chunk-1|');
+    await world.streams.writeMulti!(runId, 'delta_stream', ['chunk-2|', 'chunk-3']);
+
+    // Verify they are buffered before any read/close boundary
+    const rawCountBefore = (
+      world.db
+        .prepare('SELECT COUNT(*) AS cnt FROM fx_world_stream_chunks WHERE run_id = ? AND stream_name = ?')
+        .get(runId, 'delta_stream') as { cnt: number }
+    ).cnt;
+    assert.equal(rawCountBefore, 0);
+
+    // getStreamChunks must synchronously flush buffered chunks first
+    const chunksRes = (await world.streams.getChunks(runId, 'delta_stream', { limit: 10 })) as {
+      data: Array<{ index: number; data: Uint8Array }>;
+      done: boolean;
+    };
+    assert.equal(chunksRes.data.length, 4);
+    assert.equal(
+      chunksRes.data.map((c) => decoder.decode(c.data)).join(''),
+      'chunk-0|chunk-1|chunk-2|chunk-3',
+    );
+    assert.equal(chunksRes.done, false);
+
+    // Buffer more chunks, then verify getStreamInfo flushes them synchronously
+    await world.streams.write(runId, 'delta_stream', '|chunk-4');
+    const infoRes = (await world.streams.getInfo(runId, 'delta_stream')) as {
+      tailIndex: number;
+      done: boolean;
+    };
+    assert.equal(infoRes.tailIndex, 4);
+    assert.equal(infoRes.done, false);
+
+    // Buffer final chunk, then closeStream must flush it before marking stream closed
+    await world.streams.write(runId, 'delta_stream', '|chunk-5');
+    await world.streams.closeStream(runId, 'delta_stream');
+
+    const finalChunks = (await world.streams.getChunks(runId, 'delta_stream', { limit: 10 })) as {
+      data: Array<{ index: number; data: Uint8Array }>;
+      done: boolean;
+    };
+    assert.equal(finalChunks.data.length, 6);
+    assert.equal(
+      finalChunks.data.map((c) => decoder.decode(c.data)).join(''),
+      'chunk-0|chunk-1|chunk-2|chunk-3|chunk-4|chunk-5',
+    );
+    assert.equal(finalChunks.done, true);
+
+    // Writing to a closed stream rejects with 409
+    await assert.rejects(
+      () => world.streams.write(runId, 'delta_stream', 'after-close'),
+      (err: unknown) => err instanceof WorldHttpError && err.status === 409,
+    );
+  } finally {
+    await world.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

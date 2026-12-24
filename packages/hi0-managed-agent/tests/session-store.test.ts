@@ -455,3 +455,277 @@ test('untrusted boundary defuses tag breakouts and redacts secrets while preserv
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ManagedSessionStore invalidates cached secret list synchronously on API key, OAuth, and vault mutations', () => {
+  const vaultedSecrets = new Map<string, string>();
+  const store = new ManagedSessionStore({
+    secretStore: {
+      handles: (pid) => pid === 'gemini',
+      get: (pid) => vaultedSecrets.get(pid) ?? null,
+      set: (pid, secret) => {
+        vaultedSecrets.set(pid, secret);
+      },
+      delete: (pid) => {
+        vaultedSecrets.delete(pid);
+      },
+    },
+  });
+
+  try {
+    const session = store.createSession({ title: 'Secret Cache Test' });
+    const keyV1 = 'customKeyAlpha_111111';
+    const keyV2 = 'customKeyBravo_222222';
+    const oauthV1 = 'oauthTokAlpha_333333';
+    const oauthV2 = 'oauthTokBravo_444444';
+    const geminiV1 = 'geminiVaultTok_555555';
+    const geminiV2 = 'geminiVaultTok_666666';
+
+    // Prime empty cache
+    const initial = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `before ${keyV1}`,
+    });
+    assert.equal(initial.type, 'text.delta');
+    assert.equal(initial.delta, `before ${keyV1}`);
+
+    // 1. Add API key -> immediately scrubbed on very next event
+    store.updateProviderConfig({ provider: 'openai', apiKey: keyV1 });
+    const afterAddKey = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `leak=${keyV1}`,
+    });
+    assert.equal(afterAddKey.type, 'text.delta');
+    assert.equal(afterAddKey.delta, 'leak=[REDACTED]');
+
+    // 2. Rotate API key -> new key scrubbed immediately, old key no longer in cache
+    store.updateProviderConfig({ provider: 'openai', apiKey: keyV2 });
+    const afterRotateKey = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `old=${keyV1} new=${keyV2}`,
+    });
+    assert.equal(afterRotateKey.type, 'text.delta');
+    assert.equal(afterRotateKey.delta, `old=${keyV1} new=[REDACTED]`);
+
+    // 3. Delete provider -> deleted key no longer scrubbed
+    store.deleteProvider('openai');
+    const afterDeleteKey = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `removed=${keyV2}`,
+    });
+    assert.equal(afterDeleteKey.type, 'text.delta');
+    assert.equal(afterDeleteKey.delta, `removed=${keyV2}`);
+
+    // 4. Add, rotate, and clear OAuth token -> immediate invalidation
+    store.setOAuthCredentials('codex', { accessToken: oauthV1, setActive: false });
+    const afterAddOAuth = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `tok=${oauthV1}`,
+    });
+    assert.equal(afterAddOAuth.type, 'text.delta');
+    assert.equal(afterAddOAuth.delta, 'tok=[REDACTED]');
+
+    store.setOAuthCredentials('codex', { accessToken: oauthV2, setActive: false });
+    const afterRotateOAuth = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `old=${oauthV1} new=${oauthV2}`,
+    });
+    assert.equal(afterRotateOAuth.type, 'text.delta');
+    assert.equal(afterRotateOAuth.delta, `old=${oauthV1} new=[REDACTED]`);
+
+    store.clearOAuthCredentials('codex');
+    const afterClearOAuth = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `cleared=${oauthV2}`,
+    });
+    assert.equal(afterClearOAuth.type, 'text.delta');
+    assert.equal(afterClearOAuth.delta, `cleared=${oauthV2}`);
+
+    // 5. Vaulted gemini key add + rotate + clear -> immediate invalidation
+    store.updateProviderConfig({ provider: 'gemini', apiKey: geminiV1 });
+    const afterAddGemini = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `gem=${geminiV1}`,
+    });
+    assert.equal(afterAddGemini.type, 'text.delta');
+    assert.equal(afterAddGemini.delta, 'gem=[REDACTED]');
+
+    store.updateProviderConfig({ provider: 'gemini', apiKey: geminiV2 });
+    const afterRotateGemini = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `old=${geminiV1} new=${geminiV2}`,
+    });
+    assert.equal(afterRotateGemini.type, 'text.delta');
+    assert.equal(afterRotateGemini.delta, `old=${geminiV1} new=[REDACTED]`);
+  } finally {
+    store.close();
+  }
+});
+
+test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split secrets, and keeps 2000-token turns under 150 rows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-coalesce-'));
+  const dbPath = join(dir, 'coalesce.sqlite');
+  const rawSecret = 'secretSplitAcrossChunks_998877';
+
+  const store = new ManagedSessionStore({
+    dbPath,
+    deltaCoalesceWindowMs: 5_000,
+    deltaCoalesceMaxBytes: 2048,
+  });
+
+  try {
+    store.updateProviderConfig({ provider: 'anthropic', apiKey: rawSecret, setActive: true });
+    const session = store.createSession({ title: 'Causal Coalescing' });
+    const seqStart = store.getLatestEventSeq(session.id);
+
+    const observed: ManagedSessionEvent[] = [];
+    const unsub = store.subscribe((ev) => observed.push(ev), { sessionId: session.id });
+
+    // Interleaved thought.delta -> text.delta (with split secret) -> tool.started -> text.delta -> turn.completed
+    store.appendEvent({ type: 'turn.started', sessionId: session.id, turnId: 'turn_1' });
+    store.enqueueDeltaEvent({
+      type: 'thought.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'asst_1',
+      delta: 'Plan: ',
+    });
+    store.enqueueDeltaEvent({
+      type: 'thought.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'asst_1',
+      delta: 'check workspace.',
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'asst_1',
+      delta: 'Using key secretSplitAcross',
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'asst_1',
+      delta: 'Chunks_998877 now.',
+    });
+    // Boundary event must flush pending thought.delta and text.delta synchronously before committing
+    store.appendEvent({
+      type: 'tool.started',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      tool: {
+        callId: 'tc_1',
+        toolName: 'read_file',
+        status: 'running',
+        startedAt: Date.now(),
+      },
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'asst_1',
+      delta: 'Done ',
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'asst_1',
+      delta: 'reading!',
+    });
+    store.appendEvent({
+      type: 'turn.completed',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      stopReason: 'end_turn',
+      status: 'idle',
+    });
+    unsub();
+
+    assert.deepEqual(
+      observed.map((e) => e.type),
+      ['turn.started', 'thought.delta', 'text.delta', 'tool.started', 'text.delta', 'turn.completed'],
+    );
+    for (let i = 1; i < observed.length; i += 1) {
+      assert.ok(observed[i - 1]!.seq < observed[i]!.seq, 'seq must be strictly monotonic');
+    }
+    assert.equal(
+      (observed[1] as Extract<ManagedSessionEvent, { type: 'thought.delta' }>).delta,
+      'Plan: check workspace.',
+    );
+    assert.equal(
+      (observed[2] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      'Using key [REDACTED] now.',
+    );
+    assert.equal(
+      (observed[4] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      'Done reading!',
+    );
+
+    const replayed = store.listEventsAfter(seqStart, session.id);
+    assert.deepEqual(replayed, observed);
+
+    // 2,000-token turn generates < 150 rows and replays completely within default LIMIT 500
+    const seqBefore2k = store.getLatestEventSeq(session.id);
+    let expected2k = '';
+    store.appendEvent({ type: 'turn.started', sessionId: session.id, turnId: 'turn_2k' });
+    for (let i = 0; i < 2000; i += 1) {
+      const piece = `tok${i % 50} `;
+      expected2k += piece;
+      store.enqueueDeltaEvent({
+        type: 'text.delta',
+        sessionId: session.id,
+        turnId: 'turn_2k',
+        messageId: 'asst_2k',
+        delta: piece,
+      });
+    }
+    // Replay mid-turn (before turn.completed) must flush pending tail synchronously
+    const replayed2k = store.listEventsAfter(seqBefore2k, session.id);
+    assert.ok(replayed2k.length < 150, `Expected < 150 rows for 2000 tokens, got ${replayed2k.length}`);
+    const joined2k = replayed2k
+      .filter((e): e is Extract<ManagedSessionEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(joined2k, expected2k);
+
+    // Unflushed delta before close() must be persisted durably on shutdown
+    const seqBeforeClose = store.getLatestEventSeq(session.id);
+    store.enqueueDeltaEvent({
+      type: 'sidecar.delta',
+      sessionId: session.id,
+      queryId: 'q_shutdown',
+      delta: 'flushed-on-close',
+    });
+    store.close();
+
+    const reopened = new ManagedSessionStore({ dbPath });
+    try {
+      const afterReopen = reopened.listEventsAfter(seqBeforeClose, session.id);
+      assert.equal(afterReopen.length, 1);
+      assert.equal(afterReopen[0]?.type, 'sidecar.delta');
+      assert.equal(
+        (afterReopen[0] as Extract<ManagedSessionEvent, { type: 'sidecar.delta' }>).delta,
+        'flushed-on-close',
+      );
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
