@@ -13,7 +13,7 @@ import {
   readQuickNotes,
   resolveTimezoneName,
   SharedCapabilityRegistry,
-} from '../src/index.js';
+} from '../src/shared-capabilities.js';
 
 describe('SharedCapabilityRegistry (Single Source of Truth for Voice + Text)', () => {
   it('projects tools cleanly to live_voice and text_worker according to exposure', async () => {

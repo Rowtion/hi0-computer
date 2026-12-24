@@ -7,14 +7,14 @@ import type {
   HostConnectorVault,
 } from './connector-vault.js';
 
-export interface ConnectorToolSchema {
+interface ConnectorToolSchema {
   type: 'object';
   properties: Record<string, Record<string, unknown>>;
   required?: readonly string[];
   additionalProperties?: boolean;
 }
 
-export interface ConnectorToolExecutionContext {
+interface ConnectorToolExecutionContext {
   sessionId: string | null;
   signal?: AbortSignal;
 }
@@ -223,7 +223,7 @@ function redactArgsPreview(value: unknown, depth = 0): unknown {
   return String(value);
 }
 
-export function tokenizeForBm25(raw: string): string[] {
+function tokenizeForBm25(raw: string): string[] {
   if (!raw) return [];
   // Split camelCase and snake_case boundaries before lowercasing
   const expanded = raw

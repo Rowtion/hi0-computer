@@ -19,7 +19,7 @@ import {
   type ManagedPromptImageInput,
 } from '../managed-agent-host.js';
 
-export const DEFAULT_MANAGED_SSE_HEARTBEAT_MS = 15_000;
+const DEFAULT_MANAGED_SSE_HEARTBEAT_MS = 15_000;
 
 const VALID_INPUT_MODES = new Set<ManagedInputMode>([
   'auto',

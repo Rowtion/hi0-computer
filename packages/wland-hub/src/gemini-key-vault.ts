@@ -19,7 +19,7 @@ export type GeminiSecretStorageBackend =
   | 'encrypted-vault'
   | 'memory';
 
-export type GeminiKeyValidationErrorCode =
+type GeminiKeyValidationErrorCode =
   | 'MISSING_KEY'
   | 'INVALID_KEY'
   | 'QUOTA_EXCEEDED'

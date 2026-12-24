@@ -57,8 +57,8 @@ import type {
   ManagedTurnUsage,
 } from './types.js';
 
-export const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
-export const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
+const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
+const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
 
 export interface ManagedLiveToolActivitySnapshot {
   phaseTitle?: string;
@@ -67,7 +67,7 @@ export interface ManagedLiveToolActivitySnapshot {
   recentFiles?: ReadonlyArray<{ path: string; preview: string }>;
 }
 
-export interface ManagedActiveToolTelemetry {
+interface ManagedActiveToolTelemetry {
   callId: string;
   toolName: string;
   inputPreview?: string;
@@ -75,7 +75,7 @@ export interface ManagedActiveToolTelemetry {
   elapsedMs: number;
 }
 
-export interface ManagedCompletedToolTelemetry {
+interface ManagedCompletedToolTelemetry {
   callId: string;
   toolName: string;
   isError: boolean;

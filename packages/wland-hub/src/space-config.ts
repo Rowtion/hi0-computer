@@ -62,11 +62,11 @@ export interface ResolvedHostPathMatch {
   hostPath: string;
 }
 
-export function defaultBaseDataDir(): string {
+function defaultBaseDataDir(): string {
   return getDefaultBaseDataDir();
 }
 
-export const SPACE_MARKER_REL = join('.hi0', 'space-marker.json');
+const SPACE_MARKER_REL = join('.hi0', 'space-marker.json');
 
 const IGNORED_EMPTY_DIR_FILES = new Set(['.ds_store', 'desktop.ini', 'thumbs.db']);
 
@@ -82,7 +82,7 @@ export function isDirectoryEmpty(dirPath: string): boolean {
   }
 }
 
-export function isExistingHi0SpaceDir(dirPath: string): boolean {
+function isExistingHi0SpaceDir(dirPath: string): boolean {
   const root = resolve(dirPath);
   if (!existsSync(root)) return false;
   // Never treat a git repository as an already-initialized Hi0
@@ -157,7 +157,7 @@ export function defaultVisibleSpaceDir(homeDir = homedir()): string {
   return join(home, `Hi0-Computer-${Date.now()}`);
 }
 
-export function expandUserPath(rawPath: string): string {
+function expandUserPath(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (trimmed === '~') return homedir();
   if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
@@ -194,7 +194,7 @@ export function ensureSpaceSubdirs(spaceDir: string): void {
   }
 }
 
-export function sanitizeMountName(rawName: string): string {
+function sanitizeMountName(rawName: string): string {
   const cleaned = rawName
     .trim()
     .replace(/[^\p{L}\p{N}._-]+/gu, '-')
@@ -385,70 +385,12 @@ function resolveSharedTargetPath(rootDir: string, targetPath: string): { rootRea
 }
 
 /**
- * Safely read a regular file inside a guest-shared host directory (`O_NOFOLLOW` + `lstatSync` +
- * ancestor `realpathSync` confinement), rejecting symlinks (including intermediate symlink dirs).
- */
-export function safeReadSharedFile(
-  rootDir: string,
-  targetPath: string,
-  options?: { maxBytes?: number },
-): Buffer {
-  const { rootReal, full } = resolveSharedTargetPath(rootDir, targetPath);
-  if (
-    !isPathEqualOrInside(full, rootReal) ||
-    normalizeComparablePath(full) === normalizeComparablePath(rootReal)
-  ) {
-    throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
-  }
-  assertSafeSharedAncestors(rootReal, dirname(full), false);
-  const lst = lstatSync(full, { bigint: true });
-  if (lst.isSymbolicLink()) {
-    throw Object.assign(new Error('Refusing to read symbolic link in shared directory'), { code: 'ELOOP' });
-  }
-  if (!lst.isFile()) {
-    throw Object.assign(new Error('Shared read target is not a regular file'), { code: 'EISDIR' });
-  }
-  const lstSize = Number(lst.size);
-  if (options?.maxBytes !== undefined && lstSize > options.maxBytes) {
-    throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
-  }
-  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
-  const fd = openSync(full, openFlags);
-  try {
-    const fst = fstatSync(fd, { bigint: true });
-    // On Windows NTFS, libuv path-based lstatSync and handle-based fstatSync can report
-    // different `dev` values; compare 64-bit NTFS FileId (`ino`) and re-verify !isSymbolicLink().
-    const sameIdentity =
-      process.platform === 'win32'
-        ? (lst.ino === 0n || fst.ino === 0n || fst.ino === lst.ino) && !lstatSync(full).isSymbolicLink()
-        : fst.ino === lst.ino && fst.dev === lst.dev;
-    if (!fst.isFile() || !sameIdentity) {
-      throw Object.assign(new Error('Shared file changed type/inode during open'), { code: 'EACCES' });
-    }
-    const fileSize = Number(fst.size);
-    if (options?.maxBytes !== undefined && fileSize > options.maxBytes) {
-      throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
-    }
-    const buf = Buffer.allocUnsafe(fileSize);
-    let offset = 0;
-    while (offset < fileSize) {
-      const n = readSync(fd, buf, offset, fileSize - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return offset === fileSize ? buf : buf.subarray(0, offset);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/**
  * Safely and atomically write a regular file inside a guest-shared host directory:
  * verifies every ancestor via `lstatSync` + `realpathSync`, rejects target symlinks
  * (including dangling symlinks!), writes to an exclusive random temp sibling (`O_EXCL | O_NOFOLLOW`),
  * and atomically renames over the target.
  */
-export function safeWriteSharedFile(
+function safeWriteSharedFile(
   rootDir: string,
   targetPath: string,
   data: string | Uint8Array,

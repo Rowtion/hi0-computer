@@ -102,24 +102,14 @@ import { resolveSafeSpacePath, type LinkedHostFolder, type SpaceState } from './
 import type { OsUserManager } from './users.js';
 import type { LaunchAppResult, ShellExecResult, VmStatus } from './vm-driver.js';
 
-export { createDurableManagedAgentBackend, type DurableManagedAgentBackendOptions };
+export { createDurableManagedAgentBackend };
 const MAX_ACTIVITY_ENTRIES = 500;
 const MAX_OUTPUT_TAIL_CHARS = 16_000;
 const MAX_IN_MEMORY_EVENTS = 4_000;
 const BUILTIN_CLIENT_NAME = 'hi0-builtin';
 const DEFAULT_AGENT_ID = 'default-operator';
 
-export const MANAGED_WHOLE_COMPUTER_TOOL_NAMES = [
-  'hi0_search',
-  'hi0_execute',
-  'hi0_screenshot',
-  'human_takeover',
-  'hi0_present',
-] as const;
-
-export type ManagedWholeComputerToolName = (typeof MANAGED_WHOLE_COMPUTER_TOOL_NAMES)[number];
-
-export const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] =
+const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] =
   MANAGED_PROVIDER_PRESETS;
 
 const VALID_EFFORT_MODES = new Set<ManagedEffortMode>(['auto_fast', 'low', 'medium', 'high']);
@@ -132,7 +122,7 @@ export function isValidManagedEffortMode(value: unknown): value is ManagedEffort
   return typeof value === 'string' && VALID_EFFORT_MODES.has(value as ManagedEffortMode);
 }
 
-export function maskSecretKey(rawKey: string): string {
+function maskSecretKey(rawKey: string): string {
   const trimmed = rawKey.trim();
   if (!trimmed) return '';
   if (trimmed.length <= 8) {
@@ -143,7 +133,7 @@ export function maskSecretKey(rawKey: string): string {
 
 export type ManagedOAuthProviderId = 'codex' | 'grok';
 
-export interface ManagedProviderConfigPatch {
+interface ManagedProviderConfigPatch {
   provider?: ManagedProviderId;
   activeProvider?: ManagedProviderId;
   profileId?: string;
@@ -157,7 +147,7 @@ export interface ManagedProviderConfigPatch {
   setActive?: boolean;
 }
 
-export interface ManagedProviderModelsInput {
+interface ManagedProviderModelsInput {
   provider?: ManagedProviderId;
   providerId?: ManagedProviderId;
   activeProvider?: ManagedProviderId;
@@ -166,7 +156,7 @@ export interface ManagedProviderModelsInput {
   apiKey?: string;
 }
 
-export interface ManagedProviderTestInput {
+interface ManagedProviderTestInput {
   provider?: ManagedProviderId;
   providerId?: ManagedProviderId;
   activeProvider?: ManagedProviderId;
@@ -177,7 +167,7 @@ export interface ManagedProviderTestInput {
   verifyInference?: boolean;
 }
 
-export interface ManagedProviderTestResult {
+interface ManagedProviderTestResult {
   ok: boolean;
   provider: ManagedProviderId;
   providerId: ManagedProviderId;
@@ -216,13 +206,13 @@ export type ManagedOAuthStartResult =
       expiresAt: number;
     };
 
-export interface ManagedOAuthCompleteInput {
+interface ManagedOAuthCompleteInput {
   flowId: string;
   callbackUrl?: string;
   providerId?: ManagedOAuthProviderId;
 }
 
-export interface ManagedOAuthCompleteResult {
+interface ManagedOAuthCompleteResult {
   ok: true;
   status: 'authorized' | 'pending';
   provider: ManagedOAuthProviderId;
@@ -236,14 +226,14 @@ export interface ManagedPromptImageInput {
   data: string;
 }
 
-export interface ManagedSubmitInputOptions {
+interface ManagedSubmitInputOptions {
   mode?: ManagedInputMode;
   images?: readonly ManagedPromptImageInput[];
   autoRouteAsk?: boolean;
   includeStageFrame?: boolean;
 }
 
-export interface ManagedSubmitInputResult {
+interface ManagedSubmitInputResult {
   accepted: true;
   mode: 'prompt' | 'steer' | 'followup' | 'ask';
   session: ManagedSessionSummary;
@@ -254,13 +244,13 @@ export interface ManagedSubmitInputResult {
   activeTurnId?: string;
 }
 
-export interface ManagedAskSessionOptions {
+interface ManagedAskSessionOptions {
   images?: readonly ManagedPromptImageInput[];
   includeStageFrame?: boolean;
   signal?: AbortSignal;
 }
 
-export interface ManagedAnswerInput {
+interface ManagedAnswerInput {
   requestId: string;
   action?: 'answered' | 'declined';
   answers?: Record<string, string | string[]>;
@@ -272,7 +262,7 @@ export interface ManagedAnswerInput {
  * via `createManagedAgentHost({ backend })`, while tests or unconfigured startups run
  * cleanly against the built-in in-memory implementation.
  */
-export interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
+interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
   outputId?: string;
   onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
   signal?: AbortSignal;
@@ -380,7 +370,7 @@ export interface ManagedAgentBackendFactoryContext {
   onTurnFinished: (info: { sessionId: string; hasRemainingActiveTurns: boolean }) => void;
 }
 
-export interface ManagedTurnExecutorContext {
+interface ManagedTurnExecutorContext {
   sessionId: string;
   text: string;
   images?: readonly ManagedPromptImageInput[];
@@ -398,7 +388,7 @@ export interface ManagedTurnExecutorContext {
   consumeSteers: () => string[];
 }
 
-export interface ManagedSidecarExecutorContext {
+interface ManagedSidecarExecutorContext {
   sessionId: string;
   queryId: string;
   question: string;

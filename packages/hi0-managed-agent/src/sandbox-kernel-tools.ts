@@ -21,22 +21,22 @@ import { basename, dirname, extname, join, posix, relative, resolve, sep } from 
 import type { ControlState, ErrorCode } from '@hi0/protocol';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
 
-export const DEFAULT_READ_LINE_COUNT = 250;
-export const MAX_READ_LINE_COUNT = 1_000;
+const DEFAULT_READ_LINE_COUNT = 250;
+const MAX_READ_LINE_COUNT = 1_000;
 export const MAX_READ_FILE_BYTES = 128 * 1024;
 /** 3.75 MiB raw image cap -> <= 5 MiB base64 inside libfx's out-of-band SHA-256 image store. */
 export const MAX_IMAGE_FILE_BYTES = Math.floor(3.75 * 1024 * 1024); // 3,932,160 bytes
 export const MAX_GLOB_LISTED_MATCHES = 200;
-export const DEFAULT_GREP_HEAD_LIMIT = 100;
-export const MAX_GREP_HEAD_LIMIT = 500;
-export const MAX_GREP_CONTEXT_LINES = 10;
-export const MAX_GREP_SCAN_FILE_BYTES = 4 * 1024 * 1024;
-export const MAX_WRITE_FILE_BYTES = 8 * 1024 * 1024;
-export const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
-export const MAX_SHELL_TIMEOUT_MS = 180_000;
+const DEFAULT_GREP_HEAD_LIMIT = 100;
+const MAX_GREP_HEAD_LIMIT = 500;
+const MAX_GREP_CONTEXT_LINES = 10;
+const MAX_GREP_SCAN_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_WRITE_FILE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
+const MAX_SHELL_TIMEOUT_MS = 180_000;
 export const MAX_TOOL_RESULT_BYTES = 48 * 1024;
 
-export const SANDBOX_KERNEL_TOOL_NAMES = [
+const SANDBOX_KERNEL_TOOL_NAMES = [
   'read_file',
   'glob_files',
   'grep_files',
@@ -45,7 +45,7 @@ export const SANDBOX_KERNEL_TOOL_NAMES = [
   'shell',
 ] as const;
 
-export type SandboxKernelToolName = (typeof SANDBOX_KERNEL_TOOL_NAMES)[number];
+type SandboxKernelToolName = (typeof SANDBOX_KERNEL_TOOL_NAMES)[number];
 
 export interface SandboxLinkedRoot {
   /** Mount name exposed inside container at `/projects/<mountName>`. */
@@ -56,7 +56,7 @@ export interface SandboxLinkedRoot {
   readOnly?: boolean;
 }
 
-export type SandboxControlGateResult =
+type SandboxControlGateResult =
   | {
       allowed: true;
       controlState: 'AGENT_CONTROL';
@@ -829,7 +829,7 @@ function atomicWriteSandboxFile(
 /**
  * Trim incomplete trailing UTF-8 sequence from a head slice.
  */
-export function trimUtf8HeadBuffer(buf: Buffer, maxBytes: number): string {
+function trimUtf8HeadBuffer(buf: Buffer, maxBytes: number): string {
   if (maxBytes <= 0 || buf.length === 0) return '';
   if (buf.length <= maxBytes) return buf.toString('utf8');
   let end = maxBytes;
@@ -861,7 +861,7 @@ export function trimUtf8HeadBuffer(buf: Buffer, maxBytes: number): string {
 /**
  * Trim incomplete leading UTF-8 continuation bytes from a tail slice.
  */
-export function trimUtf8TailBuffer(buf: Buffer, maxBytes: number): string {
+function trimUtf8TailBuffer(buf: Buffer, maxBytes: number): string {
   if (maxBytes <= 0 || buf.length === 0) return '';
   if (buf.length <= maxBytes) return buf.toString('utf8');
   let start = buf.length - maxBytes;
@@ -874,7 +874,7 @@ export function trimUtf8TailBuffer(buf: Buffer, maxBytes: number): string {
 /**
  * Head + tail UTF-8 byte-budget formatter guaranteeing `Buffer.byteLength(output, 'utf8') <= maxBytes`.
  */
-export function truncateHeadTailUtf8(text: string, maxBytes: number): {
+function truncateHeadTailUtf8(text: string, maxBytes: number): {
   text: string;
   truncated: boolean;
   originalBytes: number;
@@ -1086,7 +1086,7 @@ function globToSingleRegExp(rawPattern: string): RegExp {
   return new RegExp(regex);
 }
 
-export function compileGlobMatcher(rawPattern: string): (relPosixPath: string) => boolean {
+function compileGlobMatcher(rawPattern: string): (relPosixPath: string) => boolean {
   const trimmed = rawPattern.trim().replace(/\\/g, '/');
   const variants = expandSimpleBraces(trimmed || '*');
   const regexes = variants.map((v) => globToSingleRegExp(v));

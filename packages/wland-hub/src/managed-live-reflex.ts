@@ -470,7 +470,7 @@ export function normalizeComparableUrl(rawUrl: string | null | undefined): strin
   }
 }
 
-export const DEFAULT_REFLEX_SEARCH_BASE_URL = 'https://duckduckgo.com/?q=';
+const DEFAULT_REFLEX_SEARCH_BASE_URL = 'https://duckduckgo.com/?q=';
 
 const SEARCH_ENGINE_HOST_RE =
   /(?:^|\.)(?:duckduckgo\.com|google\.[a-z.]+|bing\.com|yahoo\.com|yandex\.[a-z.]+|baidu\.com)$/i;
@@ -583,7 +583,7 @@ export function isSafeExternalOrganicUrl(rawHref: string): string | null {
   }
 }
 
-export function normalizeReflexUrl(rawUrl: string): string | null {
+function normalizeReflexUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   if (FORBIDDEN_URL_SCHEME_RE.test(trimmed)) return null;
@@ -776,7 +776,7 @@ function formatGroundedProbeFields(
   };
 }
 
-export function pickActiveOrPrimaryPageTarget(
+function pickActiveOrPrimaryPageTarget(
   targets: readonly CdpTarget[],
   activeTabId?: string | null,
 ): CdpTarget | undefined {

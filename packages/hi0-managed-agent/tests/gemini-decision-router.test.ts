@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { ManagedFxDriver } from '../src/fx-driver.js';
 import {
-  BUILTIN_DEC_2026_CATALOG_MODELS,
-  extractModelInfosFromPayload,
   GEMINI_DECISION_FALLBACK_MODEL,
   GEMINI_DECISION_PRIMARY_MODEL,
   GeminiDecisionRouter,
-  getManagedProviderPreset,
   GOOGLE_ROUTED_DEEP_MODEL,
   GOOGLE_ROUTED_FAST_MODEL,
   GOOGLE_ROUTED_FRONTIER_MODEL,
-  ManagedFxDriver,
+} from '../src/gemini-decision-router.js';
+import { BUILTIN_DEC_2026_CATALOG_MODELS } from '../src/model-catalog.js';
+import {
+  extractModelInfosFromPayload,
+  getManagedProviderPreset,
   probeProviderConnection,
+} from '../src/providers.js';
+import {
   type ManagedResolvedProviderConfig,
   type ManagedSessionEvent,
-} from '../src/index.js';
+} from '../src/types.js';
 
 function makeDecisionsResponse(answers: {
   needs_frontier_model?: [number, number];

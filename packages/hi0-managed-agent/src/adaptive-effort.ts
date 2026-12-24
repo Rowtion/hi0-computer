@@ -23,7 +23,7 @@ const COMPLEX_PROMPT_PATTERNS: readonly RegExp[] = [
   /(?:Error:|Exception:|Traceback|at\s+\S+\s+\([^)]+:\d+:\d+\))/,
 ];
 
-export function isComplexEngineeringPrompt(promptText: string): boolean {
+function isComplexEngineeringPrompt(promptText: string): boolean {
   const trimmed = promptText.trim();
   if (!trimmed) return false;
   if (trimmed.length >= 600 && trimmed.split(/\r?\n/).length >= 6) {

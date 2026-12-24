@@ -1,4 +1,4 @@
-export type IrreversibleCommitmentKind = 'delete' | 'payment' | 'send';
+type IrreversibleCommitmentKind = 'delete' | 'payment' | 'send';
 
 export interface IrreversibleCommitmentMatch {
   kind: IrreversibleCommitmentKind;

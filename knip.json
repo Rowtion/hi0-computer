@@ -14,7 +14,13 @@
       ],
       "ignore": [
         "src/components/liquid-glass/**"
-      ]
+      ],
+      "ignoreIssues": {
+        "src/**": [
+          "exports",
+          "types"
+        ]
+      }
     },
     "packages/wland-hub": {
       "entry": [

@@ -3,7 +3,7 @@ import { inflateRawSync } from 'node:zlib';
 import { resolveSafeSpacePath, safeReadFileNoFollow, type LinkedHostFolder } from './space-config.js';
 import { normalizeSpaceRelPath } from './space-fs.js';
 
-export const MAX_SPREADSHEET_FILE_BYTES = 12 * 1024 * 1024;
+const MAX_SPREADSHEET_FILE_BYTES = 12 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 512;
 const MAX_XML_ENTRY_BYTES = 16 * 1024 * 1024;
 const MAX_TOTAL_INFLATED_BYTES = 32 * 1024 * 1024;

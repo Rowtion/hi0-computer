@@ -30,7 +30,7 @@ import {
 export const SPACE_PREVIEW_ROUTE_PREFIX = '/preview/';
 export const LEGACY_SPACE_PREVIEW_ROUTE_PREFIX = '/api/space-preview/';
 export const SPACE_PREVIEW_NEW_TAB_PATH = '/new-tab';
-export const MAX_SPACE_PREVIEW_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_SPACE_PREVIEW_FILE_BYTES = 20 * 1024 * 1024;
 const SPACE_PREVIEW_TOKEN_BYTES = 24;
 const SPACE_PREVIEW_TOKEN_RE = /^[a-f0-9]{48}$/;
 const MAX_SCOPED_PREVIEW_GRANTS = 256;
@@ -47,7 +47,7 @@ const QUICKLOOK_ESCAPE_BRIDGE_BUF = Buffer.from(
  * Source code, shell scripts, env/secret files, keys, databases, archives, and extensionless
  * files are intentionally excluded and rejected with HTTP 403.
  */
-export const SPACE_PREVIEW_MIME_TYPES: Readonly<Record<string, string>> = {
+const SPACE_PREVIEW_MIME_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
   '.xhtml': 'application/xhtml+xml; charset=utf-8',

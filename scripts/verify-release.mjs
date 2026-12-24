@@ -316,8 +316,10 @@ if (!OFFLINE) {
 await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
   const serverMod = await import(pathToFileURL(join(ROOT, 'packages/wland-hub/dist/server.js')).href);
   const hubMod = await import(pathToFileURL(join(ROOT, 'packages/wland-hub/dist/index.js')).href);
+  const mcpAppMod = await import(pathToFileURL(join(ROOT, 'packages/wland-hub/dist/mcp-app.js')).href);
   const { createHubServer } = serverMod;
-  const { HI0_MCP_APP_RESOURCE_URI, MCP_APP_EXTENSION_ID, MCP_APP_MIME_TYPE } = hubMod;
+  const { MCP_APP_EXTENSION_ID, MCP_APP_MIME_TYPE } = hubMod;
+  const { HI0_MCP_APP_RESOURCE_URI } = mcpAppMod;
 
   const tmpRoot = mkdtempSync(join(tmpdir(), 'hi0-verify-release-'));
   const wsDir = join(tmpRoot, 'workspace');

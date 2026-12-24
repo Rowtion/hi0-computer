@@ -81,7 +81,7 @@ export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH = 1024;
 export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 640;
 export const MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 1800;
 
-export type HostBrowserResizeDecision =
+type HostBrowserResizeDecision =
   | boolean
   | {
       allowed: boolean;
@@ -214,7 +214,7 @@ const DEFAULT_OMNIBAR_SEARCH_BASE = 'https://www.google.com/search?q=';
  * Parse a `localhost:<port>` or `127.0.0.1:<port>` (with or without `http://`) target
  * so container dev servers can be seamlessly routed into Host GPU Browser via `DevPortProxy`.
  */
-export function parseLocalDevServerUrl(raw: string): { port: number; suffix: string } | null {
+function parseLocalDevServerUrl(raw: string): { port: number; suffix: string } | null {
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
   const candidate = /^https?:\/\//i.test(trimmed)

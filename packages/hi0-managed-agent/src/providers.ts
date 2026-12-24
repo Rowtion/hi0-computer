@@ -434,7 +434,7 @@ const STANDARD_REASONING_EFFORTS: Record<string, Record<string, unknown>> = {
   high: { reasoning_effort: 'high' },
 };
 
-export function modelSupportsCustomReasoningEffort(
+function modelSupportsCustomReasoningEffort(
   providerId: ManagedProviderId,
   modelId: string,
   protocol?: ManagedRelayProtocol,

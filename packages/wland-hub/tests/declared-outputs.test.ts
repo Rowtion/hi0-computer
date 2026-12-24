@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, promises as fsPromises, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { parseWorkDeclaration } from '../src/activity.js';
 import {
   DeclaredOutputsStore,
   normalizeDeclaredOutputPath,
-  parseWorkDeclaration,
-} from '../src/index.js';
+} from '../src/declared-outputs.js';
 import type { LinkedHostFolder } from '../src/space-config.js';
 
 test('normalizeDeclaredOutputPath normalizes workspace, host, and projects paths safely', () => {

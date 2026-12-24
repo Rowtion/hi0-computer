@@ -66,7 +66,7 @@ export interface AgentBlueprintRecord {
   updatedAt: number;
 }
 
-export const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
+const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
   AgentBlueprintRecord,
   'createdAt' | 'updatedAt'
 > = {

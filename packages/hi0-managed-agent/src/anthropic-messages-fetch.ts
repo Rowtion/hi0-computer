@@ -1,10 +1,10 @@
 import type { FxFetch } from 'libfx';
 
 export const ANTHROPIC_API_VERSION = '2023-06-01';
-export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16384;
+const DEFAULT_ANTHROPIC_MAX_TOKENS = 16384;
 export const ANTHROPIC_MEDIUM_THINKING_BUDGET = 4096;
 export const ANTHROPIC_HIGH_THINKING_BUDGET = 10240;
-export const ANTHROPIC_XHIGH_THINKING_BUDGET = 16000;
+const ANTHROPIC_XHIGH_THINKING_BUDGET = 16000;
 
 export interface AnthropicMessagesFetchOptions {
   /** Base URL configured on the custom provider (e.g. `https://api.anthropic.com/v1` or local mock URL). */
@@ -339,12 +339,12 @@ function readBodyText(body: RequestInit['body']): string {
   return String(body);
 }
 
-export interface TranslatedAnthropicRequest {
+interface TranslatedAnthropicRequest {
   body: Record<string, unknown>;
   stream: boolean;
 }
 
-export function translateOpenAIChatToAnthropicMessages(
+function translateOpenAIChatToAnthropicMessages(
   openAiPayload: Record<string, unknown>,
   options: {
     signatureCache?: ThinkingSignatureCache;

@@ -16,7 +16,7 @@ export type McpAppHostProfile = 'none' | 'antigravity' | 'openai' | 'inline';
 /**
  * Check whether an MCP client advertised SEP-1865 MCP Apps UI capability during `initialize`.
  */
-export function clientSupportsMcpApps(params: Record<string, unknown> | undefined): boolean {
+function clientSupportsMcpApps(params: Record<string, unknown> | undefined): boolean {
   if (!params || typeof params !== 'object') return false;
   const caps = params.capabilities as Record<string, unknown> | undefined;
   if (!caps || typeof caps !== 'object') return false;
@@ -331,7 +331,7 @@ export class McpViewerGrantStore {
   }
 }
 
-export function resolveMcpAppCspDomains(
+function resolveMcpAppCspDomains(
   httpOrigin: string,
   extraFrameOrigins?: readonly string[],
 ): {

@@ -8,7 +8,7 @@ import type {
   RememberUserProfileResult,
 } from './user-memory.js';
 
-export type SharedCapabilityExposure = 'both' | 'voice_only' | 'worker_only';
+type SharedCapabilityExposure = 'both' | 'voice_only' | 'worker_only';
 
 export type SharedCapabilitySurface = 'live_voice' | 'text_worker';
 
@@ -889,7 +889,7 @@ export function parseTimerScheduleInput(
 // 4. Local Scratchpad / Todos (`.hi0/NOTES.md`, separate from USER_PROFILE.md)
 // ---------------------------------------------------------------------------
 
-export const QUICK_NOTES_REL_PATH = '.hi0/NOTES.md';
+const QUICK_NOTES_REL_PATH = '.hi0/NOTES.md';
 const MAX_QUICK_NOTES = 100;
 const MAX_QUICK_NOTE_CHARS = 240;
 
@@ -899,7 +899,7 @@ export interface QuickNoteItem {
   done: boolean;
 }
 
-export function resolveQuickNotesFilePath(workspaceDir: string): string {
+function resolveQuickNotesFilePath(workspaceDir: string): string {
   return join(resolve(workspaceDir), QUICK_NOTES_REL_PATH);
 }
 

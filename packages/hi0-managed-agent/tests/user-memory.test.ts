@@ -3,18 +3,18 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { ManagedSessionStore } from '../src/session-store.js';
+import { openManagedSqliteDb } from '../src/sqlite-world.js';
 import {
   buildCjkFtsQueryTerms,
   forgetUserProfileFact,
   formatUserMemoryContextBlock,
   inferPrimarySpokenLanguage,
-  ManagedSessionStore,
-  openManagedSqliteDb,
   readUserProfileEntries,
   rememberUserProfileFact,
   resolveUserProfileFilePath,
   tokenizeForCjkFts,
-} from '../src/index.js';
+} from '../src/user-memory.js';
 
 describe('A+ Personal User Memory, Deterministic Signals & CJK History Recall', () => {
   it('tokenizes Chinese 2-char/multi-char runs and mixed Latin terms accurately for SQLite FTS5', () => {

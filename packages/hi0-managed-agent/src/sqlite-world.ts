@@ -8,11 +8,6 @@ import { world, type Durability, type World, type WorldLease, type WorldOptions 
 
 const encoder = new TextEncoder();
 
-export interface OpenSqliteOptions {
-  /** Absolute or relative path to SQLite DB file, or `':memory:'` for ephemeral tests. */
-  dbPath: string;
-}
-
 /**
  * Opens a Node built-in `node:sqlite` (`DatabaseSync`) database configured with
  * WAL journaling, 5000ms busy timeout, foreign keys, and `0o700` dir / `0o600` file permissions.
@@ -173,7 +168,7 @@ function formatEventId(slot: number): string {
  * matching `libfx/durable-world`'s `World.createRunId()` contract (where `libfx`
  * prepends `wrun_` to produce `wrun_<32hex>` matching `/^wrun_[0-9A-Za-z]{10,64}$/`).
  */
-export function createRawRunToken(): string {
+function createRawRunToken(): string {
   return randomBytes(16).toString('hex');
 }
 
@@ -189,7 +184,7 @@ export function encodeLeaseHost(hostName: string, bootId: string): string {
   return `${hostName}#${bootId}`;
 }
 
-export function parseLeaseHost(raw: unknown): { hostName: string; bootId: string | null } | null {
+function parseLeaseHost(raw: unknown): { hostName: string; bootId: string | null } | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   const idx = raw.lastIndexOf('#');
   if (idx === -1) {
@@ -1335,7 +1330,7 @@ export interface CreateSqliteDurabilityOptions {
 /**
  * Checks whether a process PID is currently alive on this host OS.
  */
-export function isLocalPidAlive(pid: number): boolean {
+function isLocalPidAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
   try {

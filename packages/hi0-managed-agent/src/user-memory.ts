@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join, resolve } from 'node:path';
 import { redactSecrets } from './untrusted.js';
 
-export const USER_PROFILE_REL_PATH = '.hi0/USER_PROFILE.md';
-export const MAX_USER_PROFILE_ENTRIES = 40;
-export const MAX_USER_PROFILE_FACT_CHARS = 200;
-export const DEFAULT_USER_CONTEXT_MAX_CHARS = 1_400;
+const USER_PROFILE_REL_PATH = '.hi0/USER_PROFILE.md';
+const MAX_USER_PROFILE_ENTRIES = 40;
+const MAX_USER_PROFILE_FACT_CHARS = 200;
+const DEFAULT_USER_CONTEXT_MAX_CHARS = 1_400;
 
 export interface InferredUserLanguage {
   code: 'zh-Hans' | 'en' | 'ja' | 'ko';

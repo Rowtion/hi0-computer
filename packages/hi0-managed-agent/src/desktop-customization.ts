@@ -31,14 +31,14 @@ export interface AgentOrbStyle {
   auraIntensity: number;
 }
 
-export interface OrbPresetDefinition extends AgentOrbStyle {
+interface OrbPresetDefinition extends AgentOrbStyle {
   preset: Exclude<AgentOrbPreset, 'custom'>;
   silhouette: AgentOrbSilhouette;
   label: string;
   description: string;
 }
 
-export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
+const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
   'capsule',
   'dot',
   'oval',
@@ -47,9 +47,7 @@ export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
   'spark',
 ] as const;
 
-export const ORB_SILHOUETTES: readonly AgentOrbSilhouette[] = ['sphere', 'nebula'] as const;
-
-export const ORB_PRESET_DEFINITIONS: readonly OrbPresetDefinition[] = [
+const ORB_PRESET_DEFINITIONS: readonly OrbPresetDefinition[] = [
   {
     preset: 'ink',
     silhouette: 'sphere',
@@ -148,7 +146,7 @@ export const ORB_PRESET_DEFINITIONS: readonly OrbPresetDefinition[] = [
   },
 ] as const;
 
-export const DEFAULT_ORB_STYLE: AgentOrbStyle = {
+const DEFAULT_ORB_STYLE: AgentOrbStyle = {
   preset: ORB_PRESET_DEFINITIONS[0].preset,
   silhouette: ORB_PRESET_DEFINITIONS[0].silhouette,
   bodyColor: ORB_PRESET_DEFINITIONS[0].bodyColor,
@@ -159,7 +157,7 @@ export const DEFAULT_ORB_STYLE: AgentOrbStyle = {
   auraIntensity: ORB_PRESET_DEFINITIONS[0].auraIntensity,
 };
 
-export type DesktopWidgetKind =
+type DesktopWidgetKind =
   | 'system-stats'
   | 'quick-apps'
   | 'feed-card'
@@ -167,7 +165,7 @@ export type DesktopWidgetKind =
   | 'custom-html'
   | 'intelligent-ui';
 
-export type DesktopWidgetSlot =
+type DesktopWidgetSlot =
   | 'top-left'
   | 'middle-left'
   | 'bottom-left'
@@ -175,9 +173,9 @@ export type DesktopWidgetSlot =
   | 'middle-right'
   | 'bottom-right';
 
-export type DesktopWidgetTone = 'auto' | 'dark' | 'light';
+type DesktopWidgetTone = 'auto' | 'dark' | 'light';
 
-export interface DesktopWidgetFeedEntry {
+interface DesktopWidgetFeedEntry {
   label: string;
   meta?: string;
   url?: string;
@@ -257,7 +255,7 @@ export function normalizeHexColor(raw: unknown): string | null {
   return null;
 }
 
-export function normalizeOrbStyle(
+function normalizeOrbStyle(
   patch?: Partial<AgentOrbStyle> | null,
   previous: AgentOrbStyle = DEFAULT_ORB_STYLE,
 ): AgentOrbStyle {

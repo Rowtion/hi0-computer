@@ -1,70 +1,25 @@
 import type {
-  ControlState,
-  ManagedAgentStatusResponse,
-  ManagedAskRequest,
-  ManagedAskResponse,
-  ManagedAuthKind,
-  ManagedBuiltinProviderId,
-  ManagedCatalogResponse,
-  ManagedConfiguredProviderSummary,
-  ManagedCustomProfileId,
-  ManagedCustomProfileUpsert,
-  ManagedCustomRelayProfile,
   ManagedEffortMode,
   ManagedInputMode,
   ManagedMessage,
-  ManagedModelInfo,
-  ManagedModelSource,
-  ManagedProviderCategory,
   ManagedProviderId,
-  ManagedProviderModelsResponse,
-  ManagedProviderPreset,
-  ManagedProviderPublicConfig,
-  ManagedProviderTestStage,
   ManagedQuestionItem,
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
-  ManagedSessionDetail,
-  ManagedSessionRenameRequest,
   ManagedSessionStatus,
   ManagedSessionSummary,
-  ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
 } from '@hi0/protocol';
 
 export type {
-  ControlState,
-  ManagedAgentStatusResponse,
-  ManagedAskRequest,
-  ManagedAskResponse,
-  ManagedAuthKind,
-  ManagedBuiltinProviderId,
-  ManagedCatalogResponse,
-  ManagedConfiguredProviderSummary,
-  ManagedCustomProfileId,
-  ManagedCustomProfileUpsert,
-  ManagedCustomRelayProfile,
   ManagedEffortMode,
   ManagedInputMode,
   ManagedMessage,
-  ManagedModelInfo,
-  ManagedModelSource,
-  ManagedProviderCategory,
   ManagedProviderId,
-  ManagedProviderModelsResponse,
-  ManagedProviderPreset,
-  ManagedProviderPublicConfig,
-  ManagedProviderTestStage,
   ManagedQuestionItem,
   ManagedQuestionOption,
   ManagedQuestionRequest,
-  ManagedRelayProtocol,
-  ManagedSessionDetail,
-  ManagedSessionRenameRequest,
-  ManagedSessionStatus,
-  ManagedSessionSummary,
-  ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
 };
 
@@ -105,7 +60,7 @@ export interface ManagedTurnUsage {
   reasoningTokens?: number;
 }
 
-export interface ManagedEventEnvelope {
+interface ManagedEventEnvelope {
   seq: number;
   sessionId: string;
   timestamp: number;
@@ -231,7 +186,7 @@ export type ManagedSessionEventPayload =
       error: string;
     };
 
-export type ManagedDriverEvent = ManagedEventEnvelope & ManagedSessionEventPayload;
+type ManagedDriverEvent = ManagedEventEnvelope & ManagedSessionEventPayload;
 export type ManagedSessionEvent = ManagedDriverEvent;
 
 export interface ManagedInputImage {

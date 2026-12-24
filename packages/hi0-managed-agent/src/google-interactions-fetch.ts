@@ -16,7 +16,7 @@ const DEFAULT_MAX_INLINE_TOOL_RESULTS = 4;
  * `createGoogleInteractionsFetch`, otherwise `libfx` rejects user image prompts with
  * `"Image prompts are unavailable for the selected model"`.
  */
-export const LIBFX_NATIVE_GOOGLE_VISION_MODELS = new Set<string>([
+const LIBFX_NATIVE_GOOGLE_VISION_MODELS = new Set<string>([
   'gemini-4-neon',
   'gemini-4-carbon',
   'gemini-4-hydrogen',
@@ -24,7 +24,7 @@ export const LIBFX_NATIVE_GOOGLE_VISION_MODELS = new Set<string>([
   'gemini-flash-lite-latest',
 ]);
 
-export const LIBFX_GOOGLE_VISION_PROXY_MODEL = 'gemini-4-neon';
+const LIBFX_GOOGLE_VISION_PROXY_MODEL = 'gemini-4-neon';
 
 export function resolveLibfxGoogleModelId(requestedModel: string): string {
   const clean = requestedModel.trim();

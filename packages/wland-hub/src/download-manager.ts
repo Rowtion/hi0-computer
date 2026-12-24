@@ -115,7 +115,7 @@ export async function computeFileSha256(filePath: string): Promise<string> {
 /**
  * Parse total byte length from an HTTP `Content-Range: bytes start-end/total` header.
  */
-export function parseContentRangeTotal(header: string | null): number | null {
+function parseContentRangeTotal(header: string | null): number | null {
   if (!header) return null;
   const match = header.match(/\/(\d+)$/);
   if (!match) return null;

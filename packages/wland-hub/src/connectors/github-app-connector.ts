@@ -27,8 +27,8 @@ import {
   type HostConnectorVault,
 } from './connector-vault.js';
 
-export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
-export const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
+const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
+const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
 const MANIFEST_FLOW_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_FLOWS = 64;
 const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
@@ -70,7 +70,7 @@ export interface BuildGitHubAppManifestInput {
   webhookUrl?: string;
 }
 
-export function sanitizeGitHubAppName(raw?: string): string {
+function sanitizeGitHubAppName(raw?: string): string {
   const cleaned = (raw ?? 'hi0-agent')
     .trim()
     .replace(/\[bot\]$/i, '')
@@ -121,7 +121,7 @@ export function buildGitHubAppManifest(input: BuildGitHubAppManifestInput): GitH
 /**
  * Signs a short-lived RS256 GitHub App JWT using pure `node:crypto` (`createSign('RSA-SHA256')`).
  */
-export function signGitHubAppJwt(input: {
+function signGitHubAppJwt(input: {
   appId: number | string;
   pem: string;
   nowSec?: number;
@@ -155,7 +155,7 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export function renderGitHubManifestLaunchHtml(input: {
+function renderGitHubManifestLaunchHtml(input: {
   manifest: GitHubAppManifest;
   state: string;
   githubWebBase?: string;
@@ -262,7 +262,7 @@ export interface GitHubNotificationPollResult {
   }>;
 }
 
-export interface GitHubIssueCommentSnapshot {
+interface GitHubIssueCommentSnapshot {
   id: string;
   body: string;
   author: string | null;
@@ -287,7 +287,7 @@ export interface GitHubIssueThreadContext {
   latestComment: GitHubIssueCommentSnapshot | null;
 }
 
-export interface GitPushExecInput {
+interface GitPushExecInput {
   cwd: string;
   args: string[];
   env: NodeJS.ProcessEnv;

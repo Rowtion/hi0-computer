@@ -7,8 +7,8 @@ import type {
   SlackConnectorPublicStatus,
 } from './connector-vault.js';
 
-export const DEFAULT_SLACK_API_BASE = 'https://slack.com/api';
-export const DEFAULT_SLACK_APPS_NEW_BASE = 'https://api.slack.com/apps';
+const DEFAULT_SLACK_API_BASE = 'https://slack.com/api';
+const DEFAULT_SLACK_APPS_NEW_BASE = 'https://api.slack.com/apps';
 const MAX_DEDUP_KEYS = 512;
 
 export interface BuildSlackManifestOptions {
@@ -17,7 +17,7 @@ export interface BuildSlackManifestOptions {
   description?: string;
 }
 
-export function buildSlackAppManifestYaml(options: BuildSlackManifestOptions = {}): string {
+function buildSlackAppManifestYaml(options: BuildSlackManifestOptions = {}): string {
   const appName = (options.appName?.trim() || 'Hi0').replace(/["\r\n]/g, '');
   const botName = (options.botDisplayName?.trim() || 'Hi0')
     .replace(/^@+/, '')
@@ -77,7 +77,7 @@ export function buildSlackManifestUrl(
   return { manifestUrl, manifestYaml };
 }
 
-export interface SlackInboundRoutingMetadata {
+interface SlackInboundRoutingMetadata {
   connector: 'slack';
   channel: string;
   threadTs: string;
@@ -93,7 +93,7 @@ export interface SlackInboundTask extends SlackInboundRoutingMetadata {
   replyInThread: (replyText: string) => Promise<{ ok: true; channel: string; ts: string }>;
 }
 
-export type SlackInboundTaskResult =
+type SlackInboundTaskResult =
   | void
   | string
   | {

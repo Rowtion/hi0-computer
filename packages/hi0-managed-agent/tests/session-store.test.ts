@@ -6,19 +6,25 @@ import test from 'node:test';
 import type { ManagedSessionEvent } from '@hi0/protocol';
 import {
   ApprovalGateManager,
-   DEFAULT_AGENT_BLUEPRINT_ID,
-  ManagedSessionStore,
-  SqliteDurableWorld,
   checkApprovalTargetDrift,
   classifyToolRisk,
-  formatLiveContextBlock,
-  maskApiKey,
-  openManagedSqliteDb,
-  redactSecrets,
   requiresHumanApproval,
+} from '../src/approvals.ts';
+import { maskApiKey } from '../src/providers.ts';
+import {
+  DEFAULT_AGENT_BLUEPRINT_ID,
+  ManagedSessionStore,
+} from '../src/session-store.ts';
+import {
+  SqliteDurableWorld,
+  openManagedSqliteDb,
+} from '../src/sqlite-world.ts';
+import {
+  formatLiveContextBlock,
+  redactSecrets,
   wrapExternalMcpOutput,
   wrapUntrustedContent,
-} from '../src/index.ts';
+} from '../src/untrusted.ts';
 
 test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leaks raw secrets in public config, messages, or events', () => {
   const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-sec-'));

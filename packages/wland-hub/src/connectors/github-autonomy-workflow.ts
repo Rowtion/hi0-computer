@@ -29,25 +29,11 @@ export interface GitHubAutonomyWorkflowOptions {
   onTaskDispatched?: (task: GitHubAutonomyDispatchedTask) => void;
 }
 
-export function buildGitHubIssueRoutingTag(repoFullName: string, issueNumber: number): string {
+function buildGitHubIssueRoutingTag(repoFullName: string, issueNumber: number): string {
   return `[github:${repoFullName.trim()}#${issueNumber}]`;
 }
 
-export function parseGitHubRoutingTagFromTitle(
-  title: string,
-): { connector: 'github'; repo: string; issueNumber: number } | null {
-  const m = title.match(/\[github:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\]/);
-  if (!m || !m[1] || !m[2]) return null;
-  const num = Number(m[2]);
-  if (!Number.isInteger(num) || num <= 0) return null;
-  return {
-    connector: 'github',
-    repo: m[1],
-    issueNumber: num,
-  };
-}
-
-export function extractIssueNumberFromGitHubUrl(url: string | null | undefined): number | null {
+function extractIssueNumberFromGitHubUrl(url: string | null | undefined): number | null {
   if (!url || typeof url !== 'string') return null;
   const m = url.match(/\/(?:issues|pulls|pull)\/(\d+)(?:$|[/?#])/i);
   if (!m || !m[1]) return null;
@@ -70,7 +56,7 @@ export function containsGitHubBotMention(text: string, appSlug: string): boolean
   return mentionRe.test(text);
 }
 
-export function buildGitHubWorkspaceSubdir(
+function buildGitHubWorkspaceSubdir(
   owner: string,
   repoName: string,
   issueNumber: number,
@@ -80,7 +66,7 @@ export function buildGitHubWorkspaceSubdir(
   return `/workspace/gh-${safeOwner}-${safeRepo}-${issueNumber}`;
 }
 
-export function buildGitHubAutonomyPrompt(input: {
+function buildGitHubAutonomyPrompt(input: {
   appSlug: string;
   context: GitHubIssueThreadContext;
   workspaceSubdir: string;

@@ -1,4 +1,4 @@
-export type LiveSubtitlePlacement = 'top' | 'bottom';
+type LiveSubtitlePlacement = 'top' | 'bottom';
 
 export interface LiveSubtitleStyle {
   visible: boolean;
@@ -9,7 +9,7 @@ export interface LiveSubtitleStyle {
   placement: LiveSubtitlePlacement;
 }
 
-export type LiveSubtitleSizeAction = 'increase' | 'decrease' | 'reset';
+type LiveSubtitleSizeAction = 'increase' | 'decrease' | 'reset';
 
 export interface LiveSubtitleStylePatch {
   visible?: boolean;
@@ -22,10 +22,10 @@ export interface LiveSubtitleStylePatch {
   reset?: boolean;
 }
 
-export const MIN_SUBTITLE_FONT_SIZE_PX = 16;
-export const MAX_SUBTITLE_FONT_SIZE_PX = 64;
-export const DEFAULT_SUBTITLE_FONT_SIZE_PX = 24;
-export const SUBTITLE_FONT_STEP_PX = 4;
+const MIN_SUBTITLE_FONT_SIZE_PX = 16;
+const MAX_SUBTITLE_FONT_SIZE_PX = 64;
+const DEFAULT_SUBTITLE_FONT_SIZE_PX = 24;
+const SUBTITLE_FONT_STEP_PX = 4;
 
 export const DEFAULT_LIVE_SUBTITLE_STYLE: Readonly<LiveSubtitleStyle> = Object.freeze({
   visible: true,
@@ -101,7 +101,7 @@ const SIZE_PRESET_MAP: Readonly<Record<string, number>> = {
   特大: 42,
 };
 
-export function clampSubtitleFontSizePx(raw: number): number {
+function clampSubtitleFontSizePx(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_SUBTITLE_FONT_SIZE_PX;
   return Math.max(
     MIN_SUBTITLE_FONT_SIZE_PX,
@@ -109,7 +109,7 @@ export function clampSubtitleFontSizePx(raw: number): number {
   );
 }
 
-export function normalizeSubtitleColor(raw: unknown): string | undefined {
+function normalizeSubtitleColor(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return undefined;
@@ -137,7 +137,7 @@ export function normalizeSubtitleColor(raw: unknown): string | undefined {
   return undefined;
 }
 
-export function normalizeSubtitlePlacement(raw: unknown): LiveSubtitlePlacement | undefined {
+function normalizeSubtitlePlacement(raw: unknown): LiveSubtitlePlacement | undefined {
   if (typeof raw !== 'string') return undefined;
   const clean = raw.trim().toLowerCase();
   if (

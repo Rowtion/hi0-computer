@@ -87,13 +87,13 @@ function buildCandidateCacheKey(
 
 export type GeminiLiveWireProtocolMode = 'interactions_live' | 'bidi';
 
-export interface GeminiLiveStageWindowSummary {
+interface GeminiLiveStageWindowSummary {
   appId?: string;
   title?: string;
   active?: boolean;
 }
 
-export interface GeminiLiveStageOutputSummary {
+interface GeminiLiveStageOutputSummary {
   path: string;
   name?: string;
 }
@@ -124,7 +124,7 @@ export interface GeminiLiveToolCallTelemetry {
   resultPreview?: string;
 }
 
-export type GeminiLiveBrowserActionKind =
+type GeminiLiveBrowserActionKind =
   | 'read_page'
   | 'scroll'
   | 'click_text'
@@ -132,7 +132,7 @@ export type GeminiLiveBrowserActionKind =
   | 'forward'
   | 'reload';
 
-export type GeminiLiveDesktopInputActionKind = 'key' | 'click' | 'type';
+type GeminiLiveDesktopInputActionKind = 'key' | 'click' | 'type';
 
 export interface GeminiLiveOpenUrlOrAppInput {
   sessionId: string;
@@ -167,7 +167,7 @@ export interface GeminiLiveDesktopInput {
   confirm?: boolean;
 }
 
-export interface GeminiLiveSynthesizeUiInput {
+interface GeminiLiveSynthesizeUiInput {
   sessionId: string;
   goal: string;
   kind?: 'auto' | 'app' | 'dashboard';
@@ -177,7 +177,7 @@ export interface GeminiLiveSynthesizeUiInput {
   saveToOutputs?: boolean;
 }
 
-export interface GeminiLiveWorkerBridge {
+interface GeminiLiveWorkerBridge {
   /**
    * Direct millisecond fast-reflex actuator (`< 80–300ms`, zero second-LLM `libfx` hop):
    * immediately opens/navigates a URL in Chromium OR launches a desktop app on Hi0 Stage.
@@ -281,16 +281,16 @@ export interface GeminiLiveWorkerBridge {
   }) => Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
-export interface LiveWebSocketMessageEventLike {
+interface LiveWebSocketMessageEventLike {
   data: unknown;
 }
 
-export interface LiveWebSocketCloseEventLike {
+interface LiveWebSocketCloseEventLike {
   code?: number;
   reason?: string;
 }
 
-export interface LiveWebSocketErrorEventLike {
+interface LiveWebSocketErrorEventLike {
   message?: string;
   error?: unknown;
 }
@@ -781,7 +781,7 @@ function toWsOriginAndBasePath(rawBaseUrl?: string): { wsOrigin: string; basePat
   }
 }
 
-export function buildGeminiInteractionsRestBaseUrl(rawBaseUrl?: string): string {
+function buildGeminiInteractionsRestBaseUrl(rawBaseUrl?: string): string {
   const trimmed = (rawBaseUrl || DEFAULT_GEMINI_BASE_URL).trim().replace(/\/+$/, '');
   try {
     const parsed = new URL(trimmed);
@@ -802,7 +802,7 @@ export function buildGeminiInteractionsRestBaseUrl(rawBaseUrl?: string): string 
   }
 }
 
-export function buildGeminiInteractionsLiveWsUrl(rawBaseUrl: string | undefined, apiKey: string): string {
+function buildGeminiInteractionsLiveWsUrl(rawBaseUrl: string | undefined, apiKey: string): string {
   const { wsOrigin, basePath } = toWsOriginAndBasePath(rawBaseUrl);
   const versionPrefix =
     basePath && /\/v1(?:alpha|beta)?$/i.test(basePath)
@@ -813,18 +813,18 @@ export function buildGeminiInteractionsLiveWsUrl(rawBaseUrl: string | undefined,
   return `${wsOrigin}${versionPrefix}/interactions/live?key=${encodeURIComponent(apiKey.trim())}`;
 }
 
-export function buildGeminiBidiLiveWsUrl(rawBaseUrl: string | undefined, apiKey: string): string {
+function buildGeminiBidiLiveWsUrl(rawBaseUrl: string | undefined, apiKey: string): string {
   const { wsOrigin } = toWsOriginAndBasePath(rawBaseUrl);
   return `${wsOrigin}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey.trim())}`;
 }
 
-export function normalizeBidiModelName(model: string): string {
+function normalizeBidiModelName(model: string): string {
   const clean = model.trim();
   if (!clean) return GEMINI_BIDI_FALLBACK_MODELS[0];
   return clean.startsWith('models/') ? clean : `models/${clean}`;
 }
 
-export function stripInteractionsModelPrefix(model: string): string {
+function stripInteractionsModelPrefix(model: string): string {
   const clean = model.trim();
   if (!clean) return GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
   return clean.startsWith('models/') ? clean.slice('models/'.length) : clean;
@@ -1013,8 +1013,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private reconnectAttempts = 0;
   private lastAudioInputAt = 0;
   private lastVideoInputAt = 0;
-  private modelAudioActive = false;
-  private lastModelOutputAt = 0;
   private lastBargeInEmitAt = 0;
   private webrtcInteractionConnected = false;
   private pendingWebRtcAnnouncePrompt: string | null = null;
@@ -1146,8 +1144,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   private emitDedupedBargeIn(sessionId: string): void {
-    this.modelAudioActive = false;
-    this.lastModelOutputAt = 0;
     const now = Date.now();
     if (now - this.lastBargeInEmitAt < 250) return;
     this.lastBargeInEmitAt = now;
@@ -1372,8 +1368,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.cleanupSocketOnly();
     this.clearPreConnectAudioQueue();
     this.transcripts.clear();
-    this.modelAudioActive = false;
-    this.lastModelOutputAt = 0;
     this.lastBargeInEmitAt = 0;
     this.webrtcInteractionConnected = false;
     this.clearPendingWebRtcAnnounce();
@@ -1401,8 +1395,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.externalEventSender = null;
     this.activeTransportKind = 'websocket';
     this.isConnected = false;
-    this.modelAudioActive = false;
-    this.lastModelOutputAt = 0;
     this.lastBargeInEmitAt = 0;
     this.webrtcInteractionConnected = false;
     this.clearPendingWebRtcAnnounce();
@@ -2255,8 +2247,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.audio.start') {
-      this.modelAudioActive = true;
-      this.lastModelOutputAt = Date.now();
       this.currentOutputSampleRateHz = parseSampleRateFromMimeType(
         msg.mime_type,
         GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
@@ -2265,16 +2255,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.audio.stop') {
-      this.modelAudioActive = false;
-      this.lastModelOutputAt = Date.now();
       return;
     }
 
     if (eventType === 'output.audio.append') {
       const data = typeof msg.data === 'string' ? msg.data : '';
       if (data) {
-        this.modelAudioActive = true;
-        this.lastModelOutputAt = Date.now();
         const rate =
           typeof msg.mime_type === 'string'
             ? parseSampleRateFromMimeType(msg.mime_type, this.currentOutputSampleRateHz)
@@ -2304,9 +2290,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             : 'model';
       const source: 'user' | 'model' = rawSource === 'user' ? 'user' : 'model';
       this.transcripts.set(transcriptId, { source, text: '' });
-      if (source !== 'user') {
-        this.lastModelOutputAt = Date.now();
-      }
       return;
     }
 

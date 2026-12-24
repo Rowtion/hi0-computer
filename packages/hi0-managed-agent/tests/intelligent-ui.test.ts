@@ -6,21 +6,25 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { FxToolContext } from 'libfx/node';
 import {
-  buildIntelligentUiSynthesisPrompt,
-  compileStreamingHi0Ui,
-  composeIntelligentUiSynthesisInstructions,
-  composeManagedAgentInstructions,
   createDesktopCustomizationTools,
   DesktopCustomizationStore,
+} from '../src/desktop-customization.js';
+import {
+  compileStreamingHi0Ui,
   evaluateHi0UiExpression,
-  inferIntelligentUiSynthesisMode,
   isValidHi0UiActionUrl,
   normalizeHi0UiNode,
+  type Hi0UiDocument,
+} from '../src/intelligent-ui-spec.js';
+import { composeManagedAgentInstructions } from '../src/prompts.js';
+import {
+  buildIntelligentUiSynthesisPrompt,
+  composeIntelligentUiSynthesisInstructions,
+  inferIntelligentUiSynthesisMode,
   sanitizeInteractiveHtmlApp,
   shouldAutoGroundDashboardGoal,
   stripVoiceChatbotButtons,
-  type Hi0UiDocument,
-} from '../src/index.js';
+} from '../src/ui-synthesizer.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 

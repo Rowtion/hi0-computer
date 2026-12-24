@@ -5,15 +5,11 @@ import type { AddressInfo, Socket } from 'node:net';
 import { after, describe, it } from 'node:test';
 import type { Duplex } from 'node:stream';
 import {
-  applySubtitleStylePatch,
-  buildDeliverableMarkdownFilename,
-  buildGroundedFallbackHi0UiDocument,
-  compileStreamingHi0Ui,
-  composeIntelligentUiSynthesisInstructions,
-  composeInteractiveHtmlAppInstructions,
-  DEFAULT_LIVE_SUBTITLE_STYLE,
-  extractInteractiveHtmlFromStream,
-  extractRawHi0UiJsonFromStream,
+  ManagedDuplexSidecar,
+  type ManagedDuplexAudioEvent,
+  type ManagedLiveExecutionSnapshot,
+} from '../src/duplex-sidecar.js';
+import {
   GEMINI_BIDI_FALLBACK_MODELS,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES,
@@ -24,30 +20,44 @@ import {
   GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
   GEMINI_LIVE_VAD_PRIME_MS,
   GeminiLiveDuplexTransport,
-  inferIntelligentUiSynthesisMode,
-  INTERACTIVE_HTML_APP_CSP,
-  ManagedDuplexSidecar,
-  matchInstantLiveSystemReflex,
-  normalizeLiveVisualOutputInput,
-  normalizeExactHi0VoiceId,
-  normalizeHi0SystemControlPatch,
-  normalizeSubtitleStylePatch,
-  resolveHi0VoiceSelection,
-  sanitizeInteractiveHtmlApp,
   sanitizeLiveTranscriptText,
-  smokeTestInteractiveHtmlApp,
-  splitProgressiveOutputDeltas,
-  DEFAULT_HI0_LIVE_VOICE,
-  HI0_LIVE_VOICE_CATALOG,
   LIVE_VOICE_SYSTEM_INSTRUCTION,
   type GeminiLiveToolCallTelemetry,
+} from '../src/gemini-live-duplex.js';
+import { compileStreamingHi0Ui } from '../src/intelligent-ui-spec.js';
+import {
+  buildDeliverableMarkdownFilename,
+  normalizeLiveVisualOutputInput,
+  splitProgressiveOutputDeltas,
+  type LiveVisualOutputPayload,
+} from '../src/live-output.js';
+import {
+  applySubtitleStylePatch,
+  DEFAULT_LIVE_SUBTITLE_STYLE,
+  normalizeSubtitleStylePatch,
+  type LiveSubtitleStylePatch,
+} from '../src/subtitle-style.js';
+import {
+  matchInstantLiveSystemReflex,
+  normalizeExactHi0VoiceId,
+  normalizeHi0SystemControlPatch,
+  resolveHi0VoiceSelection,
+  DEFAULT_HI0_LIVE_VOICE,
+  HI0_LIVE_VOICE_CATALOG,
   type Hi0LiveVoiceDescriptor,
   type Hi0SystemControlPatch,
-  type LiveSubtitleStylePatch,
-  type LiveVisualOutputPayload,
-  type ManagedDuplexAudioEvent,
-  type ManagedLiveExecutionSnapshot,
-} from '../src/index.js';
+} from '../src/system-voice.js';
+import {
+  buildGroundedFallbackHi0UiDocument,
+  composeIntelligentUiSynthesisInstructions,
+  composeInteractiveHtmlAppInstructions,
+  extractInteractiveHtmlFromStream,
+  extractRawHi0UiJsonFromStream,
+  inferIntelligentUiSynthesisMode,
+  INTERACTIVE_HTML_APP_CSP,
+  sanitizeInteractiveHtmlApp,
+  smokeTestInteractiveHtmlApp,
+} from '../src/ui-synthesizer.js';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 

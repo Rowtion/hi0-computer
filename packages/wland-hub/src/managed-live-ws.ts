@@ -54,7 +54,7 @@ import {
 } from './shared-runtime-capabilities.js';
 import type { VmStatus } from './vm-driver.js';
 
-export const MANAGED_LIVE_WS_PATH = '/api/managed/live';
+const MANAGED_LIVE_WS_PATH = '/api/managed/live';
 const STAGE_VISION_INTERVAL_MS = 1_000;
 const MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
 const MAX_PREROLL_WAV_BASE64_CHARS = 600_000;
@@ -116,7 +116,7 @@ async function transcribePreRollWavWithGemini(
   }
 }
 
-export type ManagedLiveRequestAuth =
+type ManagedLiveRequestAuth =
   | { kind: 'session'; canControl: true }
   | { kind: 'viewer'; canControl: boolean }
   | null;
@@ -202,7 +202,7 @@ export interface ManagedLiveWebSocketController {
   close(): Promise<void>;
 }
 
-export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
   if (!remoteAddress) return false;
   const clean = remoteAddress.trim().toLowerCase();
   return (

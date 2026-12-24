@@ -37,7 +37,7 @@ export type ApprovalGateEvent =
   | { type: 'approval.requested'; request: ApprovalRequest }
   | { type: 'approval.resolved'; id: string; decision: 'approve' | 'deny' };
 
-export function writeFileAtomic(filePath: string, content: string, mode = 0o600): void {
+function writeFileAtomic(filePath: string, content: string, mode = 0o600): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   try {

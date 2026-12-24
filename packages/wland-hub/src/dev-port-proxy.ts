@@ -71,7 +71,7 @@ export function parsePortlessHost(hostHeader: string | undefined): ParsedPortles
  * Open a raw bidirectional TCP tunnel to `127.0.0.1:<guestPort>` inside the Hi0 container
  * via `guest_launcher.py`'s loopback-only `CONNECT /dev/tunnel/<guestPort>` endpoint.
  */
-export function openGuestTcpTunnel(
+function openGuestTcpTunnel(
   launcherPort: number,
   guestPort: number,
   timeoutMs = 5_000,

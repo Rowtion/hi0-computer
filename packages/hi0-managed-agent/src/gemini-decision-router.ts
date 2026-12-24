@@ -15,7 +15,7 @@ export type GoogleRoutedWorkerModel =
   | typeof GOOGLE_ROUTED_FRONTIER_MODEL
   | typeof GOOGLE_ROUTED_DEEP_MODEL;
 
-export const GOOGLE_AUTO_ROUTING_MODEL_ALIASES: ReadonlySet<string> = new Set([
+const GOOGLE_AUTO_ROUTING_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'auto',
   'hi0-auto',
   'hi0-google-auto',
@@ -30,19 +30,19 @@ const MAX_RECENT_TURNS_PER_SESSION = 3;
 const MAX_TURN_SNIPPET_CHARS = 280;
 const MAX_CURRENT_PROMPT_CHARS = 2_800;
 
-export interface GeminiNoulSignal {
+interface GeminiNoulSignal {
   noul: number;
   confidence: number;
 }
 
-export interface GeminiDecisionRouterSignals {
+interface GeminiDecisionRouterSignals {
   needsFrontierModel: GeminiNoulSignal;
   needsDeepThinkingEffort: GeminiNoulSignal;
   explicitDeepOrAuditIntent: GeminiNoulSignal;
   userCorrectionOrRetrySignal: GeminiNoulSignal;
 }
 
-export type GeminiRoutingReason =
+type GeminiRoutingReason =
   | 'fast_default'
   | 'frontier_complexity'
   | 'uncertainty_escalation'
@@ -64,7 +64,7 @@ export interface GeminiRoutingDecision {
   signals: GeminiDecisionRouterSignals;
 }
 
-export interface SessionRoutingTurnSummary {
+interface SessionRoutingTurnSummary {
   userSnippet: string;
   assistantSnippet?: string;
   model: GoogleRoutedWorkerModel;
@@ -237,7 +237,7 @@ export function isGoogleIntelligentRoutingEnabled(
   return false;
 }
 
-export function escalateGoogleRoutedModel(
+function escalateGoogleRoutedModel(
   current: GoogleRoutedWorkerModel,
 ): GoogleRoutedWorkerModel {
   if (current === GOOGLE_ROUTED_FAST_MODEL) {
@@ -296,7 +296,7 @@ function formatRouterDecisionInput(params: {
   return lines.join('\n');
 }
 
-export function evaluateHeuristicGoogleRouting(
+function evaluateHeuristicGoogleRouting(
   promptText: string,
   options?: {
     imageCount?: number;

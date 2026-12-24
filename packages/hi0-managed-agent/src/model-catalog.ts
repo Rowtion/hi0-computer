@@ -8,7 +8,7 @@ import type {
 
 export const FX_CODING_AGENT_MODELS_URL =
   'https://ai-gateway.vercel.sh/coding-agent/v1/models';
-export const MODELS_DEV_CATALOG_URL = 'https://models.dev/api.json';
+const MODELS_DEV_CATALOG_URL = 'https://models.dev/api.json';
 export const EXTERNAL_CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 /**
@@ -535,7 +535,7 @@ export const BUILTIN_DEC_2026_CATALOG_MODELS: readonly ManagedModelInfo[] = [
  * `anthropic/claude-sonnet-5.5`, `claude-sonnet-5-5`, and `claude-sonnet-5.5:latest`
  * all match the same underlying capability metadata.
  */
-export function canonicalModelKey(rawModelId: string): string {
+function canonicalModelKey(rawModelId: string): string {
   let clean = rawModelId.trim().toLowerCase();
   if (!clean) return '';
   clean = clean.replace(/^models\//, '');

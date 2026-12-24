@@ -10,7 +10,7 @@ import {
   WorldHttpError,
   createSqliteDurability,
   encodeLeaseHost,
-} from '../src/index.ts';
+} from '../src/sqlite-world.ts';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

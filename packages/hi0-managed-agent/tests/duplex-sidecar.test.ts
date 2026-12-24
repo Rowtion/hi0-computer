@@ -4,21 +4,27 @@ import type { AddressInfo } from 'node:net';
 import { after, describe, it } from 'node:test';
 import {
   classifyRunningInputIntent,
-  createSqliteDurability,
   formatLiveExecutionSnapshot,
   ManagedDuplexSidecar,
-  ManagedFxDriver,
-  ManagedSessionStore,
-  openManagedSqliteDb,
-  SqliteDurableWorld,
   type ManagedDuplexAudioEvent,
   type ManagedDuplexAudioTransport,
   type ManagedLiveExecutionSnapshot,
-  type ManagedLiveToolActivitySnapshot,
   type ManagedPcmAudioFrame,
+} from '../src/duplex-sidecar.js';
+import {
+  ManagedFxDriver,
+  type ManagedLiveToolActivitySnapshot,
+} from '../src/fx-driver.js';
+import { ManagedSessionStore } from '../src/session-store.js';
+import {
+  createSqliteDurability,
+  openManagedSqliteDb,
+  SqliteDurableWorld,
+} from '../src/sqlite-world.js';
+import {
   type ManagedResolvedProviderConfig,
   type ManagedSessionEvent,
-} from '../src/index.js';
+} from '../src/types.js';
 
 // Valid 1x1 PNG base64
 const TINY_STAGE_PNG_BASE64 =

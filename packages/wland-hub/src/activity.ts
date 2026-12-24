@@ -25,16 +25,11 @@ import type { ShellRunRecord, ShellRunStatus } from './shell-stream.js';
 
 export type {
   ActivityEntry,
-  ActivityHighlight,
   ActivityLiveHierarchy,
   PendingHostFolderLinkRequest,
-  ShellRunRecord,
-  ShellRunStatus,
-  StudioOutputAppSpec,
   WorkspaceOutputItem,
 };
 
-export type ActivityToolName = McpToolName;
 export interface OutputOwnerInfo {
   userId: string;
   displayName: string;

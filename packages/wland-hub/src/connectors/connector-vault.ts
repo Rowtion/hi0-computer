@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 
 export type ConnectorId = 'github' | 'slack' | 'telegram';
 
-export type ConnectorActorType = 'agent';
+type ConnectorActorType = 'agent';
 
 export interface BotGitAuthor {
   name: string;
@@ -250,7 +250,7 @@ export function normalizeAllowlistChatIds(
   return out;
 }
 
-export function normalizeProcessedMentionIds(
+function normalizeProcessedMentionIds(
   ids: readonly string[] | undefined,
   maxItems = MAX_PROCESSED_MENTION_IDS,
 ): string[] {

@@ -32,17 +32,11 @@ import {
 } from './host-browser-launcher.js';
 
 export type {
-  HostBrowserConsoleEntry,
-  HostBrowserConsoleLevel,
   HostBrowserConsoleQuery,
   HostBrowserConsoleResult,
-  HostBrowserDialogAction,
-  HostBrowserDialogEntry,
   HostBrowserDialogPolicy,
   HostBrowserDialogQuery,
   HostBrowserDialogResult,
-  HostBrowserDialogType,
-  HostBrowserNetworkEntry,
   HostBrowserNetworkQuery,
   HostBrowserNetworkResult,
 };
@@ -178,7 +172,7 @@ export const HOST_BROWSER_BLOCKED_FETCH_PATTERNS: ReadonlyArray<{ urlPattern: st
   { urlPattern: 'view-source:*' },
 ];
 
-export const BLOCKED_EXTERNAL_CDP_METHODS = new Set([
+const BLOCKED_EXTERNAL_CDP_METHODS = new Set([
   'Fetch.disable',
   'Fetch.enable',
   'Browser.setDownloadBehavior',
