@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -866,9 +866,9 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   abstract checkContainerCli(): Promise<boolean>;
-  abstract ensureSystemStarted(): Promise<void>;
+  abstract ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   abstract hasImage(imageRef?: string): Promise<boolean>;
-  abstract loadImageArchive(tarPath: string): Promise<void>;
+  abstract loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
   abstract isVmRunning(): Promise<boolean>;
   abstract inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null>;
   protected abstract ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
@@ -1078,10 +1078,16 @@ export abstract class BaseHttpGuestVmDriver {
 
   async setWorkspaceDir(dir: string): Promise<{ changed: boolean; recreated: boolean }> {
     return this.runSerializedLifecycle(async () => {
+      const prevDir = this.workspaceDir;
       const nextDir = resolve(dir);
-      const changed = nextDir !== this.workspaceDir;
+      const changed = nextDir !== prevDir;
       this.workspaceDir = nextDir;
-      this.ensureHostDirs();
+      try {
+        this.ensureHostDirs();
+      } catch (err) {
+        this.workspaceDir = prevDir;
+        throw err;
+      }
       if (!changed) {
         return { changed: false, recreated: false };
       }
@@ -2399,7 +2405,11 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 }
 
-export type AppleContainerExecFn = (args: string[], timeoutMs?: number) => Promise<string>;
+export type AppleContainerExecFn = (
+  args: string[],
+  timeoutMs?: number,
+  signal?: AbortSignal,
+) => Promise<string>;
 
 export interface AppleContainerVmDriverOptions extends VmDriverOptions {
   /** Optional runner override for unit testing. */
@@ -2419,11 +2429,12 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     });
     this.execContainerFn =
       options.execContainer ??
-      (async (args, timeoutMs = 60_000) => {
+      (async (args, timeoutMs = 60_000, signal) => {
         const { stdout } = await execFileAsync('container', args, {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
+          signal,
         });
         return stdout;
       });
@@ -2433,11 +2444,32 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return 'container';
   }
 
-  protected execContainerCli(args: string[], timeoutMs = 60_000): Promise<string> {
-    return this.execContainerFn(args, timeoutMs);
+  protected execContainerCli(
+    args: string[],
+    timeoutMs = 60_000,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    return this.execContainerFn(args, timeoutMs, signal);
   }
 
   buildContainerRunArgs(): string[] {
+    const launcherSecretDir = this.launcherToken ? this.getLauncherSecretDirPath() : null;
+    const coreMountPaths: Array<[string, string]> = [
+      ['workspaceDir', this.workspaceDir],
+      ['appsDir', this.appsDir],
+      ['userStateDir', this.userStateDir],
+    ];
+    if (launcherSecretDir) {
+      coreMountPaths.push(['launcherSecretDir', launcherSecretDir]);
+    }
+    for (const [label, hostPath] of coreMountPaths) {
+      if (/[,;\r\n\0]/.test(hostPath)) {
+        throw new Error(
+          `Invalid Apple Container mount path for ${label}: contains unsupported delimiter or control characters`,
+        );
+      }
+    }
+
     const args = [
       'run',
       '-d',
@@ -2466,17 +2498,29 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       `type=virtiofs,source=${this.appsDir},target=/opt/hi0-apps`,
       '--mount',
       `type=virtiofs,source=${this.userStateDir},target=/var/lib/hi0-state`,
-      ...(this.launcherToken
+      ...(launcherSecretDir
         ? [
             '--mount',
-            `type=virtiofs,source=${this.getLauncherSecretDirPath()},target=/run/hi0-launcher-secrets,readonly`,
+            `type=virtiofs,source=${launcherSecretDir},target=/run/hi0-launcher-secrets,readonly`,
           ]
         : []),
     ];
     for (const folder of this.linkedFolders) {
       if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
       // Reject characters that could inject options into Apple Container `--mount` CSV syntax
-      if (/[,;\r\n\0]/.test(folder.hostPath) || !/^[a-zA-Z0-9._-]+$/.test(folder.mountName)) {
+      if (
+        /[,;\r\n\0]/.test(folder.hostPath) ||
+        folder.mountName === '.' ||
+        folder.mountName === '..' ||
+        !/^[a-zA-Z0-9._-]+$/.test(folder.mountName)
+      ) {
+        continue;
+      }
+      try {
+        if (!statSync(folder.hostPath).isDirectory()) {
+          continue;
+        }
+      } catch {
         continue;
       }
       args.push(
@@ -2488,30 +2532,37 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return args;
   }
 
-  async ensureSystemStarted(): Promise<void> {
+  async ensureSystemStarted(signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
+    signal?.throwIfAborted();
     try {
-      await this.execContainerCli(['system', 'status'], 10_000);
+      await this.execContainerCli(['system', 'status'], 10_000, signal);
       return;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       // System service is not running yet
     }
     let kernelPreinstalled = false;
     try {
       await ensureAppleContainerKernelFromMirror({
-        runContainer: (args, timeoutMs) => this.execContainerCli(args, timeoutMs),
+        signal,
+        runContainer: (args, timeoutMs, runSignal) =>
+          this.execContainerCli(args, timeoutMs, runSignal ?? signal),
       });
       kernelPreinstalled = true;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       // Fall back to Apple container's built-in upstream kernel download below
     }
+    signal?.throwIfAborted();
     const startFlag = kernelPreinstalled ? '--disable-kernel-install' : '--enable-kernel-install';
-    await this.execContainerCli(['system', 'start', startFlag], 180_000);
+    await this.execContainerCli(['system', 'start', startFlag], 180_000, signal);
   }
 
-  async loadImageArchive(tarPath: string): Promise<void> {
+  async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000);
+    signal?.throwIfAborted();
+    await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
   }
 
   async isVmRunning(): Promise<boolean> {
