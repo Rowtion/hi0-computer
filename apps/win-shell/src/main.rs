@@ -1008,6 +1008,7 @@ fn spawn_hub_crash_monitor(
     expected_gen: u64,
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
+    bootstrap_lock: Arc<Mutex<()>>,
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
 ) {
@@ -1097,6 +1098,7 @@ fn spawn_hub_crash_monitor(
                         kick_hub_bootstrap(
                             proxy.clone(),
                             Arc::clone(&hub_state),
+                            Arc::clone(&bootstrap_lock),
                             Arc::clone(&locale_ref),
                             Arc::clone(&terminating),
                         );
@@ -1127,19 +1129,180 @@ fn spawn_hub_crash_monitor(
     });
 }
 
-fn kick_hub_bootstrap(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HubSpawnTransition {
+    ReusedRunning {
+        generation: u64,
+        port: u16,
+        session_token: String,
+    },
+    Spawned {
+        generation: u64,
+        port: u16,
+        session_token: String,
+    },
+    Aborted,
+}
+
+#[derive(Debug)]
+enum HubSpawnError {
+    RuntimeMissing,
+    Io(std::io::Error),
+}
+
+fn select_available_hub_port(current_port: u16) -> u16 {
+    if is_local_port_available(current_port) {
+        return current_port;
+    }
+    if let Some(free) = pick_free_local_port() {
+        log_shell(&format!(
+            "port {current_port} occupied; switching to free local port {free}"
+        ));
+        return free;
+    }
+    current_port
+}
+
+fn stop_child_process(mut child: Child) {
+    // Close stdin first to trigger graceful shutdown via HI0_PARENT_STDIN_WATCH=1
+    drop(child.stdin.take());
+    for _ in 0..20 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Stop and clear any running hub child process for an in-session restart (timeout, Retry, or
+/// unloaded tray Reload) without dropping `guard.job`, so replacement hub processes remain bound
+/// to the Windows Job Object.
+///
+/// When `expected_gen` is `Some(gen)`, the teardown only proceeds if `guard.hub_generation == gen`.
+/// Returns `Some(new_gen)` if teardown executed, or `None` if superseded by a newer generation.
+fn stop_hub_for_restart_if_generation(
+    hub_state: &Arc<Mutex<HubState>>,
+    expected_gen: Option<u64>,
+) -> Option<u64> {
+    let (child, next_gen) = {
+        let mut guard = hub_state.lock().unwrap();
+        if let Some(expected) = expected_gen {
+            if guard.hub_generation != expected {
+                return None;
+            }
+        }
+        guard.hub_generation = guard.hub_generation.wrapping_add(1);
+        guard.loaded = false;
+        guard.shell_owns_hub = false;
+        // Preserve `guard.job` during in-session restarts so replacement hub processes stay bound.
+        (guard.child.take(), guard.hub_generation)
+    };
+    if let Some(child) = child {
+        stop_child_process(child);
+    }
+    Some(next_gen)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn stop_hub_for_restart(hub_state: &Arc<Mutex<HubState>>) -> u64 {
+    stop_hub_for_restart_if_generation(hub_state, None).expect("unconditional restart stop")
+}
+
+/// Hold a single synchronized `HubState` critical section across checking `guard.child`,
+/// re-checking port availability, spawning the hub process, incrementing `hub_generation`, and
+/// recording the new child handle so concurrent bootstrap triggers never spawn duplicate processes.
+fn ensure_hub_child_started<F, O>(
+    hub_state: &Arc<Mutex<HubState>>,
+    terminating: &AtomicBool,
+    expected_gen: Option<u64>,
+    spawn_fn: F,
+    on_stdout: O,
+) -> Result<HubSpawnTransition, HubSpawnError>
+where
+    F: FnOnce(u16, &str, &Option<JobObjectGuard>) -> Result<Child, HubSpawnError>,
+    O: FnOnce(std::process::ChildStdout),
+{
+    let mut guard = hub_state.lock().unwrap();
+    if terminating.load(Ordering::SeqCst) {
+        return Ok(HubSpawnTransition::Aborted);
+    }
+    if let Some(expected) = expected_gen {
+        if guard.hub_generation != expected {
+            return Ok(HubSpawnTransition::Aborted);
+        }
+    }
+
+    if let Some(ref mut ch) = guard.child {
+        if matches!(ch.try_wait(), Ok(None)) {
+            return Ok(HubSpawnTransition::ReusedRunning {
+                generation: guard.hub_generation,
+                port: guard.port,
+                session_token: guard.session_token.clone(),
+            });
+        }
+        guard.child = None;
+        guard.shell_owns_hub = false;
+    }
+
+    let port = select_available_hub_port(guard.port);
+    guard.port = port;
+
+    let mut child = spawn_fn(port, &guard.session_token, &guard.job)?;
+    if let Some(stdout) = child.stdout.take() {
+        on_stdout(stdout);
+    }
+    guard.hub_generation = guard.hub_generation.wrapping_add(1);
+    let generation = guard.hub_generation;
+    guard.child = Some(child);
+    guard.shell_owns_hub = true;
+
+    Ok(HubSpawnTransition::Spawned {
+        generation,
+        port,
+        session_token: guard.session_token.clone(),
+    })
+}
+
+fn run_hub_bootstrap(
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
+    bootstrap_lock: Arc<Mutex<()>>,
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
+    force_restart_gen: Option<u64>,
 ) {
-    thread::spawn(move || {
+    let (tracked_gen, port, session_token) = {
+        let _bootstrap_guard = bootstrap_lock.lock().unwrap();
+
         if terminating.load(Ordering::SeqCst) {
             return;
         }
 
+        let expected_gen = if let Some(req_gen) = force_restart_gen {
+            let Some(after_stop_gen) =
+                stop_hub_for_restart_if_generation(&hub_state, Some(req_gen))
+            else {
+                return;
+            };
+            if terminating.load(Ordering::SeqCst)
+                || hub_state.lock().unwrap().hub_generation != after_stop_gen
+            {
+                return;
+            }
+            Some(after_stop_gen)
+        } else {
+            None
+        };
+
         let (mut port, session_token, has_external_token, shell_owns_hub) = {
             let guard = hub_state.lock().unwrap();
+            if let Some(expected) = expected_gen {
+                if guard.hub_generation != expected {
+                    return;
+                }
+            }
             (
                 guard.port,
                 guard.session_token.clone(),
@@ -1162,6 +1325,11 @@ fn kick_hub_bootstrap(
                 } else {
                     {
                         let mut guard = hub_state.lock().unwrap();
+                        if let Some(expected) = expected_gen {
+                            if guard.hub_generation != expected {
+                                return;
+                            }
+                        }
                         guard.loaded = true;
                         guard.restart_attempts = 0;
                     }
@@ -1188,31 +1356,59 @@ fn kick_hub_bootstrap(
             HubProbeResult::NotHi0 => {}
         }
 
-        if !is_local_port_available(port) {
-            if let Some(free) = pick_free_local_port() {
-                log_shell(&format!(
-                    "port {port} occupied; switching to free local port {free}"
-                ));
-                port = free;
-                let mut guard = hub_state.lock().unwrap();
-                guard.port = port;
-            }
-        }
-
-        let mut needs_spawn = true;
-        let mut tracked_gen: Option<u64> = None;
-        {
+        let next_port = select_available_hub_port(port);
+        if next_port != port {
+            port = next_port;
             let mut guard = hub_state.lock().unwrap();
-            if let Some(ref mut ch) = guard.child {
-                if let Ok(None) = ch.try_wait() {
-                    needs_spawn = false;
-                    tracked_gen = Some(guard.hub_generation);
+            if let Some(expected) = expected_gen {
+                if guard.hub_generation != expected {
+                    return;
                 }
             }
+            guard.port = port;
         }
 
-        if needs_spawn {
-            let Some(rt) = resolve_runtime_paths() else {
+        let wake_proxy = proxy.clone();
+        let transition = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            expected_gen,
+            |spawn_port, token, job| {
+                let Some(rt) = resolve_runtime_paths() else {
+                    return Err(HubSpawnError::RuntimeMissing);
+                };
+                spawn_hub_process(&rt, spawn_port, token, job).map_err(HubSpawnError::Io)
+            },
+            move |stdout| {
+                attach_hub_stdout_bridge(stdout, move |cmd| {
+                    let _ = wake_proxy.send_event(UserEvent::WakeWindow(cmd));
+                });
+            },
+        );
+
+        match transition {
+            Ok(HubSpawnTransition::Spawned {
+                generation,
+                port,
+                session_token,
+            }) => {
+                spawn_hub_crash_monitor(
+                    generation,
+                    proxy.clone(),
+                    Arc::clone(&hub_state),
+                    Arc::clone(&bootstrap_lock),
+                    Arc::clone(&locale_ref),
+                    Arc::clone(&terminating),
+                );
+                (Some(generation), port, session_token)
+            }
+            Ok(HubSpawnTransition::ReusedRunning {
+                generation,
+                port,
+                session_token,
+            }) => (Some(generation), port, session_token),
+            Ok(HubSpawnTransition::Aborted) => return,
+            Err(HubSpawnError::RuntimeMissing) => {
                 log_shell("runtime or node.exe missing");
                 let loc = *locale_ref.lock().unwrap();
                 let (title, detail) = if loc.starts_with("en") {
@@ -1228,120 +1424,140 @@ fn kick_hub_bootstrap(
                 };
                 let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
                 return;
-            };
-
-            let spawned_gen = {
-                let mut guard = hub_state.lock().unwrap();
-                match spawn_hub_process(&rt, port, &guard.session_token, &guard.job) {
-                    Ok(mut child) => {
-                        if let Some(stdout) = child.stdout.take() {
-                            let wake_proxy = proxy.clone();
-                            attach_hub_stdout_bridge(stdout, move |cmd| {
-                                let _ = wake_proxy.send_event(UserEvent::WakeWindow(cmd));
-                            });
-                        }
-                        guard.hub_generation = guard.hub_generation.wrapping_add(1);
-                        let gen = guard.hub_generation;
-                        guard.child = Some(child);
-                        guard.shell_owns_hub = true;
-                        gen
-                    }
-                    Err(err) => {
-                        log_shell(&format!("failed to start hi0-hub: {err}"));
-                        let loc = *locale_ref.lock().unwrap();
-                        let title = if loc.starts_with("en") {
-                            "Failed to Launch Hi0".to_string()
-                        } else {
-                            "无法启动 Hi0 服务".to_string()
-                        };
-                        let _ = proxy.send_event(UserEvent::ShowStartupError {
-                            title,
-                            detail: err.to_string(),
-                        });
-                        return;
-                    }
-                }
-            };
-            tracked_gen = Some(spawned_gen);
-            spawn_hub_crash_monitor(
-                spawned_gen,
-                proxy.clone(),
-                Arc::clone(&hub_state),
-                Arc::clone(&locale_ref),
-                Arc::clone(&terminating),
-            );
-        }
-
-        for _ in 0..90 {
-            if terminating.load(Ordering::SeqCst) {
-                return;
             }
-            if let Some(gen) = tracked_gen {
-                let still_running = {
-                    let g = hub_state.lock().unwrap();
-                    g.hub_generation == gen && g.child.is_some()
+            Err(HubSpawnError::Io(err)) => {
+                log_shell(&format!("failed to start hi0-hub: {err}"));
+                let loc = *locale_ref.lock().unwrap();
+                let title = if loc.starts_with("en") {
+                    "Failed to Launch Hi0".to_string()
+                } else {
+                    "无法启动 Hi0 服务".to_string()
                 };
-                if !still_running {
-                    // Crash monitor, manual retry, or shutdown took over this Hub lifecycle
-                    return;
-                }
-            }
-            if let Some(probe) = probe_hub_status(port) {
-                {
-                    let mut guard = hub_state.lock().unwrap();
-                    guard.loaded = true;
-                    guard.restart_attempts = 0;
-                }
-                let url = build_hub_auth_url("127.0.0.1", port, &session_token);
-                log_shell(&format!(
-                    "hub ready port={port} needs_onboarding={}",
-                    probe.needs_onboarding
-                ));
-                let _ = proxy.send_event(UserEvent::HubReady {
-                    url,
-                    needs_onboarding: probe.needs_onboarding,
+                let _ = proxy.send_event(UserEvent::ShowStartupError {
+                    title,
+                    detail: err.to_string(),
                 });
                 return;
             }
-            thread::sleep(Duration::from_millis(150));
         }
+    };
 
-        log_shell("hub readiness timed out");
-        let loc = *locale_ref.lock().unwrap();
-        let (title, detail) = if loc.starts_with("en") {
-            (
-                "Hi0 Startup Timed Out".to_string(),
-                format!("Could not connect to local service at 127.0.0.1:{port}. Check %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log and click Retry."),
-            )
-        } else {
-            (
-                "Hi0 服务启动超时".to_string(),
-                format!("无法连接到本地服务 127.0.0.1:{port}。请检查 %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log 后点击重试。"),
-            )
-        };
-        let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
+    for _ in 0..90 {
+        if terminating.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(gen) = tracked_gen {
+            let still_running = {
+                let g = hub_state.lock().unwrap();
+                g.hub_generation == gen && g.child.is_some()
+            };
+            if !still_running {
+                // Crash monitor, manual retry, or shutdown took over this Hub lifecycle
+                return;
+            }
+        }
+        if let Some(probe) = probe_hub_status(port) {
+            {
+                let mut guard = hub_state.lock().unwrap();
+                if let Some(gen) = tracked_gen {
+                    if guard.hub_generation != gen {
+                        return;
+                    }
+                }
+                guard.loaded = true;
+                guard.restart_attempts = 0;
+            }
+            let url = build_hub_auth_url("127.0.0.1", port, &session_token);
+            log_shell(&format!(
+                "hub ready port={port} needs_onboarding={}",
+                probe.needs_onboarding
+            ));
+            let _ = proxy.send_event(UserEvent::HubReady {
+                url,
+                needs_onboarding: probe.needs_onboarding,
+            });
+            return;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    if terminating.load(Ordering::SeqCst) {
+        return;
+    }
+
+    if stop_hub_for_restart_if_generation(&hub_state, tracked_gen).is_none() {
+        // Superseded by a newer Retry, Reload, crash recovery, or shutdown
+        return;
+    }
+
+    log_shell("hub readiness timed out; terminated unresponsive hub child");
+    let loc = *locale_ref.lock().unwrap();
+    let (title, detail) = if loc.starts_with("en") {
+        (
+            "Hi0 Startup Timed Out".to_string(),
+            format!("Could not connect to local service at 127.0.0.1:{port}. Check %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log and click Retry."),
+        )
+    } else {
+        (
+            "Hi0 服务启动超时".to_string(),
+            format!("无法连接到本地服务 127.0.0.1:{port}。请检查 %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log 后点击重试。"),
+        )
+    };
+    let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
+}
+
+fn kick_hub_bootstrap(
+    proxy: EventLoopProxy<UserEvent>,
+    hub_state: Arc<Mutex<HubState>>,
+    bootstrap_lock: Arc<Mutex<()>>,
+    locale_ref: Arc<Mutex<&'static str>>,
+    terminating: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        run_hub_bootstrap(
+            proxy,
+            hub_state,
+            bootstrap_lock,
+            locale_ref,
+            terminating,
+            None,
+        );
+    });
+}
+
+fn kick_hub_restart(
+    request_gen: u64,
+    proxy: EventLoopProxy<UserEvent>,
+    hub_state: Arc<Mutex<HubState>>,
+    bootstrap_lock: Arc<Mutex<()>>,
+    locale_ref: Arc<Mutex<&'static str>>,
+    terminating: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        run_hub_bootstrap(
+            proxy,
+            hub_state,
+            bootstrap_lock,
+            locale_ref,
+            terminating,
+            Some(request_gen),
+        );
     });
 }
 
 fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
-    let mut guard = hub_state.lock().unwrap();
-    guard.hub_generation = guard.hub_generation.wrapping_add(1);
-    guard.loaded = false;
-    if let Some(mut child) = guard.child.take() {
-        // Close stdin first to trigger graceful shutdown via HI0_PARENT_STDIN_WATCH=1
-        drop(child.stdin.take());
-        for _ in 0..20 {
-            if let Ok(Some(_)) = child.try_wait() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+    let child = {
+        let mut guard = hub_state.lock().unwrap();
+        guard.hub_generation = guard.hub_generation.wrapping_add(1);
+        guard.loaded = false;
+        guard.shell_owns_hub = false;
+        guard.child.take()
+    };
+    if let Some(child) = child {
+        stop_child_process(child);
     }
-    guard.shell_owns_hub = false;
     // Dropping JobObjectGuard guarantees no descendant node processes survive
-    guard.job = None;
+    hub_state.lock().unwrap().job = None;
 }
 
 fn is_valid_vault_account(account: &str) -> bool {
@@ -1489,6 +1705,7 @@ fn main() {
         restart_attempts: 0,
         hub_generation: 0,
     }));
+    let bootstrap_lock = Arc::new(Mutex::new(()));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1704,6 +1921,7 @@ fn main() {
     kick_hub_bootstrap(
         proxy.clone(),
         Arc::clone(&hub_state),
+        Arc::clone(&bootstrap_lock),
         Arc::clone(&locale_ref),
         Arc::clone(&terminating),
     );
@@ -1954,6 +2172,7 @@ fn main() {
                     kick_hub_bootstrap(
                         proxy.clone(),
                         Arc::clone(&hub_state),
+                        Arc::clone(&bootstrap_lock),
                         Arc::clone(&locale_ref),
                         Arc::clone(&terminating),
                     );
@@ -2080,22 +2299,26 @@ fn main() {
                     IpcMessage::Retry => {
                         hide_unload.cancel();
                         webview_crash_tracker.reset();
-                        {
+                        let request_gen = {
                             let mut g = hub_state.lock().unwrap();
                             g.loaded = false;
                             g.restart_attempts = 0;
                             g.hub_generation = g.hub_generation.wrapping_add(1);
-                        }
+                            g.hub_generation
+                        };
                         webview_loaded_hub = false;
                         hub_url = None;
                         let loc = *locale_ref.lock().unwrap();
+                        item_runtime.set_text(ShellStrings::for_locale(loc).runtime_starting);
                         let _ = webview.load_html(&boot_html(
                             loc,
                             theme_preference.resolve_is_dark(system_dark),
                         ));
-                        kick_hub_bootstrap(
+                        kick_hub_restart(
+                            request_gen,
                             proxy.clone(),
                             Arc::clone(&hub_state),
+                            Arc::clone(&bootstrap_lock),
                             Arc::clone(&locale_ref),
                             Arc::clone(&terminating),
                         );
@@ -2230,18 +2453,25 @@ fn main() {
                             webview_loaded_hub = true;
                             let _ = webview.load_url(&target);
                         } else {
-                            {
+                            let request_gen = {
                                 let mut g = hub_state.lock().unwrap();
+                                g.loaded = false;
                                 g.restart_attempts = 0;
                                 g.hub_generation = g.hub_generation.wrapping_add(1);
-                            }
+                                g.hub_generation
+                            };
+                            webview_loaded_hub = false;
+                            hub_url = None;
+                            item_runtime.set_text(s.runtime_starting);
                             let _ = webview.load_html(&boot_html(
                                 loc,
                                 theme_preference.resolve_is_dark(system_dark),
                             ));
-                            kick_hub_bootstrap(
+                            kick_hub_restart(
+                                request_gen,
                                 proxy.clone(),
                                 Arc::clone(&hub_state),
+                                Arc::clone(&bootstrap_lock),
                                 Arc::clone(&locale_ref),
                                 Arc::clone(&terminating),
                             );
@@ -2286,30 +2516,39 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Barrier, Mutex,
+    };
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use tao::dpi::{PhysicalPosition, PhysicalSize};
 
     use super::{
         boot_html, classify_main_frame_navigation, classify_new_window_request,
-        compute_initial_window_bounds, is_trusted_ipc_sender_uri,
+        compute_initial_window_bounds, ensure_hub_child_started, is_trusted_ipc_sender_uri,
         is_trusted_media_permission_uri, plan_hub_crash_recovery, should_apply_shell_wake,
         should_label_hide, should_reclaim_existing_hub, should_show_window_on_launch,
-        startup_error_html, HideUnloadScheduler, HubCrashAction, InitialWindowBounds,
-        MainFrameNavPolicy, NewWindowPolicy, WebViewCrashTracker, HIDE_UNLOAD_GRACE,
-        NATIVE_BRIDGE_INIT_SCRIPT,
+        shutdown_hub, startup_error_html, stop_hub_for_restart,
+        stop_hub_for_restart_if_generation, HideUnloadScheduler, HubCrashAction,
+        HubSpawnTransition, HubState, InitialWindowBounds, MainFrameNavPolicy, NewWindowPolicy,
+        WebViewCrashTracker, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::win32::MonitorWorkArea;
     use crate::runtime::{
-        build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
-        generate_hub_session_token, load_persisted_theme_preference_from,
-        load_theme_preference_from, parse_hub_status_probe, parse_shell_wake_command,
-        prepare_staged_updater_runner_from, resolve_hub_session_token, resolve_space_config_path,
-        resolve_updates_root_dir, save_theme_preference_to, system32_exe, system_powershell_exe,
-        validate_pending_update_handoff, HubProbeResult, HubStatusProbe, ShellWakeCommand,
-        ThemePreference, HI0_SHELL_CMD_PREFIX,
+        build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
+        classify_hub_status_probe, generate_hub_session_token,
+        load_persisted_theme_preference_from, load_theme_preference_from, parse_hub_status_probe,
+        parse_shell_wake_command, prepare_staged_updater_runner_from, resolve_hub_session_token,
+        resolve_space_config_path, resolve_updates_root_dir, save_theme_preference_to,
+        system32_exe, system_powershell_exe, validate_pending_update_handoff, HubProbeResult,
+        HubStatusProbe, ResolvedRuntime, ShellWakeCommand, ThemePreference, HI0_SHELL_CMD_PREFIX,
     };
+    use crate::win32::JobObjectGuard;
 
     #[test]
     fn default_launch_shows_window_and_supports_explicit_background_flags() {
@@ -3158,5 +3397,231 @@ mod tests {
                 raw_flags: 0,
             })
         );
+    }
+
+    fn spawn_dummy_long_lived_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new(system32_exe("ping.exe"))
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn dummy ping child")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", "cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn dummy sh child")
+        }
+    }
+
+    fn make_test_hub_state(port: u16) -> Arc<Mutex<HubState>> {
+        Arc::new(Mutex::new(HubState {
+            port,
+            child: None,
+            loaded: false,
+            job: JobObjectGuard::new(),
+            session_token: "test-token-123".to_string(),
+            has_external_token: false,
+            shell_owns_hub: false,
+            restart_attempts: 0,
+            hub_generation: 0,
+        }))
+    }
+
+    #[test]
+    fn build_hub_process_command_sets_strict_hub_port_flag() {
+        let rt = ResolvedRuntime {
+            root: PathBuf::from("/tmp/hi0-root"),
+            cli_path: PathBuf::from("/tmp/hi0-root/packages/wland-hub/dist/cli.js"),
+            node_path: PathBuf::from("/tmp/hi0-root/node"),
+            static_dir: Some(PathBuf::from("/tmp/hi0-root/apps/space-console/dist")),
+            mcp_stdio_path: None,
+        };
+        let cmd = build_hub_process_command(&rt, 18123, "secret-token");
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("HI0_HUB_PORT".to_string(), Some("18123".to_string()))));
+        assert!(envs.contains(&("HI0_HUB_PORT_STRICT".to_string(), Some("1".to_string()))));
+        assert!(envs.contains(&(
+            "HI0_HUB_SESSION_TOKEN".to_string(),
+            Some("secret-token".to_string())
+        )));
+        assert!(envs.contains(&("HI0_PARENT_STDIN_WATCH".to_string(), Some("1".to_string()))));
+    }
+
+    #[test]
+    fn stop_hub_for_restart_terminates_child_and_preserves_job_object() {
+        let hub_state = make_test_hub_state(18124);
+        let terminating = AtomicBool::new(false);
+
+        let transition = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            None,
+            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_stdout| {},
+        )
+        .expect("initial spawn should succeed");
+        let gen1 = match transition {
+            HubSpawnTransition::Spawned { generation, .. } => generation,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        assert_eq!(gen1, 1);
+
+        {
+            let mut g = hub_state.lock().unwrap();
+            g.loaded = true;
+            assert!(g.child.is_some());
+            assert!(g.shell_owns_hub);
+            assert!(g.job.is_some());
+        }
+
+        // Stale generation check must be a no-op so an older timeout never kills a newer child
+        assert_eq!(
+            stop_hub_for_restart_if_generation(&hub_state, Some(gen1.wrapping_add(99))),
+            None
+        );
+        assert!(hub_state.lock().unwrap().child.is_some());
+
+        let gen2 = stop_hub_for_restart(&hub_state);
+        assert_eq!(gen2, gen1.wrapping_add(1));
+        {
+            let g = hub_state.lock().unwrap();
+            assert!(g.child.is_none());
+            assert!(!g.shell_owns_hub);
+            assert!(!g.loaded);
+            // JobObjectGuard must stay intact across in-session restarts
+            assert!(g.job.is_some());
+        }
+
+        // Full shutdown still drops JobObjectGuard
+        shutdown_hub(&hub_state);
+        assert!(hub_state.lock().unwrap().job.is_none());
+    }
+
+    #[test]
+    fn concurrent_bootstrap_spawns_only_one_hub_child() {
+        let hub_state = make_test_hub_state(0);
+        // Bind an ephemeral port and immediately drop it to get a free port
+        let free_port = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        hub_state.lock().unwrap().port = free_port;
+
+        let terminating = Arc::new(AtomicBool::new(false));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let state = Arc::clone(&hub_state);
+            let term = Arc::clone(&terminating);
+            let count = Arc::clone(&spawn_count);
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                ensure_hub_child_started(
+                    &state,
+                    &term,
+                    None,
+                    |_port, _token, _job| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        // Hold briefly inside the synchronized spawn to widen any potential race
+                        thread::sleep(Duration::from_millis(50));
+                        Ok(spawn_dummy_long_lived_child())
+                    },
+                    |_stdout| {},
+                )
+                .expect("ensure_hub_child_started should succeed")
+            }));
+        }
+
+        let results: Vec<HubSpawnTransition> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        let spawned = results
+            .iter()
+            .filter(|r| matches!(r, HubSpawnTransition::Spawned { .. }))
+            .count();
+        let reused = results
+            .iter()
+            .filter(|r| matches!(r, HubSpawnTransition::ReusedRunning { .. }))
+            .count();
+        assert_eq!(spawned, 1);
+        assert_eq!(reused, 1);
+
+        shutdown_hub(&hub_state);
+    }
+
+    #[test]
+    fn forced_restart_picks_fresh_free_port_when_previous_port_is_occupied() {
+        // Hold a local port to simulate another process occupying the previous port
+        let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_port = blocker.local_addr().unwrap().port();
+
+        let hub_state = make_test_hub_state(occupied_port);
+        let terminating = AtomicBool::new(false);
+
+        // Start an initial child, then force a restart while `occupied_port` is held
+        let first = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            None,
+            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_stdout| {},
+        )
+        .expect("initial spawn should succeed");
+        let first_gen = match first {
+            HubSpawnTransition::Spawned { generation, .. } => generation,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+
+        // Simulate the old port becoming occupied again right before retry
+        hub_state.lock().unwrap().port = occupied_port;
+        let after_stop_gen = stop_hub_for_restart(&hub_state);
+        assert!(after_stop_gen > first_gen);
+
+        let second = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            Some(after_stop_gen),
+            |port, _token, _job| {
+                assert_ne!(port, occupied_port);
+                Ok(spawn_dummy_long_lived_child())
+            },
+            |_stdout| {},
+        )
+        .expect("restart spawn should succeed");
+
+        match second {
+            HubSpawnTransition::Spawned {
+                generation, port, ..
+            } => {
+                assert_eq!(generation, after_stop_gen.wrapping_add(1));
+                assert_ne!(port, occupied_port);
+                assert_eq!(hub_state.lock().unwrap().port, port);
+            }
+            other => panic!("expected Spawned on fresh port, got {other:?}"),
+        }
+
+        drop(blocker);
+        shutdown_hub(&hub_state);
     }
 }

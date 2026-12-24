@@ -867,20 +867,16 @@ where
     });
 }
 
-pub fn spawn_hub_process(
+pub fn build_hub_process_command(
     runtime: &ResolvedRuntime,
     hub_port: u16,
     session_token: &str,
-    job: &Option<JobObjectGuard>,
-) -> std::io::Result<Child> {
-    let logs = log_dir();
-    let _ = fs::create_dir_all(&logs);
-    let hub_log_path = logs.join("hi0-hub.log");
-
+) -> Command {
     let mut cmd = Command::new(&runtime.node_path);
     cmd.current_dir(&runtime.root)
         .arg(&runtime.cli_path)
         .env("HI0_HUB_PORT", hub_port.to_string())
+        .env("HI0_HUB_PORT_STRICT", "1")
         .env("HI0_HUB_SESSION_TOKEN", session_token)
         .env("HI0_PARENT_STDIN_WATCH", "1")
         .env("HI0_APP_VERSION", env!("CARGO_PKG_VERSION"))
@@ -907,6 +903,21 @@ pub fn spawn_hub_process(
     if let Some(ref mcp_stdio) = runtime.mcp_stdio_path {
         cmd.env("HI0_MCP_STDIO_PATH", mcp_stdio);
     }
+
+    cmd
+}
+
+pub fn spawn_hub_process(
+    runtime: &ResolvedRuntime,
+    hub_port: u16,
+    session_token: &str,
+    job: &Option<JobObjectGuard>,
+) -> std::io::Result<Child> {
+    let logs = log_dir();
+    let _ = fs::create_dir_all(&logs);
+    let hub_log_path = logs.join("hi0-hub.log");
+
+    let mut cmd = build_hub_process_command(runtime, hub_port, session_token);
 
     if let Ok(stderr_file) = OpenOptions::new()
         .create(true)
