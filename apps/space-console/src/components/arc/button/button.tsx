@@ -1,6 +1,6 @@
 "use client";
 
-import { forwardRef, isValidElement, useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { isValidElement, useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import type { ButtonHTMLAttributes, ReactNode, Ref, RefObject } from "react";
 import { AnimatePresence, animate, m, useIsPresent, useMotionValue, useReducedMotion } from "motion/react";
 import type { TargetAndTransition, Variants } from "motion/react";
@@ -16,6 +16,7 @@ export interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement
   iconOnly?: boolean;
   active?: boolean;
   loading?: boolean;
+  ref?: Ref<HTMLButtonElement>;
 }
 
 /** Icon buttons press a little deeper, wide buttons a little less, so every size reads as the same push. */
@@ -79,10 +80,19 @@ function LabelPhase({ children, icon, reduced, ref }: { children: ReactNode; ico
   return <m.span ref={ref} className={styles.labelPhase} aria-hidden={present ? undefined : true} initial={reduced ? fadeIn : icon ? iconIn : textIn} animate={rest} exit={reduced ? fadeOut : icon ? iconOut : textOut} transition={reduced ? { duration: motionTokens.duration.instant } : icon ? iconEnter : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}>{children}</m.span>;
 }
 
-export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { className, variant = "primary", size = "md", iconOnly = false, active, loading = false, disabled, children, onClick, ...props },
+export function Button({
+  className,
+  variant = "primary",
+  size = "md",
+  iconOnly = false,
+  active,
+  loading = false,
+  disabled,
+  children,
+  onClick,
   ref,
-) {
+  ...props
+}: ButtonProps) {
   const reduceMotion = useReducedMotion() ?? false;
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const contentRef = useRef<HTMLSpanElement>(null);
@@ -128,6 +138,4 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       </m.span>
     </m.button>
   );
-});
-
-Button.displayName = "Button";
+}
