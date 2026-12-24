@@ -41,7 +41,7 @@ import './desktop-sidebar.css';
 
 export type DesktopSidebarTab = 'outputs' | 'sessions' | 'apps';
 export type DesktopSidebarView = 'home' | DesktopSidebarTab;
-export type DesktopWidgetPresetKind = 'clock-card' | 'system-stats' | 'quick-apps';
+type DesktopWidgetPresetKind = 'clock-card' | 'system-stats' | 'quick-apps';
 
 export interface DesktopEdgeSidebarProps {
   visible: boolean;
@@ -156,7 +156,7 @@ function resolveCanonicalSidebarAppId(app: GuestAppInfo, rawId: string): string 
   return cleanId;
 }
 
-export function isActiveManagedSessionStatus(status: ManagedSessionStatus): boolean {
+function isActiveManagedSessionStatus(status: ManagedSessionStatus): boolean {
   return status === 'running' || status === 'waiting_question' || status === 'waiting_human';
 }
 
@@ -252,7 +252,7 @@ export type SidebarOutputKind = 'app' | 'doc' | 'data' | 'code' | 'image' | 'fil
 
 const SIDEBAR_CODE_EXT_RE = /^\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|sh|zsh|bash|css|scss|sql|yaml|yml|toml|c|cpp|h|java|swift)$/i;
 
-export function resolveSidebarOutputKind(item: LiveWorkspaceOutput): SidebarOutputKind {
+function resolveSidebarOutputKind(item: LiveWorkspaceOutput): SidebarOutputKind {
   if (isImageOutputItem(item)) return 'image';
   const boardKind = deliverableBoardKind(item.name);
   if (boardKind === 'web') return 'app';
@@ -304,7 +304,7 @@ export function collapseSidebarOutputs(
   return result;
 }
 
-export function cleanMessagePreview(raw?: string | null): string {
+function cleanMessagePreview(raw?: string | null): string {
   if (!raw) return '';
   return raw
     .replace(/```[\s\S]*?```/g, ' ')
@@ -313,7 +313,7 @@ export function cleanMessagePreview(raw?: string | null): string {
     .trim();
 }
 
-export function formatSidebarRelativeTime(
+function formatSidebarRelativeTime(
   tsMs: number | undefined,
   locale: LocaleId,
   tFn: (key: MessageKey, params?: Record<string, string | number>) => string,
@@ -463,9 +463,6 @@ export function DesktopEdgeSidebar({
   sessions,
   activeSessionId,
   widgetCount,
-  desktopWidgets = [],
-  onTogglePresetWidget,
-  onRequestCustomWidget,
   hasUpdateAvailable = false,
   defaultTab,
   tab: controlledTab,

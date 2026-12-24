@@ -27,8 +27,8 @@ import {
   type HostConnectorVault,
 } from './connector-vault.js';
 
-export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
-export const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
+const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
+const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
 const MANIFEST_FLOW_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_FLOWS = 64;
 const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;

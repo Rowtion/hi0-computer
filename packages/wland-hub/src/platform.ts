@@ -46,23 +46,6 @@ export function getDefaultBaseDataDir(options?: {
   return join(xdgData, 'hi0');
 }
 
-export function getHostAppConfigDir(options?: {
-  platform?: NodeJS.Platform;
-  homeDir?: string;
-  appData?: string;
-  xdgConfigHome?: string;
-}): string {
-  const platform = options?.platform ?? process.platform;
-  const home = options?.homeDir ?? homedir();
-  if (platform === 'darwin') {
-    return join(home, 'Library', 'Application Support');
-  }
-  if (platform === 'win32') {
-    return options?.appData ?? process.env.APPDATA ?? join(home, 'AppData', 'Roaming');
-  }
-  return options?.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? join(home, '.config');
-}
-
 export function buildHostToolEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -126,7 +109,7 @@ export function isWindowsDriveRoot(inputPath: string): boolean {
  * directly by host OS from Space ("reveal" in file manager instead), regardless of
  * whether the target is a regular file or a macOS bundle directory (e.g. `.app`).
  */
-export const UNSAFE_DIRECT_OPEN_EXT_RE =
+const UNSAFE_DIRECT_OPEN_EXT_RE =
   /\.(sh|bash|zsh|command|tool|terminal|inetloc|webloc|fileloc|app|dmg|pkg|mpkg|xip|deb|appimage|run|bin|exe|msi|msix|bat|cmd|com|cpl|ps1|psm1|psd1|vbs|vbe|js|jse|wsf|wsh|hta|lnk|url|pif|scr|reg|scpt|scptd|applescript|workflow|action|osax|prefpane|qlgenerator|saver|wdgt|plugin|bundle|kext|jar|desktop|appref-ms|gadget|inf|msc|msp|mst|ocx|dll|dylib|so)$/i;
 
 export function isUnsafeDirectOpenFile(filePath: string): boolean {
@@ -359,11 +342,6 @@ export function getAppSupportDir(home: string): string {
   if (process.platform === 'win32') {
     return (isDefaultHome && process.env.APPDATA) || join(home, 'AppData', 'Roaming');
   }
-  return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
-}
-
-export function getXdgConfigDir(home: string): string {
-  const isDefaultHome = home === homedir();
   return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
 }
 

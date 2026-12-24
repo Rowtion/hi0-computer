@@ -11,7 +11,7 @@ import {
 } from './orb-style';
 import type { Hi0UiDocument } from './intelligent-ui-compiler';
 
-export type DesktopWidgetKind =
+type DesktopWidgetKind =
   | 'system-stats'
   | 'quick-apps'
   | 'feed-card'
@@ -27,9 +27,9 @@ export type DesktopWidgetSlot =
   | 'middle-right'
   | 'bottom-right';
 
-export type DesktopWidgetTone = 'auto' | 'dark' | 'light';
+type DesktopWidgetTone = 'auto' | 'dark' | 'light';
 
-export interface DesktopWidgetFeedEntry {
+interface DesktopWidgetFeedEntry {
   label: string;
   meta?: string;
   url?: string;
@@ -55,7 +55,7 @@ export interface DesktopWidgetItem {
   updatedAt: number;
 }
 
-export interface DesktopCustomizationSnapshot {
+interface DesktopCustomizationSnapshot {
   loaded: boolean;
   updatedAt: number;
   orbStyle: AgentOrbStyle;
@@ -107,7 +107,7 @@ function applyServerState(raw: unknown): void {
   });
 }
 
-export async function refreshDesktopCustomization(): Promise<void> {
+async function refreshDesktopCustomization(): Promise<void> {
   try {
     const res = await hubFetch('/api/managed/desktop', { cache: 'no-store' });
     if (!res.ok) return;

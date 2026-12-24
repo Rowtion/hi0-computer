@@ -31,7 +31,7 @@ interface PortalPosition {
   listMaxHeight: number;
 }
 
-export function ModelCapabilityBadges({ info }: { info: ManagedModelInfo }) {
+function ModelCapabilityBadges({ info }: { info: ManagedModelInfo }) {
   const { t } = useI18n();
   const ctxTag = formatContextWindowTag(info.contextWindow);
 

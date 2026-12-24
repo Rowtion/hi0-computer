@@ -6,9 +6,9 @@ const pkg = require('../package.json') as { version?: string };
 
 export const CURRENT_HI0_VERSION =
   (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.4.0').trim();
-export const DEFAULT_UPDATE_MANIFEST_URL =
+const DEFAULT_UPDATE_MANIFEST_URL =
   'https://dl.hi0.app/releases/latest.json';
-export const DEFAULT_RELEASES_API_URL =
+const DEFAULT_RELEASES_API_URL =
   'https://api.github.com/repos/Rowtion/hi0-computer/releases?per_page=8';
 export const DEFAULT_RELEASES_PAGE_URL =
   'https://github.com/Rowtion/hi0-computer/releases/latest';
@@ -45,14 +45,14 @@ export function parseAllowedExternalHostUrl(rawUrl: string): URL | null {
   return null;
 }
 
-export interface ParsedSemver {
+interface ParsedSemver {
   major: number;
   minor: number;
   patch: number;
   prerelease: Array<string | number>;
 }
 
-export function parseSemver(raw: string): ParsedSemver | null {
+function parseSemver(raw: string): ParsedSemver | null {
   const cleaned = raw.trim().replace(/^v/i, '');
   const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
   if (!match) return null;
@@ -116,13 +116,13 @@ export interface UpdateCheckResult {
   error?: string;
 }
 
-export interface Hi0ReleasePlatformArtifact {
+interface Hi0ReleasePlatformArtifact {
   url?: string;
   sha256?: string;
   sizeBytes?: number;
 }
 
-export interface Hi0ReleaseManifest {
+interface Hi0ReleaseManifest {
   version?: string;
   releaseName?: string;
   prerelease?: boolean;

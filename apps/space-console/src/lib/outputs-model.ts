@@ -2,7 +2,6 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 import type { MessageKey } from '../i18n';
 import { appendViewerTokenToUrl, hubFetch } from './hub-auth';
 import {
-  BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
   extractFileExtension,
   isImageFile,
@@ -56,14 +55,7 @@ export function deliverableBoardKind(name: string): Exclude<DeliverableKind, 'co
   return kind === 'code' ? 'doc' : kind;
 }
 
-export function canFetchTextSnippet(name: string): boolean {
-  const ext = extractFileExtension(name);
-  if (BINARY_OFFICE_EXTS.has(ext)) return false;
-  const kind = deliverableBoardKind(name);
-  return kind === 'doc' || kind === 'data';
-}
-
-export function deliverableKindMeta(
+function deliverableKindMeta(
   kind: Exclude<DeliverableKind, 'code'>,
   t: (key: MessageKey) => string,
 ): { label: string; color: string; order: number } {
@@ -182,7 +174,7 @@ export function groupAndSortOutputs(
 export const SNIPPET_CACHE_MAX_ENTRIES = 64;
 const SNIPPET_CACHE = new Map<string, string>();
 
-export function buildSnippetCacheKey(rel: string, mtimeMs: number): string {
+function buildSnippetCacheKey(rel: string, mtimeMs: number): string {
   return `${rel}:${Math.round(mtimeMs || 0)}`;
 }
 

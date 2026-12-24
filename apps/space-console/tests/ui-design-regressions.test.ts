@@ -498,7 +498,7 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
   const { allowBlockedEgressDomainViaApi } = await import('../src/agent-island');
 
   let putCalled = false;
-  const failedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (url, init) => {
+  const failedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (_url, init) => {
     if (init?.method === 'PUT') putCalled = true;
     return new Response('server error', { status: 500 });
   }) as typeof fetch);
@@ -1014,12 +1014,6 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   const detailSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'), 'utf8');
   assert.match(detailSrc, /hi0-msess__deliverables/);
   assert.match(detailSrc, /parseManagedToolTrace/);
-
-  const esCss = readFileSync(
-    resolve(consoleRoot, 'src/components/arc/expanding-search/expanding-search.module.css'),
-    'utf8',
-  );
-  assert.match(esCss, /\.body\s*\{[^}]*width:\s*var\(--es-width/s);
 
   // Launcher tile "..." button is gated behind secondary actions beyond Open
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');

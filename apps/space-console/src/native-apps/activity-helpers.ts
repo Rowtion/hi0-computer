@@ -3,7 +3,6 @@ import { t } from '../i18n';
 import {
   classifyWorkspaceFile,
   extractFileExtension,
-  IMAGE_EXTS,
   type GalleryCategory,
 } from '../lib/file-types';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
@@ -101,10 +100,6 @@ export function selectRegisteredActivityAgents(
     return b.lastSeenAt - a.lastSeenAt;
   });
 }
-
-export type ActivityGalleryCategory = 'all' | 'image' | 'doc' | 'data' | 'code';
-
-export const ACTIVITY_IMAGE_EXTS = IMAGE_EXTS;
 
 export function extOfName(name: string): string {
   return extractFileExtension(name);

@@ -40,9 +40,9 @@ export const TakeoverKindSchema = z.enum([
 ]);
 export type TakeoverKind = z.infer<typeof TakeoverKindSchema>;
 
-export type ChannelKind = 'cdp' | 'atspi' | 'compositor';
+type ChannelKind = 'cdp' | 'atspi' | 'compositor';
 
-export interface WindowDescriptor {
+interface WindowDescriptor {
   windowId: string;
   connId: number;
   surfaceId: number;
@@ -261,8 +261,6 @@ export const MCP_TOOL_NAMES = [
   'human_takeover',
 ] as const;
 
-export type PrimitiveMcpToolName = (typeof MCP_TOOL_NAMES)[number];
-
 /** Compact 4-tool Code Mode MCP surface (the ONLY tools exposed to external MCP clients). */
 export const CODE_MODE_TOOL_NAMES = [
   'hi0_search',
@@ -270,8 +268,6 @@ export const CODE_MODE_TOOL_NAMES = [
   'hi0_screenshot',
   'human_takeover',
 ] as const;
-
-export type CodeModeToolName = (typeof CODE_MODE_TOOL_NAMES)[number];
 
 /** Complete set of internal + Code Mode tool names supported inside Hi0 Hub. */
 export const ALL_MCP_TOOL_NAMES = [
@@ -283,7 +279,7 @@ export const ALL_MCP_TOOL_NAMES = [
 
 export type McpToolName = (typeof ALL_MCP_TOOL_NAMES)[number];
 
-export interface ToolError {
+interface ToolError {
   code: ErrorCode;
   message: string;
   hint?: string;
@@ -318,7 +314,7 @@ export interface ToolResponse<T = unknown> {
   delta?: ToolDelta;
 }
 
-export interface ParsedNodeRef {
+interface ParsedNodeRef {
   epoch: number;
   snapId: string;
   nodeId: string;

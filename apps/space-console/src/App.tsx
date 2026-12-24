@@ -763,7 +763,7 @@ export function App() {
   // Built-in Managed Agent store + SSE stream + Spirit Orb & Desktop Widget Customization
   const managedAgent = useManagedAgent(!embedMode);
   const desktopCustom = useDesktopCustomization(!embedMode);
-  const [liveVoiceActive, setLiveVoiceActive] = useState(false);
+  const [, setLiveVoiceActive] = useState(false);
   const [browserCanvasSummary, setBrowserCanvasSummary] = useState<ActiveBrowserCanvasSummary>({
     tabCount: 0,
     minimized: false,

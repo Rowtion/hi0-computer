@@ -85,7 +85,7 @@ function ManagedMarkdownLink({
   );
 }
 
-export function renderRichInlineMarkdown(text: string, depth = 0): ReactNode[] {
+function renderRichInlineMarkdown(text: string, depth = 0): ReactNode[] {
   if (!text) return [];
   if (depth > 3) return [text];
 
@@ -309,7 +309,7 @@ function splitTableRow(line: string): string[] {
     .map((c) => c.trim());
 }
 
-export function renderManagedMarkdownBlocks(source: string): ReactNode[] {
+function renderManagedMarkdownBlocks(source: string): ReactNode[] {
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let i = 0;

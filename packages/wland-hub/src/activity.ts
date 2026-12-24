@@ -14,14 +14,11 @@ import {
   formatCoalescedPhaseTitle,
   inferPhaseKindFromTitle,
   isNoisePhaseArtifact,
-  resolveDeclaredPhaseKind,
   type VisualTracePhase,
   type VisualTracePhaseKind,
   type VisualTracePlan,
 } from './trace-phases.js';
-import type { ShellRunRecord, ShellRunStatus } from './shell-stream.js';
-
-export type { ShellRunRecord, ShellRunStatus };
+import type { ShellRunRecord } from './shell-stream.js';
 
 export interface ActivityLiveHierarchy {
   /** Top-level User / Agent identity perspective */
@@ -49,7 +46,7 @@ export interface ActivityLiveHierarchy {
   stepCount: number;
 }
 
-export interface ActivityHighlight {
+interface ActivityHighlight {
   x: number;
   y: number;
   width: number;
@@ -123,7 +120,7 @@ export interface OutputOwnerInfo {
   color: string;
 }
 
-export interface StudioOutputAppSpec {
+interface StudioOutputAppSpec {
   studioId: string;
   port: number;
   entryPath: string;

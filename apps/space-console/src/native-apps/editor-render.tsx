@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import type { EditorLanguage } from '../lib/file-types';
 
-export type SyntaxTokenKind = 'plain' | 'kw' | 'str' | 'num' | 'cmt' | 'key' | 'tag' | 'op';
+type SyntaxTokenKind = 'plain' | 'kw' | 'str' | 'num' | 'cmt' | 'key' | 'tag' | 'op';
 
 export interface SyntaxToken {
   kind: SyntaxTokenKind;
@@ -214,7 +214,7 @@ function isSafeHref(raw: string): boolean {
   );
 }
 
-export function renderInlineMarkdown(text: string): ReactNode[] {
+function renderInlineMarkdown(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~]+~~)|(\*[^*\n]+\*)|(\[([^\]]+)\]\(([^)]+)\))/g;
   let last = 0;

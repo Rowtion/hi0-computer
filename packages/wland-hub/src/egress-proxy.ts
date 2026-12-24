@@ -56,7 +56,7 @@ export interface EgressViolationEvent {
  * with noisy alerts. Never includes user-navigable sites such as www.google.com or
  * accounts.google.com.
  */
-export const CHROME_HOUSEKEEPING_HOSTS: ReadonlySet<string> = new Set([
+const CHROME_HOUSEKEEPING_HOSTS: ReadonlySet<string> = new Set([
   'clients2.google.com',
   'clients2.googleusercontent.com',
   'update.googleapis.com',
@@ -90,7 +90,7 @@ export function isChromeHousekeepingHost(rawHost: string): boolean {
 /**
  * Bounded sanitized ring buffer of blocked egress attempts (inspired by anthropics/sandbox-runtime).
  */
-export class EgressViolationStore {
+class EgressViolationStore {
   private readonly maxSize: number;
   private events: EgressViolationEvent[] = [];
   private nextId = 1;
@@ -185,7 +185,7 @@ const FAKE_IP_TUN_SUBNET = (() => {
   return bl;
 })();
 
-export const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
+const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
   '.localhost',
   '.local',
   '.lan',
@@ -195,7 +195,7 @@ export const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
   '.intranet',
 ] as const;
 
-export const BLOCKED_REBIND_DOMAINS = [
+const BLOCKED_REBIND_DOMAINS = [
   'nip.io',
   'sslip.io',
   'xip.io',
@@ -281,7 +281,7 @@ function collectLocalInterfaceIps(): ReadonlySet<string> {
   return getNetworkInterfaceSnapshot().localIps;
 }
 
-export function canonicalizeHostname(raw: string): string | null {
+function canonicalizeHostname(raw: string): string | null {
   const trimmed = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0] ?? '';
   const noDot = trimmed.replace(/\.+$/, '');
   if (!noDot || noDot.length > 253) return null;
@@ -555,7 +555,7 @@ export type BrowserLoopbackAllowFn = (req: {
   port: number;
 }) => boolean;
 
-export interface BrowserLoopbackRewriteResult {
+interface BrowserLoopbackRewriteResult {
   /** Always loopback IP hosting Hi0's controlled DevPortProxy endpoint (never direct host target). */
   dialHost: '127.0.0.1';
   /** Controlled host port to dial (e.g. Hi0 Hub port serving DevPortProxy). */

@@ -46,8 +46,8 @@ export type PreferredLiveVoiceModel = 'gemini-live-duplex-1' | 'gemini-live-1';
 
 export type LiveVoiceTransportMode = 'webrtc' | 'websocket';
 
-export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
-export const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v2';
+const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
+const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v2';
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
 
 const LIVE_VOICE_TRANSPORT_STORAGE_KEY = 'hi0.liveVoice.transport';
@@ -77,7 +77,7 @@ function resolvePreferredLiveTransport(): LiveVoiceTransportMode {
   return 'websocket';
 }
 
-export function readPersistedLiveVoiceVolume(): number {
+function readPersistedLiveVoiceVolume(): number {
   try {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(LIVE_VOICE_VOLUME_STORAGE_KEY);
@@ -105,7 +105,7 @@ export function writePersistedLiveVoiceVolume(volume: number): void {
   }
 }
 
-export function readPersistedLiveVoiceModel(): PreferredLiveVoiceModel {
+function readPersistedLiveVoiceModel(): PreferredLiveVoiceModel {
   try {
     if (typeof localStorage !== 'undefined') {
       const stored = localStorage.getItem(LIVE_VOICE_MODEL_STORAGE_KEY)?.trim();

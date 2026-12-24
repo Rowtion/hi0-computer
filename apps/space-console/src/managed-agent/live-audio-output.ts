@@ -54,7 +54,7 @@ function computeFloatRms(buf: Float32Array): number {
  * macOS `WKWebView` obfuscates host candidates to `.local` mDNS and stalls at `checking` with 0
  * transmitted audio bytes — so Apple WebKit MUST use lossless `direct_destination`.
  */
-export function isAppleWebKitBrowser(): boolean {
+function isAppleWebKitBrowser(): boolean {
   if (typeof window !== 'undefined') {
     const nativePlatform = (
       window as unknown as { hi0Native?: { platform?: string } }
@@ -69,7 +69,7 @@ export function isAppleWebKitBrowser(): boolean {
 }
 
 /** Creates an off-layout DOM `<audio>` element bound into `document.body` for native browser AEC3 output. */
-export function createAttachedLiveAudioElement(initialVolume: number): HTMLAudioElement | null {
+function createAttachedLiveAudioElement(initialVolume: number): HTMLAudioElement | null {
   if (typeof document === 'undefined' || !document.body) return null;
   const el = document.createElement('audio');
   el.autoplay = true;
@@ -86,7 +86,7 @@ export function createAttachedLiveAudioElement(initialVolume: number): HTMLAudio
   return el;
 }
 
-export function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
+function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
   if (!el) return;
   try {
     el.pause();

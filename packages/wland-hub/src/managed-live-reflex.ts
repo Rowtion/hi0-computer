@@ -470,7 +470,7 @@ export function normalizeComparableUrl(rawUrl: string | null | undefined): strin
   }
 }
 
-export const DEFAULT_REFLEX_SEARCH_BASE_URL = 'https://duckduckgo.com/?q=';
+const DEFAULT_REFLEX_SEARCH_BASE_URL = 'https://duckduckgo.com/?q=';
 
 const SEARCH_ENGINE_HOST_RE =
   /(?:^|\.)(?:duckduckgo\.com|google\.[a-z.]+|bing\.com|yahoo\.com|yandex\.[a-z.]+|baidu\.com)$/i;
@@ -776,7 +776,7 @@ function formatGroundedProbeFields(
   };
 }
 
-export function pickActiveOrPrimaryPageTarget(
+function pickActiveOrPrimaryPageTarget(
   targets: readonly CdpTarget[],
   activeTabId?: string | null,
 ): CdpTarget | undefined {

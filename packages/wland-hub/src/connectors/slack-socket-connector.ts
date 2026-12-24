@@ -7,8 +7,8 @@ import type {
   SlackConnectorPublicStatus,
 } from './connector-vault.js';
 
-export const DEFAULT_SLACK_API_BASE = 'https://slack.com/api';
-export const DEFAULT_SLACK_APPS_NEW_BASE = 'https://api.slack.com/apps';
+const DEFAULT_SLACK_API_BASE = 'https://slack.com/api';
+const DEFAULT_SLACK_APPS_NEW_BASE = 'https://api.slack.com/apps';
 const MAX_DEDUP_KEYS = 512;
 
 export interface BuildSlackManifestOptions {

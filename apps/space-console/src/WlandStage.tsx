@@ -22,7 +22,6 @@ import {
 import {
   computeAgentStageWindowFits,
   computeSnapRect,
-  LAYOUT_INSETS,
   type AgentStageWindowInput,
   type SnapSide,
   type ViewportSize,
@@ -72,12 +71,12 @@ import {
 
 export type RuntimeAppId = string;
 
-export interface RendererStats {
+interface RendererStats {
   webgl: number;
   canvas2d: number;
 }
 
-export interface AgentStageIdentity {
+interface AgentStageIdentity {
   label: string;
   color: string;
   actionSummary?: string;

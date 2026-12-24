@@ -8,8 +8,8 @@ export type AgentOrbPreset =
   | 'jade'
   | 'amber'
   | 'custom';
-export type AgentOrbEyeStyle = 'capsule' | 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
-export type AgentOrbSilhouette = 'sphere' | 'nebula';
+type AgentOrbEyeStyle = 'capsule' | 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
+type AgentOrbSilhouette = 'sphere' | 'nebula';
 
 export interface AgentOrbStyle {
   preset: AgentOrbPreset;
@@ -30,7 +30,7 @@ export interface OrbPresetItem extends NormalizedAgentOrbStyle {
   preset: Exclude<AgentOrbPreset, 'custom'>;
 }
 
-export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
+const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
   'capsule',
   'dot',
   'oval',
@@ -38,8 +38,6 @@ export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
   'calm',
   'spark',
 ] as const;
-
-export const ORB_SILHOUETTES: readonly AgentOrbSilhouette[] = ['sphere', 'nebula'] as const;
 
 export const ORB_PRESET_INK: OrbPresetItem = {
   preset: 'ink',

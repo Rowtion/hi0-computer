@@ -14,7 +14,7 @@ export type Hi0UiTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 
 export type Hi0UiGap = 'xs' | 'sm' | 'md' | 'lg' | number;
 
-export type Hi0UiSlot =
+type Hi0UiSlot =
   | 'top-left'
   | 'middle-left'
   | 'bottom-left'
@@ -22,13 +22,13 @@ export type Hi0UiSlot =
   | 'middle-right'
   | 'bottom-right';
 
-export type Hi0UiSurfaceTone = 'auto' | 'dark' | 'light';
+type Hi0UiSurfaceTone = 'auto' | 'dark' | 'light';
 
 export type Hi0UiStateValue = number | boolean | string | readonly string[];
 
 export type Hi0UiStateMap = Record<string, Hi0UiStateValue>;
 
-export type Hi0UiActionIntent =
+type Hi0UiActionIntent =
   | 'send_prompt'
   | 'launch_app'
   | 'open_outputs'
@@ -36,7 +36,7 @@ export type Hi0UiActionIntent =
   | 'open_settings'
   | 'open_url';
 
-export const HI0_UI_ALLOWED_INTENTS: readonly Hi0UiActionIntent[] = [
+const HI0_UI_ALLOWED_INTENTS: readonly Hi0UiActionIntent[] = [
   'send_prompt',
   'launch_app',
   'open_outputs',
@@ -110,7 +110,7 @@ const ALLOWED_SLOTS = new Set<Hi0UiSlot>([
 ]);
 const ALLOWED_SURFACE_TONES = new Set<Hi0UiSurfaceTone>(['auto', 'dark', 'light']);
 
-export interface Hi0UiCardNode {
+interface Hi0UiCardNode {
   type: 'card';
   id?: string;
   title?: string;
@@ -121,14 +121,14 @@ export interface Hi0UiCardNode {
   children: Hi0UiNode[];
 }
 
-export interface Hi0UiStackNode {
+interface Hi0UiStackNode {
   type: 'stack';
   id?: string;
   gap?: Hi0UiGap;
   children: Hi0UiNode[];
 }
 
-export interface Hi0UiRowNode {
+interface Hi0UiRowNode {
   type: 'row';
   id?: string;
   gap?: Hi0UiGap;
@@ -137,7 +137,7 @@ export interface Hi0UiRowNode {
   children: Hi0UiNode[];
 }
 
-export interface Hi0UiGridNode {
+interface Hi0UiGridNode {
   type: 'grid';
   id?: string;
   columns?: number;
@@ -145,7 +145,7 @@ export interface Hi0UiGridNode {
   children: Hi0UiNode[];
 }
 
-export interface Hi0UiTabItem {
+interface Hi0UiTabItem {
   id: string;
   label: string;
   badge?: string;
@@ -160,7 +160,7 @@ export interface Hi0UiTabsNode {
   tabs: Hi0UiTabItem[];
 }
 
-export interface Hi0UiDividerNode {
+interface Hi0UiDividerNode {
   type: 'divider';
   id?: string;
   label?: string;
@@ -192,7 +192,7 @@ export interface Hi0UiSparklineNode {
   unit?: string;
 }
 
-export interface Hi0UiBarChartItem {
+interface Hi0UiBarChartItem {
   label: string;
   value?: number;
   expression?: string;
@@ -226,7 +226,7 @@ export interface Hi0UiHeroStatNode {
   tone?: Hi0UiTone;
 }
 
-export interface Hi0UiRangeListItem {
+interface Hi0UiRangeListItem {
   label: string;
   icon?: Hi0UiEditorialIcon;
   badge?: string;
@@ -250,7 +250,7 @@ export interface Hi0UiRangeListNode {
   items: Hi0UiRangeListItem[];
 }
 
-export interface Hi0UiDonutItem {
+interface Hi0UiDonutItem {
   label: string;
   value?: number;
   expression?: string;
@@ -279,7 +279,7 @@ export interface Hi0UiCalloutNode {
   tone?: Hi0UiTone;
 }
 
-export interface Hi0UiListItem {
+interface Hi0UiListItem {
   title: string;
   detail?: string;
   index?: string;
@@ -297,7 +297,7 @@ export interface Hi0UiListNode {
   items: Hi0UiListItem[];
 }
 
-export interface Hi0UiTimelineItem {
+interface Hi0UiTimelineItem {
   time?: string;
   title: string;
   detail?: string;
@@ -323,7 +323,7 @@ export interface Hi0UiProgressNode {
   tone?: Hi0UiTone;
 }
 
-export interface Hi0UiKeyValueEntry {
+interface Hi0UiKeyValueEntry {
   key: string;
   value?: string | number;
   expression?: string;
@@ -332,13 +332,13 @@ export interface Hi0UiKeyValueEntry {
   tone?: Hi0UiTone;
 }
 
-export interface Hi0UiKeyValueNode {
+interface Hi0UiKeyValueNode {
   type: 'key-value';
   id?: string;
   items: Hi0UiKeyValueEntry[];
 }
 
-export interface Hi0UiTableColumn {
+interface Hi0UiTableColumn {
   key: string;
   label: string;
   align?: 'left' | 'right' | 'center';
@@ -355,21 +355,21 @@ export interface Hi0UiTableNode {
   rows: Array<Record<string, string | number | boolean>>;
 }
 
-export interface Hi0UiBadgeNode {
+interface Hi0UiBadgeNode {
   type: 'badge';
   id?: string;
   label: string;
   tone?: Hi0UiTone;
 }
 
-export interface Hi0UiTextNode {
+interface Hi0UiTextNode {
   type: 'text';
   id?: string;
   content: string;
   variant?: 'body' | 'caption' | 'eyebrow' | 'strong' | 'muted';
 }
 
-export interface Hi0UiCodeNode {
+interface Hi0UiCodeNode {
   type: 'code';
   id?: string;
   code: string;
@@ -388,7 +388,7 @@ export interface Hi0UiSliderNode {
   unit?: string;
 }
 
-export interface Hi0UiToggleNode {
+interface Hi0UiToggleNode {
   type: 'toggle';
   id?: string;
   stateKey: string;
@@ -397,12 +397,12 @@ export interface Hi0UiToggleNode {
   defaultValue?: boolean;
 }
 
-export interface Hi0UiOptionItem {
+interface Hi0UiOptionItem {
   value: string;
   label: string;
 }
 
-export interface Hi0UiSegmentedNode {
+interface Hi0UiSegmentedNode {
   type: 'segmented';
   id?: string;
   stateKey: string;
@@ -411,7 +411,7 @@ export interface Hi0UiSegmentedNode {
   defaultValue?: string;
 }
 
-export interface Hi0UiSelectNode {
+interface Hi0UiSelectNode {
   type: 'select';
   id?: string;
   stateKey: string;
@@ -421,7 +421,7 @@ export interface Hi0UiSelectNode {
   defaultValue?: string;
 }
 
-export interface Hi0UiChecklistEntry {
+interface Hi0UiChecklistEntry {
   id: string;
   label: string;
   meta?: string;
@@ -1050,7 +1050,7 @@ export function formatHi0UiNumber(
 
 // ── Node & Document Normalization ────────────────────────────────────────────
 
-export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
+function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
   if (depth > MAX_UI_DEPTH || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
   }
@@ -2073,7 +2073,7 @@ function stripFenceWrapper(raw: string): string {
   return text.trim();
 }
 
-export function repairPartialHi0UiJson(rawInput: string): string | null {
+function repairPartialHi0UiJson(rawInput: string): string | null {
   const input = stripFenceWrapper(rawInput);
   if (!input) return null;
   const firstBrace = input.indexOf('{');

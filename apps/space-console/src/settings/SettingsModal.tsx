@@ -3,7 +3,6 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Info,
   Link2,
   Moon,
   Palette,
@@ -331,10 +330,6 @@ export function SettingsModal({
   const currentRoute = route;
   const activeCategory = categoryOfRoute(currentRoute);
   const isSubpage = currentRoute.includes('/');
-  const parentRoute: Exclude<SettingsRouteId, 'resources'> =
-    ENABLE_LEGACY_GUI_PREFS && currentRoute === 'general/licenses'
-      ? 'general/about'
-      : (activeCategory as Exclude<SettingsRouteId, 'resources'>);
 
   const navigate = useCallback((next: SettingsRouteId) => {
     if (
@@ -391,9 +386,6 @@ export function SettingsModal({
       setClearingBrowserData(false);
     }
   };
-
-  const activeLangLabel =
-    locales.find((l) => l.id === locale)?.autonym ?? locales[0]?.autonym ?? '';
 
   if (!open) return null;
 

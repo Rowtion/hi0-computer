@@ -5,7 +5,7 @@ import type { SelectHTMLAttributes } from "react";
 import { ChevronDown } from "lucide-react";
 import styles from "./select.module.css";
 
-export interface SelectOption {
+interface SelectOption {
   value: string;
   label: string;
   disabled?: boolean;

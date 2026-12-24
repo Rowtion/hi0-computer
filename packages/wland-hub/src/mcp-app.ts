@@ -331,7 +331,7 @@ export class McpViewerGrantStore {
   }
 }
 
-export function resolveMcpAppCspDomains(
+function resolveMcpAppCspDomains(
   httpOrigin: string,
   extraFrameOrigins?: readonly string[],
 ): {

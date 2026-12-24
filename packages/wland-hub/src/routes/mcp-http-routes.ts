@@ -45,7 +45,7 @@ interface HttpMcpSessionMeta {
 
 const ACTIVE_CODE_MODE_TOOL_SET = new Set<string>(CODE_MODE_TOOL_NAMES);
 
-export function canUserControlDesktop(user: OsUser): boolean {
+function canUserControlDesktop(user: OsUser): boolean {
   if (!user.enabled) return false;
   if (user.role === 'admin') return true;
   if (user.readonly) return false;

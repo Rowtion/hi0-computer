@@ -17,13 +17,13 @@ import {
   HI0_PYTHON_SDK_SOURCE,
 } from './code-mode-sdk.js';
 
-export interface CodeModeRpcRequest {
+interface CodeModeRpcRequest {
   id: string;
   method: string;
   params: Record<string, unknown>;
 }
 
-export interface CodeModeRpcResponse {
+interface CodeModeRpcResponse {
   id: string;
   ok: boolean;
   data?: unknown;

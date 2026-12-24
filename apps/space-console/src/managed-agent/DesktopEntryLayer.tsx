@@ -59,14 +59,14 @@ export interface CardPoint {
 }
 export type DesktopCardsLayout = Record<DesktopCardId, CardPoint>;
 
-export const DESKTOP_CARDS_LAYOUT_KEY = 'hi0.desktopCards.layout.v1';
+const DESKTOP_CARDS_LAYOUT_KEY = 'hi0.desktopCards.layout.v1';
 
 const CARD_WIDTH = 296;
 const DEFAULT_CARD_HEIGHT: Record<DesktopCardId, number> = {
   tasks: 214,
   apps: 132,
 };
-export const DEFAULT_DESKTOP_CARDS_LAYOUT: DesktopCardsLayout = {
+const DEFAULT_DESKTOP_CARDS_LAYOUT: DesktopCardsLayout = {
   tasks: { x: 26, y: 52 },
   apps: { x: 26, y: 278 },
 };

@@ -52,7 +52,7 @@ export interface DeliverableCardDimensions {
   height: number;
 }
 
-export function classifyDeliverableCardSize(
+function classifyDeliverableCardSize(
   deliverable: Pick<SpatialDeliverableItem, 'kind' | 'document'>,
 ): DeliverableCardSize {
   if (deliverable.kind === 'html' || deliverable.kind === 'image') return 'wide';

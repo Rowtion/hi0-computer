@@ -156,7 +156,7 @@ export interface ManagedProviderConfigPatch {
   setActive?: boolean;
 }
 
-export interface ManagedProviderModelsInput {
+interface ManagedProviderModelsInput {
   provider?: ManagedProviderId;
   providerId?: ManagedProviderId;
   activeProvider?: ManagedProviderId;
@@ -271,7 +271,7 @@ export interface ManagedAnswerInput {
  * via `createManagedAgentHost({ backend })`, while tests or unconfigured startups run
  * cleanly against the built-in in-memory implementation.
  */
-export interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
+interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
   outputId?: string;
   onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
   signal?: AbortSignal;

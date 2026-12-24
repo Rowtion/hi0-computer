@@ -17,12 +17,9 @@ import { hubFetch } from '../lib/hub-auth';
 
 export {
   DEFAULT_LOCALE,
-  FALLBACK_LOCALE,
   SUPPORTED_LOCALES,
-  detectBrowserLocale,
   normalizeLocale,
   type LocaleId,
-  type LocaleOption,
   type MessageDict,
   type MessageVars,
 };
@@ -302,59 +299,6 @@ export function tp(
   return interpolate(raw, { count, ...vars }, locale);
 }
 
-export function formatDate(
-  value: Date | number,
-  options?: Intl.DateTimeFormatOptions,
-  localeOverride?: LocaleId,
-): string {
-  const locale = localeOverride ?? currentSnapshot.locale;
-  try {
-    return new Intl.DateTimeFormat(locale, options).format(value);
-  } catch {
-    return new Date(value).toLocaleDateString();
-  }
-}
-
-export function formatTime(
-  value: Date | number,
-  options?: Intl.DateTimeFormatOptions,
-  localeOverride?: LocaleId,
-): string {
-  const locale = localeOverride ?? currentSnapshot.locale;
-  try {
-    return new Intl.DateTimeFormat(locale, options ?? { hour: '2-digit', minute: '2-digit' }).format(value);
-  } catch {
-    return new Date(value).toLocaleTimeString();
-  }
-}
-
-export function formatNumber(
-  value: number,
-  options?: Intl.NumberFormatOptions,
-  localeOverride?: LocaleId,
-): string {
-  const locale = localeOverride ?? currentSnapshot.locale;
-  try {
-    return new Intl.NumberFormat(locale, options).format(value);
-  } catch {
-    return String(value);
-  }
-}
-
-export function formatRelativeTime(
-  value: number,
-  unit: Intl.RelativeTimeFormatUnit,
-  options?: Intl.RelativeTimeFormatOptions,
-  localeOverride?: LocaleId,
-): string {
-  const locale = localeOverride ?? currentSnapshot.locale;
-  try {
-    return new Intl.RelativeTimeFormat(locale, options ?? { numeric: 'auto' }).format(value, unit);
-  } catch {
-    return `${value} ${unit}`;
-  }
-}
-
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -374,14 +318,6 @@ export interface I18nContextValue {
   t: (key: MessageKey, vars?: MessageVars) => string;
   tDynamic: (key: string, fallback: string, vars?: MessageVars) => string;
   tp: (baseKey: string, count: number, vars?: MessageVars) => string;
-  formatDate: (value: Date | number, options?: Intl.DateTimeFormatOptions) => string;
-  formatTime: (value: Date | number, options?: Intl.DateTimeFormatOptions) => string;
-  formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string;
-  formatRelativeTime: (
-    value: number,
-    unit: Intl.RelativeTimeFormatUnit,
-    options?: Intl.RelativeTimeFormatOptions,
-  ) => string;
 }
 
 export function useI18n(): I18nContextValue {
@@ -401,10 +337,6 @@ export function useI18n(): I18nContextValue {
       t: (key, vars) => t(key, vars, snap.locale),
       tDynamic: (key, fallback, vars) => tDynamic(key, fallback, vars, snap.locale),
       tp: (baseKey, count, vars) => tp(baseKey, count, vars, snap.locale),
-      formatDate: (value, options) => formatDate(value, options, snap.locale),
-      formatTime: (value, options) => formatTime(value, options, snap.locale),
-      formatNumber: (value, options) => formatNumber(value, options, snap.locale),
-      formatRelativeTime: (value, unit, options) => formatRelativeTime(value, unit, options, snap.locale),
     }),
     [snap.locale, snap.loading, snap.version, boundSetLocale],
   );

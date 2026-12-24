@@ -230,7 +230,7 @@ function getSnapshot(): McpClientsSnapshot {
   return snapshot;
 }
 
-export function useMcpClientsStore(): McpClientsSnapshot {
+function useMcpClientsStore(): McpClientsSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 

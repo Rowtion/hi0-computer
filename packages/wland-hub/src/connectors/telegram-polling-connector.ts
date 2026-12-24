@@ -12,9 +12,9 @@ import {
 } from './connector-vault.js';
 import { ConnectorHttpError } from './github-app-connector.js';
 
-export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
-export const DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC = 20;
-export const DEFAULT_TELEGRAM_PAIRING_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
+const DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC = 20;
+const DEFAULT_TELEGRAM_PAIRING_TTL_MS = 5 * 60 * 1000;
 export const TELEGRAM_MAX_MESSAGE_CHUNK_CHARS = 4000;
 const MAX_TELEGRAM_PHOTO_BYTES = 10 * 1024 * 1024;
 const MAX_DEDUP_UPDATE_IDS = 512;

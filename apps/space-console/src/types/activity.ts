@@ -41,13 +41,13 @@ export type LiveTracePhaseKind =
   | 'takeover'
   | 'custom';
 
-export interface LiveTracePlanStep {
+interface LiveTracePlanStep {
   index: number;
   title: string;
   status: 'pending' | 'active' | 'done' | 'error';
 }
 
-export interface LiveTracePlan {
+interface LiveTracePlan {
   steps: LiveTracePlanStep[];
   currentStepIndex: number;
   totalSteps: number;

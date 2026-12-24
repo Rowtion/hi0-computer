@@ -1,6 +1,6 @@
 import { t, type MessageKey } from '../i18n';
 
-export type WorkspaceFileKind =
+type WorkspaceFileKind =
   | 'preview'
   | 'browser'
   | 'video'
@@ -75,10 +75,10 @@ export const IMAGE_EXTS = new Set([
   '.tif',
   '.tiff',
 ]);
-export const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
-export const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
-export const HTML_EXTS = new Set(['.html', '.htm']);
-export const DATA_EXTS = new Set([
+const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
+const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
+const HTML_EXTS = new Set(['.html', '.htm']);
+const DATA_EXTS = new Set([
   '.csv',
   '.tsv',
   '.xlsx',
@@ -91,22 +91,8 @@ export const DATA_EXTS = new Set([
   '.db',
   '.feather',
 ]);
-export const BINARY_OFFICE_EXTS = new Set([
-  '.pdf',
-  '.docx',
-  '.doc',
-  '.pptx',
-  '.ppt',
-  '.odt',
-  '.xlsx',
-  '.xls',
-  '.ods',
-  '.parquet',
-  '.sqlite',
-  '.db',
-]);
 
-export const PREVIEW_EXTS = new Set<string>([
+const PREVIEW_EXTS = new Set<string>([
   ...IMAGE_EXTS,
   ...AUDIO_EXTS,
   '.pdf',

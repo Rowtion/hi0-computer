@@ -20,7 +20,7 @@ export type ManagedAuthKind = 'api_key' | 'oauth' | 'optional_key';
 
 export type ManagedRelayProtocol = 'openai-chat-completions' | 'anthropic-messages';
 
-export type ManagedProviderCategory = 'oauth' | 'cloud' | 'local' | 'relay' | 'custom';
+type ManagedProviderCategory = 'oauth' | 'cloud' | 'local' | 'relay' | 'custom';
 
 export type ManagedEffortMode = 'auto_fast' | 'low' | 'medium' | 'high';
 
@@ -132,7 +132,7 @@ export interface ManagedProviderPublicConfig {
   profiles?: ManagedCustomRelayProfile[];
 }
 
-export interface ManagedQuestionOption {
+interface ManagedQuestionOption {
   id: string;
   label: string;
   description?: string;
@@ -197,7 +197,7 @@ export interface ManagedSessionDetail extends ManagedSessionSummary {
   messages: ManagedMessage[];
 }
 
-export interface ManagedSessionEventBase {
+interface ManagedSessionEventBase {
   seq: number;
   sessionId: string;
   timestamp: number;
@@ -364,7 +364,7 @@ export interface ManagedStreamingTurnState {
   lastError?: string | null;
 }
 
-export const PROVIDER_MONOGRAMS: Readonly<Record<string, string>> = {
+const PROVIDER_MONOGRAMS: Readonly<Record<string, string>> = {
   anthropic: 'AN',
   openai: 'OA',
   gemini: 'GM',

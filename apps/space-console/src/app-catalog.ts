@@ -1,7 +1,7 @@
 import type { WindowEntry } from 'wland/client';
-import { t, tDynamic, type LocaleId, type MessageKey } from './i18n';
+import { t, type LocaleId, type MessageKey } from './i18n';
 
-export type GuestAppKind =
+type GuestAppKind =
   | 'builtin'
   | 'desktop'
   | 'cli'
@@ -27,33 +27,6 @@ export interface GuestAppInfo {
 }
 
 export type UnifiedAppCategory = 'create' | 'work' | 'game' | 'dev' | 'utility' | 'other';
-
-export const CORE_APP_CATEGORIES: ReadonlyArray<{
-  id: Exclude<UnifiedAppCategory, 'other'>;
-  label: string;
-}> = [
-  { id: 'create', label: '创作' },
-  { id: 'work', label: '工作' },
-  { id: 'game', label: '游戏' },
-  { id: 'dev', label: '开发' },
-  { id: 'utility', label: '工具' },
-];
-
-export const UNIFIED_CATEGORY_LABELS: Record<UnifiedAppCategory, string> = {
-  create: '创作',
-  work: '工作',
-  game: '游戏',
-  dev: '开发',
-  utility: '工具',
-  other: '其他',
-};
-
-export function getLocalizedCategoryLabel(
-  category: UnifiedAppCategory,
-  localeOverride?: LocaleId,
-): string {
-  return tDynamic(`catalog.category.${category}`, UNIFIED_CATEGORY_LABELS[category], undefined, localeOverride);
-}
 
 const CATEGORY_ALIAS_MAP: Record<string, UnifiedAppCategory> = {
   create: 'create',

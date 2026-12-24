@@ -6,8 +6,8 @@ import { AnimatePresence, animate, motion, useIsPresent, useMotionValue, useRedu
 import { motionTokens } from "../../../../../components/arc/motion-tokens";
 import styles from "./badge.module.css";
 
-export type BadgeTone = "neutral" | "success" | "info" | "warning" | "danger";
-export type BadgeSize = "sm" | "md";
+type BadgeTone = "neutral" | "success" | "info" | "warning" | "danger";
+type BadgeSize = "sm" | "md";
 
 export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
   tone?: BadgeTone;

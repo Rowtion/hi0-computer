@@ -183,7 +183,7 @@ function extractBearerHeaderToken(rawHeader: string | undefined): string | undef
   return tok || undefined;
 }
 
-export function inspectTomlMcpServer(
+function inspectTomlMcpServer(
   content: string,
   serverNames: readonly string[],
 ): {
@@ -278,10 +278,6 @@ export function inspectTomlMcpServer(
     ...(hubUrl ? { hubUrl } : {}),
     ...(token ? { token } : {}),
   };
-}
-
-export function hasTomlMcpServer(content: string, serverNames: readonly string[]): boolean {
-  return inspectTomlMcpServer(content, serverNames).present;
 }
 
 export function upsertTomlHttpMcpServer(

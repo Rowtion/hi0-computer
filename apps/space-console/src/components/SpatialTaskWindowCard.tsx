@@ -41,7 +41,7 @@ import { OutputFileIcon } from './OutputFileIcon';
 import type { SpatialWindowPlacement } from './spatial-browser-canvas';
 import '../native-apps/hi0-activity.css';
 
-export const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
+const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
 
 export interface SpatialTaskWindowData {
   runId: string;

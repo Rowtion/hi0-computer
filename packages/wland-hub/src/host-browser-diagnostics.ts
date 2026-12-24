@@ -1,6 +1,6 @@
 import { redactSecretText } from './redaction.js';
 
-export type HostBrowserConsoleLevel =
+type HostBrowserConsoleLevel =
   | 'log'
   | 'info'
   | 'warning'
@@ -37,8 +37,8 @@ export interface HostBrowserNetworkEntry {
   durationMs?: number;
 }
 
-export type HostBrowserDialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
-export type HostBrowserDialogAction = 'dismiss' | 'accept';
+type HostBrowserDialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+type HostBrowserDialogAction = 'dismiss' | 'accept';
 
 export interface HostBrowserDialogPolicy {
   action: HostBrowserDialogAction;

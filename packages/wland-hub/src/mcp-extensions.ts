@@ -26,7 +26,7 @@ export interface McpResourceReadResult {
   }>;
 }
 
-export interface McpPromptArgument {
+interface McpPromptArgument {
   name: string;
   description: string;
   required?: boolean;

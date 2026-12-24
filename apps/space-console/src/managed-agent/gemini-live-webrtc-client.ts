@@ -17,13 +17,13 @@
 import type { WebRtcAudioPlaybackSink } from './live-audio-output';
 
 export const GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL = 'events';
-export const GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES = 65_536;
+const GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES = 65_536;
 /** Phase 1 timeout: Hub `POST /v1beta/interactions` + `POST :webrtc` SDP exchange. */
-export const GEMINI_LIVE_WEBRTC_SIGNALING_TIMEOUT_MS = 8_000;
+const GEMINI_LIVE_WEBRTC_SIGNALING_TIMEOUT_MS = 8_000;
 /** Phase 2 timeout: ICE + DTLS + `"events"` SCTP DataChannel open AFTER `setRemoteDescription`. */
-export const GEMINI_LIVE_WEBRTC_CONNECT_TIMEOUT_MS = 4_500;
+const GEMINI_LIVE_WEBRTC_CONNECT_TIMEOUT_MS = 4_500;
 
-export const DEFAULT_GEMINI_WEBRTC_ICE_SERVERS: readonly RTCIceServer[] = [
+const DEFAULT_GEMINI_WEBRTC_ICE_SERVERS: readonly RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 

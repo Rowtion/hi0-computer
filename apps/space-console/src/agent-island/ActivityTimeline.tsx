@@ -128,7 +128,7 @@ function parseAnsiSpans(input: string): AnsiSpan[] {
   return spans;
 }
 
-export function formatClockElapsed(ms: number): string {
+function formatClockElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
@@ -154,7 +154,7 @@ export function computeRingSegments(
   return items.slice(-8).map((p) => (p.status === 'running' ? 'active' : 'done'));
 }
 
-export function phaseSegmentStatus(
+function phaseSegmentStatus(
   status: LiveTracePhase['status'],
 ): 'active' | 'error' | 'blocked' | 'done' {
   return status === 'running' ? 'active' : 'done';
@@ -276,7 +276,7 @@ function AgentAvatarSmall({
   );
 }
 
-export interface CompactActivityTimelineProps {
+interface CompactActivityTimelineProps {
   variant: 'compact';
   hierarchies: readonly LiveActivityHierarchy[];
   entries: readonly LiveActivityEntry[];
@@ -284,7 +284,7 @@ export interface CompactActivityTimelineProps {
   onOpenOutput: (path: string) => void;
 }
 
-export interface FullActivityTimelineProps {
+interface FullActivityTimelineProps {
   variant: 'full';
   runId: string;
   phases: readonly LiveTracePhase[];

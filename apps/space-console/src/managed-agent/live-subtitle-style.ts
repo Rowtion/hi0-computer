@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { perceivedLuma } from './orb-style';
 
-export type LiveSubtitlePlacement = 'top' | 'bottom';
+type LiveSubtitlePlacement = 'top' | 'bottom';
 
 export interface LiveSubtitleStyle {
   visible: boolean;
@@ -12,7 +12,7 @@ export interface LiveSubtitleStyle {
   placement: LiveSubtitlePlacement;
 }
 
-export type LiveSubtitleSizeAction = 'increase' | 'decrease' | 'reset';
+type LiveSubtitleSizeAction = 'increase' | 'decrease' | 'reset';
 
 export interface LiveSubtitleStylePatch {
   visible?: boolean;
@@ -25,11 +25,11 @@ export interface LiveSubtitleStylePatch {
   reset?: boolean;
 }
 
-export const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v3';
-export const MIN_SUBTITLE_FONT_SIZE_PX = 16;
-export const MAX_SUBTITLE_FONT_SIZE_PX = 64;
-export const DEFAULT_SUBTITLE_FONT_SIZE_PX = 24;
-export const SUBTITLE_FONT_STEP_PX = 4;
+const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v3';
+const MIN_SUBTITLE_FONT_SIZE_PX = 16;
+const MAX_SUBTITLE_FONT_SIZE_PX = 64;
+const DEFAULT_SUBTITLE_FONT_SIZE_PX = 24;
+const SUBTITLE_FONT_STEP_PX = 4;
 
 export const DEFAULT_LIVE_SUBTITLE_STYLE: Readonly<LiveSubtitleStyle> = Object.freeze({
   visible: true,
@@ -105,7 +105,7 @@ const SIZE_PRESET_MAP: Readonly<Record<string, number>> = {
   特大: 42,
 };
 
-export function clampSubtitleFontSizePx(raw: number): number {
+function clampSubtitleFontSizePx(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_SUBTITLE_FONT_SIZE_PX;
   return Math.max(
     MIN_SUBTITLE_FONT_SIZE_PX,
@@ -113,7 +113,7 @@ export function clampSubtitleFontSizePx(raw: number): number {
   );
 }
 
-export function normalizeSubtitleColor(raw: unknown): string | undefined {
+function normalizeSubtitleColor(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return undefined;
@@ -140,7 +140,7 @@ export function normalizeSubtitleColor(raw: unknown): string | undefined {
   return undefined;
 }
 
-export function normalizeSubtitlePlacement(raw: unknown): LiveSubtitlePlacement | undefined {
+function normalizeSubtitlePlacement(raw: unknown): LiveSubtitlePlacement | undefined {
   if (typeof raw !== 'string') return undefined;
   const clean = raw.trim().toLowerCase();
   if (
@@ -166,7 +166,7 @@ export function normalizeSubtitlePlacement(raw: unknown): LiveSubtitlePlacement 
   return undefined;
 }
 
-export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStylePatch | null {
+function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStylePatch | null {
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
     return null;
   }
@@ -281,7 +281,7 @@ export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStyl
   return hasField ? patch : null;
 }
 
-export function applySubtitleStylePatch(
+function applySubtitleStylePatch(
   current: LiveSubtitleStyle,
   patch: LiveSubtitleStylePatch,
 ): LiveSubtitleStyle {
@@ -470,13 +470,7 @@ export function resetLiveSubtitleStyle(): LiveSubtitleStyle {
   return currentStyle;
 }
 
-export function reloadLiveSubtitleStyleFromStorageForTest(): LiveSubtitleStyle {
-  currentStyle = readStoredSubtitleStyle();
-  emitChange();
-  return currentStyle;
-}
-
-export function subscribeLiveSubtitleStyle(listener: () => void): () => void {
+function subscribeLiveSubtitleStyle(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

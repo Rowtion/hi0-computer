@@ -8,7 +8,7 @@ import type { StageBootstrapIssue } from '../WlandStage';
 
 export type NetworkEgressMode = 'all' | 'allowlist' | 'none';
 
-export interface LaunchCompatibilityIssue {
+interface LaunchCompatibilityIssue {
   code: string;
   app: string;
   title?: string;
@@ -290,7 +290,7 @@ export function setHubControlPatch(patch: {
   emit();
 }
 
-export function applyHubStatusPayload(data: HubStatusPayload): void {
+function applyHubStatusPayload(data: HubStatusPayload): void {
   if (data.ok === false) return;
   const vm = data.vm;
   const nextControlState = data.control?.state ?? snapshot.controlState;
@@ -489,7 +489,7 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-export function getHubStatusSnapshot(): HubStatusSnapshot {
+function getHubStatusSnapshot(): HubStatusSnapshot {
   return snapshot;
 }
 

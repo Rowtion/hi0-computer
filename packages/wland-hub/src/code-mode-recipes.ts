@@ -15,7 +15,7 @@ export interface CodeModeRecipe {
   example: string;
 }
 
-export const CODE_MODE_RECIPES: readonly CodeModeRecipe[] = [
+const CODE_MODE_RECIPES: readonly CodeModeRecipe[] = [
   {
     id: 'spreadsheet_calc',
     title: 'Spreadsheets & Financial Models (LibreOffice Calc + openpyxl)',

@@ -1,6 +1,6 @@
-export const MCP_TOKEN_PLACEHOLDER = '<YOUR_HI0_TOKEN>';
+const MCP_TOKEN_PLACEHOLDER = '<YOUR_HI0_TOKEN>';
 
-export function resolveMcpEndpoint(origin?: string): string {
+function resolveMcpEndpoint(origin?: string): string {
   const fallbackOrigin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin

@@ -14,23 +14,23 @@ import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 
 const execFileAsync = promisify(execFile);
 
-export const APPLE_CONTAINER_VERSION = '1.7.1';
-export const APPLE_CONTAINER_PKG_FILENAME = `container-${APPLE_CONTAINER_VERSION}-installer-signed.pkg`;
-export const APPLE_CONTAINER_PKG_MIRROR_URL = `https://dl.hi0.app/deps/apple-container/${APPLE_CONTAINER_PKG_FILENAME}`;
-export const APPLE_CONTAINER_PKG_UPSTREAM_URL = `https://github.com/apple/container/releases/download/${APPLE_CONTAINER_VERSION}/${APPLE_CONTAINER_PKG_FILENAME}`;
-export const APPLE_CONTAINER_PKG_SHA256 =
+const APPLE_CONTAINER_VERSION = '1.7.1';
+const APPLE_CONTAINER_PKG_FILENAME = `container-${APPLE_CONTAINER_VERSION}-installer-signed.pkg`;
+const APPLE_CONTAINER_PKG_MIRROR_URL = `https://dl.hi0.app/deps/apple-container/${APPLE_CONTAINER_PKG_FILENAME}`;
+const APPLE_CONTAINER_PKG_UPSTREAM_URL = `https://github.com/apple/container/releases/download/${APPLE_CONTAINER_VERSION}/${APPLE_CONTAINER_PKG_FILENAME}`;
+const APPLE_CONTAINER_PKG_SHA256 =
   'b6739caf3d47ca53a78f1a7edf32521420a75c7941838c3cefa75f30b80f5a97';
-export const APPLE_CONTAINER_PKG_SIZE_BYTES = 169_630_704;
+const APPLE_CONTAINER_PKG_SIZE_BYTES = 169_630_704;
 
-export const APPLE_CONTAINER_KERNEL_ARCHIVE_FILENAME = 'vmlinux-6.18.56-208-debug.tar.gz';
-export const APPLE_CONTAINER_KERNEL_MIRROR_URL = `https://dl.hi0.app/deps/apple-container/${APPLE_CONTAINER_KERNEL_ARCHIVE_FILENAME}`;
-export const APPLE_CONTAINER_KERNEL_ARCHIVE_SHA256 =
+const APPLE_CONTAINER_KERNEL_ARCHIVE_FILENAME = 'vmlinux-6.18.56-208-debug.tar.gz';
+const APPLE_CONTAINER_KERNEL_MIRROR_URL = `https://dl.hi0.app/deps/apple-container/${APPLE_CONTAINER_KERNEL_ARCHIVE_FILENAME}`;
+const APPLE_CONTAINER_KERNEL_ARCHIVE_SHA256 =
   '50a837a894142f20d3aff6625cc0cead66aded2f6673e510724058f8e7f7bc5d';
-export const APPLE_CONTAINER_KERNEL_BINARY_NAME = 'vmlinux-6.18.56-208-debug';
-export const APPLE_CONTAINER_KERNEL_BINARY_SHA256 =
+const APPLE_CONTAINER_KERNEL_BINARY_NAME = 'vmlinux-6.18.56-208-debug';
+const APPLE_CONTAINER_KERNEL_BINARY_SHA256 =
   '98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511';
 
-export type AppleContainerInstallPhase =
+type AppleContainerInstallPhase =
   | 'idle'
   | 'downloading'
   | 'verifying'

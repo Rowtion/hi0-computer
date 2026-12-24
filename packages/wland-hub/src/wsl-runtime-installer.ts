@@ -18,10 +18,10 @@ import {
   WSL2_MODERN_MSI_SIZE_BYTES,
 } from './wsl-vm-driver.js';
 
-export const WSL2_MODERN_MSI_VERSION = '2.7.14.0';
-export const WSL2_MODERN_MSI_FILENAME = `wsl-${WSL2_MODERN_MSI_VERSION}-x64.msi`;
+const WSL2_MODERN_MSI_VERSION = '2.7.14.0';
+const WSL2_MODERN_MSI_FILENAME = `wsl-${WSL2_MODERN_MSI_VERSION}-x64.msi`;
 
-export type WslInstallPhase =
+type WslInstallPhase =
   | 'idle'
   | 'downloading'
   | 'verifying'

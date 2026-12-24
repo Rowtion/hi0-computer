@@ -24,8 +24,6 @@ import {
   type LinkedHostFolder,
 } from '../space-config.js';
 
-export { trimIncompleteUtf8Tail };
-
 function createActionBlockedError(message: string): Error & { code: 'ACTION_BLOCKED' } {
   const err = new Error(message) as Error & { code: 'ACTION_BLOCKED' };
   err.code = 'ACTION_BLOCKED';

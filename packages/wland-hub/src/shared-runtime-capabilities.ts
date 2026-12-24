@@ -2,7 +2,6 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import {
   buildGroundedFallbackHi0UiDocument,
   createCoreSharedCapabilities,
@@ -28,8 +27,6 @@ import {
 import type { LiveReflexHostBrowserLike } from './managed-live-reflex.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
-
-const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
 // 1. Timers & Reminders (`Hi0TimerManager`)
@@ -329,7 +326,7 @@ export class Hi0TimerManager {
 // 2. Silent Background Web Search (`runSilentQuickWebSearch`)
 // ---------------------------------------------------------------------------
 
-export interface SilentWebSearchSource {
+interface SilentWebSearchSource {
   title: string;
   url: string;
   snippet?: string;
@@ -1114,7 +1111,7 @@ export async function executeStageControl(
 // 5. Hub Shared Capabilities Factory (Single Registry for Live Voice + libfx)
 // ---------------------------------------------------------------------------
 
-export interface SharedCanvasArtifactRecord {
+interface SharedCanvasArtifactRecord {
   outputId: string;
   kind: 'html' | 'hi0-ui';
   title: string;
@@ -1122,7 +1119,7 @@ export interface SharedCanvasArtifactRecord {
   updatedAt: number;
 }
 
-export interface SharedCanvasCardSummary {
+interface SharedCanvasCardSummary {
   outputId: string;
   title: string;
   kind: 'html' | 'hi0-ui';
@@ -1135,7 +1132,7 @@ export interface SharedCanvasArtifactStore {
   setActiveCards: (cards: readonly SharedCanvasCardSummary[]) => void;
 }
 
-export interface SpatialDeliverableBroadcastPayload {
+interface SpatialDeliverableBroadcastPayload {
   sessionId?: string;
   outputId: string;
   kind: 'hi0-ui' | 'html';
