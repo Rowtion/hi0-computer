@@ -85,6 +85,9 @@ export function normalizeDeclaredOutputPath(rawPath: string): {
   if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
     return null;
   }
+  if (rel === '.hi0/tool-results' || rel.startsWith('.hi0/tool-results/')) {
+    return null;
+  }
 
   const canonicalPath =
     rel.startsWith('host/') || rel.startsWith('projects/')

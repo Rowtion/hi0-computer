@@ -892,3 +892,188 @@ test('RuntimeBootstrapManager defaults to docker on Linux when driver.runtime is
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('RuntimeBootstrapManager deletes partial .tar file when gunzip fails mid-stream', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-gunzip-fail-'));
+  // Build a valid gzip payload, then corrupt the trailing bytes so gunzip writes partial
+  // decompressed output before failing with a CRC/unexpected-EOF error mid-stream.
+  const rawPayload = Buffer.from('A'.repeat(256 * 1024), 'utf8');
+  const validGzip = gzipSync(rawPayload);
+  const truncatedGzip = validGzip.subarray(0, Math.max(20, validGzip.byteLength - 12));
+  const truncatedSha = createHash('sha256').update(truncatedGzip).digest('hex');
+
+  const server = createServer((req, res) => {
+    const url = req.url ?? '/';
+    if (url === '/manifest.json') {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          image: 'hi0-runtime:v1',
+          arch: 'arm64',
+          version: '1.0.0',
+          url: `http://127.0.0.1:${port}/hi0-runtime-v1-arm64.tar.gz`,
+          sizeBytes: truncatedGzip.byteLength,
+          sha256: truncatedSha,
+          compression: 'gzip',
+        }),
+      );
+      return;
+    }
+    if (url === '/hi0-runtime-v1-arm64.tar.gz') {
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Content-Length': String(truncatedGzip.byteLength),
+      });
+      res.end(truncatedGzip);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  let loadCalled = false;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    supportsGzipArchive: false,
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return false;
+    },
+    async loadImageArchive() {
+      loadCalled = true;
+    },
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl: `http://127.0.0.1:${port}/manifest.json`,
+    });
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'error');
+    assert.equal(snap.errorCode, 'IMPORT_FAILED');
+    assert.equal(loadCalled, false);
+    assert.equal(
+      existsSync(join(dir, 'hi0-runtime_v1-arm64.tar')),
+      false,
+      'partial decompressed .tar file must be removed when gunzip fails',
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager aborts AbortSignal passed to ensureSystemStarted and loadImageArchive on resetToIdle and forceRetry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-abort-cli-'));
+  const payload = Buffer.from('hi0-abort-test-archive-payload', 'utf8');
+  const fixture = await startFixtureServer(payload);
+
+  try {
+    // 1. resetToIdle() aborts ensureSystemStarted(signal)
+    let engineSignal: AbortSignal | undefined;
+    let engineStartedResolve!: () => void;
+    const engineStartedPromise = new Promise<void>((resolve) => {
+      engineStartedResolve = resolve;
+    });
+
+    const engineDriver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted(signal) {
+        engineSignal = signal;
+        engineStartedResolve();
+        await new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      },
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr1 = new RuntimeBootstrapManager({ driver: engineDriver, cacheDir: dir });
+    const run1 = mgr1.start();
+    await engineStartedPromise;
+    assert.ok(engineSignal, 'ensureSystemStarted must receive an AbortSignal');
+    assert.equal(engineSignal.aborted, false);
+
+    mgr1.resetToIdle();
+    assert.equal(engineSignal.aborted, true, 'resetToIdle() must abort ensureSystemStarted signal');
+    await run1;
+
+    // 2. start({ forceRetry: true }) aborts in-flight loadImageArchive(tarPath, signal)
+    let loadCallCount = 0;
+    let firstLoadSignal: AbortSignal | undefined;
+    let loadEnteredResolve!: () => void;
+    const loadEnteredPromise = new Promise<void>((resolve) => {
+      loadEnteredResolve = resolve;
+    });
+
+    const importDriver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive(_tarPath, signal) {
+        loadCallCount += 1;
+        if (loadCallCount === 1) {
+          firstLoadSignal = signal;
+          loadEnteredResolve();
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          });
+        }
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr2 = new RuntimeBootstrapManager({
+      driver: importDriver,
+      cacheDir: dir,
+      manifestUrl: `${fixture.baseUrl}/manifest.json`,
+    });
+    const firstRun = mgr2.start();
+    await loadEnteredPromise;
+    assert.ok(firstLoadSignal, 'loadImageArchive must receive an AbortSignal');
+    assert.equal(firstLoadSignal.aborted, false);
+
+    const retrySnap = await mgr2.start({ forceRetry: true });
+    await firstRun;
+    assert.equal(
+      firstLoadSignal.aborted,
+      true,
+      'start({ forceRetry: true }) must abort in-flight loadImageArchive signal',
+    );
+    assert.equal(retrySnap.phase, 'ready');
+    assert.equal(loadCallCount, 2);
+  } finally {
+    await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

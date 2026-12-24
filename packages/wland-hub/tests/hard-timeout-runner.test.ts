@@ -138,6 +138,82 @@ test('execHostCommand enforces bounded maxBuffer and supports both utf8 and raw 
 });
 
 test(
+  'execHostCommand honors AbortSignal for pre-aborted and in-flight SIGTERM-trapping children',
+  { skip: process.platform === 'win32' },
+  async () => {
+    // 1. Pre-aborted signal rejects immediately without spawning
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let preCaught: HostCommandError | null = null;
+    try {
+      await execHostCommand(process.execPath, ['-e', 'process.exit(0)'], {
+        timeout: 5_000,
+        signal: preAborted.signal,
+      });
+    } catch (err) {
+      preCaught = err as HostCommandError;
+    }
+    assert.ok(preCaught);
+    assert.equal(preCaught.name, 'AbortError');
+    assert.equal(preCaught.code, 'ABORT_ERR');
+    assert.equal(preCaught.killed, false);
+
+    // 2. In-flight abort settles immediately and terminates SIGTERM-trapping child via SIGKILL
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-abort-runner-'));
+    const pidFile = join(dir, 'pid.txt');
+    try {
+      const controller = new AbortController();
+      const script = `
+        const fs = require('node:fs');
+        process.on('SIGTERM', () => {});
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+        setInterval(() => {}, 10000);
+      `;
+      const promise = execHostCommand(process.execPath, ['-e', script], {
+        timeout: 30_000,
+        killGraceMs: 100,
+        signal: controller.signal,
+      });
+
+      // Wait briefly for child to write its PID before aborting
+      const deadline = Date.now() + 2_000;
+      let childPid = 0;
+      while (Date.now() < deadline) {
+        try {
+          childPid = Number(readFileSync(pidFile, 'utf8').trim());
+          if (childPid > 0) break;
+        } catch {
+          // Not written yet
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(childPid > 0, 'Child should start and write PID before abort');
+
+      const abortStartedAt = Date.now();
+      controller.abort();
+      let caught: HostCommandError | null = null;
+      try {
+        await promise;
+      } catch (err) {
+        caught = err as HostCommandError;
+      }
+      const abortElapsedMs = Date.now() - abortStartedAt;
+
+      assert.ok(caught, 'execHostCommand must reject on abort');
+      assert.equal(caught.name, 'AbortError');
+      assert.equal(caught.code, 'ABORT_ERR');
+      assert.equal(caught.killed, true);
+      assert.ok(abortElapsedMs < 1_000, `Abort must settle promptly, took ${abortElapsedMs}ms`);
+
+      const childDead = await waitForPidExit(childPid, 3_000);
+      assert.equal(childDead, true, `Aborted child process ${childPid} must be terminated by SIGKILL`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
   'AppleContainerVmDriver recovers in status(), ensureRunning(), restart(), and reset() after a timed-out container call',
   { skip: process.platform === 'win32' },
   async () => {
