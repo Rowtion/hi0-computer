@@ -103,14 +103,16 @@ const DOM_DEEP_TRAVERSAL_SNIPPET = `
     }
     return last;
   };
-  const deepQueryAllWithOffsets = (rootDoc, selector, maxScanned = 6000) => {
+  const deepQueryAllWithScopes = (rootDoc, selector, maxScanned = 6000) => {
     const out = [];
+    const scopes = [];
     const seenEls = new Set();
     const seenRoots = new Set();
     let scanned = 0;
     const visit = (root, ox, oy, depth) => {
       if (!root || depth > MAX_TRAVERSE_DEPTH || seenRoots.has(root) || scanned >= maxScanned) return;
       seenRoots.add(root);
+      scopes.push({ root, offsetX: ox, offsetY: oy });
       try {
         const matched = root.querySelectorAll(selector);
         for (const el of matched) {
@@ -148,8 +150,10 @@ const DOM_DEEP_TRAVERSAL_SNIPPET = `
       }
     };
     visit(rootDoc, 0, 0, 0);
-    return out;
+    return { entries: out, scopes };
   };
+  const deepQueryAllWithOffsets = (rootDoc, selector, maxScanned = 6000) =>
+    deepQueryAllWithScopes(rootDoc, selector, maxScanned).entries;
 `;
 
 const DOM_IDENTITY_HELPERS_SNIPPET = `
@@ -243,20 +247,31 @@ export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSampl
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
   const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
-  const entries = deepQueryAllWithOffsets(document, selector);
+  const { entries, scopes } = deepQueryAllWithScopes(document, selector);
   if (queryNeedle) {
+    const queryTokens = queryNeedle.split(/\\s+/).filter(Boolean);
     const seenEls = new Set(entries.map((entry) => entry.el));
     let extraMatches = 0;
-    for (const candidateEntry of deepQueryAllWithOffsets(document, 'p,span,div,li,td,th,label,h4,h5,h6')) {
+    for (const scope of scopes) {
       if (extraMatches >= 12) break;
-      const candidate = candidateEntry.el;
-      if (seenEls.has(candidate) || candidate.children.length > 2) continue;
-      const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (!txt || txt.length > 180) continue;
-      if (txt.toLowerCase().includes(queryNeedle)) {
-        entries.push(candidateEntry);
-        seenEls.add(candidate);
-        extraMatches += 1;
+      let candidates = [];
+      try {
+        candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
+      } catch {
+        continue;
+      }
+      for (const candidate of candidates) {
+        if (extraMatches >= 12) break;
+        if (seenEls.has(candidate) || candidate.children.length > 2) continue;
+        const rawText = String(candidate.textContent || '').toLowerCase();
+        if (!rawText || !queryTokens.every((tok) => rawText.includes(tok))) continue;
+        const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!txt || txt.length > 180) continue;
+        if (txt.toLowerCase().includes(queryNeedle)) {
+          entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
+          seenEls.add(candidate);
+          extraMatches += 1;
+        }
       }
     }
   }
