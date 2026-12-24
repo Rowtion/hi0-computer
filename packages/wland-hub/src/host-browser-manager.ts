@@ -2772,6 +2772,20 @@ export class HostBrowserManager {
   }
 
   /**
+   * Synchronously check whether a CDP targetId is currently tracked by this running host browser.
+   * Excludes closing targets and internal offscreen probe targets.
+   */
+  hasTrackedTarget(targetId: string): boolean {
+    if (!this.isRunning() || !targetId) {
+      return false;
+    }
+    if (this.closingTargets.has(targetId) || this.offscreenProbeTargets.has(targetId)) {
+      return false;
+    }
+    return this.tabs.has(targetId) || this.targetToSession.has(targetId);
+  }
+
+  /**
    * List live CDP page targets. Does NOT lazy-start Chrome when idle (0 MB when idle).
    */
   async cdpTargets(): Promise<CdpTarget[]> {
