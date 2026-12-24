@@ -1,6 +1,7 @@
 import AVFoundation
 import Cocoa
 import Darwin
+import Security
 import WebKit
 
 private struct ShellStrings {
@@ -10,6 +11,7 @@ private struct ShellStrings {
     let runtimeStarting: String
     let bootStarting: String
     let openInBrowser: String
+    let openLogsFolder: String
     let reload: String
     let quitHi0: String
     let editMenu: String
@@ -43,6 +45,7 @@ private struct ShellStrings {
                 runtimeStarting: isExternalHub ? "正在连接预览服务…" : "正在启动后台服务…",
                 bootStarting: isExternalHub ? "正在连接预览服务…" : "正在启动本地服务…",
                 openInBrowser: "在浏览器中打开",
+                openLogsFolder: "打开日志文件夹",
                 reload: "重新加载",
                 quitHi0: "退出 \(appName)",
                 editMenu: "编辑",
@@ -72,6 +75,7 @@ private struct ShellStrings {
                 runtimeStarting: isExternalHub ? "Connecting to Preview Service…" : "Starting Background Service…",
                 bootStarting: isExternalHub ? "Connecting to preview service…" : "Starting local service…",
                 openInBrowser: "Open in Browser",
+                openLogsFolder: "Open Logs Folder",
                 reload: "Reload",
                 quitHi0: "Quit \(appName)",
                 editMenu: "Edit",
@@ -514,6 +518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusToggleWindowItem: NSMenuItem?
     private var statusRuntimeItem: NSMenuItem?
     private var statusBrowserItem: NSMenuItem?
+    private var statusLogsItem: NSMenuItem?
     private var statusReloadItem: NSMenuItem?
     private var statusQuitItem: NSMenuItem?
     private let externalHubConfig: ExternalHubConfig?
@@ -854,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
           window.hi0Native = {
             isDesktopShell: true,
             platform: 'macos',
+            secretStorageBackend: 'macos-keychain',
             startWindowDrag: function() {
               try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag'); } catch (_) {}
             },
@@ -897,6 +903,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             },
             requestAttention: function() {
               try { window.webkit.messageHandlers.hi0RequestAttention.postMessage('attention'); } catch (_) {}
+            },
+            openLogsFolder: function() {
+              try { window.webkit.messageHandlers.hi0OpenLogsFolder.postMessage('open'); } catch (_) {}
             }
           };
           var markShell = function() {
@@ -922,6 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         userContent.add(self, name: "hi0QuitForUpdate")
         userContent.add(self, name: "hi0Retry")
         userContent.add(self, name: "hi0RequestAttention")
+        userContent.add(self, name: "hi0OpenLogsFolder")
         userContent.addUserScript(
             WKUserScript(source: bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
@@ -1311,6 +1321,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             return
         }
+        if message.name == "hi0OpenLogsFolder" {
+            guard isTrustedHubFrame(message.frameInfo) else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.openLogsFolder()
+            }
+            return
+        }
         if message.name == "hi0WindowDrag" {
             guard isTrustedBootOrHubFrame(message.frameInfo) else { return }
             let action = message.body as? String ?? "drag"
@@ -1595,6 +1612,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusBrowserItem = browserItem
         menu.addItem(browserItem)
 
+        let logsItem = NSMenuItem(title: s.openLogsFolder, action: #selector(openLogsFolder), keyEquivalent: "")
+        logsItem.target = self
+        statusLogsItem = logsItem
+        menu.addItem(logsItem)
+
         let reloadItem = NSMenuItem(title: s.reload, action: #selector(reloadPage), keyEquivalent: "")
         reloadItem.target = self
         statusReloadItem = reloadItem
@@ -1735,6 +1757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusToggleWindowItem?.title = visible ? s.hideWindow : s.openSpace
         statusRuntimeItem?.title = hubReady ? s.runtimeRunning : s.runtimeStarting
         statusBrowserItem?.title = s.openInBrowser
+        statusLogsItem?.title = s.openLogsFolder
         statusReloadItem?.title = s.reload
         statusQuitItem?.title = s.quitHi0
     }
@@ -2048,6 +2071,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         NSWorkspace.shared.open(hubBrowserAuthURL)
+    }
+
+    @objc private func openLogsFolder() {
+        let logDir = resolveHi0LogDir()
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(logDir)
     }
 
     @objc private func reloadPage() {
@@ -2867,6 +2896,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         env["HI0_PARENT_STDIN_WATCH"] = "1"
         env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
         env["HI0_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        let vaultHelperPath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
+        if !vaultHelperPath.isEmpty {
+            env["HI0_SECRET_VAULT_HELPER"] = vaultHelperPath
+            env["HI0_SECRET_VAULT_BACKEND"] = "macos-keychain"
+        }
         if dataDirInfo.isCustomOverride {
             env["HI0_DATA_DIR"] = dataDirInfo.url.path
             env["HI0_DISABLE_MCP_AUTOSYNC"] = "1"
@@ -3118,6 +3152,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
     }
+}
+
+private enum MacKeychainVault {
+    private static let service = "app.hi0.space.secrets"
+
+    private static func isValidAccount(_ account: String) -> Bool {
+        guard !account.isEmpty, account.count <= 128, !account.hasPrefix("."), !account.contains("..") else { return false }
+        return account.unicodeScalars.allSatisfy { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" || scalar == "."
+        }
+    }
+
+    static func get(account: String) -> String? {
+        guard isValidAccount(account) else { return nil }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: kCFBooleanTrue as Any,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func set(account: String, secret: String) -> Bool {
+        guard isValidAccount(account), let data = secret.data(using: .utf8) else { return false }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let attributes: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData] = data
+            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    static func delete(account: String) -> Bool {
+        guard isValidAccount(account) else { return false }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// Handles `--hi0-vault get|set|delete <account>` invoked by the local wland-hub process.
+    /// Secrets are read strictly from stdin for `set` so they never appear in argv or process lists.
+    static func handleCliIfRequested(_ args: [String]) -> Int32? {
+        guard args.count >= 4, args[1] == "--hi0-vault" else {
+            return nil
+        }
+        let action = args[2]
+        let account = args[3]
+        switch action {
+        case "get":
+            guard let secret = get(account: account) else {
+                return 2
+            }
+            if let out = secret.data(using: .utf8) {
+                FileHandle.standardOutput.write(out)
+            }
+            return 0
+        case "set":
+            let stdinData = FileHandle.standardInput.readDataToEndOfFile()
+            let secret = (String(data: stdinData, encoding: .utf8) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !secret.isEmpty else {
+                return 1
+            }
+            return set(account: account, secret: secret) ? 0 : 1
+        case "delete":
+            return delete(account: account) ? 0 : 1
+        default:
+            return 1
+        }
+    }
+}
+
+if let vaultExitCode = MacKeychainVault.handleCliIfRequested(CommandLine.arguments) {
+    exit(vaultExitCode)
 }
 
 guard let singleInstanceLock = SingleInstanceLock.acquireOrFocusExisting() else {

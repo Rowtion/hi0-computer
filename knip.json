@@ -19,7 +19,9 @@
       "entry": [
         "src/hi0-cli.ts",
         "src/jpeg-worker.ts",
-        "mcp-app-ui/*.ts"
+        "src/png-worker.ts",
+        "mcp-app-ui/*.ts",
+        "tests/*.test.ts"
       ]
     }
   }

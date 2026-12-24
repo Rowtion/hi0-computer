@@ -20,12 +20,14 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
+import type { Readable } from 'node:stream';
 import {
   getDefaultBaseDataDir,
   isPathEqualOrInside,
   isWindowsDriveRoot,
   normalizeComparablePath,
   realpathCanonical,
+  realpathCanonicalAsync,
 } from './platform.js';
 
 export interface LinkedHostFolder {
@@ -344,7 +346,13 @@ function assertSafeSharedAncestors(
         lst = lstatSync(cur);
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && createParents) {
-          mkdirSync(cur, { mode: 0o755 });
+          try {
+            mkdirSync(cur, { mode: 0o755 });
+          } catch (mkdirErr) {
+            if ((mkdirErr as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+              throw mkdirErr;
+            }
+          }
           lst = lstatSync(cur);
         } else {
           throw err;
@@ -517,6 +525,237 @@ export function safeWriteSharedFile(
   }
 }
 
+export const DEFAULT_MAX_SPACE_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+
+/**
+ * Sanitize an untrusted upload filename by stripping directory separators,
+ * control characters, illegal path characters, and leading dots.
+ */
+export function sanitizeUploadFilename(rawName: string): string {
+  const leaf = rawName
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((segment) => segment.length > 0)
+    .pop() ?? '';
+  let cleaned = leaf
+    .replace(/[\x00-\x1f\x7f]+/g, '')
+    .replace(/[<>:"/\\|?*]+/g, '-')
+    .replace(/^\.+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '');
+
+  if (!cleaned) {
+    return 'upload';
+  }
+  if (WINDOWS_RESERVED_BASENAME_RE.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+
+  const dotIdx = cleaned.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < cleaned.length - 1) {
+    const stem = cleaned
+      .slice(0, dotIdx)
+      .trim()
+      .replace(/[. ]+$/, '')
+      .slice(0, 120) || 'upload';
+    const ext = cleaned
+      .slice(dotIdx + 1)
+      .replace(/[^a-zA-Z0-9_-]+/g, '')
+      .slice(0, 24);
+    return ext ? `${stem}.${ext}` : stem;
+  }
+  return cleaned.slice(0, 120) || 'upload';
+}
+
+export interface SpaceUploadStreamResult {
+  name: string;
+  relPath: string;
+  path: string;
+  size: number;
+}
+
+/**
+ * Stream an uploaded file safely and atomically into `<spaceDir>/input/<filename>`.
+ * Enforces ancestor confinement, symlink rejection (`lstatSync` + `O_NOFOLLOW`),
+ * streaming byte-cap abort without unbounded buffering, and non-clobbering numeric
+ * collision suffixes (`report-2.csv`, `report-3.csv`, ...).
+ */
+export async function safeStreamWriteSpaceUpload(options: {
+  spaceDir: string;
+  rawFilename: string;
+  stream: Readable;
+  maxBytes?: number;
+  mode?: number;
+}): Promise<SpaceUploadStreamResult> {
+  const maxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : DEFAULT_MAX_SPACE_UPLOAD_BYTES;
+
+  const { rootReal, full: inputDir } = resolveSharedTargetPath(options.spaceDir, 'input');
+  if (
+    !isPathEqualOrInside(inputDir, rootReal) ||
+    normalizeComparablePath(inputDir) === normalizeComparablePath(rootReal)
+  ) {
+    throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
+  }
+  assertSafeSharedAncestors(rootReal, inputDir, true);
+
+  const sanitized = sanitizeUploadFilename(options.rawFilename);
+  const initialCandidate = join(inputDir, sanitized);
+  try {
+    const lst = lstatSync(initialCandidate);
+    if (lst.isSymbolicLink()) {
+      throw Object.assign(new Error('Refusing to write through symbolic link in shared directory'), {
+        code: 'ELOOP',
+      });
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const tmpPath = join(
+    inputDir,
+    `.${sanitized}.hi0tmp.${process.pid}.${randomBytes(6).toString('hex')}`,
+  );
+  const createFlags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(tmpPath, createFlags, options.mode ?? 0o600);
+  let closed = false;
+
+  const closeFdSafe = (): void => {
+    if (closed) return;
+    closed = true;
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failure
+    }
+  };
+
+  try {
+    let totalBytes = 0;
+    await new Promise<void>((resolveStream, rejectStream) => {
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        options.stream.off('data', onData);
+        options.stream.off('end', onEnd);
+        options.stream.off('error', onError);
+        options.stream.off('aborted', onAborted);
+        if (err) rejectStream(err);
+        else resolveStream();
+      };
+
+      const onData = (chunk: Buffer | Uint8Array | string) => {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : typeof chunk === 'string'
+            ? Buffer.from(chunk, 'utf8')
+            : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxBytes) {
+          options.stream.pause();
+          finish(
+            Object.assign(new Error(`Upload exceeds maximum allowed size of ${maxBytes} bytes`), {
+              code: 'EFBIG',
+              maxBytes,
+            }),
+          );
+          return;
+        }
+        try {
+          let offset = 0;
+          while (offset < buf.byteLength) {
+            offset += writeSync(fd, buf, offset, buf.byteLength - offset);
+          }
+        } catch (writeErr) {
+          options.stream.pause();
+          finish(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+        }
+      };
+
+      const onEnd = () => finish();
+      const onError = (err: Error) => finish(err);
+      const onAborted = () =>
+        finish(Object.assign(new Error('Upload stream aborted'), { code: 'ECONNRESET' }));
+
+      options.stream.on('data', onData);
+      options.stream.on('end', onEnd);
+      options.stream.on('error', onError);
+      options.stream.on('aborted', onAborted);
+    });
+
+    closeFdSafe();
+    assertSafeSharedAncestors(rootReal, inputDir, false);
+
+    const dotIdx = sanitized.lastIndexOf('.');
+    const stem = dotIdx > 0 ? sanitized.slice(0, dotIdx) : sanitized;
+    const ext = dotIdx > 0 ? sanitized.slice(dotIdx) : '';
+
+    let finalName = sanitized;
+    let finalPath = join(inputDir, finalName);
+    for (let suffix = 2; suffix <= 10_000; suffix += 1) {
+      let exists = false;
+      try {
+        const lst = lstatSync(finalPath);
+        if (lst.isSymbolicLink()) {
+          throw Object.assign(
+            new Error('Refusing to write through symbolic link in shared directory'),
+            { code: 'ELOOP' },
+          );
+        }
+        exists = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      if (!exists) break;
+      finalName = `${stem}-${suffix}${ext}`;
+      finalPath = join(inputDir, finalName);
+      if (suffix === 10_000) {
+        throw Object.assign(new Error('Too many filename collisions in /workspace/input'), {
+          code: 'EEXIST',
+        });
+      }
+    }
+
+    if (
+      !isPathEqualOrInside(finalPath, inputDir) ||
+      normalizeComparablePath(dirname(finalPath)) !== normalizeComparablePath(inputDir)
+    ) {
+      throw Object.assign(new Error('Upload target escapes /workspace/input'), { code: 'EACCES' });
+    }
+
+    renameSync(tmpPath, finalPath);
+
+    return {
+      name: finalName,
+      relPath: `input/${finalName}`,
+      path: `/workspace/input/${finalName}`,
+      size: totalBytes,
+    };
+  } catch (err) {
+    closeFdSafe();
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
 /**
  * Open a regular file using `O_NOFOLLOW` + `lstatSync`/`fstatSync` inode identity verification
  * to prevent container-to-host symlink TOCTOU races on shared directories.
@@ -589,15 +828,105 @@ export function safeReadFileNoFollow(
   }
 }
 
+const DARWIN_SYSTEM_ROOT_SYMLINKS = new Set(['/var', '/tmp', '/etc']);
+const LINUX_SYSTEM_ROOT_SYMLINKS = new Set(['/home', '/var/home', '/var/run', '/var/tmp', '/tmp']);
+
+function isPlatformSystemRootSymlink(absPath: string): boolean {
+  if (process.platform === 'darwin') {
+    return DARWIN_SYSTEM_ROOT_SYMLINKS.has(normalizeComparablePath(absPath, 'darwin'));
+  }
+  if (process.platform === 'linux') {
+    return LINUX_SYSTEM_ROOT_SYMLINKS.has(normalizeComparablePath(absPath, 'linux'));
+  }
+  return false;
+}
+
+function assertNoSymlinkAncestors(absDir: string): void {
+  let cur = resolve(absDir);
+  for (let i = 0; i < 64; i += 1) {
+    const lst = lstatSync(cur);
+    if (lst.isSymbolicLink() && !isPlatformSystemRootSymlink(cur)) {
+      throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 /**
  * Safely write or append to a regular file using `O_NOFOLLOW` + `lstatSync`/`fstatSync`,
- * rejecting existing or dangling symlinks and directories.
+ * rejecting existing or dangling symlinks and directories. When `boundaryRoot` is provided,
+ * enforces full ancestor confinement under `boundaryRoot` (using `safeWriteSharedFile` for
+ * non-append writes and `assertSafeSharedAncestors` + inode identity verification for appends).
  */
 export function safeWriteFileNoFollow(
   filePath: string,
-  data: Buffer,
-  options?: { append?: boolean; mode?: number },
+  data: Buffer | string,
+  options?: { append?: boolean; mode?: number; boundaryRoot?: string },
 ): void {
+  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+  if (options?.boundaryRoot !== undefined) {
+    if (!options.append) {
+      safeWriteSharedFile(options.boundaryRoot, filePath, buf, {
+        mode: options.mode ?? 0o644,
+        createParents: false,
+      });
+      return;
+    }
+    const { rootReal, full } = resolveSharedTargetPath(options.boundaryRoot, filePath);
+    if (
+      !isPathEqualOrInside(full, rootReal) ||
+      normalizeComparablePath(full) === normalizeComparablePath(rootReal)
+    ) {
+      throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
+    }
+    const parentDir = dirname(full);
+    assertSafeSharedAncestors(rootReal, parentDir, false);
+    try {
+      const lst = lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        throw Object.assign(new Error('Refusing to write through symbolic link'), { code: 'ELOOP' });
+      }
+      if (lst.isDirectory()) {
+        throw Object.assign(new Error('Refusing to overwrite directory'), { code: 'EISDIR' });
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    const flags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_APPEND |
+      (constants.O_NOFOLLOW ?? 0);
+    const fd = openSync(full, flags, options.mode ?? 0o644);
+    try {
+      const fst = fstatSync(fd, { bigint: true });
+      if (!fst.isFile()) {
+        throw Object.assign(new Error('Write target is not a regular file'), { code: 'EACCES' });
+      }
+      assertSafeSharedAncestors(rootReal, parentDir, false);
+      const postLst = lstatSync(full, { bigint: true });
+      const sameIdentity =
+        process.platform === 'win32'
+          ? (postLst.ino === 0n || fst.ino === 0n || fst.ino === postLst.ino) && !postLst.isSymbolicLink()
+          : fst.ino === postLst.ino && fst.dev === postLst.dev && !postLst.isSymbolicLink();
+      if (!sameIdentity) {
+        throw Object.assign(new Error('Write target changed identity during open'), { code: 'EACCES' });
+      }
+      let offset = 0;
+      while (offset < buf.length) {
+        offset += writeSync(fd, buf, offset, buf.length - offset);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+
+  assertNoSymlinkAncestors(dirname(resolve(filePath)));
   try {
     const lst = lstatSync(filePath);
     if (lst.isSymbolicLink()) {
@@ -623,8 +952,8 @@ export function safeWriteFileNoFollow(
       throw Object.assign(new Error('Write target is not a regular file'), { code: 'EACCES' });
     }
     let offset = 0;
-    while (offset < data.length) {
-      offset += writeSync(fd, data, offset, data.length - offset);
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
     }
   } finally {
     closeSync(fd);
@@ -637,28 +966,28 @@ export function safeWriteFileNoFollow(
  */
 export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void {
   const absDir = resolve(dirPath);
-  const rootReal = boundaryRoot && existsSync(boundaryRoot) ? realpathCanonical(boundaryRoot) : null;
-  if (rootReal) {
-    assertSafeSharedAncestors(rootReal, absDir, true);
+  if (boundaryRoot !== undefined) {
+    const { rootReal, full } = resolveSharedTargetPath(boundaryRoot, absDir);
+    assertSafeSharedAncestors(rootReal, full, true);
     return;
   }
-  // Walk up to nearest existing non-symlink directory, rejecting any dangling symlink ancestor
+  // Walk up to nearest existing directory, unconditionally rejecting any symlink ancestor
   const missing: string[] = [];
   let cur = absDir;
   for (let i = 0; i < 64; i += 1) {
     try {
       const lst = lstatSync(cur);
       if (lst.isSymbolicLink()) {
-        const realCur = realpathCanonical(cur);
-        if (!statSync(realCur).isDirectory()) {
-          throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
+        if (!isPlatformSystemRootSymlink(cur)) {
+          throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
         }
-        cur = realCur;
+        cur = realpathCanonical(cur);
         break;
       }
       if (!lst.isDirectory()) {
         throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
       }
+      assertNoSymlinkAncestors(cur);
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
@@ -816,7 +1145,10 @@ export function safeCopyNoFollow(
     if (lst.isFile()) {
       safeMkdirNoFollow(dirname(dst), options?.destBoundaryRoot);
       const { data } = safeReadFileNoFollow(src);
-      safeWriteFileNoFollow(dst, data, { mode: lst.mode & 0o777 });
+      safeWriteFileNoFollow(dst, data, {
+        mode: lst.mode & 0o777,
+        ...(options?.destBoundaryRoot !== undefined ? { boundaryRoot: options.destBoundaryRoot } : {}),
+      });
       return;
     }
     if (lst.isDirectory()) {
@@ -961,11 +1293,11 @@ function resolveInsideRoot(root: string, rel: string, originalRef: string): stri
   return full;
 }
 
-export function resolveSafeSpacePath(
+function parseSpacePathTarget(
   spaceDir: string,
   relPath: string,
   linkedFolders: readonly LinkedHostFolder[] = [],
-): string {
+): { root: string; rel: string; missingMountName?: string } {
   const normalized = relPath.replace(/\\/g, '/').trim();
   const externalMatch = normalized.match(/^\/?(?:projects|host)\/([^/]+)(?:\/(.*))?$/);
   if (externalMatch) {
@@ -975,13 +1307,136 @@ export function resolveSafeSpacePath(
       (f) => f.mountName === mountName || f.id === mountName,
     );
     if (!linked) {
-      throw new Error(`Host folder not found: ${mountName}`);
+      return { root: '', rel: subRel, missingMountName: mountName };
     }
-    return resolveInsideRoot(linked.hostPath, subRel, relPath);
+    return { root: linked.hostPath, rel: subRel };
   }
 
   const clean = normalized.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
-  return resolveInsideRoot(spaceDir, clean, relPath);
+  return { root: spaceDir, rel: clean };
+}
+
+export function resolveSafeSpacePathWithRoot(
+  spaceDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+): { target: string; boundaryRoot: string } {
+  const parsed = parseSpacePathTarget(spaceDir, relPath, linkedFolders);
+  if (parsed.missingMountName) {
+    throw new Error(`Host folder not found: ${parsed.missingMountName}`);
+  }
+  const resolvedRoot = resolve(parsed.root);
+  const boundaryRoot = existsSync(resolvedRoot) ? realpathCanonical(resolvedRoot) : resolvedRoot;
+  return {
+    target: resolveInsideRoot(parsed.root, parsed.rel, relPath),
+    boundaryRoot,
+  };
+}
+
+export function resolveSafeSpacePath(
+  spaceDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+): string {
+  return resolveSafeSpacePathWithRoot(spaceDir, relPath, linkedFolders).target;
+}
+
+function getCanonicalRootSync(
+  resolvedRoot: string,
+  canonicalRootCache?: Map<string, string | null>,
+): string | null {
+  if (canonicalRootCache?.has(resolvedRoot)) {
+    return canonicalRootCache.get(resolvedRoot) ?? null;
+  }
+  let realRoot: string | null = null;
+  try {
+    realRoot = realpathCanonical(resolvedRoot);
+  } catch {
+    realRoot = null;
+  }
+  canonicalRootCache?.set(resolvedRoot, realRoot);
+  return realRoot;
+}
+
+function getCanonicalRootAsync(
+  resolvedRoot: string,
+  canonicalRootCache?: Map<string, Promise<string | null>>,
+): Promise<string | null> {
+  const cached = canonicalRootCache?.get(resolvedRoot);
+  if (cached) return cached;
+  const pending = realpathCanonicalAsync(resolvedRoot).catch(() => null);
+  canonicalRootCache?.set(resolvedRoot, pending);
+  return pending;
+}
+
+/**
+ * Synchronously resolve an existing path inside `spaceDir` or a linked host folder,
+ * reusing a per-call canonical-root cache. Returns `null` on missing files/roots,
+ * dangling symlinks, or confinement failures without walking missing ancestors.
+ */
+export function resolveExistingSafeSpacePathSync(
+  spaceDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+  canonicalRootCache?: Map<string, string | null>,
+): string | null {
+  const target = parseSpacePathTarget(spaceDir, relPath, linkedFolders);
+  if (target.missingMountName) return null;
+
+  const resolvedRoot = resolve(target.root);
+  const full = resolve(resolvedRoot, target.rel);
+  if (!isPathEqualOrInside(full, resolvedRoot)) {
+    return null;
+  }
+
+  const realRoot = getCanonicalRootSync(resolvedRoot, canonicalRootCache);
+  if (!realRoot) return null;
+
+  let realFull: string;
+  try {
+    realFull = realpathCanonical(full);
+  } catch {
+    return null;
+  }
+  if (!isPathEqualOrInside(realFull, realRoot)) {
+    return null;
+  }
+  return realFull;
+}
+
+/**
+ * Asynchronously resolve an existing path inside `spaceDir` or a linked host folder,
+ * reusing a per-call canonical-root cache. Returns `null` on missing files/roots,
+ * dangling symlinks, or confinement failures without walking missing ancestors.
+ */
+export async function resolveExistingSafeSpacePathAsync(
+  spaceDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+  canonicalRootCache?: Map<string, Promise<string | null>>,
+): Promise<string | null> {
+  const target = parseSpacePathTarget(spaceDir, relPath, linkedFolders);
+  if (target.missingMountName) return null;
+
+  const resolvedRoot = resolve(target.root);
+  const full = resolve(resolvedRoot, target.rel);
+  if (!isPathEqualOrInside(full, resolvedRoot)) {
+    return null;
+  }
+
+  const realRoot = await getCanonicalRootAsync(resolvedRoot, canonicalRootCache);
+  if (!realRoot) return null;
+
+  let realFull: string;
+  try {
+    realFull = await realpathCanonicalAsync(full);
+  } catch {
+    return null;
+  }
+  if (!isPathEqualOrInside(realFull, realRoot)) {
+    return null;
+  }
+  return realFull;
 }
 
 export function resolveHostPathMapping(

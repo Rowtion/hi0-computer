@@ -205,40 +205,80 @@ export const BLOCKED_REBIND_DOMAINS = [
 
 const DEV_PORT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost$/;
 
-export function hasActiveFakeIpTunInterface(): boolean {
-  try {
-    const ifaces = networkInterfaces();
-    for (const [name, entries] of Object.entries(ifaces)) {
-      if (!entries) continue;
-      if (!/^(?:utun|tun|meta|clash|surge|wintun|sing)/i.test(name)) continue;
-      for (const item of entries) {
-        if (item.family === 'IPv4' && item.address && FAKE_IP_TUN_SUBNET.check(item.address, 'ipv4')) {
-          return true;
-        }
-      }
-    }
-  } catch {
-    // Ignore restricted environments
-  }
-  return false;
+const FAKE_IP_TUN_NAME_RE = /^(?:utun|tun|meta|clash|surge|wintun|sing)/i;
+
+export const NETWORK_INTERFACE_SNAPSHOT_TTL_MS = 3_000;
+
+interface NetworkInterfaceSnapshot {
+  capturedAt: number;
+  localIps: ReadonlySet<string>;
+  fakeIpTunDetected: boolean;
 }
 
-function collectLocalInterfaceIps(): Set<string> {
-  const ips = new Set<string>();
+let cachedNetworkInterfaceSnapshot: NetworkInterfaceSnapshot | null = null;
+let networkInterfacesProvider: () => NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces;
+let snapshotNowProvider: () => number = () => Date.now();
+
+/** @internal Test helper to reset the cached interface snapshot and optionally inject provider/clock. */
+export function resetNetworkInterfaceSnapshotCacheForTest(options?: {
+  networkInterfacesImpl?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+  nowImpl?: () => number;
+}): void {
+  cachedNetworkInterfaceSnapshot = null;
+  networkInterfacesProvider = options?.networkInterfacesImpl ?? networkInterfaces;
+  snapshotNowProvider = options?.nowImpl ?? (() => Date.now());
+}
+
+function getNetworkInterfaceSnapshot(): NetworkInterfaceSnapshot {
+  const now = snapshotNowProvider();
+  if (
+    cachedNetworkInterfaceSnapshot &&
+    now >= cachedNetworkInterfaceSnapshot.capturedAt &&
+    now - cachedNetworkInterfaceSnapshot.capturedAt < NETWORK_INTERFACE_SNAPSHOT_TTL_MS
+  ) {
+    return cachedNetworkInterfaceSnapshot;
+  }
+
+  let localIps = new Set<string>();
+  let fakeIpTunDetected = false;
   try {
-    const ifaces = networkInterfaces();
-    for (const entries of Object.values(ifaces)) {
+    const ifaces = networkInterfacesProvider();
+    for (const [name, entries] of Object.entries(ifaces)) {
       if (!entries) continue;
+      const isFakeIpTunName = FAKE_IP_TUN_NAME_RE.test(name);
       for (const item of entries) {
-        if (item.address) {
-          ips.add(item.address.split('%', 1)[0]!.toLowerCase());
+        if (!item.address) continue;
+        localIps.add(item.address.split('%', 1)[0]!.toLowerCase());
+        if (
+          !fakeIpTunDetected &&
+          isFakeIpTunName &&
+          item.family === 'IPv4' &&
+          FAKE_IP_TUN_SUBNET.check(item.address, 'ipv4')
+        ) {
+          fakeIpTunDetected = true;
         }
       }
     }
   } catch {
     // Ignore restricted environments
+    localIps = new Set<string>();
+    fakeIpTunDetected = false;
   }
-  return ips;
+
+  cachedNetworkInterfaceSnapshot = {
+    capturedAt: now,
+    localIps,
+    fakeIpTunDetected,
+  };
+  return cachedNetworkInterfaceSnapshot;
+}
+
+export function hasActiveFakeIpTunInterface(): boolean {
+  return getNetworkInterfaceSnapshot().fakeIpTunDetected;
+}
+
+function collectLocalInterfaceIps(): ReadonlySet<string> {
+  return getNetworkInterfaceSnapshot().localIps;
 }
 
 export function canonicalizeHostname(raw: string): string | null {
@@ -305,6 +345,57 @@ export function classifyResolvedAddress(
     return { allowed: false, reason: `host interface address (${ip})` };
   }
   return { allowed: true, ip, family: ver };
+}
+
+export interface CompiledAllowlist {
+  exactHosts: ReadonlySet<string>;
+  wildcardSuffixes: readonly string[];
+}
+
+/**
+ * Compile raw domain allowlist entries into an exact-host `Set` (including wildcard apexes)
+ * and a deduplicated array of pre-dotted wildcard suffixes (`.example.com`) for fast matching.
+ */
+export function compileAllowedDomains(allowedDomains: readonly string[]): CompiledAllowlist {
+  const exactHosts = new Set<string>();
+  const wildcardSet = new Set<string>();
+
+  for (const rawPattern of allowedDomains) {
+    const pat = rawPattern.trim().toLowerCase().replace(/\.+$/, '');
+    if (!pat) continue;
+    if (pat.startsWith('*.')) {
+      const suffix = pat.slice(2);
+      if (!suffix) continue;
+      exactHosts.add(suffix);
+      wildcardSet.add(`.${suffix}`);
+    } else {
+      exactHosts.add(pat);
+    }
+  }
+
+  return {
+    exactHosts,
+    wildcardSuffixes: [...wildcardSet],
+  };
+}
+
+function matchesCompiledAllowlistCanonical(canonicalHost: string, compiled: CompiledAllowlist): boolean {
+  if (!canonicalHost) return false;
+  // Bare IP literals never match domain allowlist entries
+  if (isIP(canonicalHost) !== 0) return false;
+  if (compiled.exactHosts.has(canonicalHost)) return true;
+  for (const dotSuffix of compiled.wildcardSuffixes) {
+    if (canonicalHost.endsWith(dotSuffix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function matchesCompiledAllowlist(hostname: string, compiled: CompiledAllowlist): boolean {
+  const host = canonicalizeHostname(hostname);
+  if (!host) return false;
+  return matchesCompiledAllowlistCanonical(host, compiled);
 }
 
 /**
@@ -614,6 +705,8 @@ export class HostEgressProxy {
   private browserServer: Server | null = null;
   private browserBoundPort: number | null = null;
   private readonly activeSockets = new Set<Duplex>();
+  private cachedAllowlistSnapshot: string[] | null = null;
+  private cachedCompiledAllowlist: CompiledAllowlist | null = null;
 
   constructor(options: HostEgressProxyOptions) {
     this.getPolicy = options.getPolicy;
@@ -896,6 +989,27 @@ export class HostEgressProxy {
     this.onViolation?.(ev);
   }
 
+  private getCompiledAllowlist(allowedDomains: readonly string[]): CompiledAllowlist {
+    const prev = this.cachedAllowlistSnapshot;
+    if (prev !== null && this.cachedCompiledAllowlist !== null && prev.length === allowedDomains.length) {
+      let unchanged = true;
+      for (let i = 0; i < prev.length; i += 1) {
+        if (prev[i] !== allowedDomains[i]) {
+          unchanged = false;
+          break;
+        }
+      }
+      if (unchanged) {
+        return this.cachedCompiledAllowlist;
+      }
+    }
+
+    const compiled = compileAllowedDomains(allowedDomains);
+    this.cachedAllowlistSnapshot = allowedDomains.slice();
+    this.cachedCompiledAllowlist = compiled;
+    return compiled;
+  }
+
   private async evaluateDestination(
     method: 'CONNECT' | 'HTTP',
     rawHost: string,
@@ -907,6 +1021,8 @@ export class HostEgressProxy {
   > {
     const policy = this.getPolicy();
     const canonical = canonicalizeHostname(rawHost);
+    const compiledAllowlist =
+      policy.mode === 'allowlist' && canonical ? this.getCompiledAllowlist(policy.allowedDomains) : null;
 
     // Silently reject (403, zero noisy alerts) pure Chromium-family background
     // telemetry/component-updater probes arriving from the host browser unless
@@ -915,7 +1031,7 @@ export class HostEgressProxy {
       source === 'browser' &&
       canonical &&
       isChromeHousekeepingHost(canonical) &&
-      !(policy.mode === 'allowlist' && matchesAllowedDomain(canonical, policy.allowedDomains))
+      !(compiledAllowlist && matchesCompiledAllowlistCanonical(canonical, compiledAllowlist))
     ) {
       return {
         ok: false,
@@ -948,7 +1064,7 @@ export class HostEgressProxy {
       return { ok: false, status: 400, message: 'Invalid target host' };
     }
 
-    if (policy.mode === 'allowlist' && !matchesAllowedDomain(canonical, policy.allowedDomains)) {
+    if (compiledAllowlist && !matchesCompiledAllowlistCanonical(canonical, compiledAllowlist)) {
       this.recordViolation({
         method,
         host: canonical,

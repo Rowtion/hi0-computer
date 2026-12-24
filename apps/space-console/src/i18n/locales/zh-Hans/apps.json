@@ -207,5 +207,13 @@
   "activity.historyPanel.desktopCardEmpty": "暂无历史任务",
   "activity.historyPanel.searchGroupTasks": "历史任务",
   "activity.historyPanel.searchGroupOutputs": "产出预览",
-  "activity.historyPanel.openTaskAria": "查看任务详情：{{title}}"
+  "activity.historyPanel.openTaskAria": "查看任务详情：{{title}}",
+  "outputs.upload.button": "上传文件",
+  "outputs.upload.uploading": "正在上传 {{completed}}/{{total}}…",
+  "outputs.upload.dropTitle": "松开以上传文件",
+  "outputs.upload.dropSubtitle": "将保存到 /workspace/input",
+  "outputs.upload.toastSavedTitle": "已上传至 /workspace/input",
+  "outputs.upload.toastSavedManyTitle": "已上传 {{count}} 个文件",
+  "outputs.upload.toastFailedTitle": "文件上传失败",
+  "outputs.upload.toastPartialTitle": "已上传 {{uploaded}}/{{total}} 个文件"
 }

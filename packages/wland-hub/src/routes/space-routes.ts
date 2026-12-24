@@ -1,14 +1,20 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
+  constants,
   createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
+  read,
   readdirSync,
+  renameSync,
   unlinkSync,
   utimesSync,
+  write,
   type Stats,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -24,8 +30,10 @@ import type { HostFolderLinkApprovalResult } from '../mcp-runtime.js';
 import { isUnsafeDirectOpenTarget } from '../platform.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import {
+  DEFAULT_MAX_SPACE_UPLOAD_BYTES,
   resolveSafeSpacePath,
   safeOpenRegularFileNoFollow,
+  safeStreamWriteSpaceUpload,
   validateAndPrepareSpaceDir,
   type LinkedHostFolder,
   type SpaceConfigManager,
@@ -36,9 +44,108 @@ import { readSafeSpaceSpreadsheet } from '../spreadsheet-preview.js';
 import type { VmStatus } from '../vm-driver.js';
 
 const execFileAsync = promisify(execFile);
+const readAsync = promisify(read);
+const writeAsync = promisify(write);
 
 export const THUMB_CACHE_MAX_FILES = 200;
 export const THUMB_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const MAX_THUMB_SOURCE_BYTES = 64 * 1024 * 1024;
+const THUMB_STAGING_DIR_NAME = '.staging';
+const THUMB_COPY_CHUNK_BYTES = 64 * 1024;
+
+function ensurePrivateThumbDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error('Thumbnail directory is not a regular directory');
+  }
+  if (process.platform !== 'win32') {
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error('Thumbnail directory is not owned by current user');
+    }
+    chmodSync(dirPath, 0o700);
+  }
+}
+
+async function copyFdToPrivateTempFile(
+  sourceFd: number,
+  destPath: string,
+  maxBytes: number,
+): Promise<void> {
+  const openFlags =
+    constants.O_CREAT |
+    constants.O_EXCL |
+    constants.O_WRONLY |
+    (constants.O_NOFOLLOW ?? 0);
+  const destFd = openSync(destPath, openFlags, 0o600);
+  try {
+    const chunk = Buffer.allocUnsafe(Math.min(THUMB_COPY_CHUNK_BYTES, Math.max(1, maxBytes)));
+    let bytesCopied = 0;
+    while (bytesCopied < maxBytes) {
+      const toRead = Math.min(chunk.length, maxBytes - bytesCopied);
+      const { bytesRead } = await readAsync(sourceFd, chunk, 0, toRead, bytesCopied);
+      if (bytesRead <= 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        const { bytesWritten } = await writeAsync(destFd, chunk, offset, bytesRead - offset);
+        if (bytesWritten <= 0) {
+          throw new Error('Short write while staging thumbnail source');
+        }
+        offset += bytesWritten;
+      }
+      bytesCopied += bytesRead;
+    }
+  } finally {
+    try {
+      closeSync(destFd);
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+const DISALLOWED_UPLOAD_CSRF_CONTENT_TYPE_RE =
+  /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)(?:\s*;|$)/i;
+
+function resolveConfiguredMaxUploadBytes(override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  const envVal = Number(process.env.HI0_MAX_UPLOAD_BYTES);
+  if (Number.isFinite(envVal) && envVal > 0) {
+    return Math.floor(envVal);
+  }
+  return DEFAULT_MAX_SPACE_UPLOAD_BYTES;
+}
+
+function formatUploadLimitLabel(maxBytes: number): string {
+  if (maxBytes >= 1024 * 1024) {
+    const mb = maxBytes / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+  if (maxBytes >= 1024) {
+    const kb = maxBytes / 1024;
+    return Number.isInteger(kb) ? `${kb} KB` : `${kb.toFixed(1)} KB`;
+  }
+  return `${maxBytes} bytes`;
+}
+
+function extractUploadFilename(req: IncomingMessage, url: URL): string {
+  const fromQuery = url.searchParams.get('filename') ?? url.searchParams.get('name');
+  if (fromQuery && fromQuery.trim()) {
+    return fromQuery.trim();
+  }
+  const headerRaw =
+    (typeof req.headers['x-hi0-filename'] === 'string' ? req.headers['x-hi0-filename'] : '') ||
+    (typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : '');
+  const trimmed = headerRaw.trim();
+  if (!trimmed) return '';
+  try {
+    return decodeURIComponent(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
 
 /**
  * Enforce an LRU cap (max file count & total byte budget) on `thumb-cache/`
@@ -58,6 +165,9 @@ export function pruneThumbCacheDir(
   const items: Array<{ fullPath: string; mtimeMs: number; size: number }> = [];
   let totalBytes = 0;
   for (const name of names) {
+    if (name === THUMB_STAGING_DIR_NAME || name.startsWith('.') || name.endsWith('.tmp')) {
+      continue;
+    }
     const fullPath = join(thumbDir, name);
     try {
       const st = lstatSync(fullPath);
@@ -218,7 +328,7 @@ export function streamFileWithPipeline(
     ...baseHeaders,
     'Content-Length': effectiveSize,
   });
-  pipeline(createReadStream('', { fd: openFd, autoClose: true }), res, () => {});
+  pipeline(createReadStream('', { fd: openFd, autoClose: true, start: 0 }), res, () => {});
 }
 
 export interface PendingFolderLinkItem {
@@ -279,13 +389,15 @@ export function createSpaceRouteHandler(deps: {
   getLastHumanClientId: () => string;
   onSpaceSelected: (spaceDir: string) => Promise<void> | void;
   openInFinder: (args: string[]) => Promise<void>;
+  runSips?: (args: string[], options: { timeout: number }) => Promise<void>;
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
   declaredOutputs?: { remove: (rawPath: string) => boolean };
-  broadcastOutputsSnapshot?: () => unknown[];
+  broadcastOutputsSnapshot?: () => Promise<unknown[]> | unknown[];
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
+  maxUploadBytes?: number;
 }) {
   return async function handleSpaceRoute(
     req: IncomingMessage,
@@ -704,8 +816,9 @@ export function createSpaceRouteHandler(deps: {
             return true;
           }
           const thumbCapable =
-            process.platform === 'darwin' &&
+            (process.platform === 'darwin' || Boolean(deps.runSips)) &&
             st.size > 48 * 1024 &&
+            st.size <= MAX_THUMB_SOURCE_BYTES &&
             ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif'].includes(ext);
 
           let servePath = target;
@@ -713,44 +826,83 @@ export function createSpaceRouteHandler(deps: {
           let serveStats = st;
           let serveFd = targetFd;
           if (thumbCapable) {
-            const thumbDir = deps.baseDataDir
-              ? join(resolve(deps.baseDataDir), 'thumb-cache')
-              : join(osTmpdir(), 'hi0-thumb-cache');
-            mkdirSync(thumbDir, { recursive: true });
-            const hash = createHash('sha1')
-              .update(`${target}:${Math.round(st.mtimeMs)}:${st.size}:${maxDim}`)
-              .digest('hex');
-            const outExt = ext === '.jpg' || ext === '.jpeg' ? 'jpg' : 'png';
-            const cachedPath = join(thumbDir, `${hash}.${outExt}`);
-            if (!existsSync(cachedPath)) {
-              try {
-                await execFileAsync('sips', ['-Z', String(maxDim), target, '--out', cachedPath], {
-                  timeout: 4_000,
-                });
-                pruneThumbCacheDir(thumbDir);
-              } catch {
-                // Fall back to original file
+            try {
+              const thumbDir = deps.baseDataDir
+                ? join(resolve(deps.baseDataDir), 'thumb-cache')
+                : join(osTmpdir(), 'hi0-thumb-cache');
+              ensurePrivateThumbDir(thumbDir);
+              const hash = createHash('sha1')
+                .update(`${target}:${Math.round(st.mtimeMs)}:${st.size}:${maxDim}`)
+                .digest('hex');
+              const outExt = ext === '.jpg' || ext === '.jpeg' ? 'jpg' : 'png';
+              const cachedPath = join(thumbDir, `${hash}.${outExt}`);
+              if (!existsSync(cachedPath)) {
+                const stagingDir = join(thumbDir, THUMB_STAGING_DIR_NAME);
+                ensurePrivateThumbDir(stagingDir);
+                const nonce = randomBytes(12).toString('hex');
+                const stagingInputPath = join(stagingDir, `in-${nonce}${ext}`);
+                const stagingOutputPath = join(stagingDir, `out-${nonce}.${outExt}`);
+                try {
+                  await copyFdToPrivateTempFile(
+                    targetFd,
+                    stagingInputPath,
+                    Math.min(st.size, MAX_THUMB_SOURCE_BYTES),
+                  );
+                  const sipsArgs = ['-Z', String(maxDim), stagingInputPath, '--out', stagingOutputPath];
+                  if (deps.runSips) {
+                    await deps.runSips(sipsArgs, { timeout: 4_000 });
+                  } else {
+                    await execFileAsync('sips', sipsArgs, { timeout: 4_000 });
+                  }
+                  const outStat = lstatSync(stagingOutputPath);
+                  if (!outStat.isSymbolicLink() && outStat.isFile() && outStat.size > 0) {
+                    if (process.platform !== 'win32') {
+                      try {
+                        chmodSync(stagingOutputPath, 0o600);
+                      } catch {
+                        // Non-fatal
+                      }
+                    }
+                    renameSync(stagingOutputPath, cachedPath);
+                    pruneThumbCacheDir(thumbDir);
+                  }
+                } catch {
+                  // Fall back to original safely opened fd
+                } finally {
+                  try {
+                    unlinkSync(stagingInputPath);
+                  } catch {
+                    // Ignore cleanup race
+                  }
+                  try {
+                    unlinkSync(stagingOutputPath);
+                  } catch {
+                    // Already renamed or never created
+                  }
+                }
+              } else {
+                try {
+                  const now = new Date();
+                  utimesSync(cachedPath, now, now);
+                } catch {
+                  // Non-fatal LRU mtime touch
+                }
               }
-            } else {
-              try {
-                const now = new Date();
-                utimesSync(cachedPath, now, now);
-              } catch {
-                // Non-fatal LRU mtime touch
+              if (existsSync(cachedPath)) {
+                try {
+                  const cachedOpen = safeOpenRegularFileNoFollow(cachedPath);
+                  closeSync(targetFd);
+                  targetFd = cachedOpen.fd;
+                  serveFd = cachedOpen.fd;
+                  serveStats = cachedOpen.stats;
+                  servePath = cachedPath;
+                  serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
+                } catch {
+                  // Keep original safely opened fd
+                }
               }
-            }
-            if (existsSync(cachedPath)) {
-              try {
-                const cachedOpen = safeOpenRegularFileNoFollow(cachedPath);
-                closeSync(targetFd);
-                targetFd = cachedOpen.fd;
-                serveFd = cachedOpen.fd;
-                serveStats = cachedOpen.stats;
-                servePath = cachedPath;
-                serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
-              } catch {
-                // Keep original safely opened fd
-              }
+            } catch {
+              // Fall back to original safely opened fd if thumbDir setup fails
             }
           }
           targetFd = null; // Ownership transferred to streamFileWithPipeline
@@ -996,7 +1148,7 @@ export function createSpaceRouteHandler(deps: {
 
         unlinkSync(target);
         const removedFromRegistry = deps.declaredOutputs?.remove(rel) ?? false;
-        const recentOutputs = deps.broadcastOutputsSnapshot?.();
+        const recentOutputs = await deps.broadcastOutputsSnapshot?.();
         deps.sendJson(res, 200, {
           ok: true,
           deleted: true,
@@ -1006,6 +1158,108 @@ export function createSpaceRouteHandler(deps: {
         });
       } catch (err) {
         deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/space/upload') {
+      const rawContentType =
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim() : '';
+      const mimeType = rawContentType.split(';')[0]?.trim().toLowerCase() ?? '';
+      if (
+        !mimeType ||
+        DISALLOWED_UPLOAD_CSRF_CONTENT_TYPE_RE.test(rawContentType) ||
+        mimeType !== 'application/octet-stream'
+      ) {
+        deps.sendJson(res, 415, {
+          ok: false,
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+          error: 'Content-Type must be application/octet-stream',
+        });
+        return true;
+      }
+
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+
+      const rawFilename = extractUploadFilename(req, url);
+      if (!rawFilename) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: 'filename query parameter or X-Hi0-Filename header is required',
+        });
+        return true;
+      }
+
+      const maxBytes = resolveConfiguredMaxUploadBytes(deps.maxUploadBytes);
+      const declaredLength = Number(req.headers['content-length']);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        const body = JSON.stringify({
+          ok: false,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: `File exceeds maximum allowed size of ${formatUploadLimitLabel(maxBytes)}`,
+          maxBytes,
+        });
+        res.writeHead(413, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          Connection: 'close',
+        });
+        res.end(body, () => {
+          if (!req.readableEnded) req.destroy();
+        });
+        return true;
+      }
+
+      try {
+        const saved = await safeStreamWriteSpaceUpload({
+          spaceDir: spaceRoot,
+          rawFilename,
+          stream: req,
+          maxBytes,
+        });
+        deps.sendJson(res, 200, {
+          ok: true,
+          name: saved.name,
+          relPath: saved.relPath,
+          path: saved.path,
+          size: saved.size,
+          byteLength: saved.size,
+        });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EFBIG') {
+          const body = JSON.stringify({
+            ok: false,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: `File exceeds maximum allowed size of ${formatUploadLimitLabel(maxBytes)}`,
+            maxBytes,
+          });
+          res.writeHead(413, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body),
+            Connection: 'close',
+          });
+          res.end(body, () => {
+            if (!req.readableEnded) req.destroy();
+          });
+          return true;
+        }
+        if (code === 'ELOOP' || code === 'EACCES' || code === 'ENOTDIR') {
+          deps.sendJson(res, 403, {
+            ok: false,
+            code: 'FORBIDDEN_UPLOAD_TARGET',
+            error: (err as Error).message,
+          });
+          return true;
+        }
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: (err as Error).message || 'Upload failed',
+        });
       }
       return true;
     }

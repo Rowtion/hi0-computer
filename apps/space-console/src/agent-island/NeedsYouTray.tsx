@@ -92,6 +92,7 @@ export interface NeedsYouTrayProps {
   allowingDomain?: boolean;
   onAllowDomain?: (domain: string) => void;
   onDismissDomain?: (domain: string) => void;
+  onOpenNetworkSettings?: () => void;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
   decidingApprovalId?: string | null;
   onDecideApproval?: (
@@ -115,6 +116,7 @@ export function NeedsYouTray({
   allowingDomain = false,
   onAllowDomain,
   onDismissDomain,
+  onOpenNetworkSettings,
   pendingApprovals = [],
   decidingApprovalId = null,
   onDecideApproval,
@@ -416,6 +418,20 @@ export function NeedsYouTray({
                   {t('drawer.state.blockedDomain', { domain: blockedEgressDomain })}
                 </strong>
               </div>
+              {onOpenNetworkSettings ? (
+                <button
+                  type="button"
+                  className="hi0-di-alert__link"
+                  data-action="manage-firewall"
+                  aria-label={t('drawer.action.manageFirewallAria')}
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    onOpenNetworkSettings();
+                  }}
+                >
+                  {t('drawer.action.manageFirewall')}
+                </button>
+              ) : null}
               {onAllowDomain ? (
                 <button
                   type="button"

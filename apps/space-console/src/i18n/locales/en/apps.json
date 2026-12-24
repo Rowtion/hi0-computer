@@ -207,5 +207,13 @@
   "activity.historyPanel.desktopCardEmpty": "No recent tasks",
   "activity.historyPanel.searchGroupTasks": "Tasks",
   "activity.historyPanel.searchGroupOutputs": "Output Previews",
-  "activity.historyPanel.openTaskAria": "Open task: {{title}}"
+  "activity.historyPanel.openTaskAria": "Open task: {{title}}",
+  "outputs.upload.button": "Upload files",
+  "outputs.upload.uploading": "Uploading {{completed}}/{{total}}…",
+  "outputs.upload.dropTitle": "Drop files to upload",
+  "outputs.upload.dropSubtitle": "Saved to /workspace/input",
+  "outputs.upload.toastSavedTitle": "Uploaded to /workspace/input",
+  "outputs.upload.toastSavedManyTitle": "Uploaded {{count}} files",
+  "outputs.upload.toastFailedTitle": "File upload failed",
+  "outputs.upload.toastPartialTitle": "Uploaded {{uploaded}} of {{total}} files"
 }

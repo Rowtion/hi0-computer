@@ -1,0 +1,415 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, verify, and generate release artifacts without publishing a GitHub Release'
+        type: boolean
+        default: true
+      draft:
+        description: 'Create or update as a draft GitHub Release (ignored when dry_run is true)'
+        type: boolean
+        default: false
+      tag:
+        description: 'Optional version tag override for manual runs (defaults to v<package.json version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate Release Tag & Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag matches package.json version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          set -euo pipefail
+
+          PKG_VERSION="$(node -p "String(require('./package.json').version || '').trim()")"
+          if [[ -z "$PKG_VERSION" ]]; then
+            echo "Error: package.json is missing a valid version." >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+            SHOULD_PUBLISH="true"
+            IS_DRAFT="false"
+          else
+            if [[ -n "${INPUT_TAG:-}" ]]; then
+              TAG="$INPUT_TAG"
+            else
+              TAG="v${PKG_VERSION}"
+            fi
+            if [[ "${INPUT_DRY_RUN:-true}" == "true" ]]; then
+              SHOULD_PUBLISH="false"
+              IS_DRAFT="false"
+            else
+              SHOULD_PUBLISH="true"
+              if [[ "${INPUT_DRAFT:-false}" == "true" ]]; then
+                IS_DRAFT="true"
+              else
+                IS_DRAFT="false"
+              fi
+            fi
+          fi
+
+          if [[ "$TAG" != v* ]]; then
+            echo "Error: Release tag '$TAG' must start with 'v'." >&2
+            exit 1
+          fi
+
+          TAG_VERSION="${TAG#v}"
+          if [[ "$TAG_VERSION" != "$PKG_VERSION" ]]; then
+            echo "Error: Tag version '$TAG_VERSION' (from '$TAG') does not match package.json version '$PKG_VERSION'." >&2
+            exit 1
+          fi
+
+          if ! node -e 'const v = process.argv[1]; process.exit(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.test(v) ? 0 : 1);' "$TAG_VERSION"; then
+            echo "Error: Version '$TAG_VERSION' is not valid SemVer." >&2
+            exit 1
+          fi
+
+          if [[ "$TAG_VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "Validated release metadata: tag=$TAG version=$TAG_VERSION prerelease=$PRERELEASE should_publish=$SHOULD_PUBLISH is_draft=$IS_DRAFT"
+          {
+            echo "version=$TAG_VERSION"
+            echo "tag=$TAG"
+            echo "prerelease=$PRERELEASE"
+            echo "should_publish=$SHOULD_PUBLISH"
+            echo "is_draft=$IS_DRAFT"
+          } >> "$GITHUB_OUTPUT"
+
+  package-macos:
+    name: Package macOS DMG (arm64)
+    needs: [validate]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.29.3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Configure optional macOS Developer ID signing & notarization
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERTIFICATE_P12:-}" || -z "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
+            echo "Developer ID signing secrets not configured; proceeding with ad-hoc signing."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/hi0-release.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/hi0-dev-id.p12"
+
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "${MACOS_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+          echo "HI0_CODESIGN_IDENTITY=$MACOS_CODESIGN_IDENTITY" >> "$GITHUB_ENV"
+          echo "HI0_TEMP_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+          if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            NOTARY_PROFILE="hi0-release-notary"
+            xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --keychain "$KEYCHAIN_PATH"
+            echo "HI0_NOTARY_PROFILE=$NOTARY_PROFILE" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build self-contained Hi0.app and macOS DMG (headless)
+        shell: bash
+        env:
+          HI0_VERSION: ${{ needs.validate.outputs.version }}
+          HI0_DMG_HEADLESS: '1'
+        run: bash scripts/build-dmg.sh
+
+      - name: Verify macOS app bundle & DMG freshness
+        shell: bash
+        run: node scripts/verify-release.mjs --require-dmg --offline
+
+      - name: Clean up temporary macOS signing keychain
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${HI0_TEMP_KEYCHAIN:-}" && -f "$HI0_TEMP_KEYCHAIN" ]]; then
+            security delete-keychain "$HI0_TEMP_KEYCHAIN" || true
+          fi
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi0-macos-arm64
+          path: dist/Hi0-*.dmg
+          retention-days: 7
+          if-no-files-found: error
+
+  package-windows:
+    name: Package Windows Installer (${{ matrix.arch }})
+    needs: [validate]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rust_target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.29.3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: pnpm
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test Rust win-shell unit tests
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          Push-Location apps/win-shell
+          try {
+            cargo test --target $env:RUST_TARGET
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Ensure Inno Setup 6 compiler (ISCC) is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultIscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            if (Test-Path $defaultIscc) {
+              Write-Host "Using preinstalled Inno Setup 6: $defaultIscc"
+            } else {
+              Write-Host "Installing Inno Setup 6 via Chocolatey..."
+              choco install innosetup -y --no-progress
+            }
+          } else {
+            Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
+          }
+
+      - name: Build self-contained Hi0 Windows installer & portable ZIP
+        shell: pwsh
+        env:
+          HI0_VERSION: ${{ needs.validate.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: pwsh -File scripts/build-win.ps1 -Arch $env:TARGET_ARCH
+
+      - name: E2E smoke-test Windows installer, Hi0.exe, Hub, MCP stdio & uninstaller
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: pwsh -File scripts/e2e-win-smoke.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi0-windows-${{ matrix.arch }}
+          path: |
+            dist/Hi0-*-win-${{ matrix.arch }}-setup.exe
+            dist/Hi0-*-win-${{ matrix.arch }}-portable.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Generate Manifest, Attest & Publish Release
+    needs: [validate, package-macos, package-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.29.3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hi0-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify expected installer assets are present
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          for f in \
+            "release-assets/Hi0-${RELEASE_VERSION}.dmg" \
+            "release-assets/Hi0-${RELEASE_VERSION}-win-x64-setup.exe" \
+            "release-assets/Hi0-${RELEASE_VERSION}-win-x64-portable.zip"
+          do
+            if [[ ! -f "$f" ]]; then
+              echo "Error: Expected release asset missing: $f" >&2
+              exit 1
+            fi
+          done
+
+      - name: Generate SHA256SUMS.txt and signed latest.json
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_REPO: ${{ github.repository }}
+          HI0_UPDATE_PRIVATE_KEY: ${{ secrets.HI0_UPDATE_PRIVATE_KEY }}
+          HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          node --import tsx scripts/generate-release-manifest.mjs \
+            --assets-dir release-assets \
+            --out-dir release-assets \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --repo "$RELEASE_REPO"
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+          cat release-assets/latest.json
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi0-release-bundle
+          path: release-assets/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Generate GitHub build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/Hi0-*.dmg
+            release-assets/Hi0-*.exe
+            release-assets/Hi0-*.zip
+
+      - name: Create or update GitHub Release and upload assets
+        if: needs.validate.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.validate.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(
+            "release-assets/Hi0-${RELEASE_VERSION}.dmg"
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-setup.exe
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-portable.zip
+            "release-assets/SHA256SUMS.txt"
+            "release-assets/latest.json"
+          )
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release $RELEASE_TAG..."
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+            EDIT_ARGS=(--title "Hi0 ${RELEASE_TAG}")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false)
+            fi
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              EDIT_ARGS+=(--draft)
+            else
+              EDIT_ARGS+=(--draft=false)
+            fi
+            gh release edit "$RELEASE_TAG" "${EDIT_ARGS[@]}"
+          else
+            echo "Creating GitHub Release $RELEASE_TAG..."
+            CREATE_ARGS=(
+              --title "Hi0 ${RELEASE_TAG}"
+              --generate-notes
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
+          fi

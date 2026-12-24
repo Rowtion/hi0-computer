@@ -218,22 +218,63 @@ pub fn clear_pending_update_handoff() {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct PendingUpdateHandoff {
-    #[serde(rename = "scriptPath")]
-    script_path: String,
-    #[serde(rename = "shellPid")]
-    shell_pid: Option<u32>,
-    #[serde(rename = "createdAt")]
-    created_at: Option<u64>,
+pub fn resolve_updates_root_dir(hi0_data_dir: Option<&str>, fallback_app_data: &Path) -> PathBuf {
+    if let Some(raw) = hi0_data_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("downloads").join("updates");
+        }
+    }
+    fallback_app_data.join("downloads").join("updates")
+}
+
+pub fn windows_updates_root_dir() -> PathBuf {
+    let env_dir = env::var("HI0_DATA_DIR").ok();
+    resolve_updates_root_dir(env_dir.as_deref(), &app_data_dir())
+}
+
+pub fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUpdateHandoff {
+    pub staged_exe_path: String,
+    pub staging_root_dir: String,
+    pub target_install_dir: String,
+    pub shell_pid: Option<u32>,
+    pub created_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedUpdateHandoff {
+    pub staged_exe_path: PathBuf,
+    pub staging_root_dir: PathBuf,
+    pub target_install_dir: PathBuf,
+    pub shell_pid: u32,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedUpdateRunner {
+    pub runner_exe_path: PathBuf,
+    pub manifest_path: PathBuf,
 }
 
 pub fn validate_pending_update_handoff(
     raw_json: &str,
     expected_shell_pid: u32,
-    temp_root: &Path,
+    updates_root: &Path,
     now_ms: u64,
-) -> Option<PathBuf> {
+) -> Option<ValidatedUpdateHandoff> {
     let parsed: PendingUpdateHandoff = serde_json::from_str(raw_json.trim()).ok()?;
     if parsed.shell_pid != Some(expected_shell_pid) {
         return None;
@@ -242,28 +283,62 @@ pub fn validate_pending_update_handoff(
     if now_ms.saturating_sub(created_at) > 300_000 || created_at > now_ms.saturating_add(60_000) {
         return None;
     }
-    let script_path = PathBuf::from(parsed.script_path.trim());
-    let file_name = script_path.file_name()?.to_str()?;
-    if !file_name.eq_ignore_ascii_case("apply-update.ps1") {
+
+    let staging_root_dir = PathBuf::from(parsed.staging_root_dir.trim());
+    let staging_dir_name = staging_root_dir.file_name()?.to_str()?;
+    if !staging_dir_name
+        .to_ascii_lowercase()
+        .starts_with("hi0-win-update-stage-")
+    {
         return None;
     }
-    let parent_name = script_path.parent()?.file_name()?.to_str()?;
-    if !parent_name.to_ascii_lowercase().starts_with("hi0-apply-") {
+    let staging_meta = fs::symlink_metadata(&staging_root_dir).ok()?;
+    if !staging_meta.file_type().is_dir() {
         return None;
     }
-    let meta = fs::symlink_metadata(&script_path).ok()?;
-    if !meta.file_type().is_file() {
+
+    let staged_exe_path = PathBuf::from(parsed.staged_exe_path.trim());
+    let exe_name = staged_exe_path.file_name()?.to_str()?.to_ascii_lowercase();
+    if !exe_name.starts_with("hi0-") || !exe_name.ends_with(".exe") {
         return None;
     }
-    let canon_temp = fs::canonicalize(temp_root).ok()?;
-    let canon_script = fs::canonicalize(&script_path).ok()?;
-    if !canon_script.starts_with(&canon_temp) {
+    let exe_meta = fs::symlink_metadata(&staged_exe_path).ok()?;
+    if !exe_meta.file_type().is_file() {
         return None;
     }
-    Some(canon_script)
+
+    let canon_updates_root = fs::canonicalize(updates_root).ok()?;
+    let canon_staging_root = fs::canonicalize(&staging_root_dir).ok()?;
+    let canon_staged_exe = fs::canonicalize(&staged_exe_path).ok()?;
+    if canon_staging_root == canon_updates_root
+        || !canon_staging_root.starts_with(&canon_updates_root)
+    {
+        return None;
+    }
+    if !canon_staged_exe.starts_with(&canon_staging_root) {
+        return None;
+    }
+
+    let target_install_dir = PathBuf::from(parsed.target_install_dir.trim());
+    let target_meta = fs::symlink_metadata(&target_install_dir).ok()?;
+    if !target_meta.file_type().is_dir() {
+        return None;
+    }
+    if !target_install_dir.join("Hi0.exe").is_file() {
+        return None;
+    }
+    let canon_target_dir = fs::canonicalize(&target_install_dir).ok()?;
+
+    Some(ValidatedUpdateHandoff {
+        staged_exe_path: strip_win_verbatim_prefix(&canon_staged_exe),
+        staging_root_dir: strip_win_verbatim_prefix(&canon_staging_root),
+        target_install_dir: strip_win_verbatim_prefix(&canon_target_dir),
+        shell_pid: expected_shell_pid,
+        created_at,
+    })
 }
 
-pub fn consume_pending_update_script() -> Option<PathBuf> {
+pub fn consume_pending_update_handoff() -> Option<ValidatedUpdateHandoff> {
     let handoff_path = pending_update_handoff_path();
     let raw = fs::read_to_string(&handoff_path).ok()?;
     let _ = fs::remove_file(&handoff_path);
@@ -271,25 +346,73 @@ pub fn consume_pending_update_script() -> Option<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    validate_pending_update_handoff(&raw, std::process::id(), &env::temp_dir(), now_ms)
+    validate_pending_update_handoff(
+        &raw,
+        std::process::id(),
+        &windows_updates_root_dir(),
+        now_ms,
+    )
 }
 
-pub fn spawn_detached_update_script(script_path: &Path) -> std::io::Result<()> {
+pub fn resolve_updater_helper_exe(target_install_dir: &Path) -> Option<PathBuf> {
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            let sibling = dir.join("hi0-updater.exe");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let installed = target_install_dir.join("hi0-updater.exe");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    None
+}
+
+pub fn prepare_staged_updater_runner_from(
+    handoff: &ValidatedUpdateHandoff,
+    source_updater_exe: &Path,
+) -> std::io::Result<PreparedUpdateRunner> {
+    let runner_exe_path = handoff.staging_root_dir.join("hi0-updater.exe");
+    fs::copy(source_updater_exe, &runner_exe_path)?;
+
+    let manifest_path = handoff.staging_root_dir.join("update-handoff.json");
+    let manifest_payload = PendingUpdateHandoff {
+        staged_exe_path: handoff.staged_exe_path.to_string_lossy().into_owned(),
+        staging_root_dir: handoff.staging_root_dir.to_string_lossy().into_owned(),
+        target_install_dir: handoff.target_install_dir.to_string_lossy().into_owned(),
+        shell_pid: Some(handoff.shell_pid),
+        created_at: Some(handoff.created_at),
+    };
+    let manifest_json = serde_json::to_string(&manifest_payload)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    fs::write(&manifest_path, manifest_json)?;
+
+    Ok(PreparedUpdateRunner {
+        runner_exe_path,
+        manifest_path,
+    })
+}
+
+pub fn prepare_staged_updater_runner(
+    handoff: &ValidatedUpdateHandoff,
+) -> std::io::Result<PreparedUpdateRunner> {
+    let source = resolve_updater_helper_exe(&handoff.target_install_dir).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "hi0-updater.exe not found next to Hi0.exe",
+        )
+    })?;
+    prepare_staged_updater_runner_from(handoff, &source)
+}
+
+pub fn spawn_detached_updater_runner(prepared: &PreparedUpdateRunner) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        let ps_exe = system_powershell_exe();
-        let args = [
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ];
-        let mut cmd = Command::new(&ps_exe);
-        cmd.args(args)
-            .arg(script_path)
+        let mut cmd = Command::new(&prepared.runner_exe_path);
+        cmd.arg("--manifest")
+            .arg(&prepared.manifest_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -301,10 +424,10 @@ pub fn spawn_detached_update_script(script_path: &Path) -> std::io::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 // Fallback when an outer job (e.g. CI runner / Windows PCA) forbids breakaway;
                 // Hi0.exe has already closed its own JobObjectGuard before invoking this helper.
-                let mut fallback = Command::new(&ps_exe);
+                let mut fallback = Command::new(&prepared.runner_exe_path);
                 fallback
-                    .args(args)
-                    .arg(script_path)
+                    .arg("--manifest")
+                    .arg(&prepared.manifest_path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -317,7 +440,7 @@ pub fn spawn_detached_update_script(script_path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = script_path;
+        let _ = prepared;
         Ok(())
     }
 }
@@ -685,7 +808,10 @@ pub fn spawn_hub_process(
         .stdout(Stdio::piped());
 
     // Expose installed app directory (containing Hi0.exe + runtime/) to enable Windows in-app self-update
+    // and wire the current executable as the Windows DPAPI secret vault helper for wland-hub.
     if let Ok(exe_path) = env::current_exe() {
+        cmd.env("HI0_SECRET_VAULT_HELPER", &exe_path)
+            .env("HI0_SECRET_VAULT_BACKEND", "windows-dpapi");
         if let Some(install_dir) = exe_path.parent() {
             if install_dir.join("runtime").is_dir() {
                 cmd.env("HI0_APP_BUNDLE_PATH", install_dir);
