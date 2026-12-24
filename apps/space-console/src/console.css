@@ -2244,6 +2244,33 @@
   height: var(--hi0-win-caption-height);
 }
 
+/* Shared per-overlay native desktop shell top drag strip */
+.hi0-overlay-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  pointer-events: none;
+  user-select: none;
+}
+
+:root[data-hi0-shell='macos'] .hi0-overlay-drag-strip {
+  left: 78px;
+  pointer-events: auto;
+}
+
+:root[data-hi0-shell='windows'] .hi0-overlay-drag-strip {
+  right: 138px;
+  pointer-events: auto;
+}
+
+:root[data-hi0-fullscreen='true'] .hi0-overlay-drag-strip {
+  display: none;
+  height: 0;
+  pointer-events: none;
+}
+
 .hi0-shell-win-controls {
   position: fixed;
   top: 0;

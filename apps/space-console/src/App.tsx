@@ -24,6 +24,7 @@ import {
 import { MacScrollArea } from './components/MacScrollArea';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
 import { DockOutputsStack } from './components/DockOutputsStack';
+import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { SpaceIdleHome } from './components/SpaceIdleHome';
@@ -3633,7 +3634,9 @@ export function App() {
             ev.preventDefault();
             ev.stopPropagation();
           }}
-        />
+        >
+          <OverlayDragStrip zIndex={4240} />
+        </div>
       ) : null}
 
       {/* Invisible native top drag strip + always-on Windows caption controls + Centered Floating Status Capsule */}
@@ -4030,6 +4033,7 @@ export function App() {
             }
           }}
         >
+          <OverlayDragStrip />
           <div className="hi0-launcher__sheet">
             <div className="hi0-launcher__header">
               <form

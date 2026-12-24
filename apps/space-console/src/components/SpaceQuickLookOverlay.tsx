@@ -41,6 +41,7 @@ import {
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button, Dialog, DialogContent } from '../ui';
+import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
   type QuickLookOriginRect,
@@ -850,6 +851,8 @@ function SpaceQuickLookOverlayBody({
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4321} />
+
           {/* Close button */}
           <button
             type="button"

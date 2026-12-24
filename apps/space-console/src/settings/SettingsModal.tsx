@@ -17,9 +17,11 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Badge, Button, Dialog, DialogContent, SegmentedControl } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -395,6 +397,11 @@ export function SettingsModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
+      {typeof document !== 'undefined' ? (
+        createPortal(<OverlayDragStrip zIndex={5002} />, document.body)
+      ) : (
+        <OverlayDragStrip zIndex={5002} />
+      )}
       <DialogContent
         layout="sheet"
         hideHeader
@@ -403,6 +410,12 @@ export function SettingsModal({
         overlayClassName="hi0-macset-backdrop"
         className="hi0-macset-shell"
         onEscapeKeyDown={(ev) => ev.preventDefault()}
+        onPointerDownOutside={(ev) => {
+          const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
+          if (target?.closest?.('.hi0-overlay-drag-strip')) {
+            ev.preventDefault();
+          }
+        }}
       >
         <div className="hi0-macset">
           {ENABLE_LEGACY_GUI_PREFS ? (

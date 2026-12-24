@@ -3,6 +3,7 @@ import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
 import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
+import { useWindowDrag } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -113,6 +114,9 @@ export const NativeAppManager = memo(function NativeAppManager({
     return t('outputs.host.openFolder');
   }, [t, locale]);
   const [searchSignal, setSearchSignal] = useState(0);
+  const headerDragProps = useWindowDrag({
+    excludeSelector: 'button, a, input, [role="tab"], .hi0-act-fullscreen__actions',
+  });
 
   const st = windows.activity;
   const isOpen = Boolean(st?.open && !st.minimized);
@@ -149,7 +153,7 @@ export const NativeAppManager = memo(function NativeAppManager({
           exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
           transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.22, 1, 0.36, 1] }}
         >
-          <header className="hi0-act-fullscreen__header">
+          <header className="hi0-act-fullscreen__header" {...headerDragProps}>
             <div className="hi0-act-fullscreen__brand">
               <History size={14.5} strokeWidth={1.9} aria-hidden="true" />
               <span>{t('activity.historyPanel.title')}</span>
