@@ -1,15 +1,62 @@
-import { useEffect, useRef, useState } from 'react';
-import type { WindowEntry } from 'wland/client';
-import type { BrowserTabItem } from './Hi0BrowserWindow';
-import type { LiveActivityHighlight } from '../types/activity';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { Button } from '../ui';
 import {
-  appendViewerTokenToUrl,
-  getMcpViewerToken,
-  hubFetch,
-  onMcpViewerTokenChange,
-  requestMcpViewerTokenRefresh,
-} from '../lib/hub-auth';
+  buildHostBrowserWsUrl,
+  computeContainedRect,
+  computeReconnectDelayMs,
+  createHostBrowserWindowEntry,
+  createManagedHostBrowserSocket,
+  HOST_BROWSER_HIDDEN_SLEEP_MS,
+  normalizeHostBrowserActiveSurface,
+  reconcileHostBrowserTabs,
+  resolveHostBrowserPointerHighlight,
+  resolveHostBrowserSurfaceHandoff,
+  shouldHideWaylandStatusPill,
+  shouldSleepHostBrowserStream,
+  useHostBrowserController,
+  type BrowserBackendKind,
+  type ContainedRect,
+  type HostBrowserActiveSurface,
+  type HostBrowserContextRequest,
+  type HostBrowserCursorMessage,
+  type HostBrowserDownloadNotice,
+  type HostBrowserStateMessage,
+  type HostBrowserStatusResponse,
+  type HostBrowserSurfaceHandoffDecision,
+  type HostBrowserSurfaceHandoffInput,
+  type HostBrowserUnavailableReason,
+  type HostBrowserViewportSize,
+  type UseHostBrowserControllerOptions,
+} from './host-browser-helpers';
+
+export {
+  buildHostBrowserWsUrl,
+  computeContainedRect,
+  computeReconnectDelayMs,
+  createHostBrowserWindowEntry,
+  HOST_BROWSER_HIDDEN_SLEEP_MS,
+  normalizeHostBrowserActiveSurface,
+  reconcileHostBrowserTabs,
+  resolveHostBrowserPointerHighlight,
+  resolveHostBrowserSurfaceHandoff,
+  shouldHideWaylandStatusPill,
+  shouldSleepHostBrowserStream,
+  useHostBrowserController,
+  type BrowserBackendKind,
+  type ContainedRect,
+  type HostBrowserActiveSurface,
+  type HostBrowserContextRequest,
+  type HostBrowserCursorMessage,
+  type HostBrowserDownloadNotice,
+  type HostBrowserStateMessage,
+  type HostBrowserStatusResponse,
+  type HostBrowserSurfaceHandoffDecision,
+  type HostBrowserSurfaceHandoffInput,
+  type HostBrowserUnavailableReason,
+  type HostBrowserViewportSize,
+  type UseHostBrowserControllerOptions,
+};
 
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
@@ -23,67 +70,6 @@ export const MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT = 640;
 export const MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT = 1800;
 export const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
 export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
-
-export type BrowserBackendKind = 'host-cdp';
-export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
-export type HostBrowserUnavailableReason =
-  | 'no_host_browser'
-  | 'disabled'
-  | 'launch_failed';
-
-export interface HostBrowserViewportSize {
-  width: number;
-  height: number;
-  dpr: number;
-}
-
-export interface HostBrowserDownloadNotice {
-  id: string;
-  filename: string;
-  completedAt: number;
-}
-
-export interface HostBrowserContextRequest {
-  clientX: number;
-  clientY: number;
-  viewportX: number;
-  viewportY: number;
-}
-
-export interface HostBrowserStatusResponse {
-  ok: boolean;
-  backend: BrowserBackendKind | string;
-  available: boolean;
-  unavailableReason?: HostBrowserUnavailableReason | null;
-  previewOrigin?: string | null;
-  newTabUrl?: string | null;
-  running: boolean;
-  activeTabId: string | null;
-  tabCount: number;
-  viewport: HostBrowserViewportSize;
-  lastDownload?: HostBrowserDownloadNotice | null;
-  activeSurface?: HostBrowserActiveSurface;
-}
-
-export interface HostBrowserStateMessage {
-  type: 'state';
-  backend: 'host-cdp';
-  running: boolean;
-  tabs: BrowserTabItem[];
-  activeTabId: string | null;
-  viewport: HostBrowserViewportSize;
-  lastDownload?: HostBrowserDownloadNotice | null;
-  activeSurface?: HostBrowserActiveSurface;
-  hasDesktopViewer?: boolean;
-}
-
-export interface HostBrowserCursorMessage {
-  type: 'cursor';
-  x: number;
-  y: number;
-  action?: string;
-  ts: number;
-}
 
 export interface DecodedHostBrowserFrame {
   magic: number;
@@ -104,14 +90,6 @@ export interface RectLike {
 export interface ViewportSizeLike {
   width: number;
   height: number;
-}
-
-export interface ContainedRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  scale: number;
 }
 
 export type HostBrowserMouseButton = 'left' | 'right' | 'middle';
@@ -409,161 +387,6 @@ export function resolveHostBrowserTargetViewport(opts: {
   return clampBrowserViewportSize(opts.width, opts.height);
 }
 
-export function normalizeHostBrowserActiveSurface(
-  value: unknown,
-): HostBrowserActiveSurface | undefined {
-  if (value === 'host-browser' || value === 'wayland' || value === null) {
-    return value;
-  }
-  return undefined;
-}
-
-export interface HostBrowserSurfaceHandoffInput {
-  isHostBrowserMode: boolean;
-  hasBrowserTabs: boolean;
-  activeSurface: HostBrowserActiveSurface;
-  isAgentControl: boolean;
-  visibleWaylandCount: number;
-  waylandWindowZIndices: readonly number[];
-  currentBrowserZ: number;
-  currentBrowserFocused: boolean;
-  currentBrowserMinimized: boolean;
-  currentBrowserYielded: boolean;
-  waylandWindowActivatedInAgentControl?: boolean;
-}
-
-export interface HostBrowserSurfaceHandoffDecision {
-  action: 'yield' | 'lower' | 'raise' | 'none';
-  nextYielded: boolean;
-  nextMinimized: boolean;
-  nextFocused: boolean;
-  loweredZIndex?: number;
-}
-
-/**
- * Compute z-order handoff between the Host GPU Browser window (`<Hi0BrowserWindow>`)
- * and Wayland Linux application windows based on Hub's `activeSurface` signal and control state (D12).
- *
- * Host Browser is NEVER hidden via `visibility: hidden` when a Wayland app takes focus:
- * it lowers cleanly behind visible Wayland windows so split-screen and human takeover reveal it naturally.
- */
-export function resolveHostBrowserSurfaceHandoff(
-  input: HostBrowserSurfaceHandoffInput,
-): HostBrowserSurfaceHandoffDecision {
-  if (!input.isHostBrowserMode || !input.hasBrowserTabs) {
-    return {
-      action: 'none',
-      nextYielded: false,
-      nextMinimized: input.currentBrowserMinimized,
-      nextFocused: input.currentBrowserFocused,
-    };
-  }
-
-  const validWaylandZs = input.waylandWindowZIndices.filter(
-    (z) => typeof z === 'number' && Number.isFinite(z) && z > 0,
-  );
-  const minWaylandZ = validWaylandZs.length > 0 ? Math.min(...validWaylandZs) : null;
-  const loweredZIndex =
-    minWaylandZ !== null
-      ? Math.max(1, minWaylandZ - 1)
-      : Math.max(1, Math.min(input.currentBrowserZ, 99));
-
-  if (input.activeSurface === 'host-browser') {
-    return {
-      action: 'raise',
-      nextYielded: false,
-      nextMinimized: false,
-      nextFocused: true,
-    };
-  }
-
-  const waylandDemandsStage =
-    input.activeSurface === 'wayland' ||
-    (input.isAgentControl && Boolean(input.waylandWindowActivatedInAgentControl));
-
-  if (waylandDemandsStage) {
-    if (input.visibleWaylandCount > 0) {
-      return {
-        action: 'lower',
-        nextYielded: false,
-        nextMinimized: input.currentBrowserMinimized,
-        nextFocused: false,
-        loweredZIndex,
-      };
-    }
-    if (input.currentBrowserYielded) {
-      return {
-        action: 'raise',
-        nextYielded: false,
-        nextMinimized: input.currentBrowserMinimized,
-        nextFocused: !input.currentBrowserMinimized,
-      };
-    }
-    return {
-      action: 'none',
-      nextYielded: false,
-      nextMinimized: input.currentBrowserMinimized,
-      nextFocused: input.currentBrowserFocused,
-    };
-  }
-
-  if (input.currentBrowserYielded) {
-    return {
-      action: 'raise',
-      nextYielded: false,
-      nextMinimized: input.currentBrowserMinimized,
-      nextFocused: !input.currentBrowserMinimized,
-    };
-  }
-
-  return {
-    action: 'none',
-    nextYielded: false,
-    nextMinimized: input.currentBrowserMinimized,
-    nextFocused: input.currentBrowserFocused,
-  };
-}
-
-/**
- * Compute centered contain-fit display rect for a remote browser viewport inside a container.
- */
-export function computeContainedRect(
-  containerWidth: number,
-  containerHeight: number,
-  contentWidth: number,
-  contentHeight: number,
-): ContainedRect {
-  if (
-    !Number.isFinite(containerWidth) ||
-    !Number.isFinite(containerHeight) ||
-    containerWidth <= 0 ||
-    containerHeight <= 0
-  ) {
-    return { left: 0, top: 0, width: 0, height: 0, scale: 1 };
-  }
-  if (
-    !Number.isFinite(contentWidth) ||
-    !Number.isFinite(contentHeight) ||
-    contentWidth <= 0 ||
-    contentHeight <= 0
-  ) {
-    return {
-      left: 0,
-      top: 0,
-      width: Math.round(containerWidth),
-      height: Math.round(containerHeight),
-      scale: 1,
-    };
-  }
-
-  const scale = Math.min(containerWidth / contentWidth, containerHeight / contentHeight);
-  const width = Math.max(1, Math.round(contentWidth * scale));
-  const height = Math.max(1, Math.round(contentHeight * scale));
-  const left = Math.max(0, Math.round((containerWidth - width) / 2));
-  const top = Math.max(0, Math.round((containerHeight - height) / 2));
-  return { left, top, width, height, scale };
-}
-
 /**
  * Map a DOM client pointer coordinate (clientX, clientY) relative to the rendered canvas rect
  * into remote browser CSS viewport pixel coordinates, clamped to [0, viewport].
@@ -742,6 +565,23 @@ export interface HostBrowserImeInputEventLike {
   data?: string | null;
 }
 
+export function isHostBrowserExitShortcut(ev: {
+  key: string;
+  code?: string;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+}): boolean {
+  return (
+    (ev.key === 'Escape' || ev.code === 'Escape') &&
+    Boolean(ev.shiftKey) &&
+    !ev.altKey &&
+    !ev.ctrlKey &&
+    !ev.metaKey
+  );
+}
+
 /**
  * Pure keyboard + IME composition controller shared by the interactive canvas
  * and hidden IME textarea sink so CJK/dead-key input commits cleanly via CDP
@@ -751,6 +591,7 @@ export function createHostBrowserImeController(opts: {
   isInteractive: () => boolean;
   sendMessage: (msg: HostBrowserClientMessage) => boolean;
   now?: () => number;
+  onExitCapture?: () => void;
 }) {
   const now = opts.now ?? (() => Date.now());
   let composing = false;
@@ -779,6 +620,13 @@ export function createHostBrowserImeController(opts: {
       const keyId = ev.code || ev.key;
       if (composing || isHostBrowserImeKeyEvent(ev)) {
         if (keyId) suppressedImeKeys.add(keyId);
+        return;
+      }
+      if (opts.onExitCapture && isHostBrowserExitShortcut(ev)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (keyId) suppressedImeKeys.add(keyId);
+        opts.onExitCapture();
         return;
       }
       if (keyId) suppressedImeKeys.delete(keyId);
@@ -888,549 +736,6 @@ export function buildHostBrowserKeyMessage(
   };
 }
 
-export function computeReconnectDelayMs(attempt: number): number {
-  const safeAttempt = Math.max(0, Math.floor(Number.isFinite(attempt) ? attempt : 0));
-  return Math.min(5000, Math.round(400 * Math.pow(2, Math.min(safeAttempt, 4))));
-}
-
-export function buildHostBrowserWsUrl(
-  protocol: string,
-  host: string,
-  clientId?: string,
-  options?: { stateOnly?: boolean },
-): string {
-  const wsProto = protocol === 'https:' || protocol === 'wss:' ? 'wss' : 'ws';
-  const params: string[] = [];
-  if (clientId) {
-    params.push(`clientId=${encodeURIComponent(clientId)}`);
-  }
-  if (options?.stateOnly) {
-    params.push('stateOnly=1');
-  }
-  const query = params.length > 0 ? `?${params.join('&')}` : '';
-  return appendViewerTokenToUrl(`${wsProto}://${host}/ws/host-browser${query}`);
-}
-
-export function reconcileHostBrowserTabs(
-  incomingTabs: readonly BrowserTabItem[],
-  closingIds: Set<string>,
-  currentActiveTabId: string | null,
-  serverActiveTabId: string | null | undefined,
-  lastServerActiveTabId: string | null,
-  userPickedTab = false,
-): {
-  tabs: BrowserTabItem[];
-  activeTabId: string | null;
-  nextLastServerActiveTabId: string | null;
-} {
-  const incomingIds = new Set(incomingTabs.map((tab) => tab.id));
-  for (const id of Array.from(closingIds)) {
-    if (!incomingIds.has(id)) {
-      closingIds.delete(id);
-    }
-  }
-  const tabs = incomingTabs.filter((tab) => !closingIds.has(tab.id));
-  if (tabs.length === 0) {
-    return {
-      tabs: [],
-      activeTabId: null,
-      nextLastServerActiveTabId: lastServerActiveTabId,
-    };
-  }
-  if (serverActiveTabId && !closingIds.has(serverActiveTabId) && tabs.some((t) => t.id === serverActiveTabId)) {
-    const isInitial = lastServerActiveTabId === null;
-    const serverChanged = lastServerActiveTabId !== null && lastServerActiveTabId !== serverActiveTabId;
-    const shouldAdopt =
-      serverChanged ||
-      (isInitial && !userPickedTab) ||
-      !currentActiveTabId ||
-      !tabs.some((t) => t.id === currentActiveTabId);
-    return {
-      tabs,
-      activeTabId: shouldAdopt ? serverActiveTabId : currentActiveTabId,
-      nextLastServerActiveTabId: serverActiveTabId,
-    };
-  }
-  const keepCurrent = Boolean(currentActiveTabId && tabs.some((t) => t.id === currentActiveTabId));
-  return {
-    tabs,
-    activeTabId: keepCurrent ? currentActiveTabId : tabs[0].id,
-    nextLastServerActiveTabId: lastServerActiveTabId,
-  };
-}
-
-export function createHostBrowserWindowEntry(opts: {
-  key: string;
-  title: string;
-  focused: boolean;
-  maximized: boolean;
-  minimized: boolean;
-  onRestore: () => void;
-  onMinimize: () => void;
-  onClose: () => void;
-  onSetMaximized: (maximized: boolean) => void;
-}): WindowEntry {
-  return {
-    key: opts.key,
-    appId: 'chromium',
-    title: opts.title || 'Chromium',
-    decorated: false,
-    focused: opts.focused,
-    maximized: opts.maximized,
-    fullscreen: false,
-    minimized: opts.minimized,
-    raise: opts.onRestore,
-    restore: opts.onRestore,
-    minimize: opts.onMinimize,
-    setMaximized: opts.onSetMaximized,
-    setFullscreen() {
-      // Host GPU browser uses maximize/restore rather than Wayland fullscreen
-    },
-    close: opts.onClose,
-    setVisible(visible: boolean) {
-      if (visible) {
-        opts.onRestore();
-      } else {
-        opts.onMinimize();
-      }
-    },
-  };
-}
-
-export const HOST_BROWSER_HIDDEN_SLEEP_MS = 2_000;
-
-export function shouldSleepHostBrowserStream(visibilityState: string): boolean {
-  return visibilityState === 'hidden';
-}
-
-export function shouldHideWaylandStatusPill(opts: {
-  isHostBrowserMode: boolean;
-  browserVisible: boolean;
-  hostBrowserConnected: boolean;
-  hasOpenWaylandSurfaces: boolean;
-}): boolean {
-  return (
-    opts.isHostBrowserMode &&
-    opts.browserVisible &&
-    opts.hostBrowserConnected &&
-    !opts.hasOpenWaylandSurfaces
-  );
-}
-
-export function resolveHostBrowserPointerHighlight(opts: {
-  isHostBrowserMode: boolean;
-  browserVisible: boolean;
-  isAgentControl: boolean;
-  actionHighlight: LiveActivityHighlight | null;
-  targetsNonBrowserWayland: boolean;
-  hostBrowserCursor: HostBrowserCursorMessage | null;
-  agentLabel?: string;
-  agentColor?: string;
-}): LiveActivityHighlight | null {
-  if (!opts.isHostBrowserMode || !opts.browserVisible) {
-    return null;
-  }
-  if (opts.isAgentControl && opts.actionHighlight && !opts.targetsNonBrowserWayland) {
-    return opts.actionHighlight;
-  }
-  if (opts.hostBrowserCursor) {
-    const isClick =
-      opts.hostBrowserCursor.action === 'click' ||
-      opts.hostBrowserCursor.action === 'mousePressed';
-    return {
-      actionId: `host-browser-cursor-${opts.hostBrowserCursor.ts}`,
-      x: opts.hostBrowserCursor.x,
-      y: opts.hostBrowserCursor.y,
-      width: 0,
-      height: 0,
-      space: 'viewport_logical',
-      kind: isClick ? 'click' : 'move',
-      to: { x: opts.hostBrowserCursor.x, y: opts.hostBrowserCursor.y },
-      userDisplayName: opts.agentLabel || 'Agent',
-      userColor: opts.agentColor || undefined,
-      ...(opts.hostBrowserCursor.action
-        ? {
-            summary: opts.hostBrowserCursor.action,
-            summaryI18n: {
-              key: 'activity.tool.pointerAction',
-              params: { action: opts.hostBrowserCursor.action },
-            },
-          }
-        : {}),
-    };
-  }
-  return null;
-}
-
-export interface UseHostBrowserControllerOptions {
-  clientId?: string;
-  hasVisibleBrowserWindow: boolean;
-  isClosingAll: () => boolean;
-  onClearClosingState: () => void;
-  closingIdsRef: React.MutableRefObject<Set<string>>;
-  apiTabsRef: React.MutableRefObject<BrowserTabItem[]>;
-  activeTabIdRef: React.MutableRefObject<string | null>;
-  lastServerActiveTabIdRef: React.MutableRefObject<string | null>;
-  userPickedTabRef: React.MutableRefObject<boolean>;
-  onTabsSynced: (tabs: BrowserTabItem[], activeTabId: string | null, becameNonEmpty: boolean) => void;
-  onActiveSurfaceChange?: (
-    surface: HostBrowserActiveSurface,
-    meta: { changed: boolean; source: 'status' | 'ws' },
-  ) => void;
-  onRefreshTabs: () => Promise<void>;
-}
-
-export function useHostBrowserController(opts: UseHostBrowserControllerOptions) {
-  const [available, setAvailable] = useState(false);
-  const [unavailableReason, setUnavailableReason] = useState<HostBrowserUnavailableReason | null>(null);
-  const [viewport, setViewport] = useState<HostBrowserViewportSize>({
-    width: 1280,
-    height: 800,
-    dpr: 2,
-  });
-  const [lastDownload, setLastDownload] = useState<HostBrowserDownloadNotice | null>(null);
-  const [activeSurface, setActiveSurface] = useState<HostBrowserActiveSurface>(null);
-  const activeSurfaceRef = useRef<HostBrowserActiveSurface>(null);
-  const [cursor, setCursor] = useState<HostBrowserCursorMessage | null>(null);
-  const cursorTimerRef = useRef<number | null>(null);
-
-  const isHostBrowserMode = available;
-  const isHostBrowserModeRef = useRef(isHostBrowserMode);
-  isHostBrowserModeRef.current = isHostBrowserMode;
-  const unavailableReasonRef = useRef<HostBrowserUnavailableReason | null>(unavailableReason);
-  unavailableReasonRef.current = unavailableReason;
-
-  const optsRef = useRef(opts);
-  optsRef.current = opts;
-
-  const applyActiveSurface = (raw: unknown, source: 'status' | 'ws') => {
-    const normalized = normalizeHostBrowserActiveSurface(raw);
-    if (normalized === undefined) return;
-    const changed = activeSurfaceRef.current !== normalized;
-    activeSurfaceRef.current = normalized;
-    if (changed) {
-      setActiveSurface(normalized);
-    }
-    optsRef.current.onActiveSurfaceChange?.(normalized, { changed, source });
-  };
-
-  const markHostBrowserMode = () => {
-    isHostBrowserModeRef.current = true;
-    unavailableReasonRef.current = null;
-    setAvailable(true);
-    setUnavailableReason(null);
-  };
-
-  const updateViewport = (next?: HostBrowserViewportSize | null) => {
-    if (!next || next.width <= 0 || next.height <= 0) return;
-    setViewport((prev) =>
-      prev.width === next.width && prev.height === next.height && prev.dpr === next.dpr
-        ? prev
-        : next,
-    );
-  };
-
-  const refreshStatusRef = useRef<() => Promise<boolean>>(async () => false);
-  refreshStatusRef.current = async () => {
-    try {
-      const res = await hubFetch('/api/browser/status', { cache: 'no-store' });
-      if (res.status === 401) {
-        requestMcpViewerTokenRefresh();
-        return false;
-      }
-      if (!res.ok) return false;
-      const data = (await res.json()) as Partial<HostBrowserStatusResponse>;
-      if (!data.ok) return false;
-      if (data.available) {
-        markHostBrowserMode();
-        updateViewport(data.viewport);
-        if (data.lastDownload) {
-          setLastDownload((prev) =>
-            prev?.id === data.lastDownload?.id ? prev : data.lastDownload ?? null,
-          );
-        }
-        const cur = optsRef.current;
-        if (cur.isClosingAll()) return true;
-        const tabCount = typeof data.tabCount === 'number' ? data.tabCount : 0;
-        if (data.running && tabCount > 0) {
-          const needsTabSync =
-            cur.apiTabsRef.current.length !== tabCount ||
-            (Boolean(data.activeTabId) && data.activeTabId !== cur.activeTabIdRef.current);
-          if (needsTabSync) {
-            void cur.onRefreshTabs();
-          }
-        } else if (cur.apiTabsRef.current.length > 0) {
-          cur.onTabsSynced([], null, false);
-        }
-        applyActiveSurface(data.activeSurface, 'status');
-        return true;
-      }
-      isHostBrowserModeRef.current = false;
-      setAvailable(false);
-      const reason = data.unavailableReason ?? 'no_host_browser';
-      unavailableReasonRef.current = reason;
-      setUnavailableReason(reason);
-      return false;
-    } catch {
-      // Ignore transient Hub startup errors
-      return false;
-    }
-  };
-
-  const handleStateChangeRef = useRef<(state: HostBrowserStateMessage) => void>(() => {});
-
-  useEffect(() => {
-    void refreshStatusRef.current();
-    const retry = window.setTimeout(() => {
-      if (!isHostBrowserModeRef.current) {
-        void refreshStatusRef.current();
-      }
-    }, 1500);
-    return () => window.clearTimeout(retry);
-  }, []);
-
-  // When the Host Browser window is hidden/minimized (or has no tabs open yet),
-  // maintain a lightweight stateOnly=1 WebSocket instead of polling /api/browser/status.
-  useEffect(() => {
-    if (!isHostBrowserMode || opts.hasVisibleBrowserWindow) return;
-    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
-
-    let disposed = false;
-    let sleeping =
-      typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState);
-    let activeSocket: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let hiddenSleepTimer: number | null = null;
-    let attempt = 0;
-
-    let lastAuthProbeMs = 0;
-    const probeViewerTokenExpiry = () => {
-      if (disposed || sleeping || !getMcpViewerToken()) return;
-      const now = Date.now();
-      if (now - lastAuthProbeMs < 3_000) return;
-      lastAuthProbeMs = now;
-      void hubFetch('/api/browser/status', { cache: 'no-store' })
-        .then((res) => {
-          if (!disposed && res.status === 401) {
-            requestMcpViewerTokenRefresh();
-          }
-        })
-        .catch(() => undefined);
-    };
-
-    const closeSocketQuietly = () => {
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (activeSocket) {
-        activeSocket.onopen = null;
-        activeSocket.onmessage = null;
-        activeSocket.onerror = null;
-        activeSocket.onclose = null;
-        try {
-          activeSocket.close();
-        } catch {
-          // Ignore
-        }
-        activeSocket = null;
-      }
-    };
-
-    const scheduleReconnect = () => {
-      if (disposed || sleeping || reconnectTimer !== null) return;
-      const delay = computeReconnectDelayMs(attempt);
-      attempt += 1;
-      reconnectTimer = window.setTimeout(() => {
-        reconnectTimer = null;
-        if (!disposed) connect();
-      }, delay);
-    };
-
-    const connect = () => {
-      if (disposed || sleeping) return;
-      const wsUrl = buildHostBrowserWsUrl(
-        window.location.protocol,
-        window.location.host,
-        opts.clientId,
-        { stateOnly: true },
-      );
-      let sock: WebSocket;
-      try {
-        sock = new WebSocket(wsUrl);
-      } catch {
-        scheduleReconnect();
-        return;
-      }
-      activeSocket = sock;
-      sock.onopen = () => {
-        if (disposed || activeSocket !== sock) return;
-        attempt = 0;
-      };
-      sock.onmessage = (ev: MessageEvent) => {
-        if (disposed || activeSocket !== sock || typeof ev.data !== 'string') return;
-        try {
-          const parsed = JSON.parse(ev.data) as Record<string, unknown>;
-          if (parsed.type === 'state' && parsed.backend === 'host-cdp') {
-            handleStateChangeRef.current(parsed as unknown as HostBrowserStateMessage);
-          }
-        } catch {
-          // Ignore malformed JSON control frame
-        }
-      };
-      sock.onerror = () => {
-        try {
-          sock.close();
-        } catch {
-          // Ignore
-        }
-      };
-      sock.onclose = () => {
-        if (activeSocket === sock) {
-          activeSocket = null;
-        }
-        if (!disposed) {
-          probeViewerTokenExpiry();
-          scheduleReconnect();
-        }
-      };
-    };
-
-    const onVisibilityOrOnline = () => {
-      if (disposed) return;
-      if (shouldSleepHostBrowserStream(document.visibilityState)) {
-        if (hiddenSleepTimer === null && !sleeping) {
-          hiddenSleepTimer = window.setTimeout(() => {
-            hiddenSleepTimer = null;
-            if (!disposed && shouldSleepHostBrowserStream(document.visibilityState)) {
-              sleeping = true;
-              closeSocketQuietly();
-            }
-          }, HOST_BROWSER_HIDDEN_SLEEP_MS);
-        }
-        return;
-      }
-      if (hiddenSleepTimer !== null) {
-        window.clearTimeout(hiddenSleepTimer);
-        hiddenSleepTimer = null;
-      }
-      if (sleeping || !activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
-        sleeping = false;
-        if (reconnectTimer !== null) {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        attempt = 0;
-        connect();
-      }
-    };
-
-    const unsubToken = onMcpViewerTokenChange(() => {
-      if (disposed) return;
-      void refreshStatusRef.current();
-      if (
-        typeof document !== 'undefined' &&
-        shouldSleepHostBrowserStream(document.visibilityState)
-      ) {
-        return;
-      }
-      sleeping = false;
-      if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
-        closeSocketQuietly();
-        attempt = 0;
-        connect();
-      }
-    });
-
-    if (!sleeping) {
-      connect();
-    }
-    window.addEventListener('online', onVisibilityOrOnline);
-    window.addEventListener('focus', onVisibilityOrOnline);
-    document.addEventListener('visibilitychange', onVisibilityOrOnline);
-
-    return () => {
-      disposed = true;
-      unsubToken();
-      window.removeEventListener('online', onVisibilityOrOnline);
-      window.removeEventListener('focus', onVisibilityOrOnline);
-      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
-      if (hiddenSleepTimer !== null) {
-        window.clearTimeout(hiddenSleepTimer);
-        hiddenSleepTimer = null;
-      }
-      closeSocketQuietly();
-    };
-  }, [isHostBrowserMode, opts.hasVisibleBrowserWindow, opts.clientId]);
-
-  useEffect(() => {
-    return () => {
-      if (cursorTimerRef.current !== null) {
-        window.clearTimeout(cursorTimerRef.current);
-        cursorTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const handleStateChange = (state: HostBrowserStateMessage) => {
-    updateViewport(state.viewport);
-    if (state.lastDownload) {
-      setLastDownload((prev) =>
-        prev?.id === state.lastDownload?.id ? prev : state.lastDownload ?? null,
-      );
-    }
-    const cur = optsRef.current;
-    if (cur.isClosingAll()) {
-      if (!state.running || state.tabs.length === 0) {
-        cur.onClearClosingState();
-        cur.closingIdsRef.current.clear();
-      }
-      applyActiveSurface(state.activeSurface, 'ws');
-      return;
-    }
-    const hadTabs = cur.apiTabsRef.current.length > 0;
-    const reconciled = reconcileHostBrowserTabs(
-      state.tabs,
-      cur.closingIdsRef.current,
-      cur.activeTabIdRef.current,
-      state.activeTabId,
-      cur.lastServerActiveTabIdRef.current,
-      cur.userPickedTabRef.current,
-    );
-    cur.lastServerActiveTabIdRef.current = reconciled.nextLastServerActiveTabId;
-    cur.onTabsSynced(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
-    applyActiveSurface(state.activeSurface, 'ws');
-  };
-  handleStateChangeRef.current = handleStateChange;
-
-  const handleAgentCursor = (msg: HostBrowserCursorMessage) => {
-    setCursor(msg);
-    if (cursorTimerRef.current !== null) {
-      window.clearTimeout(cursorTimerRef.current);
-    }
-    cursorTimerRef.current = window.setTimeout(() => {
-      cursorTimerRef.current = null;
-      setCursor(null);
-    }, 2200);
-  };
-
-  return {
-    isHostBrowserMode,
-    isHostBrowserModeRef,
-    unavailableReason,
-    unavailableReasonRef,
-    viewport,
-    lastDownload,
-    activeSurface,
-    activeSurfaceRef,
-    cursor,
-    markHostBrowserMode,
-    refreshStatus: () => refreshStatusRef.current(),
-    handleStateChange,
-    handleAgentCursor,
-  };
-}
-
 function normalizeWheelDelta(
   delta: number,
   deltaMode: number,
@@ -1440,6 +745,182 @@ function normalizeWheelDelta(
   if (deltaMode === 1) return delta * 16;
   if (deltaMode === 2) return delta * Math.max(200, pageExtent);
   return delta;
+}
+
+export interface QueuedHostBrowserMove {
+  clientX: number;
+  clientY: number;
+  buttons: number;
+  modifiers: number;
+}
+
+export interface HostBrowserWheelInput {
+  clientX: number;
+  clientY: number;
+  deltaX: number;
+  deltaY: number;
+  deltaMode: number;
+  modifiers: number;
+}
+
+interface QueuedHostBrowserWheel {
+  clientX: number;
+  clientY: number;
+  deltaX: number;
+  deltaY: number;
+  modifiers: number;
+}
+
+/**
+ * Pure animation-frame coalescer for pointer moves and wheel ticks.
+ * Defers DOM layout reads (`getCanvasRect`) until frame flush or discrete
+ * pointer boundaries, coalesces `mouseMoved` to the latest coordinates, and
+ * accumulates `wheel` deltas per modifier group without dropping scroll distance.
+ */
+export function createHostBrowserInputCoalescer(opts: {
+  isInteractive: () => boolean;
+  getCanvasRect: () => RectLike | null;
+  getLogicalViewport: () => ViewportSizeLike;
+  sendMessage: (msg: HostBrowserClientMessage) => boolean;
+  requestFrame?: (cb: () => void) => number;
+  cancelFrame?: (id: number) => void;
+}) {
+  const requestFrame = opts.requestFrame ?? ((cb: () => void) => window.requestAnimationFrame(cb));
+  const cancelFrame = opts.cancelFrame ?? ((id: number) => window.cancelAnimationFrame(id));
+
+  let moveRafId: number | null = null;
+  let queuedMove: QueuedHostBrowserMove | null = null;
+
+  let wheelRafId: number | null = null;
+  let queuedWheel: QueuedHostBrowserWheel | null = null;
+
+  const flushMove = (
+    premeasuredRect?: RectLike | null,
+    premeasuredViewport?: ViewportSizeLike,
+  ): void => {
+    if (moveRafId !== null) {
+      cancelFrame(moveRafId);
+      moveRafId = null;
+    }
+    const pending = queuedMove;
+    queuedMove = null;
+    if (!pending || !opts.isInteractive()) return;
+    const rect = premeasuredRect !== undefined ? premeasuredRect : opts.getCanvasRect();
+    if (!rect) return;
+    const vp = premeasuredViewport ?? opts.getLogicalViewport();
+    const pt = mapClientPointToViewport(pending.clientX, pending.clientY, rect, vp);
+    const heldButton = mapMouseButtonsMask(pending.buttons);
+    opts.sendMessage({
+      type: 'mouse',
+      eventType: 'mouseMoved',
+      x: pt.x,
+      y: pt.y,
+      ...(heldButton ? { button: heldButton } : {}),
+      modifiers: pending.modifiers,
+    });
+  };
+
+  const flushWheel = (
+    premeasuredRect?: RectLike | null,
+    premeasuredViewport?: ViewportSizeLike,
+  ): void => {
+    if (wheelRafId !== null) {
+      cancelFrame(wheelRafId);
+      wheelRafId = null;
+    }
+    const pending = queuedWheel;
+    queuedWheel = null;
+    if (!pending || !opts.isInteractive()) return;
+    const rect = premeasuredRect !== undefined ? premeasuredRect : opts.getCanvasRect();
+    if (!rect) return;
+    const vp = premeasuredViewport ?? opts.getLogicalViewport();
+    const pt = mapClientPointToViewport(pending.clientX, pending.clientY, rect, vp);
+    opts.sendMessage({
+      type: 'wheel',
+      x: pt.x,
+      y: pt.y,
+      deltaX: pending.deltaX,
+      deltaY: pending.deltaY,
+      modifiers: pending.modifiers,
+    });
+  };
+
+  const queueMove = (move: QueuedHostBrowserMove): void => {
+    if (!opts.isInteractive()) return;
+    queuedMove = {
+      clientX: move.clientX,
+      clientY: move.clientY,
+      buttons: move.buttons,
+      modifiers: move.modifiers,
+    };
+    if (moveRafId === null) {
+      moveRafId = requestFrame(() => {
+        moveRafId = null;
+        flushMove();
+      });
+    }
+  };
+
+  const queueWheel = (ev: HostBrowserWheelInput): void => {
+    if (!opts.isInteractive()) return;
+    let deltaX: number;
+    let deltaY: number;
+    if (ev.deltaMode === 2) {
+      const vp = opts.getLogicalViewport();
+      deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, vp.width);
+      deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, vp.height);
+    } else {
+      deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, 0);
+      deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, 0);
+    }
+
+    if (queuedWheel && queuedWheel.modifiers !== ev.modifiers) {
+      flushWheel();
+    }
+
+    if (queuedWheel) {
+      queuedWheel.clientX = ev.clientX;
+      queuedWheel.clientY = ev.clientY;
+      queuedWheel.deltaX += deltaX;
+      queuedWheel.deltaY += deltaY;
+    } else {
+      queuedWheel = {
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        deltaX,
+        deltaY,
+        modifiers: ev.modifiers,
+      };
+    }
+
+    if (wheelRafId === null) {
+      wheelRafId = requestFrame(() => {
+        wheelRafId = null;
+        flushWheel();
+      });
+    }
+  };
+
+  const cancel = (): void => {
+    if (moveRafId !== null) {
+      cancelFrame(moveRafId);
+      moveRafId = null;
+    }
+    queuedMove = null;
+    if (wheelRafId !== null) {
+      cancelFrame(wheelRafId);
+      wheelRafId = null;
+    }
+    queuedWheel = null;
+  };
+
+  return {
+    queueMove,
+    flushMove,
+    queueWheel,
+    flushWheel,
+    cancel,
+  };
 }
 
 const HOST_BROWSER_IME_SINK_STYLE: React.CSSProperties = {
@@ -1461,6 +942,34 @@ const HOST_BROWSER_IME_SINK_STYLE: React.CSSProperties = {
   caretColor: 'transparent',
 };
 
+export type HostBrowserStatusPillState =
+  | { visible: false }
+  | {
+      visible: true;
+      mode: 'connecting' | 'reconnecting';
+      showReconnectAction: boolean;
+    };
+
+export const HOST_BROWSER_CONNECT_STALL_MS = 4000;
+
+export function resolveHostBrowserStatusPill(
+  connectionState: 'connecting' | 'connected' | 'reconnecting',
+  hasFrame: boolean,
+  connectionStalled: boolean,
+): HostBrowserStatusPillState {
+  if (connectionState === 'reconnecting') {
+    return { visible: true, mode: 'reconnecting', showReconnectAction: true };
+  }
+  if (connectionState === 'connecting' && !hasFrame) {
+    return {
+      visible: true,
+      mode: 'connecting',
+      showReconnectAction: connectionStalled,
+    };
+  }
+  return { visible: false };
+}
+
 export function HostBrowserViewport({
   interactive,
   clientId = 'local-console',
@@ -1475,11 +984,16 @@ export function HostBrowserViewport({
   preserveDesktopLayout = false,
 }: HostBrowserViewportProps) {
   const { t } = useI18n();
+  const keyboardHintId = useId();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const wakeReconnectRef = useRef<() => void>(() => {});
+  const wakeReconnectRef = useRef<(force?: boolean) => void>(() => {});
+  const [keyboardCaptured, setKeyboardCaptured] = useState(false);
+  const keyboardCapturedRef = useRef(false);
+  const suppressedActivationKeyRef = useRef<string | null>(null);
+  const exitKeyboardCaptureRef = useRef<(returnFocusToCanvas: boolean) => void>(() => {});
 
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
@@ -1509,6 +1023,21 @@ export function HostBrowserViewport({
   }, []);
   const [hasFrame, setHasFrame] = useState(false);
   const hasFrameRef = useRef(false);
+  const [connectionStalled, setConnectionStalled] = useState(false);
+
+  useEffect(() => {
+    if (connectionState !== 'connecting' || hasFrame) {
+      setConnectionStalled(false);
+      return;
+    }
+    setConnectionStalled(false);
+    const timer = window.setTimeout(() => {
+      setConnectionStalled(true);
+    }, HOST_BROWSER_CONNECT_STALL_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [connectionState, hasFrame]);
 
   const [containerSize, setContainerSize] = useState<ViewportSizeLike>({ width: 0, height: 0 });
   const [serverViewport, setServerViewport] = useState<HostBrowserViewportSize | null>(remoteViewport);
@@ -1553,8 +1082,9 @@ export function HostBrowserViewport({
   const imeControllerRef = useRef<ReturnType<typeof createHostBrowserImeController> | null>(null);
   if (!imeControllerRef.current) {
     imeControllerRef.current = createHostBrowserImeController({
-      isInteractive: () => interactiveRef.current,
+      isInteractive: () => interactiveRef.current && keyboardCapturedRef.current,
       sendMessage: (msg) => sendMessageRef.current(msg),
+      onExitCapture: () => exitKeyboardCaptureRef.current(true),
     });
   }
 
@@ -1577,6 +1107,16 @@ export function HostBrowserViewport({
     }
     return { width: 1280, height: 800 };
   };
+
+  const inputCoalescerRef = useRef<ReturnType<typeof createHostBrowserInputCoalescer> | null>(null);
+  if (!inputCoalescerRef.current) {
+    inputCoalescerRef.current = createHostBrowserInputCoalescer({
+      isInteractive: () => interactiveRef.current,
+      getCanvasRect: () => canvasRef.current?.getBoundingClientRect() ?? null,
+      getLogicalViewport: () => getLogicalViewport(),
+      sendMessage: (msg) => sendMessageRef.current(msg),
+    });
+  }
 
   const sendCurrentViewportResize = (force = false) => {
     if (typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState)) {
@@ -1660,12 +1200,16 @@ export function HostBrowserViewport({
   }, []);
 
   // When transitioning between read-only AGENT_CONTROL <-> interactive HUMAN_TAKEOVER, sync viewport size;
-  // when returning to read-only, cleanly abort any active IME sink focus/composition state.
+  // when returning to read-only, cleanly abort any active IME sink focus/composition state and pending input frames.
   useEffect(() => {
     if (interactive) {
       sendCurrentViewportResizeRef.current(true);
       return;
     }
+    inputCoalescerRef.current?.cancel();
+    keyboardCapturedRef.current = false;
+    setKeyboardCaptured(false);
+    suppressedActivationKeyRef.current = null;
     const imeInput = imeInputRef.current;
     imeControllerRef.current?.reset(imeInput);
     if (imeInput && typeof document !== 'undefined' && document.activeElement === imeInput) {
@@ -1687,57 +1231,39 @@ export function HostBrowserViewport({
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
 
     let disposed = false;
-    let sleeping =
-      typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState);
-    let activeSocket: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let hiddenSleepTimer: number | null = null;
-    let attempt = 0;
-
     let pendingFrame: DecodedHostBrowserFrame | null = null;
     let decoding = false;
-
-    let lastAuthProbeMs = 0;
-    const probeViewerTokenExpiry = () => {
-      if (disposed || sleeping || !getMcpViewerToken()) return;
-      const now = Date.now();
-      if (now - lastAuthProbeMs < 3_000) return;
-      lastAuthProbeMs = now;
-      void hubFetch('/api/browser/status', { cache: 'no-store' })
-        .then((res) => {
-          if (!disposed && res.status === 401) {
-            requestMcpViewerTokenRefresh();
-          }
-        })
-        .catch(() => undefined);
-    };
-
-    const closeActiveSocketQuietly = () => {
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      pendingFrame = null;
-      if (activeSocket) {
-        activeSocket.onopen = null;
-        activeSocket.onmessage = null;
-        activeSocket.onerror = null;
-        activeSocket.onclose = null;
-        try {
-          activeSocket.close();
-        } catch {
-          // Ignore
-        }
-        activeSocket = null;
-      }
-      wsRef.current = null;
-    };
 
     const drawDecodedFrame = async (frame: DecodedHostBrowserFrame) => {
       const canvas = canvasRef.current;
       if (!canvas || disposed) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
+
+      const syncDecodedFrameMetrics = (decodedWidth: number, decodedHeight: number) => {
+        if (
+          decodedWidth > 0 &&
+          decodedHeight > 0 &&
+          (!lastBitmapSizeRef.current ||
+            lastBitmapSizeRef.current.width !== decodedWidth ||
+            lastBitmapSizeRef.current.height !== decodedHeight)
+        ) {
+          lastBitmapSizeRef.current = { width: decodedWidth, height: decodedHeight };
+          setLastBitmapSize(lastBitmapSizeRef.current);
+        }
+        if (
+          !lastFrameSizeRef.current ||
+          lastFrameSizeRef.current.width !== frame.width ||
+          lastFrameSizeRef.current.height !== frame.height
+        ) {
+          lastFrameSizeRef.current = { width: frame.width, height: frame.height };
+          setLastFrameSize(lastFrameSizeRef.current);
+        }
+        if (!hasFrameRef.current) {
+          hasFrameRef.current = true;
+          setHasFrame(true);
+        }
+      };
 
       const blob = new Blob([frame.jpegBytes], { type: 'image/jpeg' });
       if (typeof createImageBitmap === 'function') {
@@ -1761,28 +1287,7 @@ export function HostBrowserViewport({
           bitmap?.close();
         }
         if (bitmap) {
-          if (
-            bmW > 0 &&
-            bmH > 0 &&
-            (!lastBitmapSizeRef.current ||
-              lastBitmapSizeRef.current.width !== bmW ||
-              lastBitmapSizeRef.current.height !== bmH)
-          ) {
-            lastBitmapSizeRef.current = { width: bmW, height: bmH };
-            setLastBitmapSize(lastBitmapSizeRef.current);
-          }
-          if (
-            !lastFrameSizeRef.current ||
-            lastFrameSizeRef.current.width !== frame.width ||
-            lastFrameSizeRef.current.height !== frame.height
-          ) {
-            lastFrameSizeRef.current = { width: frame.width, height: frame.height };
-            setLastFrameSize(lastFrameSizeRef.current);
-          }
-          if (!hasFrameRef.current) {
-            hasFrameRef.current = true;
-            setHasFrame(true);
-          }
+          syncDecodedFrameMetrics(bmW, bmH);
           return;
         }
       }
@@ -1816,28 +1321,7 @@ export function HostBrowserViewport({
           img.src = url;
         });
         if (!disposed) {
-          if (
-            decodedW > 0 &&
-            decodedH > 0 &&
-            (!lastBitmapSizeRef.current ||
-              lastBitmapSizeRef.current.width !== decodedW ||
-              lastBitmapSizeRef.current.height !== decodedH)
-          ) {
-            lastBitmapSizeRef.current = { width: decodedW, height: decodedH };
-            setLastBitmapSize(lastBitmapSizeRef.current);
-          }
-          if (
-            !lastFrameSizeRef.current ||
-            lastFrameSizeRef.current.width !== frame.width ||
-            lastFrameSizeRef.current.height !== frame.height
-          ) {
-            lastFrameSizeRef.current = { width: frame.width, height: frame.height };
-            setLastFrameSize(lastFrameSizeRef.current);
-          }
-          if (!hasFrameRef.current) {
-            hasFrameRef.current = true;
-            setHasFrame(true);
-          }
+          syncDecodedFrameMetrics(decodedW, decodedH);
         }
       } catch {
         // Ignore single corrupt/aborted frame
@@ -1871,35 +1355,14 @@ export function HostBrowserViewport({
       }
     };
 
-    const scheduleReconnect = () => {
-      if (disposed || sleeping || reconnectTimer !== null) return;
-      const delay = computeReconnectDelayMs(attempt);
-      attempt += 1;
-      setConnectionState('reconnecting');
-      reconnectTimer = window.setTimeout(() => {
-        reconnectTimer = null;
-        if (!disposed) connect();
-      }, delay);
-    };
-
-    const connect = () => {
-      if (disposed || sleeping) return;
-      const targetUrl =
-        wsUrl ?? buildHostBrowserWsUrl(window.location.protocol, window.location.host, clientId);
-      let sock: WebSocket;
-      try {
-        sock = new WebSocket(targetUrl);
-      } catch {
-        scheduleReconnect();
-        return;
-      }
-      sock.binaryType = 'arraybuffer';
-      activeSocket = sock;
-      wsRef.current = sock;
-
-      sock.onopen = () => {
-        if (disposed || wsRef.current !== sock) return;
-        attempt = 0;
+    const managed = createManagedHostBrowserSocket({
+      buildUrl: () =>
+        wsUrl ?? buildHostBrowserWsUrl(window.location.protocol, window.location.host, clientId),
+      binaryType: 'arraybuffer',
+      onSocketCreated: (sock) => {
+        wsRef.current = sock;
+      },
+      onOpen: (sock) => {
         lastSentResizeSigRef.current = '';
         setConnectionState('connected');
         sendCurrentViewportResizeRef.current(true);
@@ -1908,10 +1371,8 @@ export function HostBrowserViewport({
             sendCurrentViewportResizeRef.current(false);
           }
         });
-      };
-
-      sock.onmessage = (ev: MessageEvent) => {
-        if (disposed || wsRef.current !== sock) return;
+      },
+      onMessage: (ev) => {
         if (typeof ev.data === 'string') {
           try {
             const parsed = JSON.parse(ev.data) as Record<string, unknown>;
@@ -1983,135 +1444,35 @@ export function HostBrowserViewport({
             .then((ab) => enqueueBinaryBuffer(ab))
             .catch(() => undefined);
         }
-      };
-
-      sock.onerror = () => {
-        try {
-          sock.close();
-        } catch {
-          // Ignore
-        }
-      };
-
-      sock.onclose = () => {
+      },
+      onSocketClosed: (sock) => {
         if (wsRef.current === sock) {
           wsRef.current = null;
         }
-        if (activeSocket === sock) {
-          activeSocket = null;
-        }
-        if (!disposed) {
-          probeViewerTokenExpiry();
-          scheduleReconnect();
-        }
-      };
-    };
-
-    const wakeIfDisconnected = () => {
-      if (disposed) return;
-      if (
-        typeof document !== 'undefined' &&
-        shouldSleepHostBrowserStream(document.visibilityState)
-      ) {
-        return;
-      }
-      if (hiddenSleepTimer !== null) {
-        window.clearTimeout(hiddenSleepTimer);
-        hiddenSleepTimer = null;
-      }
-      if (sleeping) {
-        sleeping = false;
-        attempt = 0;
+      },
+      onCloseQuietly: () => {
+        pendingFrame = null;
+        wsRef.current = null;
+      },
+      onScheduleReconnect: () => {
+        setConnectionState('reconnecting');
+      },
+      onBeforeWakeReconnect: (force) => {
         lastSentResizeSigRef.current = '';
-        connect();
-        return;
-      }
-      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
-        if (reconnectTimer !== null) {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
+        if (force) {
+          setConnectionStalled(false);
         }
-        attempt = 0;
-        lastSentResizeSigRef.current = '';
-        connect();
-      }
-    };
-    wakeReconnectRef.current = wakeIfDisconnected;
-
-    const onVisibilityOrOnline = () => {
-      if (disposed) return;
-      if (shouldSleepHostBrowserStream(document.visibilityState)) {
-        if (hiddenSleepTimer === null && !sleeping) {
-          hiddenSleepTimer = window.setTimeout(() => {
-            hiddenSleepTimer = null;
-            if (!disposed && shouldSleepHostBrowserStream(document.visibilityState)) {
-              sleeping = true;
-              closeActiveSocketQuietly();
-            }
-          }, HOST_BROWSER_HIDDEN_SLEEP_MS);
-        }
-        return;
-      }
-      if (hiddenSleepTimer !== null) {
-        window.clearTimeout(hiddenSleepTimer);
-        hiddenSleepTimer = null;
-      }
-      if (sleeping) {
-        sleeping = false;
-        attempt = 0;
-        lastSentResizeSigRef.current = '';
-        connect();
-        return;
-      }
-      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
-        if (reconnectTimer !== null) {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        attempt = 0;
-        lastSentResizeSigRef.current = '';
-        connect();
-      } else {
+      },
+      onVisibleWhileConnected: () => {
         sendCurrentViewportResizeRef.current(false);
-      }
-    };
-
-    const unsubToken = onMcpViewerTokenChange(() => {
-      if (disposed) return;
-      if (
-        typeof document !== 'undefined' &&
-        shouldSleepHostBrowserStream(document.visibilityState)
-      ) {
-        return;
-      }
-      sleeping = false;
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-        closeActiveSocketQuietly();
-        attempt = 0;
-        lastSentResizeSigRef.current = '';
-        connect();
-      }
+      },
     });
-
-    if (!sleeping) {
-      connect();
-    }
-    window.addEventListener('online', onVisibilityOrOnline);
-    window.addEventListener('focus', onVisibilityOrOnline);
-    document.addEventListener('visibilitychange', onVisibilityOrOnline);
+    wakeReconnectRef.current = managed.wake;
 
     return () => {
       disposed = true;
       wakeReconnectRef.current = () => {};
-      unsubToken();
-      window.removeEventListener('online', onVisibilityOrOnline);
-      window.removeEventListener('focus', onVisibilityOrOnline);
-      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
-      if (hiddenSleepTimer !== null) {
-        window.clearTimeout(hiddenSleepTimer);
-        hiddenSleepTimer = null;
-      }
-      closeActiveSocketQuietly();
+      managed.dispose();
     };
   }, [clientId, wsUrl]);
 
@@ -2124,16 +1485,12 @@ export function HostBrowserViewport({
       if (!interactiveRef.current) return;
       ev.preventDefault();
       ev.stopPropagation();
-      const vp = getLogicalViewport();
-      const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvas.getBoundingClientRect(), vp);
-      const deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, vp.width);
-      const deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, vp.height);
-      sendMessage({
-        type: 'wheel',
-        x: pt.x,
-        y: pt.y,
-        deltaX,
-        deltaY,
+      inputCoalescerRef.current?.queueWheel({
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        deltaX: ev.deltaX,
+        deltaY: ev.deltaY,
+        deltaMode: ev.deltaMode,
         modifiers: computeCdpModifiers(ev),
       });
     };
@@ -2144,30 +1501,12 @@ export function HostBrowserViewport({
     };
   }, []);
 
-  // Throttled mouseMoved + window drag tracking cleanup
-  const moveRafRef = useRef<number | null>(null);
-  const queuedMoveRef = useRef<HostBrowserMouseMessage | null>(null);
+  // Window drag tracking cleanup + cancel pending RAF input callbacks on unmount
   const dragCleanupRef = useRef<(() => void) | null>(null);
-
-  const flushQueuedMove = () => {
-    if (moveRafRef.current !== null) {
-      window.cancelAnimationFrame(moveRafRef.current);
-      moveRafRef.current = null;
-    }
-    const pending = queuedMoveRef.current;
-    queuedMoveRef.current = null;
-    if (pending && interactiveRef.current) {
-      sendMessage(pending);
-    }
-  };
 
   useEffect(() => {
     return () => {
-      if (moveRafRef.current !== null) {
-        window.cancelAnimationFrame(moveRafRef.current);
-        moveRafRef.current = null;
-      }
-      queuedMoveRef.current = null;
+      inputCoalescerRef.current?.cancel();
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
     };
@@ -2179,51 +1518,39 @@ export function HostBrowserViewport({
     buttons: number,
     modifiers: number,
   ) => {
-    if (!interactiveRef.current) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const pt = mapClientPointToViewport(
+    if (!interactiveRef.current || !canvasRef.current) return;
+    inputCoalescerRef.current?.queueMove({
       clientX,
       clientY,
-      canvas.getBoundingClientRect(),
-      getLogicalViewport(),
-    );
-    const heldButton = mapMouseButtonsMask(buttons);
-    queuedMoveRef.current = {
-      type: 'mouse',
-      eventType: 'mouseMoved',
-      x: pt.x,
-      y: pt.y,
-      ...(heldButton ? { button: heldButton } : {}),
+      buttons,
       modifiers,
-    };
-    if (moveRafRef.current === null) {
-      moveRafRef.current = window.requestAnimationFrame(() => {
-        moveRafRef.current = null;
-        const msg = queuedMoveRef.current;
-        queuedMoveRef.current = null;
-        if (msg && interactiveRef.current) {
-          sendMessage(msg);
-        }
-      });
-    }
+    });
   };
 
-  const positionImeAnchor = (clientX: number, clientY: number) => {
+  const positionImeAnchor = (
+    clientX: number,
+    clientY: number,
+    premeasuredWrapperRect?: RectLike | null,
+  ) => {
     const imeInput = imeInputRef.current;
-    const wrapper = wrapperRef.current;
-    if (!imeInput || !wrapper) return;
-    const rect = wrapper.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    if (!imeInput) return;
+    const rect =
+      premeasuredWrapperRect !== undefined
+        ? premeasuredWrapperRect
+        : (wrapperRef.current?.getBoundingClientRect() ?? null);
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const x = Math.max(0, Math.min(rect.width - 2, Math.round(clientX - rect.left)));
     const y = Math.max(0, Math.min(rect.height - 2, Math.round(clientY - rect.top)));
     imeInput.style.left = `${x}px`;
     imeInput.style.top = `${y}px`;
   };
 
-  const focusInputTarget = () => {
+  const enterKeyboardCapture = () => {
+    if (!interactiveRef.current) return;
+    keyboardCapturedRef.current = true;
+    setKeyboardCaptured(true);
     const imeInput = imeInputRef.current;
-    if (imeInput && interactiveRef.current) {
+    if (imeInput) {
       if (document.activeElement !== imeInput) {
         imeInput.focus({ preventScroll: true });
       }
@@ -2235,13 +1562,19 @@ export function HostBrowserViewport({
     }
   };
 
-  const handleCanvasFocus = () => {
-    if (!interactiveRef.current) return;
-    const imeInput = imeInputRef.current;
-    if (imeInput && document.activeElement !== imeInput) {
-      imeInput.focus({ preventScroll: true });
+  const exitKeyboardCapture = (returnFocusToCanvas: boolean) => {
+    keyboardCapturedRef.current = false;
+    setKeyboardCaptured(false);
+    suppressedActivationKeyRef.current = null;
+    imeControllerRef.current?.reset(imeInputRef.current);
+    if (returnFocusToCanvas) {
+      const canvas = canvasRef.current;
+      if (canvas && typeof document !== 'undefined' && document.activeElement !== canvas) {
+        canvas.focus({ preventScroll: true });
+      }
     }
   };
+  exitKeyboardCaptureRef.current = exitKeyboardCapture;
 
   const handleMouseDown = (ev: React.MouseEvent<HTMLCanvasElement>) => {
     if (!interactiveRef.current) return;
@@ -2254,16 +1587,17 @@ export function HostBrowserViewport({
     if (ev.button === 2 && !ev.shiftKey && onContextMenuRequestRef.current) {
       return;
     }
-    positionImeAnchor(ev.clientX, ev.clientY);
-    focusInputTarget();
+    // Read layout before writing IME anchor styles or focusing to avoid a synchronous reflow.
+    const canvasRect = canvas.getBoundingClientRect();
+    const wrapperRect = wrapperRef.current?.getBoundingClientRect() ?? null;
+    const vp = getLogicalViewport();
 
-    flushQueuedMove();
-    const pt = mapClientPointToViewport(
-      ev.clientX,
-      ev.clientY,
-      canvas.getBoundingClientRect(),
-      getLogicalViewport(),
-    );
+    positionImeAnchor(ev.clientX, ev.clientY, wrapperRect);
+    enterKeyboardCapture();
+
+    inputCoalescerRef.current?.flushMove(canvasRect, vp);
+    inputCoalescerRef.current?.flushWheel(canvasRect, vp);
+    const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvasRect, vp);
     const button = mapMouseButton(ev.button);
     const clickCount = Math.max(1, ev.detail || 1);
     const modifiers = computeCdpModifiers(ev);
@@ -2288,13 +1622,11 @@ export function HostBrowserViewport({
       if (up.button !== pressedButton) return;
       cleanup();
       if (!interactiveRef.current || !canvasRef.current) return;
-      flushQueuedMove();
-      const upPt = mapClientPointToViewport(
-        up.clientX,
-        up.clientY,
-        canvasRef.current.getBoundingClientRect(),
-        getLogicalViewport(),
-      );
+      const upCanvasRect = canvasRef.current.getBoundingClientRect();
+      const upVp = getLogicalViewport();
+      inputCoalescerRef.current?.flushMove(upCanvasRect, upVp);
+      inputCoalescerRef.current?.flushWheel(upCanvasRect, upVp);
+      const upPt = mapClientPointToViewport(up.clientX, up.clientY, upCanvasRect, upVp);
       const upBtn = mapMouseButton(up.button);
       sendMessage({
         type: 'mouse',
@@ -2309,7 +1641,8 @@ export function HostBrowserViewport({
     const onWinBlur = () => {
       cleanup();
       if (!interactiveRef.current) return;
-      flushQueuedMove();
+      inputCoalescerRef.current?.flushMove();
+      inputCoalescerRef.current?.flushWheel();
       const upBtn = mapMouseButton(pressedButton);
       sendMessage({
         type: 'mouse',
@@ -2359,6 +1692,13 @@ export function HostBrowserViewport({
   };
 
   const handleKeyUp = (ev: React.KeyboardEvent<HTMLElement>) => {
+    const keyId = ev.code || ev.key;
+    if (suppressedActivationKeyRef.current && suppressedActivationKeyRef.current === keyId) {
+      suppressedActivationKeyRef.current = null;
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
     imeControllerRef.current?.onKeyUp({
       key: ev.key,
       code: ev.code,
@@ -2374,6 +1714,34 @@ export function HostBrowserViewport({
     });
   };
 
+  const handleCanvasKeyDown = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!interactiveRef.current) return;
+    if (!keyboardCapturedRef.current) {
+      const isActivationKey = ev.key === 'Enter' || ev.key === ' ' || ev.code === 'Space';
+      if (
+        isActivationKey &&
+        !ev.altKey &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.shiftKey &&
+        !ev.nativeEvent.isComposing
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        suppressedActivationKeyRef.current = ev.code || ev.key;
+        onInteractRef.current?.();
+        enterKeyboardCapture();
+      }
+      return;
+    }
+    handleKeyDown(ev);
+  };
+
+  const handleCanvasKeyUp = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!keyboardCapturedRef.current) return;
+    handleKeyUp(ev);
+  };
+
   const handleCompositionStart = () => {
     imeControllerRef.current?.onCompositionStart();
   };
@@ -2382,7 +1750,7 @@ export function HostBrowserViewport({
     imeControllerRef.current?.onCompositionEnd(ev.data, imeInputRef.current);
   };
 
-  const handleImeInput = (ev: React.FormEvent<HTMLTextAreaElement>) => {
+  const handleImeInput = (ev: React.InputEvent<HTMLTextAreaElement>) => {
     const nativeEv = ev.nativeEvent as InputEvent;
     imeControllerRef.current?.onInput(
       {
@@ -2405,6 +1773,9 @@ export function HostBrowserViewport({
   };
 
   const handleImeBlur = () => {
+    keyboardCapturedRef.current = false;
+    setKeyboardCaptured(false);
+    suppressedActivationKeyRef.current = null;
     imeControllerRef.current?.onBlur(imeInputRef.current);
   };
 
@@ -2416,12 +1787,10 @@ export function HostBrowserViewport({
     const canvas = canvasRef.current;
     if (!cb || !canvas) return;
     onInteractRef.current?.();
-    const pt = mapClientPointToViewport(
-      ev.clientX,
-      ev.clientY,
-      canvas.getBoundingClientRect(),
-      getLogicalViewport(),
-    );
+    const canvasRect = canvas.getBoundingClientRect();
+    const vp = getLogicalViewport();
+    inputCoalescerRef.current?.flushWheel(canvasRect, vp);
+    const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvasRect, vp);
     cb({
       clientX: ev.clientX,
       clientY: ev.clientY,
@@ -2466,6 +1835,7 @@ export function HostBrowserViewport({
       ref={wrapperRef}
       className="hi0-host-browser-viewport"
       data-interactive={String(interactive)}
+      data-keyboard-captured={String(keyboardCaptured)}
       data-connection={connectionState}
       data-has-frame={String(hasFrame)}
     >
@@ -2474,13 +1844,13 @@ export function HostBrowserViewport({
         className="hi0-host-browser-canvas"
         tabIndex={interactive ? 0 : -1}
         aria-label={t('browser.viewportAria')}
+        aria-describedby={interactive ? keyboardHintId : undefined}
         data-interactive={String(interactive)}
         style={canvasStyle}
-        onFocus={handleCanvasFocus}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
-        onKeyDown={handleKeyDown}
-        onKeyUp={handleKeyUp}
+        onKeyDown={handleCanvasKeyDown}
+        onKeyUp={handleCanvasKeyUp}
         onContextMenu={handleContextMenu}
       />
       <textarea
@@ -2488,6 +1858,7 @@ export function HostBrowserViewport({
         className="hi0-host-browser-ime-input"
         tabIndex={-1}
         aria-label={t('browser.viewportAria')}
+        aria-describedby={interactive ? keyboardHintId : undefined}
         data-ime-sink="true"
         autoCapitalize="off"
         autoComplete="off"
@@ -2504,12 +1875,55 @@ export function HostBrowserViewport({
         onBlur={handleImeBlur}
       />
 
-      {connectionState === 'reconnecting' ? (
-        <div className="hi0-host-browser-status" role="status">
-          <span className="hi0-host-browser-status__dot" aria-hidden="true" />
-          <span>{t('stage.status.reconnecting')}</span>
+      {interactive ? (
+        <div
+          id={keyboardHintId}
+          className="hi0-host-browser-kbd-hint"
+          data-captured={String(keyboardCaptured)}
+        >
+          {t(keyboardCaptured ? 'browser.viewportHintCaptured' : 'browser.viewportHintIdle')}
         </div>
       ) : null}
+
+      {(() => {
+        const statusPill = resolveHostBrowserStatusPill(
+          connectionState,
+          hasFrame,
+          connectionStalled,
+        );
+        if (!statusPill.visible) return null;
+        return (
+          <div
+            className={
+              statusPill.showReconnectAction
+                ? 'hi0-host-browser-status hi0-host-browser-status--action'
+                : 'hi0-host-browser-status'
+            }
+            role="status"
+            aria-live="polite"
+          >
+            <span className="hi0-host-browser-status__dot" aria-hidden="true" />
+            <span>
+              {statusPill.mode === 'reconnecting'
+                ? t('stage.status.reconnecting')
+                : t('stage.status.connecting')}
+            </span>
+            {statusPill.showReconnectAction ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="hi0-host-browser-status__action"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  wakeReconnectRef.current(true);
+                }}
+              >
+                {t('stage.status.reconnect')}
+              </Button>
+            ) : null}
+          </div>
+        );
+      })()}
     </div>
   );
 }

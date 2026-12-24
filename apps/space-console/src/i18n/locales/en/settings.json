@@ -408,6 +408,7 @@
   "settings.general.uninstallDesc": "Remove the desktop runtime, AI app connections, and app data",
   "settings.mcp.noneDetectedRow": "No local clients detected",
   "settings.mcp.noneDetectedSub": "Supports Claude Code, Codex, Gemini CLI, Cursor",
+  "settings.resources.highUsageWarning": "Warning: high usage",
   "settings.route.generalDiagnostics": "Diagnostics & Support",
   "settings.general.diagnostics": "Diagnostics & Support",
   "settings.general.diagnosticsDesc": "Run environment checks, open logs, and report issues",
