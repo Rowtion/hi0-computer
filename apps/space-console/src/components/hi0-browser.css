@@ -1439,16 +1439,23 @@
   z-index: 15;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 12px;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 12px;
   border-radius: var(--radius-md, 12px);
   background: var(--hi0-card);
   border: 1px solid var(--hi0-border);
   box-shadow: var(--hi0-shadow-raised);
   color: var(--hi0-ink-secondary);
   font-size: 12px;
+  white-space: nowrap;
+  max-width: calc(100% - 24px);
   pointer-events: none;
+}
+
+.hi0-host-browser-status--action {
+  pointer-events: auto;
+  padding-right: 6px;
 }
 
 .hi0-host-browser-status__dot {
@@ -1457,6 +1464,51 @@
   border-radius: 999px;
   background: var(--hi0-accent);
   flex-shrink: 0;
+  animation: hi0-host-browser-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.hi0-host-browser-status__action {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-control);
+  border: 1px solid var(--hi0-border);
+  color: var(--hi0-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.hi0-host-browser-status__action:hover {
+  background: var(--hi0-control-hover);
+  border-color: var(--hi0-border-strong);
+}
+
+.hi0-host-browser-status__action:focus-visible {
+  outline: 2px solid var(--hi0-accent);
+  outline-offset: 1px;
+}
+
+@keyframes hi0-host-browser-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-host-browser-status__dot {
+    animation: none;
+  }
+
+  .hi0-host-browser-status__action {
+    transition: none;
+  }
 }
 
 /* ── Co-Equal & Output Spotlight Intelligent UI (`hi0-ui`) Deliverable Card on Desktop Spatial Canvas ── */

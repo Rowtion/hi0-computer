@@ -14,7 +14,7 @@ import {
   resolveHubErrorMessage,
   type HubApiError,
 } from '../lib/hub-response';
-import { Button } from '../ui';
+import { Button, Checkbox } from '../ui';
 
 interface UninstallPlanResponse {
   ok: boolean;
@@ -323,105 +323,115 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
               ) : plan ? (
                 <>
                   <div className="hi0-macset__uninstall-list">
-                    <label className="hi0-macset__uninstall-item">
-                      <input
-                        type="checkbox"
+                    <div className="hi0-macset__uninstall-item">
+                      <Checkbox
+                        tone="danger"
                         checked={removeRuntime}
                         disabled={submitting}
-                        onChange={(e) => setRemoveRuntime(e.target.checked)}
+                        onCheckedChange={setRemoveRuntime}
+                        label={
+                          <span className="hi0-macset__uninstall-item-label">
+                            {t('settings.general.uninstallOptRuntime')}
+                          </span>
+                        }
+                        description={
+                          <span className="hi0-macset__uninstall-item-meta">
+                            {runtimeSummary}
+                          </span>
+                        }
                       />
-                      <span className="hi0-macset__uninstall-item-body">
-                        <span className="hi0-macset__uninstall-item-label">
-                          {t('settings.general.uninstallOptRuntime')}
-                        </span>
-                        <span className="hi0-macset__uninstall-item-meta">
-                          {runtimeSummary}
-                        </span>
-                      </span>
-                    </label>
+                    </div>
 
-                    <label className="hi0-macset__uninstall-item">
-                      <input
-                        type="checkbox"
+                    <div className="hi0-macset__uninstall-item">
+                      <Checkbox
+                        tone="danger"
                         checked={removeMcpAndSkills}
                         disabled={submitting}
-                        onChange={(e) => setRemoveMcpAndSkills(e.target.checked)}
+                        onCheckedChange={setRemoveMcpAndSkills}
+                        label={
+                          <span className="hi0-macset__uninstall-item-label">
+                            {t('settings.general.uninstallOptMcp')}
+                          </span>
+                        }
+                        description={
+                          <span className="hi0-macset__uninstall-item-meta">{mcpSummary}</span>
+                        }
                       />
-                      <span className="hi0-macset__uninstall-item-body">
-                        <span className="hi0-macset__uninstall-item-label">
-                          {t('settings.general.uninstallOptMcp')}
-                        </span>
-                        <span className="hi0-macset__uninstall-item-meta">{mcpSummary}</span>
-                      </span>
-                    </label>
+                    </div>
 
-                    <label className="hi0-macset__uninstall-item">
-                      <input
-                        type="checkbox"
+                    <div className="hi0-macset__uninstall-item">
+                      <Checkbox
+                        tone="danger"
                         checked={removeAppData}
                         disabled={submitting}
-                        onChange={(e) => setRemoveAppData(e.target.checked)}
+                        onCheckedChange={setRemoveAppData}
+                        label={
+                          <span className="hi0-macset__uninstall-item-label">
+                            {t('settings.general.uninstallOptData')}
+                          </span>
+                        }
+                        description={
+                          <span className="hi0-macset__uninstall-item-meta hi0-macset__mono">
+                            {dataSummary}
+                          </span>
+                        }
                       />
-                      <span className="hi0-macset__uninstall-item-body">
-                        <span className="hi0-macset__uninstall-item-label">
-                          {t('settings.general.uninstallOptData')}
-                        </span>
-                        <span className="hi0-macset__uninstall-item-meta hi0-macset__mono">
-                          {dataSummary}
-                        </span>
-                      </span>
-                    </label>
+                    </div>
 
                     {plan.workspaceDir ? (
-                      <label
+                      <div
                         className={`hi0-macset__uninstall-item${
                           plan.workspaceProtectedReason || !plan.workspaceExists
                             ? ' hi0-macset__uninstall-item--disabled'
                             : ''
                         }`}
                       >
-                        <input
-                          type="checkbox"
+                        <Checkbox
+                          tone="danger"
                           checked={removeWorkspace}
                           disabled={
                             submitting ||
                             Boolean(plan.workspaceProtectedReason) ||
                             !plan.workspaceExists
                           }
-                          onChange={(e) => setRemoveWorkspace(e.target.checked)}
+                          onCheckedChange={setRemoveWorkspace}
+                          label={
+                            <span className="hi0-macset__uninstall-item-label">
+                              {t('settings.general.uninstallOptWorkspace')}
+                            </span>
+                          }
+                          description={
+                            <span className="hi0-macset__uninstall-item-meta">
+                              {plan.workspaceProtectedReason
+                                ? plan.workspaceProtectedReason
+                                : t('settings.general.uninstallWorkspaceSize', {
+                                    size: formatSize(plan.workspaceBytes),
+                                  })}
+                            </span>
+                          }
                         />
-                        <span className="hi0-macset__uninstall-item-body">
-                          <span className="hi0-macset__uninstall-item-label">
-                            {t('settings.general.uninstallOptWorkspace')}
-                          </span>
-                          <span className="hi0-macset__uninstall-item-meta">
-                            {plan.workspaceProtectedReason
-                              ? plan.workspaceProtectedReason
-                              : t('settings.general.uninstallWorkspaceSize', {
-                                  size: formatSize(plan.workspaceBytes),
-                                })}
-                          </span>
-                        </span>
-                      </label>
+                      </div>
                     ) : null}
 
                     {plan.appleContainerInstalled ? (
-                      <label className="hi0-macset__uninstall-item">
-                        <input
-                          type="checkbox"
+                      <div className="hi0-macset__uninstall-item">
+                        <Checkbox
+                          tone="danger"
                           checked={stopContainerEngine}
                           disabled={submitting}
-                          onChange={(e) => setStopContainerEngine(e.target.checked)}
+                          onCheckedChange={setStopContainerEngine}
+                          label={
+                            <span className="hi0-macset__uninstall-item-label">
+                              {t('settings.general.uninstallOptStopEngine')}
+                            </span>
+                          }
+                          description={
+                            <span className="hi0-macset__uninstall-item-meta">
+                              {t('settings.general.uninstallStopEngineMeta')}
+                            </span>
+                          }
                         />
-                        <span className="hi0-macset__uninstall-item-body">
-                          <span className="hi0-macset__uninstall-item-label">
-                            {t('settings.general.uninstallOptStopEngine')}
-                          </span>
-                          <span className="hi0-macset__uninstall-item-meta">
-                            {t('settings.general.uninstallStopEngineMeta')}
-                          </span>
-                        </span>
-                      </label>
+                      </div>
                     ) : null}
                   </div>
                   <TechnicalDetailsDisclosure compact details={planTechnicalDetails} />

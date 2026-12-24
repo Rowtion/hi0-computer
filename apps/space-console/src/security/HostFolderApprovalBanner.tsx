@@ -1,7 +1,7 @@
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Check, FolderGit2, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { motionTokens, Tooltip } from '../ui';
+import { Button, motionTokens } from '../ui';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
@@ -13,6 +13,7 @@ import {
 export interface HostFolderApprovalBannerProps {
   pending: readonly PendingHostFolderLinkRequest[];
   externalClient?: { id: BuiltinClientId; name: string } | null;
+  externalWaiting?: boolean;
   onResolved: (
     id: string,
     decision: 'allow' | 'deny',
@@ -23,6 +24,7 @@ export interface HostFolderApprovalBannerProps {
 export function HostFolderApprovalBanner({
   pending,
   externalClient = null,
+  externalWaiting = false,
   onResolved,
 }: HostFolderApprovalBannerProps) {
   const { t } = useI18n();
@@ -59,12 +61,13 @@ export function HostFolderApprovalBanner({
     onResolved(current.id, decision, res.mode);
   }
 
-  const allowLabel =
-    current && resolvingId === current.id
-      ? t('security.folderApproval.linking')
+  const isResolving = Boolean(current && resolvingId === current.id);
+  const allowLabel = isResolving
+    ? t('security.folderApproval.linking')
+    : !externalWaiting && externalClient
+      ? t('security.folderApproval.allowOpenClient', { name: externalClient.name })
       : t('security.folderApproval.allow');
   const denyLabel = t('security.approval.deny');
-  const orbSpring = { type: 'spring' as const, stiffness: 360, damping: 28, mass: 0.85 };
 
   return (
     <AnimatePresence>
@@ -97,89 +100,67 @@ export function HostFolderApprovalBanner({
           }
         >
           <div className="hi0-handoff-bar">
-            <FolderGit2
-              size={14}
-              strokeWidth={2.1}
-              className="hi0-handoff-bar__icon"
-              aria-hidden="true"
-            />
-            <div className="hi0-handoff-bar__body">
-              <span id="hi0-folder-approval-title" className="hi0-handoff-bar__reason">
-                {current.client ? `${current.client} · ` : ''}
-                {t('security.folderApproval.title', { name: current.name })}
-              </span>
-              <span
-                className="hi0-handoff-bar__target hi0-handoff-bar__target--static"
-                title={current.hostPath}
-              >
-                <span>{current.hostPath}</span>
-              </span>
-              {pending.length > 1 ? (
-                <span className="hi0-handoff-bar__count">1/{pending.length}</span>
-              ) : null}
-              {error ? (
-                <span className="hi0-handoff-bar__error" role="alert">
-                  {error}
+            <div className="hi0-handoff-bar__content">
+              <FolderGit2
+                size={14}
+                strokeWidth={2.1}
+                className="hi0-handoff-bar__icon"
+                aria-hidden="true"
+              />
+              <div className="hi0-handoff-bar__body">
+                <span id="hi0-folder-approval-title" className="hi0-handoff-bar__reason">
+                  {current.client ? `${current.client} · ` : ''}
+                  {t('security.folderApproval.title', { name: current.name })}
                 </span>
-              ) : null}
+                <span
+                  className="hi0-handoff-bar__target hi0-handoff-bar__target--static"
+                  title={current.hostPath}
+                >
+                  <span>{current.hostPath}</span>
+                </span>
+                {pending.length > 1 ? (
+                  <span className="hi0-handoff-bar__count">1/{pending.length}</span>
+                ) : null}
+                {error ? (
+                  <span className="hi0-handoff-bar__error" role="alert">
+                    {error}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="hi0-handoff-bar__actions">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="hi0-handoff-pill hi0-handoff-pill--secondary"
+                data-action="deny-folder"
+                aria-label={denyLabel}
+                disabled={isResolving}
+                onClick={() => void handleDecision('deny')}
+              >
+                <X size={13} strokeWidth={2.3} aria-hidden="true" />
+                <span>{denyLabel}</span>
+              </Button>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                className="hi0-handoff-pill hi0-handoff-pill--primary"
+                data-action="allow-folder"
+                aria-label={allowLabel}
+                disabled={isResolving}
+                onClick={() => void handleDecision('allow')}
+              >
+                {isResolving ? (
+                  <LoaderCircle size={13} className="hi0-spin" aria-hidden="true" />
+                ) : (
+                  <Check size={13.5} strokeWidth={2.5} aria-hidden="true" />
+                )}
+                <span>{allowLabel}</span>
+              </Button>
             </div>
           </div>
-
-          <Tooltip content={denyLabel} side="bottom">
-            <m.button
-              key="hi0-folder-deny-orb"
-              type="button"
-              className="hi0-handoff-orb hi0-handoff-orb--secondary"
-              aria-label={denyLabel}
-              disabled={resolvingId === current.id}
-              onClick={() => void handleDecision('deny')}
-              initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.45, x: -12 }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                x: 0,
-                transition: reduced ? { duration: 0.1 } : orbSpring,
-              }}
-              exit={{
-                opacity: 0,
-                scale: reduced ? 1 : 0.45,
-                x: reduced ? 0 : -12,
-                transition: { duration: 0.14, ease: [0.7, 0, 0.84, 0] },
-              }}
-            >
-              <X size={14} strokeWidth={2.3} aria-hidden="true" />
-            </m.button>
-          </Tooltip>
-
-          <Tooltip content={allowLabel} side="bottom">
-            <m.button
-              key="hi0-folder-allow-orb"
-              type="button"
-              className="hi0-handoff-orb"
-              aria-label={allowLabel}
-              disabled={resolvingId === current.id}
-              onClick={() => void handleDecision('allow')}
-              initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.45, x: -16 }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                x: 0,
-                transition: reduced ? { duration: 0.1 } : orbSpring,
-              }}
-              exit={{
-                opacity: 0,
-                scale: reduced ? 1 : 0.45,
-                x: reduced ? 0 : -16,
-                transition: { duration: 0.14, ease: [0.7, 0, 0.84, 0] },
-              }}
-            >
-              {resolvingId === current.id ? (
-                <LoaderCircle size={14} className="hi0-spin" aria-hidden="true" />
-              ) : (
-                <Check size={15} strokeWidth={2.4} aria-hidden="true" />
-              )}
-            </m.button>
-          </Tooltip>
         </m.div>
       ) : null}
     </AnimatePresence>
