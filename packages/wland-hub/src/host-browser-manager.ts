@@ -335,6 +335,22 @@ export function validateHostBrowserCdpCommand(
   return { ok: true };
 }
 
+function writeHostBrowserFrameHeader(
+  target: Buffer,
+  width: number,
+  height: number,
+  seq: number,
+): void {
+  const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
+  const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
+  const s = Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0;
+  target[0] = HOST_BROWSER_FRAME_MAGIC;
+  target[1] = HOST_BROWSER_FRAME_CODEC_JPEG;
+  target.writeUInt16BE(w, 2);
+  target.writeUInt16BE(h, 4);
+  target.writeUInt32BE(s, 6);
+}
+
 /**
  * Encode a JPEG screencast frame into the frozen `/ws/host-browser` binary wire packet:
  * Byte 0: 0x48 ('H')
@@ -350,18 +366,11 @@ export function encodeHostBrowserFrame(
   seq: number,
   jpegBuf: Buffer | Uint8Array,
 ): Buffer {
-  const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
-  const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
-  const s = (Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0);
   const body = Buffer.isBuffer(jpegBuf)
     ? jpegBuf
     : Buffer.from(jpegBuf.buffer, jpegBuf.byteOffset, jpegBuf.byteLength);
   const out = Buffer.allocUnsafe(HOST_BROWSER_FRAME_HEADER_BYTES + body.length);
-  out[0] = HOST_BROWSER_FRAME_MAGIC;
-  out[1] = HOST_BROWSER_FRAME_CODEC_JPEG;
-  out.writeUInt16BE(w, 2);
-  out.writeUInt16BE(h, 4);
-  out.writeUInt32BE(s, 6);
+  writeHostBrowserFrameHeader(out, width, height, seq);
   body.copy(out, HOST_BROWSER_FRAME_HEADER_BYTES);
   return out;
 }
@@ -2072,9 +2081,11 @@ export class HostBrowserManager {
       const text =
         typeof raw === 'string'
           ? raw
-          : Array.isArray(raw)
-            ? Buffer.concat(raw).toString('utf8')
-            : Buffer.from(raw as Buffer).toString('utf8');
+          : Buffer.isBuffer(raw)
+            ? raw.toString('utf8')
+            : Array.isArray(raw)
+              ? Buffer.concat(raw).toString('utf8')
+              : Buffer.from(raw).toString('utf8');
       msg = JSON.parse(text);
     } catch {
       return;
@@ -3613,6 +3624,24 @@ export class HostBrowserManager {
     }
   }
 
+  /**
+   * Wake a deferred CDP `Page.screencastFrameAck` immediately when a frame subscriber
+   * clears backpressure (e.g. WebSocket send completes or frame client attaches/detaches),
+   * avoiding the 35 ms polling delay while keeping the fallback timer intact.
+   */
+  notifyFrameSubscriberReady(): void {
+    const entry = this.deferredAck;
+    if (!entry) return;
+    if (!this.isRunning() || this.screencastSessionId !== entry.sessionId) {
+      this.clearDeferredScreencastAck();
+      return;
+    }
+    if (!this.areAllFrameSubscribersBackpressured()) {
+      this.clearDeferredScreencastAck();
+      this.sendScreencastAck(entry.ackId, entry.sessionId);
+    }
+  }
+
   private areAllFrameSubscribersBackpressured(): boolean {
     if (this.frameSubscribers.size === 0) return false;
     for (const opts of this.frameSubscribers.values()) {
@@ -3800,8 +3829,16 @@ export class HostBrowserManager {
       0xffff,
       this.viewport.height,
     );
-    const jpeg = Buffer.from(dataB64, 'base64');
-    if (jpeg.length === 0) return;
+    const estimatedJpegBytes = Buffer.byteLength(dataB64, 'base64');
+    if (estimatedJpegBytes === 0) return;
+    const rawPacket = Buffer.allocUnsafe(HOST_BROWSER_FRAME_HEADER_BYTES + estimatedJpegBytes);
+    const jpegBytes = rawPacket.write(dataB64, HOST_BROWSER_FRAME_HEADER_BYTES, 'base64');
+    if (jpegBytes === 0) return;
+    const packet =
+      jpegBytes === estimatedJpegBytes
+        ? rawPacket
+        : rawPacket.subarray(0, HOST_BROWSER_FRAME_HEADER_BYTES + jpegBytes);
+    const jpeg = packet.subarray(HOST_BROWSER_FRAME_HEADER_BYTES);
 
     // Guard against Chromium headless screencast frames whose JPEG aspect ratio drifts from
     // `this.viewport` (e.g. clipped height after rapid tab/renderer transitions): report the
@@ -3826,11 +3863,11 @@ export class HostBrowserManager {
     }
 
     const seq = ++this.frameSeq;
+    writeHostBrowserFrameHeader(packet, frameWidth, frameHeight, seq);
     const targetId = this.screencastTargetId ?? this.activeTabId ?? '';
     if (targetId) {
       this.recordTabSnapshot(targetId, jpeg);
     }
-    const packet = encodeHostBrowserFrame(frameWidth, frameHeight, seq, jpeg);
     const event: HostBrowserFrameEvent = {
       targetId,
       width: frameWidth,
