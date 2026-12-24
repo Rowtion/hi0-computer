@@ -1,4 +1,13 @@
-import { useId, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
@@ -6,8 +15,11 @@ import { buildOutputThumbUrl, isImageOutputItem } from '../lib/outputs-model';
 import { OutputFileIcon } from './OutputFileIcon';
 import { RollingNumber } from '../agent-island';
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export interface DockOutputsStackProps {
   windowOpen?: boolean;
+  dockHidden?: boolean;
   outputs: readonly LiveWorkspaceOutput[];
   unseenCount?: number;
   onToggleOutputs: () => void;
@@ -93,66 +105,182 @@ function DockOutputsSculptedIcon({
 
 export function DockOutputsStack({
   windowOpen = false,
+  dockHidden = false,
   outputs,
   unseenCount = 0,
   onToggleOutputs,
 }: DockOutputsStackProps) {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const [hovered, setHovered] = useState(false);
+  const [dockDomHidden, setDockDomHidden] = useState(false);
+  const [suppressExit, setSuppressExit] = useState(false);
+  const [peekAnchor, setPeekAnchor] = useState<{ left: number; top: number } | null>(null);
 
   const topImage = useMemo(() => outputs.find((item) => isImageOutputItem(item)) ?? null, [outputs]);
   const peekItems = useMemo(() => outputs.slice(0, 3), [outputs]);
+  const isDockHidden = dockHidden || dockDomHidden;
+  const peekEnabled = !isDockHidden && !windowOpen && peekItems.length > 0 && !reducedMotion;
+
+  const measureAnchor = useCallback(() => {
+    if (isDockHidden || typeof window === 'undefined') return null;
+    const triggerEl = triggerRef.current;
+    if (!triggerEl) return null;
+    const dockEl = triggerEl.closest('.hi0-dock');
+    if (dockEl?.getAttribute('data-hidden') === 'true') return null;
+    const rect = triggerEl.getBoundingClientRect();
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      rect.bottom < 0 ||
+      rect.top > window.innerHeight ||
+      rect.right < 0 ||
+      rect.left > window.innerWidth
+    ) {
+      return null;
+    }
+    return {
+      left: Math.round(rect.left + rect.width / 2),
+      top: Math.round(rect.top + 4),
+    };
+  }, [isDockHidden]);
+
+  const closeImmediately = useCallback(() => {
+    setSuppressExit(true);
+    setHovered(false);
+    setPeekAnchor(null);
+  }, []);
+
+  const syncAnchor = useCallback(() => {
+    const next = measureAnchor();
+    if (!next) {
+      closeImmediately();
+      return;
+    }
+    setPeekAnchor((prev) =>
+      prev && prev.left === next.left && prev.top === next.top ? prev : next,
+    );
+  }, [closeImmediately, measureAnchor]);
+
+  useEffect(() => {
+    if (!peekEnabled) {
+      closeImmediately();
+    }
+  }, [closeImmediately, peekEnabled]);
+
+  useIsomorphicLayoutEffect(() => {
+    const dockEl = triggerRef.current?.closest('.hi0-dock') ?? null;
+    if (!dockEl) return;
+
+    const syncDockVisibility = () => {
+      const hidden = dockEl.getAttribute('data-hidden') === 'true';
+      setDockDomHidden(hidden);
+      if (hidden) {
+        closeImmediately();
+      }
+    };
+    syncDockVisibility();
+
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver(syncDockVisibility);
+      observer.observe(dockEl, { attributes: true, attributeFilter: ['data-hidden'] });
+    }
+    dockEl.addEventListener('transitionrun', syncDockVisibility);
+
+    return () => {
+      observer?.disconnect();
+      dockEl.removeEventListener('transitionrun', syncDockVisibility);
+    };
+  }, [closeImmediately]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!hovered || !peekEnabled) return;
+    syncAnchor();
+
+    const handleViewportChange = () => {
+      closeImmediately();
+    };
+    window.addEventListener('resize', handleViewportChange, { passive: true });
+    window.addEventListener('scroll', handleViewportChange, { capture: true, passive: true });
+
+    return () => {
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('scroll', handleViewportChange, true);
+    };
+  }, [closeImmediately, hovered, peekEnabled, syncAnchor]);
+
+  const showPeek = hovered && peekEnabled && peekAnchor !== null;
+  const portalTarget = typeof document !== 'undefined' ? document.body : null;
+  const peekPortal = portalTarget
+    ? createPortal(
+        isDockHidden || suppressExit ? null : (
+          <AnimatePresence>
+            {showPeek ? (
+              <div
+                className="hi0-dock-stack-peek"
+                aria-hidden="true"
+                style={{ left: peekAnchor.left, top: peekAnchor.top }}
+              >
+                {peekItems.map((item, idx) => {
+                  const isImg = isImageOutputItem(item);
+                  const count = peekItems.length;
+                  const offset = count === 1 ? 0 : idx - (count - 1) / 2;
+                  const targetX = offset * 15;
+                  const targetY = -18 - (1 - Math.abs(offset)) * 6;
+                  const targetRot = offset * 10;
+                  return (
+                    <m.span
+                      key={item.path}
+                      className="hi0-dock-stack-peek__card"
+                      initial={{ opacity: 0, x: 0, y: 6, scale: 0.72, rotate: 0 }}
+                      animate={{ opacity: 1, x: targetX, y: targetY, scale: 1, rotate: targetRot }}
+                      exit={{ opacity: 0, x: 0, y: 6, scale: 0.72, rotate: 0 }}
+                      transition={{
+                        type: 'spring',
+                        stiffness: 300,
+                        damping: 22,
+                        delay: idx * 0.025,
+                      }}
+                    >
+                      {isImg ? (
+                        <img
+                          src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 160)}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                        />
+                      ) : (
+                        <OutputFileIcon name={item.name} isDirectory={item.isDirectory} size={18} />
+                      )}
+                    </m.span>
+                  );
+                })}
+              </div>
+            ) : null}
+          </AnimatePresence>
+        ),
+        portalTarget,
+      )
+    : null;
 
   return (
     <div
       className="hi0-dock-stack-wrap"
-      onMouseEnter={() => setHovered(true)}
+      onMouseEnter={() => {
+        if (!peekEnabled) return;
+        setSuppressExit(false);
+        setHovered(true);
+        syncAnchor();
+      }}
       onMouseLeave={() => setHovered(false)}
     >
-      {/* Hover Peek Mini-Fan only — no overlapping tooltip bubble */}
-      <AnimatePresence>
-        {!windowOpen && hovered && peekItems.length > 0 && !reducedMotion ? (
-          <div className="hi0-dock-stack-peek" aria-hidden="true">
-            {peekItems.map((item, idx) => {
-              const isImg = isImageOutputItem(item);
-              const count = peekItems.length;
-              const offset = count === 1 ? 0 : idx - (count - 1) / 2;
-              const targetX = offset * 15;
-              const targetY = -18 - (1 - Math.abs(offset)) * 6;
-              const targetRot = offset * 10;
-              return (
-                <m.span
-                  key={item.path}
-                  className="hi0-dock-stack-peek__card"
-                  initial={{ opacity: 0, x: 0, y: 6, scale: 0.72, rotate: 0 }}
-                  animate={{ opacity: 1, x: targetX, y: targetY, scale: 1, rotate: targetRot }}
-                  exit={{ opacity: 0, x: 0, y: 6, scale: 0.72, rotate: 0 }}
-                  transition={{
-                    type: 'spring',
-                    stiffness: 300,
-                    damping: 22,
-                    delay: idx * 0.025,
-                  }}
-                >
-                  {isImg ? (
-                    <img
-                      src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 160)}
-                      alt=""
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  ) : (
-                    <OutputFileIcon name={item.name} isDirectory={item.isDirectory} size={18} />
-                  )}
-                </m.span>
-              );
-            })}
-          </div>
-        ) : null}
-      </AnimatePresence>
+      {/* Hover Peek Mini-Fan portaled to document.body to escape .hi0-dock stacking context */}
+      {peekPortal}
 
       <button
+        ref={triggerRef}
         type="button"
         className="hi0-dock__item hi0-dock__item--stack"
         data-open={windowOpen}

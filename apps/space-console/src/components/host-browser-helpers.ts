@@ -413,11 +413,11 @@ export interface UseHostBrowserControllerOptions {
   hasVisibleBrowserWindow: boolean;
   isClosingAll: () => boolean;
   onClearClosingState: () => void;
-  closingIdsRef: React.MutableRefObject<Set<string>>;
-  apiTabsRef: React.MutableRefObject<BrowserTabItem[]>;
-  activeTabIdRef: React.MutableRefObject<string | null>;
-  lastServerActiveTabIdRef: React.MutableRefObject<string | null>;
-  userPickedTabRef: React.MutableRefObject<boolean>;
+  closingIdsRef: React.RefObject<Set<string>>;
+  apiTabsRef: React.RefObject<BrowserTabItem[]>;
+  activeTabIdRef: React.RefObject<string | null>;
+  lastServerActiveTabIdRef: React.RefObject<string | null>;
+  userPickedTabRef: React.RefObject<boolean>;
   onTabsSynced: (tabs: BrowserTabItem[], activeTabId: string | null, becameNonEmpty: boolean) => void;
   onActiveSurfaceChange?: (
     surface: HostBrowserActiveSurface,

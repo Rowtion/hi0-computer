@@ -1643,7 +1643,7 @@ export function HostBrowserViewport({
     imeControllerRef.current?.onCompositionEnd(ev.data, imeInputRef.current);
   };
 
-  const handleImeInput = (ev: React.FormEvent<HTMLTextAreaElement>) => {
+  const handleImeInput = (ev: React.InputEvent<HTMLTextAreaElement>) => {
     const nativeEv = ev.nativeEvent as InputEvent;
     imeControllerRef.current?.onInput(
       {

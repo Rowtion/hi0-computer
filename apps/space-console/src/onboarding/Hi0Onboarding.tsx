@@ -31,7 +31,7 @@ import {
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge } from '../ui';
+import { Badge, Dialog, DialogContent, Input } from '../ui';
 import {
   BUILTIN_AGENT_META,
   filterTier1Clients,
@@ -1947,15 +1947,32 @@ export function Hi0Onboarding({
       : t('onboarding.os.ctaStart');
 
   return (
-    <div
-      className="hi0-os-ob"
-      data-exiting={exiting ? 'true' : undefined}
-      data-ready={isReady ? 'true' : undefined}
-      data-step={isReady ? setupStep : undefined}
-      role="dialog"
-      aria-modal="true"
-      aria-label={headingText}
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && reconfigureMode && onClose) {
+          onClose();
+        }
+      }}
     >
+      <DialogContent
+        layout="fullscreen"
+        hideHeader
+        showOverlay={false}
+        title={headingText}
+        aria-label={headingText}
+        className="hi0-os-ob"
+        data-exiting={exiting ? 'true' : undefined}
+        data-ready={isReady ? 'true' : undefined}
+        data-step={isReady ? setupStep : undefined}
+        onEscapeKeyDown={(ev) => {
+          if (!reconfigureMode || !onClose) {
+            ev.preventDefault();
+          }
+        }}
+        onPointerDownOutside={(ev) => ev.preventDefault()}
+        onInteractOutside={(ev) => ev.preventDefault()}
+      >
       {/* Top native shell drag strip */}
       <div
         className="hi0-os-ob__drag-strip"
@@ -2971,10 +2988,11 @@ export function Hi0Onboarding({
           <div className="hi0-os-ob__ws" data-hidden={confirmed}>
             {editingDir ? (
               <div className="hi0-os-ob__ws-edit">
-                <input
+                <Input
                   type="text"
+                  label={t('onboarding.os.wsPrefix')}
+                  hideLabel
                   className="hi0-os-ob__ws-input"
-                  aria-label={t('onboarding.os.wsPrefix')}
                   value={draftDir}
                   onChange={(ev) => setDraftDir(ev.target.value)}
                   onKeyDown={(ev) => {
@@ -3016,6 +3034,7 @@ export function Hi0Onboarding({
           </div>
         ) : null}
       </footer>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
