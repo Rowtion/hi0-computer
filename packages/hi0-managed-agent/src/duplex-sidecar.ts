@@ -159,7 +159,9 @@ export interface ManagedDuplexAudioTransport {
   readonly connected: boolean;
   attach(
     options: ManagedDuplexAudioAttachOptions,
-    getSnapshot: () => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
+    getSnapshot: (
+      options?: { includeStageFrame?: boolean },
+    ) => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
   ): Promise<void>;
   sendAudioFrame(frame: ManagedPcmAudioFrame): void | Promise<void>;
   interruptOutput(): void | Promise<void>;
