@@ -53,6 +53,52 @@ $ShellExe = Join-Path $WinShellDir "target\$RustTarget\release\Hi0.exe"
 if (-not (Test-Path $ShellExe)) {
   throw "Expected built shell binary not found at $ShellExe"
 }
+$UpdaterExe = Join-Path $WinShellDir "target\$RustTarget\release\hi0-updater.exe"
+if (-not (Test-Path $UpdaterExe)) {
+  throw "Expected built updater binary not found at $UpdaterExe"
+}
+
+function Invoke-AuthenticodeSign {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$FilePath
+  )
+
+  $pfxPath = $env:HI0_WIN_SIGN_PFX
+  $certSha1 = $env:HI0_WIN_SIGN_CERT_SHA1
+  if (-not $pfxPath -and -not $certSha1) {
+    return
+  }
+
+  $signtool = $env:HI0_SIGNTOOL_BIN
+  if (-not $signtool) {
+    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+      $signtool = $cmd.Source
+    }
+  }
+  if (-not $signtool -or -not (Test-Path $signtool)) {
+    throw "Authenticode signing requested but signtool.exe was not found. Set HI0_SIGNTOOL_BIN or add Windows SDK bin directory to PATH."
+  }
+
+  $timestampUrl = if ($env:HI0_WIN_SIGN_TIMESTAMP_URL) { $env:HI0_WIN_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+  $signArgs = @('sign', '/fd', 'SHA256', '/tr', $timestampUrl, '/td', 'SHA256')
+  if ($pfxPath) {
+    $signArgs += @('/f', $pfxPath)
+    if ($env:HI0_WIN_SIGN_PFX_PASSWORD) {
+      $signArgs += @('/p', $env:HI0_WIN_SIGN_PFX_PASSWORD)
+    }
+  } else {
+    $signArgs += @('/sha1', $certSha1)
+  }
+  $signArgs += $FilePath
+
+  Write-Host "Authenticode signing $FilePath..."
+  & $signtool @signArgs
+  if ($LASTEXITCODE -ne 0) {
+    throw "signtool.exe failed for $FilePath with exit code $LASTEXITCODE"
+  }
+}
 
 # 3. Prepare staging layout
 if (Test-Path $StageDir) {
@@ -60,7 +106,12 @@ if (Test-Path $StageDir) {
 }
 New-Item -ItemType Directory -Force -Path $StageDir, (Join-Path $RuntimeDir 'packages'), (Join-Path $RuntimeDir 'apps\space-console') | Out-Null
 
-Copy-Item -Force $ShellExe (Join-Path $StageDir 'Hi0.exe')
+$StagedShellExe = Join-Path $StageDir 'Hi0.exe'
+$StagedUpdaterExe = Join-Path $StageDir 'hi0-updater.exe'
+Copy-Item -Force $ShellExe $StagedShellExe
+Copy-Item -Force $UpdaterExe $StagedUpdaterExe
+Invoke-AuthenticodeSign -FilePath $StagedShellExe
+Invoke-AuthenticodeSign -FilePath $StagedUpdaterExe
 $Notices = Join-Path $RootDir 'THIRD_PARTY_NOTICES.md'
 if (Test-Path $Notices) {
   Copy-Item -Force $Notices (Join-Path $StageDir 'THIRD_PARTY_NOTICES.md')
@@ -247,6 +298,7 @@ if (-not $SkipInstaller) {
   if (-not (Test-Path $SetupOut)) {
     throw "Expected Inno Setup output not found at $SetupOut"
   }
+  Invoke-AuthenticodeSign -FilePath $SetupOut
 
   $setupMb = [math]::Round((Get-Item $SetupOut).Length / 1MB, 1)
   Write-Host "Built Inno Setup installer: $SetupOut (${setupMb} MB)"

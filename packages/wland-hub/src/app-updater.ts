@@ -2,11 +2,11 @@ import { execFile, spawn } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
-  readFileSync,
   readSync,
   renameSync,
   rmSync,
@@ -88,10 +88,42 @@ export interface MacAppUpdaterOptions {
   expectedWindowsSignerSubject?: string | RegExp | null;
   /** Optional pinned Windows Authenticode SignerCertificate.Thumbprint (SHA-1 hex). */
   expectedWindowsSignerThumbprint?: string | null;
-  /** Optional handoff file path written for win-shell to spawn apply-update.ps1 outside its Job Object on QuitForUpdate. */
+  /** Optional handoff manifest path written for win-shell to spawn hi0-updater.exe outside its Job Object on QuitForUpdate. */
   windowsUpdateHandoffFile?: string | null;
-  /** Delay before falling back to direct spawn if win-shell does not consume handoff file (ms, default: 2500; 0 disables fallback). */
+  /** Deprecated: Hub fallback timer is disabled when windowsUpdateHandoffFile is set so win-shell exclusively owns the handoff. */
   windowsUpdateHandoffFallbackMs?: number;
+}
+
+export interface WindowsUpdateHandoffManifest {
+  stagedExePath: string;
+  stagingRootDir: string;
+  targetInstallDir: string;
+  shellPid: number | null;
+  createdAt: number;
+}
+
+export function moveFileSyncWithCrossDeviceFallback(
+  srcPath: string,
+  destPath: string,
+  fsOps?: {
+    rename?: (oldPath: string, newPath: string) => void;
+    copyFile?: (src: string, dest: string) => void;
+    rm?: (path: string, options?: { force?: boolean }) => void;
+  },
+): void {
+  const doRename = fsOps?.rename ?? renameSync;
+  const doCopy = fsOps?.copyFile ?? copyFileSync;
+  const doRm = fsOps?.rm ?? rmSync;
+  try {
+    doRename(srcPath, destPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'EXDEV') {
+      doCopy(srcPath, destPath);
+      doRm(srcPath, { force: true });
+      return;
+    }
+    throw err;
+  }
 }
 
 export function isAllowedUpdateDownloadUrl(
@@ -156,46 +188,6 @@ export function verifyWindowsInstallerPe(exePath: string): void {
 
 function escapePsSingle(value: string): string {
   return value.replace(/'/g, "''");
-}
-
-export function buildWindowsApplyUpdateScript(params: {
-  stagedExePath: string;
-  targetInstallDir: string;
-  stagingRootDir: string;
-  shellPid: number | null;
-}): string {
-  const staged = escapePsSingle(params.stagedExePath);
-  const targetDir = escapePsSingle(params.targetInstallDir);
-  const stagingRoot = escapePsSingle(params.stagingRootDir);
-  const pid =
-    typeof params.shellPid === 'number' && Number.isInteger(params.shellPid) && params.shellPid > 1
-      ? params.shellPid
-      : 0;
-
-  return [
-    '$ErrorActionPreference = "SilentlyContinue"',
-    `$shellPid = ${pid}`,
-    `$stagedExe = '${staged}'`,
-    `$targetDir = '${targetDir}'`,
-    `$stagingRoot = '${stagingRoot}'`,
-    'if ($shellPid -gt 1) {',
-    '  for ($i = 0; $i -lt 120; $i++) {',
-    '    if (-not (Get-Process -Id $shellPid -ErrorAction SilentlyContinue)) { break }',
-    '    Start-Sleep -Milliseconds 100',
-    '  }',
-    '}',
-    'if (Test-Path $stagedExe) {',
-    "  $cleanTargetDir = $targetDir.TrimEnd('\\', '/')",
-    '  $argList = @(\'/VERYSILENT\', \'/SUPPRESSMSGBOXES\', \'/NORESTART\', \'/SP-\', (\'/DIR="\' + $cleanTargetDir + \'"\'), \'/RELAUNCH\')',
-    '  try {',
-    '    Start-Process -FilePath $stagedExe -ArgumentList $argList -Verb RunAs -Wait -ErrorAction Stop',
-    '  } catch {',
-    '    # User cancelled UAC or elevation failed; leave existing install intact',
-    '  }',
-    '}',
-    'if (Test-Path $stagingRoot) { Remove-Item -Recurse -Force $stagingRoot -ErrorAction SilentlyContinue }',
-    'if ($PSCommandPath -and (Test-Path $PSCommandPath)) { Remove-Item -Force $PSCommandPath -ErrorAction SilentlyContinue }',
-  ].join('\r\n');
 }
 
 export function shellQuote(value: string): string {
@@ -338,26 +330,7 @@ async function defaultExecFile(
 
 function defaultSpawnDetached(scriptPath: string, platform: NodeJS.Platform = process.platform): void {
   if (platform === 'win32') {
-    const child = spawn(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-WindowStyle',
-        'Hidden',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        scriptPath,
-      ],
-      {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      },
-    );
-    child.unref();
-    return;
+    throw new Error('Windows in-app updates must use the Rust hi0-updater.exe handoff runner');
   }
   const child = spawn('/bin/sh', [scriptPath], {
     detached: true,
@@ -377,12 +350,12 @@ export class MacAppUpdater {
   private readonly execFileFn: NonNullable<MacAppUpdaterOptions['execFileFn']>;
   private readonly hasCustomExecFileFn: boolean;
   private readonly spawnDetachedFn: NonNullable<MacAppUpdaterOptions['spawnDetachedFn']>;
+  private readonly hasCustomSpawnDetachedFn: boolean;
   private readonly stallTimeoutMs: number;
   private readonly verifyWindowsAuthenticode: boolean;
   private readonly expectedWindowsSignerSubject: string | RegExp | null;
   private readonly expectedWindowsSignerThumbprint: string | null;
   private readonly windowsUpdateHandoffFile: string | null;
-  private readonly windowsUpdateHandoffFallbackMs: number;
   private inFlight: Promise<AppUpdateSnapshot> | null = null;
   private stagingRootDir: string | null = null;
   private snapshot: AppUpdateSnapshot;
@@ -407,6 +380,7 @@ export class MacAppUpdater {
     this.fetchFn = options.fetchFn ?? fetch;
     this.execFileFn = options.execFileFn ?? defaultExecFile;
     this.hasCustomExecFileFn = Boolean(options.execFileFn);
+    this.hasCustomSpawnDetachedFn = Boolean(options.spawnDetachedFn);
     this.spawnDetachedFn =
       options.spawnDetachedFn ?? ((scriptPath) => defaultSpawnDetached(scriptPath, this.platform));
     this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
@@ -425,11 +399,6 @@ export class MacAppUpdater {
         : this.platform === 'win32'
           ? process.env.HI0_WIN_UPDATE_HANDOFF_FILE?.trim() || null
           : null;
-    this.windowsUpdateHandoffFallbackMs =
-      typeof options.windowsUpdateHandoffFallbackMs === 'number' &&
-      options.windowsUpdateHandoffFallbackMs >= 0
-        ? options.windowsUpdateHandoffFallbackMs
-        : 2_500;
     this.snapshot = {
       phase: 'idle',
       targetVersion: null,
@@ -831,9 +800,9 @@ export class MacAppUpdater {
         await this.verifyWindowsInstallerSignature(cachedExePath);
       }
 
-      stagingDir = mkdtempSync(join(tmpdir(), 'hi0-win-update-stage-'));
+      stagingDir = mkdtempSync(join(updatesDir, 'hi0-win-update-stage-'));
       const stagedExePath = join(stagingDir, `Hi0-${safeVersion}-setup.exe`);
-      renameSync(cachedExePath, stagedExePath);
+      moveFileSyncWithCrossDeviceFallback(cachedExePath, stagedExePath);
 
       if (this.stagingRootDir && this.stagingRootDir !== stagingDir) {
         rmSync(this.stagingRootDir, { recursive: true, force: true });
@@ -877,52 +846,46 @@ export class MacAppUpdater {
       throw new Error('No verified staged update is ready to apply');
     }
 
-    const scriptDir = mkdtempSync(join(tmpdir(), 'hi0-apply-'));
     if (this.platform === 'win32') {
-      const scriptPath = join(scriptDir, 'apply-update.ps1');
-      const script = buildWindowsApplyUpdateScript({
+      const manifest: WindowsUpdateHandoffManifest = {
         stagedExePath: this.snapshot.stagedAppPath,
-        targetInstallDir: this.targetAppPath,
         stagingRootDir: this.stagingRootDir,
+        targetInstallDir: this.targetAppPath,
         shellPid: this.shellPid,
-      });
-      writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8');
+        createdAt: Date.now(),
+      };
       if (this.windowsUpdateHandoffFile) {
         const handoffPath = this.windowsUpdateHandoffFile;
         mkdirSync(dirname(handoffPath), { recursive: true });
         const tmpHandoff = `${handoffPath}.tmp.${process.pid}`;
-        writeFileSync(
-          tmpHandoff,
-          JSON.stringify({
-            scriptPath,
-            shellPid: this.shellPid,
-            stagedExePath: this.snapshot.stagedAppPath,
-            targetInstallDir: this.targetAppPath,
-            createdAt: Date.now(),
-          }),
-          'utf8',
-        );
+        writeFileSync(tmpHandoff, JSON.stringify(manifest), 'utf8');
         renameSync(tmpHandoff, handoffPath);
-        if (this.windowsUpdateHandoffFallbackMs > 0) {
-          const timer = setTimeout(() => {
-            try {
-              if (!existsSync(handoffPath)) return;
-              const raw = JSON.parse(readFileSync(handoffPath, 'utf8')) as {
-                scriptPath?: unknown;
-              };
-              if (raw.scriptPath !== scriptPath) return;
-              rmSync(handoffPath, { force: true });
-              this.spawnDetachedFn(scriptPath);
-            } catch {
-              // Ignore fallback error if handoff was concurrently consumed
-            }
-          }, this.windowsUpdateHandoffFallbackMs);
-          timer.unref();
-        }
+        // win-shell exclusively consumes pending-update.json on QuitForUpdate and spawns
+        // hi0-updater.exe outside its Job Object; no Hub fallback timer is armed.
       } else {
-        this.spawnDetachedFn(scriptPath);
+        const manifestPath = join(this.stagingRootDir, 'update-handoff.json');
+        writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+        if (this.hasCustomSpawnDetachedFn) {
+          this.spawnDetachedFn(manifestPath);
+        } else {
+          const sourceUpdater = join(this.targetAppPath, 'hi0-updater.exe');
+          if (!existsSync(sourceUpdater)) {
+            throw new Error(
+              'Windows updater helper binary (hi0-updater.exe) is missing from the installation directory',
+            );
+          }
+          const stagedUpdater = join(this.stagingRootDir, 'hi0-updater.exe');
+          copyFileSync(sourceUpdater, stagedUpdater);
+          const child = spawn(stagedUpdater, ['--manifest', manifestPath], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          child.unref();
+        }
       }
     } else {
+      const scriptDir = mkdtempSync(join(tmpdir(), 'hi0-apply-'));
       const scriptPath = join(scriptDir, 'apply-update.sh');
       const script = buildMacAtomicSwapScript({
         stagedAppPath: this.snapshot.stagedAppPath,
