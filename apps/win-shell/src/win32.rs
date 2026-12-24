@@ -18,8 +18,11 @@ pub struct MonitorWorkArea {
     pub height: u32,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ENDSESSION_CLOSEAPP_FLAG: usize = 0x0000_0001;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ENDSESSION_CRITICAL_FLAG: usize = 0x4000_0000;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ENDSESSION_LOGOFF_FLAG: usize = 0x8000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,7 @@ pub struct EndSessionReason {
     pub raw_flags: usize,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndSessionAction {
     Ignore,
@@ -37,6 +41,7 @@ pub enum EndSessionAction {
 }
 
 /// Classify a Win32 `WM_ENDSESSION` message (`ending` corresponds to `wParam != 0`).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn classify_end_session(ending: bool, lparam_flags: usize) -> EndSessionAction {
     if !ending {
         return EndSessionAction::Ignore;
@@ -55,6 +60,7 @@ const SINGLE_INSTANCE_WAKE_PAYLOAD: &[u8] = b"WAKE\n";
 /// Build a Windows Named Pipe path scoped to both the current Terminal Services session ID
 /// and the current user identity (SID string or sanitized username) so unrelated user sessions
 /// cannot wake each other.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_single_instance_pipe_name(session_id: u32, user_identity: &str) -> String {
     let sanitized: String = user_identity
         .chars()
@@ -70,10 +76,9 @@ pub fn build_single_instance_pipe_name(session_id: u32, user_identity: &str) -> 
 }
 
 /// Validate a wake payload read from the single-instance Named Pipe.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_valid_wake_payload(bytes: &[u8]) -> bool {
-    let trimmed = std::str::from_utf8(bytes)
-        .map(str::trim)
-        .unwrap_or("");
+    let trimmed = std::str::from_utf8(bytes).map(str::trim).unwrap_or("");
     trimmed == "WAKE"
 }
 
@@ -128,20 +133,16 @@ mod imp {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-    };
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
     };
-    use windows_sys::Win32::UI::Shell::{
-        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
-    };
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FlashWindowEx, GetForegroundWindow, MessageBoxW, ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG,
-        FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE, WM_ENDSESSION,
-        WM_NCDESTROY, WM_QUERYENDSESSION,
+        FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE, WM_ENDSESSION, WM_NCDESTROY,
+        WM_QUERYENDSESSION,
     };
 
     use super::{
@@ -212,7 +213,10 @@ mod imp {
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn current_session_id() -> u32 {
@@ -252,8 +256,7 @@ mod imp {
             }
             let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
             let mut wide_sid: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(token_user.User.Sid, &mut wide_sid) == 0
-                || wide_sid.is_null()
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut wide_sid) == 0 || wide_sid.is_null()
             {
                 return None;
             }
@@ -642,9 +645,8 @@ mod imp {
 
     pub fn detect_system_dark_mode() -> bool {
         unsafe {
-            let subkey = to_wide_null(
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            );
+            let subkey =
+                to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
             let value_name = to_wide_null("AppsUseLightTheme");
             let mut value: u32 = 1;
             let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
@@ -696,7 +698,10 @@ mod imp {
                 &mut out_blob,
             );
             if ok == 0 || out_blob.pbData.is_null() {
-                return Err(format!("CryptProtectData failed (error {})", GetLastError()));
+                return Err(format!(
+                    "CryptProtectData failed (error {})",
+                    GetLastError()
+                ));
             }
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
             let protected = slice.to_vec();
@@ -726,7 +731,10 @@ mod imp {
                 &mut out_blob,
             );
             if ok == 0 || out_blob.pbData.is_null() {
-                return Err(format!("CryptUnprotectData failed (error {})", GetLastError()));
+                return Err(format!(
+                    "CryptUnprotectData failed (error {})",
+                    GetLastError()
+                ));
             }
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
             let plaintext = slice.to_vec();

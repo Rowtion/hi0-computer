@@ -73,18 +73,17 @@ pub fn generate_hub_session_token() -> String {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let ctr = FALLBACK_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut state = pid
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        let mut state = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (nanos as u64)
             ^ ((nanos >> 64) as u64).rotate_left(17)
             ^ ctr.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        for chunk in bytes.chunks_exact_mut(8) {
+        for chunk in bytes.as_chunks_mut::<8>().0 {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = state;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes());
+            *chunk = z.to_le_bytes();
         }
     }
     let mut hex = String::with_capacity(64);
@@ -128,7 +127,10 @@ pub fn app_data_dir() -> PathBuf {
     }
     if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
         if !home.trim().is_empty() {
-            return PathBuf::from(home).join("AppData").join("Local").join("Hi0");
+            return PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("Hi0");
         }
     }
     env::temp_dir().join("Hi0")
@@ -502,7 +504,7 @@ pub fn spawn_detached_updater_runner(prepared: &PreparedUpdateRunner) -> std::io
                 CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
             );
         match cmd.spawn() {
-            Ok(_) => return Ok(()),
+            Ok(_) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 // Fallback when an outer job (e.g. CI runner / Windows PCA) forbids breakaway;
                 // Hi0.exe has already closed its own JobObjectGuard before invoking this helper.
@@ -515,9 +517,9 @@ pub fn spawn_detached_updater_runner(prepared: &PreparedUpdateRunner) -> std::io
                     .stderr(Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
                 fallback.spawn()?;
-                return Ok(());
+                Ok(())
             }
-            Err(err) => return Err(err),
+            Err(err) => Err(err),
         }
     }
     #[cfg(not(windows))]
@@ -557,7 +559,10 @@ pub fn classify_hub_status_probe(
     };
     if !needs_onboarding {
         if let Some(bootstrap) = json.get("bootstrap").and_then(|v| v.as_object()) {
-            let ready = bootstrap.get("ready").and_then(|v| v.as_bool()).unwrap_or(true);
+            let ready = bootstrap
+                .get("ready")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             if !ready {
                 let phase = bootstrap
                     .get("phase")
@@ -566,7 +571,12 @@ pub fn classify_hub_status_probe(
                     .to_ascii_lowercase();
                 if matches!(
                     phase.as_str(),
-                    "idle" | "need_container_cli" | "downloading" | "verifying" | "importing" | "error"
+                    "idle"
+                        | "need_container_cli"
+                        | "downloading"
+                        | "verifying"
+                        | "importing"
+                        | "error"
                 ) {
                     needs_onboarding = true;
                 }
@@ -598,9 +608,8 @@ pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
-    let req = format!(
-        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return HubProbeResult::NotHi0;
     }
@@ -671,7 +680,9 @@ pub fn terminate_stale_hub_on_port(port: u16) {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        log_shell(&format!("port {port} still busy after stale Hi0 Hub cleanup"));
+        log_shell(&format!(
+            "port {port} still busy after stale Hi0 Hub cleanup"
+        ));
     }
     #[cfg(not(windows))]
     {
