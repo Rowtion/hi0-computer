@@ -11,11 +11,17 @@ import {
   MANAGED_EFFORT_MODES,
   MANAGED_SESSION_STATUSES,
   MANAGED_INPUT_MODES,
+  MANAGED_PROVIDER_PRESETS,
   MANAGED_TURN_HEARTBEAT_PHASES,
   ManagedProviderIdSchema,
   ManagedSessionEventSchema,
+  enrichModelInfo,
   formatNodeRef,
+  inferModelCapabilities,
+  isCustomRelayProviderId,
+  normalizeRelayProtocol,
   parseNodeRef,
+  slugifyRelayProfileId,
   type ActivityEntry,
   type ActivityHighlight,
   type ActivityLiveHierarchy,
@@ -420,4 +426,42 @@ test('consolidated activity wire types include windowKey and Studio output metad
   assert.equal(output.kind, 'studio');
   assert.equal(output.studio?.port, 4173);
   assert.equal(folderReq.id, 'req_1');
+});
+
+test('canonical provider presets, inferModelCapabilities, and relay helpers are browser-safe and consistent', () => {
+  assert.equal(MANAGED_PROVIDER_PRESETS.length, 14);
+  assert.deepEqual(
+    MANAGED_PROVIDER_PRESETS.map((p) => p.id).sort(),
+    [...MANAGED_PROVIDER_IDS].sort(),
+  );
+
+  const claude55 = inferModelCapabilities('claude-sonnet-5-5', 'anthropic');
+  assert.equal(claude55.contextWindow, 1_000_000);
+  assert.equal(claude55.reasoning, true);
+  assert.equal(claude55.vision, true);
+
+  const glm54 = inferModelCapabilities('glm-5.4');
+  assert.equal(glm54.contextWindow, 1_048_576);
+  assert.equal(glm54.reasoning, true);
+  assert.equal(glm54.vision, true);
+
+  const enriched = enrichModelInfo({ id: 'gpt-6.3-astra', source: 'live' }, 'openai');
+  assert.equal(enriched.contextWindow, 1_050_000);
+  assert.equal(enriched.source, 'live');
+
+  assert.equal(normalizeRelayProtocol('anthropic'), 'anthropic-messages');
+  assert.equal(normalizeRelayProtocol('messages'), 'anthropic-messages');
+  assert.equal(normalizeRelayProtocol('openai'), 'openai-chat-completions');
+  assert.equal(normalizeRelayProtocol(undefined, 'anthropic'), 'anthropic-messages');
+  assert.equal(normalizeRelayProtocol(undefined), 'openai-chat-completions');
+
+  assert.equal(isCustomRelayProviderId('custom'), true);
+  assert.equal(isCustomRelayProviderId('custom:my-relay'), true);
+  assert.equal(isCustomRelayProviderId('anthropic'), false);
+
+  assert.equal(slugifyRelayProfileId('OneAPI Claude'), 'custom:oneapi-claude');
+  assert.equal(
+    slugifyRelayProfileId('OneAPI Claude', ['custom:oneapi-claude']),
+    'custom:oneapi-claude-2',
+  );
 });
