@@ -1374,6 +1374,86 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(blockedHtml, /data-action="allow-domain"/);
 });
 
+test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays and portal DockOutputsStack peek to document.body', async () => {
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
+  const quickLookCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+  const islandCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/components/DockOutputsStack.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+
+  const readToken = (name: string): number => {
+    const match = tokensCss.match(new RegExp(`${name}\\s*:\\s*(\\d+)\\s*;`));
+    assert.ok(match, `tokens.css must define ${name}`);
+    return Number(match[1]);
+  };
+
+  const zDock = readToken('--hi0-z-dock');
+  const zDockPeek = readToken('--hi0-z-dock-peek');
+  const zActivity = readToken('--hi0-z-fullscreen-activity');
+  const zOutputs = readToken('--hi0-z-fullscreen-outputs');
+  const zQuickLook = readToken('--hi0-z-fullscreen-quicklook');
+  const zIsland = readToken('--hi0-z-dynamic-island');
+  const handoffMatch = handoffCss.match(/z-index\s*:\s*(\d+)\s*;/);
+  assert.ok(handoffMatch, 'handoff.css must keep its security handoff z-index');
+  const zHandoff = Number(handoffMatch[1]);
+
+  assert.ok(zDock < zDockPeek, 'dock peek must stack above dock');
+  assert.ok(zDockPeek < zActivity, 'Activity fullscreen must stack above dock peek');
+  assert.ok(zActivity < zOutputs, 'Outputs fullscreen token must sit above Activity');
+  assert.ok(zOutputs < zQuickLook, 'Quick Look must stack above Outputs');
+  assert.ok(zQuickLook < zIsland, 'Dynamic Island must stack above Quick Look and all fullscreen panels');
+  assert.ok(zIsland < zHandoff, 'Dynamic Island must stay below security handoff modal');
+
+  // CSS rules consume centralized tokens rather than hardcoded z-index literals
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*z-index:\s*var\(--hi0-z-dock\b/s);
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*transform:\s*translateX\(-50%\)/s);
+  assert.match(consoleCss, /\.hi0-dock-stack-peek\s*\{[^}]*position:\s*fixed\b[^}]*z-index:\s*var\(--hi0-z-dock-peek\b/s);
+  assert.match(activityCss, /\.hi0-act-fullscreen\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-activity\b/s);
+  assert.match(quickLookCss, /\.hi0-ql-backdrop\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-quicklook\b/s);
+  assert.match(islandCss, /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island\b/s);
+  assert.match(islandCss, /\.hi0-di-anchor\[data-fullscreen-overlay='true'\]\s*\{[^}]*top:\s*64px/s);
+  assert.match(islandCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.hi0-di-anchor\s*\{[^}]*transition:\s*none/s);
+
+  // DockOutputsStack portals .hi0-dock-stack-peek into document.body with resize/scroll/hide cleanup
+  assert.match(dockSrc, /createPortal\(/);
+  assert.match(dockSrc, /document\.body/);
+  assert.match(dockSrc, /window\.addEventListener\('resize'/);
+  assert.match(dockSrc, /window\.addEventListener\('scroll'/);
+  assert.match(dockSrc, /data-hidden/);
+
+  // App.tsx passes fullscreenOverlayActive to AgentActivityDrawer and dockHidden to DockOutputsStack
+  assert.match(appSrc, /fullscreenOverlayActive=\{activityFullscreenOpen \|\| Boolean\(quickLookPath\)\}/);
+  assert.match(appSrc, /dockHidden=\{dockHidden\}/);
+
+  // AgentActivityDrawer stamps data-fullscreen-overlay="true" while keeping pause & toast controls interactive
+  const { AgentActivityDrawer } = await import('../src/agent-island/AgentActivityDrawer');
+  const overlayHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      fullscreenOverlayActive: true,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onPauseAgent: () => undefined,
+      onOpenOutput: () => undefined,
+      toasts: [{ id: 't-1', title: 'Agent alert', tone: 'warning' }],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(overlayHtml, /class="hi0-di-anchor arc-ui"[^>]*data-fullscreen-overlay="true"/);
+  assert.match(overlayHtml, /hi0-di-toast-tray/);
+  assert.match(overlayHtml, /Agent alert/);
+});
+
 test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   const dynamicIslandCss = readFileSync(
