@@ -352,7 +352,12 @@ export class RuntimeBootstrapManager {
 
     const hostPlatform = getHostPlatform();
     const runtimeEngine: VmRuntimeKind =
-      this.driver.runtime ?? (hostPlatform === 'win32' ? 'wsl2' : 'apple-container');
+      this.driver.runtime ??
+      (hostPlatform === 'win32'
+        ? 'wsl2'
+        : hostPlatform === 'darwin'
+          ? 'apple-container'
+          : 'docker');
     const runtimeImageFormat: 'oci' | 'wsl-rootfs' =
       this.driver.imageFormat ?? (runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci');
     const guestArch: GuestArch = this.driver.guestArch ?? getDefaultGuestArch();

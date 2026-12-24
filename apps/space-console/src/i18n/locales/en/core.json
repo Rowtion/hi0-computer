@@ -51,6 +51,8 @@
   "onboarding.os.wslBtn": "Enable WSL 2",
   "onboarding.os.wslInstalling": "Enabling WSL 2…",
   "onboarding.os.wslReboot": "WSL 2 is enabled. Restart Windows and reopen Hi0 Computer to continue.",
+  "onboarding.os.linuxDockerDesc": "Docker is not installed or running yet. Install or start Docker, then check again to continue.",
+  "onboarding.os.linuxPodmanDesc": "Podman is not installed or running yet. Install or start Podman, then check again to continue.",
   "onboarding.os.engineRecheck": "Check again",
   "onboarding.os.langAria": "Change language",
   "onboarding.os.sDoneConnect": "Choose which AI apps to connect. You can change this anytime in Settings.",
