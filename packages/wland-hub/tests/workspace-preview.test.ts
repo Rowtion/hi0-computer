@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { HostEgressProxy } from '../src/egress-proxy.js';
@@ -26,6 +27,7 @@ import {
   createWorkspacePreviewController,
   extractWorkspaceHtmlTarget,
   LEGACY_SPACE_PREVIEW_ROUTE_PREFIX,
+  openVerifiedPreviewFile,
   resolveSafeWorkspacePreviewFile,
   SPACE_PREVIEW_NEW_TAB_PATH,
   SPACE_PREVIEW_ROUTE_PREFIX,
@@ -230,7 +232,7 @@ function createLightweightMockHostBrowser() {
         tabId: t.id,
         appId: t.appId,
       })),
-    cdpCommand: async () => ({ ok: true, targetId: activeTabId, result: {} }),
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: activeTabId, result: {} as T }),
     cdpBatch: async (cmds) => ({ ok: true, targetId: activeTabId, results: cmds.map(() => ({})) }),
   };
 
@@ -249,8 +251,8 @@ function makeMinimalVm(onLaunch?: (app: string, args?: string[]) => void): VmCon
       waylandReady: true,
       workspaceDir: '/workspace',
       apps: [
-        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, running: false },
-        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, running: false },
+        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
       ],
     }),
     ensureRunning: async () => ({
@@ -1277,7 +1279,7 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
     subscribeState: () => () => undefined,
     dispatchInput: async () => ({ ok: true }),
     cdpTargets: async () => [],
-    cdpCommand: async () => ({ ok: true, targetId: openTab.id, result: {} }),
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: openTab.id, result: {} as T }),
     cdpBatch: async () => ({ ok: true, targetId: openTab.id, results: [] }),
   };
 
@@ -1293,7 +1295,6 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
   } as unknown as WebSocket;
 
   const controller = createHostBrowserRouteController({
-    demoMode: false,
     hostBrowser: runningBrowser,
     canForwardInput: () => false,
     shadowClientId: '__hi0_shadow__',
@@ -1314,7 +1315,7 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
 
     // Release listTabs() -> both snapshot & hydrated surface broadcast MUST carry the real open tab!
     listTabsGate = null;
-    releaseListTabs?.();
+    (releaseListTabs as (() => void) | null)?.();
     await new Promise((r) => setTimeout(r, 30));
 
     assert.ok(sentMessages.length >= 1, 'Expected hydrated state messages after listTabs resolves');
@@ -1331,7 +1332,6 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
 
     // 2. Also verify GET /api/browser/tabs hydrates cachedTabs on a fresh controller
     const freshController = createHostBrowserRouteController({
-      demoMode: false,
       hostBrowser: runningBrowser,
       canForwardInput: () => false,
       shadowClientId: '__hi0_shadow__',
@@ -1576,6 +1576,362 @@ test('Wave 1 workspace-preview: /new-tab responds live to prefers-color-scheme a
     // Non-allowlisted files (.py) and mismatched spaceDir are rejected
     assert.equal(preview.issueFilePreviewUrl(spaceDir, 'out/script.py'), null);
     assert.equal(preview.issueFilePreviewUrl(otherSpace, 'out/notes.txt'), null);
+  } finally {
+    await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Async streaming, descriptor verification, abort cleanup & concurrency
+// ---------------------------------------------------------------------------
+
+test('Async preview streaming: GET/HEAD, zero-byte files, 413 oversized files, and ELOOP/(ino,dev) 403 rejections', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-stream-'));
+  const spaceDir = join(root, 'space');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const samplePayload = Buffer.alloc(256 * 1024);
+  for (let i = 0; i < samplePayload.length; i += 1) {
+    samplePayload[i] = (i * 31 + 7) & 0xff;
+  }
+  writeFileSync(join(spaceDir, 'out', 'asset.txt'), samplePayload);
+  writeFileSync(join(spaceDir, 'out', 'empty.txt'), Buffer.alloc(0));
+  writeFileSync(join(spaceDir, 'out', 'oversized.txt'), Buffer.alloc(512 * 1024, 0x58));
+  writeFileSync(join(outsideDir, 'outside.txt'), 'OUTSIDE');
+  const symPath = join(spaceDir, 'out', 'sym.txt');
+  symlinkSync(join(outsideDir, 'outside.txt'), symPath);
+
+  const maxFileBytes = 300 * 1024;
+  const preview = createWorkspacePreviewController({
+    getWorkspaceDir: () => spaceDir,
+    maxFileBytes,
+  });
+  await preview.start();
+
+  try {
+    // 1. Streamed GET and HEAD on non-empty file
+    const assetUrl = preview.issueFilePreviewUrl('out/asset.txt');
+    assert.ok(assetUrl);
+
+    const headRes = await fetch(assetUrl, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+    assert.equal(headRes.headers.get('content-length'), String(samplePayload.length));
+    assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await headRes.text(), '');
+
+    const getRes = await fetch(assetUrl);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get('content-length'), String(samplePayload.length));
+    const received = Buffer.from(await getRes.arrayBuffer());
+    assert.equal(Buffer.compare(received, samplePayload), 0);
+
+    // 2. Zero-byte file GET and HEAD (must not pass end: -1 to createReadStream)
+    const emptyUrl = preview.issueFilePreviewUrl('out/empty.txt');
+    assert.ok(emptyUrl);
+
+    const emptyGet = await fetch(emptyUrl);
+    assert.equal(emptyGet.status, 200);
+    assert.equal(emptyGet.headers.get('content-length'), '0');
+    assert.equal((await emptyGet.arrayBuffer()).byteLength, 0);
+
+    const emptyHead = await fetch(emptyUrl, { method: 'HEAD' });
+    assert.equal(emptyHead.status, 200);
+    assert.equal(emptyHead.headers.get('content-length'), '0');
+    assert.equal(await emptyHead.text(), '');
+
+    // 3. Oversized file returns 413 JSON error (using subtree token from an HTML file in out/)
+    writeFileSync(join(spaceDir, 'out', 'index.html'), '<h1>ok</h1>');
+    const htmlUrl = preview.issueFilePreviewUrl('out/index.html');
+    assert.ok(htmlUrl);
+    const token = new URL(htmlUrl).pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
+
+    const oversizedGet = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/oversized.txt`);
+    assert.equal(oversizedGet.status, 413);
+    const oversizedJson = (await oversizedGet.json()) as { ok: boolean; error: string };
+    assert.equal(oversizedJson.ok, false);
+    assert.match(oversizedJson.error, /size limit/i);
+
+    const oversizedHead = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/oversized.txt`, {
+      method: 'HEAD',
+    });
+    assert.equal(oversizedHead.status, 413);
+
+    // 4. openVerifiedPreviewFile: ELOOP on symlink -> 403
+    const resolvedAsset = resolveSafeWorkspacePreviewFile(spaceDir, ['out', 'asset.txt'], {
+      maxBytes: maxFileBytes,
+    });
+    assert.equal(resolvedAsset.ok, true);
+    if (!resolvedAsset.ok) return;
+
+    const eloopResult = await openVerifiedPreviewFile(
+      { ...resolvedAsset, absPath: symPath },
+      'GET',
+      maxFileBytes,
+    );
+    assert.equal(eloopResult.ok, false);
+    if (!eloopResult.ok) {
+      assert.equal(eloopResult.status, 403);
+    }
+
+    // 5. openVerifiedPreviewFile: (ino, dev) mismatch -> 403 and handle is closed
+    const inoMismatch = await openVerifiedPreviewFile(
+      { ...resolvedAsset, ino: resolvedAsset.ino + 1n },
+      'GET',
+      maxFileBytes,
+    );
+    assert.equal(inoMismatch.ok, false);
+    if (!inoMismatch.ok) {
+      assert.equal(inoMismatch.status, 403);
+      assert.match(inoMismatch.error, /identity/i);
+    }
+
+    if (process.platform !== 'win32') {
+      const devMismatch = await openVerifiedPreviewFile(
+        { ...resolvedAsset, dev: resolvedAsset.dev + 1n },
+        'GET',
+        maxFileBytes,
+      );
+      assert.equal(devMismatch.ok, false);
+      if (!devMismatch.ok) {
+        assert.equal(devMismatch.status, 403);
+        assert.match(devMismatch.error, /identity/i);
+      }
+    }
+
+    // 6. openVerifiedPreviewFile: size > maxBytes -> 413
+    const tooLargeOpen = await openVerifiedPreviewFile(resolvedAsset, 'GET', 1024);
+    assert.equal(tooLargeOpen.ok, false);
+    if (!tooLargeOpen.ok) {
+      assert.equal(tooLargeOpen.status, 413);
+    }
+  } finally {
+    await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Async preview streaming: client abort mid-stream cleans up file descriptors without leaking', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-abort-'));
+  const spaceDir = join(root, 'space');
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+  writeFileSync(join(spaceDir, 'out', 'large.txt'), Buffer.alloc(4 * 1024 * 1024, 0x42));
+
+  const preview = createWorkspacePreviewController({
+    getWorkspaceDir: () => spaceDir,
+  });
+  const bound = await preview.start();
+
+  const countOpenFds = (): number | null => {
+    if (process.platform !== 'linux') return null;
+    try {
+      return readdirSync('/proc/self/fd').length;
+    } catch {
+      return null;
+    }
+  };
+
+  try {
+    const fileUrl = preview.issueFilePreviewUrl('out/large.txt');
+    assert.ok(fileUrl);
+    const parsedUrl = new URL(fileUrl);
+
+    // Warm up once so initial sockets/timers are settled
+    const warmRes = await fetch(fileUrl, { method: 'HEAD' });
+    assert.equal(warmRes.status, 200);
+
+    const baselineFds = countOpenFds();
+
+    // Perform multiple requests and abort each immediately after the first data chunk
+    const abortCount = 12;
+    for (let i = 0; i < abortCount; i += 1) {
+      await new Promise<void>((resolveAbort, rejectAbort) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: bound.port,
+            method: 'GET',
+            path: parsedUrl.pathname,
+          },
+          (res) => {
+            res.once('data', () => {
+              req.destroy();
+              res.destroy();
+              resolveAbort();
+            });
+            res.once('end', () => resolveAbort());
+            res.once('error', () => resolveAbort());
+          },
+        );
+        req.on('error', (err) => {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'ECONNRESET' || code === 'ABORT_ERR') {
+            resolveAbort();
+          } else {
+            rejectAbort(err);
+          }
+        });
+        req.end();
+      });
+    }
+
+    // Wait briefly for pipeline teardown and FileHandle close callbacks to flush
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Verify server still serves cleanly after aborts
+    const afterRes = await fetch(fileUrl, { method: 'HEAD' });
+    assert.equal(afterRes.status, 200);
+    assert.equal(afterRes.headers.get('content-length'), String(4 * 1024 * 1024));
+
+    const finalFds = countOpenFds();
+    if (baselineFds !== null && finalFds !== null) {
+      assert.ok(
+        finalFds - baselineFds < abortCount,
+        `Expected aborted streams to close file descriptors (baseline=${baselineFds}, final=${finalFds}, aborts=${abortCount})`,
+      );
+    }
+  } finally {
+    await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Async preview streaming: concurrent 10 MiB preview requests stream without full-file heap buffering or severe event-loop stalls', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-concurrent-'));
+  const spaceDir = join(root, 'space');
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+  const fileSize = 10 * 1024 * 1024;
+  writeFileSync(join(spaceDir, 'out', 'ten-mb.txt'), Buffer.alloc(fileSize, 0x41));
+
+  const preview = createWorkspacePreviewController({
+    getWorkspaceDir: () => spaceDir,
+  });
+  await preview.start();
+
+  try {
+    const url = preview.issueFilePreviewUrl('out/ten-mb.txt');
+    assert.ok(url);
+
+    // Warmup
+    const warm = await fetch(url, { method: 'HEAD' });
+    assert.equal(warm.status, 200);
+    const warmGet = await fetch(url);
+    assert.equal(warmGet.status, 200);
+    for await (const chunk of warmGet.body!) {
+      void chunk.byteLength;
+    }
+
+    const elMonitor = monitorEventLoopDelay({ resolution: 1 });
+    elMonitor.enable();
+    const startRss = process.memoryUsage().rss;
+    let peakRss = startRss;
+    const rssTimer = setInterval(() => {
+      const current = process.memoryUsage().rss;
+      if (current > peakRss) peakRss = current;
+    }, 5);
+
+    const concurrency = 10;
+    try {
+      const byteCounts = await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          const res = await fetch(url);
+          assert.equal(res.status, 200);
+          assert.equal(res.headers.get('content-length'), String(fileSize));
+          let total = 0;
+          for await (const chunk of res.body!) {
+            total += chunk.byteLength;
+          }
+          return total;
+        }),
+      );
+      for (const count of byteCounts) {
+        assert.equal(count, fileSize);
+      }
+    } finally {
+      clearInterval(rssTimer);
+      elMonitor.disable();
+    }
+
+    const elP99Ms = elMonitor.percentile(99) / 1e6;
+    assert.ok(
+      elP99Ms < 250,
+      `Expected streaming event-loop p99 delay < 250ms for ${concurrency}x10 MiB concurrent requests, got ${elP99Ms.toFixed(2)}ms`,
+    );
+
+    const rssDeltaBytes = peakRss - startRss;
+    // Sync buffering 10x10 MiB spikes RSS by >= 100 MiB (single-side) / 200 MiB (both sides); streaming stays well under 80 MiB
+    assert.ok(
+      rssDeltaBytes < 80 * 1024 * 1024,
+      `Expected streaming RSS delta < 80 MiB for ${concurrency}x10 MiB concurrent requests, got ${(rssDeltaBytes / (1024 * 1024)).toFixed(1)} MiB`,
+    );
+  } finally {
+    await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Async preview streaming: HTML CSP confinement and streamed hi0_ql=1 QuickLook escape bridge', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-ql-'));
+  const spaceDir = join(root, 'space');
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+  const htmlBody = '<!doctype html><html><body><h1>Hello QuickLook</h1></body></html>';
+  writeFileSync(join(spaceDir, 'out', 'index.html'), htmlBody, 'utf8');
+  writeFileSync(join(spaceDir, 'out', 'empty.html'), '', 'utf8');
+  writeFileSync(join(spaceDir, 'out', 'note.txt'), 'plain text', 'utf8');
+
+  const preview = createWorkspacePreviewController({
+    getWorkspaceDir: () => spaceDir,
+  });
+  const bound = await preview.start();
+
+  try {
+    const htmlUrl = preview.issueFilePreviewUrl('out/index.html');
+    const emptyHtmlUrl = preview.issueFilePreviewUrl('out/empty.html');
+    const txtUrl = preview.issueFilePreviewUrl('out/note.txt');
+    assert.ok(htmlUrl && emptyHtmlUrl && txtUrl);
+
+    // 1. Standard HTML GET gets P1-S5 CSP and exact body without bridge
+    const plainHtmlRes = await fetch(htmlUrl);
+    assert.equal(plainHtmlRes.status, 200);
+    const csp = plainHtmlRes.headers.get('content-security-policy') ?? '';
+    assert.match(csp, new RegExp(`default-src http://127\\.0\\.0\\.1:${bound.port} data: blob:`));
+    assert.match(csp, new RegExp(`connect-src http://127\\.0\\.0\\.1:${bound.port};`));
+    assert.equal(await plainHtmlRes.text(), htmlBody);
+
+    // 2. HTML GET with ?hi0_ql=1 streams original HTML + escape bridge with matching Content-Length
+    const qlHtmlRes = await fetch(`${htmlUrl}?hi0_ql=1`);
+    assert.equal(qlHtmlRes.status, 200);
+    const qlHtmlText = await qlHtmlRes.text();
+    assert.equal(
+      Number(qlHtmlRes.headers.get('content-length')),
+      Buffer.byteLength(qlHtmlText, 'utf8'),
+    );
+    assert.ok(qlHtmlText.startsWith(htmlBody));
+    assert.match(qlHtmlText, /hi0-quicklook-escape/);
+
+    // 3. Zero-byte HTML GET with ?hi0_ql=1 returns only the escape bridge with matching Content-Length
+    const emptyQlRes = await fetch(`${emptyHtmlUrl}?hi0_ql=1`);
+    assert.equal(emptyQlRes.status, 200);
+    const emptyQlText = await emptyQlRes.text();
+    assert.equal(
+      Number(emptyQlRes.headers.get('content-length')),
+      Buffer.byteLength(emptyQlText, 'utf8'),
+    );
+    assert.match(emptyQlText, /hi0-quicklook-escape/);
+
+    // 4. HTML HEAD with ?hi0_ql=1 returns raw file size and empty body
+    const headQlRes = await fetch(`${htmlUrl}?hi0_ql=1`, { method: 'HEAD' });
+    assert.equal(headQlRes.status, 200);
+    assert.equal(headQlRes.headers.get('content-length'), String(Buffer.byteLength(htmlBody, 'utf8')));
+    assert.equal(await headQlRes.text(), '');
+
+    // 5. Non-HTML GET with ?hi0_ql=1 does NOT inject the escape bridge
+    const txtQlRes = await fetch(`${txtUrl}?hi0_ql=1`);
+    assert.equal(txtQlRes.status, 200);
+    assert.equal(await txtQlRes.text(), 'plain text');
   } finally {
     await preview.close();
     rmSync(root, { recursive: true, force: true });

@@ -59,6 +59,30 @@ test('main.tsx stamps dataset.theme and dataset.hi0Theme synchronously before cr
   const stampIdx = mainSrc.indexOf('applyInitialTheme');
   const rootIdx = mainSrc.indexOf('createRoot(');
   assert.ok(stampIdx !== -1 && stampIdx < rootIdx, 'main.tsx must stamp theme synchronously before createRoot');
+  assert.ok(
+    mainSrc.includes('window.hi0Native?.setTheme?.(pref)'),
+    'main.tsx must forward theme preference (light | dark | system) to native shell',
+  );
+});
+
+test('App.tsx forwards themePreference (including system) to window.hi0Native.setTheme', () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.ok(
+    appSrc.includes('window.hi0Native?.setTheme?.(themePreference)'),
+    'App.tsx must forward themePreference (light | dark | system) to native shell',
+  );
+});
+
+test('index.html defines CSP-safe early light/dark canvas styles without loosening script-src', () => {
+  const html = readFileSync(resolve(consoleRoot, 'index.html'), 'utf8');
+  assert.ok(
+    html.includes("script-src 'self' 'wasm-unsafe-eval'"),
+    'index.html must preserve strict script-src without unsafe-inline',
+  );
+  assert.ok(html.includes('<style>'), 'index.html must include an inline style block for early canvas paint');
+  assert.ok(html.includes('color-scheme: light dark'), 'inline style must set color-scheme: light dark');
+  assert.ok(html.includes('#F9F9FA'), 'inline style must define canonical light canvas #F9F9FA');
+  assert.ok(html.includes('#05070A'), 'inline style must define canonical dark canvas #05070A');
 });
 
 test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progress exists', async () => {
@@ -112,7 +136,7 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
   );
 });
 
-test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
+test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
   const {
     selectOnboardingClients,
     computeDefaultSelectedClientIds,
@@ -126,8 +150,12 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
     'claude-desktop',
     'cursor',
     'claude-code',
+    'gemini-cli',
   ]);
-  assert.equal(BUILTIN_AGENT_META.cursor.name, 'Grok Build');
+  assert.equal(BUILTIN_AGENT_META.cursor.name, 'Cursor');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].name, 'Gemini CLI');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].openTipKey, 'onboarding.agents.openTip.terminal');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].connectHintKey, 'onboarding.agents.connectHint.terminal');
 
   const makeClient = (
     id: string,
@@ -149,6 +177,7 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   const rawSample = [
     makeClient('windsurf', true, false),
     makeClient('kiro', true, false),
+    makeClient('gemini-cli', true, false),
     makeClient('claude-code', true, false),
     makeClient('cursor', false, false),
     makeClient('codex', true, false),
@@ -160,7 +189,16 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   const ordered = selectOnboardingClients(sample);
   assert.deepEqual(
     ordered.map((c) => c.id),
-    ['antigravity', 'codex', 'claude-desktop', 'claude-code'],
+    ['antigravity', 'codex', 'claude-desktop', 'claude-code', 'gemini-cli'],
+  );
+
+  // When only Gemini CLI is detected, onboarding exposes it in the connection checklist
+  const geminiOnly = selectOnboardingClients(
+    filterTier1Clients([makeClient('gemini-cli', true, false)]),
+  );
+  assert.deepEqual(
+    geminiOnly.map((c) => ({ id: c.id, name: c.name })),
+    [{ id: 'gemini-cli', name: 'Gemini CLI' }],
   );
 
   // Non-Tier-1 clients are filtered out cleanly
@@ -1047,10 +1085,19 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   // 4) HostBrowserViewport cleans up window drag listeners on blur (iframe focus loss safety)
   const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
   assert.match(vpSrc, /window\.addEventListener\('blur', onWinBlur\)/);
-  // 5) HandoffBanner clamps reason to 2 lines and sits cleanly at top: 12px above browser chrome
+  // 5) HandoffBanner clamps reason to 2 lines, sits cleanly at top: 12px above browser chrome,
+  //    and renders countdown timer, visible Done CTA label, and Cancel control
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
   assert.match(handoffCss, /\.hi0-handoff-cluster\s*\{[^}]*top:\s*12px;/s);
   assert.match(handoffCss, /-webkit-line-clamp:\s*2;/);
+  const handoffBannerSrc = readFileSync(
+    resolve(consoleRoot, 'src/security/HandoffBanner.tsx'),
+    'utf8',
+  );
+  assert.match(handoffBannerSrc, /hi0-handoff-bar__timer/);
+  assert.match(handoffBannerSrc, /hi0-handoff-action--primary[\s\S]*?<span>\{ctaLabel\}<\/span>/);
+  assert.match(handoffBannerSrc, /\/api\/agent\/handoff\/cancel/);
+  assert.match(handoffBannerSrc, /hi0-handoff-action--secondary[\s\S]*?<span>\{cancelLabel\}<\/span>/);
   // 6) Quick Look auto-preview requires activity.snapshot hydration + mtime >= agentRunStartedAt - 2000
   assert.match(appSrc, /activitySnapshotReadyRef\.current/);
   assert.match(appSrc, /if \(o\.mtimeMs < runStartFloor\) return false;/);
@@ -1192,4 +1239,193 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(macShellSwift, /willUseFullScreenPresentationOptions/);
   assert.match(macShellSwift, /windowWillEnterFullScreen/);
   assert.match(macShellSwift, /windowDidExitFullScreen/);
+});
+
+test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without Apple Container fallback', async () => {
+  const {
+    resolveOnboardingEngineState,
+    resolveEngineDescKey,
+    shouldShowEngineRecheckAction,
+  } = await import('../src/onboarding/Hi0Onboarding');
+
+  const dockerState = resolveOnboardingEngineState({ runtimeEngine: 'docker', hostPlatform: 'linux' });
+  assert.equal(dockerState.isLinuxEngine, true);
+  assert.equal(dockerState.isAppleEngine, false);
+  assert.equal(dockerState.isWslEngine, false);
+  assert.equal(resolveEngineDescKey(dockerState), 'onboarding.os.linuxDockerDesc');
+  assert.equal(shouldShowEngineRecheckAction(dockerState), true);
+
+  const podmanState = resolveOnboardingEngineState({ runtimeEngine: 'podman', hostPlatform: 'linux' });
+  assert.equal(podmanState.isLinuxEngine, true);
+  assert.equal(podmanState.isAppleEngine, false);
+  assert.equal(podmanState.isWslEngine, false);
+  assert.equal(resolveEngineDescKey(podmanState), 'onboarding.os.linuxPodmanDesc');
+  assert.equal(shouldShowEngineRecheckAction(podmanState), true);
+
+  // Undefined runtimeEngine on Linux falls back to hostPlatform rather than Apple Container
+  const linuxFallbackState = resolveOnboardingEngineState({ hostPlatform: 'linux' });
+  assert.equal(linuxFallbackState.runtimeEngine, 'docker');
+  assert.equal(linuxFallbackState.isLinuxEngine, true);
+  assert.equal(linuxFallbackState.isAppleEngine, false);
+  assert.equal(resolveEngineDescKey(linuxFallbackState), 'onboarding.os.linuxDockerDesc');
+  assert.equal(shouldShowEngineRecheckAction(linuxFallbackState), true);
+
+  // macOS and Windows retain their respective installer branches
+  const appleState = resolveOnboardingEngineState({ runtimeEngine: 'apple-container', hostPlatform: 'darwin' });
+  assert.equal(appleState.isAppleEngine, true);
+  assert.equal(appleState.isLinuxEngine, false);
+  assert.equal(resolveEngineDescKey(appleState), 'onboarding.os.appleDesc');
+  assert.equal(shouldShowEngineRecheckAction(appleState), false);
+  assert.equal(resolveEngineDescKey(appleState, { appleInstallerPhase: 'opened' }), 'onboarding.os.appleOpened');
+  assert.equal(shouldShowEngineRecheckAction(appleState, { appleInstallerPhase: 'opened' }), true);
+
+  const wslState = resolveOnboardingEngineState({ runtimeEngine: 'wsl2', hostPlatform: 'win32' });
+  assert.equal(wslState.isWslEngine, true);
+  assert.equal(wslState.isLinuxEngine, false);
+  assert.equal(resolveEngineDescKey(wslState), 'onboarding.os.wslDesc');
+  assert.equal(shouldShowEngineRecheckAction(wslState), false);
+  assert.equal(resolveEngineDescKey(wslState, { wslNeedsReboot: true }), 'onboarding.os.wslReboot');
+  assert.equal(shouldShowEngineRecheckAction(wslState, { wslNeedsReboot: true }), true);
+
+  // Ensure Apple Container polling and install POST are explicitly guarded by isAppleEngine
+  const src = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+  assert.match(src, /if \(!open \|\| !isNeedEngine \|\| !isAppleEngine\) return;/);
+  assert.match(src, /else if \(isAppleEngine\)\s*\{\s*const res = await hubFetch\('\/api\/system\/bootstrap\/install-apple-container'/);
+  assert.match(src, /const activeEngineSnap = isWslEngine \? wslInstaller : isAppleEngine \? appleInstaller : null;/);
+});
+
+test('SettingsModal exposes Network & Firewall route, inline Language switcher, Maintenance subpage, and AgentActivityDrawer Manage firewall shortcut', async () => {
+  const { SettingsModal } = await import('../src/settings/SettingsModal');
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+
+  const baseSettingsProps = {
+    open: true,
+    onOpenChange: () => undefined,
+    theme: 'light' as const,
+    onThemeChange: () => undefined,
+    customWallpaperUrl: null,
+    uploadingWallpaper: false,
+    onUploadWallpaper: () => undefined,
+    onRemoveCustomWallpaper: () => undefined,
+    resetting: false,
+    onResetVm: () => undefined,
+    workspaceDir: '/Users/demo/Hi0',
+    egressMode: 'allowlist' as const,
+  };
+
+  // 1. Main Settings view has inline Language switcher, Network & Firewall + Maintenance drill-downs, and zero inline danger buttons
+  const generalHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseSettingsProps,
+      requestedRoute: null,
+    }),
+  );
+  assert.match(generalHtml, /data-setting-row="language"/);
+  assert.match(generalHtml, /简体中文/);
+  assert.match(generalHtml, /English/);
+  assert.match(generalHtml, /data-route-link="network"/);
+  assert.match(generalHtml, /data-route-link="general\/maintenance"/);
+  assert.doesNotMatch(generalHtml, /Clear Data|Reset Container|Uninstall…/);
+
+  // 2. Network & Firewall route renders NetworkSettingsSection with egress mode segmented control
+  const networkHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseSettingsProps,
+      requestedRoute: { route: 'network', seq: 1 },
+    }),
+  );
+  assert.match(networkHtml, /data-section="network-egress"/);
+  assert.match(networkHtml, /Network &amp; Firewall/);
+  assert.match(networkHtml, /Allowlist/);
+
+  // 3. Reset & Maintenance subpage isolates Clear Browser Data, Reset Container, and Uninstall
+  const maintenanceHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseSettingsProps,
+      requestedRoute: { route: 'general/maintenance', seq: 2 },
+    }),
+  );
+  assert.match(maintenanceHtml, /data-section="general-maintenance"/);
+  assert.match(maintenanceHtml, /Reset &amp; Maintenance/);
+  assert.match(maintenanceHtml, /Clear Data/);
+  assert.match(maintenanceHtml, /Reset Container/);
+  assert.match(maintenanceHtml, /Uninstall/);
+
+  // 4. AgentActivityDrawer blocked-domain alert renders Manage firewall shortcut alongside Allow
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      blockedNotice: null,
+      blockedEgressDomain: 'api.anthropic.com',
+      onOpenNetworkSettings: () => undefined,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(blockedHtml, /api\.anthropic\.com/);
+  assert.match(blockedHtml, /data-action="manage-firewall"/);
+  assert.match(blockedHtml, /data-action="allow-domain"/);
+});
+
+test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const dynamicIslandCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
+  );
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+
+  // Shared Windows caption safe-area tokens defined on :root and overridden on Windows
+  assert.match(
+    consoleCss,
+    /:root\s*\{[^}]*--hi0-win-caption-height:\s*0px;[^}]*--hi0-win-caption-width:\s*0px;/s,
+  );
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s*\{[^}]*--hi0-win-caption-height:\s*36px;[^}]*--hi0-win-caption-width:\s*138px;/s,
+  );
+
+  // Caption drag strip and window controls reuse the shared tokens as a single source of truth
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-shell-drag-strip\s*\{[^}]*right:\s*var\(--hi0-win-caption-width\);/s,
+  );
+  assert.match(
+    consoleCss,
+    /\.hi0-shell-win-controls\s*\{[^}]*height:\s*var\(--hi0-win-caption-height\);/s,
+  );
+
+  // All three top-pinned overlays define :root[data-hi0-shell='windows'] top clearance
+  assert.match(
+    dynamicIslandCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-di-anchor\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*6px\);/s,
+  );
+  assert.match(
+    dynamicIslandCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-di-anchor\[data-handoff-active='true'\]\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*58px\);/s,
+  );
+  assert.match(
+    handoffCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-handoff-cluster\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*6px\);/s,
+  );
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-fs-exit-zone\s*\{[^}]*top:\s*var\(--hi0-win-caption-height\);/s,
+  );
+});
+
+test('mac-shell hi0SetTheme resets NSWindow.appearance to nil for system theme', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  assert.match(
+    swiftSrc,
+    /if message\.name == "hi0SetTheme"[\s\S]*?case "dark":\s*self\.window\.appearance = NSAppearance\(named: \.darkAqua\)\s*case "light":\s*self\.window\.appearance = NSAppearance\(named: \.aqua\)\s*default:\s*self\.window\.appearance = nil/,
+    'mac-shell hi0SetTheme must pin darkAqua/aqua only for explicit dark/light and reset appearance to nil otherwise',
+  );
 });

@@ -104,6 +104,7 @@ export interface AgentActivityDrawerProps {
   blockedNotice: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
   onQuickAllowDomain?: (domain: string) => Promise<void> | void;
+  onOpenNetworkSettings?: () => void;
   onDismissBlocked: () => void;
   onHandback: () => void;
   onLockHuman: () => void;
@@ -256,6 +257,7 @@ export function AgentActivityDrawer({
   blockedNotice,
   blockedEgressDomain,
   onQuickAllowDomain,
+  onOpenNetworkSettings,
   onDismissBlocked,
   onHandback,
   onLockHuman,
@@ -747,14 +749,7 @@ export function AgentActivityDrawer({
   }, [rawCompactTitle, compactTitle, isVisuallyWorking, runningCodeModeEntry?.phaseTitle, latestPhaseTitle]);
 
   const compactBadge =
-    managedStepBadge ??
-    (runningEntry?.planStepIndex && runningEntry?.planTotalSteps
-      ? `${runningEntry.planStepIndex}/${runningEntry.planTotalSteps}`
-      : liveHierarchies[0]?.plan
-        ? `${liveHierarchies[0].plan.currentStepIndex}/${liveHierarchies[0].plan.totalSteps}`
-        : entries.length > 0
-          ? String(entries.length)
-          : null);
+    managedStepBadge ?? (entries.length > 0 ? String(entries.length) : null);
 
   const stopActionHandler =
     managedRunning && onStopManaged ? onStopManaged : onPauseAgent;
@@ -841,6 +836,7 @@ export function AgentActivityDrawer({
                     allowingDomain={allowingDomain}
                     onAllowDomain={(domain) => void handleAllowBlockedDomain(domain)}
                     onDismissDomain={(domain) => setDismissedBlockedDomain(domain)}
+                    onOpenNetworkSettings={onOpenNetworkSettings}
                     pendingApprovals={activeApprovals}
                     decidingApprovalId={decidingApprovalId}
                     onDecideApproval={handleDecideApproval}

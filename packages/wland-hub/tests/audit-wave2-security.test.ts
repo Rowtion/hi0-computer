@@ -642,9 +642,16 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
           apps: [],
         }),
         launchApp: async () => ({ ok: true, app: 'foot', pid: 100 }),
-        execShell: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
-        observeUi: async () => ({ channel: 'atspi', nodes: [] }),
-        actUi: async () => ({ ok: true }),
+        reset: async () => ({
+          runtime: 'apple-container',
+          vmName: 'audit-vm',
+          image: 'hi0-test',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: wsDir,
+          apps: [],
+        }),
+        execShell: async () => ({ exitCode: 0, stdout: '', stderr: '', cwd: wsDir, user: 'guiuser' as const }),
       },
     });
     // Force `__hi0_browser_eval__` through the fallback `hostBrowser.cdpCommand` path!
@@ -689,7 +696,7 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
       getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }) as never,
       getOrCreateCodeModeDispatcher: () => dispatcher,
       recordMcpClient: () => 'audit-test',
-      listOutputsWithOwners: () => [],
+      listOutputsWithOwners: async () => [],
       findLinkedFolderForHostPath: () => ({ approved: false }),
       requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }) as never,
       isFolderApprovalTakeoverActive: () => false,

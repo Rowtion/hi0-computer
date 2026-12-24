@@ -13,7 +13,6 @@ import type {
   StudioOutputAppSpec,
   VisualTracePhase,
   VisualTracePhaseKind,
-  VisualTracePlan,
   WorkspaceOutputItem,
 } from '@hi0/protocol';
 import {
@@ -21,7 +20,6 @@ import {
   formatCoalescedPhaseTitle,
   inferPhaseKindFromTitle,
   isNoisePhaseArtifact,
-  resolveDeclaredPhaseKind,
 } from './trace-phases.js';
 import type { ShellRunRecord, ShellRunStatus } from './shell-stream.js';
 
@@ -37,7 +35,6 @@ export type {
 };
 
 export type ActivityToolName = McpToolName;
-
 export interface OutputOwnerInfo {
   userId: string;
   displayName: string;

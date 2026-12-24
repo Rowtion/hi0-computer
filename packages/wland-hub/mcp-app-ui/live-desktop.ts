@@ -1,9 +1,9 @@
 import {
-  App,
+  McpAppClient,
   applyDocumentTheme,
   applyHostStyleVariables,
   type McpUiHostContext,
-} from '@modelcontextprotocol/ext-apps';
+} from './mcp-app-client.js';
 
 interface ViewerGrantMeta {
   httpUrl?: string;
@@ -21,7 +21,7 @@ const elStatusLabel = document.getElementById('status-label') as HTMLSpanElement
 const elStatusHint = document.getElementById('status-hint') as HTMLParagraphElement;
 const elRetryBtn = document.getElementById('btn-retry') as HTMLButtonElement;
 
-const app = new App(
+const app = new McpAppClient(
   { name: 'Hi0 Computer', version: '0.4.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
 );
@@ -342,6 +342,10 @@ const onSurfaceWake = () => {
 document.addEventListener('visibilitychange', onSurfaceWake);
 window.addEventListener('focus', onSurfaceWake);
 
+function isEmbedActive(): boolean {
+  return embedState === 'ready' || embedState === 'loading';
+}
+
 async function bootstrap(): Promise<void> {
   renderStatus(false);
   try {
@@ -352,10 +356,10 @@ async function bootstrap(): Promise<void> {
     canOpenLinks = Boolean(caps?.openLinks !== undefined);
 
     window.setTimeout(async () => {
-      if (embedState === 'ready' || embedState === 'loading') return;
+      if (isEmbedActive()) return;
       if (currentGrant && mountConsoleIframe(currentGrant)) return;
       const ok = await refreshViewerGrant();
-      if (!ok && embedState !== 'ready' && embedState !== 'loading') {
+      if (!ok && !isEmbedActive()) {
         setOffline();
       }
     }, 120);

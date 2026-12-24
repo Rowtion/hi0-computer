@@ -7,8 +7,6 @@ import type {
   McpToolName,
   VisualTracePhase,
   VisualTracePhaseKind,
-  VisualTracePlan,
-  VisualTracePlanStep,
   WorkspaceOutputItem,
 } from '@hi0/protocol';
 
@@ -24,8 +22,6 @@ export interface LiveActivityHighlight extends ActivityHighlight {
 }
 
 export type LiveTracePhaseKind = VisualTracePhaseKind;
-export type LiveTracePlanStep = VisualTracePlanStep;
-export type LiveTracePlan = VisualTracePlan;
 export type LiveTracePhase = VisualTracePhase;
 export type LiveActivityHierarchy = ActivityLiveHierarchy;
 

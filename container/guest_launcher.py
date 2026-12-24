@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
 """Minimal guest app launcher & AT-SPI2 / dev-port bridge for Hi0 App Runtime."""
 
-from email.parser import HeaderParser
+import argparse
+import concurrent.futures
+import contextlib
 import glob
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
 import importlib.metadata
 import json
 import os
-try:
-    import pwd
-except ImportError:
-    pwd = None  # type: ignore[assignment]
 import re
 import shlex
 import shutil
 import socket
+import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+from email.parser import HeaderParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
 
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
@@ -44,6 +51,17 @@ LOG_DIR = "/tmp"
 DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
 LOCAL_THEMES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
 FIREWALL_STATUS_PATH = "/run/hi0-firewall.json"
+DEFAULT_LAUNCHER_TOKEN_FILE = "/run/hi0-launcher.token"
+DEFAULT_LAUNCHER_BACKEND_SOCKET = "/run/hi0-launcher/backend.sock"
+_LAUNCHER_TOKEN_ENV_KEYS: tuple[str, ...] = (
+    "HI0_LAUNCHER_TOKEN",
+    "HI0_LAUNCHER_TOKEN_FILE",
+    "HI0_LAUNCHER_TOKEN_FD",
+    "HI0_LAUNCHER_TOKEN_UNLINK",
+    "HI0_LAUNCHER_BACKEND_SOCKET",
+)
+_LAUNCHER_TOKEN: str | None = None
+_LAUNCHER_TOKEN_LOCK = threading.Lock()
 DRI_GLOB_PATTERN = "/usr/lib/*/dri"
 DESKTOP_APP_DIRS = [
     "/usr/share/applications",
@@ -55,7 +73,12 @@ ALLOWED_DIRECT_LAUNCH_ROOTS = (
     os.path.join(USER_APPS_DIR, "apps"),
     os.path.join(USER_APPS_DIR, "bin"),
 )
-ELECTRON_MARKERS = ("resources.pak", "chrome-sandbox", "libffmpeg.so", "snapshot_blob.bin")
+ELECTRON_MARKERS = (
+    "resources.pak",
+    "chrome-sandbox",
+    "libffmpeg.so",
+    "snapshot_blob.bin",
+)
 ELECTRON_AUTO_FLAGS: tuple[str, ...] = (
     "--ozone-platform=wayland",
     "--enable-features=UseOzonePlatform",
@@ -122,7 +145,7 @@ def read_gpu_status() -> dict:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 raw = loaded
-        except Exception:
+        except (OSError, ValueError):
             raw = {}
 
     effective_mode = mode or str(raw.get("mode") or "auto").strip().lower()
@@ -200,7 +223,9 @@ _LIVE_PROXY_ENV_KEYS = frozenset(
 )
 
 
-def _overlay_live_proxy_env(env: dict[str, str], proxy_env_path: str = "/run/hi0-proxy.env") -> dict[str, str]:
+def _overlay_live_proxy_env(
+    env: dict[str, str], proxy_env_path: str = "/run/hi0-proxy.env"
+) -> dict[str, str]:
     """Refresh proxy env vars from /run/hi0-proxy.env so GUI apps and terminals follow Hub restarts."""
     try:
         if not os.path.isfile(proxy_env_path) or os.path.islink(proxy_env_path):
@@ -231,14 +256,17 @@ def _overlay_live_proxy_env(env: dict[str, str], proxy_env_path: str = "/run/hi0
 def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     """Build consistent Wayland, XDG theme, locale, and AT-SPI2 environment for GUI apps."""
     env = _overlay_live_proxy_env(os.environ.copy())
-    # Never leak the Hub<->launcher auth token into child GUI applications
-    env.pop("HI0_LAUNCHER_TOKEN", None)
+    # Never leak the Hub<->launcher auth token or token-loader metadata into child GUI applications
+    for _tok_key in _LAUNCHER_TOKEN_ENV_KEYS:
+        env.pop(_tok_key, None)
     user_paths = "/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/bun/bin:/home/guiuser/.local/bin:/usr/games"
     base_path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     env.update(
         {
             "HOME": "/home/guiuser",
-            "PATH": f"{user_paths}:{base_path}" if "/opt/hi0-apps/user/bin" not in base_path else base_path,
+            "PATH": f"{user_paths}:{base_path}"
+            if "/opt/hi0-apps/user/bin" not in base_path
+            else base_path,
             "PYTHONUSERBASE": "/opt/hi0-apps/user/python",
             "NPM_CONFIG_PREFIX": "/opt/hi0-apps/user/npm-global",
             "UV_TOOL_DIR": "/opt/hi0-apps/user/uv/tools",
@@ -261,7 +289,9 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
             "ACCESSIBILITY_ENABLED": "1",
             "MOZ_ENABLE_WAYLAND": "1",
             "GDK_BACKEND": "wayland",
-            "GTK_THEME": "Adwaita:light" if CURRENT_THEME == "light" else "Adwaita:dark",
+            "GTK_THEME": "Adwaita:light"
+            if CURRENT_THEME == "light"
+            else "Adwaita:dark",
             "ADW_DISABLE_PORTAL": "1",
             "ELECTRON_OZONE_PLATFORM_HINT": "wayland",
             "APPIMAGE_EXTRACT_AND_RUN": "1",
@@ -311,17 +341,33 @@ def _is_pid_alive_non_zombie(pid: int) -> bool:
 def read_firewall_status() -> dict:
     """Read /run/hi0-firewall.json written by hi0-firewall.sh or live egress policy applier."""
     if not os.path.isfile(FIREWALL_STATUS_PATH):
-        return {"firewallActive": False, "egressMode": "all", "allowedDomains": [], "blockedCidrs": []}
+        return {
+            "firewallActive": False,
+            "egressMode": "all",
+            "allowedDomains": [],
+            "blockedCidrs": [],
+        }
     try:
         with open(FIREWALL_STATUS_PATH, "r", encoding="utf-8") as f:
             raw = json.load(f)
         if not isinstance(raw, dict):
-            return {"firewallActive": False, "egressMode": "all", "allowedDomains": [], "blockedCidrs": []}
-        cidrs = [str(c) for c in (raw.get("blockedCidrs") or []) if isinstance(c, str) and c]
+            return {
+                "firewallActive": False,
+                "egressMode": "all",
+                "allowedDomains": [],
+                "blockedCidrs": [],
+            }
+        cidrs = [
+            str(c) for c in (raw.get("blockedCidrs") or []) if isinstance(c, str) and c
+        ]
         mode = str(raw.get("mode") or raw.get("egressMode") or "all").strip().lower()
         if mode not in ("all", "allowlist", "none"):
             mode = "all"
-        allowed = [str(d) for d in (raw.get("allowedDomains") or []) if isinstance(d, str) and d]
+        allowed = [
+            str(d)
+            for d in (raw.get("allowedDomains") or [])
+            if isinstance(d, str) and d
+        ]
         out: dict = {
             "firewallActive": bool(raw.get("firewallActive")),
             "mode": mode,
@@ -336,8 +382,14 @@ def read_firewall_status() -> dict:
         if isinstance(raw.get("error"), str) and raw["error"]:
             out["firewallError"] = raw["error"]
         return out
-    except Exception as err:
-        return {"firewallActive": False, "egressMode": "all", "allowedDomains": [], "blockedCidrs": [], "firewallError": str(err)}
+    except (OSError, ValueError, TypeError) as err:
+        return {
+            "firewallActive": False,
+            "egressMode": "all",
+            "allowedDomains": [],
+            "blockedCidrs": [],
+            "firewallError": str(err),
+        }
 
 
 def _is_truthy(val: str | None) -> bool:
@@ -498,7 +550,11 @@ def parse_desktop_file(path: str) -> dict | None:
     entry_type = fields.get("Type", "Application")
     if entry_type != "Application":
         return None
-    if _is_truthy(fields.get("NoDisplay")) or _is_truthy(fields.get("Hidden")) or _is_truthy(fields.get("Terminal")):
+    if (
+        _is_truthy(fields.get("NoDisplay"))
+        or _is_truthy(fields.get("Hidden"))
+        or _is_truthy(fields.get("Terminal"))
+    ):
         return None
 
     try_exec = fields.get("TryExec")
@@ -670,7 +726,9 @@ def _resolve_all_apps() -> tuple[list[dict], dict[str, dict]]:
         if rec.get("bin"):
             exclude_bins.add(str(rec["bin"]))
 
-    for desktop_app in discover_desktop_apps(exclude_ids=exclude_ids, exclude_bins=exclude_bins):
+    for desktop_app in discover_desktop_apps(
+        exclude_ids=exclude_ids, exclude_bins=exclude_bins
+    ):
         app_id = desktop_app["id"]
         if app_id in by_id:
             continue
@@ -693,7 +751,7 @@ def _enable_child_subreaper() -> bool:
         libc = ctypes.CDLL("libc.so.6")
         PR_SET_CHILD_SUBREAPER = 36
         return libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
-    except Exception:
+    except (OSError, AttributeError, ImportError):
         return False
 
 
@@ -716,7 +774,9 @@ def _reap_confirmed_orphan_zombies() -> int:
             if pid == my_pid or pid in tracked_pids:
                 continue
             try:
-                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+                with open(
+                    f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace"
+                ) as f:
                     stat_text = f.read()
                 rparen = stat_text.rfind(")")
                 if rparen == -1:
@@ -754,11 +814,9 @@ def reap_retired_procs() -> None:
                 PROCESSES.pop(app_id, None)
         still_running: list[subprocess.Popen] = []
         for proc in RETIRED_PROCS:
-            try:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
                 if proc.poll() is None:
                     still_running.append(proc)
-            except Exception:
-                pass
         RETIRED_PROCS[:] = still_running
     _reap_confirmed_orphan_zombies()
 
@@ -794,17 +852,13 @@ def _parse_dpkg_status_installed(status_path: str) -> frozenset[str]:
     return frozenset(installed)
 
 
-def _is_dpkg_installed(pkg: str) -> bool:
+def _get_dpkg_installed_set() -> frozenset[str]:
     global _DPKG_CACHE_KEY, _DPKG_INSTALLED_SET
-    if not pkg or not PKG_NAME_RE.match(pkg):
-        return False
-    if os.path.isfile(f"/opt/hi0-apps/.installed-{pkg}"):
-        return True
     status_path = DPKG_STATUS_PATH
     try:
         st = os.stat(status_path)
     except OSError:
-        return False
+        return frozenset()
     cache_key = (status_path, st.st_mtime_ns, st.st_size)
     with _DPKG_CACHE_LOCK:
         if _DPKG_CACHE_KEY != cache_key:
@@ -812,13 +866,21 @@ def _is_dpkg_installed(pkg: str) -> bool:
                 _DPKG_INSTALLED_SET = _parse_dpkg_status_installed(status_path)
                 _DPKG_CACHE_KEY = cache_key
             except OSError:
-                return False
-        return pkg in _DPKG_INSTALLED_SET
+                return frozenset()
+        return _DPKG_INSTALLED_SET
+
+
+def _is_dpkg_installed(pkg: str) -> bool:
+    if not pkg or not PKG_NAME_RE.match(pkg):
+        return False
+    if os.path.isfile(f"/opt/hi0-apps/.installed-{pkg}"):
+        return True
+    return pkg in _get_dpkg_installed_set()
 
 
 def is_entry_installed(meta: dict) -> bool:
     if meta.get("kind") == "desktop":
-        if "execCmd" in meta and meta["execCmd"]:
+        if meta.get("execCmd"):
             return _is_binary_available(str(meta["execCmd"][0]))
         return True
     bin_name = str(meta.get("bin") or "")
@@ -867,10 +929,14 @@ def _validate_foot_cwd(extra: list[str]) -> str:
         raise ValueError(
             "foot does not accept arbitrary command-exec arguments; only a /workspace working directory is permitted"
         )
-    if any(ch in candidate for ch in ("\x00", "\r", "\n")) or not candidate.startswith("/"):
+    if any(ch in candidate for ch in ("\x00", "\r", "\n")) or not candidate.startswith(
+        "/"
+    ):
         raise ValueError(f"Invalid foot working directory: {candidate!r}")
     if not _is_under_roots(candidate, (WORKSPACE_DIR,)):
-        raise ValueError(f"foot working directory must stay inside {WORKSPACE_DIR}: {candidate}")
+        raise ValueError(
+            f"foot working directory must stay inside {WORKSPACE_DIR}: {candidate}"
+        )
     return os.path.realpath(candidate)
 
 
@@ -902,7 +968,9 @@ def _is_electron_exec_cmd(exec_cmd: list[str], cwd: str | None = None) -> bool:
     return False
 
 
-def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = None) -> list[str]:
+def build_app_cmd(
+    app: str, args: list[str] | None = None, entry: dict | None = None
+) -> list[str]:
     extra = [str(a) for a in (args or []) if isinstance(a, str)]
     if app == "foot":
         safe_cwd = _validate_foot_cwd(extra)
@@ -916,7 +984,9 @@ def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = 
 
     kind = entry.get("kind")
     if kind == "desktop":
-        exec_cmd = [str(tok) for tok in (entry.get("execCmd") or []) if isinstance(tok, str)]
+        exec_cmd = [
+            str(tok) for tok in (entry.get("execCmd") or []) if isinstance(tok, str)
+        ]
         if not exec_cmd:
             raise ValueError(f"Desktop app {app} has empty Exec command")
         if _is_electron_exec_cmd(exec_cmd, cwd=entry.get("cwd")):
@@ -931,11 +1001,11 @@ def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = 
             present = set(existing_args) | set(extra)
             injected: list[str] = list(existing_args)
             for flag in ELECTRON_AUTO_FLAGS:
-                if flag.startswith("--enable-features="):
+                if flag.startswith("--enable-features=") or flag not in present:
                     injected.append(flag)
-                elif flag not in present:
-                    injected.append(flag)
-            has_extra_features = any(tok.startswith("--enable-features=") for tok in extra)
+            has_extra_features = any(
+                tok.startswith("--enable-features=") for tok in extra
+            )
             if has_extra_features:
                 merged = merge_launch_args([*injected, *extra])
                 return [*prefix, *merged]
@@ -991,7 +1061,9 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
         if not os.path.isfile(raw):
             return {"ok": False, "error": f"App target not found: {raw}"}
         real_path = os.path.realpath(raw)
-        if real_path.lower().endswith((".html", ".htm")) and _is_under_roots(real_path, (WORKSPACE_DIR, USER_APPS_DIR)):
+        if real_path.lower().endswith((".html", ".htm")) and _is_under_roots(
+            real_path, (WORKSPACE_DIR, USER_APPS_DIR)
+        ):
             file_url = f"file://{urllib.parse.quote(real_path, safe='/')}"
             return {
                 "ok": False,
@@ -1024,8 +1096,7 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
         log_path = os.path.join(LOG_DIR, f"hi0-{proc_key}.log")
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         _clear_launch_issue(proc_key)
-        log_file = open(log_path, "ab")
-        try:
+        with open(log_path, "ab") as log_file:
             proc = subprocess.Popen(
                 cmd,
                 cwd=os.path.dirname(real_path),
@@ -1034,8 +1105,6 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        finally:
-            log_file.close()
         with PROC_LOCK:
             RETIRED_PROCS.append(proc)
         early_err = _probe_or_watch_launch(
@@ -1084,8 +1153,12 @@ KNOWN_X11_INCOMPATIBLE_APPS: dict[str, str] = {
 }
 
 QT_WAYLAND_MISSING_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
-    re.compile(r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
+    re.compile(
+        r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
+    ),
+    re.compile(
+        r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
+    ),
     re.compile(r'qt\.qpa\.plugin:.*["\']wayland["\']', re.IGNORECASE),
 )
 
@@ -1093,8 +1166,12 @@ X11_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"GHOST:.*failed to initialize display.*X11", re.IGNORECASE),
     re.compile(r"QXcbConnection:\s*Could not connect to display", re.IGNORECASE),
     re.compile(r"qt\.qpa\.xcb:\s*could not connect to display", re.IGNORECASE),
-    re.compile(r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
-    re.compile(r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
+    re.compile(
+        r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
+    ),
+    re.compile(
+        r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
+    ),
     re.compile(r"Available platform plugins are:\s*(?!.*wayland).*xcb", re.IGNORECASE),
     re.compile(r"no suitable interface module", re.IGNORECASE),
     re.compile(
@@ -1119,11 +1196,22 @@ LAUNCH_ISSUE_TTL_SEC = 120.0
 
 def _normalize_compat_key(raw: str) -> str:
     text = os.path.basename((raw or "").strip()).lower()
-    for suf in (".deb", ".appimage", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".zip", ".desktop"):
+    for suf in (
+        ".deb",
+        ".appimage",
+        ".tar.gz",
+        ".tgz",
+        ".tar.xz",
+        ".tar.bz2",
+        ".zip",
+        ".desktop",
+    ):
         if text.endswith(suf):
             text = text[: -len(suf)]
             break
-    text = re.sub(r"[_-](?:linux|arm64|aarch64|amd64|x86_64|v?\d+(?:\.\d+)*).*$", "", text)
+    text = re.sub(
+        r"[_-](?:linux|arm64|aarch64|amd64|x86_64|v?\d+(?:\.\d+)*).*$", "", text
+    )
     return text.strip("._- ")
 
 
@@ -1131,10 +1219,12 @@ def check_known_x11_warning(pkg_or_id: str, title: str | None = None) -> dict | 
     """Return a structured Pure-Wayland incompatibility warning if pkg_or_id is a known X11-only app."""
     raw = (pkg_or_id or "").strip().lower()
     norm = _normalize_compat_key(raw)
-    suggestion = KNOWN_X11_INCOMPATIBLE_APPS.get(raw) or KNOWN_X11_INCOMPATIBLE_APPS.get(norm)
+    suggestion = KNOWN_X11_INCOMPATIBLE_APPS.get(
+        raw
+    ) or KNOWN_X11_INCOMPATIBLE_APPS.get(norm)
     if not suggestion:
         for key, hint in KNOWN_X11_INCOMPATIBLE_APPS.items():
-            if norm == key or norm.startswith(f"{key}-") or norm.startswith(f"{key}_"):
+            if norm == key or norm.startswith((f"{key}-", f"{key}_")):
                 suggestion = hint
                 break
     if not suggestion:
@@ -1173,7 +1263,9 @@ def diagnose_wayland_incompatibility(
 
     known = check_known_x11_warning(app_id, title=title)
     if qt_missing_lines:
-        display_title = (title or (known["title"] if known else app_id) or app_id).strip()
+        display_title = (
+            title or (known["title"] if known else app_id) or app_id
+        ).strip()
         reason = "缺少 Qt Wayland 平台插件（qt6-wayland / qtwayland5）；Hi0 采用纯 Wayland 桌面环境，未启用 XWayland。"
         suggestion = (
             "请先安装 Qt Wayland 插件：sudo apt-get update && sudo apt-get install -y qt6-wayland"
@@ -1236,7 +1328,10 @@ def _record_launch_issue(issue: dict) -> None:
     now = time.time()
     with LAUNCH_ISSUES_LOCK:
         for k in list(RECENT_LAUNCH_ISSUES.keys()):
-            if now - float(RECENT_LAUNCH_ISSUES[k].get("detectedAt") or 0) > LAUNCH_ISSUE_TTL_SEC:
+            if (
+                now - float(RECENT_LAUNCH_ISSUES[k].get("detectedAt") or 0)
+                > LAUNCH_ISSUE_TTL_SEC
+            ):
                 RECENT_LAUNCH_ISSUES.pop(k, None)
         RECENT_LAUNCH_ISSUES[app_key] = issue
 
@@ -1259,7 +1354,14 @@ def get_recent_launch_issues(app_id: str | None = None) -> list[dict]:
         if app_id:
             rec = RECENT_LAUNCH_ISSUES.get(app_id)
             return [dict(rec)] if rec else []
-        return [dict(v) for v in sorted(RECENT_LAUNCH_ISSUES.values(), key=lambda x: float(x.get("detectedAt") or 0), reverse=True)[:10]]
+        return [
+            dict(v)
+            for v in sorted(
+                RECENT_LAUNCH_ISSUES.values(),
+                key=lambda x: float(x.get("detectedAt") or 0),
+                reverse=True,
+            )[:10]
+        ]
 
 
 def _watch_startup_crash(
@@ -1272,14 +1374,14 @@ def _watch_startup_crash(
 ) -> None:
     try:
         exit_code = proc.wait(timeout=watch_sec)
-    except subprocess.TimeoutExpired:
-        return
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return
     if exit_code == 0:
         return
     new_log = _read_log_tail_since(log_path, log_offset)
-    diag = diagnose_wayland_incompatibility(app_id, new_log, exit_code=exit_code, title=title)
+    diag = diagnose_wayland_incompatibility(
+        app_id, new_log, exit_code=exit_code, title=title
+    )
     if diag:
         _record_launch_issue(diag)
         with PROC_LOCK:
@@ -1303,7 +1405,9 @@ def _probe_or_watch_launch(
         if rc is not None:
             if rc != 0:
                 new_log = _read_log_tail_since(log_path, log_offset)
-                diag = diagnose_wayland_incompatibility(app_id, new_log, exit_code=rc, title=title)
+                diag = diagnose_wayland_incompatibility(
+                    app_id, new_log, exit_code=rc, title=title
+                )
                 if diag:
                     _record_launch_issue(diag)
                     with PROC_LOCK:
@@ -1325,7 +1429,9 @@ def _probe_or_watch_launch(
 
 def launch_app(app: str, args: list[str] | None = None) -> dict:
     _, by_id = _resolve_all_apps()
-    clean_args = [str(a).strip() for a in (args or []) if isinstance(a, str) and str(a).strip()]
+    clean_args = [
+        str(a).strip() for a in (args or []) if isinstance(a, str) and str(a).strip()
+    ]
     entry = by_id.get(app)
     if not entry:
         direct = _launch_direct_target(app, clean_args)
@@ -1346,14 +1452,18 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
 
     if existing_proc is not None:
         if not clean_args:
-            return {"ok": True, "app": app, "pid": existing_proc.pid, "alreadyRunning": True}
+            return {
+                "ok": True,
+                "app": app,
+                "pid": existing_proc.pid,
+                "alreadyRunning": True,
+            }
 
         ensure_workspace_subdirs()
         cmd = build_app_cmd(app, clean_args, entry=entry)
         env = _gui_env()
         _apply_gpu_env(env)
-        log_file = open(os.path.join(LOG_DIR, f"hi0-{app}.log"), "ab")
-        try:
+        with open(os.path.join(LOG_DIR, f"hi0-{app}.log"), "ab") as log_file:
             helper_proc = subprocess.Popen(
                 cmd,
                 env=env,
@@ -1361,8 +1471,6 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        finally:
-            log_file.close()
         with PROC_LOCK:
             RETIRED_PROCS.append(helper_proc)
         return {
@@ -1378,12 +1486,15 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
     cmd = build_app_cmd(app, clean_args or None, entry=entry)
     env = _gui_env()
     _apply_gpu_env(env)
-    launch_cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) and os.path.isdir(entry["cwd"]) else None
+    launch_cwd = (
+        entry.get("cwd")
+        if isinstance(entry.get("cwd"), str) and os.path.isdir(entry["cwd"])
+        else None
+    )
     log_path = os.path.join(LOG_DIR, f"hi0-{app}.log")
     log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
     _clear_launch_issue(app)
-    log_file = open(log_path, "ab")
-    try:
+    with open(log_path, "ab") as log_file:
         proc = subprocess.Popen(
             cmd,
             cwd=launch_cwd,
@@ -1392,14 +1503,14 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    finally:
-        log_file.close()
     with PROC_LOCK:
         old = PROCESSES.get(app)
         if old is not None and old is not proc:
             RETIRED_PROCS.append(old)
         PROCESSES[app] = proc
-    is_verified_builtin = bool(entry.get("preinstalled")) or entry.get("kind") == "builtin"
+    is_verified_builtin = (
+        bool(entry.get("preinstalled")) or entry.get("kind") == "builtin"
+    )
     early_err = _probe_or_watch_launch(
         app,
         proc,
@@ -1419,7 +1530,11 @@ def uninstall_app(app_id: str) -> dict:
     if not clean_id or not SAFE_SLUG_RE.match(clean_id):
         return {"ok": False, "error": f"Invalid app id: {app_id}", "status": 400}
     if any(str(b.get("id")) == clean_id for b in BUILTIN_APPS):
-        return {"ok": False, "error": f"Built-in app {clean_id} cannot be uninstalled", "status": 400}
+        return {
+            "ok": False,
+            "error": f"Built-in app {clean_id} cannot be uninstalled",
+            "status": 400,
+        }
 
     import hi0_app
 
@@ -1427,15 +1542,17 @@ def uninstall_app(app_id: str) -> dict:
         with PROC_LOCK:
             proc = PROCESSES.pop(clean_id, None)
         if proc is not None and proc.poll() is None:
-            try:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.terminate()
                 proc.wait(timeout=3.0)
-            except Exception:
-                pass
 
         res = hi0_app.remove_user_app(clean_id, root=USER_APPS_DIR)
         if not res.get("ok"):
-            return {"ok": False, "error": str(res.get("error") or f"Unable to remove app: {clean_id}"), "status": 404}
+            return {
+                "ok": False,
+                "error": str(res.get("error") or f"Unable to remove app: {clean_id}"),
+                "status": 404,
+            }
 
         # Clear ONLY app-specific cache under ~/.cache/<clean_id>, NEVER /workspace or user data
         cache_dir = os.path.join("/home/guiuser/.cache", clean_id)
@@ -1496,7 +1613,12 @@ def _scan_running_gui_comms(target_uid: int | None = None) -> dict[str, int]:
             continue
         comm_val = ""
         try:
-            with open(os.path.join(proc_root, pid_str, "comm"), "r", encoding="utf-8", errors="ignore") as cf:
+            with open(
+                os.path.join(proc_root, pid_str, "comm"),
+                "r",
+                encoding="utf-8",
+                errors="ignore",
+            ) as cf:
                 comm_val = cf.read().rstrip("\r\n")
         except OSError:
             comm_val = name_from_status
@@ -1528,7 +1650,9 @@ def is_running(
     comm = os.path.basename(bin_name)[:15]
     if not comm:
         return False, None
-    comms_map = running_comms if running_comms is not None else _scan_running_gui_comms()
+    comms_map = (
+        running_comms if running_comms is not None else _scan_running_gui_comms()
+    )
     pid = comms_map.get(comm)
     if pid is not None:
         return True, pid
@@ -1562,8 +1686,8 @@ def read_resource_profile() -> dict:
     try:
         target = WORKSPACE_DIR if os.path.exists(WORKSPACE_DIR) else "/"
         usage = shutil.disk_usage(target)
-        disk_total_gb = round(usage.total / (1024 ** 3), 1)
-        disk_free_gb = round(usage.free / (1024 ** 3), 1)
+        disk_total_gb = round(usage.total / (1024**3), 1)
+        disk_free_gb = round(usage.free / (1024**3), 1)
     except OSError:
         pass
     return {
@@ -1595,15 +1719,7 @@ CURATED_CLI_TOOLS = [
 ]
 
 
-from hi0_guest.theme_sync import (
-    _copy_theme_asset,
-    _discover_foot_ptys,
-    _parse_foot_osc_palette,
-    _resolve_theme_asset,
-    _sync_foot_ptys_osc,
-    _update_gtk_ini_dark,
-    apply_theme,
-)
+from hi0_guest.theme_sync import apply_theme
 
 MAX_VENV_METADATA_BYTES = 64 * 1024
 MAX_VENV_PACKAGES = 2000
@@ -1656,7 +1772,13 @@ def _discover_python_venvs() -> list[dict]:
         has_cfg = os.path.isfile(cfg_path) and not os.path.islink(cfg_path)
         has_sp = bool(_find_venv_site_packages_dirs(path))
         if has_cfg or has_sp or os.path.lexists(py_bin):
-            found.append({"name": name, "path": path, "python": py_bin if os.path.lexists(py_bin) else ""})
+            found.append(
+                {
+                    "name": name,
+                    "path": path,
+                    "python": py_bin if os.path.lexists(py_bin) else "",
+                }
+            )
     return found
 
 
@@ -1688,7 +1810,7 @@ def _read_metadata_file_safely(path: str, allowed_root: str) -> dict | None:
         return None
     try:
         msg = HeaderParser().parsestr(raw.decode("utf-8", errors="replace"))
-    except Exception:
+    except (UnicodeError, ValueError):
         return None
     name = (msg.get("Name") or "").strip()
     if not name:
@@ -1736,10 +1858,74 @@ def _collect_venv_packages(venv_path: str, source_label: str) -> list[dict]:
     return list(by_name.values())
 
 
+CLI_TOOLS_CACHE_TTL_SEC = 30.0
+_CLI_TOOLS_CACHE_LOCK = threading.Lock()
+_CLI_TOOLS_CACHE_KEY: tuple[str, tuple[tuple[str, tuple[str, ...]], ...]] | None = None
+_CLI_TOOLS_CACHE_TS: float = 0.0
+_CLI_TOOLS_CACHE_VALUE: list[dict] = []
+
+
+def _probe_cli_tool(tool_name: str, version_args: list[str]) -> dict:
+    resolved = shutil.which(tool_name)
+    ver = ""
+    if resolved:
+        try:
+            proc = subprocess.run(
+                [resolved, *version_args],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            first_line = (proc.stdout or proc.stderr or "").strip().splitlines()
+            if first_line:
+                ver = first_line[0].strip()[:80]
+        except (OSError, subprocess.SubprocessError):
+            ver = ""
+    return {
+        "name": tool_name,
+        "installed": bool(resolved),
+        "path": resolved or "",
+        "version": ver,
+    }
+
+
+def _collect_cli_tools() -> list[dict]:
+    global _CLI_TOOLS_CACHE_KEY, _CLI_TOOLS_CACHE_TS, _CLI_TOOLS_CACHE_VALUE
+    tools = list(CURATED_CLI_TOOLS)
+    cache_key = (
+        os.environ.get("PATH", ""),
+        tuple((name, tuple(args)) for name, args in tools),
+    )
+    now = time.monotonic()
+    with _CLI_TOOLS_CACHE_LOCK:
+        if (
+            _CLI_TOOLS_CACHE_KEY == cache_key
+            and _CLI_TOOLS_CACHE_VALUE
+            and (now - _CLI_TOOLS_CACHE_TS) < CLI_TOOLS_CACHE_TTL_SEC
+        ):
+            return [dict(item) for item in _CLI_TOOLS_CACHE_VALUE]
+
+    if not tools:
+        cli_tools: list[dict] = []
+    else:
+        max_workers = min(8, len(tools))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            cli_tools = list(
+                executor.map(lambda entry: _probe_cli_tool(entry[0], entry[1]), tools)
+            )
+
+    with _CLI_TOOLS_CACHE_LOCK:
+        _CLI_TOOLS_CACHE_KEY = cache_key
+        _CLI_TOOLS_CACHE_TS = time.monotonic()
+        _CLI_TOOLS_CACHE_VALUE = [dict(item) for item in cli_tools]
+    return cli_tools
+
+
 def inspect_environment() -> dict:
     """Return a rich live inventory of Python libraries, CLI tools, listening services, and system packages."""
     by_pkg: dict[str, dict] = {}
-    try:
+    with contextlib.suppress(OSError, ValueError, KeyError, AttributeError):
         for dist in importlib.metadata.distributions():
             name = dist.metadata.get("Name") or getattr(dist, "name", None)
             if not name:
@@ -1751,8 +1937,6 @@ def inspect_environment() -> dict:
                 "summary": (dist.metadata.get("Summary") or "").strip()[:120],
                 "source": "system",
             }
-    except Exception:
-        pass
 
     venvs = _discover_python_venvs()
     for v in venvs:
@@ -1761,69 +1945,37 @@ def inspect_environment() -> dict:
             if key:
                 by_pkg[key] = item
 
-    python_packages = sorted(by_pkg.values(), key=lambda x: str(x.get("name", "")).lower())
+    python_packages = sorted(
+        by_pkg.values(), key=lambda x: str(x.get("name", "")).lower()
+    )
 
-    cli_tools: list[dict] = []
-    for tool_name, version_args in CURATED_CLI_TOOLS:
-        resolved = shutil.which(tool_name)
-        ver = ""
-        if resolved:
-            try:
-                proc = subprocess.run(
-                    [resolved, *version_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                )
-                first_line = (proc.stdout or proc.stderr or "").strip().splitlines()
-                if first_line:
-                    ver = first_line[0].strip()[:80]
-            except Exception:
-                ver = ""
-        cli_tools.append(
-            {
-                "name": tool_name,
-                "installed": bool(resolved),
-                "path": resolved or "",
-                "version": ver,
-            }
-        )
+    cli_tools = _collect_cli_tools()
 
     services: list[dict] = []
-    if shutil.which("ss"):
-        try:
-            proc = subprocess.run(["ss", "-tlnp"], capture_output=True, text=True, timeout=2.0)
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines()[1:25]:
-                    parts = line.split(None, 5)
-                    if len(parts) >= 4:
-                        local_addr = parts[3]
-                        port = local_addr.rsplit(":", 1)[-1] if ":" in local_addr else ""
-                        proc_info = parts[5] if len(parts) >= 6 else ""
-                        m = re.search(r'"([^"]+)"', proc_info)
-                        services.append(
-                            {
-                                "address": local_addr,
-                                "port": port,
-                                "process": m.group(1) if m else proc_info[:40],
-                            }
-                        )
-        except Exception:
-            pass
-
-    apt_count = 0
-    if shutil.which("dpkg-query"):
-        try:
-            proc = subprocess.run(
-                ["dpkg-query", "-f", ".\n", "-W"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        entries = _parse_proc_net_listen_inodes(include_all=True)[:24]
+        all_inodes: set[int] = set()
+        for entry in entries:
+            all_inodes.update(entry.get("inodes") or ())
+        proc_map = _map_inodes_to_processes(all_inodes) if all_inodes else {}
+        for entry in entries:
+            proc_info = None
+            for ino in entry.get("inodes") or ():
+                if ino in proc_map:
+                    proc_info = proc_map[ino]
+                    break
+            bind = str(entry.get("bind") or "")
+            port_str = str(entry["port"])
+            local_addr = f"[{bind}]:{port_str}" if ":" in bind else f"{bind}:{port_str}"
+            services.append(
+                {
+                    "address": local_addr,
+                    "port": port_str,
+                    "process": str((proc_info or {}).get("process") or "")[:40],
+                }
             )
-            if proc.returncode == 0:
-                apt_count = proc.stdout.count("\n")
-        except Exception:
-            pass
+
+    apt_count = len(_get_dpkg_installed_set())
 
     return {
         "ok": True,
@@ -1832,7 +1984,9 @@ def inspect_environment() -> dict:
         "python": {
             "executable": sys.executable,
             "version": sys.version.split()[0],
-            "pipAvailable": bool(shutil.which("pip3") or shutil.which("pip") or shutil.which("uv")),
+            "pipAvailable": bool(
+                shutil.which("pip3") or shutil.which("pip") or shutil.which("uv")
+            ),
             "uvAvailable": bool(shutil.which("uv")),
             "venvs": venvs,
             "packages": python_packages,
@@ -1868,7 +2022,9 @@ def status_payload() -> dict:
             "pinnedInDock": bool(meta.get("pinnedInDock", False)),
         }
         if isinstance(meta.get("wmAppIds"), list) and meta["wmAppIds"]:
-            item["wmAppIds"] = [str(w) for w in meta["wmAppIds"] if isinstance(w, str) and w]
+            item["wmAppIds"] = [
+                str(w) for w in meta["wmAppIds"] if isinstance(w, str) and w
+            ]
         apps.append(item)
 
     fw = read_firewall_status()
@@ -1908,33 +2064,28 @@ def set_clipboard(text: str) -> dict:
         with PROC_LOCK:
             RETIRED_PROCS.append(proc)
         return {"ok": True, "bytes": len(text.encode("utf-8"))}
-    except Exception as err:
+    except (OSError, subprocess.SubprocessError) as err:
         return {"ok": False, "error": str(err)}
 
 
-from hi0_guest.atspi_bridge import (
-    AtspiBridge,
-    _ATSPI_ALIAS_GROUPS,
-    _ATSPI_REVERSE_DNS_TLDS,
-    _atspi_app_matches,
-    _atspi_candidate_tokens,
-    _atspi_title_matches,
-    _normalize_atspi_title,
-    _normalize_atspi_token,
-    _strip_atspi_suffixes,
-)
+from hi0_guest.atspi_bridge import AtspiBridge
 from hi0_guest.dev_ports import (
-    DEV_TUNNEL_IDLE_TIMEOUT_SEC,
-    PROC_NET_TCP_PATHS,
-    _DEV_PORT_RESERVED,
     _is_allowed_dev_port,
     _map_inodes_to_processes,
-    _parse_proc_net_bind_ip,
     _parse_proc_net_listen_inodes,
     _relay_bidirectional_sockets,
-    _slugify_dev_alias,
     discover_dev_ports,
 )
+
+__all__ = [
+    "AtspiBridge",
+    "_is_allowed_dev_port",
+    "_map_inodes_to_processes",
+    "_parse_proc_net_listen_inodes",
+    "_relay_bidirectional_sockets",
+    "apply_theme",
+    "discover_dev_ports",
+]
 
 ATSPI_BRIDGE = AtspiBridge()
 
@@ -1953,9 +2104,134 @@ def _connect_guest_loopback(port_num: int, timeout: float = 3.0) -> socket.socke
     raise last_err
 
 
+def _read_token_file_no_symlink(path: str, *, unlink: bool = False) -> str:
+    """Read a launcher token from a regular non-symlink file, optionally unlinking it."""
+    if not path:
+        return ""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read().strip()
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return ""
+        finally:
+            if unlink:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+    except OSError:
+        return ""
+
+
+def _read_token_fd(fd_num: int) -> str:
+    """Read and close a launcher token passed via an inherited file descriptor."""
+    try:
+        with os.fdopen(fd_num, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def init_launcher_token(
+    *,
+    token_file: str | None = None,
+    token_fd: int | None = None,
+    unlink: bool | None = None,
+) -> str:
+    """Load the expected launcher token once at startup from FD/file and scrub env vars."""
+    global _LAUNCHER_TOKEN
+    with _LAUNCHER_TOKEN_LOCK:
+        fd_raw = os.environ.pop("HI0_LAUNCHER_TOKEN_FD", None)
+        env_file = os.environ.pop("HI0_LAUNCHER_TOKEN_FILE", None)
+        env_unlink = os.environ.pop("HI0_LAUNCHER_TOKEN_UNLINK", None)
+        env_token = (os.environ.pop("HI0_LAUNCHER_TOKEN", "") or "").strip()
+
+        should_unlink = (
+            unlink if unlink is not None else ((env_unlink or "").strip() == "1")
+        )
+        token = ""
+
+        resolved_fd = token_fd
+        if resolved_fd is None and fd_raw is not None and fd_raw.strip().isdigit():
+            resolved_fd = int(fd_raw.strip())
+        if resolved_fd is not None and resolved_fd >= 0:
+            token = _read_token_fd(resolved_fd)
+
+        if not token:
+            resolved_file = (
+                token_file if token_file is not None else (env_file or "")
+            ).strip()
+            if resolved_file:
+                token = _read_token_file_no_symlink(resolved_file, unlink=should_unlink)
+            elif os.path.exists(DEFAULT_LAUNCHER_TOKEN_FILE):
+                token = _read_token_file_no_symlink(
+                    DEFAULT_LAUNCHER_TOKEN_FILE, unlink=should_unlink
+                )
+
+        if not token and env_token:
+            token = env_token
+
+        _LAUNCHER_TOKEN = token
+        return _LAUNCHER_TOKEN
+
+
+def reset_launcher_token_cache() -> None:
+    """Reset the in-memory launcher token cache (used by unit tests)."""
+    global _LAUNCHER_TOKEN
+    with _LAUNCHER_TOKEN_LOCK:
+        _LAUNCHER_TOKEN = None
+
+
+def _get_expected_launcher_token() -> str:
+    """Return the expected launcher token from startup cache, restricted file, or test env."""
+    if _LAUNCHER_TOKEN is not None:
+        return _LAUNCHER_TOKEN
+    env_file = (os.environ.get("HI0_LAUNCHER_TOKEN_FILE") or "").strip()
+    if env_file:
+        return _read_token_file_no_symlink(env_file, unlink=False)
+    return (os.environ.get("HI0_LAUNCHER_TOKEN") or "").strip()
+
+
+def _get_unix_peer_uid(sock: socket.socket) -> int | None:
+    """Return peer UID via Linux SO_PEERCRED (or macOS LOCAL_PEERCRED) for AF_UNIX sockets."""
+    if sock.family != getattr(socket, "AF_UNIX", -1):
+        return None
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is not None:
+        try:
+            creds = sock.getsockopt(
+                socket.SOL_SOCKET, so_peercred, struct.calcsize("3i")
+            )
+            _, uid, _ = struct.unpack("3i", creds)
+            return int(uid)
+        except OSError:
+            return None
+    if sys.platform == "darwin":
+        try:
+            # macOS SOL_LOCAL (0) / LOCAL_PEERCRED (1) -> struct xucred { u_int cr_version; uid_t cr_uid; ... }
+            creds = sock.getsockopt(0, 1, 76)
+            version, uid = struct.unpack_from("II", creds, 0)
+            if version == 0:
+                return int(uid)
+        except (OSError, struct.error):
+            return None
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix-peer"
 
     def _reject_forbidden(self, message: str, *, is_connect: bool = False) -> None:
         if is_connect:
@@ -1965,13 +2241,31 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": message})
 
     def _authorize_request(self, *, is_connect: bool = False) -> bool:
-        expected_token = (os.environ.get("HI0_LAUNCHER_TOKEN") or "").strip()
+        allowed_peer_uid = getattr(self.server, "allowed_peer_uid", None)
+        if allowed_peer_uid is not None:
+            peer_uid = _get_unix_peer_uid(self.connection)
+            if peer_uid is None or peer_uid != allowed_peer_uid:
+                self._reject_forbidden(
+                    "Forbidden: unauthorized Unix socket peer UID",
+                    is_connect=is_connect,
+                )
+                return False
+            return True
+
+        expected_token = _get_expected_launcher_token()
         if not expected_token:
-            self._reject_forbidden("Forbidden: HI0_LAUNCHER_TOKEN is not configured", is_connect=is_connect)
+            self._reject_forbidden(
+                "Forbidden: HI0_LAUNCHER_TOKEN is not configured", is_connect=is_connect
+            )
             return False
         provided_token = (self.headers.get("X-Hi0-Launcher-Token") or "").strip()
-        if not provided_token or not hmac.compare_digest(provided_token, expected_token):
-            self._reject_forbidden("Forbidden: missing or invalid X-Hi0-Launcher-Token", is_connect=is_connect)
+        if not provided_token or not hmac.compare_digest(
+            provided_token, expected_token
+        ):
+            self._reject_forbidden(
+                "Forbidden: missing or invalid X-Hi0-Launcher-Token",
+                is_connect=is_connect,
+            )
             return False
         return True
 
@@ -1983,10 +2277,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _read_json_body(self, allow_empty: bool = False) -> tuple[dict | None, str | None, int]:
+    def _read_json_body(
+        self, allow_empty: bool = False
+    ) -> tuple[dict | None, str | None, int]:
         raw_len = (self.headers.get("Content-Length") or "").strip()
         if not raw_len:
-            return ({} if allow_empty else {}), None, 200
+            return {}, None, 200
         try:
             length = int(raw_len)
         except ValueError:
@@ -1997,13 +2293,17 @@ class Handler(BaseHTTPRequestHandler):
             return None, "Invalid Content-Length header", 400
         if length > MAX_JSON_BODY_BYTES:
             self.close_connection = True
-            return None, f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)", 413
+            return (
+                None,
+                f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)",
+                413,
+            )
         if length == 0:
-            return ({} if allow_empty else {}), None, 200
+            return {}, None, 200
         raw = self.rfile.read(length)
         try:
             body = json.loads(raw.decode("utf-8"))
-        except Exception:
+        except (UnicodeDecodeError, ValueError):
             return None, "Invalid JSON", 400
         if not isinstance(body, dict):
             return None, "JSON body must be an object", 400
@@ -2016,7 +2316,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/dev/ports":
             try:
                 self._send_json(200, {"ok": True, "ports": discover_dev_ports()})
-            except Exception as err:
+            except (OSError, ValueError, RuntimeError) as err:
                 self._send_json(500, {"ok": False, "error": str(err), "ports": []})
             return
         if path == "/health":
@@ -2025,12 +2325,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/launch/issues":
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             req_app = (qs.get("app") or [""])[0].strip() or None
-            self._send_json(200, {"ok": True, "issues": get_recent_launch_issues(req_app)})
+            self._send_json(
+                200, {"ok": True, "issues": get_recent_launch_issues(req_app)}
+            )
             return
         if path == "/env":
             try:
                 self._send_json(200, inspect_environment())
-            except Exception as err:
+            except (OSError, ValueError, RuntimeError) as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
             return
         if path == "/atspi/apps":
@@ -2039,7 +2341,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "apps": apps})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err), "apps": []})
-            except Exception as err:
+            except (
+                ImportError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as err:
                 self._send_json(502, {"ok": False, "error": str(err), "apps": []})
             return
         if path == "/clipboard":
@@ -2047,6 +2356,7 @@ class Handler(BaseHTTPRequestHandler):
                 env = _gui_env()
                 proc = subprocess.run(
                     ["wl-paste", "--no-newline"],
+                    check=False,
                     env=env,
                     capture_output=True,
                     text=True,
@@ -2054,32 +2364,37 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 text = proc.stdout if proc.returncode == 0 else ""
                 self._send_json(200, {"ok": True, "text": text})
-            except Exception as err:
+            except (OSError, subprocess.SubprocessError) as err:
                 self._send_json(200, {"ok": True, "text": "", "note": str(err)})
             return
         if path == "/system/status":
             try:
                 uptime_sec = 0.0
-                try:
-                    with open("/proc/uptime", "r", encoding="utf-8") as f:
-                        uptime_sec = float(f.read().split()[0])
-                except Exception:
-                    pass
+                with (
+                    contextlib.suppress(OSError, ValueError, IndexError),
+                    open("/proc/uptime", "r", encoding="utf-8") as f,
+                ):
+                    uptime_sec = float(f.read().split()[0])
                 mem_total_mb = 0
                 mem_avail_mb = 0
-                try:
-                    with open("/proc/meminfo", "r", encoding="utf-8") as f:
-                        for line in f:
-                            if line.startswith("MemTotal:"):
-                                mem_total_mb = int(line.split()[1]) // 1024
-                            elif line.startswith("MemAvailable:"):
-                                mem_avail_mb = int(line.split()[1]) // 1024
-                except Exception:
-                    pass
+                with (
+                    contextlib.suppress(OSError, ValueError, IndexError),
+                    open("/proc/meminfo", "r", encoding="utf-8") as f,
+                ):
+                    for line in f:
+                        if line.startswith("MemTotal:"):
+                            mem_total_mb = int(line.split()[1]) // 1024
+                        elif line.startswith("MemAvailable:"):
+                            mem_avail_mb = int(line.split()[1]) // 1024
                 load_avg = list(os.getloadavg()) if hasattr(os, "getloadavg") else []
-                ws_usage = shutil.disk_usage(WORKSPACE_DIR) if os.path.isdir(WORKSPACE_DIR) else None
+                ws_usage = (
+                    shutil.disk_usage(WORKSPACE_DIR)
+                    if os.path.isdir(WORKSPACE_DIR)
+                    else None
+                )
                 ps_proc = subprocess.run(
                     ["ps", "-eo", "pid,user,pcpu,pmem,comm", "--sort=-pcpu"],
+                    check=False,
                     capture_output=True,
                     text=True,
                     timeout=2.5,
@@ -2120,7 +2435,12 @@ class Handler(BaseHTTPRequestHandler):
                         "processes": processes,
                     },
                 )
-            except Exception as err:
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                subprocess.SubprocessError,
+            ) as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
@@ -2141,7 +2461,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200 if res.get("ok") else 400, res)
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
-            except Exception as exc:
+            except (
+                OSError,
+                RuntimeError,
+                subprocess.SubprocessError,
+                KeyError,
+                TypeError,
+            ) as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
         if path == "/atspi/observe":
@@ -2152,15 +2478,23 @@ class Handler(BaseHTTPRequestHandler):
                 raw_pid = body.get("pid")
                 pid_val = (
                     raw_pid
-                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+                    if isinstance(raw_pid, int)
+                    and not isinstance(raw_pid, bool)
+                    and raw_pid > 0
                     else None
                 )
                 raw_query = body.get("query")
-                query_val = str(raw_query) if isinstance(raw_query, str) and raw_query.strip() else None
+                query_val = (
+                    str(raw_query)
+                    if isinstance(raw_query, str) and raw_query.strip()
+                    else None
+                )
                 include_offscreen = bool(body.get("includeOffscreen", False))
                 out = ATSPI_BRIDGE.observe(
                     str(app_name) if isinstance(app_name, str) and app_name else None,
-                    str(win_title) if isinstance(win_title, str) and win_title else None,
+                    str(win_title)
+                    if isinstance(win_title, str) and win_title
+                    else None,
                     max_nodes,
                     pid=pid_val,
                     query=query_val,
@@ -2169,7 +2503,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **out})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err)})
-            except Exception as err:
+            except (
+                ImportError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
         if path == "/atspi/act":
@@ -2178,10 +2519,22 @@ class Handler(BaseHTTPRequestHandler):
             text = body.get("text")
             raw_expected_role = body.get("expectedRole")
             raw_expected_name = body.get("expectedName")
-            expected_role = str(raw_expected_role) if isinstance(raw_expected_role, str) and raw_expected_role.strip() else None
-            expected_name = str(raw_expected_name) if isinstance(raw_expected_name, str) and raw_expected_name.strip() else None
-            if not isinstance(node_path, list) or not all(isinstance(x, int) for x in node_path):
-                self._send_json(400, {"ok": False, "error": "Missing integer path array"})
+            expected_role = (
+                str(raw_expected_role)
+                if isinstance(raw_expected_role, str) and raw_expected_role.strip()
+                else None
+            )
+            expected_name = (
+                str(raw_expected_name)
+                if isinstance(raw_expected_name, str) and raw_expected_name.strip()
+                else None
+            )
+            if not isinstance(node_path, list) or not all(
+                isinstance(x, int) for x in node_path
+            ):
+                self._send_json(
+                    400, {"ok": False, "error": "Missing integer path array"}
+                )
                 return
             try:
                 out = ATSPI_BRIDGE.act(
@@ -2194,7 +2547,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, out)
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err)})
-            except Exception as err:
+            except (
+                ImportError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
         if path == "/clipboard":
@@ -2221,7 +2581,12 @@ class Handler(BaseHTTPRequestHandler):
         raw_target = (self.path or "").strip()
         port_num: int | None = None
         if raw_target.startswith("/dev/tunnel/"):
-            raw_port = raw_target[len("/dev/tunnel/") :].split("/", 1)[0].split("?", 1)[0].strip()
+            raw_port = (
+                raw_target[len("/dev/tunnel/") :]
+                .split("/", 1)[0]
+                .split("?", 1)[0]
+                .strip()
+            )
             if raw_port.isdigit():
                 port_num = int(raw_port)
         elif ":" in raw_target:
@@ -2242,16 +2607,13 @@ class Handler(BaseHTTPRequestHandler):
 
         client_sock = self.connection
         try:
-            client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            client_sock.settimeout(None)
-            _relay_bidirectional_sockets(client_sock, upstream)
-        except Exception:
-            pass
+            with contextlib.suppress(OSError):
+                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                client_sock.settimeout(None)
+                _relay_bidirectional_sockets(client_sock, upstream)
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 upstream.close()
-            except Exception:
-                pass
             self.close_connection = True
 
     def do_DELETE(self) -> None:
@@ -2266,34 +2628,233 @@ class Handler(BaseHTTPRequestHandler):
         if not app_id:
             body, err, err_status = self._read_json_body(allow_empty=True)
             if err is not None or body is None:
-                self._send_json(err_status, {"ok": False, "error": err or "Invalid JSON"})
+                self._send_json(
+                    err_status, {"ok": False, "error": err or "Invalid JSON"}
+                )
                 return
             app_id = str(body.get("id") or "")
         try:
             res = uninstall_app(app_id)
             err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
             self._send_json(200 if res.get("ok") else err_status, res)
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             self._send_json(500, {"ok": False, "error": str(exc)})
+
+
+_HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 60.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+class AuthProxyHandler(Handler):
+    """Capability-dropped hi0launcher (UID 1001) HTTP/CONNECT auth gatekeeper.
+
+    Validates X-Hi0-Launcher-Token against the startup-loaded token, strips the token
+    header, and forwards authenticated HTTP requests over the internal Unix socket to
+    the guiuser (UID 1000) backend.
+    """
+
+    def _proxy_to_backend(self, method: str) -> None:
+        if not self._authorize_request():
+            return
+
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        body_bytes: bytes | None = None
+        if raw_len:
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.close_connection = True
+                self._send_json(
+                    400, {"ok": False, "error": "Invalid Content-Length header"}
+                )
+                return
+            if length < 0:
+                self.close_connection = True
+                self._send_json(
+                    400, {"ok": False, "error": "Invalid Content-Length header"}
+                )
+                return
+            if length > MAX_JSON_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "error": f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)",
+                    },
+                )
+                return
+            body_bytes = self.rfile.read(length) if length > 0 else b""
+
+        fwd_headers: dict[str, str] = {}
+        for k, v in self.headers.items():
+            lk = k.lower()
+            if (
+                lk == "x-hi0-launcher-token"
+                or lk == "host"
+                or lk in _HOP_BY_HOP_HEADERS
+            ):
+                continue
+            fwd_headers[k] = v
+
+        backend_socket = getattr(
+            self.server, "backend_socket", DEFAULT_LAUNCHER_BACKEND_SOCKET
+        )
+        conn = _UnixHTTPConnection(backend_socket, timeout=60.0)
+        try:
+            conn.request(method, self.path, body=body_bytes, headers=fwd_headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            self.send_response(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                lk = k.lower()
+                if lk in _HOP_BY_HOP_HEADERS or lk == "content-length":
+                    continue
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            if method != "HEAD" and resp_body:
+                self.wfile.write(resp_body)
+        except OSError as err:
+            self._send_json(
+                503, {"ok": False, "error": f"Launcher backend unavailable: {err}"}
+            )
+        finally:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
+
+    def do_GET(self) -> None:
+        self._proxy_to_backend("GET")
+
+    def do_POST(self) -> None:
+        self._proxy_to_backend("POST")
+
+    def do_DELETE(self) -> None:
+        self._proxy_to_backend("DELETE")
+
+    def do_PUT(self) -> None:
+        self._proxy_to_backend("PUT")
+
+    def do_PATCH(self) -> None:
+        self._proxy_to_backend("PATCH")
+
+    def do_HEAD(self) -> None:
+        self._proxy_to_backend("HEAD")
+
+
+class AuthProxyHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    backend_socket: str = ""
+
+
+class ThreadingUnixStreamHTTPServer(
+    socketserver.ThreadingMixIn, socketserver.UnixStreamServer
+):
+    daemon_threads = True
+    allow_reuse_address = True
+    allowed_peer_uid: int | None = None
+
+    def server_bind(self) -> None:
+        super().server_bind()
+        self.server_name = "localhost"
+        self.server_port = 0
 
 
 def _start_orphan_reaper_thread() -> None:
     def _loop() -> None:
         while True:
             time.sleep(10.0)
-            try:
+            with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):
                 reap_retired_procs()
-            except Exception:
-                pass
 
     t = threading.Thread(target=_loop, name="hi0-orphan-reaper", daemon=True)
     t.start()
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Hi0 guest launcher")
+    parser.add_argument(
+        "--auth-proxy",
+        action="store_true",
+        help="Run as UID-isolated HTTP/CONNECT auth gatekeeper forwarding to --backend-socket",
+    )
+    parser.add_argument(
+        "--backend-socket",
+        default=os.environ.get(
+            "HI0_LAUNCHER_BACKEND_SOCKET", DEFAULT_LAUNCHER_BACKEND_SOCKET
+        ),
+        help="Backend Unix socket path when running in --auth-proxy mode",
+    )
+    parser.add_argument(
+        "--unix-socket",
+        default="",
+        help="Listen on an AF_UNIX socket instead of TCP (for guiuser backend behind --auth-proxy)",
+    )
+    parser.add_argument(
+        "--allowed-peer-uid",
+        type=int,
+        default=None,
+        help="Require SO_PEERCRED peer UID to match this UID on --unix-socket connections",
+    )
+    args = parser.parse_args(argv)
+
+    if args.auth_proxy:
+        with contextlib.suppress(OSError, AttributeError, ImportError):
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            libc.prctl(38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+        init_launcher_token()
+        proxy_server = AuthProxyHTTPServer(("0.0.0.0", LAUNCHER_PORT), AuthProxyHandler)
+        proxy_server.backend_socket = args.backend_socket
+        proxy_server.serve_forever()
+        return
+
     _enable_child_subreaper()
     _start_orphan_reaper_thread()
     ensure_workspace_subdirs()
+
+    if args.unix_socket:
+        sock_path = args.unix_socket
+        os.makedirs(os.path.dirname(sock_path) or "/run/hi0-launcher", exist_ok=True)
+        if os.path.exists(sock_path) or os.path.islink(sock_path):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+        unix_server = ThreadingUnixStreamHTTPServer(sock_path, Handler)
+        unix_server.allowed_peer_uid = args.allowed_peer_uid
+        try:
+            os.chmod(sock_path, 0o660)
+        except OSError:
+            pass
+        unix_server.serve_forever()
+        return
+
+    init_launcher_token()
     server = ThreadingHTTPServer(("0.0.0.0", LAUNCHER_PORT), Handler)
     server.daemon_threads = True
     server.serve_forever()

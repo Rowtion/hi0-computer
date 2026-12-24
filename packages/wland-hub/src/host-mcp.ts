@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
@@ -10,6 +19,7 @@ export const HOST_MCP_CLIENT_IDS = [
   'claude-desktop',
   'cursor',
   'claude-code',
+  'gemini-cli',
 ] as const;
 
 export type HostMcpClientId = (typeof HOST_MCP_CLIENT_IDS)[number];
@@ -20,7 +30,14 @@ export interface HostMcpClientStatus {
   userId: string;
   transport: 'http' | 'stdio';
   detected: boolean;
+  /** True when the local client config file has a valid hi0 MCP entry matching this Hub. */
+  configured: boolean;
+  /** Backward-compatible alias for `configured` (local config file installed). */
   connected: boolean;
+  /** True when the Hub has recorded a live MCP handshake (`lastSeenAt` present) for this client user. */
+  liveHandshake?: boolean;
+  /** Epoch ms timestamp of the last live MCP request from this client user, or null if none yet. */
+  lastSeenAt?: number | null;
   /** True when an existing config entry points to a legacy transport or mismatched Hub port/URL and needs update. */
   needsUpgrade?: boolean;
   /** Existing Hub URL recorded in the client config when it differs from the running Hub. */
@@ -39,6 +56,8 @@ export interface HostMcpManagerOptions {
   pathExists?: (p: string) => boolean;
   /** Optional provider returning the per-client Bearer token for a given client/user id. */
   getClientToken?: (userId: HostMcpClientId) => string | undefined;
+  /** Optional provider returning the last live MCP handshake timestamp for a given client/user id. */
+  getClientLastSeenAt?: (userId: HostMcpClientId) => number | null | undefined;
 }
 
 const SERVER_KEY = 'hi0';
@@ -332,11 +351,25 @@ export function upsertTomlStdioMcpServer(
 function writeFileAtomic(filePath: string, content: string): void {
   const dir = dirname(filePath);
   if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  const tmp = `${filePath}.hi0tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
-  writeFileSync(tmp, content, 'utf8');
+  const tmp = `${filePath}.hi0tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      // Non-fatal on restricted filesystems
+    }
+  }
   renameSync(tmp, filePath);
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // Non-fatal on restricted filesystems
+    }
+  }
 }
 
 function stripJsonComments(input: string): string {
@@ -715,11 +748,11 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
   },
   {
     id: 'cursor',
-    name: 'Grok Build',
+    name: 'Cursor',
     transport: 'http',
     format: 'json',
     jsonKeyPath: ['mcpServers'],
-    openApps: ['Grok Build', 'Cursor'],
+    openApps: ['Cursor', 'Grok Build'],
     winExecutables: (home) =>
       winProgramPaths(home, ['cursor\\Cursor.exe', 'Grok Build\\Grok Build.exe']),
     resolveConfigPath: (home) => join(home, '.cursor', 'mcp.json'),
@@ -760,6 +793,27 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
       withHttpBearerHeader({ type: 'http', url: endpoint }, token),
     buildManualCommand: ({ endpoint, token }) =>
       `claude mcp add --transport http --scope user --header "Authorization: Bearer ${token ?? '<YOUR_HI0_TOKEN>'}" ${SERVER_KEY} "${endpoint}"`,
+  },
+  {
+    id: 'gemini-cli',
+    name: 'Gemini CLI',
+    transport: 'stdio',
+    format: 'json',
+    jsonKeyPath: ['mcpServers'],
+    openApps: ['iTerm', 'Terminal'],
+    resolveConfigPath: (home) => join(home, '.gemini', 'settings.json'),
+    detectPaths: (home) => [
+      join(home, '.gemini', 'settings.json'),
+      '/opt/homebrew/bin/gemini',
+      '/usr/local/bin/gemini',
+      '/usr/bin/gemini',
+      join(home, '.local', 'bin', 'gemini'),
+      join(home, '.npm-global', 'bin', 'gemini'),
+      ...winCliPaths(home, 'gemini'),
+    ],
+    buildJsonEntry: (ctx) => stdioEntry(ctx),
+    buildManualCommand: (ctx) =>
+      `gemini mcp add --scope user -e HI0_HUB_URL="${ctx.hubUrl}" -e HI0_USER="${ctx.userId}" -e HI0_TOKEN="${ctx.token ?? '<YOUR_HI0_TOKEN>'}" ${SERVER_KEY} "${ctx.stdioCommand}" "${ctx.stdioScriptPath}"`,
   },
 ];
 
@@ -817,6 +871,7 @@ export class HostMcpRegistry {
   private readonly stdioScriptPath: string;
   private readonly checkExists: (p: string) => boolean;
   private readonly getClientToken?: (userId: HostMcpClientId) => string | undefined;
+  private readonly getClientLastSeenAt?: (userId: HostMcpClientId) => number | null | undefined;
 
   constructor(options: HostMcpManagerOptions) {
     this.home = options.homeDir ?? homedir();
@@ -825,6 +880,7 @@ export class HostMcpRegistry {
     this.stdioScriptPath = options.stdioScriptPath;
     this.checkExists = options.pathExists ?? ((p) => existsSync(p));
     this.getClientToken = options.getClientToken;
+    this.getClientLastSeenAt = options.getClientLastSeenAt;
   }
 
   private endpointFor(userId: string): string {
@@ -1027,13 +1083,18 @@ export class HostMcpRegistry {
   private buildClientStatus(d: HostMcpClientDef, tokenOverride?: string): HostMcpClientStatus {
     const ctx = this.buildCtx(d.id, tokenOverride);
     const entry = this.inspectClientEntry(d.id, tokenOverride);
+    const configured = entry.connected;
+    const hasLiveLookup = typeof this.getClientLastSeenAt === 'function';
+    const lastSeenAt = hasLiveLookup ? (this.getClientLastSeenAt?.(d.id) ?? null) : undefined;
     return {
       id: d.id,
       name: d.name,
       userId: d.id,
       transport: d.transport,
       detected: this.isDetected(d.id),
-      connected: entry.connected,
+      configured,
+      connected: configured,
+      ...(hasLiveLookup ? { liveHandshake: Boolean(lastSeenAt), lastSeenAt } : {}),
       ...(entry.needsUpgrade ? { needsUpgrade: true } : {}),
       ...(entry.needsUpgrade && entry.configuredHubUrl
         ? { configuredHubUrl: entry.configuredHubUrl }

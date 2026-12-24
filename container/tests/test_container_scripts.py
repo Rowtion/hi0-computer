@@ -14,7 +14,9 @@ GTK4_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-settings.ini")
 
 
 class TestContainerScriptsHardening(unittest.TestCase):
-    def test_containerfile_plan_a_tini_slimming_uv_sudo_and_dead_files_removed(self) -> None:
+    def test_containerfile_plan_a_tini_slimming_uv_sudo_and_dead_files_removed(
+        self,
+    ) -> None:
         with open(CONTAINERFILE, "r", encoding="utf-8") as f:
             content = f.read()
 
@@ -30,7 +32,10 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         # Unified unprivileged user guiuser (UID 1000, private primary group guiuser GID 1000)
         self.assertIn("groupadd --gid 1000 guiuser", content)
-        self.assertIn("useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser", content)
+        self.assertIn(
+            "useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser",
+            content,
+        )
         self.assertNotIn("shelluser", content)
         self.assertNotIn("hi0ws", content)
 
@@ -40,9 +45,13 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertNotIn("/var/lib/hi0-browser-profile", content)
 
         # CRITICAL arm64 Mesa/LLVM fix: dpkg exclude applied during base apt-get install and DELETED afterward
-        copy_idx = content.index("COPY configs/dpkg-hi0-wland /etc/dpkg/dpkg.cfg.d/hi0-wland")
+        copy_idx = content.index(
+            "COPY configs/dpkg-hi0-wland /etc/dpkg/dpkg.cfg.d/hi0-wland"
+        )
         rm_idx = content.index("/etc/dpkg/dpkg.cfg.d/hi0-wland", copy_idx + 1)
-        self.assertRegex(content, r"rm -rf /var/lib/apt/lists/\*\s+/etc/dpkg/dpkg\.cfg\.d/hi0-wland")
+        self.assertRegex(
+            content, r"rm -rf /var/lib/apt/lists/\*\s+/etc/dpkg/dpkg\.cfg\.d/hi0-wland"
+        )
         self.assertGreater(rm_idx, copy_idx)
 
         # Preinstalled multi-arch uv & uvx with SHA-256 verification
@@ -61,7 +70,11 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "fonts-jetbrains-mono",
             "fonts-noto-color-emoji",
         ):
-            self.assertRegex(content, rf"(?m)^\s+{re.escape(font_pkg)}\s*\\?$", f"Missing font package: {font_pkg}")
+            self.assertRegex(
+                content,
+                rf"(?m)^\s+{re.escape(font_pkg)}\s*\\?$",
+                f"Missing font package: {font_pkg}",
+            )
 
         # Minimal runtime essentials MUST remain installed (including tini; python3-openpyxl removed)
         for req_pkg in (
@@ -91,7 +104,11 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "sudo",
             "tini",
         ):
-            self.assertRegex(content, rf"(?m)^\s+{re.escape(req_pkg)}\s*\\?$", f"Missing essential package: {req_pkg}")
+            self.assertRegex(
+                content,
+                rf"(?m)^\s+{re.escape(req_pkg)}\s*\\?$",
+                f"Missing essential package: {req_pkg}",
+            )
 
         # Removed packages, dead relays, Qt/SDK CSS, mimeapps, duplicate default theme copies MUST NOT appear
         for removed in (
@@ -118,21 +135,36 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "nautilus",
             "xwayland-satellite",
         ):
-            self.assertNotIn(removed, content.lower(), f"Removed item still in Containerfile: {removed}")
+            self.assertNotIn(
+                removed,
+                content.lower(),
+                f"Removed item still in Containerfile: {removed}",
+            )
 
         # Default dark configs copied directly from -dark variants
         self.assertIn("COPY configs/foot-dark.ini /etc/xdg/foot/foot.ini", content)
-        self.assertIn("COPY configs/foot-dark.ini /home/guiuser/.config/foot/foot.ini", content)
+        self.assertIn(
+            "COPY configs/foot-dark.ini /home/guiuser/.config/foot/foot.ini", content
+        )
         self.assertIn("COPY configs/gtk-dark.css /etc/gtk-3.0/gtk.css", content)
-        self.assertIn("COPY configs/gtk-dark.css /home/guiuser/.config/gtk-3.0/gtk.css", content)
+        self.assertIn(
+            "COPY configs/gtk-dark.css /home/guiuser/.config/gtk-3.0/gtk.css", content
+        )
         self.assertIn("COPY configs/gtk-4.0-dark.css /etc/gtk-4.0/gtk.css", content)
-        self.assertIn("COPY configs/gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css", content)
+        self.assertIn(
+            "COPY configs/gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css",
+            content,
+        )
 
         # Required runtime files still copied & hi0-app linked
-        self.assertIn("COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py", content)
+        self.assertIn(
+            "COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py", content
+        )
         self.assertIn("COPY hi0_guest /usr/local/lib/hi0/hi0_guest", content)
         self.assertIn("COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py", content)
-        self.assertIn("ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app", content)
+        self.assertIn(
+            "ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app", content
+        )
 
         # Deleted files must not exist on disk
         for deleted_rel in (
@@ -163,9 +195,19 @@ class TestContainerScriptsHardening(unittest.TestCase):
             self.assertIn("gtk-icon-theme-name=hicolor", ini_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", ini_text)
 
-    def test_profile_sh_syntax_unified_python_no_docker_and_proxy_propagation(self) -> None:
-        res = subprocess.run(["sh", "-n", PROFILE_SH], capture_output=True, text=True, timeout=10)
-        self.assertEqual(res.returncode, 0, f"hi0-profile.sh syntax check failed: {res.stderr}")
+    def test_profile_sh_syntax_unified_python_no_docker_and_proxy_propagation(
+        self,
+    ) -> None:
+        res = subprocess.run(
+            ["sh", "-n", PROFILE_SH],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            res.returncode, 0, f"hi0-profile.sh syntax check failed: {res.stderr}"
+        )
 
         with open(PROFILE_SH, "r", encoding="utf-8") as f:
             profile_text = f.read()
@@ -186,10 +228,13 @@ class TestContainerScriptsHardening(unittest.TestCase):
             [
                 "sh",
                 "-c",
-                f'. "{PROFILE_SH}" && printf "%s|%s|%s|%s|%s|%s|%s|%s" '
-                '"$HTTP_PROXY" "$HTTPS_PROXY" "$ALL_PROXY" "$NO_PROXY" '
-                '"$http_proxy" "$https_proxy" "$all_proxy" "$no_proxy"',
+                (
+                    f'. "{PROFILE_SH}" && printf "%s|%s|%s|%s|%s|%s|%s|%s" '
+                    '"$HTTP_PROXY" "$HTTPS_PROXY" "$ALL_PROXY" "$NO_PROXY" '
+                    '"$http_proxy" "$https_proxy" "$all_proxy" "$no_proxy"'
+                ),
             ],
+            check=False,
             env=env,
             capture_output=True,
             text=True,
@@ -203,9 +248,19 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("127.0.0.1", parts[3])
         self.assertEqual(parts[3], parts[7])
 
-    def test_entrypoint_plan_a_sys_admin_drop_proxy_wsl_cgroup_and_cleanup(self) -> None:
-        res = subprocess.run(["sh", "-n", ENTRYPOINT_SH], capture_output=True, text=True, timeout=10)
-        self.assertEqual(res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}")
+    def test_entrypoint_plan_a_sys_admin_drop_proxy_wsl_cgroup_and_cleanup(
+        self,
+    ) -> None:
+        res = subprocess.run(
+            ["sh", "-n", ENTRYPOINT_SH],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}"
+        )
 
         with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
             text = f.read()
@@ -215,13 +270,29 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "shelluser",
             "hi0ws",
             "gsettings",
-            "/var/lib/hi0-browser-profile",
             "/run/hi0-docker",
             "py-tools",
             "xwayland-satellite",
             "pulseaudio",
         ):
-            self.assertNotIn(dead, text, f"Dead reference still in entrypoint.sh: {dead}")
+            self.assertNotIn(
+                dead, text, f"Dead reference still in entrypoint.sh: {dead}"
+            )
+
+        # Persistent host-backed user state bound via symlink-safe helpers
+        self.assertIn("/var/lib/hi0-state", text)
+        self.assertIn(
+            "seed_and_link_persist_dir /var/lib/hi0-state/browser-profile /var/lib/hi0-browser-profile",
+            text,
+        )
+        self.assertIn(
+            "seed_and_link_persist_dir /var/lib/hi0-state/config/chromium /home/guiuser/.config/chromium",
+            text,
+        )
+        self.assertIn(
+            "seed_and_link_persist_dir /var/lib/hi0-state/config/foot /home/guiuser/.config/foot",
+            text,
+        )
 
         # Unified PYTHONUSERBASE=/opt/hi0-apps/user/python
         self.assertIn("export PYTHONUSERBASE=/opt/hi0-apps/user/python", text)
@@ -231,13 +302,24 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("HI0_EGRESS_PROXY_URL", text)
         self.assertIn("/etc/environment", text)
         self.assertIn("/run/hi0-proxy.env", text)
-        for pvar in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        for pvar in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ):
             self.assertIn(pvar, text)
 
         # WSL2 cgroupv2 confinement BEFORE exec setpriv
         self.assertIn("/sys/fs/cgroup/cgroup.controllers", text)
-        self.assertIn('HI0_WSL_CGROUP_PATH="${HI0_WSL_CGROUP_PATH:-/hi0-computer}"', text)
-        cg_write_idx = text.index('cgroup.procs')
+        self.assertIn(
+            'HI0_WSL_CGROUP_PATH="${HI0_WSL_CGROUP_PATH:-/hi0-computer}"', text
+        )
+        cg_write_idx = text.index("cgroup.procs")
         fw_idx = text.index("/usr/local/bin/hi0-firewall.sh")
         setpriv_idx = text.index("exec setpriv --reuid=1000")
         self.assertLess(fw_idx, cg_write_idx)
@@ -250,7 +332,9 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "--inh-caps=-net_admin,-net_raw,-sys_admin "
             "--bounding-set=-net_admin,-net_raw,-sys_admin -- "
         )
-        self.assertIn(f"{expected_setpriv_prefix}tini -s -- /bin/sh /run/hi0-gui-session.sh", text)
+        self.assertIn(
+            f"{expected_setpriv_prefix}tini -s -- /bin/sh /run/hi0-gui-session.sh", text
+        )
         self.assertIn(f"{expected_setpriv_prefix}python3 -c '", text)
         self.assertNotIn("--no-new-privs", text)
 
@@ -258,6 +342,50 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("path_has_no_symlinks()", text)
         self.assertIn("safe_ensure_user_file 0600", text)
         self.assertIn("os.replace(tmp_path, gpu_json)", text)
+
+    def test_launcher_token_isolated_under_hi0launcher_and_unset_before_tini(
+        self,
+    ) -> None:
+        with open(CONTAINERFILE, "r", encoding="utf-8") as f:
+            cf_text = f.read()
+        self.assertIn("groupadd --gid 1001 hi0launcher", cf_text)
+        self.assertIn(
+            "useradd --uid 1001 --gid 1001 --no-create-home --shell /usr/sbin/nologin hi0launcher",
+            cf_text,
+        )
+        self.assertIn("/run/hi0-launcher", cf_text)
+        self.assertIn("chown guiuser:hi0launcher /run/hi0-launcher", cf_text)
+        self.assertIn("chmod 2750 /run/hi0-launcher", cf_text)
+
+        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+            ep_text = f.read()
+
+        # Token ingested from read-only host secret file, WSL stdin, or fallback env into 0600 UID 1001 file
+        self.assertIn("/run/hi0-launcher-secrets/token", ep_text)
+        self.assertIn("HI0_LAUNCHER_TOKEN_STDIN", ep_text)
+        self.assertIn("/run/hi0-launcher.token", ep_text)
+        self.assertIn("os.fchown(fd, 1001, 1001)", ep_text)
+        self.assertIn("os.fchmod(fd, 0o600)", ep_text)
+
+        # HI0_LAUNCHER_TOKEN MUST be unset BEFORE launching auth proxy and BEFORE exec setpriv --reuid=1000 tini
+        unset_idx = ep_text.index("unset HI0_LAUNCHER_TOKEN")
+        auth_proxy_idx = ep_text.index(
+            "setpriv --reuid=1001 --regid=1001 --clear-groups"
+        )
+        tini_idx = ep_text.index("exec setpriv --reuid=1000")
+        self.assertLess(unset_idx, auth_proxy_idx)
+        self.assertLess(unset_idx, tini_idx)
+
+        # Auth proxy drops all caps, loads token from file with unlink, and backend enforces SO_PEERCRED UID 1001
+        self.assertIn(
+            "--inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1",
+            ep_text,
+        )
+        self.assertIn("--auth-proxy", ep_text)
+        self.assertIn(
+            "--unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001",
+            ep_text,
+        )
 
     def test_entrypoint_symlink_helpers_refuse_leaf_and_parent_symlinks(self) -> None:
         with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
@@ -297,7 +425,13 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 + f'safe_ensure_user_file 0600 "{symlinked_file}" "{normal_file}"\n'
                 + f'safe_chmod 0600 "{symlinked_file}"\n'
             )
-            res = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=10)
+            res = subprocess.run(
+                ["sh", "-c", script],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
             self.assertEqual(res.returncode, 0, res.stderr)
 
             with open(victim, "r", encoding="utf-8") as f:
@@ -305,9 +439,13 @@ class TestContainerScriptsHardening(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(victim).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(outside_bin).st_mode), 0o700)
             self.assertFalse(os.path.exists(os.path.join(outside, "newdir")))
-            self.assertTrue(os.path.isdir(normal_dir) and not os.path.islink(normal_dir))
+            self.assertTrue(
+                os.path.isdir(normal_dir) and not os.path.islink(normal_dir)
+            )
             self.assertEqual(stat.S_IMODE(os.lstat(normal_dir).st_mode), 0o755)
-            self.assertTrue(os.path.isfile(normal_file) and not os.path.islink(normal_file))
+            self.assertTrue(
+                os.path.isfile(normal_file) and not os.path.islink(normal_file)
+            )
             self.assertEqual(stat.S_IMODE(os.lstat(normal_file).st_mode), 0o600)
 
 

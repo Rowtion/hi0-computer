@@ -101,18 +101,6 @@ export type VisualTracePhaseKind =
   | 'takeover'
   | 'custom';
 
-export interface VisualTracePlanStep {
-  index: number;
-  title: string;
-  status: 'pending' | 'active' | 'done' | 'error';
-}
-
-export interface VisualTracePlan {
-  steps: VisualTracePlanStep[];
-  currentStepIndex: number;
-  totalSteps: number;
-}
-
 export interface VisualTracePhase {
   id: string;
   index: number;
@@ -151,7 +139,6 @@ export interface ActivityLiveHierarchy {
   turnStartedAt: number;
   turnElapsedMs: number;
   turnStatus: 'running' | 'ok' | 'error' | 'blocked';
-  plan?: VisualTracePlan;
   /** L3 Aggregated Semantic Phases (default Dynamic Island milestone rows) */
   phases: VisualTracePhase[];
   activePhaseId?: string;
@@ -177,8 +164,6 @@ export interface ActivityEntry {
   phaseTitle?: string;
   phaseStepCount?: number;
   phaseElapsedMs?: number;
-  planStepIndex?: number;
-  planTotalSteps?: number;
   tier: ActionTier;
   tool: McpToolName;
   summary: string;
@@ -264,6 +249,7 @@ export type HubServerEvent =
         windowId: string;
         kind: TakeoverKind;
         reason: string;
+        deadlineAt?: number | null;
       };
     }
   | {

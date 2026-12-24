@@ -11,6 +11,7 @@ import {
   DEFAULT_HI0_HUB_PORT,
   HubClientCommandSchema,
   type ControlState,
+  type HubClientCommand,
   type HubServerEvent,
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -77,6 +78,7 @@ import {
   type HostMcpClientId,
 } from './host-mcp.js';
 import { shutdownJpegWorker } from './image-codec.js';
+import { shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
   buildMcpAppResourceDescriptors,
@@ -121,6 +123,8 @@ import {
 } from './connectors/index.js';
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
+import { GeminiKeyVault, type GeminiKeyVaultOptions } from './gemini-key-vault.js';
+import { createGeminiKeyRouteController } from './routes/gemini-key-routes.js';
 import {
   createManagedLiveWebSocketController,
   type ManagedLiveWebSocketController,
@@ -177,7 +181,11 @@ import {
   toPublicOsUser,
   type OsUserTrustLevel,
 } from './users.js';
-import { computeDynamicResourceQuota, type GuestAppInfo } from './vm-driver.js';
+import {
+  computeDynamicResourceQuota,
+  type GuestAppInfo,
+  type GuestPythonSpawnOptions,
+} from './vm-driver.js';
 import { WslRuntimeInstaller } from './wsl-runtime-installer.js';
 
 export { computeExternalAgentIdleYieldMs, type ExternalAgentIdleYieldContext };
@@ -220,6 +228,9 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/space/preview-url') {
     return true;
   }
+  if (m === 'POST' && pathname === '/api/space/upload') {
+    return canControl;
+  }
   if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
     return true;
   }
@@ -235,7 +246,12 @@ export function isAllowedViewerApiRoute(
   if (pathname.startsWith('/api/control/')) {
     return canControl;
   }
-  if (m === 'POST' && (pathname === '/api/stage/viewport' || pathname === '/api/agent/handoff/resume')) {
+  if (
+    m === 'POST' &&
+    (pathname === '/api/stage/viewport' ||
+      pathname === '/api/agent/handoff/resume' ||
+      pathname === '/api/agent/handoff/cancel')
+  ) {
     return canControl;
   }
   if (isRead && pathname === '/api/agent/stage') {
@@ -340,7 +356,7 @@ export type VmController = McpVmController & {
   isVmRunning?: () => Promise<boolean>;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
@@ -383,6 +399,8 @@ export interface HubServerOptions {
   /** Optional sink for native desktop shell control commands (`__HI0_SHELL_CMD__ ...`). */
   onShellCommand?: (line: string) => void;
   openInFinder?: (args: string[]) => Promise<void>;
+  /** Optional override for macOS `sips` thumbnail generation (used in isolated tests). */
+  runSips?: (args: string[], options: { timeout: number }) => Promise<void>;
   /** Additional allowed HTTP Host patterns (exact host, `.suffix`, or `*`). */
   allowedHosts?: string[];
   /** Additional allowed Origin hostname patterns (exact host, `.suffix`, or `*`). */
@@ -407,7 +425,13 @@ export interface HubServerOptions {
   managedAgentBackend?: ManagedAgentBackend | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   managedAgentHooks?: DefaultManagedBackendHooks;
   managedSseHeartbeatMs?: number;
+  /** Maximum per-file upload size in bytes for `POST /api/space/upload` (defaults to 50 MiB). */
+  maxUploadBytes?: number;
   connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
+  /** Optional GeminiKeyVault overrides (e.g. native helper path or masterKey in tests). */
+  geminiKeyVaultOptions?: Omit<GeminiKeyVaultOptions, 'baseDataDir'>;
+  /** Optional fetch override for `/api/gemini/key` validation in isolated tests. */
+  geminiFetchImpl?: typeof fetch;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -757,8 +781,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
+  let getExternalTakeoverDeadlineAtRef: (() => number | null) | null = null;
+
   function makeStateEvent(): HubServerEvent {
     const snap = arbiter.getSnapshot();
+    const deadlineAt = getExternalTakeoverDeadlineAtRef?.() ?? null;
     seq += 1;
     return {
       type: 'session.state',
@@ -767,7 +794,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       state: snap.state,
       controllerClientId: snap.controllerClientId,
       locked: snap.locked,
-      ...(snap.takeover ? { takeover: snap.takeover } : {}),
+      ...(snap.takeover
+        ? {
+            takeover: {
+              ...snap.takeover,
+              deadlineAt,
+            },
+          }
+        : {}),
     };
   }
 
@@ -814,6 +848,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     scheduleExternalAgentIdleYield,
     touchExternalAgentIdleTimer,
     hasWaitingExternalTakeover,
+    getExternalTakeoverDeadlineAt,
     wipeGuestClipboard,
     resolveHandbackWaiters,
     waitForExternalHandback,
@@ -823,6 +858,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     performResume,
     requestHumanHandoff,
   } = controlCoordinator;
+  getExternalTakeoverDeadlineAtRef = getExternalTakeoverDeadlineAt;
 
   const usersStorePath =
     options.usersStorePath ??
@@ -835,13 +871,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
   });
 
-  function listOutputsWithOwners(wsRoot: string | undefined) {
+  function listOutputsWithOwners(wsRoot: string | undefined, limit = 120) {
     const extraRoots = getEffectiveSpaceRoots();
     const resolveOwner = (uid: string) => {
       const u = osUsers.get(uid);
       return u ? { userId: u.id, displayName: u.displayName, color: u.color } : null;
     };
-    return declaredOutputs.list(wsRoot, extraRoots, resolveOwner, 120);
+    return declaredOutputs.listAsync(wsRoot, extraRoots, resolveOwner, limit);
   }
 
   function extractBearerToken(req: IncomingMessage, _url: URL): string | undefined {
@@ -1203,13 +1239,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       stdioCommand: process.execPath,
       stdioScriptPath: stdioScript,
       getClientToken: (id) => osUsers.get(id)?.token,
+      getClientLastSeenAt: (id) => osUsers.get(id)?.lastSeenAt ?? null,
     });
   }
 
   function syncOsUsersWithHostMcpClients(): ReturnType<HostMcpRegistry['listClients']> {
     const clients = getHostMcpRegistry().listClients();
     for (const c of clients) {
-      if (c.connected || c.needsUpgrade) {
+      if (c.configured || c.needsUpgrade) {
         if (!osUsers.get(c.userId)) {
           osUsers.resolveOrCreate(c.userId, 'mcp-host');
         }
@@ -1246,7 +1283,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     const homeDir = options.hostHomeDir ?? osHomedir();
     const clients = getHostMcpRegistry().listClients();
     const detectedClients = clients.filter((c) => c.detected).map((c) => c.id);
-    const provisionedClients = clients.filter((c) => c.connected).map((c) => c.id);
+    const provisionedClients = clients.filter((c) => c.configured).map((c) => c.id);
     const skillTargets = resolveSkillInstallTargets(homeDir);
     const installedSkills = skillTargets.filter((dir) => existsSync(join(dir, 'SKILL.md')));
     return {
@@ -2169,11 +2206,27 @@ export async function createHubServer(options: HubServerOptions = {}) {
       );
     },
     openInFinder,
+    runSips: options.runSips,
     makeStateEvent,
     broadcastControlEvent,
     broadcastActivityEvent,
+    declaredOutputs,
+    broadcastOutputsSnapshot: async () => {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      const updatedOutputs = await listOutputsWithOwners(wsRoot);
+      broadcastActivityEvent({
+        type: 'activity.snapshot',
+        entries: activityLog,
+        recentOutputs: updatedOutputs,
+        recentClients: listRecentClients(),
+        liveHierarchies: sessionTracker.getLiveHierarchies(),
+        shellRuns: shellRuns.listRuns(),
+      });
+      return updatedOutputs;
+    },
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
+    maxUploadBytes: options.maxUploadBytes,
   });
 
   let managedLiveWsRef: ManagedLiveWebSocketController | null = null;
@@ -2185,6 +2238,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     hostMemoryGb,
     appUpdater,
     checkForUpdate: options.checkForUpdate,
+    getDoctorDeps: () => ({
+      hubUrl: `http://${host}:${actualPort ?? port}`,
+      homeDir: options.hostHomeDir,
+    }),
     egressProxy,
     spaceConfig,
     bootstrap: options.bootstrap,
@@ -2459,7 +2516,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sessionId,
     });
     if (!saved.ok) return null;
-    const updatedOutputs = listOutputsWithOwners(wsRoot);
+    const updatedOutputs = await listOutputsWithOwners(wsRoot);
     broadcastActivityEvent({
       type: 'activity.snapshot',
       entries: activityLog,
@@ -2541,6 +2598,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       },
   });
 
+  const geminiKeyVault = new GeminiKeyVault({
+    baseDataDir: options.baseDataDir,
+    ...options.geminiKeyVaultOptions,
+  });
+
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
@@ -2577,6 +2639,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     },
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
+    secretStore: geminiKeyVault.toProviderSecretStore(),
     sharedCapabilities: hubSharedCapabilities.registry,
     extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });
@@ -2585,6 +2648,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
     host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+  });
+  const geminiKeyRoutes = createGeminiKeyRouteController({
+    vault: geminiKeyVault,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    fetchImpl: options.geminiFetchImpl,
   });
   const connectorRoutes = createConnectorRouteController({
     connectors: connectorSubsystem,
@@ -2822,6 +2892,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         },
         control: arbiter.getSnapshot(),
         waitingExternalTakeover: hasWaitingExternalTakeover(),
+        externalTakeoverDeadlineAt: getExternalTakeoverDeadlineAt(),
         vm: syncedVm,
         ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
@@ -3048,7 +3119,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           manifestUrl: safeManifestUrl,
           forceRetry: body?.forceRetry !== false,
         })
-        .catch(() => null);
+        .catch((err) => {
+          console.error('[hi0-hub] Unexpected runtime bootstrap rejection:', err);
+        });
       // Warm up pinned Chrome for Testing in parallel with container image bootstrap
       void options.cftInstaller?.ensureInstalled().catch(() => null);
       sendJson(res, 200, { ok: true, bootstrap: options.bootstrap.getSnapshot() });
@@ -3171,6 +3244,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, { ok: true, appId, apps });
       } catch (err) {
         sendJson(res, 500, { ok: false, error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/session/restart') {
+      if (!options.vm) {
+        sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
+        return;
+      }
+      try {
+        options.bootstrap?.setVmReconfiguring?.(true);
+        const vm = options.vm.restart
+          ? await options.vm.restart()
+          : await options.vm.reset();
+        cachedAppsSnapshot = null;
+        iconStore.clear();
+        appliedQuota = { ...systemPreferences.resourceQuota };
+        healGuestRelaysAfterVmRestart();
+        sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: (err as Error).message });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
       }
       return;
     }
@@ -3500,7 +3596,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const builtinClient = isHostMcpClientId(rawId) ? registry.getClient(rawId) : null;
       const user = osUsers.get(rawId);
       const userReady = Boolean(user && user.enabled);
-      const configWritten = builtinClient ? builtinClient.connected : true;
+      const configWritten = builtinClient ? Boolean(builtinClient.configured ?? builtinClient.connected) : true;
 
       // Measure real local /mcp JSON-RPC ping against this hub
       let mcpReachable = true;
@@ -3811,7 +3907,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         idle: snap.state === 'HUMAN_TAKEOVER' && !snap.locked,
         control: describeControlContext(snap),
         entries,
-        recentOutputs: listOutputsWithOwners(wsRoot),
+        recentOutputs: await listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
       });
       return;
@@ -3826,7 +3922,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       broadcastActivityEvent({
         type: 'activity.snapshot',
         entries: [],
-        recentOutputs: listOutputsWithOwners(wsRoot),
+        recentOutputs: await listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
         liveHierarchies: sessionTracker.getLiveHierarchies(),
         shellRuns: shellRuns.listRuns(),
@@ -3886,7 +3982,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       sendJson(res, 200, {
         ok: true,
-        outputs: listOutputsWithOwners(wsRoot),
+        outputs: await listOutputsWithOwners(wsRoot),
       });
       return;
     }
@@ -3914,7 +4010,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 400, { ok: false, error: saved.error });
           return;
         }
-        const updatedOutputs = listOutputsWithOwners(wsRoot);
+        const updatedOutputs = await listOutputsWithOwners(wsRoot);
         broadcastActivityEvent({
           type: 'activity.snapshot',
           entries: activityLog,
@@ -3946,7 +4042,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       const removed = declaredOutputs.remove(targetPath);
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-      const updatedOutputs = listOutputsWithOwners(wsRoot);
+      const updatedOutputs = await listOutputsWithOwners(wsRoot);
       if (removed) {
         broadcastActivityEvent({
           type: 'activity.snapshot',
@@ -4001,6 +4097,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (await geminiKeyRoutes.handleRequest(req, res, url)) return;
+
     if (await managedAgentRoutes.handleRequest(req, res, url)) return;
 
     if (await connectorRoutes.handleRequest(req, res, url)) return;
@@ -4032,6 +4130,22 @@ export async function createHubServer(options: HubServerOptions = {}) {
             control: arbiter.getSnapshot(),
           });
         }
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/agent/handoff/cancel') {
+      try {
+        const snap = arbiter.getSnapshot();
+        const clientId = snap.controllerClientId ?? getLastHumanClientId();
+        await performHumanTakeover(clientId, true);
+        sendJson(res, 200, {
+          ok: true,
+          cancelled: true,
+          control: arbiter.getSnapshot(),
+        });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: (err as Error).message });
       }
@@ -4201,26 +4315,43 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('error', () => {
       activityClients.delete(ws);
     });
-    activityClients.add(ws);
-    const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-    ws.send(
-      JSON.stringify({
-        type: 'activity.snapshot',
-        entries: activityLog,
-        recentOutputs: listOutputsWithOwners(wsRoot),
-        recentClients: listRecentClients(),
-        pendingFolderLinkRequests: listPendingFolderLinkRequests(),
-        liveHierarchies: sessionTracker.getLiveHierarchies(),
-        shellRuns: shellRuns.listRuns(),
-      } satisfies ActivityStreamEvent),
-    );
     ws.on('close', () => {
       activityClients.delete(ws);
     });
+    activityClients.add(ws);
+    const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+    void listOutputsWithOwners(wsRoot)
+      .then((recentOutputs) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(
+          JSON.stringify({
+            type: 'activity.snapshot',
+            entries: activityLog,
+            recentOutputs,
+            recentClients: listRecentClients(),
+            pendingFolderLinkRequests: listPendingFolderLinkRequests(),
+            liveHierarchies: sessionTracker.getLiveHierarchies(),
+            shellRuns: shellRuns.listRuns(),
+          } satisfies ActivityStreamEvent),
+        );
+      })
+      .catch(() => {
+        // Ignore snapshot errors if the client disconnected or listing failed
+      });
   });
 
-  const controlSocketReadOnly = new WeakMap<WebSocket, boolean>();
-  const controlSocketSessionAuth = new WeakMap<WebSocket, boolean>();
+  const VIEWER_ALLOWED_CONTROL_COMMANDS: ReadonlySet<HubClientCommand['type']> = new Set([
+    'control.takeover',
+    'control.handback',
+    'control.pause',
+    'control.resume',
+    'window.geometry_update',
+  ]);
+
+  const controlSocketAuth = new WeakMap<
+    WebSocket,
+    { kind: 'session' | 'viewer'; canControl: boolean }
+  >();
   const displaySocketReadOnly = new WeakMap<WebSocket, boolean>();
 
   controlWss.on('connection', (ws) => {
@@ -4234,7 +4365,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.send(JSON.stringify(initialControlState));
 
     ws.on('message', async (raw) => {
-      if (controlSocketReadOnly.get(ws)) {
+      const socketAuth = controlSocketAuth.get(ws);
+      if (socketAuth?.kind === 'viewer' && !socketAuth.canControl) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
@@ -4247,6 +4379,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       try {
         const parsed = HubClientCommandSchema.parse(JSON.parse(raw.toString('utf8')));
+        if (socketAuth?.kind !== 'session' && !VIEWER_ALLOWED_CONTROL_COMMANDS.has(parsed.type)) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                code: 'SESSION_AUTH_REQUIRED',
+                message:
+                  parsed.type === 'session.reset'
+                    ? 'Full Hub session authentication is required to reset the session.'
+                    : 'Full Hub session authentication is required for this control command.',
+              }),
+            );
+          }
+          return;
+        }
         if (parsed.type === 'control.takeover') {
           await performHumanTakeover(parsed.clientId, parsed.locked);
         } else if (parsed.type === 'control.handback') {
@@ -4256,30 +4403,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         } else if (parsed.type === 'control.resume') {
           performResume();
         } else if (parsed.type === 'ui.cancel_deliverable') {
-          if (!controlSocketSessionAuth.get(ws)) {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: 'Full Hub session auth required for ui.cancel_deliverable.',
-                }),
-              );
-            }
-            return;
-          }
           hubSharedCapabilities.cancelCanvasSynthesis(parsed.outputId);
         } else if (parsed.type === 'session.reset' && options.vm) {
-          if (!controlSocketSessionAuth.get(ws)) {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: 'Full Hub session auth required for session.reset.',
-                }),
-              );
-            }
-            return;
-          }
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
@@ -4359,7 +4484,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     runWebSearch: (query, sid, maxResults) =>
       hubSharedCapabilities.runWebSearch(query, sid, maxResults),
     listRecentOutputs: () =>
-      listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
+      listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir, 8),
     saveLiveOutput: saveCanvasOutput,
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
@@ -4435,12 +4560,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const isMcpConsole =
         url.searchParams.get('clientId') === 'mcp-console' || wsAuth.kind === 'viewer';
       controlWss.handleUpgrade(req, socket, head, (ws) => {
-        if (isReadOnlyViewer) {
-          controlSocketReadOnly.set(ws, true);
-        }
-        if (wsAuth.kind === 'session') {
-          controlSocketSessionAuth.set(ws, true);
-        }
+        controlSocketAuth.set(ws, { kind: wsAuth.kind, canControl: wsAuth.canControl });
         if (isMcpConsole) {
           activeMcpConsoleSockets.add(ws);
           const detachMcpConsole = () => {
@@ -4563,6 +4683,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await devPortProxy.close();
       shadow?.disconnect();
       shutdownJpegWorker();
+      shutdownPngWorker();
       displayMux.close();
       for (const client of controlClients) client.close();
       for (const client of activityClients) client.close();

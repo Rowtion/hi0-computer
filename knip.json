@@ -4,7 +4,8 @@
     "pwsh",
     "reg.exe",
     "say",
-    "espeak-ng"
+    "espeak-ng",
+    "uvx"
   ],
   "workspaces": {
     "apps/space-console": {
@@ -19,7 +20,9 @@
       "entry": [
         "src/hi0-cli.ts",
         "src/jpeg-worker.ts",
-        "mcp-app-ui/*.ts"
+        "src/png-worker.ts",
+        "mcp-app-ui/*.ts",
+        "tests/*.test.ts"
       ]
     }
   }

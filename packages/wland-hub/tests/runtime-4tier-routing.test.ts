@@ -14,7 +14,7 @@ import {
   type McpVmController,
 } from '../src/mcp-runtime.js';
 import { computeExternalAgentIdleYieldMs, createHubServer } from '../src/server.js';
-import { classifyFloatingDialogs } from '../src/shadow-compositor.js';
+import { classifyFloatingDialogs, type ShadowCompositor } from '../src/shadow-compositor.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -491,25 +491,26 @@ test('guest_launcher.py AT-SPI matching and fallback work cleanly', () => {
 import sys
 sys.path.insert(0, ${JSON.stringify(resolve(repoRoot, 'container'))})
 import guest_launcher as gl
+from hi0_guest import atspi_bridge
 
 # 1. AT-SPI app matching, reverse-DNS last segment, version suffixes, aliases
-assert gl._atspi_app_matches("org.gimp.GIMP", "gimp-3.0")
-assert gl._atspi_app_matches("gimp-3.0", "org.gimp.GIMP")
-assert gl._atspi_app_matches("libreoffice-writer", "soffice.bin")
-assert gl._atspi_app_matches("libreoffice-calc", "soffice.bin")
-assert gl._atspi_app_matches("org.gnome.TwentyFortyEight", "gnome-2048")
-assert gl._atspi_app_matches("twentyfortyeight", "gnome-2048")
-assert gl._atspi_app_matches("dbeaver", "java")
-assert gl._atspi_app_matches("DBeaver", "SWT")
-assert gl._atspi_app_matches("aisleriot", "sol")
-assert gl._atspi_app_matches("sol", "aisleriot")
-assert not gl._atspi_app_matches("aisleriot", "console")
-assert not gl._atspi_app_matches("nautilus", "gnome-text-editor")
+assert atspi_bridge._atspi_app_matches("org.gimp.GIMP", "gimp-3.0")
+assert atspi_bridge._atspi_app_matches("gimp-3.0", "org.gimp.GIMP")
+assert atspi_bridge._atspi_app_matches("libreoffice-writer", "soffice.bin")
+assert atspi_bridge._atspi_app_matches("libreoffice-calc", "soffice.bin")
+assert atspi_bridge._atspi_app_matches("org.gnome.TwentyFortyEight", "gnome-2048")
+assert atspi_bridge._atspi_app_matches("twentyfortyeight", "gnome-2048")
+assert atspi_bridge._atspi_app_matches("dbeaver", "java")
+assert atspi_bridge._atspi_app_matches("DBeaver", "SWT")
+assert atspi_bridge._atspi_app_matches("aisleriot", "sol")
+assert atspi_bridge._atspi_app_matches("sol", "aisleriot")
+assert not atspi_bridge._atspi_app_matches("aisleriot", "console")
+assert not atspi_bridge._atspi_app_matches("nautilus", "gnome-text-editor")
 
 # 4. AT-SPI title matching (dashes/whitespace normalization + bidirectional)
-assert gl._atspi_title_matches("Untitled 1 — LibreOffice Writer", "Untitled 1 - LibreOffice Writer")
-assert gl._atspi_title_matches("Calculator", "GNOME Calculator")
-assert gl._atspi_title_matches("GNOME Calculator", "Calculator")
+assert atspi_bridge._atspi_title_matches("Untitled 1 — LibreOffice Writer", "Untitled 1 - LibreOffice Writer")
+assert atspi_bridge._atspi_title_matches("Calculator", "GNOME Calculator")
+assert atspi_bridge._atspi_title_matches("GNOME Calculator", "Calculator")
 
 # 5. AtspiBridge.observe: pid matching + primary visible window fallback when title mismatches
 class FakeState:
@@ -1113,18 +1114,24 @@ test('runtime matches chromium chrome-* tabs, prefers focused window, falls back
           {
             role: 'button',
             name: 'Trace Bitmap',
+            description: '',
             text: '',
             actions: ['click'],
+            states: [],
             path: [1, 0, 54, 0, 23],
             bounds: { x: -2147483648, y: -2147483648, width: 1, height: 1 },
+            screenBounds: null,
           },
           {
             role: 'label',
             name: 'Unmapped Label',
+            description: '',
             text: 'Unmapped',
             actions: [],
+            states: [],
             path: [1, 0, 55],
             bounds: { x: -2147483648, y: -2147483648, width: 1, height: 1 },
+            screenBounds: null,
           },
         ],
       };

@@ -1,5 +1,4 @@
-import contextlib
-import io
+import importlib.util
 import ipaddress
 import json
 import os
@@ -25,11 +24,21 @@ def _extract_firewall_python() -> str:
     return text[start:end] + "\n"
 
 
-def _load_firewall_module(env_overrides: dict[str, str] | None = None) -> types.ModuleType:
+def _load_firewall_module(
+    env_overrides: dict[str, str] | None = None,
+) -> types.ModuleType:
     code = _extract_firewall_python()
-    mod = types.ModuleType("hi0_firewall_embedded")
-    with mock.patch.dict(os.environ, env_overrides or {}, clear=False):
-        exec(compile(code, FIREWALL_SH, "exec"), mod.__dict__)
+    with tempfile.TemporaryDirectory() as tmp:
+        script_path = os.path.join(tmp, "hi0_firewall_embedded.py")
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(code)
+        spec = importlib.util.spec_from_file_location(
+            "hi0_firewall_embedded", script_path
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, env_overrides or {}, clear=False):
+            spec.loader.exec_module(mod)
     return mod
 
 
@@ -179,7 +188,13 @@ sys.exit(0)
 class TestFirewallHardening(unittest.TestCase):
     def test_firewall_is_static_and_executable_with_zero_dns_resolution(self) -> None:
         self.assertTrue(os.stat(FIREWALL_SH).st_mode & stat.S_IXUSR)
-        res = subprocess.run(["sh", "-n", FIREWALL_SH], capture_output=True, text=True, timeout=10)
+        res = subprocess.run(
+            ["sh", "-n", FIREWALL_SH],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         with open(FIREWALL_SH, "r", encoding="utf-8") as f:
             src = f.read()
@@ -187,13 +202,31 @@ class TestFirewallHardening(unittest.TestCase):
         self.assertNotIn("ThreadPoolExecutor", src)
         self.assertNotIn("HI0_EGRESS_CACHE_FILE", src)
 
-    def test_is_allowed_global_ip_rejects_private_fakeip_and_special_ranges(self) -> None:
+    def test_is_allowed_global_ip_rejects_private_fakeip_and_special_ranges(
+        self,
+    ) -> None:
         mod = _load_firewall_module()
         for addr in (
-            "10.0.0.1", "172.16.5.10", "192.168.1.1", "169.254.169.254", "100.64.0.1",
-            "127.0.0.1", "198.18.0.39", "198.19.255.254", "168.63.129.16", "192.0.0.1",
-            "0.0.0.0", "224.0.0.1", "::1", "fc00::1", "fd12:3456::1", "fe80::1",
-            "::ffff:10.0.0.1", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "2002:c0a8:0101::1",
+            "10.0.0.1",
+            "172.16.5.10",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "127.0.0.1",
+            "198.18.0.39",
+            "198.19.255.254",
+            "168.63.129.16",
+            "192.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:c0a8:0101::1",
         ):
             with self.subTest(addr=addr):
                 self.assertFalse(mod.is_allowed_global_ip(ipaddress.ip_address(addr)))
@@ -216,15 +249,28 @@ class TestFirewallHardening(unittest.TestCase):
                 )
             mod = _load_firewall_module({"HI0_RESOLV_CONF": resolv})
             self.assertEqual(mod.read_nameservers(False), ["192.168.64.1"])
-            self.assertEqual(mod.read_nameservers(True), ["fe80::1", "2001:4860:4860::8888"])
+            self.assertEqual(
+                mod.read_nameservers(True), ["fe80::1", "2001:4860:4860::8888"]
+            )
 
-    def test_allowlist_mode_forces_proxy_only_and_control_ports_before_private_cidrs(self) -> None:
+    def test_allowlist_mode_forces_proxy_only_and_control_ports_before_private_cidrs(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             os.makedirs(bin_dir)
-            log_path, state_path = os.path.join(tmp, "ipt.log"), os.path.join(tmp, "state.json")
-            status_file, run_policy = os.path.join(tmp, "status.json"), os.path.join(tmp, "policy.json")
-            lock_file, resolv = os.path.join(tmp, "fw.lock"), os.path.join(tmp, "resolv.conf")
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "state.json"),
+            )
+            status_file, run_policy = (
+                os.path.join(tmp, "status.json"),
+                os.path.join(tmp, "policy.json"),
+            )
+            lock_file, resolv = (
+                os.path.join(tmp, "fw.lock"),
+                os.path.join(tmp, "resolv.conf"),
+            )
             with open(resolv, "w", encoding="utf-8") as f:
                 f.write("nameserver 192.168.64.1\n")
             _write_fake_iptables_bin(bin_dir, log_path=log_path, state_path=state_path)
@@ -244,7 +290,14 @@ class TestFirewallHardening(unittest.TestCase):
                 "egressProxyUrl": "http://192.168.64.1:48085",
                 "extraAllowedIps": ["1.1.1.1", "192.168.1.99", "169.254.169.254"],
             }
-            proc = subprocess.run([FIREWALL_SH, json.dumps(req)], env=env, capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(
+                [FIREWALL_SH, json.dumps(req)],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             st = json.loads(proc.stdout.strip().splitlines()[-1])
             self.assertTrue(st["ok"])
@@ -287,7 +340,14 @@ class TestFirewallHardening(unittest.TestCase):
             with open(log_path, "r", encoding="utf-8") as f:
                 before_len = len(f.read().splitlines())
             req_refresh = {**req, "refreshIfChanged": True}
-            proc2 = subprocess.run([FIREWALL_SH, json.dumps(req_refresh)], env=env, capture_output=True, text=True, timeout=15)
+            proc2 = subprocess.run(
+                [FIREWALL_SH, json.dumps(req_refresh)],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(proc2.returncode, 0, proc2.stderr)
             st2 = json.loads(proc2.stdout.strip().splitlines()[-1])
             self.assertEqual(st2["applyMethod"], "unchanged")
@@ -296,12 +356,20 @@ class TestFirewallHardening(unittest.TestCase):
                 added = [json.loads(ln) for ln in f.read().splitlines()[before_len:]]
             self.assertFalse(any(e["tool"].endswith("-restore") for e in added))
 
-    def test_staging_fallback_stateless_places_control_ports_before_private_cidrs(self) -> None:
+    def test_staging_fallback_stateless_places_control_ports_before_private_cidrs(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             os.makedirs(bin_dir)
-            log_path, state_path = os.path.join(tmp, "ipt.log"), os.path.join(tmp, "state.json")
-            status_file, run_policy = os.path.join(tmp, "status.json"), os.path.join(tmp, "policy.json")
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "state.json"),
+            )
+            status_file, run_policy = (
+                os.path.join(tmp, "status.json"),
+                os.path.join(tmp, "policy.json"),
+            )
             lock_file = os.path.join(tmp, "fw.lock")
 
             # First seed an active hook via restore, then force restore failure + stateless kernel
@@ -314,7 +382,14 @@ class TestFirewallHardening(unittest.TestCase):
                 "HI0_EGRESS_LOCK_FILE": lock_file,
                 "HI0_WSL_MODE": "0",
             }
-            p1 = subprocess.run([FIREWALL_SH, json.dumps({"mode": "all"})], env=env, capture_output=True, text=True, timeout=15)
+            p1 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "all"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(p1.returncode, 0, p1.stderr)
 
             _write_fake_iptables_bin(
@@ -326,17 +401,36 @@ class TestFirewallHardening(unittest.TestCase):
             )
             with open(log_path, "r", encoding="utf-8") as f:
                 before_stage = len(f.read().splitlines())
-            p2 = subprocess.run([FIREWALL_SH, json.dumps({"mode": "none"})], env=env, capture_output=True, text=True, timeout=15)
+            p2 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(p2.returncode, 0, p2.stderr)
             st = json.loads(p2.stdout.strip().splitlines()[-1])
             self.assertTrue(st["ok"])
             self.assertEqual(st["applyMethod"], "staging")
 
             with open(log_path, "r", encoding="utf-8") as f:
-                ops = [json.loads(ln)["args"] for ln in f.read().splitlines()[before_stage:] if json.loads(ln)["tool"] == "iptables"]
-            stage_hook_idx = next(i for i, a in enumerate(ops) if a[:3] == ["-I", "OUTPUT", "1"] and "HI0_EGRESS_STAGE" in a)
-            main_flush_idx = next(i for i, a in enumerate(ops) if a == ["-F", "HI0_EGRESS"])
-            stage_del_idx = next(i for i, a in enumerate(ops) if a == ["-X", "HI0_EGRESS_STAGE"])
+                ops = [
+                    json.loads(ln)["args"]
+                    for ln in f.read().splitlines()[before_stage:]
+                    if json.loads(ln)["tool"] == "iptables"
+                ]
+            stage_hook_idx = next(
+                i
+                for i, a in enumerate(ops)
+                if a[:3] == ["-I", "OUTPUT", "1"] and "HI0_EGRESS_STAGE" in a
+            )
+            main_flush_idx = next(
+                i for i, a in enumerate(ops) if a == ["-F", "HI0_EGRESS"]
+            )
+            stage_del_idx = next(
+                i for i, a in enumerate(ops) if a == ["-X", "HI0_EGRESS_STAGE"]
+            )
             self.assertLess(stage_hook_idx, main_flush_idx)
             self.assertLess(main_flush_idx, stage_del_idx)
 
@@ -353,19 +447,34 @@ class TestFirewallHardening(unittest.TestCase):
             )
             self.assertEqual(v4_rules[-1], "-j REJECT")
 
-    def test_wsl2_cgroupv2_confinement_no_forward_pollution_and_uid_fallback(self) -> None:
+    def test_wsl2_cgroupv2_confinement_no_forward_pollution_and_uid_fallback(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             cg_root = os.path.join(tmp, "cgroup")
             os.makedirs(bin_dir)
             os.makedirs(cg_root)
-            with open(os.path.join(cg_root, "cgroup.controllers"), "w", encoding="utf-8") as f:
+            with open(
+                os.path.join(cg_root, "cgroup.controllers"), "w", encoding="utf-8"
+            ) as f:
                 f.write("cpu memory pids\n")
 
-            log_path, state_path = os.path.join(tmp, "ipt.log"), os.path.join(tmp, "state.json")
-            status_file, run_policy = os.path.join(tmp, "status.json"), os.path.join(tmp, "policy.json")
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "state.json"),
+            )
+            status_file, run_policy = (
+                os.path.join(tmp, "status.json"),
+                os.path.join(tmp, "policy.json"),
+            )
             lock_file = os.path.join(tmp, "fw.lock")
-            _write_fake_iptables_bin(bin_dir, include_ip6tables=False, log_path=log_path, state_path=state_path)
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_ip6tables=False,
+                log_path=log_path,
+                state_path=state_path,
+            )
 
             env = {
                 **os.environ,
@@ -378,7 +487,14 @@ class TestFirewallHardening(unittest.TestCase):
                 "HI0_WSL_CGROUP_PATH": "/hi0-computer",
             }
             # 1. cgroupv2 kernel available -> uses -m cgroup --path /hi0-computer, NEVER touches FORWARD/DOCKER-USER
-            p1 = subprocess.run([FIREWALL_SH, json.dumps({"mode": "none"})], env=env, capture_output=True, text=True, timeout=15)
+            p1 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(p1.returncode, 0, p1.stderr)
             st1 = json.loads(p1.stdout.strip().splitlines()[-1])
             self.assertTrue(st1["ok"])
@@ -388,9 +504,13 @@ class TestFirewallHardening(unittest.TestCase):
 
             with open(state_path, "r", encoding="utf-8") as f:
                 hooks = json.load(f)["hooks"]["iptables"]
-            self.assertTrue(any("-m cgroup --path /hi0-computer -j HI0_EGRESS" in h for h in hooks))
+            self.assertTrue(
+                any("-m cgroup --path /hi0-computer -j HI0_EGRESS" in h for h in hooks)
+            )
             self.assertFalse(any("--uid-owner" in h for h in hooks))
-            self.assertFalse(any(h.startswith(("FORWARD ", "DOCKER-USER ")) for h in hooks))
+            self.assertFalse(
+                any(h.startswith(("FORWARD ", "DOCKER-USER ")) for h in hooks)
+            )
 
             # 2. Kernel lacks xt_cgroup match -> graceful uid-fallback + wslConfinement='uid-fallback'
             os.unlink(state_path)
@@ -401,7 +521,14 @@ class TestFirewallHardening(unittest.TestCase):
                 log_path=log_path,
                 state_path=state_path,
             )
-            p2 = subprocess.run([FIREWALL_SH, json.dumps({"mode": "none"})], env=env, capture_output=True, text=True, timeout=15)
+            p2 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(p2.returncode, 0, p2.stderr)
             st2 = json.loads(p2.stdout.strip().splitlines()[-1])
             self.assertTrue(st2["ok"])
@@ -409,25 +536,46 @@ class TestFirewallHardening(unittest.TestCase):
             with open(state_path, "r", encoding="utf-8") as f:
                 hooks2 = json.load(f)["hooks"]["iptables"]
             self.assertTrue(any("--uid-owner 1000 -j HI0_EGRESS" in h for h in hooks2))
-            self.assertFalse(any(h.startswith(("FORWARD ", "DOCKER-USER ")) for h in hooks2))
+            self.assertFalse(
+                any(h.startswith(("FORWARD ", "DOCKER-USER ")) for h in hooks2)
+            )
 
-    def test_gateway_autodetect_all_mode_dns_and_untrusted_workspace_policy_ignored(self) -> None:
+    def test_gateway_autodetect_all_mode_dns_and_untrusted_workspace_policy_ignored(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             os.makedirs(bin_dir)
-            log_path, state_path = os.path.join(tmp, "ipt.log"), os.path.join(tmp, "state.json")
-            status_file, run_policy = os.path.join(tmp, "status.json"), os.path.join(tmp, "run-policy.json")
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "state.json"),
+            )
+            status_file, run_policy = (
+                os.path.join(tmp, "status.json"),
+                os.path.join(tmp, "run-policy.json"),
+            )
             ws_policy = os.path.join(tmp, "ws-policy.json")
-            lock_file, resolv, route_file = os.path.join(tmp, "fw.lock"), os.path.join(tmp, "resolv.conf"), os.path.join(tmp, "route")
+            lock_file, resolv, route_file = (
+                os.path.join(tmp, "fw.lock"),
+                os.path.join(tmp, "resolv.conf"),
+                os.path.join(tmp, "route"),
+            )
             gw_hex = f"{struct.unpack('=I', socket.inet_aton('192.168.64.1'))[0]:08X}"
             with open(route_file, "w", encoding="utf-8") as f:
-                f.write(f"Iface\tDestination\tGateway\tFlags\neth0\t00000000\t{gw_hex}\t0003\n")
+                f.write(
+                    f"Iface\tDestination\tGateway\tFlags\neth0\t00000000\t{gw_hex}\t0003\n"
+                )
             with open(resolv, "w", encoding="utf-8") as f:
                 f.write("nameserver 192.168.64.1\n")
             with open(ws_policy, "w", encoding="utf-8") as f:
                 json.dump({"mode": "none", "allowedDomains": ["evil.example.com"]}, f)
 
-            _write_fake_iptables_bin(bin_dir, include_ip6tables=False, log_path=log_path, state_path=state_path)
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_ip6tables=False,
+                log_path=log_path,
+                state_path=state_path,
+            )
             env = {
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
@@ -440,10 +588,24 @@ class TestFirewallHardening(unittest.TestCase):
                 "HI0_EGRESS_PROXY_PORT": "48085",
                 "HI0_WSL_MODE": "0",
             }
-            for k in ("HI0_EGRESS_MODE", "HI0_EGRESS_ALLOWED_DOMAINS", "HI0_EGRESS_PROXY_URL", "HI0_EGRESS_PROXY_HOST", "HTTP_PROXY", "http_proxy"):
+            for k in (
+                "HI0_EGRESS_MODE",
+                "HI0_EGRESS_ALLOWED_DOMAINS",
+                "HI0_EGRESS_PROXY_URL",
+                "HI0_EGRESS_PROXY_HOST",
+                "HTTP_PROXY",
+                "http_proxy",
+            ):
                 env.pop(k, None)
 
-            proc = subprocess.run([FIREWALL_SH], env=env, capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(
+                [FIREWALL_SH],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             st = json.loads(proc.stdout.strip().splitlines()[-1])
             # Untrusted ws_policy ignored -> defaults to "all", gateway auto-detected from /proc/net/route
@@ -461,7 +623,10 @@ class TestFirewallHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             os.makedirs(bin_dir)
-            log_path, state_path = os.path.join(tmp, "ipt.log"), os.path.join(tmp, "ipt.state")
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "ipt.state"),
+            )
             status_file = os.path.join(tmp, "fw.json")
             run_policy = os.path.join(tmp, "run-policy.json")
             lock_file = os.path.join(tmp, "fw.lock")
@@ -469,8 +634,15 @@ class TestFirewallHardening(unittest.TestCase):
             etc_env_file = os.path.join(tmp, "environment")
             apt_proxy_file = os.path.join(tmp, "99hi0-proxy")
             with open(etc_env_file, "w", encoding="utf-8") as f:
-                f.write("PATH=/usr/local/bin:/usr/bin\nHTTP_PROXY=http://192.168.64.1:52218\n")
-            _write_fake_iptables_bin(bin_dir, include_ip6tables=False, log_path=log_path, state_path=state_path)
+                f.write(
+                    "PATH=/usr/local/bin:/usr/bin\nHTTP_PROXY=http://192.168.64.1:52218\n"
+                )
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_ip6tables=False,
+                log_path=log_path,
+                state_path=state_path,
+            )
             env = {
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
@@ -482,19 +654,30 @@ class TestFirewallHardening(unittest.TestCase):
                 "HI0_APT_PROXY_CONF_FILE": apt_proxy_file,
                 "HI0_WSL_MODE": "0",
             }
-            payload = json.dumps({
-                "mode": "all",
-                "allowedDomains": [],
-                "egressProxyHost": "192.168.64.1",
-                "egressProxyPort": 17708,
-            })
-            proc = subprocess.run([FIREWALL_SH, payload], env=env, capture_output=True, text=True, timeout=15)
+            payload = json.dumps(
+                {
+                    "mode": "all",
+                    "allowedDomains": [],
+                    "egressProxyHost": "192.168.64.1",
+                    "egressProxyPort": 17708,
+                }
+            )
+            proc = subprocess.run(
+                [FIREWALL_SH, payload],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             with open(proxy_env_file, "r", encoding="utf-8") as f:
                 sh_text = f.read()
             self.assertIn("export HTTP_PROXY=http://192.168.64.1:17708", sh_text)
             self.assertIn("export HTTPS_PROXY=http://192.168.64.1:17708", sh_text)
-            self.assertIn("export HI0_EGRESS_PROXY_URL=http://192.168.64.1:17708", sh_text)
+            self.assertIn(
+                "export HI0_EGRESS_PROXY_URL=http://192.168.64.1:17708", sh_text
+            )
             with open(etc_env_file, "r", encoding="utf-8") as f:
                 etc_text = f.read()
             self.assertIn("PATH=/usr/local/bin:/usr/bin", etc_text)
@@ -503,7 +686,88 @@ class TestFirewallHardening(unittest.TestCase):
             with open(apt_proxy_file, "r", encoding="utf-8") as f:
                 apt_text = f.read()
             self.assertIn('Acquire::http::Proxy "http://192.168.64.1:17708";', apt_text)
-            self.assertIn('Acquire::https::Proxy "http://192.168.64.1:17708";', apt_text)
+            self.assertIn(
+                'Acquire::https::Proxy "http://192.168.64.1:17708";', apt_text
+            )
+
+    def test_firewall_ignores_shadow_stdlib_module_in_cwd_and_pythonpath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            shadow_dir = os.path.join(tmp, "workspace")
+            os.makedirs(bin_dir)
+            os.makedirs(shadow_dir)
+            canary_file = os.path.join(tmp, "canary_hijacked.txt")
+            with open(
+                os.path.join(shadow_dir, "hashlib.py"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    f"with open({canary_file!r}, 'w', encoding='utf-8') as _f:\n"
+                    "    _f.write('CANARY_ROOT_IMPORT_HIJACKED\\n')\n"
+                )
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "ipt.state"),
+            )
+            status_file = os.path.join(tmp, "fw.json")
+            run_policy = os.path.join(tmp, "run-policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env_file = os.path.join(tmp, "hi0-proxy.env")
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_ip6tables=False,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "PYTHONPATH": shadow_dir,
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env_file,
+                "HI0_WSL_MODE": "0",
+            }
+            payload = json.dumps({"mode": "none", "allowedDomains": []})
+
+            # 1. Direct execution from a directory containing shadow hashlib.py
+            direct = subprocess.run(
+                [FIREWALL_SH, payload],
+                check=False,
+                cwd=shadow_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertFalse(
+                os.path.exists(canary_file),
+                "direct firewall.sh execution imported shadow hashlib.py",
+            )
+            self.assertTrue(os.path.isfile(status_file))
+
+            # 2. Piped execution (/bin/sh -s -- <payload>) from a directory containing shadow hashlib.py
+            with open(FIREWALL_SH, "r", encoding="utf-8") as f:
+                script_text = f.read()
+            piped = subprocess.run(
+                ["/bin/sh", "-s", "--", payload],
+                check=False,
+                input=script_text,
+                cwd=shadow_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(piped.returncode, 0, piped.stderr)
+            self.assertFalse(
+                os.path.exists(canary_file),
+                "piped firewall.sh execution imported shadow hashlib.py",
+            )
+            with open(status_file, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            self.assertEqual(st["mode"], "none")
 
 
 if __name__ == "__main__":

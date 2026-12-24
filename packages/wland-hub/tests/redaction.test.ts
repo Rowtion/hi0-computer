@@ -8,8 +8,11 @@ import {
   encodeRgbaToPng,
   isSensitiveFieldMeta,
   REDACTED_VALUE,
+  redactAndCropPngAsync,
   redactPngRegions,
+  redactPngRegionsAsync,
   redactSecretText,
+  shutdownPngWorker,
 } from '../src/redaction.js';
 
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -186,7 +189,7 @@ test('ui_observe redacts AT-SPI password text and CDP password values + secret t
           },
         ],
       }),
-      cdpCommand: async (method, params) => {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
         if (method === 'Runtime.evaluate') {
           const expr = String(params?.expression ?? '');
           if (expr.includes('sensitiveRects')) {
@@ -304,7 +307,7 @@ test('ui_screenshot with CDP viewport region crops locally without passing clip 
   const runtime = createMcpRuntime({
     arbiter,
     vm: {
-      cdpCommand: async (method, params) => {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
         if (method === 'Runtime.evaluate') {
           return {
             ok: true,
@@ -360,5 +363,163 @@ test('ui_screenshot with CDP viewport region crops locally without passing clip 
     );
   } finally {
     runtime.close();
+    shutdownPngWorker();
+  }
+});
+
+test('redactPngRegionsAsync produces byte-for-byte identical PNG output to redactPngRegions and handles edge cases', async () => {
+  try {
+    const whitePng = makeSolidRgbaPng(128, 96, 255, 255, 255, 255);
+    const regions = [
+      { x: 12, y: 14, width: 32, height: 18 },
+      { x: 70, y: 50, width: 40, height: 20 },
+    ];
+    const syncRes = redactPngRegions(whitePng, regions, { pad: 2 });
+    const asyncRes = await redactPngRegionsAsync(whitePng, regions, { pad: 2 });
+    assert.equal(asyncRes.redactedCount, syncRes.redactedCount);
+    assert.equal(Buffer.compare(asyncRes.png, syncRes.png), 0);
+
+    // Empty regions early return without modifying buffer
+    const emptyRes = await redactPngRegionsAsync(whitePng, []);
+    assert.equal(emptyRes.redactedCount, 0);
+    assert.equal(emptyRes.png, whitePng);
+
+    // Invalid PNG header early return without modifying buffer
+    const invalid = Buffer.from('not-a-png-header');
+    const invalidRes = await redactPngRegionsAsync(invalid, regions);
+    assert.equal(invalidRes.redactedCount, 0);
+    assert.equal(invalidRes.png, invalid);
+  } finally {
+    shutdownPngWorker();
+  }
+});
+
+test('redactAndCropPngAsync fuses redaction and cropping and preserves PNG when redactedCount > 0', async () => {
+  try {
+    const whitePng = makeSolidRgbaPng(100, 80, 255, 255, 255, 255);
+    // Request JPEG output, but a sensitive rect overlaps the image -> must preserve PNG
+    const redactedRes = await redactAndCropPngAsync(whitePng, {
+      regions: [{ x: 25, y: 20, width: 24, height: 14 }],
+      pad: 0,
+      cropRegion: { x: 20, y: 15, width: 40, height: 30 },
+      viewport: { width: 100, height: 80 },
+      outputFormat: 'jpeg',
+      quality: 82,
+    });
+    assert.equal(redactedRes.format, 'png');
+    assert.equal(redactedRes.redactedCount, 1);
+    assert.ok(redactedRes.data.subarray(0, 8).equals(PNG_SIG));
+    const decoded = decodePngToRgba(redactedRes.data);
+    assert.ok(decoded);
+    assert.equal(decoded.width, 40);
+    assert.equal(decoded.height, 30);
+    // Pixel (0, 0) in crop corresponds to (20, 15) in full image -> outside sensitive rect -> white
+    assert.deepEqual([decoded.data[0], decoded.data[1], decoded.data[2], decoded.data[3]], [255, 255, 255, 255]);
+    // Pixel (5, 5) in crop corresponds to (25, 20) in full image -> sensitive rect border (#334155)
+    const borderIdx = (5 * 40 + 5) * 4;
+    assert.deepEqual(
+      [decoded.data[borderIdx], decoded.data[borderIdx + 1], decoded.data[borderIdx + 2], decoded.data[borderIdx + 3]],
+      [51, 65, 85, 255],
+    );
+    // Pixel (7, 7) in crop corresponds to (27, 22) in full image -> shield fill (#111827)
+    const fillIdx = (7 * 40 + 7) * 4;
+    assert.deepEqual(
+      [decoded.data[fillIdx], decoded.data[fillIdx + 1], decoded.data[fillIdx + 2], decoded.data[fillIdx + 3]],
+      [17, 24, 39, 255],
+    );
+
+    // When no sensitive regions overlap and JPEG is requested -> returns valid JPEG
+    const jpegRes = await redactAndCropPngAsync(whitePng, {
+      regions: [],
+      cropRegion: { x: 20, y: 15, width: 40, height: 30 },
+      viewport: { width: 100, height: 80 },
+      outputFormat: 'jpeg',
+      quality: 80,
+    });
+    assert.equal(jpegRes.format, 'jpeg');
+    assert.equal(jpegRes.redactedCount, 0);
+    assert.equal(jpegRes.data[0], 0xff);
+    assert.equal(jpegRes.data[1], 0xd8);
+    assert.equal(jpegRes.data[jpegRes.data.length - 2], 0xff);
+    assert.equal(jpegRes.data[jpegRes.data.length - 1], 0xd9);
+  } finally {
+    shutdownPngWorker();
+  }
+});
+
+test('ui_screenshot with CDP sensitive fields and viewport region fuses redaction and crop without passing clip', async () => {
+  const whitePng = makeSolidRgbaPng(100, 80, 255, 255, 255, 255);
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 100,
+                  height: 80,
+                  dpr: 1,
+                  sensitiveRects: [{ x: 30, y: 25, width: 24, height: 14 }],
+                },
+              },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          captureCalls.push({ ...(params ?? {}) });
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: whitePng.toString('base64') },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'jpeg',
+      region: { x: 20, y: 15, width: 50, height: 40 },
+    });
+    assert.equal(shotRes.ok, true);
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]!.clip, undefined);
+    assert.equal(captureCalls[0]!.format, 'png');
+
+    const shotData = shotRes.data as {
+      dataBase64: string;
+      mimeType: string;
+      redactedRegions?: number;
+      croppedRegion?: { x: number; y: number; width: number; height: number };
+    };
+    // Sensitive regions present -> must preserve PNG even though caller requested jpeg
+    assert.equal(shotData.mimeType, 'image/png');
+    assert.equal(shotData.redactedRegions, 1);
+    assert.deepEqual(shotData.croppedRegion, { x: 20, y: 15, width: 50, height: 40 });
+
+    const cropped = decodePngToRgba(Buffer.from(shotData.dataBase64, 'base64'));
+    assert.ok(cropped);
+    assert.equal(cropped.width, 50);
+    assert.equal(cropped.height, 40);
+    // (20, 15) -> crop (0, 0) is outside sensitive rect (30..54, 25..39) with pad=2 -> white
+    assert.deepEqual([cropped.data[0], cropped.data[1], cropped.data[2], cropped.data[3]], [255, 255, 255, 255]);
+    // (32, 27) -> crop (12, 12) is inside sensitive rect -> shield fill (#111827)
+    const insideIdx = (12 * 50 + 12) * 4;
+    assert.deepEqual(
+      [cropped.data[insideIdx], cropped.data[insideIdx + 1], cropped.data[insideIdx + 2], cropped.data[insideIdx + 3]],
+      [17, 24, 39, 255],
+    );
+  } finally {
+    runtime.close();
+    shutdownPngWorker();
   }
 });

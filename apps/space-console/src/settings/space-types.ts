@@ -9,6 +9,7 @@ declare global {
     hi0Native?: {
       isDesktopShell?: boolean;
       platform?: 'macos' | 'windows' | 'linux';
+      secretStorageBackend?: string;
       startWindowDrag?: () => void;
       toggleWindowZoom?: () => void;
       minimizeWindow?: () => void;
@@ -18,6 +19,7 @@ declare global {
       setTheme?: (theme: 'light' | 'dark' | 'system') => void;
       quitForUpdate?: () => void;
       requestAttention?: () => void;
+      openLogsFolder?: () => void;
     };
   }
 }

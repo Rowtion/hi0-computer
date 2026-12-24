@@ -25,8 +25,6 @@ import {
   type StudioOutputAppSpec,
   type VisualTracePhase,
   type VisualTracePhaseKind,
-  type VisualTracePlan,
-  type VisualTracePlanStep,
   type WorkspaceOutputItem,
 } from '../src/index.ts';
 
@@ -350,8 +348,6 @@ test('consolidated activity wire types include windowKey and Studio output metad
     windowKey: 'win:1',
     kind: 'click',
   };
-  const step: VisualTracePlanStep = { index: 0, title: 'Inspect', status: 'done' };
-  const plan: VisualTracePlan = { steps: [step], currentStepIndex: 0, totalSteps: 1 };
   const phaseKind: VisualTracePhaseKind = 'inspect';
   const phase: VisualTracePhase = {
     id: 'ph_1',
@@ -380,7 +376,6 @@ test('consolidated activity wire types include windowKey and Studio output metad
     turnStartedAt: 1000,
     turnElapsedMs: 50,
     turnStatus: 'ok',
-    plan,
     phases: [phase],
     stepCount: 1,
   };
