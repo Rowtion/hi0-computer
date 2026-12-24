@@ -1,14 +1,14 @@
 "use client";
 
-import { forwardRef, useEffect, useRef, useState } from "react";
-import type { ComponentPropsWithoutRef, ElementRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { ComponentProps } from "react";
 import { Switch as SwitchPrimitive } from "radix-ui";
-import { animate, motion, useMotionValue, useReducedMotion } from "motion/react";
+import { animate, m, useMotionValue, useReducedMotion } from "motion/react";
 import type { Transition } from "motion/react";
 import { motionTokens } from "../motion-tokens";
 import styles from "./switch.module.css";
 
-export interface SwitchProps extends ComponentPropsWithoutRef<typeof SwitchPrimitive.Root> {
+export interface SwitchProps extends ComponentProps<typeof SwitchPrimitive.Root> {
   label?: string;
 }
 
@@ -20,10 +20,22 @@ const stretch = 4;
 /** Critically damped: the thumb lands on its end without overshooting the state it reports. */
 const glide: Transition = { type: "spring", visualDuration: 0.3, bounce: 0 };
 
-export const Switch = forwardRef<ElementRef<typeof SwitchPrimitive.Root>, SwitchProps>(function Switch(
-  { label, className, checked, defaultChecked, onCheckedChange, onPointerDown, onPointerUp, onPointerLeave, onPointerCancel, onKeyDown, onKeyUp, onBlur, ...props },
+export function Switch({
+  label,
+  className,
+  checked,
+  defaultChecked,
+  onCheckedChange,
+  onPointerDown,
+  onPointerUp,
+  onPointerLeave,
+  onPointerCancel,
+  onKeyDown,
+  onKeyUp,
+  onBlur,
   ref,
-) {
+  ...props
+}: SwitchProps) {
   const reduceMotion = useReducedMotion();
   const [internal, setInternal] = useState(defaultChecked ?? false);
   const [pressed, setPressed] = useState(false);
@@ -62,11 +74,9 @@ export const Switch = forwardRef<ElementRef<typeof SwitchPrimitive.Root>, Switch
     >
       <span className={styles.track}>
         {/* The thumb stretches like a held finger and keeps its far edge anchored, then travels on a spring. */}
-        <motion.span className={styles.thumb} style={{ scaleX }} initial={false} animate={{ x: on ? travel - extra : 0, width: size + extra }} transition={reduceMotion ? { duration: 0 } : { x: glide, width: motionTokens.spring.snappy }} />
+        <m.span className={styles.thumb} style={{ scaleX }} initial={false} animate={{ x: on ? travel - extra : 0, width: size + extra }} transition={reduceMotion ? { duration: 0 } : { x: glide, width: motionTokens.spring.snappy }} />
       </span>
       {label ? <span className={styles.label}>{label}</span> : null}
     </SwitchPrimitive.Root>
   );
-});
-
-Switch.displayName = "Switch";
+}

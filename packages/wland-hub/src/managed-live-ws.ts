@@ -34,6 +34,7 @@ import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
+import { attachServerErrorGuard, guardProxySocket } from './emitter-lifecycle.js';
 import type { ManagedAgentHost } from './managed-agent-host.js';
 import {
   createLiveReflexActuators,
@@ -325,6 +326,10 @@ export function createManagedLiveWebSocketController(
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
+  });
+  attachServerErrorGuard(wss, {
+    subsystem: 'managed-live-ws',
+    operation: 'wss',
   });
 
   const activeClientCleanups = new Set<() => Promise<void>>();
@@ -3234,6 +3239,10 @@ export function attachManagedLiveWebSocketUpgrade(
 ): ManagedLiveWebSocketController {
   const controller = createManagedLiveWebSocketController(deps);
   httpServer.on('upgrade', (req, socket, head) => {
+    guardProxySocket(socket, {
+      subsystem: 'managed-live-ws',
+      operation: 'upgrade-socket',
+    });
     let url: URL;
     try {
       url = new URL(req.url ?? '/', `http://127.0.0.1:${deps.getServerPort() || 80}`);

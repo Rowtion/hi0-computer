@@ -2132,6 +2132,319 @@ test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-h
   }
 });
 
+test('HostBrowserManager.cdpBatch pipelines single-session commands in FIFO order and preserves result order', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-cdp-batch-pipeline-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+
+  type InboundCdpMsg = {
+    id: number;
+    method: string;
+    sessionId?: string;
+    params?: Record<string, unknown>;
+  };
+
+  const heldBatchMsgs: Array<{ ws: import('ws').WebSocket; msg: InboundCdpMsg }> = [];
+  let holdRuntimeEvaluate = false;
+  let runtimeEvaluateCount = 0;
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as InboundCdpMsg;
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T_PIPE' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S_PIPE' } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T_PIPE', type: 'page', title: 'Test', url: 'https://example.com/' }],
+            },
+          }),
+        );
+        return;
+      }
+      if (holdRuntimeEvaluate && msg.method === 'Runtime.evaluate') {
+        runtimeEvaluateCount++;
+        heldBatchMsgs.push({ ws, msg });
+        // Only reply after all 3 pipelined commands arrive before any response is sent.
+        // A sequential implementation would deadlock/timeout here.
+        if (heldBatchMsgs.length === 3) {
+          // Reply out-of-order (3rd, 1st, 2nd) to verify Promise.all preserves input order.
+          const order = [2, 0, 1];
+          for (const idx of order) {
+            const entry = heldBatchMsgs[idx]!;
+            entry.ws.send(
+              JSON.stringify({
+                id: entry.msg.id,
+                result: { result: { value: `resp:${String(entry.msg.params?.expression)}` } },
+              }),
+            );
+          }
+        }
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    commandTimeoutMs: 2_000,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22348,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    await mgr.newTab('https://example.com/');
+
+    // 1. Pipelining + FIFO IDs + input result order
+    holdRuntimeEvaluate = true;
+    const batchRes = await mgr.cdpBatch(
+      [
+        { method: 'Runtime.evaluate', params: { expression: 'first' } },
+        { method: 'Runtime.evaluate', params: { expression: 'second' } },
+        { method: 'Runtime.evaluate', params: { expression: 'third' } },
+      ],
+      'T_PIPE',
+    );
+    holdRuntimeEvaluate = false;
+
+    assert.equal(batchRes.ok, true, `Expected pipelined batch to succeed: ${batchRes.error}`);
+    assert.equal(batchRes.targetId, 'T_PIPE');
+    assert.equal(batchRes.sessionId, 'S_PIPE');
+    assert.equal(heldBatchMsgs.length, 3, 'All 3 commands must arrive before first response');
+    assert.ok(
+      heldBatchMsgs[0]!.msg.id < heldBatchMsgs[1]!.msg.id &&
+        heldBatchMsgs[1]!.msg.id < heldBatchMsgs[2]!.msg.id,
+      'Pipelined commands must carry strictly increasing FIFO IDs',
+    );
+    assert.deepEqual(
+      heldBatchMsgs.map((e) => e.msg.sessionId),
+      ['S_PIPE', 'S_PIPE', 'S_PIPE'],
+    );
+    assert.deepEqual(
+      batchRes.results?.map((r) => (r as { result?: { value?: string } }).result?.value),
+      ['resp:first', 'resp:second', 'resp:third'],
+    );
+
+    // 2. Upfront validation rejects invalid batch before sending any frame
+    const countBeforeBlocked = runtimeEvaluateCount;
+    holdRuntimeEvaluate = true;
+    const blockedRes = await mgr.cdpBatch(
+      [
+        { method: 'Runtime.evaluate', params: { expression: 'should-not-send' } },
+        { method: 'Page.navigate', params: { url: 'chrome://version' } },
+      ],
+      'T_PIPE',
+    );
+    holdRuntimeEvaluate = false;
+    assert.equal(blockedRes.ok, false);
+    assert.ok(blockedRes.error, 'Expected error message for blocked batch');
+    assert.equal(
+      runtimeEvaluateCount,
+      countBeforeBlocked,
+      'No command from an invalid batch may be sent over the WebSocket',
+    );
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager.cdpBatch falls back to sequential for mixed browser/target sessions and handles mid-batch failures cleanly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-cdp-batch-edge-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+
+  type InboundCdpMsg = {
+    id: number;
+    method: string;
+    sessionId?: string;
+    params?: Record<string, unknown>;
+  };
+
+  let mode: 'normal' | 'mixed-check' | 'mid-batch-error' | 'disconnect-mid-batch' = 'normal';
+  const mixedTrace: string[] = [];
+  const errorBatchReceived: InboundCdpMsg[] = [];
+  const disconnectBatchReceived: InboundCdpMsg[] = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as InboundCdpMsg;
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T_EDGE' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S_EDGE' } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        if (mode === 'mixed-check') {
+          mixedTrace.push(`recv:${msg.method}:${msg.sessionId ?? 'browser'}`);
+          setTimeout(() => {
+            mixedTrace.push(`reply:${msg.method}`);
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  targetInfos: [{ targetId: 'T_EDGE', type: 'page', title: 'Edge', url: 'https://example.com/' }],
+                },
+              }),
+            );
+          }, 25);
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T_EDGE', type: 'page', title: 'Edge', url: 'https://example.com/' }],
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === 'mixed-check' && msg.method === 'Runtime.evaluate') {
+        mixedTrace.push(`recv:${msg.method}:${msg.sessionId ?? 'browser'}`);
+        ws.send(JSON.stringify({ id: msg.id, result: { result: { value: 'after-targets' } } }));
+        return;
+      }
+      if (mode === 'mid-batch-error' && msg.method === 'Runtime.evaluate') {
+        errorBatchReceived.push(msg);
+        if (errorBatchReceived.length === 3) {
+          ws.send(JSON.stringify({ id: errorBatchReceived[0]!.id, result: { result: { value: 'ok-1' } } }));
+          ws.send(JSON.stringify({ id: errorBatchReceived[1]!.id, error: { message: 'boom-cmd-2' } }));
+          ws.send(JSON.stringify({ id: errorBatchReceived[2]!.id, error: { message: 'boom-cmd-3' } }));
+        }
+        return;
+      }
+      if (mode === 'disconnect-mid-batch' && msg.method === 'Runtime.evaluate') {
+        disconnectBatchReceived.push(msg);
+        if (disconnectBatchReceived.length === 2) {
+          ws.close();
+        }
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    commandTimeoutMs: 2_000,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22349,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    await mgr.newTab('https://example.com/');
+
+    // 1. Mixed browser-scope + target-session batch (no explicit targetId) must execute sequentially
+    mode = 'mixed-check';
+    const mixedRes = await mgr.cdpBatch([
+      { method: 'Target.getTargets' },
+      { method: 'Runtime.evaluate', params: { expression: '1' } },
+    ]);
+    mode = 'normal';
+    assert.equal(mixedRes.ok, true, `Mixed batch failed: ${mixedRes.error}`);
+    assert.deepEqual(mixedTrace, [
+      'recv:Target.getTargets:browser',
+      'reply:Target.getTargets',
+      'recv:Runtime.evaluate:S_EDGE',
+    ]);
+    assert.equal(mixedRes.results?.length, 2);
+
+    // 2. Mid-batch CDP error returns { ok: false, targetId, error } with no unhandled rejection
+    mode = 'mid-batch-error';
+    const errRes = await mgr.cdpBatch(
+      [
+        { method: 'Runtime.evaluate', params: { expression: '1' } },
+        { method: 'Runtime.evaluate', params: { expression: '2' } },
+        { method: 'Runtime.evaluate', params: { expression: '3' } },
+      ],
+      'T_EDGE',
+    );
+    mode = 'normal';
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.targetId, 'T_EDGE');
+    assert.match(errRes.error ?? '', /boom-cmd-2/);
+
+    // 3. WebSocket disconnect mid-batch returns { ok: false, targetId, error } cleanly
+    mode = 'disconnect-mid-batch';
+    const discRes = await mgr.cdpBatch(
+      [
+        { method: 'Runtime.evaluate', params: { expression: 'a' } },
+        { method: 'Runtime.evaluate', params: { expression: 'b' } },
+      ],
+      'T_EDGE',
+    );
+    mode = 'normal';
+    assert.equal(discRes.ok, false);
+    assert.equal(discRes.targetId, 'T_EDGE');
+    assert.ok(discRes.error);
+
+    // Allow microtasks/timers to flush to catch any late unhandledRejection
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled.length, 0, `Unexpected unhandled rejections: ${String(unhandled)}`);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserManager.dispatchInput attaches commands on keyDown only', async () => {
   // Pure unit checks (CDP modifiers: Alt=1, Control=2, Meta=4, Shift=8)
   assert.deepEqual(resolveCdpEditCommands('v', 4), ['Paste']);
@@ -2215,6 +2528,235 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
     assert.equal(keyEvents.length, 2);
     assert.deepEqual(keyEvents[0]?.commands, ['Paste']);
     assert.equal(keyEvents[1]?.commands, undefined);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager.installTargetSecurityFence pipelines setup CDP commands before resuming', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-fence-pipeline-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+
+  let activeSocket: import('ws').WebSocket | null = null;
+  const heldSessions = new Set(['S_FENCE', 'S_WORKER']);
+  const heldBySession = new Map<
+    string,
+    Array<{ id: number; method: string; respond: (payload: Record<string, unknown>) => void }>
+  >();
+
+  const waitForCondition = async (predicate: () => boolean, label: string, timeoutMs = 2_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for: ${label}`);
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  wss.on('connection', (ws) => {
+    activeSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+
+      if (msg.sessionId && heldSessions.has(msg.sessionId)) {
+        const list = heldBySession.get(msg.sessionId) ?? [];
+        list.push({
+          id: msg.id,
+          method: msg.method,
+          respond: (payload) => ws.send(JSON.stringify({ id: msg.id, ...payload })),
+        });
+        heldBySession.set(msg.sessionId, list);
+        return;
+      }
+
+      if (msg.method === 'Browser.getVersion') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              product: 'HeadlessChrome/136.0.0.0',
+              userAgent:
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/136.0.0.0 Safari/537.36',
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T1', type: 'page', title: 'Initial', url: 'about:blank' }],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 800, height: 600, dpr: 2 },
+    initialColorScheme: 'dark',
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22348,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    await mgr.ensureStarted();
+    const cdpSocket = activeSocket as import('ws').WebSocket | null;
+    assert.ok(cdpSocket, 'Expected active mock CDP WebSocket');
+
+    // 1. Page target with UA override + color scheme: all 9 setup commands must dispatch concurrently
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: {
+          sessionId: 'S_FENCE',
+          targetInfo: { targetId: 'T_FENCE', type: 'page', title: 'Fence Test', url: 'https://example.com/' },
+          waitingForDebugger: true,
+        },
+      }),
+    );
+
+    const expectedPageSetupOrder = [
+      'Fetch.enable',
+      'Emulation.setUserAgentOverride',
+      'Target.setAutoAttach',
+      'Page.enable',
+      'Runtime.enable',
+      'Network.enable',
+      'Page.setInterceptFileChooserDialog',
+      'Emulation.setDeviceMetricsOverride',
+      'Emulation.setEmulatedMedia',
+    ];
+
+    await waitForCondition(
+      () => (heldBySession.get('S_FENCE')?.length ?? 0) === expectedPageSetupOrder.length,
+      'all 9 page setup commands dispatched concurrently without awaiting prior responses',
+    );
+
+    const pageCmds = heldBySession.get('S_FENCE')!;
+    assert.deepEqual(
+      pageCmds.map((c) => c.method),
+      expectedPageSetupOrder,
+      'Setup commands must be written in exact wire order',
+    );
+    assert.equal(
+      pageCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      false,
+      'Runtime.runIfWaitingForDebugger must not run while setup commands are still pending',
+    );
+
+    // Reject Network.enable and resolve everything except Fetch.enable; resume must still wait for Fetch.enable
+    for (const cmd of pageCmds) {
+      if (cmd.method === 'Fetch.enable') continue;
+      if (cmd.method === 'Network.enable') {
+        cmd.respond({ error: { code: -32000, message: 'simulated failure' } });
+      } else {
+        cmd.respond({ result: {} });
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      pageCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      false,
+      'A single setup command rejection must not resume target while Fetch.enable is still in flight',
+    );
+
+    // Resolve Fetch.enable; Runtime.runIfWaitingForDebugger must now fire
+    pageCmds.find((c) => c.method === 'Fetch.enable')!.respond({ result: {} });
+
+    await waitForCondition(
+      () => pageCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      'Runtime.runIfWaitingForDebugger after all page setup commands settle',
+    );
+    pageCmds.find((c) => c.method === 'Runtime.runIfWaitingForDebugger')!.respond({ result: {} });
+
+    const internals = mgr as unknown as {
+      sessionReady: Map<string, Promise<void>>;
+      tabViewportSig: Map<string, string>;
+    };
+    await internals.sessionReady.get('S_FENCE');
+    assert.equal(
+      internals.tabViewportSig.get('T_FENCE'),
+      '800x600@2',
+      'tabViewportSig must update when Emulation.setDeviceMetricsOverride succeeds',
+    );
+
+    // 2. Non-page target (worker): only Fetch.enable + Emulation.setUserAgentOverride dispatch concurrently
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: {
+          sessionId: 'S_WORKER',
+          targetInfo: { targetId: 'T_WORKER', type: 'worker', title: '', url: 'https://example.com/worker.js' },
+          waitingForDebugger: true,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => (heldBySession.get('S_WORKER')?.length ?? 0) === 2,
+      'worker setup commands dispatched concurrently',
+    );
+
+    const workerCmds = heldBySession.get('S_WORKER')!;
+    assert.deepEqual(
+      workerCmds.map((c) => c.method),
+      ['Fetch.enable', 'Emulation.setUserAgentOverride'],
+    );
+    assert.equal(
+      workerCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      false,
+    );
+
+    for (const cmd of workerCmds) {
+      cmd.respond({ result: {} });
+    }
+    await waitForCondition(
+      () => workerCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      'Runtime.runIfWaitingForDebugger for worker after setup settles',
+    );
+    workerCmds.find((c) => c.method === 'Runtime.runIfWaitingForDebugger')!.respond({ result: {} });
+    await internals.sessionReady.get('S_WORKER');
+    assert.equal(internals.tabViewportSig.has('T_WORKER'), false);
   } finally {
     await mgr.stop();
     await new Promise<void>((r) => wss.close(() => r()));

@@ -117,6 +117,7 @@ function sampleStrokeHighlightPoints(
 
 export interface McpVmController {
   status(): Promise<VmStatus>;
+  getCachedStatus?(maxAgeMs?: number): VmStatus | null;
   ensureRunning(): Promise<VmStatus>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult>;
   getLaunchIssues?(app?: string): Promise<LaunchCompatibilityIssue[]>;
@@ -687,6 +688,9 @@ export function createMcpRuntime(options: {
     if (!hostBrowser?.shouldRouteDefaultCdp()) return false;
     if (hostBrowser.isRunning()) {
       if (targetId && vm?.cdpTargets) {
+        if (hostBrowser.hasTrackedTarget?.(targetId)) {
+          return true;
+        }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
           const vmTargets = await vm.cdpTargets().catch(() => []);
@@ -4589,9 +4593,41 @@ export function createMcpRuntime(options: {
     }
   }
 
+  function getDesktopFrameSignature():
+    | { status: 'ok'; commitSeq: number; hash: string }
+    | { status: 'blocked' }
+    | { status: 'unavailable' } {
+    if (arbiter.guardMcpTool('ui_screenshot')) {
+      return { status: 'blocked' };
+    }
+    if (!shadow || !shadow.isConnected()) {
+      return { status: 'unavailable' };
+    }
+    if (hostBrowser?.isRunning()) {
+      const visibleWaylandWins = shadow
+        .windows()
+        .filter((w) => !w.minimized && w.width > 0 && w.height > 0);
+      if (hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandWins.length)) {
+        return { status: 'unavailable' };
+      }
+    }
+    if (typeof shadow.getDesktopFrameDigest !== 'function') {
+      return { status: 'unavailable' };
+    }
+    try {
+      const digest = shadow.getDesktopFrameDigest();
+      if (!digest) {
+        return { status: 'unavailable' };
+      }
+      return { status: 'ok', commitSeq: digest.commitSeq, hash: digest.hash };
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+
   function close(): void {
     shellJobManager.close();
   }
 
-  return { executeTool, evaluateBrowserJs, close };
+  return { executeTool, evaluateBrowserJs, getDesktopFrameSignature, close };
 }

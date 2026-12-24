@@ -203,7 +203,7 @@
   font-family: inherit;
   font-size: 12px;
   font-weight: 550;
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
   cursor: pointer;
 }
 
