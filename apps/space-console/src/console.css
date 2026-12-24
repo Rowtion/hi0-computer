@@ -6,6 +6,16 @@
   initial-value: #3888f0;
 }
 
+:root {
+  --hi0-win-caption-height: 0px;
+  --hi0-win-caption-width: 0px;
+}
+
+:root[data-hi0-shell='windows'] {
+  --hi0-win-caption-height: 36px;
+  --hi0-win-caption-width: 138px;
+}
+
 .hi0-desktop-root {
   --hi0-wallpaper-accent: var(--hi0-accent);
   --hi0-agent-accent: var(--hi0-wallpaper-accent);
@@ -629,6 +639,10 @@
   justify-content: center;
   align-items: flex-start;
   pointer-events: auto;
+}
+
+:root[data-hi0-shell='windows'] .hi0-fs-exit-zone {
+  top: var(--hi0-win-caption-height);
 }
 
 .hi0-fs-exit-zone[data-visible='true'] {
@@ -2143,14 +2157,16 @@
 }
 
 :root[data-hi0-shell='windows'] .hi0-shell-drag-strip {
-  right: 138px;
+  right: var(--hi0-win-caption-width);
+  height: var(--hi0-win-caption-height);
 }
 
 .hi0-shell-win-controls {
   position: fixed;
   top: 0;
   right: 0;
-  height: 36px;
+  height: var(--hi0-win-caption-height);
+  min-width: var(--hi0-win-caption-width);
   display: inline-flex;
   align-items: stretch;
   z-index: 6200;
@@ -2163,8 +2179,8 @@
 }
 
 .hi0-shell-win-controls__btn {
-  width: 46px;
-  height: 36px;
+  width: calc(var(--hi0-win-caption-width) / 3);
+  height: var(--hi0-win-caption-height);
   border: 0;
   background: transparent;
   color: var(--hi0-ink);
