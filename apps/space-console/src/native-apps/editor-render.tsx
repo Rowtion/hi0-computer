@@ -59,6 +59,27 @@ const KEYWORDS_BY_LANG: Partial<Record<EditorLanguage, Set<string>>> = {
   ]),
 };
 
+const JSON_TOKEN_RE =
+  /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+const YAML_COMMENT_RE = /(^|\s)#/;
+const YAML_KEY_RE = /^(\s*-\s+|\s*)([A-Za-z0-9_.-]+)(\s*:\s*)(.*)$/;
+const YAML_STR_RE = /^(['"]).*\1$/;
+const YAML_KW_RE = /^(true|false|null|yes|no)$/i;
+const YAML_NUM_RE = /^-?\d+(?:\.\d+)?$/;
+const HTML_TOKEN_RE =
+  /(<!--.*?-->)|(<\/?[A-Za-z0-9_-]+)|(\/?>)|(\s[A-Za-z0-9_:-]+)(?==)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g;
+const CSS_TOKEN_RE =
+  /(\/\*.*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|ms|s|deg)?\b)|(@[a-zA-Z-]+)|([a-zA-Z-]+)(?=\s*:)/g;
+
+const CODE_SHARED_TOKEN_TAIL =
+  '|("(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|`(?:\\\\.|[^`\\\\])*`)|(\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?)|\\b(0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b|\\b([A-Za-z_][A-Za-z0-9_]*)\\b';
+const HASH_COMMENT_CODE_RE = new RegExp(`(#.*$)${CODE_SHARED_TOKEN_TAIL}`, 'g');
+const SQL_COMMENT_CODE_RE = new RegExp(`(--.*$)${CODE_SHARED_TOKEN_TAIL}`, 'g');
+const SLASH_COMMENT_CODE_RE = new RegExp(
+  `(\\/\\/.*$|\\/\\*.*?\\*\\/)${CODE_SHARED_TOKEN_TAIL}`,
+  'g',
+);
+
 export function tokenizeCodeLine(line: string, lang: EditorLanguage): SyntaxToken[] {
   if (!line || lang === 'text' || lang === 'markdown') {
     return [{ kind: 'plain', text: line }];
@@ -66,7 +87,8 @@ export function tokenizeCodeLine(line: string, lang: EditorLanguage): SyntaxToke
 
   if (lang === 'json') {
     const tokens: SyntaxToken[] = [];
-    const re = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+    const re = JSON_TOKEN_RE;
+    re.lastIndex = 0;
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(line)) !== null) {
@@ -86,21 +108,21 @@ export function tokenizeCodeLine(line: string, lang: EditorLanguage): SyntaxToke
   }
 
   if (lang === 'yaml') {
-    const commentIdx = line.search(/(^|\s)#/);
+    const commentIdx = line.search(YAML_COMMENT_RE);
     const codePart = commentIdx >= 0 ? line.slice(0, commentIdx === 0 ? 0 : commentIdx + 1) : line;
     const commentPart = commentIdx >= 0 ? line.slice(commentIdx === 0 ? 0 : commentIdx + 1) : '';
     const tokens: SyntaxToken[] = [];
-    const keyMatch = /^(\s*-\s+|\s*)([A-Za-z0-9_.-]+)(\s*:\s*)(.*)$/.exec(codePart);
+    const keyMatch = YAML_KEY_RE.exec(codePart);
     if (keyMatch) {
       if (keyMatch[1]) tokens.push({ kind: 'plain', text: keyMatch[1] });
       tokens.push({ kind: 'key', text: keyMatch[2] });
       tokens.push({ kind: 'plain', text: keyMatch[3] });
       const val = keyMatch[4];
-      if (/^(['"]).*\1$/.test(val.trim())) {
+      if (YAML_STR_RE.test(val.trim())) {
         tokens.push({ kind: 'str', text: val });
-      } else if (/^(true|false|null|yes|no)$/i.test(val.trim())) {
+      } else if (YAML_KW_RE.test(val.trim())) {
         tokens.push({ kind: 'kw', text: val });
-      } else if (/^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+      } else if (YAML_NUM_RE.test(val.trim())) {
         tokens.push({ kind: 'num', text: val });
       } else if (val) {
         tokens.push({ kind: 'plain', text: val });
@@ -114,7 +136,8 @@ export function tokenizeCodeLine(line: string, lang: EditorLanguage): SyntaxToke
 
   if (lang === 'html') {
     const tokens: SyntaxToken[] = [];
-    const re = /(<!--.*?-->)|(<\/?[A-Za-z0-9_-]+)|(\/?>)|(\s[A-Za-z0-9_:-]+)(?==)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g;
+    const re = HTML_TOKEN_RE;
+    re.lastIndex = 0;
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(line)) !== null) {
@@ -131,7 +154,8 @@ export function tokenizeCodeLine(line: string, lang: EditorLanguage): SyntaxToke
 
   if (lang === 'css') {
     const tokens: SyntaxToken[] = [];
-    const re = /(\/\*.*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|ms|s|deg)?\b)|(@[a-zA-Z-]+)|([a-zA-Z-]+)(?=\s*:)/g;
+    const re = CSS_TOKEN_RE;
+    re.lastIndex = 0;
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(line)) !== null) {
@@ -148,18 +172,13 @@ export function tokenizeCodeLine(line: string, lang: EditorLanguage): SyntaxToke
   }
 
   const kwSet = KEYWORDS_BY_LANG[lang];
-  const isHashComment = lang === 'python' || lang === 'shell';
-  const isSqlComment = lang === 'sql';
-  const commentPattern = isHashComment
-    ? '(#.*$)'
-    : isSqlComment
-      ? '(--.*$)'
-      : '(\\/\\/.*$|\\/\\*.*?\\*\\/)';
-
-  const re = new RegExp(
-    `${commentPattern}|("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`)|(\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?)|\\b(0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b|\\b([A-Za-z_][A-Za-z0-9_]*)\\b`,
-    'g',
-  );
+  const re =
+    lang === 'python' || lang === 'shell'
+      ? HASH_COMMENT_CODE_RE
+      : lang === 'sql'
+        ? SQL_COMMENT_CODE_RE
+        : SLASH_COMMENT_CODE_RE;
+  re.lastIndex = 0;
 
   const tokens: SyntaxToken[] = [];
   let last = 0;

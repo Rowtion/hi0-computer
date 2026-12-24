@@ -2116,6 +2116,234 @@ test('useLiveDuplexVoice recovery helpers: mic disconnect/devicechange, AudioCon
   rtcClient.close();
 });
 
+test('LoopbackWebRtcPcmSink routes post-failure PCM to fallback BufferSource when audioWorklet.addModule rejects, and cleans up on flush/dispose/close', async () => {
+  const { LoopbackWebRtcPcmSink } = await import('../src/managed-agent/live-audio-output');
+
+  const createMockAudioCtx = (addModuleImpl: (url: string) => Promise<void>) => {
+    const startedSources: Array<{ startAt: number; firstSample: number; duration: number }> = [];
+    const stoppedSources: number[] = [];
+    let currentTime = 10.0;
+    const ctx = {
+      state: 'running' as AudioContextState,
+      get currentTime() {
+        return currentTime;
+      },
+      set currentTime(t: number) {
+        currentTime = t;
+      },
+      destination: {},
+      audioWorklet: {
+        addModule: addModuleImpl,
+      },
+      resume: async () => undefined,
+      createGain: () => ({
+        gain: {
+          value: 1.0,
+          setTargetAtTime: () => undefined,
+        },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        connect: () => undefined,
+        disconnect: () => undefined,
+        getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+      }),
+      createBuffer: (_ch: number, len: number, rate: number) => {
+        const data = new Float32Array(len);
+        return {
+          duration: len / rate,
+          getChannelData: () => data,
+        };
+      },
+      createBufferSource: () => {
+        const src = {
+          buffer: null as { duration: number; getChannelData: () => Float32Array } | null,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: (when = 0) => {
+            startedSources.push({
+              startAt: when,
+              firstSample: src.buffer?.getChannelData()[0] ?? 0,
+              duration: src.buffer?.duration ?? 0,
+            });
+          },
+          stop: (when = 0) => {
+            stoppedSources.push(when);
+          },
+        };
+        return src;
+      },
+    };
+    return { ctx: ctx as unknown as AudioContext, rawCtx: ctx, startedSources, stoppedSources };
+  };
+
+  const createDeferredAddModule = () => {
+    let resolveCalled!: () => void;
+    let rejectModule!: (err: Error) => void;
+    const called = new Promise<void>((resolve) => {
+      resolveCalled = resolve;
+    });
+    const addModule = () => {
+      resolveCalled();
+      return new Promise<void>((_resolve, reject) => {
+        rejectModule = reject;
+      });
+    };
+    return { addModule, called, reject: (err: Error) => rejectModule(err) };
+  };
+
+  const prevAudioWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+  (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = class MockAudioWorkletNode {};
+
+  try {
+    // 1. Pre-failure queued chunks AND all 10 post-failure chunks play in arrival order after addModule rejects
+    const mod1 = createDeferredAddModule();
+    const deferred = createMockAudioCtx(mod1.addModule);
+    const transitions: boolean[] = [];
+    const sink = new LoopbackWebRtcPcmSink({
+      audioCtx: deferred.ctx,
+      initialVolume: 0.85,
+      onPlaybackActiveChange: (active) => transitions.push(active),
+    });
+
+    const initPromise = sink.init();
+    await mod1.called;
+    // Queue 2 chunks while addModule is still pending
+    sink.enqueuePcm(new Float32Array(2_400).fill(0.11), 24_000);
+    sink.enqueuePcm(new Float32Array(2_400).fill(0.12), 24_000);
+    assert.equal(deferred.startedSources.length, 0, 'chunks wait in pendingBeforeWorklet while addModule is pending');
+
+    // Reject addModule -> pre-failure chunks drain immediately to fallback BufferSource
+    mod1.reject(new Error('AudioWorklet addModule blocked'));
+    await initPromise;
+    assert.equal(deferred.startedSources.length, 2);
+    assert.ok(Math.abs(deferred.startedSources[0]!.firstSample - 0.11) < 1e-6);
+    assert.ok(Math.abs(deferred.startedSources[1]!.firstSample - 0.12) < 1e-6);
+
+    // Enqueue 10 post-failure chunks -> none trap in pendingBeforeWorklet; all 10 start immediately
+    for (let i = 1; i <= 10; i += 1) {
+      sink.enqueuePcm(new Float32Array(2_400).fill(0.2 + i * 0.01), 24_000);
+    }
+    assert.equal(deferred.startedSources.length, 12);
+    assert.equal(sink.isOutputActive(), true);
+    assert.deepEqual(transitions, [true]);
+    for (let i = 1; i <= 10; i += 1) {
+      assert.ok(
+        Math.abs(deferred.startedSources[1 + i]!.firstSample - (0.2 + i * 0.01)) < 1e-5,
+        `post-failure chunk #${i} must play in strict arrival order`,
+      );
+    }
+
+    // flush() after worklet failure stops all 12 active fallbackSources and resets fallbackNextPlaySec
+    sink.flush();
+    assert.equal(deferred.stoppedSources.length, 12);
+    assert.equal(sink.isOutputActive(), false);
+    assert.deepEqual(transitions, [true, false]);
+
+    // Next chunk after flush schedules at currentTime + 0.02 (not after previously flushed 1.2s schedule)
+    deferred.rawCtx.currentTime = 10.05;
+    sink.enqueuePcm(new Float32Array(2_400).fill(0.55), 24_000);
+    assert.equal(deferred.startedSources.length, 13);
+    assert.ok(Math.abs(deferred.startedSources[12]!.startAt - 10.07) < 1e-6);
+    sink.dispose();
+
+    // 2. flush() while addModule is pending clears pendingBeforeWorklet so stale chunks never play on rejection
+    const mod2 = createDeferredAddModule();
+    const flushPending = createMockAudioCtx(mod2.addModule);
+    const flushSink = new LoopbackWebRtcPcmSink({
+      audioCtx: flushPending.ctx,
+      initialVolume: 0.8,
+    });
+    const flushInit = flushSink.init();
+    await mod2.called;
+    flushSink.enqueuePcm(new Float32Array(2_400).fill(0.31), 24_000);
+    flushSink.flush();
+    mod2.reject(new Error('addModule failed after flush'));
+    await flushInit;
+    assert.equal(flushPending.startedSources.length, 0, 'flushed pre-worklet chunks must not play when addModule rejects');
+    flushSink.enqueuePcm(new Float32Array(2_400).fill(0.41), 24_000);
+    assert.equal(flushPending.startedSources.length, 1, 'new post-failure chunks play immediately via fallback BufferSource');
+    flushSink.dispose();
+
+    // 3. dispose() while addModule is pending skips fallback buffer creation when addModule rejects
+    const mod3 = createDeferredAddModule();
+    const disposePending = createMockAudioCtx(mod3.addModule);
+    const disposedSink = new LoopbackWebRtcPcmSink({
+      audioCtx: disposePending.ctx,
+      initialVolume: 0.8,
+    });
+    const disposeInit = disposedSink.init();
+    await mod3.called;
+    disposedSink.enqueuePcm(new Float32Array(2_400).fill(0.51), 24_000);
+    disposedSink.dispose();
+    mod3.reject(new Error('addModule failed after dispose'));
+    await disposeInit;
+    assert.equal(disposePending.startedSources.length, 0, 'disposed sink must not create fallback buffers');
+
+    // 4. Context closure while addModule is pending skips fallback buffer creation when addModule rejects
+    const mod4 = createDeferredAddModule();
+    const closePending = createMockAudioCtx(mod4.addModule);
+    const closedSink = new LoopbackWebRtcPcmSink({
+      audioCtx: closePending.ctx,
+      initialVolume: 0.8,
+    });
+    const closeInit = closedSink.init();
+    await mod4.called;
+    closedSink.enqueuePcm(new Float32Array(2_400).fill(0.61), 24_000);
+    closePending.rawCtx.state = 'closed';
+    mod4.reject(new Error('addModule failed after context close'));
+    await closeInit;
+    assert.equal(closePending.startedSources.length, 0, 'closed AudioContext must not create fallback buffers');
+  } finally {
+    if (prevAudioWorkletNode === undefined) {
+      delete (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+    } else {
+      (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAudioWorkletNode;
+    }
+  }
+});
+
+test('useLiveDuplexVoice assigns fallbackSinkRef after sink.init() and clears preSinkOutputQueueRef on audio.barge_in', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const src = readFileSync(
+    resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+
+  // 1. activateWebSocketFallback awaits sink.init() and checks epoch before assigning fallbackSinkRef.current
+  //    and immediately drains preSinkOutputQueueRef.current afterward so chunks stay in arrival order.
+  const initMatch = src.match(
+    /const sink = new LoopbackWebRtcPcmSink\([\s\S]*?const route = await sink\.init\(\);[\s\S]*?if \(startEpochRef\.current !== myEpoch \|\| !mountedRef\.current\) \{[\s\S]*?sink\.dispose\(\);[\s\S]*?return;[\s\S]*?\}\s*fallbackSinkRef\.current = sink;\s*if \(preSinkOutputQueueRef\.current\.length > 0\)/,
+  );
+  assert.ok(
+    initMatch,
+    'fallbackSinkRef.current must be assigned after await sink.init() and epoch check, immediately before draining preSinkOutputQueueRef',
+  );
+  const beforeInitBlock = src.slice(
+    src.indexOf('const sink = new LoopbackWebRtcPcmSink('),
+    src.indexOf('const route = await sink.init();'),
+  );
+  assert.equal(
+    beforeInitBlock.includes('fallbackSinkRef.current = sink'),
+    false,
+    'fallbackSinkRef.current must not be assigned before await sink.init()',
+  );
+
+  // 2. audio.barge_in clears preSinkOutputQueueRef.current before flushing fallbackSinkRef.current
+  const bargeInMatch = src.match(
+    /case 'audio\.barge_in': \{\s*if \(transportModeRef\.current === 'websocket'\) \{\s*preSinkOutputQueueRef\.current\.length = 0;\s*fallbackSinkRef\.current\?\.flush\(\);/,
+  );
+  assert.ok(
+    bargeInMatch,
+    'audio.barge_in websocket handler must clear preSinkOutputQueueRef.current.length = 0 before flushing fallbackSinkRef.current',
+  );
+});
+
 test('useLiveDuplexVoice accumulates delta-only transcript.output frames in turnTranscript and assistantCaption and negotiates transcriptDelta=1', async () => {
   const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
   const {

@@ -11,7 +11,6 @@
 export const CODE_MODE_RPC_PREFIX = '__HI0_RPC_REQ__';
 export const CODE_MODE_STDOUT_PREFIX = '__HI0_STDOUT__';
 export const CODE_MODE_STDERR_PREFIX = '__HI0_STDERR__';
-export const CODE_MODE_RESULT_PREFIX = '__HI0_RESULT__';
 export const CODE_MODE_EXIT_PREFIX = '__HI0_EXIT__';
 export const CODE_MODE_READY_PREFIX = '__HI0_READY__';
 

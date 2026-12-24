@@ -1725,12 +1725,12 @@ export function useLiveDuplexVoice(
           initialVolume: readPersistedLiveVoiceVolume(),
           onPlaybackActiveChange: handlePlaybackActiveTransition,
         });
-        fallbackSinkRef.current = sink;
         const route = await sink.init();
         if (startEpochRef.current !== myEpoch || !mountedRef.current) {
           sink.dispose();
           return;
         }
+        fallbackSinkRef.current = sink;
 
         if (preSinkOutputQueueRef.current.length > 0) {
           const queuedOut = preSinkOutputQueueRef.current.splice(
@@ -1883,6 +1883,7 @@ export function useLiveDuplexVoice(
           }
           case 'audio.barge_in': {
             if (transportModeRef.current === 'websocket') {
+              preSinkOutputQueueRef.current.length = 0;
               fallbackSinkRef.current?.flush();
             } else {
               webrtcSinkRef.current?.suppressForBargeIn();
