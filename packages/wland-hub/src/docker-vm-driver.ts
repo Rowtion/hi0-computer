@@ -77,6 +77,8 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       `${this.workspaceDir}:/workspace`,
       '-v',
       `${this.appsDir}:/opt/hi0-apps`,
+      '-v',
+      `${this.userStateDir}:/var/lib/hi0-state`,
       ...this.buildSharedContainerEnvArgs({ defaultChromiumLodpi: 'auto' }),
     ];
     if (this.launcherToken) {

@@ -215,13 +215,18 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "shelluser",
             "hi0ws",
             "gsettings",
-            "/var/lib/hi0-browser-profile",
             "/run/hi0-docker",
             "py-tools",
             "xwayland-satellite",
             "pulseaudio",
         ):
             self.assertNotIn(dead, text, f"Dead reference still in entrypoint.sh: {dead}")
+
+        # Persistent host-backed user state bound via symlink-safe helpers
+        self.assertIn("/var/lib/hi0-state", text)
+        self.assertIn("seed_and_link_persist_dir /var/lib/hi0-state/browser-profile /var/lib/hi0-browser-profile", text)
+        self.assertIn("seed_and_link_persist_dir /var/lib/hi0-state/config/chromium /home/guiuser/.config/chromium", text)
+        self.assertIn("seed_and_link_persist_dir /var/lib/hi0-state/config/foot /home/guiuser/.config/foot", text)
 
         # Unified PYTHONUSERBASE=/opt/hi0-apps/user/python
         self.assertIn("export PYTHONUSERBASE=/opt/hi0-apps/user/python", text)

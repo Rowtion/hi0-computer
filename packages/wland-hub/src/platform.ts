@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
+import { realpath as realpathAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
@@ -379,6 +380,10 @@ export function realpathCanonical(targetPath: string): string {
   return typeof realpathSync.native === 'function'
     ? realpathSync.native(targetPath)
     : realpathSync(targetPath);
+}
+
+export function realpathCanonicalAsync(targetPath: string): Promise<string> {
+  return realpathAsync(targetPath);
 }
 
 export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {

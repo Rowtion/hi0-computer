@@ -120,6 +120,7 @@ export interface McpVmController {
   ensureRunning(): Promise<VmStatus>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult>;
   getLaunchIssues?(app?: string): Promise<LaunchCompatibilityIssue[]>;
+  restart?(): Promise<VmStatus>;
   reset(): Promise<VmStatus>;
   cdpTargets?(cdpPort?: number): Promise<CdpTarget[]>;
   cdpCommand?<T = unknown>(

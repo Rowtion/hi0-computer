@@ -121,7 +121,7 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
   );
 });
 
-test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
+test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
   const { selectOnboardingClients, computeDefaultSelectedClientIds } = await import(
     '../src/onboarding/Hi0Onboarding'
   );
@@ -134,8 +134,15 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
     'claude-desktop',
     'cursor',
     'claude-code',
+    'gemini-cli',
   ]);
   assert.equal(BUILTIN_AGENT_META.cursor.name, 'Grok Build');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].name, 'Gemini CLI');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].openTipKey, 'onboarding.agents.openTip.terminal');
+  assert.equal(
+    BUILTIN_AGENT_META['gemini-cli'].connectHintKey,
+    'onboarding.agents.connectHint.terminal',
+  );
 
   const makeClient = (id: string, detected: boolean, connected: boolean) => ({
     id,
@@ -153,6 +160,7 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   const rawSample = [
     makeClient('windsurf', true, false),
     makeClient('kiro', true, false),
+    makeClient('gemini-cli', true, false),
     makeClient('claude-code', true, false),
     makeClient('cursor', false, false),
     makeClient('codex', true, false),
@@ -164,7 +172,16 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   const ordered = selectOnboardingClients(sample);
   assert.deepEqual(
     ordered.map((c) => c.id),
-    ['antigravity', 'codex', 'claude-desktop', 'claude-code'],
+    ['antigravity', 'codex', 'claude-desktop', 'claude-code', 'gemini-cli'],
+  );
+
+  // When only Gemini CLI is detected, onboarding exposes it in the connection checklist
+  const geminiOnly = selectOnboardingClients(
+    filterTier1Clients([makeClient('gemini-cli', true, false)]),
+  );
+  assert.deepEqual(
+    geminiOnly.map((c) => ({ id: c.id, name: c.name })),
+    [{ id: 'gemini-cli', name: 'Gemini CLI' }],
   );
 
   // Non-Tier-1 clients are filtered out cleanly

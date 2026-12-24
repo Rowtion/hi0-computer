@@ -639,8 +639,11 @@ export abstract class BaseHttpGuestVmDriver {
   egressProxyEndpoint: ContainerEgressProxyEndpoint | null;
   private resolveEgressProxyEndpointFn: (() => Promise<ContainerEgressProxyEndpoint | null>) | null;
   readonly appsDir: string;
+  readonly userStateDir: string;
   readonly localMode: boolean;
 
+  protected appliedCpus: number;
+  protected appliedMemory: string;
   protected launcherToken: string;
   protected hasPersistedLauncherToken = false;
   private pendingStatus: Promise<VmStatus> | null = null;
@@ -670,7 +673,10 @@ export abstract class BaseHttpGuestVmDriver {
     this.egressProxyEndpoint = options.egressProxyEndpoint ?? null;
     this.resolveEgressProxyEndpointFn = options.resolveEgressProxyEndpoint ?? null;
     this.appsDir = join(this.baseDataDir, 'apps');
+    this.userStateDir = join(this.baseDataDir, 'user-state');
     this.localMode = Boolean(options.localMode);
+    this.appliedCpus = this.cpus;
+    this.appliedMemory = this.memory;
     if (options.launcherToken !== undefined) {
       this.launcherToken = options.launcherToken.trim();
       this.hasPersistedLauncherToken = Boolean(this.launcherToken);
@@ -801,9 +807,17 @@ export abstract class BaseHttpGuestVmDriver {
     if (!existsSync(this.appsDir)) {
       mkdirSync(this.appsDir, { recursive: true });
     }
+    if (!existsSync(this.userStateDir)) {
+      mkdirSync(this.userStateDir, { recursive: true });
+    }
     if (process.platform !== 'win32') {
       try {
         chmodSync(this.appsDir, 0o755);
+      } catch {
+        // Non-fatal
+      }
+      try {
+        chmodSync(this.userStateDir, 0o755);
       } catch {
         // Non-fatal
       }
@@ -828,6 +842,7 @@ export abstract class BaseHttpGuestVmDriver {
     launcherPort: number;
   } | null>;
   protected abstract ensureGuestStartedUnlocked(): Promise<void>;
+  protected abstract restartGuestUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
   protected abstract removeStoppedGuestUnlocked(): Promise<void>;
   protected abstract buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec;
@@ -1033,7 +1048,7 @@ export abstract class BaseHttpGuestVmDriver {
       }
       const running = await this.isVmRunning();
       if (running) {
-        await this.resetUnlocked();
+        await this.recreateGuestUnlocked();
         return { changed: true, recreated: true };
       }
       await this.removeStoppedGuestUnlocked();
@@ -1052,7 +1067,7 @@ export abstract class BaseHttpGuestVmDriver {
       }
       const running = await this.isVmRunning();
       if (running) {
-        await this.resetUnlocked();
+        await this.recreateGuestUnlocked();
         return { changed: true, recreated: true };
       }
       await this.removeStoppedGuestUnlocked();
@@ -1125,8 +1140,14 @@ export abstract class BaseHttpGuestVmDriver {
       this.ensureHostDirs();
       await this.ensureSystemStarted();
       await this.ensureGuestStartedUnlocked();
+      this.appliedCpus = this.cpus;
+      this.appliedMemory = this.memory;
     }
 
+    return this.waitForGuestReadyUnlocked();
+  }
+
+  protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       const health = await this.fetchGuestHealth();
@@ -1174,6 +1195,18 @@ export abstract class BaseHttpGuestVmDriver {
     }
 
     return this.status();
+  }
+
+  protected hasPendingQuotaChange(): boolean {
+    return this.appliedCpus !== this.cpus || this.appliedMemory !== this.memory;
+  }
+
+  protected async recreateGuestUnlocked(): Promise<VmStatus> {
+    if (this.localMode) {
+      throw new Error('Container restart is disabled in cloud local mode');
+    }
+    await this.stopAndRemoveGuestUnlocked();
+    return this.ensureRunningUnlocked();
   }
 
   async status(): Promise<VmStatus> {
@@ -1943,6 +1976,23 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
+  async restart(): Promise<VmStatus> {
+    return this.runSerializedLifecycle(() => this.restartUnlocked());
+  }
+
+  protected async restartUnlocked(): Promise<VmStatus> {
+    if (this.localMode) {
+      throw new Error('Container restart is disabled in cloud local mode');
+    }
+    this.shellPromptApplied = false;
+    this.ensureHostDirs();
+    await this.ensureSystemStarted();
+    await this.restartGuestUnlocked();
+    this.appliedCpus = this.cpus;
+    this.appliedMemory = this.memory;
+    return this.waitForGuestReadyUnlocked();
+  }
+
   async reset(): Promise<VmStatus> {
     return this.runSerializedLifecycle(() => this.resetUnlocked());
   }
@@ -2084,6 +2134,27 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
+  protected async restartGuestUnlocked(): Promise<void> {
+    if (this.hasPendingQuotaChange()) {
+      await this.stopAndRemoveGuestUnlocked();
+      await this.ensureGuestStartedUnlocked();
+      return;
+    }
+    try {
+      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+    } catch {
+      // Ignore if already stopped
+    }
+    this.writeLauncherSecretFile();
+    try {
+      await this.execContainerCli(['start', this.vmName], 60_000);
+    } catch {
+      this.cleanupLauncherSecretFile();
+      // Existing container missing or cannot be started in-place; recreate cleanly while preserving mounts
+      await this.ensureGuestStartedUnlocked();
+    }
+  }
+
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
     this.cleanupLauncherSecretFile();
     try {
@@ -2160,29 +2231,42 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 }
 
+export type AppleContainerExecFn = (args: string[], timeoutMs?: number) => Promise<string>;
+
+export interface AppleContainerVmDriverOptions extends VmDriverOptions {
+  /** Optional runner override for unit testing. */
+  execContainer?: AppleContainerExecFn;
+}
+
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
   protected readonly stopCommandArgs = ['stop'] as const;
   protected readonly removeCommandArgs = ['delete'] as const;
+  private readonly execContainerFn: AppleContainerExecFn;
 
-  constructor(options: VmDriverOptions = {}) {
+  constructor(options: AppleContainerVmDriverOptions = {}) {
     super({
       ...options,
       guestArch: options.guestArch ?? 'arm64',
     });
+    this.execContainerFn =
+      options.execContainer ??
+      (async (args, timeoutMs = 60_000) => {
+        const { stdout } = await execFileAsync('container', args, {
+          env: this.env(),
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        return stdout;
+      });
   }
 
   protected getContainerCliBin(): string {
     return 'container';
   }
 
-  protected async execContainerCli(args: string[], timeoutMs = 60_000): Promise<string> {
-    const { stdout } = await execFileAsync('container', args, {
-      env: this.env(),
-      timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    return stdout;
+  protected execContainerCli(args: string[], timeoutMs = 60_000): Promise<string> {
+    return this.execContainerFn(args, timeoutMs);
   }
 
   buildContainerRunArgs(): string[] {
@@ -2212,6 +2296,8 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       `type=virtiofs,source=${this.workspaceDir},target=/workspace`,
       '--mount',
       `type=virtiofs,source=${this.appsDir},target=/opt/hi0-apps`,
+      '--mount',
+      `type=virtiofs,source=${this.userStateDir},target=/var/lib/hi0-state`,
       ...(this.launcherToken
         ? [
             '--mount',

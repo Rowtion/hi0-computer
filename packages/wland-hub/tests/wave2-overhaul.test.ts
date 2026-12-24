@@ -108,6 +108,7 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
     ['POST', '/api/wallpaper'],
     ['DELETE', '/api/wallpaper'],
     ['POST', '/api/session/reset'],
+    ['POST', '/api/session/restart'],
   ] as const) {
     assert.equal(
       isAllowedViewerApiRoute(method, path, true),

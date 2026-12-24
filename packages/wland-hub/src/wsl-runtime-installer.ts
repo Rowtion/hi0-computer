@@ -1,10 +1,6 @@
-import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  computeFileSha256,
-  downloadParallelRanges,
-  downloadSingleStream,
-} from './download-manager.js';
+import { downloadVerifiedFile } from './download-manager.js';
 import {
   WSL2_MODERN_MSI_GITHUB_URL,
   WSL2_MODERN_MSI_MIRROR_URL,
@@ -138,122 +134,44 @@ export class WslRuntimeInstaller {
   }
 
   private async runInstall(): Promise<WslInstallSnapshot> {
-    mkdirSync(this.cacheDir, { recursive: true });
     const msiPath = join(this.cacheDir, this.msiFilename);
-    const partPath = `${msiPath}.part`;
 
     try {
-      if (existsSync(msiPath)) {
-        const size = statSync(msiPath).size;
-        this.update({
-          phase: 'verifying',
-          downloadedBytes: size,
-          totalBytes: size || this.expectedSizeBytes,
-          percent: 100,
-          speedBps: 0,
-          msiPath,
-        });
-        const actual = await computeFileSha256(msiPath);
-        if (actual === this.expectedSha256) {
-          return await this.runLocalMsiInstall(msiPath);
-        }
-        rmSync(msiPath, { force: true });
-      }
-
-      const candidates = Array.from(new Set([this.mirrorUrl, this.upstreamUrl].filter(Boolean)));
-      let lastError: Error | null = null;
-      let verifiedReady = false;
-
-      for (const url of candidates) {
-        this.update({
-          phase: 'downloading',
-          sourceUrl: url,
-          downloadedBytes: 0,
-          totalBytes: this.expectedSizeBytes,
-          percent: 0,
-          speedBps: 0,
-          error: null,
-        });
-
-        try {
-          const usedParallel = await downloadParallelRanges({
-            url,
-            destPath: partPath,
-            fetchFn: this.fetchFn,
-            stallTimeoutMs: this.stallTimeoutMs,
-            expectedSizeBytes: this.expectedSizeBytes,
-            minParallelBytes: this.minParallelBytes,
-            chunkSizeBytes: this.chunkSizeBytes,
-            concurrency: this.parallelConcurrency,
-            onProgress: ({ downloadedBytes, totalBytes, speedBps }) => {
-              const effectiveTotal = totalBytes > 0 ? totalBytes : this.expectedSizeBytes;
-              const percent =
-                effectiveTotal > 0
-                  ? Math.min(99, Math.floor((downloadedBytes / effectiveTotal) * 100))
-                  : 0;
-              this.update({
-                phase: 'downloading',
-                downloadedBytes,
-                totalBytes: effectiveTotal,
-                percent,
-                speedBps,
-              });
-            },
-          });
-          if (!usedParallel) {
-            rmSync(partPath, { force: true });
-            rmSync(`${partPath}.chunks.json`, { force: true });
-            await downloadSingleStream({
-              url,
-              destPath: partPath,
-              fetchFn: this.fetchFn,
-              stallTimeoutMs: this.stallTimeoutMs,
-              expectedSizeBytes: this.expectedSizeBytes,
-              onProgress: ({ downloadedBytes: dl, totalBytes: total, speedBps }) => {
-                const effectiveTotal = total > 0 ? total : this.expectedSizeBytes;
-                const percent =
-                  effectiveTotal > 0 ? Math.min(99, Math.floor((dl / effectiveTotal) * 100)) : 0;
-                this.update({
-                  phase: 'downloading',
-                  downloadedBytes: dl,
-                  totalBytes: effectiveTotal,
-                  percent,
-                  speedBps,
-                });
-              },
-            });
-          }
-
-          const finalSize = statSync(partPath).size;
+      await downloadVerifiedFile({
+        urls: [this.mirrorUrl, this.upstreamUrl],
+        destPath: msiPath,
+        expectedSha256: this.expectedSha256,
+        expectedSizeBytes: this.expectedSizeBytes,
+        fetchFn: this.fetchFn,
+        stallTimeoutMs: this.stallTimeoutMs,
+        parallel: {
+          minParallelBytes: this.minParallelBytes,
+          chunkSizeBytes: this.chunkSizeBytes,
+          concurrency: this.parallelConcurrency,
+        },
+        label: 'WSL 2 installer',
+        onSourceSelected: ({ url, totalBytes }) =>
+          this.update({
+            phase: 'downloading',
+            sourceUrl: url,
+            downloadedBytes: 0,
+            totalBytes,
+            percent: 0,
+            speedBps: 0,
+            error: null,
+          }),
+        onProgress: ({ downloadedBytes, totalBytes, percent, speedBps }) =>
+          this.update({ phase: 'downloading', downloadedBytes, totalBytes, percent, speedBps }),
+        onVerifying: ({ source, downloadedBytes, totalBytes }) =>
           this.update({
             phase: 'verifying',
-            downloadedBytes: finalSize,
-            totalBytes: finalSize,
+            downloadedBytes,
+            totalBytes,
             percent: 100,
             speedBps: 0,
-          });
-          const actual = await computeFileSha256(partPath);
-          if (actual !== this.expectedSha256) {
-            throw new Error(
-              `SHA-256 mismatch (${actual.slice(0, 12)} != ${this.expectedSha256.slice(0, 12)})`,
-            );
-          }
-
-          rmSync(msiPath, { force: true });
-          renameSync(partPath, msiPath);
-          rmSync(`${partPath}.chunks.json`, { force: true });
-          verifiedReady = true;
-          break;
-        } catch (err) {
-          lastError = err as Error;
-          rmSync(partPath, { force: true });
-          rmSync(`${partPath}.chunks.json`, { force: true });
-        }
-      }
-
-      if (!verifiedReady) {
-        throw lastError ?? new Error('Failed to download WSL 2 installer');
-      }
+            ...(source === 'cache' ? { msiPath } : {}),
+          }),
+      });
 
       return await this.runLocalMsiInstall(msiPath);
     } catch (err) {

@@ -129,12 +129,12 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
   }
 });
 
-test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.bak files, and injects Bearer tokens in manualCommand', () => {
+test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.bak files, and injects Bearer tokens in manualCommand', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-host-mcp-'));
   try {
     assert.deepEqual(
       [...HOST_MCP_CLIENT_IDS],
-      ['antigravity', 'codex', 'claude-desktop', 'cursor', 'claude-code'],
+      ['antigravity', 'codex', 'claude-desktop', 'cursor', 'claude-code', 'gemini-cli'],
     );
 
     writeFileSync(
@@ -160,6 +160,10 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
       join(tmp, '.gemini', 'antigravity', 'mcp_config.json'),
       JSON.stringify({ mcpServers: { colab: { command: 'colab' } } }),
     );
+    writeFileSync(
+      join(tmp, '.gemini', 'settings.json'),
+      JSON.stringify({ theme: 'Default', mcpServers: { context7: { command: 'npx' } } }),
+    );
     const claudeDesktopDir = join(getAppSupportDir(tmp), 'Claude');
     mkdirSync(claudeDesktopDir, { recursive: true });
     writeFileSync(
@@ -170,6 +174,7 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
     const tokenByClient: Record<string, string> = {
       'claude-code': 'hi0_u_secret_cc',
       cursor: 'hi0_u_secret_gb',
+      'gemini-cli': 'hi0_u_secret_gc',
     };
     const reg = new HostMcpRegistry({
       homeDir: tmp,
@@ -181,10 +186,11 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
     });
 
     const initial = reg.listClients();
-    assert.equal(initial.length, 5);
+    assert.equal(initial.length, 6);
     const byId = new Map(initial.map((c) => [c.id, c]));
     assert.equal(byId.get('codex')?.name, 'ChatGPT · Codex');
     assert.equal(byId.get('cursor')?.name, 'Grok Build');
+    assert.equal(byId.get('gemini-cli')?.name, 'Gemini CLI');
     for (const id of HOST_MCP_CLIENT_IDS) {
       assert.equal(byId.get(id)?.detected, true, `${id} should be detected`);
       assert.equal(byId.get(id)?.connected, false, `${id} should not be connected yet`);
@@ -199,11 +205,14 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
       assert.equal(existsSync(`${res.client.configPath}.hi0.bak`), false);
     }
 
-    // Verify HTTP clients include Bearer token in manualCommand & config
+    // Verify CLI & HTTP clients include Bearer token in manualCommand & config
     const claudeClient = reg.getClient('claude-code')!;
     assert.match(claudeClient.manualCommand, /Authorization: Bearer hi0_u_secret_cc/);
     const cursorClient = reg.getClient('cursor')!;
     assert.match(cursorClient.manualCommand, /Authorization.*Bearer hi0_u_secret_gb/);
+    const geminiClient = reg.getClient('gemini-cli')!;
+    assert.match(geminiClient.manualCommand, /gemini mcp add --scope user/);
+    assert.match(geminiClient.manualCommand, /HI0_TOKEN="hi0_u_secret_gc"/);
 
     const claudeJson = JSON.parse(readFileSync(join(tmp, '.claude.json'), 'utf8'));
     assert.equal(claudeJson.theme, 'dark');
@@ -906,5 +915,121 @@ test('HostMcpRegistry writes 0600 host MCP config files and 0700 parent director
   } finally {
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Gemini CLI detection is disjoint from Antigravity and preserves ~/.gemini/settings.json on install/upgrade/uninstall', () => {
+  const tmpAgyOnly = mkdtempSync(join(tmpdir(), 'hi0-agy-only-'));
+  const tmpGeminiSettings = mkdtempSync(join(tmpdir(), 'hi0-gemini-settings-'));
+  const tmpGeminiBin = mkdtempSync(join(tmpdir(), 'hi0-gemini-bin-'));
+  try {
+    // 1) Host with only ~/.gemini/antigravity detects antigravity and NOT gemini-cli
+    mkdirSync(join(tmpAgyOnly, '.gemini', 'antigravity'), { recursive: true });
+    const agyReg = new HostMcpRegistry({
+      homeDir: tmpAgyOnly,
+      hubUrl: 'http://127.0.0.1:1108',
+      stdioCommand: '/usr/local/bin/node',
+      stdioScriptPath: '/opt/hi0/stdio.js',
+      pathExists: (p) => p.startsWith(tmpAgyOnly) && existsSync(p),
+    });
+    assert.equal(agyReg.getClient('antigravity')?.detected, true);
+    assert.equal(agyReg.getClient('gemini-cli')?.detected, false);
+
+    // 2) Host with only ~/.gemini/settings.json detects gemini-cli and NOT antigravity
+    mkdirSync(join(tmpGeminiSettings, '.gemini'), { recursive: true });
+    const settingsPath = join(tmpGeminiSettings, '.gemini', 'settings.json');
+    writeFileSync(
+      settingsPath,
+      JSON.stringify(
+        {
+          selectedAuthType: 'oauth-personal',
+          theme: 'GitHub',
+          mcpServers: {
+            other: { command: 'npx', args: ['-y', 'other-mcp'] },
+            'hi0-runtime': { command: '/old/node', args: ['/old/stdio.js'] },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    let activeToken = 'hi0_u_gemini_v1';
+    const gemReg = new HostMcpRegistry({
+      homeDir: tmpGeminiSettings,
+      hubUrl: 'http://127.0.0.1:1108',
+      stdioCommand: '/usr/local/bin/node',
+      stdioScriptPath: '/opt/hi0/stdio.js',
+      pathExists: (p) => p.startsWith(tmpGeminiSettings) && existsSync(p),
+      getClientToken: (id) => (id === 'gemini-cli' ? activeToken : undefined),
+    });
+    assert.equal(gemReg.getClient('gemini-cli')?.detected, true);
+    assert.equal(gemReg.getClient('antigravity')?.detected, false);
+    assert.equal(gemReg.getClient('gemini-cli')?.needsUpgrade, true);
+
+    // Install writes stdio mcpServers.hi0, removes legacy hi0-runtime, preserves unrelated keys
+    const installed = gemReg.install('gemini-cli', { token: activeToken });
+    assert.equal(installed.ok, true);
+    assert.equal(installed.client.connected, true);
+    assert.equal(installed.client.configPath, settingsPath);
+
+    const afterInstall = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    assert.equal(afterInstall.selectedAuthType, 'oauth-personal');
+    assert.equal(afterInstall.theme, 'GitHub');
+    assert.deepEqual(afterInstall.mcpServers.other, { command: 'npx', args: ['-y', 'other-mcp'] });
+    assert.equal('hi0-runtime' in afterInstall.mcpServers, false);
+    assert.deepEqual(afterInstall.mcpServers.hi0, {
+      command: '/usr/local/bin/node',
+      args: ['/opt/hi0/stdio.js'],
+      env: {
+        HI0_HUB_URL: 'http://127.0.0.1:1108',
+        HI0_USER: 'gemini-cli',
+        HI0_TOKEN: 'hi0_u_gemini_v1',
+      },
+    });
+
+    // Token rotation marks needsUpgrade and heals via syncStaleClientConfigs
+    activeToken = 'hi0_u_gemini_v2';
+    assert.equal(gemReg.getClient('gemini-cli')?.connected, false);
+    assert.equal(gemReg.getClient('gemini-cli')?.needsUpgrade, true);
+    const healed = gemReg.syncStaleClientConfigs();
+    assert.deepEqual(healed.migrated, ['gemini-cli']);
+    assert.equal(gemReg.getClient('gemini-cli')?.connected, true);
+    const afterHeal = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    assert.equal(afterHeal.mcpServers.hi0.env.HI0_TOKEN, 'hi0_u_gemini_v2');
+
+    // Uninstall removes hi0 and legacy hi0-runtime while preserving all unrelated keys & servers
+    afterHeal.mcpServers['hi0-runtime'] = { command: 'legacy' };
+    writeFileSync(settingsPath, JSON.stringify(afterHeal, null, 2), 'utf8');
+    const uninstalled = gemReg.uninstall('gemini-cli');
+    assert.equal(uninstalled.ok, true);
+    assert.equal(uninstalled.client.connected, false);
+    const afterUninstall = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    assert.equal(afterUninstall.selectedAuthType, 'oauth-personal');
+    assert.equal(afterUninstall.theme, 'GitHub');
+    assert.deepEqual(afterUninstall.mcpServers.other, {
+      command: 'npx',
+      args: ['-y', 'other-mcp'],
+    });
+    assert.equal('hi0' in afterUninstall.mcpServers, false);
+    assert.equal('hi0-runtime' in afterUninstall.mcpServers, false);
+
+    // 3) Host with a gemini binary (no ~/.gemini/settings.json yet) detects gemini-cli
+    const fakeBin = join(tmpGeminiBin, '.local', 'bin', 'gemini');
+    mkdirSync(join(tmpGeminiBin, '.local', 'bin'), { recursive: true });
+    writeFileSync(fakeBin, '#!/bin/sh\n', 'utf8');
+    const binReg = new HostMcpRegistry({
+      homeDir: tmpGeminiBin,
+      hubUrl: 'http://127.0.0.1:1108',
+      stdioCommand: '/usr/local/bin/node',
+      stdioScriptPath: '/opt/hi0/stdio.js',
+      pathExists: (p) => p === fakeBin,
+    });
+    assert.equal(binReg.getClient('gemini-cli')?.detected, true);
+    assert.equal(binReg.getClient('antigravity')?.detected, false);
+  } finally {
+    rmSync(tmpAgyOnly, { recursive: true, force: true });
+    rmSync(tmpGeminiSettings, { recursive: true, force: true });
+    rmSync(tmpGeminiBin, { recursive: true, force: true });
   }
 });

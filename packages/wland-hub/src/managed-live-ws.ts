@@ -132,7 +132,9 @@ export interface ManagedLiveWebSocketDeps {
     guardMcpTool?: (tool: McpToolName) => unknown;
   };
   getVmStatus?: () => Promise<VmStatus | null>;
-  listRecentOutputs?: () => readonly WorkspaceOutputItem[];
+  listRecentOutputs?: () =>
+    | Promise<readonly WorkspaceOutputItem[]>
+    | readonly WorkspaceOutputItem[];
   saveLiveOutput?: (input: {
     title?: string;
     content: string;
@@ -511,7 +513,7 @@ export function createManagedLiveWebSocketController(
       });
     }
 
-    const rawOutputs = deps.listRecentOutputs?.() ?? [];
+    const rawOutputs = (await deps.listRecentOutputs?.()) ?? [];
     const recentOutputs = rawOutputs.slice(0, 8).map((item) => ({
       path: item.path,
       name: item.name,

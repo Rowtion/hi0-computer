@@ -1,18 +1,23 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   type BigIntStats,
-  closeSync,
   constants as fsConstants,
-  fstatSync,
+  createReadStream,
   lstatSync,
-  openSync,
-  readSync,
   type Stats,
   statSync,
 } from 'node:fs';
+import {
+  lstat as lstatAsync,
+  open as openAsync,
+  realpath as realpathAsync,
+  stat as statAsync,
+  type FileHandle,
+} from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
+import { pipeline, Transform } from 'node:stream';
 import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
 
 export const SPACE_PREVIEW_ROUTE_PREFIX = '/preview/';
@@ -24,6 +29,10 @@ const SPACE_PREVIEW_TOKEN_RE = /^[a-f0-9]{48}$/;
 const MAX_SCOPED_PREVIEW_GRANTS = 256;
 
 const SPACE_PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm', '.xhtml']);
+const QUICKLOOK_ESCAPE_BRIDGE_BUF = Buffer.from(
+  '\n<script>(function(){window.addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&window.parent&&window.parent!==window){try{window.parent.postMessage({type:"hi0-quicklook-escape"},"*")}catch(_){}}},false);})();</script>',
+  'utf8',
+);
 
 /**
  * Strict extension -> safe MIME type allowlist for controlled read-only Space previews
@@ -363,15 +372,120 @@ export function resolveSafeWorkspacePreviewFile(
   };
 }
 
-function readVerifiedPreviewFile(
+async function resolveSafeWorkspacePreviewFileAsync(
+  workspaceDir: string,
+  segments: readonly string[],
+  options?: { requireHtml?: boolean; maxBytes?: number },
+): Promise<ResolvedWorkspacePreviewFile> {
+  const maxBytes = options?.maxBytes ?? MAX_SPACE_PREVIEW_FILE_BYTES;
+  const trimmedRoot = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
+  if (!trimmedRoot) {
+    return { ok: false, status: 404, error: 'Workspace unavailable' };
+  }
+
+  const encodedForValidation = segments.map((s) => encodeURIComponent(s));
+  const segCheck = validatePreviewRelSegments(encodedForValidation, {
+    requireHtml: options?.requireHtml,
+  });
+  if (!segCheck.ok) {
+    return segCheck;
+  }
+
+  let rootReal: string;
+  try {
+    rootReal = await realpathAsync(resolve(trimmedRoot));
+    if (!(await statAsync(rootReal)).isDirectory()) {
+      return { ok: false, status: 404, error: 'Workspace directory unavailable' };
+    }
+  } catch {
+    return { ok: false, status: 404, error: 'Workspace directory unavailable' };
+  }
+
+  let cur = rootReal;
+  for (let i = 0; i < segCheck.segments.length - 1; i += 1) {
+    cur = join(cur, segCheck.segments[i]!);
+    let st: Stats;
+    try {
+      st = await lstatAsync(cur);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      return {
+        ok: false,
+        status: code === 'ENOENT' || code === 'ENOTDIR' ? 404 : 403,
+        error: code === 'ENOENT' ? 'Not found' : 'Forbidden path component',
+      };
+    }
+    if (st.isSymbolicLink()) {
+      return { ok: false, status: 403, error: 'Symbolic link rejected in Space preview' };
+    }
+    if (!st.isDirectory()) {
+      return { ok: false, status: 404, error: 'Not found' };
+    }
+  }
+
+  cur = join(cur, segCheck.segments[segCheck.segments.length - 1]!);
+  let lst: BigIntStats;
+  try {
+    lst = await lstatAsync(cur, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      status: code === 'ENOENT' || code === 'ENOTDIR' ? 404 : 403,
+      error: code === 'ENOENT' ? 'Not found' : 'Forbidden target',
+    };
+  }
+  if (lst.isSymbolicLink()) {
+    return { ok: false, status: 403, error: 'Symbolic link rejected in Space preview' };
+  }
+  if (lst.isDirectory()) {
+    return { ok: false, status: 403, error: 'Directory access is forbidden in Space preview' };
+  }
+  if (!lst.isFile()) {
+    return { ok: false, status: 403, error: 'Target is not a regular file' };
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = await realpathAsync(cur);
+  } catch {
+    return { ok: false, status: 403, error: 'Failed to resolve target path' };
+  }
+  if (
+    !isPathEqualOrInside(realTarget, rootReal) ||
+    normalizeComparablePath(realTarget) === normalizeComparablePath(rootReal)
+  ) {
+    return { ok: false, status: 403, error: 'Target escapes Space workspace root' };
+  }
+
+  const size = Number(lst.size);
+  if (!Number.isFinite(size) || size < 0 || size > maxBytes) {
+    return { ok: false, status: 413, error: 'File exceeds Space preview size limit' };
+  }
+
+  return {
+    ok: true,
+    absPath: realTarget,
+    mimeType: segCheck.mimeType,
+    size,
+    ino: lst.ino,
+    dev: lst.dev,
+  };
+}
+
+export type OpenedVerifiedPreviewFile =
+  | { ok: true; size: number; handle: FileHandle | null }
+  | { ok: false; status: number; error: string };
+
+export async function openVerifiedPreviewFile(
   resolved: Extract<ResolvedWorkspacePreviewFile, { ok: true }>,
   method: 'GET' | 'HEAD',
   maxBytes: number,
-): { ok: true; size: number; body: Buffer | null } | { ok: false; status: number; error: string } {
+): Promise<OpenedVerifiedPreviewFile> {
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
-  let fd: number;
+  let handle: FileHandle;
   try {
-    fd = openSync(resolved.absPath, openFlags);
+    handle = await openAsync(resolved.absPath, openFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ELOOP') {
@@ -383,12 +497,13 @@ function readVerifiedPreviewFile(
     return { ok: false, status: 403, error: 'Unable to open preview file' };
   }
 
+  let transferOwnership = false;
   try {
-    const fst = fstatSync(fd, { bigint: true });
+    const fst = await handle.stat({ bigint: true });
     const sameIdentity =
       process.platform === 'win32'
         ? (resolved.ino === 0n || fst.ino === 0n || fst.ino === resolved.ino) &&
-          !lstatSync(resolved.absPath).isSymbolicLink()
+          !(await lstatAsync(resolved.absPath)).isSymbolicLink()
         : fst.ino === resolved.ino && fst.dev === resolved.dev;
     if (!fst.isFile() || !sameIdentity) {
       return { ok: false, status: 403, error: 'File changed identity during open' };
@@ -397,25 +512,16 @@ function readVerifiedPreviewFile(
     if (!Number.isFinite(fileSize) || fileSize < 0 || fileSize > maxBytes) {
       return { ok: false, status: 413, error: 'File exceeds Space preview size limit' };
     }
-    if (method === 'HEAD') {
-      return { ok: true, size: fileSize, body: null };
+    if (method === 'HEAD' || fileSize === 0) {
+      return { ok: true, size: fileSize, handle: null };
     }
-    const buf = Buffer.allocUnsafe(fileSize);
-    let offset = 0;
-    while (offset < fileSize) {
-      const n = readSync(fd, buf, offset, fileSize - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    const body = offset === fileSize ? buf : buf.subarray(0, offset);
-    return { ok: true, size: body.byteLength, body };
+    transferOwnership = true;
+    return { ok: true, size: fileSize, handle };
   } catch {
     return { ok: false, status: 403, error: 'Failed to read preview file' };
   } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      // Ignore close error
+    if (!transferOwnership) {
+      await handle.close().catch(() => undefined);
     }
   }
 }
@@ -861,6 +967,122 @@ export function createWorkspacePreviewController(
     return `http://127.0.0.1:${previewPort}${SPACE_PREVIEW_ROUTE_PREFIX}${scopedToken}/${encodedRel}`;
   };
 
+  const servePreviewFileAsync = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    workspaceDir: string,
+    segments: readonly string[],
+    method: 'GET' | 'HEAD',
+  ): Promise<void> => {
+    const resolved = await resolveSafeWorkspacePreviewFileAsync(workspaceDir, segments, {
+      maxBytes: maxFileBytes,
+    });
+    if (res.destroyed || res.writableEnded) {
+      return;
+    }
+    if (!resolved.ok) {
+      if (!res.headersSent) {
+        sendPreviewError(req, res, resolved.status, resolved.error);
+      }
+      return;
+    }
+
+    const file = await openVerifiedPreviewFile(resolved, method, maxFileBytes);
+    if (!file.ok) {
+      if (!res.destroyed && !res.writableEnded && !res.headersSent) {
+        sendPreviewError(req, res, file.status, file.error);
+      }
+      return;
+    }
+
+    let handleToClose: FileHandle | null = file.handle;
+    try {
+      if (res.destroyed || res.writableEnded) {
+        return;
+      }
+
+      const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
+      const frameAncestorsList = [
+        "'self'",
+        'http://127.0.0.1:*',
+        'http://localhost:*',
+        ...extraAncestors,
+      ].join(' ');
+      const isHtmlResponse = resolved.mimeType.startsWith('text/html');
+      const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
+      // Security Gate (P1-S5): Confine HTML previews strictly to the isolated preview origin
+      // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes).
+      const cspHeader = isHtmlResponse
+        ? `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`
+        : extraAncestors.length > 0
+          ? `frame-ancestors ${frameAncestorsList}`
+          : null;
+
+      const injectQuickLookEscapeBridge =
+        method === 'GET' && url.searchParams.get('hi0_ql') === '1' && isHtmlResponse;
+      const responseLength =
+        file.size + (injectQuickLookEscapeBridge ? QUICKLOOK_ESCAPE_BRIDGE_BUF.byteLength : 0);
+
+      res.writeHead(200, {
+        'Content-Type': resolved.mimeType,
+        'Content-Length': String(responseLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        // Sandboxed Quick Look iframes omit `allow-same-origin` (opaque `null` origin),
+        // so sibling assets (images/CSS/JS) require `cross-origin` CORP on this isolated preview port.
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
+        'X-Robots-Tag': 'noindex',
+      });
+      if (method === 'HEAD' || !handleToClose) {
+        if (injectQuickLookEscapeBridge) {
+          res.end(QUICKLOOK_ESCAPE_BRIDGE_BUF);
+        } else {
+          res.end();
+        }
+        return;
+      }
+
+      const readStream = createReadStream('', {
+        fd: handleToClose,
+        autoClose: true,
+        start: 0,
+        end: file.size - 1,
+      });
+      handleToClose = null;
+      if (injectQuickLookEscapeBridge) {
+        const appendBridge = new Transform({
+          transform(chunk, _encoding, callback) {
+            callback(null, chunk);
+          },
+          flush(callback) {
+            this.push(QUICKLOOK_ESCAPE_BRIDGE_BUF);
+            callback();
+          },
+        });
+        pipeline(readStream, appendBridge, res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy();
+          }
+        });
+      } else {
+        pipeline(readStream, res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy();
+          }
+        });
+      }
+    } finally {
+      if (handleToClose) {
+        await handleToClose.close().catch(() => undefined);
+      }
+    }
+  };
+
   const handleHttp = (req: IncomingMessage, res: ServerResponse, url: URL): boolean => {
     const rawPathname = extractRawUrlPathname(req.url ?? url.pathname);
     const method = (req.method ?? '').toUpperCase();
@@ -954,72 +1176,21 @@ export function createWorkspacePreviewController(
       return true;
     }
 
-    const resolved = resolveSafeWorkspacePreviewFile(workspaceDir, parsedPath.segments, {
-      maxBytes: maxFileBytes,
+    void servePreviewFileAsync(
+      req,
+      res,
+      url,
+      workspaceDir,
+      parsedPath.segments,
+      method as 'GET' | 'HEAD',
+    ).catch(() => {
+      if (res.destroyed || res.writableEnded) return;
+      if (!res.headersSent) {
+        sendPreviewError(req, res, 500, 'Failed to serve preview file');
+      } else {
+        res.destroy();
+      }
     });
-    if (!resolved.ok) {
-      sendPreviewError(req, res, resolved.status, resolved.error);
-      return true;
-    }
-
-    const file = readVerifiedPreviewFile(resolved, method as 'GET' | 'HEAD', maxFileBytes);
-    if (!file.ok) {
-      sendPreviewError(req, res, file.status, file.error);
-      return true;
-    }
-
-    const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-    const frameAncestorsList = [
-      "'self'",
-      'http://127.0.0.1:*',
-      'http://localhost:*',
-      ...extraAncestors,
-    ].join(' ');
-    const isHtmlResponse = resolved.mimeType.startsWith('text/html');
-    const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
-    // Security Gate (P1-S5): Confine HTML previews strictly to the isolated preview origin
-    // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes).
-    const cspHeader = isHtmlResponse
-      ? `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`
-      : extraAncestors.length > 0
-        ? `frame-ancestors ${frameAncestorsList}`
-        : null;
-
-    const injectQuickLookEscapeBridge =
-      method === 'GET' &&
-      url.searchParams.get('hi0_ql') === '1' &&
-      resolved.mimeType.startsWith('text/html') &&
-      file.body !== undefined;
-    const responseBody = injectQuickLookEscapeBridge
-      ? Buffer.concat([
-          file.body!,
-          Buffer.from(
-            '\n<script>(function(){window.addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&window.parent&&window.parent!==window){try{window.parent.postMessage({type:"hi0-quicklook-escape"},"*")}catch(_){}}},false);})();</script>',
-            'utf8',
-          ),
-        ])
-      : file.body;
-    const responseLength = responseBody ? responseBody.byteLength : file.size;
-
-    res.writeHead(200, {
-      'Content-Type': resolved.mimeType,
-      'Content-Length': String(responseLength),
-      'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'no-store',
-      'Referrer-Policy': 'no-referrer',
-      // Sandboxed Quick Look iframes omit `allow-same-origin` (opaque `null` origin),
-      // so sibling assets (images/CSS/JS) require `cross-origin` CORP on this isolated preview port.
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
-      'X-Robots-Tag': 'noindex',
-    });
-    if (method === 'HEAD') {
-      res.end();
-    } else {
-      res.end(responseBody);
-    }
     return true;
   };
 

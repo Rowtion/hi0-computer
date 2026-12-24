@@ -114,7 +114,10 @@ export function createMcpActionRunner(deps: {
   getNetworkEgressPolicy: () => NetworkEgressPolicy;
   getOrCreateCodeModeDispatcher: () => CodeModeDispatcher | null;
   recordMcpClient: (clientName: string | undefined) => string;
-  listOutputsWithOwners: (wsRoot: string | undefined) => ReturnType<DeclaredOutputsStore['list']>;
+  listOutputsWithOwners: (
+    wsRoot: string | undefined,
+    limit?: number,
+  ) => ReturnType<DeclaredOutputsStore['listAsync']>;
   findLinkedFolderForHostPath: (rawInput: string) =>
     | {
         approved: true;
@@ -781,8 +784,9 @@ export function createMcpActionRunner(deps: {
               return { id, ...(title ? { title } : {}), ...(running ? { running } : {}) };
             })
             .filter(Boolean);
-          const recentDeliverables = deps
-            .listOutputsWithOwners(currentSpaceState.spaceDir || deps.workspaceDir)
+          const recentDeliverables = (
+            await deps.listOutputsWithOwners(currentSpaceState.spaceDir || deps.workspaceDir, 6)
+          )
             .slice(0, 6)
             .map((o) => ({ path: o.path, title: o.title || o.name }));
           const rawWindows = Array.isArray(appListData.windows)
@@ -2660,13 +2664,17 @@ export function createMcpActionRunner(deps: {
       }
     }
 
+    const shouldBroadcastOutputs =
+      declaredDeliverables.length > 0 || codeModeDeliveredCount > 0 || workspaceDiff.length > 0;
+    const recentOutputs = shouldBroadcastOutputs
+      ? await deps.listOutputsWithOwners(wsRoot)
+      : undefined;
+
     deps.broadcastActivityEvent({
       type: 'activity.done',
       entry: { ...entry },
       ...(recordedMeta?.liveHierarchy ? { liveHierarchy: recordedMeta.liveHierarchy } : {}),
-      ...(declaredDeliverables.length > 0 || codeModeDeliveredCount > 0 || workspaceDiff.length > 0
-        ? { recentOutputs: deps.listOutputsWithOwners(wsRoot) }
-        : {}),
+      ...(recentOutputs ? { recentOutputs } : {}),
     });
 
     return result!;

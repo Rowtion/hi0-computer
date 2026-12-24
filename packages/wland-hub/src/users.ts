@@ -59,7 +59,7 @@ interface PersistedUsersFile {
   users: OsUser[];
 }
 
-/** Only the 5 Tier-1 verified external AI clients carry branded identity defaults. */
+/** Only the 6 Tier-1 verified external AI clients carry branded identity defaults. */
 const TIER1_AGENT_PROFILES: ReadonlyArray<{
   match: RegExp;
   id: string;
@@ -95,6 +95,12 @@ const TIER1_AGENT_PROFILES: ReadonlyArray<{
     id: 'claude-code',
     displayName: 'Claude Code',
     color: '#f97316',
+  },
+  {
+    match: /^gemini([-_\s]?cli)?$/i,
+    id: 'gemini-cli',
+    displayName: 'Gemini CLI',
+    color: '#3186ff',
   },
 ];
 
