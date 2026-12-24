@@ -5,8 +5,14 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { performance } from 'node:perf_hooks';
+import {
+  StreamingHi0UiFenceExtractor,
+  StreamingLiveTranscriptSanitizer,
+} from '@hi0/managed-agent';
 import WebSocket, { WebSocketServer } from 'ws';
 import { InputArbiter } from '../src/arbiter.js';
+import { StreamingSecretRedactor } from '../src/redaction.js';
 import {
   buildReflexSearchUrl,
   createLiveReflexActuators,
@@ -1672,6 +1678,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       workspaceDir,
       initialControlLocked: false,
       hostBrowser: null,
+      outputStreamIntervalMs: 10,
       vm: mockVm as unknown as NonNullable<Parameters<typeof createHubServer>[0]>['vm'],
     });
     closers.push(() => hub.close());
@@ -1775,8 +1782,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       outputFrames.length >= 3,
       `Expected progressive multi-chunk streaming, received ${outputFrames.length} frames`,
     );
-    const nonFinalDeltas = outputFrames
-      .filter((f) => f.final !== true)
+    const nonFinalFrames = outputFrames.filter((f) => f.final !== true);
+    for (const nf of nonFinalFrames) {
+      assert.equal(
+        nf.text,
+        undefined,
+        'Paced non-final live.output frames must omit full text and emit delta only',
+      );
+    }
+    const nonFinalDeltas = nonFinalFrames
       .map((f) => String(f.delta ?? ''))
       .join('');
     assert.match(nonFinalDeltas, /Comparative Notes/);
@@ -1872,12 +1886,21 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     let prevLen = baselineLen;
     for (const frame of appendFrames) {
       assert.equal(frame.outputId, finalFrame.outputId);
-      const textStr = String(frame.text ?? '');
-      assert.ok(
-        textStr.length >= prevLen,
-        `Append frame text length (${textStr.length}) must never roll back below previous length (${prevLen})`,
-      );
-      prevLen = textStr.length;
+      if (frame.final === true) {
+        const textStr = String(frame.text ?? '');
+        assert.ok(
+          textStr.length >= prevLen,
+          `Append final frame text length (${textStr.length}) must never roll back below previous length (${prevLen})`,
+        );
+        prevLen = textStr.length;
+      } else {
+        assert.equal(
+          frame.text,
+          undefined,
+          'Non-final append live.output frames must omit full text and emit delta only',
+        );
+        prevLen += String(frame.delta ?? '').length;
+      }
     }
     const appendedDeltas = appendFrames.map((f) => String(f.delta ?? '')).join('');
     assert.doesNotMatch(
@@ -2444,7 +2467,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         browserMsgs.some(
-          (m) => m.type === 'live.output' && m.status === 'streaming' && String(m.text ?? '').includes('aborted-v1'),
+          (m) =>
+            m.type === 'live.output' &&
+            m.status === 'streaming' &&
+            String(m.text ?? m.delta ?? '').includes('aborted-v1'),
         ),
       2_000,
       'Synthesis #1 first streaming delta',
@@ -3950,5 +3976,585 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'idle desktop must send zero pitch-black video frames to Gemini Live',
     );
     clientWs.close();
+  });
+
+  it('redacts PEM blocks, sk-proj keys, Bearer tokens, JWTs, basic-auth URLs, env assignments, and strips <hidden>/<ctrl46> tags across 3-to-7 char chunk boundaries with zero unredacted leaks', () => {
+    const pemSecret = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEA7V8zSecretPemBodyLineOne1234567890abcdef',
+      'MIIEowIBAAKCAQEA7V8zSecretPemBodyLineTwo9876543210fedcba',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+    const openaiSecret = 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+    const bearerSecret = 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SigValue987654321';
+    const authHeaderSecret = 'Authorization: Bearer topSecretHeaderToken99887766';
+    const basicAuthSecret = 'https://alice:SuperSecretPass42@internal.example.com/api';
+    const envSecret = 'OPENAI_API_KEY="myEnvSecretValue12345"';
+
+    const secretPayload = [
+      `Key: ${openaiSecret} end.`,
+      `Header: ${authHeaderSecret} end.`,
+      `Standalone: ${bearerSecret} end.`,
+      `Url: ${basicAuthSecret} end.`,
+      `Env: ${envSecret} end.`,
+      `Pem:\n${pemSecret}\ndone.`,
+    ].join('\n');
+
+    const forbiddenFragments = [
+      'AbCdEfGhIjKlMnOp',
+      'topSecretHeaderToken',
+      'SigValue987654321',
+      'SuperSecretPass42',
+      'myEnvSecretValue12345',
+      'SecretPemBodyLineOne',
+      'SecretPemBodyLineTwo',
+      'BEGIN RSA PRIVATE KEY',
+    ];
+
+    for (const chunkSize of [3, 4, 5, 6, 7]) {
+      const redactor = new StreamingSecretRedactor();
+      const emittedChunks: string[] = [];
+      for (let i = 0; i < secretPayload.length; i += chunkSize) {
+        const out = redactor.push(secretPayload.slice(i, i + chunkSize));
+        if (out) {
+          for (const frag of forbiddenFragments) {
+            assert.equal(
+              out.includes(frag),
+              false,
+              `Chunk size ${chunkSize} leaked secret fragment "${frag}" in delta: ${JSON.stringify(out)}`,
+            );
+          }
+          emittedChunks.push(out);
+        }
+      }
+      const tail = redactor.flush();
+      if (tail) emittedChunks.push(tail);
+      const combined = emittedChunks.join('');
+
+      for (const frag of forbiddenFragments) {
+        assert.equal(
+          combined.includes(frag),
+          false,
+          `Chunk size ${chunkSize} leaked secret fragment "${frag}" in final output`,
+        );
+      }
+      assert.match(combined, /\[redacted-private-key\]/);
+      assert.match(combined, /Key: \[redacted\] end\./);
+      assert.match(combined, /Header: Authorization: Bearer \[redacted\] end\./);
+      assert.match(combined, /Standalone: Bearer \[redacted\] end\./);
+      assert.match(combined, /Url: https:\/\/alice:\[redacted\]@internal\.example\.com\/api end\./);
+      assert.match(combined, /Env: OPENAI_API_KEY="\[redacted\]" end\./);
+    }
+
+    const transcriptPayload =
+      'Hello <hidden> world <ctrl46> and <noise>你好</hidden> <silence>完成。';
+    for (const chunkSize of [3, 4, 5, 6, 7]) {
+      const sanitizer = new StreamingLiveTranscriptSanitizer();
+      const emitted: string[] = [];
+      for (let i = 0; i < transcriptPayload.length; i += chunkSize) {
+        const out = sanitizer.push(transcriptPayload.slice(i, i + chunkSize));
+        if (out) {
+          assert.doesNotMatch(out, /<\/?(?:hidden|ctrl46|noise|silence)/i);
+          emitted.push(out);
+        }
+      }
+      const tail = sanitizer.flush();
+      if (tail) emitted.push(tail);
+      const finalTranscript = emitted.join('').trim();
+      assert.doesNotMatch(finalTranscript, /<[^>]*>/);
+      assert.equal(finalTranscript, 'Hello world and 你好 完成。');
+    }
+
+    // Verify StreamingHi0UiFenceExtractor emits opening fence once and suppresses closing fence
+    const fenceExtractor = new StreamingHi0UiFenceExtractor();
+    const rawFenced = '```hi0-ui\n{"version":1,"title":"Test"}\n```';
+    const extractedParts: string[] = [];
+    for (let i = 0; i < rawFenced.length; i += 4) {
+      const part = fenceExtractor.push(rawFenced.slice(i, i + 4));
+      if (part) extractedParts.push(part);
+    }
+    const reassembled = extractedParts.join('');
+    assert.equal(reassembled.match(/```hi0-ui/g)?.length, 1);
+    assert.equal(reassembled.trimEnd(), '```hi0-ui\n{"version":1,"title":"Test"}');
+  });
+
+  it('delivers a 5 KB completed renderLiveOutput markdown payload immediately in a single final frame (< 50 ms) by default', async () => {
+    const baseDir = makeTempDir('hub-instant-output');
+    const workspaceDir = makeTempDir('ws-instant-output');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_instant_out_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamWss.close();
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyInstantOutputTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for instant renderLiveOutput test',
+    );
+
+    const largeMarkdown =
+      '# Instant Delivery Report\n\n' +
+      Array.from(
+        { length: 70 },
+        (_, i) => `- Section ${i + 1}: Deterministic benchmark row verifying immediate single-frame delivery without pacing.`,
+      ).join('\n') +
+      '\n\n```hi0-ui\n{"version":1,"id":"instant-5kb","title":"Instant 5 KB Report","root":{"type":"card","title":"Summary","children":[{"type":"text","content":"Ready"}]}}\n```';
+    assert.ok(largeMarkdown.length >= 5_000, `Expected >= 5 KB payload, got ${largeMarkdown.length}`);
+
+    const startMs = performance.now();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_instant_5kb',
+        name: 'render_live_output',
+        arguments: {
+          title: 'Instant 5 KB Report',
+          markdown: largeMarkdown,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      1_000,
+      'single final live.output frame',
+    );
+    const elapsedMs = performance.now() - startMs;
+
+    const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
+    assert.equal(outFrames.length, 1, `Expected 1 immediate frame, received ${outFrames.length}`);
+    assert.equal(outFrames[0]!.final, true);
+    assert.equal(outFrames[0]!.text, largeMarkdown);
+    assert.equal(outFrames[0]!.delta, largeMarkdown);
+    assert.ok(
+      elapsedMs < 50,
+      `Expected 5 KB renderLiveOutput delivery in < 50 ms, took ${elapsedMs.toFixed(1)} ms`,
+    );
+
+    clientWs.close();
+  });
+
+  it('streams a 20 KB hi0-ui payload across 400 deltas with O(N) CPU time, delta-only non-final frames, and total text payload under 2x final document length', async () => {
+    const baseDir = makeTempDir('hub-bench-20kb');
+    const workspaceDir = makeTempDir('ws-bench-20kb');
+
+    const cards = Array.from({ length: 10 }, (_, cardIdx) => ({
+      type: 'card',
+      title: `Cluster Partition ${cardIdx + 1}`,
+      children: [
+        {
+          type: 'table',
+          columns: ['Node', 'Latency', 'Status', 'Notes'],
+          rows: Array.from({ length: 14 }, (_, rowIdx) => [
+            `Node-${cardIdx + 1}-${String(rowIdx + 1).padStart(2, '0')}`,
+            `${(rowIdx % 9) + 1}.${cardIdx} ms`,
+            rowIdx % 2 === 0 ? 'Healthy' : 'Active',
+            `Partition-${cardIdx + 1} telemetry benchmark row ${rowIdx + 1}`,
+          ]),
+        },
+      ],
+    }));
+    const largeDoc = {
+      version: 1,
+      id: 'bench-20kb-dashboard',
+      title: '20 KB Streaming Benchmark Dashboard',
+      root: {
+        type: 'stack',
+        gap: 'md',
+        children: cards,
+      },
+    };
+    const rawJson = JSON.stringify(largeDoc, null, 2);
+    assert.ok(rawJson.length >= 20_000, `Expected >= 20 KB JSON, got ${rawJson.length}`);
+
+    const totalDeltas = 400;
+    const chunkLen = Math.ceil(rawJson.length / totalDeltas);
+    const jsonChunks: string[] = [];
+    for (let i = 0; i < rawJson.length; i += chunkLen) {
+      jsonChunks.push(rawJson.slice(i, i + chunkLen));
+    }
+    assert.ok(jsonChunks.length >= 380, `Expected ~400 chunks, got ${jsonChunks.length}`);
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer((req, res) => {
+      if ((req.url ?? '').includes('/chat/completions')) {
+        req.on('data', () => undefined);
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_bench',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+            })}\n\n`,
+          );
+          for (const part of jsonChunks) {
+            res.write(
+              `data: ${JSON.stringify({
+                id: 'chatcmpl_bench',
+                object: 'chat.completion.chunk',
+                choices: [{ index: 0, delta: { content: part }, finish_reason: null }],
+              })}\n\n`,
+            );
+          }
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_bench',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_bench_20kb',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamWss.close();
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyBench20KbTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'openai',
+      apiKey: 'sk-bench-sidecar-01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      setActive: false,
+    });
+
+    const rawFrames: string[] = [];
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      const str = d.toString('utf8');
+      const parsed = JSON.parse(str) as Record<string, unknown>;
+      browserMsgs.push(parsed);
+      if (parsed.type === 'live.output') {
+        rawFrames.push(str);
+      }
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for 20 KB benchmark',
+    );
+
+    const startMs = performance.now();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_bench_20kb',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Render 20 KB cluster telemetry dashboard',
+          title: '20 KB Streaming Benchmark Dashboard',
+          saveToOutputs: false,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      5_000,
+      'final 20 KB hi0-ui live.output frame',
+    );
+    const totalMs = performance.now() - startMs;
+
+    const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
+    const streamingFrames = outFrames.filter((m) => m.status === 'streaming' && m.final === false);
+    const finalFrame = outFrames.find((m) => m.final === true)!;
+    const finalText = String(finalFrame.text ?? '');
+
+    assert.ok(streamingFrames.length >= 100, `Expected streamed delta frames, got ${streamingFrames.length}`);
+    for (const sf of streamingFrames) {
+      assert.equal(
+        sf.text,
+        undefined,
+        'Non-final synthesizeIntelligentUi live.output frames must omit full text',
+      );
+      assert.equal(typeof sf.delta, 'string');
+    }
+
+    const reassembledDeltas = streamingFrames.map((f) => String(f.delta ?? '')).join('');
+    assert.ok(reassembledDeltas.startsWith('```hi0-ui\n'), 'Opening hi0-ui fence must be emitted once');
+    assert.equal(reassembledDeltas.match(/```hi0-ui/g)?.length, 1);
+
+    const totalTextPayloadBytes = outFrames.reduce(
+      (sum, f) => sum + String(f.delta ?? '').length + String(f.text ?? '').length,
+      0,
+    );
+    assert.ok(
+      totalTextPayloadBytes <= finalText.length * 2 + 64,
+      `Expected total text payload (${totalTextPayloadBytes} B) <= 2x final length (${finalText.length * 2} B)`,
+    );
+    assert.ok(totalMs < 2_500, `Expected linear O(N) processing well under 2.5s, took ${totalMs.toFixed(1)} ms`);
+
+    // Micro-benchmark verifying linear O(N) CPU scaling for StreamingSecretRedactor + StreamingHi0UiFenceExtractor
+    const runPipeline = (chunks: string[]) => {
+      const t0 = performance.now();
+      const extractor = new StreamingHi0UiFenceExtractor();
+      const redactor = new StreamingSecretRedactor();
+      let emittedLen = 0;
+      for (const c of chunks) {
+        const f = extractor.push(c);
+        if (f) emittedLen += redactor.push(f).length;
+      }
+      emittedLen += redactor.flush().length;
+      return { ms: performance.now() - t0, emittedLen };
+    };
+    const bench400 = runPipeline(jsonChunks);
+    assert.ok(bench400.emittedLen >= rawJson.length);
+    assert.ok(bench400.ms < 150, `Expected 400-delta streaming pipeline < 150 ms, took ${bench400.ms.toFixed(2)} ms`);
+
+    clientWs.close();
+  });
+
+  it('negotiates delta-only transcript.output frames for capable clients while preserving full text for legacy clients', async () => {
+    const baseDir = makeTempDir('hub-delta-transcript');
+    const workspaceDir = makeTempDir('ws-delta-transcript');
+
+    const upstreamClients: WebSocket[] = [];
+    const upstreamHttp = createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClients.push(sock);
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: `v1_delta_tr_${upstreamClients.length}`,
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamWss.close();
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDeltaTranscriptTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // 1. Capable client with ?transcriptDelta=1
+    const deltaMsgs: Record<string, unknown>[] = [];
+    const deltaWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transcriptDelta=1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (deltaWs.readyState === WebSocket.OPEN) deltaWs.close();
+    });
+    deltaWs.on('message', (d) => {
+      deltaMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => deltaMsgs.some((m) => m.type === 'live.ready') && upstreamClients.length >= 1,
+      2_000,
+      'delta client live.ready',
+    );
+
+    const deltaUpstream = upstreamClients[0]!;
+    const chunks = ['Hello ', '<hi', 'dden>', 'world ', 'key ', 'sk-pro', 'j-1234567890abcdef1234', ' done'];
+    deltaUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_delta_1', source: 'model' }),
+    );
+    for (const c of chunks) {
+      deltaUpstream.send(
+        JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_delta_1', text: c }),
+      );
+    }
+    deltaUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_delta_1' }),
+    );
+
+    await waitForCondition(
+      () => deltaMsgs.some((m) => m.type === 'transcript.output' && m.final === true),
+      2_000,
+      'delta client final transcript.output',
+    );
+
+    const deltaTranscriptFrames = deltaMsgs.filter((m) => m.type === 'transcript.output');
+    const deltaNonFinal = deltaTranscriptFrames.filter((m) => m.final === false);
+    const deltaFinal = deltaTranscriptFrames.find((m) => m.final === true)!;
+    assert.ok(deltaNonFinal.length >= 2, `Expected multiple delta-only transcript frames, got ${deltaNonFinal.length}`);
+    for (const nf of deltaNonFinal) {
+      assert.equal(nf.text, undefined, 'Delta-capable client must not receive full text on non-final transcript.output');
+      assert.doesNotMatch(String(nf.delta ?? ''), /<hidden>|1234567890abcdef/i);
+    }
+    assert.equal(deltaFinal.text, 'Hello world key [redacted] done');
+    deltaWs.close();
+
+    // 2. Legacy client without ?transcriptDelta=1
+    const legacyMsgs: Record<string, unknown>[] = [];
+    const legacyWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (legacyWs.readyState === WebSocket.OPEN) legacyWs.close();
+    });
+    legacyWs.on('message', (d) => {
+      legacyMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => legacyMsgs.some((m) => m.type === 'live.ready') && upstreamClients.length >= 2,
+      2_000,
+      'legacy client live.ready',
+    );
+
+    const legacyUpstream = upstreamClients[1]!;
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_legacy_1', source: 'model' }),
+    );
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_legacy_1', text: 'First part ' }),
+    );
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_legacy_1', text: 'second part.' }),
+    );
+    legacyUpstream.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_legacy_1' }),
+    );
+
+    await waitForCondition(
+      () => legacyMsgs.some((m) => m.type === 'transcript.output' && m.final === true),
+      2_000,
+      'legacy client final transcript.output',
+    );
+
+    const legacyFrames = legacyMsgs.filter((m) => m.type === 'transcript.output');
+    const legacyNonFinal = legacyFrames.filter((m) => m.final === false);
+    assert.ok(legacyNonFinal.length >= 2);
+    for (const nf of legacyNonFinal) {
+      assert.equal(typeof nf.text, 'string', 'Legacy client must still receive full text on non-final transcript.output');
+    }
+    assert.equal(legacyNonFinal[legacyNonFinal.length - 1]!.text, 'First part second part.');
+    legacyWs.close();
   });
 });
