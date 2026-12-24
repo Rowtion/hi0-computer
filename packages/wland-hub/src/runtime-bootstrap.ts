@@ -825,6 +825,8 @@ export class RuntimeBootstrapManager {
       const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
       let downloaded = false;
       let verifiedCachedPart = false;
+      let inlineSha256: string | undefined;
+      let inlineDownloadedBytes = 0;
       let lastDownloadError: Error | null = null;
 
       // Reuse an already-downloaded and SHA-256-verified cached archive on retry without network fetches
@@ -867,9 +869,13 @@ export class RuntimeBootstrapManager {
             if (isStale() || signal.aborted) break;
             const beforeBytes = readPartProgressBytes();
             try {
+              inlineSha256 = undefined;
+              inlineDownloadedBytes = 0;
               const usedParallel = await this.tryDownloadParallel(url, partPath, manifest.sizeBytes ?? 0, signal);
               if (!usedParallel) {
-                await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
+                const streamRes = await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
+                inlineSha256 = streamRes.sha256;
+                inlineDownloadedBytes = streamRes.downloadedBytes;
               }
               downloaded = true;
               break;
@@ -909,7 +915,11 @@ export class RuntimeBootstrapManager {
         this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
         let actualSha: string;
         try {
-          actualSha = (await computeFileSha256(partPath)).toLowerCase();
+          if (inlineSha256 && statSync(partPath).size === inlineDownloadedBytes) {
+            actualSha = inlineSha256;
+          } else {
+            actualSha = (await computeFileSha256(partPath)).toLowerCase();
+          }
         } catch (err) {
           if (isStale()) return this.getSnapshot();
           this.patch({
@@ -1161,7 +1171,7 @@ export class RuntimeBootstrapManager {
     partPath: string,
     manifestSizeBytes: number,
     outerSignal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<{ downloadedBytes: number; sha256?: string }> {
     const res = await downloadSingleStream({
       url,
       destPath: partPath,
@@ -1193,5 +1203,9 @@ export class RuntimeBootstrapManager {
       speedBps: 0,
       etaSec: 0,
     });
+    return {
+      downloadedBytes: res.downloadedBytes,
+      ...(res.sha256 ? { sha256: res.sha256 } : {}),
+    };
   }
 }

@@ -144,37 +144,40 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 f"Removed item still in Containerfile: {removed}",
             )
 
-        # Default dark configs copied directly from -dark variants
-        self.assertIn("COPY configs/foot-dark.ini /etc/xdg/foot/foot.ini", content)
-        self.assertIn(
-            "COPY configs/foot-dark.ini /home/guiuser/.config/foot/foot.ini", content
+        # Default dark configs installed from -dark variants without duplicate COPY layers
+        self.assertIn("configs/foot-dark.ini", content)
+        self.assertIn("foot-dark.ini /etc/xdg/foot/foot.ini", content)
+        self.assertIn("foot-dark.ini /home/guiuser/.config/foot/foot.ini", content)
+        self.assertIn("configs/gtk-dark.css", content)
+        self.assertIn("gtk-dark.css /etc/gtk-3.0/gtk.css", content)
+        self.assertIn("gtk-dark.css /home/guiuser/.config/gtk-3.0/gtk.css", content)
+        self.assertIn("configs/gtk-4.0-dark.css", content)
+        self.assertIn("gtk-4.0-dark.css /etc/gtk-4.0/gtk.css", content)
+        self.assertIn("gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css", content)
+
+        # Layer budget: consolidated Containerfile must stay below 15 RUN + COPY instructions
+        layer_count = sum(
+            1
+            for line in content.splitlines()
+            if line.lstrip().startswith(("RUN ", "COPY "))
         )
-        self.assertIn("COPY configs/gtk-dark.css /etc/gtk-3.0/gtk.css", content)
-        self.assertIn(
-            "COPY configs/gtk-dark.css /home/guiuser/.config/gtk-3.0/gtk.css", content
-        )
-        self.assertIn("COPY configs/gtk-4.0-dark.css /etc/gtk-4.0/gtk.css", content)
-        self.assertIn(
-            "COPY configs/gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css",
-            content,
+        self.assertLess(
+            layer_count, 15, f"Expected < 15 RUN/COPY layers, got {layer_count}"
         )
 
         # Required runtime files still copied, hi0-app linked, and bytecode precompiled
-        copy_launcher = "COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py"
+        copy_scripts = "COPY guest_launcher.py hi0_app.py /usr/local/lib/hi0/"
         copy_pkg = "COPY hi0_guest /usr/local/lib/hi0/hi0_guest"
-        copy_app = "COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py"
         compile_cmd = "python3 -m compileall -q /usr/local/lib/hi0"
-        self.assertIn(copy_launcher, content)
+        self.assertIn(copy_scripts, content)
         self.assertIn(copy_pkg, content)
-        self.assertIn(copy_app, content)
         self.assertIn(
             "ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app", content
         )
         self.assertIn(compile_cmd, content)
         compile_idx = content.index(compile_cmd)
-        self.assertGreater(compile_idx, content.index(copy_launcher))
+        self.assertGreater(compile_idx, content.index(copy_scripts))
         self.assertGreater(compile_idx, content.index(copy_pkg))
-        self.assertGreater(compile_idx, content.index(copy_app))
         self.assertNotIn("chown -R guiuser:guiuser /usr/local/lib/hi0", content)
         self.assertNotIn("chown -R hi0launcher", content)
 
