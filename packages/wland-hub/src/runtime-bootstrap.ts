@@ -113,9 +113,9 @@ export interface RuntimeBootstrapDriver {
   readonly supportsGzipArchive?: boolean;
   checkContainerCli(): Promise<boolean>;
   getEngineDiagnostics?(): Promise<EngineDiagnostics>;
-  ensureSystemStarted(): Promise<void>;
+  ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   hasImage(imageRef?: string): Promise<boolean>;
-  loadImageArchive(tarPath: string): Promise<void>;
+  loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
   ensureRunning(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
   /** Optional reset hook used after upgrading an existing local runtime image so the running container is recreated. */
   reset?(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
@@ -625,7 +625,7 @@ export class RuntimeBootstrapManager {
       // 2. Ensure container/VM engine is started & initialized
       this.patch({ phase: 'starting_engine' });
       try {
-        await this.driver.ensureSystemStarted();
+        await this.driver.ensureSystemStarted(signal);
       } catch (err) {
         if (isStale()) return this.getSnapshot();
         this.patch({
@@ -952,11 +952,13 @@ export class RuntimeBootstrapManager {
       let importSucceeded = false;
       try {
         if (isGzip && !supportsGzipArchive) {
-          await pipeline(createReadStream(partPath), createGunzip(), createWriteStream(tarPath));
-          importInputPath = tarPath;
           createdDecompressedTar = true;
+          await pipeline(createReadStream(partPath), createGunzip(), createWriteStream(tarPath), {
+            signal,
+          });
+          importInputPath = tarPath;
         }
-        await this.driver.loadImageArchive(importInputPath);
+        await this.driver.loadImageArchive(importInputPath, signal);
         importSucceeded = true;
         const persisted = this.writeInstalledImageState(manifest);
         this.patch({

@@ -72,14 +72,19 @@ export function buildHostToolEnv(
     return { ...baseEnv };
   }
   const currentPath = baseEnv.PATH ?? '';
-  const pathPrefix = '/opt/homebrew/bin:/usr/local/bin';
-  return {
-    ...baseEnv,
-    PATH: currentPath.includes('/opt/homebrew/bin')
+  const pathEntries = currentPath.split(delimiter).filter(Boolean);
+  const missingDirs = ['/opt/homebrew/bin', '/usr/local/bin'].filter(
+    (dir) => !pathEntries.includes(dir),
+  );
+  const nextPath =
+    missingDirs.length === 0
       ? currentPath
       : currentPath
-        ? `${pathPrefix}${delimiter}${currentPath}`
-        : pathPrefix,
+        ? `${missingDirs.join(delimiter)}${delimiter}${currentPath}`
+        : missingDirs.join(delimiter);
+  return {
+    ...baseEnv,
+    PATH: nextPath,
   };
 }
 

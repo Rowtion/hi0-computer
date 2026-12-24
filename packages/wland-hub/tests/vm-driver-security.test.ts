@@ -8,6 +8,7 @@ import test from 'node:test';
 import { DevPortProxyManager } from '../src/dev-port-proxy.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { loadFirewallScript } from '../src/network-egress.js';
+import { buildHostToolEnv } from '../src/platform.js';
 import { AppleContainerVmDriver, type GuestExecSpec } from '../src/vm-driver.js';
 import {
   buildGuestCapLockedUserExecArgs,
@@ -794,4 +795,197 @@ test('Token argv redaction: Apple, Docker, and WSL drivers omit launcherToken fr
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('BaseHttpGuestVmDriver.setWorkspaceDir restores previous workspaceDir when validation throws', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-ws-rollback-'));
+  const validWorkspace = join(dir, 'valid-space');
+  const invalidWorkspace = join(dir, 'non-empty-space');
+  mkdirSync(validWorkspace, { recursive: true });
+  mkdirSync(invalidWorkspace, { recursive: true });
+  writeFileSync(join(invalidWorkspace, 'user-file.txt'), 'existing data', 'utf8');
+
+  try {
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      workspaceDir: validWorkspace,
+      execContainer: async () => '',
+    });
+
+    await assert.rejects(
+      () => vm.setWorkspaceDir(invalidWorkspace),
+      /SPACE_DIR_NOT_EMPTY/,
+      'Non-empty unsafe directory must be rejected with SPACE_DIR_NOT_EMPTY',
+    );
+
+    const runArgs = vm.buildContainerRunArgs();
+    assert.equal(
+      vm.workspaceDir,
+      validWorkspace,
+      'vm.workspaceDir must remain unchanged after failed setWorkspaceDir()',
+    );
+    assert.ok(
+      runArgs.includes(`type=virtiofs,source=${validWorkspace},target=/workspace`),
+      'workspaceDir must remain set to the previous valid directory after failed switch',
+    );
+    assert.equal(
+      runArgs.some((arg) => arg.includes(invalidWorkspace)),
+      false,
+      'invalid workspaceDir must not leak into subsequent container run args',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver.buildContainerRunArgs rejects core mount paths with CSV delimiters or control characters', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-core-mount-check-'));
+  try {
+    const vmCommaWorkspace = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      workspaceDir: join(dir, 'space,readonly'),
+    });
+    assert.throws(
+      () => vmCommaWorkspace.buildContainerRunArgs(),
+      /Invalid Apple Container mount path for workspaceDir/,
+    );
+
+    const vmNewlineBase = new AppleContainerVmDriver({
+      baseDataDir: join(dir, 'apps\ninject'),
+      workspaceDir: join(dir, 'ws'),
+    });
+    assert.throws(
+      () => vmNewlineBase.buildContainerRunArgs(),
+      /Invalid Apple Container mount path for appsDir/,
+    );
+
+    const vmCommaState = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      workspaceDir: join(dir, 'ws'),
+    });
+    Object.assign(vmCommaState, { userStateDir: join(dir, 'state,bad') });
+    assert.throws(
+      () => vmCommaState.buildContainerRunArgs(),
+      /Invalid Apple Container mount path for userStateDir/,
+    );
+
+    const vmCommaSecretDir = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      workspaceDir: join(dir, 'ws'),
+    });
+    Object.assign(vmCommaSecretDir, {
+      getLauncherSecretDirPath: () => join(dir, 'secret,bad'),
+    });
+    assert.throws(
+      () => vmCommaSecretDir.buildContainerRunArgs(),
+      /Invalid Apple Container mount path for launcherSecretDir/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver.buildContainerRunArgs ignores linked files and dot-segment mountNames', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-linked-mount-check-'));
+  const validDir = join(dir, 'valid-project');
+  const regularFile = join(dir, 'not-a-dir.txt');
+  mkdirSync(validDir, { recursive: true });
+  writeFileSync(regularFile, 'hello', 'utf8');
+
+  try {
+    const now = new Date().toISOString();
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      linkedFolders: [
+        { id: '1', name: 'valid', hostPath: validDir, mountName: 'valid-project', readOnly: false, addedAt: now },
+        { id: '2', name: 'file', hostPath: regularFile, mountName: 'regular-file', readOnly: true, addedAt: now },
+        { id: '3', name: 'dot', hostPath: validDir, mountName: '.', readOnly: false, addedAt: now },
+        { id: '4', name: 'dotdot', hostPath: validDir, mountName: '..', readOnly: false, addedAt: now },
+      ],
+    });
+
+    const runArgs = vm.buildContainerRunArgs();
+    assert.ok(
+      runArgs.includes(`type=virtiofs,source=${validDir},target=/projects/valid-project`),
+      'Valid linked directory must still be mounted',
+    );
+    assert.equal(
+      runArgs.some((arg) => arg.includes('regular-file') || arg.includes(regularFile)),
+      false,
+      'Regular files must not be mounted as linked folders',
+    );
+    assert.equal(
+      runArgs.some((arg) => arg.includes('target=/projects/.') || arg.includes('target=/projects/..')),
+      false,
+      'Dot-segment mount names (. and ..) must not be mounted',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver forwards AbortSignal on ensureSystemStarted and loadImageArchive', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-abort-'));
+  const seenCalls: Array<{ args: string[]; signal?: AbortSignal }> = [];
+  try {
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      execContainer: async (args, _timeoutMs, signal) => {
+        seenCalls.push({ args, signal });
+        if (signal?.aborted) {
+          throw new Error('Aborted');
+        }
+        return '';
+      },
+    });
+
+    const controller1 = new AbortController();
+    await vm.ensureSystemStarted(controller1.signal);
+    assert.equal(seenCalls.length, 1);
+    assert.deepEqual(seenCalls[0]!.args, ['system', 'status']);
+    assert.equal(seenCalls[0]!.signal, controller1.signal);
+
+    const controller2 = new AbortController();
+    await vm.loadImageArchive('/tmp/test.tar', controller2.signal);
+    assert.equal(seenCalls.length, 2);
+    assert.deepEqual(seenCalls[1]!.args, ['image', 'load', '-i', '/tmp/test.tar']);
+    assert.equal(seenCalls[1]!.signal, controller2.signal);
+
+    const abortedController = new AbortController();
+    abortedController.abort();
+    await assert.rejects(() => vm.ensureSystemStarted(abortedController.signal));
+    await assert.rejects(() => vm.loadImageArchive('/tmp/test.tar', abortedController.signal));
+    assert.equal(seenCalls.length, 2, 'Pre-aborted signal must not spawn CLI commands');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildHostToolEnv adds missing /usr/local/bin and /opt/homebrew/bin independently on darwin', () => {
+  const withHomebrewOnly = buildHostToolEnv(
+    { PATH: '/opt/homebrew/bin:/usr/bin:/bin' },
+    'darwin',
+  );
+  assert.equal(withHomebrewOnly.PATH, '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin');
+
+  const withUsrLocalOnly = buildHostToolEnv(
+    { PATH: '/usr/local/bin:/usr/bin:/bin' },
+    'darwin',
+  );
+  assert.equal(withUsrLocalOnly.PATH, '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin');
+
+  const withBoth = buildHostToolEnv(
+    { PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin' },
+    'darwin',
+  );
+  assert.equal(withBoth.PATH, '/opt/homebrew/bin:/usr/local/bin:/usr/bin');
+
+  const withSubstringOnly = buildHostToolEnv(
+    { PATH: '/opt/homebrew/bin/sub:/usr/bin' },
+    'darwin',
+  );
+  assert.equal(withSubstringOnly.PATH, '/opt/homebrew/bin:/usr/local/bin:/opt/homebrew/bin/sub:/usr/bin');
+
+  const onLinux = buildHostToolEnv({ PATH: '/usr/bin:/bin' }, 'linux');
+  assert.equal(onLinux.PATH, '/usr/bin:/bin');
 });
