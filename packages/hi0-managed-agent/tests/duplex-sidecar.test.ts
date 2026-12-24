@@ -700,6 +700,189 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.equal(sidecar.getAudioTransport(), null);
   });
 
+  it('defers retiring FxAgent.close() until active queries bound to it finish without blocking new config callers', async () => {
+    let releaseFirstTurn!: () => void;
+    let firstTurnStarted!: () => void;
+    const firstTurnStartedPromise = new Promise<void>((r) => {
+      firstTurnStarted = r;
+    });
+    const firstTurnGate = new Promise<void>((r) => {
+      releaseFirstTurn = r;
+    });
+
+    const createdAgents: Array<{ id: number; closed: boolean; closeCount: number }> = [];
+    let currentModel = 'model-v1';
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: currentModel,
+        baseUrl: `http://127.0.0.1:${currentModel === 'model-v1' ? 1111 : 2222}/v1`,
+        effortMode: 'low',
+        apiKey: 'sk-test-rotate',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: () => {
+        const agentIdx = createdAgents.length;
+        const record = { id: agentIdx, closed: false, closeCount: 0 };
+        createdAgents.push(record);
+        return {
+          newSessionId: async () => `eph_${agentIdx}_${Date.now()}`,
+          session: () => ({
+            prompt: () => {
+              if (agentIdx === 0) {
+                const iter = (async function* () {
+                  firstTurnStarted();
+                  await firstTurnGate;
+                  yield { type: 'text_delta', delta: 'from-v1' };
+                })();
+                return Object.assign(iter, {
+                  result: firstTurnGate.then(() => ({ stopReason: 'end_turn' as const })),
+                });
+              }
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'from-v2' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {
+            record.closed = true;
+            record.closeCount += 1;
+          },
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    // Start query #1 on agent #0 (model-v1)
+    const q1Promise = sidecar.askWhileRunning({
+      sessionId: 'sess_rot',
+      question: 'status?',
+      includeStageFrame: false,
+    });
+    await firstTurnStartedPromise;
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]!.closed, false);
+
+    // Rotate provider config while query #1 is still in flight, and run query #2 on agent #1
+    currentModel = 'model-v2';
+    const q2Result = await sidecar.askWhileRunning({
+      sessionId: 'sess_rot',
+      question: 'new config status?',
+      includeStageFrame: false,
+    });
+    assert.equal(q2Result.ok, true);
+    assert.equal(q2Result.answer, 'from-v2');
+    assert.equal(createdAgents.length, 2);
+    assert.equal(
+      createdAgents[0]!.closed,
+      false,
+      'Retiring FxAgent must remain open while query #1 is still active',
+    );
+
+    // Finish query #1 — retiring agent #0 should now close automatically
+    releaseFirstTurn();
+    const q1Result = await q1Promise;
+    assert.equal(q1Result.ok, true);
+    assert.equal(q1Result.answer, 'from-v1');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      createdAgents[0]!.closed,
+      true,
+      'Retiring FxAgent must close once its last bound query finishes',
+    );
+    assert.equal(createdAgents[0]!.closeCount, 1);
+    assert.equal(createdAgents[1]!.closed, false, 'Active replacement FxAgent must remain open');
+  });
+
+  it('rejects cancelled or non-completed stop reasons in askWhileRunning and synthesizeIntelligentUi instead of returning ok: true', async () => {
+    const emitted: Array<{ type: string }> = [];
+    let nextStopReason: 'cancelled' | 'refused' = 'cancelled';
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-cancel',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      emitEvent: (_sessionId, payload) => {
+        emitted.push(payload);
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_cancel_${Date.now()}`,
+          session: () => ({
+            prompt: () => {
+              const reason = nextStopReason;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'partial' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: reason }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    nextStopReason = 'cancelled';
+    await assert.rejects(
+      () =>
+        sidecar.askWhileRunning({
+          sessionId: 'sess_cancel',
+          question: 'what is happening?',
+          includeStageFrame: false,
+        }),
+      /cancelled/i,
+    );
+    assert.equal(
+      emitted.some((e) => e.type === 'sidecar.completed'),
+      false,
+      'Cancelled askWhileRunning must never emit sidecar.completed',
+    );
+    assert.equal(
+      emitted.some((e) => e.type === 'sidecar.failed'),
+      true,
+      'Cancelled askWhileRunning must emit sidecar.failed',
+    );
+
+    nextStopReason = 'cancelled';
+    await assert.rejects(
+      () =>
+        sidecar.synthesizeIntelligentUi({
+          sessionId: 'sess_cancel',
+          goal: 'Create a dashboard',
+        }),
+      /cancelled/i,
+    );
+
+    nextStopReason = 'refused';
+    await assert.rejects(
+      () =>
+        sidecar.synthesizeIntelligentUi({
+          sessionId: 'sess_cancel',
+          goal: 'Create a dashboard',
+        }),
+      /stopped with reason: refused/i,
+    );
+  });
+
   it('uses the resilient fetch wrapper in ManagedDuplexSidecar to recover from transient HTTP 503', async () => {
     let attempts = 0;
     const server = createServer(async (req, res) => {

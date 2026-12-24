@@ -463,6 +463,8 @@ export class ManagedDuplexSidecar {
   >();
   private readonly unsupportedLowEffort = new Set<string>();
   private readonly activeQueries = new Map<string, AbortController>();
+  private readonly agentActiveQueryCounts = new Map<FxAgent, number>();
+  private readonly retiringAgents = new Set<FxAgent>();
 
   private cachedAgent: FxAgent | null = null;
   private cachedSignature: string | null = null;
@@ -697,6 +699,22 @@ export class ManagedDuplexSidecar {
     };
   }
 
+  private acquireAgent(agent: FxAgent): void {
+    this.agentActiveQueryCounts.set(agent, (this.agentActiveQueryCounts.get(agent) ?? 0) + 1);
+  }
+
+  private releaseAgent(agent: FxAgent): void {
+    const next = (this.agentActiveQueryCounts.get(agent) ?? 1) - 1;
+    if (next <= 0) {
+      this.agentActiveQueryCounts.delete(agent);
+      if (this.retiringAgents.delete(agent)) {
+        void agent.close().catch(() => {});
+      }
+    } else {
+      this.agentActiveQueryCounts.set(agent, next);
+    }
+  }
+
   private async ensureSidecarAgent(config: ManagedResolvedProviderConfig): Promise<FxAgent> {
     this.latestConfig = config;
     let release!: () => void;
@@ -708,16 +726,21 @@ export class ManagedDuplexSidecar {
     try {
       const { signature, agentOptions } = this.buildSidecarAgentOptions(config);
       if (this.cachedAgent && this.cachedSignature === signature) {
+        this.acquireAgent(this.cachedAgent);
         return this.cachedAgent;
       }
       const retiring = this.cachedAgent;
       this.cachedAgent = this.createAgentFn(agentOptions);
       this.cachedSignature = signature;
-      if (retiring && this.activeQueries.size === 0) {
-        await retiring.close().catch(() => {});
-      } else if (retiring) {
-        void retiring.close().catch(() => {});
+      if (retiring) {
+        const activeCount = this.agentActiveQueryCounts.get(retiring) ?? 0;
+        if (activeCount <= 0) {
+          void retiring.close().catch(() => {});
+        } else {
+          this.retiringAgents.add(retiring);
+        }
       }
+      this.acquireAgent(this.cachedAgent);
       return this.cachedAgent;
     } finally {
       release();
@@ -749,6 +772,7 @@ export class ManagedDuplexSidecar {
 
     let emittedStarted = false;
     let emittedFailed = false;
+    let acquiredAgent: FxAgent | null = null;
     try {
       const includeStageFrame = input.includeStageFrame !== false;
       const snapshot = await this.options.buildSnapshot(input.sessionId, { includeStageFrame });
@@ -784,6 +808,7 @@ export class ManagedDuplexSidecar {
       const supportsVision = modelCaps.vision !== false;
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
+      acquiredAgent = sidecarAgent;
       const snapshotBlock = formatLiveExecutionSnapshot(hydratedSnapshot);
 
       let candidateImages: ManagedInputImage[] = [];
@@ -848,6 +873,10 @@ export class ManagedDuplexSidecar {
 
             return await turn.result;
           });
+          if (abortController.signal.aborted || result.stopReason === 'cancelled') {
+            lastError = 'Sidecar query cancelled.';
+            break;
+          }
           if (result.stopReason === 'error') {
             const errCode = result.error?.code;
             const errMsg = result.error?.message || 'Sidecar query failed.';
@@ -867,10 +896,23 @@ export class ManagedDuplexSidecar {
             lastError = errMsg;
             break;
           }
+          if (
+            result.stopReason !== 'end_turn' &&
+            result.stopReason !== 'max_output_tokens' &&
+            result.stopReason !== 'max_model_turns'
+          ) {
+            lastError =
+              result.error?.message || `Sidecar query stopped with reason: ${result.stopReason}`;
+            break;
+          }
 
           lastError = null;
           break;
         } catch (err) {
+          if (abortController.signal.aborted) {
+            lastError = err instanceof Error ? err.message : 'Sidecar query cancelled.';
+            break;
+          }
           const errCode =
             err && typeof err === 'object' && 'code' in err
               ? (err as { code?: unknown }).code
@@ -936,6 +978,9 @@ export class ManagedDuplexSidecar {
       }
       throw err;
     } finally {
+      if (acquiredAgent) {
+        this.releaseAgent(acquiredAgent);
+      }
       this.activeGoogleWireModels.delete(queryId);
       this.activeQueries.delete(queryId);
       if (input.signal) {
@@ -969,6 +1014,7 @@ export class ManagedDuplexSidecar {
       }
     }
     this.activeQueries.set(outputId, abortController);
+    let acquiredAgent: FxAgent | null = null;
 
     try {
       const config =
@@ -985,6 +1031,7 @@ export class ManagedDuplexSidecar {
         : config.model.trim() || preset.defaultModel;
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
+      acquiredAgent = sidecarAgent;
       const synthesisMode = inferIntelligentUiSynthesisMode(input);
       const synthesisInstructions =
         synthesisMode === 'app'
@@ -1038,6 +1085,10 @@ export class ManagedDuplexSidecar {
 
             return await turn.result;
           });
+          if (abortController.signal.aborted || result.stopReason === 'cancelled') {
+            lastError = 'Intelligent UI synthesis cancelled.';
+            break;
+          }
           if (result.stopReason === 'error') {
             const errCode = result.error?.code;
             const errMsg = result.error?.message || 'Intelligent UI synthesis failed.';
@@ -1049,10 +1100,24 @@ export class ManagedDuplexSidecar {
             lastError = errMsg;
             break;
           }
+          if (
+            result.stopReason !== 'end_turn' &&
+            result.stopReason !== 'max_output_tokens' &&
+            result.stopReason !== 'max_model_turns'
+          ) {
+            lastError =
+              result.error?.message ||
+              `Intelligent UI synthesis stopped with reason: ${result.stopReason}`;
+            break;
+          }
 
           lastError = null;
           break;
         } catch (err) {
+          if (abortController.signal.aborted) {
+            lastError = err instanceof Error ? err.message : 'Intelligent UI synthesis cancelled.';
+            break;
+          }
           const errCode =
             err && typeof err === 'object' && 'code' in err
               ? (err as { code?: unknown }).code
@@ -1108,7 +1173,13 @@ export class ManagedDuplexSidecar {
               }
             }
             const repairResult = await repairTurn.result;
-            if (repairResult.stopReason !== 'error' && repairedRawText.trim()) {
+            if (
+              !abortController.signal.aborted &&
+              (repairResult.stopReason === 'end_turn' ||
+                repairResult.stopReason === 'max_output_tokens' ||
+                repairResult.stopReason === 'max_model_turns') &&
+              repairedRawText.trim()
+            ) {
               const repairedSanitized = sanitizeInteractiveHtmlApp(
                 repairedRawText,
                 input.theme ?? 'dark',
@@ -1131,6 +1202,10 @@ export class ManagedDuplexSidecar {
         }
       }
 
+      if (abortController.signal.aborted) {
+        throw new Error('Intelligent UI synthesis cancelled.');
+      }
+
       return {
         ok: true,
         outputId,
@@ -1141,6 +1216,9 @@ export class ManagedDuplexSidecar {
         model: activeModel,
       };
     } finally {
+      if (acquiredAgent) {
+        this.releaseAgent(acquiredAgent);
+      }
       this.activeGoogleWireModels.delete(outputId);
       this.activeQueries.delete(outputId);
       if (input.signal) {
@@ -1163,6 +1241,12 @@ export class ManagedDuplexSidecar {
       this.cachedAgent = null;
       this.cachedSignature = null;
       await agent.close().catch(() => {});
+    }
+    if (this.retiringAgents.size > 0) {
+      const retiring = Array.from(this.retiringAgents);
+      this.retiringAgents.clear();
+      this.agentActiveQueryCounts.clear();
+      await Promise.all(retiring.map((agent) => agent.close().catch(() => {})));
     }
   }
 }
