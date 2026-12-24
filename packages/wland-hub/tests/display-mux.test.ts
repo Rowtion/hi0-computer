@@ -8,6 +8,7 @@ import {
   FRAME_BUFFER,
   FRAME_BUFFER_LZ,
   FRAME_CALL,
+  FRAME_COMMIT,
   FRAME_CONN_CLOSE,
   FRAME_CONN_OPEN,
   FRAME_EVENT,
@@ -851,7 +852,15 @@ function encodeRectBufferLz(
   return b;
 }
 
-test('DisplayProtocolLedger retains immutable full-buffer frames zero-copy and copies mutable, bundled, or pooled-slab frames', () => {
+function encodeCommit(conn: number, surface: number): Buffer {
+  const b = Buffer.alloc(25);
+  b[0] = FRAME_COMMIT;
+  b.writeUInt32LE(conn, 1);
+  b.writeUInt32LE(surface, 5);
+  return b;
+}
+
+test('DisplayProtocolLedger retains high-utilization immutable frames zero-copy and copies mutable, equal-sized bundled, or pooled-slab frames', () => {
   // 1. Immutable full-buffer FRAME_BUFFER retained zero-copy
   const ledger = new DisplayProtocolLedger();
   const fullRaw = encodeRectBuffer(1, 1, 64, 64, 0, 0, 64, 64, 0x11);
@@ -871,7 +880,47 @@ test('DisplayProtocolLedger retains immutable full-buffer frames zero-copy and c
   assert.equal(snapLz[1], lzPatch, 'Immutable full-buffer FRAME_BUFFER_LZ must be retained zero-copy');
   assert.equal(snapLz[1].buffer, lzPatch.buffer);
 
-  // 3. Mutable caller (default immutable: false) defensively copies
+  // 3. Coalesced FRAME_BUFFER_LZ + 25-byte FRAME_COMMIT (>=80% utilization) retained zero-copy
+  const coalescedLedger = new DisplayProtocolLedger();
+  const lzBody = encodeRectBufferLz(1, 5, 1920, 1080, 0, 0, 1920, 1080, 128 * 1024, 0x77);
+  const commit = encodeCommit(1, 5);
+  const coalesced = Buffer.from(new ArrayBuffer(lzBody.length + commit.length));
+  lzBody.copy(coalesced, 0);
+  commit.copy(coalesced, lzBody.length);
+  coalescedLedger.ingest(coalesced, { immutable: true });
+  const snapCoalesced = coalescedLedger.buildSnapshotFrames();
+  assert.equal(snapCoalesced.length, 1);
+  assert.equal(
+    snapCoalesced[0].buffer,
+    coalesced.buffer,
+    'Coalesced FRAME_BUFFER_LZ + FRAME_COMMIT must be retained zero-copy',
+  );
+  assert.equal(snapCoalesced[0].byteOffset, 0);
+  assert.equal(snapCoalesced[0].byteLength, lzBody.length);
+  assert.equal(snapCoalesced[0][45], 0x77);
+
+  // 4. Coalesced leading 65-byte FRAME_SURFACE + FRAME_BUFFER_LZ (non-zero byteOffset, >=80% utilization) retained zero-copy
+  const surface = encodeSurface(1, 6);
+  const lzAfterSurface = encodeRectBufferLz(1, 6, 1920, 1080, 0, 0, 1920, 1080, 1024, 0x88);
+  const surfacePlusLz = Buffer.from(new ArrayBuffer(surface.length + lzAfterSurface.length));
+  surface.copy(surfacePlusLz, 0);
+  lzAfterSurface.copy(surfacePlusLz, surface.length);
+  coalescedLedger.ingest(surfacePlusLz, { immutable: true });
+  const snapSurfaceLz = coalescedLedger.buildSnapshotFrames();
+  const retainedLzAfterSurface = snapSurfaceLz.find(
+    (f) => f[0] === FRAME_BUFFER_LZ && f.readUInt32LE(5) === 6,
+  );
+  assert.ok(retainedLzAfterSurface, 'Must retain FRAME_BUFFER_LZ after leading FRAME_SURFACE');
+  assert.equal(
+    retainedLzAfterSurface.buffer,
+    surfacePlusLz.buffer,
+    'Leading FRAME_SURFACE + dominant FRAME_BUFFER_LZ must be retained zero-copy',
+  );
+  assert.equal(retainedLzAfterSurface.byteOffset, surface.length);
+  assert.equal(retainedLzAfterSurface.byteLength, lzAfterSurface.length);
+  assert.equal(retainedLzAfterSurface[45], 0x88);
+
+  // 5. Mutable caller (default immutable: false) defensively copies
   const mutableLedger = new DisplayProtocolLedger();
   const mutableFrame = encodeRectBuffer(1, 2, 16, 16, 0, 0, 16, 16, 0x33);
   mutableLedger.ingest(mutableFrame);
@@ -882,22 +931,23 @@ test('DisplayProtocolLedger retains immutable full-buffer frames zero-copy and c
   assert.notEqual(snapMutable[0].buffer, mutableFrame.buffer);
   assert.equal(snapMutable[0][37], 0x33, 'Mutating source buffer after default ingest must not affect ledger');
 
-  // 4. Multi-frame bundle with immutable: true copies each sub-frame so bundle backing buffer is not pinned
+  // 6. Equal-sized multi-frame bundle (<80% utilization each) with immutable: true copies each sub-frame
   const bundleLedger = new DisplayProtocolLedger();
   const f1 = encodeRectBuffer(1, 3, 16, 16, 0, 0, 16, 16, 0x44);
-  const f2 = encodeRectBuffer(1, 3, 16, 16, 0, 0, 4, 4, 0x55);
+  const f2 = encodeRectBuffer(1, 4, 16, 16, 0, 0, 16, 16, 0x55);
+  assert.equal(f1.length, f2.length);
   const bundle = Buffer.from(new ArrayBuffer(f1.length + f2.length));
   f1.copy(bundle, 0);
   f2.copy(bundle, f1.length);
   bundleLedger.ingest(bundle, { immutable: true });
   const snapBundle = bundleLedger.buildSnapshotFrames();
   assert.equal(snapBundle.length, 2);
-  assert.notEqual(snapBundle[0].buffer, bundle.buffer, 'Bundled frame 0 must not pin shared bundle buffer');
-  assert.notEqual(snapBundle[1].buffer, bundle.buffer, 'Bundled frame 1 must not pin shared bundle buffer');
+  assert.notEqual(snapBundle[0].buffer, bundle.buffer, 'Equal-sized bundled frame 0 must not pin shared bundle buffer');
+  assert.notEqual(snapBundle[1].buffer, bundle.buffer, 'Equal-sized bundled frame 1 must not pin shared bundle buffer');
   assert.equal(snapBundle[0][37], 0x44);
   assert.equal(snapBundle[1][37], 0x55);
 
-  // 5. Sub-slice from a larger slab (like Node's 8 KiB Buffer pool) with immutable: true copies defensively
+  // 7. Sub-slice from a larger slab (like Node's 8 KiB Buffer pool) with immutable: true copies defensively
   const slabLedger = new DisplayProtocolLedger();
   const slab = Buffer.alloc(8192);
   const smallFrame = encodeRectBuffer(1, 4, 4, 4, 0, 0, 4, 4, 0x66);
@@ -1064,6 +1114,207 @@ test('DisplayMux safely evicts a stalled viewer during direct Map.values() fan-o
     v1?.close();
     v2?.close();
     v3?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('DisplayMux streams snapshot frames in order to late viewers and aborts mid-replay on buffer limit or close', async () => {
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  const baseFrame = encodeRectBufferLz(7, 2, 100, 100, 0, 0, 100, 100, 2048, 0x1a);
+  const patchFrame = encodeRectBufferLz(7, 2, 100, 100, 0, 0, 10, 10, 256, 0x2b);
+
+  mockUpstream.on('connection', (ws) => {
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(7),
+              encodeSurface(7, 2),
+              baseFrame,
+              patchFrame,
+              encodeEvent(13),
+            ]),
+            { binary: true },
+          );
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  let stallNextViewer = false;
+  let closeNextViewerMidReplay = false;
+  let stalledReplaySendCount = 0;
+  let closedReplaySendCount = 0;
+
+  frontWss.on('connection', (ws) => {
+    if (stallNextViewer) {
+      stallNextViewer = false;
+      let buffered = 0;
+      Object.defineProperty(ws, 'bufferedAmount', {
+        get: () => buffered,
+        configurable: true,
+      });
+      const origSend = ws.send.bind(ws);
+      ws.send = ((...args: Parameters<WebSocket['send']>) => {
+        stalledReplaySendCount += 1;
+        if (stalledReplaySendCount === 2) {
+          buffered = 33 * 1024 * 1024;
+        }
+        return origSend(...args);
+      }) as WebSocket['send'];
+    } else if (closeNextViewerMidReplay) {
+      closeNextViewerMidReplay = false;
+      const origSend = ws.send.bind(ws);
+      ws.send = ((...args: Parameters<WebSocket['send']>) => {
+        closedReplaySendCount += 1;
+        const result = origSend(...args);
+        if (closedReplaySendCount === 1) {
+          ws.close();
+        }
+        return result;
+      }) as WebSocket['send'];
+    }
+    mux.attachViewer(ws, 'local-console');
+  });
+
+  let v1: WebSocket | null = null;
+  let v2: WebSocket | null = null;
+  let v3: WebSocket | null = null;
+  let v4: WebSocket | null = null;
+  try {
+    // 1. Primary viewer triggers upstream init & sync
+    v1 = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    await new Promise<void>((resolve) => {
+      v1!.on('open', () => v1!.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      v1!.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve();
+        }
+      });
+    });
+
+    // 2. Late viewer receives each snapshot frame individually in exact order (no Buffer.concat)
+    const lateMessages: Buffer[] = [];
+    v2 = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    await new Promise<void>((resolve) => {
+      v2!.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        lateMessages.push(b);
+        if (b[0] === FRAME_EVENT && b.readUInt16LE(1) === 13) {
+          resolve();
+        }
+      });
+    });
+
+    assert.equal(lateMessages.length, 6, 'Late viewer must receive 6 individual streamed snapshot frames');
+    assert.deepEqual(
+      lateMessages.map((m) => m[0]),
+      [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_BUFFER_LZ, FRAME_BUFFER_LZ, FRAME_EVENT],
+    );
+    assert.equal(lateMessages[3].equals(baseFrame), true, 'Base FRAME_BUFFER_LZ must match exactly');
+    assert.equal(lateMessages[4].equals(patchFrame), true, 'Patch FRAME_BUFFER_LZ must match exactly');
+    assert.equal(lateMessages[5].readUInt16LE(1), 13, 'Final frame must be EVENT_OP_SYNCED');
+
+    // 3. Viewer crossing 32 MiB buffer limit mid-replay stops immediately and is closed with 1008
+    stallNextViewer = true;
+    v3 = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    const v3Messages: Buffer[] = [];
+    v3.on('message', (d) => v3Messages.push(Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer)));
+    const v3CloseCode = await new Promise<number>((resolve) => v3!.once('close', (code) => resolve(code)));
+    assert.equal(v3CloseCode, 1008, 'Stalled replay viewer must be closed with policy violation 1008');
+    assert.equal(stalledReplaySendCount, 2, 'Replay must stop immediately once bufferedAmount exceeds 32 MiB');
+    assert.equal(
+      v3Messages.some((m) => m[0] === FRAME_EVENT && m.readUInt16LE(1) === 13),
+      false,
+      'Stalled replay viewer must not receive EVENT_OP_SYNCED',
+    );
+
+    // 4. Viewer closing mid-replay stops sending remaining frames
+    closeNextViewerMidReplay = true;
+    v4 = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    await waitForCondition(() => closedReplaySendCount === 1);
+    await new Promise<void>((r) => setTimeout(r, 20));
+    assert.equal(closedReplaySendCount, 1, 'Replay must stop immediately when viewer readyState leaves OPEN');
+  } finally {
+    v1?.close();
+    v2?.close();
+    v3?.close();
+    v4?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('DisplayMux disables perMessageDeflate on default upstream WebSocket connections', async () => {
+  let upstreamExtensions: string | undefined = 'unset';
+  const mockUpstream = new WebSocketServer({
+    port: 0,
+    host: '127.0.0.1',
+    perMessageDeflate: true,
+  });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws, req) => {
+    upstreamExtensions = req.headers['sec-websocket-extensions'];
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(encodeEvent(13), { binary: true });
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+  frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+  const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+  try {
+    await new Promise<void>((resolve) => {
+      viewer.on('open', () => viewer.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      viewer.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve();
+        }
+      });
+    });
+
+    assert.equal(
+      upstreamExtensions?.includes('permessage-deflate') ?? false,
+      false,
+      `Default upstream WebSocket must disable perMessageDeflate, got header: ${String(upstreamExtensions)}`,
+    );
+  } finally {
+    viewer.close();
     mux.close();
     await new Promise<void>((r) => frontWss.close(() => r()));
     await new Promise<void>((r) => mockUpstream.close(() => r()));
