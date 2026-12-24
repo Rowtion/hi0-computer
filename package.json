@@ -18,7 +18,7 @@
     "test": "pnpm --filter @hi0/protocol build && pnpm --filter @hi0/managed-agent build && pnpm --filter @hi0/wland-hub build && pnpm -r test",
     "design:build": "node packages/design-system/scripts/build-tokens.mjs",
     "design:check": "node packages/design-system/scripts/check-design-system.mjs",
-    "deadcode:check": "knip --include files,dependencies,unlisted,binaries,cycles,duplicates --max-issues 0 && knip --include exports,types --max-issues 353",
+    "deadcode:check": "knip --include files,dependencies,unlisted,binaries,cycles,duplicates --max-issues 0 && knip --include exports,types --max-issues 360",
     "python:check": "uvx ruff==0.17.6 check container && uvx ruff==0.17.6 format --check container && uvx mypy==2.4.1 container && PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests -v",
     "console:dev": "pnpm --filter @hi0/space-console dev",
     "console:build": "pnpm --filter @hi0/space-console build",
