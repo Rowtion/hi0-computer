@@ -118,6 +118,8 @@
   "desktop.launcher.manageTileAria": "{{title}} · Manage",
   "desktop.window.controlsAria": "Window controls",
   "drawer.action.allowDomain": "Allow",
+  "drawer.action.manageFirewall": "Manage",
+  "drawer.action.manageFirewallAria": "Open Network & Firewall settings",
   "drawer.state.blockedDomain": "Blocked {{domain}}",
   "desktop.launcher.emptyCategory": "No installed apps in this category",
   "desktop.uninstall.title": "Uninstall “{{name}}”",

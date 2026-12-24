@@ -3321,6 +3321,7 @@ export function App() {
             onNeedsYouCountChange={setIslandNeedsYouCount}
             takeoverReason={takeoverReason}
             blockedNotice={blockedNotice}
+            onOpenNetworkSettings={() => openSettingsAt('network')}
             onDismissBlocked={() => setBlockedNotice(null)}
             onHandback={handleHandback}
             onLockHuman={handleLockHuman}
@@ -3859,6 +3860,7 @@ export function App() {
             resetting={resetting}
             onResetVm={() => void handleResetVm()}
             workspaceDir={workspaceDir}
+            egressMode={hubStatus.egressMode}
             vmResources={vmResources}
             vmGpu={vmGpu}
             onAgentChanged={() => {

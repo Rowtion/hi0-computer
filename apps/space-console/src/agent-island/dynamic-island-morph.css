@@ -456,6 +456,30 @@
   background: #6ee7b7;
 }
 
+.hi0-di-alert__link {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hi0-border-strong);
+  background: transparent;
+  color: var(--hi0-accent-text, var(--hi0-accent));
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+.hi0-di-alert__link:hover {
+  background: var(--hi0-accent-soft);
+  border-color: color-mix(in oklab, var(--hi0-accent) 40%, var(--hi0-border));
+}
+.hi0-di-alert__link:focus-visible {
+  outline: 2px solid var(--hi0-accent);
+  outline-offset: 2px;
+}
+
 /* Expanded Morphed Card Body */
 .hi0-di-expanded {
   box-sizing: border-box;
