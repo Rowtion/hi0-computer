@@ -128,6 +128,7 @@ export interface HostBrowserLike {
     cb: (frame: HostBrowserFrameEvent) => void,
     options?: HostBrowserFrameSubscribeOptions,
   ): () => void;
+  notifyFrameSubscriberReady?(): void;
   ensureScreencast?(): Promise<void>;
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void;
   dispatchInput(
@@ -776,12 +777,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
                 meta.framesInFlight += 1;
                 client.send(frame.packet, { binary: true }, () => {
                   meta.framesInFlight = Math.max(0, meta.framesInFlight - 1);
+                  hostBrowser.notifyFrameSubscriberReady?.();
                 });
               } else {
                 client.send(frame.packet, { binary: true });
               }
             } catch {
               meta.framesInFlight = Math.max(0, meta.framesInFlight - 1);
+              hostBrowser.notifyFrameSubscriberReady?.();
             }
           }
         },
@@ -1119,6 +1122,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const hadDesktopBefore = hasDesktopFrameClients();
     wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
     ensureSubscriptions();
+    if (!stateOnly) {
+      hostBrowser.notifyFrameSubscriberReady?.();
+    }
     void sendInitialWsSnapshot(ws, stateOnly);
     if (wsClients.size > 1 && hasDesktopFrameClients() !== hadDesktopBefore) {
       broadcastViewerPresenceUpdate(ws);
@@ -1139,6 +1145,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       const removed = wsClients.get(ws);
       if (!removed || !wsClients.delete(ws)) return;
       teardownSubscriptionsIfIdle();
+      if (!removed.stateOnly) {
+        hostBrowser.notifyFrameSubscriberReady?.();
+      }
       if (wsClients.size > 0 && isDesktopFrameClient(removed) && !hasDesktopFrameClients()) {
         broadcastViewerPresenceUpdate();
       }

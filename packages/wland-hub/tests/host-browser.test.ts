@@ -2132,6 +2132,252 @@ test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-h
   }
 });
 
+test('HostBrowserManager: notifyFrameSubscriberReady wakes deferred CDP ACKs immediately, guards edge cases, and frames screencast packets in a single buffer', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-ack-wake-zerocopy-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const cdpSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const ackWaiters = new Map<number, (atMs: number) => void>();
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+  let activeCdpSocket: import('ws').WebSocket | null = null;
+  let targetCounter = 0;
+
+  wss.on('connection', (ws) => {
+    activeCdpSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+      cdpSent.push({ method: msg.method, params: msg.params, sessionId: msg.sessionId });
+      if (msg.method === 'Page.screencastFrameAck') {
+        const ackId = Number(msg.params?.sessionId);
+        const waiter = ackWaiters.get(ackId);
+        if (waiter) {
+          ackWaiters.delete(ackId);
+          waiter(performance.now());
+        }
+      }
+      if (msg.method === 'Target.getTargets') {
+        const infos = [];
+        for (let i = 1; i <= Math.max(1, targetCounter); i += 1) {
+          infos.push({ targetId: `T${i}`, type: 'page', title: `Tab ${i}`, url: 'about:blank' });
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        targetCounter += 1;
+        const tid = `T${targetCounter}`;
+        const sid = `S${targetCounter}`;
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: sid,
+              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url: 'about:blank' },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        ws.send(JSON.stringify({ id: msg.id, result: { currentIndex: 0, entries: [{ id: 1, url: 'about:blank', title: '' }] } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      targetCounter = 1;
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33445,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  try {
+    await mgr.newTab('https://example.com');
+    let backpressured = false;
+    const receivedFrames: HostBrowserFrameEvent[] = [];
+    const unsub = mgr.subscribeFrames(
+      (f) => receivedFrames.push(f),
+      { isBackpressured: () => backpressured },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    const startSc1 = cdpSent.find((c) => c.method === 'Page.startScreencast');
+    assert.ok(startSc1?.sessionId, 'Expected Page.startScreencast sessionId');
+    const sid1 = startSc1.sessionId;
+
+    // 1. Deferred ACK wakes immediately on notifyFrameSubscriberReady (< 20ms vs 35ms poll)
+    backpressured = true;
+    const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    activeCdpSocket!.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: sid1,
+        params: { sessionId: 101, data: tinyJpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 101).length,
+      0,
+      'ACK must remain deferred while backpressured',
+    );
+
+    // Calling notifyFrameSubscriberReady while still backpressured is a no-op
+    mgr.notifyFrameSubscriberReady();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 101).length,
+      0,
+      'ACK must not flush while subscriber is still backpressured',
+    );
+
+    const ack101Promise = new Promise<number>((resolve) => ackWaiters.set(101, resolve));
+    backpressured = false;
+    const wakeStart = performance.now();
+    mgr.notifyFrameSubscriberReady();
+    const ack101At = await ack101Promise;
+    const wakeLatencyMs = ack101At - wakeStart;
+    assert.ok(
+      wakeLatencyMs < 20,
+      `Expected immediate ACK wake (<20ms, vs 35ms poll), got ${wakeLatencyMs.toFixed(2)}ms`,
+    );
+
+    // Wait past the 35ms fallback timer to verify no duplicate ACK is sent
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 101).length,
+      1,
+      'Deferred ACK must not fire twice after immediate wake',
+    );
+
+    // 2. No-op when deferredAck is null
+    const acksBeforeNoop = cdpSent.filter((c) => c.method === 'Page.screencastFrameAck').length;
+    mgr.notifyFrameSubscriberReady();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.screencastFrameAck').length,
+      acksBeforeNoop,
+      'notifyFrameSubscriberReady with no deferredAck must be a no-op',
+    );
+
+    // 3. Single-buffer wire framing parity & tabSnapshots immutability
+    const sampleJpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x03, 0x20, 0x05, 0x00, 0x01]),
+      Buffer.from('host-browser-zero-copy-frame-payload-0123456789abcdef', 'utf8'),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    activeCdpSocket!.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: sid1,
+        params: {
+          sessionId: 102,
+          data: sampleJpeg.toString('base64'),
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(receivedFrames.length, 1);
+    const frame = receivedFrames[0]!;
+    assert.equal(Buffer.isBuffer(frame.packet), true);
+    assert.equal(Buffer.isBuffer(frame.jpeg), true);
+    assert.equal(
+      frame.jpeg.buffer,
+      frame.packet.buffer,
+      'frame.jpeg must be a zero-copy subarray view over frame.packet',
+    );
+    assert.equal(
+      frame.jpeg.byteOffset,
+      frame.packet.byteOffset + HOST_BROWSER_FRAME_HEADER_BYTES,
+      'frame.jpeg must begin immediately after the 10-byte wire header',
+    );
+    assert.deepEqual(frame.jpeg, sampleJpeg);
+    const expectedPacket = encodeHostBrowserFrame(frame.width, frame.height, frame.seq, sampleJpeg);
+    assert.deepEqual(frame.packet, expectedPacket, 'Single-buffer packet must match encodeHostBrowserFrame byte-for-byte');
+    const decoded = decodeHostBrowserFrame(frame.packet);
+    assert.ok(decoded);
+    assert.equal(decoded.width, frame.width);
+    assert.equal(decoded.height, frame.height);
+    assert.equal(decoded.seq, frame.seq);
+    assert.deepEqual(decoded.jpeg, sampleJpeg);
+
+    const snapshot = await mgr.getTabSnapshot(frame.targetId, { maxAgeMs: 60_000 });
+    assert.ok(snapshot, 'Expected cached tab snapshot from screencast frame');
+    assert.deepEqual(snapshot.buffer, sampleJpeg);
+    assert.deepEqual(frame.packet, expectedPacket, 'Cached snapshot must not mutate packet bytes');
+
+    // 4. Stale session edge case: tab switch invalidates deferred ACK on old session
+    backpressured = true;
+    activeCdpSocket!.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: sid1,
+        params: { sessionId: 103, data: tinyJpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    await mgr.newTab('https://example.org');
+    await new Promise((r) => setTimeout(r, 30));
+    backpressured = false;
+    mgr.notifyFrameSubscriberReady();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 103).length,
+      0,
+      'Deferred ACK from previous screencast session must not fire after tab switch',
+    );
+
+    unsub();
+    await mgr.stop();
+    // 5. Stopped browser edge case: safe no-op
+    mgr.notifyFrameSubscriberReady();
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserManager.dispatchInput attaches commands on keyDown only', async () => {
   // Pure unit checks (CDP modifiers: Alt=1, Control=2, Meta=4, Shift=8)
   assert.deepEqual(resolveCdpEditCommands('v', 4), ['Paste']);

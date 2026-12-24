@@ -2139,3 +2139,118 @@ hi0.app.open_sources(["javascript:alert(1)"])
     rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('host-browser-routes: signals notifyFrameSubscriberReady on send completion, send error, and frame client attach/detach', async () => {
+  const mock = createMockHostBrowser();
+  await mock.browser.ensureStarted();
+
+  let readyNotifications = 0;
+  let lastBackpressuredProbe: (() => boolean) | undefined;
+  const origSubscribeFrames = mock.browser.subscribeFrames.bind(mock.browser);
+  mock.browser.subscribeFrames = (cb, opts) => {
+    lastBackpressuredProbe = opts?.isBackpressured;
+    return origSubscribeFrames(cb, opts);
+  };
+  mock.browser.notifyFrameSubscriberReady = () => {
+    readyNotifications += 1;
+  };
+
+  const controller = createHostBrowserRouteController({
+    hostBrowser: mock.browser,
+    canForwardInput: () => true,
+    shadowClientId: '__hi0_shadow__',
+    isValidShadowAuthToken: () => false,
+    readJsonBody: async () => ({}),
+    sendJson: () => undefined,
+  });
+
+  const { WebSocketServer } = await import('ws');
+  const httpServer = createHttpServer();
+  const wss = new WebSocketServer({ server: httpServer });
+  wss.on('connection', (ws, req) => {
+    const reqUrl = new URL(req.url ?? '/ws/host-browser', 'http://127.0.0.1');
+    controller.attachWebSocket(ws, reqUrl, { readOnly: false });
+  });
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', () => r()));
+  const port = (httpServer.address() as { port: number }).port;
+
+  try {
+    // 1. stateOnly client attach/detach must NOT trigger notifyFrameSubscriberReady
+    const stateWs = new WebSocket(`ws://127.0.0.1:${port}/ws/host-browser?stateOnly=1`);
+    await new Promise<void>((r) => stateWs.once('open', () => r()));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(readyNotifications, 0, 'stateOnly client attach must not wake frame backpressure');
+    stateWs.close();
+    await new Promise<void>((r) => stateWs.once('close', () => r()));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(readyNotifications, 0, 'stateOnly client detach must not wake frame backpressure');
+
+    // 2. Real frame client attach triggers notifyFrameSubscriberReady
+    const frameWs = new WebSocket(`ws://127.0.0.1:${port}/ws/host-browser`);
+    const binaryFrames: Buffer[] = [];
+    frameWs.on('message', (data, isBinary) => {
+      if (isBinary) {
+        binaryFrames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+      }
+    });
+    await new Promise<void>((r) => frameWs.once('open', () => r()));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(readyNotifications, 1, 'Frame client attach must signal notifyFrameSubscriberReady');
+    assert.equal(typeof lastBackpressuredProbe, 'function');
+    assert.equal(lastBackpressuredProbe!(), false);
+
+    // 3. Sending a frame via real WebSocket triggers notifyFrameSubscriberReady in client.send callback
+    const beforeSend = readyNotifications;
+    const sampleJpeg = Buffer.from([0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9]);
+    mock.emitFrame(sampleJpeg, 800, 600);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(binaryFrames.length, 1, 'Frame client should receive binary packet');
+    assert.ok(
+      readyNotifications > beforeSend,
+      `Expected notifyFrameSubscriberReady after client.send completion (before=${beforeSend}, after=${readyNotifications})`,
+    );
+    assert.equal(lastBackpressuredProbe!(), false, 'framesInFlight must decrement back to 0');
+
+    // 4. Synchronous client.send throw also triggers notifyFrameSubscriberReady
+    const throwingSocketHandlers = new Map<string, (...args: unknown[]) => void>();
+    const throwingSocket = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (payload: unknown) => {
+        if (Buffer.isBuffer(payload)) {
+          throw new Error('simulated send failure');
+        }
+      },
+      on: (ev: string, fn: (...args: unknown[]) => void) => {
+        throwingSocketHandlers.set(ev, fn);
+      },
+      close: () => undefined,
+    } as unknown as WebSocket;
+    controller.attachWebSocket(throwingSocket, new URL('http://127.0.0.1/ws/host-browser'), {
+      readOnly: false,
+    });
+    const beforeThrow = readyNotifications;
+    mock.emitFrame(sampleJpeg, 800, 600);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      readyNotifications >= beforeThrow + 2,
+      'Both real WS send callback and throwing socket catch block must signal notifyFrameSubscriberReady',
+    );
+    throwingSocketHandlers.get('close')?.();
+
+    // 5. Frame client detach triggers notifyFrameSubscriberReady
+    const beforeDetach = readyNotifications;
+    frameWs.close();
+    await new Promise<void>((r) => frameWs.once('close', () => r()));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      readyNotifications > beforeDetach,
+      'Frame client detach must signal notifyFrameSubscriberReady',
+    );
+  } finally {
+    controller.close();
+    await new Promise<void>((r) => wss.close(() => r()));
+    await new Promise<void>((r) => httpServer.close(() => r()));
+  }
+});
+
