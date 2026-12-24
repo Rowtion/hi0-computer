@@ -394,6 +394,7 @@ private final class RotatingFileLogger: @unchecked Sendable {
 }
 
 private let hi0ShellCommandPrefix = "__HI0_SHELL_CMD__ "
+private let hi0HubListeningPrefix = "[hi0-hub] listening"
 
 private struct ShellWakeCommand: Decodable {
     let action: String
@@ -549,8 +550,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var webViewLoadInFlight = false
     private var webViewLoadRetryAttempts = 0
     private var webViewRetryWorkItem: DispatchWorkItem?
+    private var hubWaitWorkItem: DispatchWorkItem?
     private let maxWebViewLoadRetryAttempts = 3
     private var loadingStarted = false
+    private var pendingStartupError: (title: String, detail: String)?
+    private var pendingShowMainWindow = false
     private var hubRestartAttempts = 0
     private var isTerminating = false
     private var userHidWindow = false
@@ -813,6 +817,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         setupMenu()
         setupStatusItem()
+        // Overlap local Hub startup with WKWebView and window construction; any early error
+        // or show request is deferred until window and webView finish initializing below.
+        ensureHubAndLoad()
 
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
@@ -986,10 +993,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.contentView = containerView
         syncShellBackgroundLayers()
 
-        if showWindowOnLaunch {
+        if let pendingError = pendingStartupError {
+            pendingStartupError = nil
+            showStartupErrorPage(title: pendingError.title, detail: pendingError.detail)
+        } else if showWindowOnLaunch || pendingShowMainWindow {
+            pendingShowMainWindow = false
             showMainWindow()
         }
-        ensureHubAndLoad()
     }
 
     private func resolvedCanvasColor() -> NSColor {
@@ -1139,6 +1149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         logShell("applicationWillTerminate")
         isTerminating = true
         cancelPendingHideUnload()
+        cancelPendingHubWait()
         cancelPendingWebViewRetry(resetAttempts: true)
         if let observer = activateObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
@@ -1871,7 +1882,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hideUnloadWorkItem = nil
     }
 
+    private func cancelPendingHubWait() {
+        hubWaitWorkItem?.cancel()
+        hubWaitWorkItem = nil
+    }
+
     private func loadHubIntoWindowIfNeeded() {
+        guard webView != nil else { return }
         if hubReady {
             if !webViewLoadedHub && !webViewLoadInFlight {
                 cancelPendingWebViewRetry(resetAttempts: false)
@@ -1885,6 +1902,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showMainWindow() {
+        guard window != nil, webView != nil else {
+            pendingShowMainWindow = true
+            return
+        }
+        pendingShowMainWindow = false
         cancelPendingHideUnload()
         userHidWindow = false
         dismissedWakeSessionKey = nil
@@ -1914,7 +1936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         sessionKey: String?,
         reason: String?
     ) {
-        guard !isTerminating else { return }
+        guard !isTerminating, window != nil, webView != nil else { return }
         if let key = sessionKey, !key.isEmpty {
             lastWakeSessionKey = key
         }
@@ -1987,6 +2009,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         )
                     }
                     return
+                }
+            }
+            if trimmed.hasPrefix(hi0HubListeningPrefix) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleHubListeningSignal()
                 }
             }
         }
@@ -2218,6 +2245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showBootPage() {
+        guard webView != nil else { return }
         webViewLoadInFlight = false
         webViewLoadedHub = false
         let s = shellStrings
@@ -2337,9 +2365,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func showStartupErrorPage(title: String, detail: String) {
         cancelPendingHideUnload()
+        cancelPendingHubWait()
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewLoadInFlight = false
         webViewLoadedHub = false
+        guard window != nil, webView != nil else {
+            pendingStartupError = (title: title, detail: detail)
+            return
+        }
+        pendingStartupError = nil
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
@@ -2681,6 +2715,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func ensureHubAndLoad() {
+        pendingStartupError = nil
+        cancelPendingHubWait()
         if let invalidReason = invalidExternalHubReason {
             logShell("invalid external Hub configuration: \(invalidReason)")
             showStartupErrorPage(
@@ -2690,6 +2726,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         if isExternalHubMode {
+            waitForHubAndLoad(attemptsRemaining: 80)
+            return
+        }
+        if isLocalPortAvailable(hubPort) {
+            if !startHubProcess() {
+                return
+            }
             waitForHubAndLoad(attemptsRemaining: 80)
             return
         }
@@ -3184,64 +3227,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }.resume()
     }
 
-    private func waitForHubAndLoad(attemptsRemaining: Int) {
-        if hubReady || loadingStarted || isResolvingExternalHubAuth { return }
+    private func handleHubListeningSignal() {
+        guard !isTerminating, !hubReady, !loadingStarted, !isResolvingExternalHubAuth else { return }
         checkStatus { [weak self] probe in
-            guard let self else { return }
+            guard let self, !self.isTerminating else { return }
             if case .ready(let needsOnboarding, let authRequired) = probe {
-                if self.isExternalHubMode {
-                    guard !self.hubReady && !self.loadingStarted && !self.isResolvingExternalHubAuth else { return }
-                    if !authRequired {
-                        self.externalHubAuth = .noAuth
-                        self.loadingStarted = true
-                        self.hubReady = true
-                        self.hubRestartAttempts = 0
-                        self.logShell("external hub ready url=\(self.hubURL.absoluteString) authRequired=false")
-                        self.refreshStatusMenuTitles()
-                        if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
-                            self.showMainWindow()
-                        }
-                        return
-                    }
-                    self.isResolvingExternalHubAuth = true
-                    self.resolveExternalHubAuthAsync { [weak self] resolvedAuth in
-                        guard let self, !self.isTerminating else { return }
-                        self.isResolvingExternalHubAuth = false
-                        guard let resolvedAuth else {
-                            self.logShell("external hub auth resolution failed for \(self.hubURL.absoluteString)")
-                            let dataPath = formatPathForUserDisplay(self.dataDirInfo.url)
-                            self.showStartupErrorPage(
-                                title: self.currentLocale.hasPrefix("en")
-                                    ? "Preview Hub Authentication Required"
-                                    : "外部预览服务需要身份认证",
-                                detail: self.currentLocale.hasPrefix("en")
-                                    ? "Connected to \(self.hubURL.absoluteString), but no valid session or MCP token was found in \(dataPath). Pass HI0_HUB_SESSION_TOKEN or ensure \(dataPath)/users.json is initialized, then click Retry."
-                                    : "已检测到 \(self.hubURL.absoluteString)，但在 \(dataPath) 中未找到有效的会话令牌或 MCP 用户令牌。请传入 HI0_HUB_SESSION_TOKEN 或确认 \(dataPath)/users.json 已初始化后点击重试。"
-                            )
-                            return
-                        }
-                        self.externalHubAuth = resolvedAuth
-                        self.loadingStarted = true
-                        self.hubReady = true
-                        self.hubRestartAttempts = 0
-                        self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
-                        self.refreshStatusMenuTitles()
-                        if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
-                            self.showMainWindow()
-                        }
-                    }
+                self.handleHubReadyProbe(needsOnboarding: needsOnboarding, authRequired: authRequired)
+            }
+        }
+    }
+
+    private func handleHubReadyProbe(needsOnboarding: Bool, authRequired: Bool) {
+        if isExternalHubMode {
+            guard !hubReady && !loadingStarted && !isResolvingExternalHubAuth else { return }
+            if !authRequired {
+                cancelPendingHubWait()
+                externalHubAuth = .noAuth
+                loadingStarted = true
+                hubReady = true
+                hubRestartAttempts = 0
+                logShell("external hub ready url=\(hubURL.absoluteString) authRequired=false")
+                refreshStatusMenuTitles()
+                if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
+                    showMainWindow()
+                }
+                return
+            }
+            isResolvingExternalHubAuth = true
+            resolveExternalHubAuthAsync { [weak self] resolvedAuth in
+                guard let self, !self.isTerminating else { return }
+                self.isResolvingExternalHubAuth = false
+                guard let resolvedAuth else {
+                    self.logShell("external hub auth resolution failed for \(self.hubURL.absoluteString)")
+                    let dataPath = formatPathForUserDisplay(self.dataDirInfo.url)
+                    self.showStartupErrorPage(
+                        title: self.currentLocale.hasPrefix("en")
+                            ? "Preview Hub Authentication Required"
+                            : "外部预览服务需要身份认证",
+                        detail: self.currentLocale.hasPrefix("en")
+                            ? "Connected to \(self.hubURL.absoluteString), but no valid session or MCP token was found in \(dataPath). Pass HI0_HUB_SESSION_TOKEN or ensure \(dataPath)/users.json is initialized, then click Retry."
+                            : "已检测到 \(self.hubURL.absoluteString)，但在 \(dataPath) 中未找到有效的会话令牌或 MCP 用户令牌。请传入 HI0_HUB_SESSION_TOKEN 或确认 \(dataPath)/users.json 已初始化后点击重试。"
+                    )
                     return
                 }
-                if !self.hubReady && !self.loadingStarted {
-                    self.loadingStarted = true
-                    self.hubReady = true
-                    self.hubRestartAttempts = 0
-                    self.logShell("hub ready port=\(self.hubPort) needsOnboarding=\(needsOnboarding)")
-                    self.refreshStatusMenuTitles()
-                    if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
-                        self.showMainWindow()
-                    }
+                self.cancelPendingHubWait()
+                self.externalHubAuth = resolvedAuth
+                self.loadingStarted = true
+                self.hubReady = true
+                self.hubRestartAttempts = 0
+                self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
+                self.refreshStatusMenuTitles()
+                if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
+                    self.showMainWindow()
                 }
+            }
+            return
+        }
+        if !hubReady && !loadingStarted {
+            cancelPendingHubWait()
+            loadingStarted = true
+            hubReady = true
+            hubRestartAttempts = 0
+            logShell("hub ready port=\(hubPort) needsOnboarding=\(needsOnboarding)")
+            refreshStatusMenuTitles()
+            if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
+                showMainWindow()
+            }
+        }
+    }
+
+    private func waitForHubAndLoad(attemptsRemaining: Int) {
+        if isTerminating || hubReady || loadingStarted || isResolvingExternalHubAuth { return }
+        checkStatus { [weak self] probe in
+            guard let self, !self.isTerminating else { return }
+            if case .ready(let needsOnboarding, let authRequired) = probe {
+                self.handleHubReadyProbe(needsOnboarding: needsOnboarding, authRequired: authRequired)
+                return
+            }
+            if self.hubReady || self.loadingStarted || self.isResolvingExternalHubAuth {
                 return
             }
             if attemptsRemaining <= 0 {
@@ -3270,9 +3333,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 }
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            self.cancelPendingHubWait()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.hubWaitWorkItem = nil
                 self.waitForHubAndLoad(attemptsRemaining: attemptsRemaining - 1)
             }
+            self.hubWaitWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
         }
     }
 }
