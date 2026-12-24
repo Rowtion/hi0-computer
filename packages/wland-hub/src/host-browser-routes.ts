@@ -128,12 +128,14 @@ export interface HostBrowserLike {
     cb: (frame: HostBrowserFrameEvent) => void,
     options?: HostBrowserFrameSubscribeOptions,
   ): () => void;
+  notifyFrameSubscriberReady?(): void;
   ensureScreencast?(): Promise<void>;
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void;
   dispatchInput(
     inputEvent: HostBrowserInputEvent,
     targetId?: string,
   ): Promise<{ ok: boolean; error?: string }>;
+  hasTrackedTarget?(targetId: string): boolean;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -166,6 +168,7 @@ export interface HostBrowserRuntimeBridge {
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
   shouldRouteDefaultCdp(): boolean;
+  hasTrackedTarget?(targetId: string): boolean;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -776,12 +779,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
                 meta.framesInFlight += 1;
                 client.send(frame.packet, { binary: true }, () => {
                   meta.framesInFlight = Math.max(0, meta.framesInFlight - 1);
+                  hostBrowser.notifyFrameSubscriberReady?.();
                 });
               } else {
                 client.send(frame.packet, { binary: true });
               }
             } catch {
               meta.framesInFlight = Math.max(0, meta.framesInFlight - 1);
+              hostBrowser.notifyFrameSubscriberReady?.();
             }
           }
         },
@@ -912,7 +917,89 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
   };
 
-  const handleClientWsMessage = async (clientId: string, raw: string): Promise<void> => {
+  const createClientInputQueue = (clientId: string) => {
+    const queue: HostBrowserInputEvent[] = [];
+    let inFlight = false;
+    let cleared = false;
+
+    const drain = async (): Promise<void> => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        while (!cleared && queue.length > 0) {
+          const next = queue.shift()!;
+          if (closed || !hostBrowser || !isEnabled() || !canForwardInput(clientId)) {
+            queue.length = 0;
+            break;
+          }
+          if (
+            next.type === 'mouse' &&
+            next.eventType === 'mousePressed' &&
+            lastActiveSurface !== 'host-browser'
+          ) {
+            setActiveSurface('host-browser');
+          }
+          try {
+            await hostBrowser.dispatchInput(next);
+          } catch {
+            // Ignore transient input dispatch errors
+          }
+        }
+      } finally {
+        inFlight = false;
+        if (!cleared && queue.length > 0) {
+          void drain();
+        }
+      }
+    };
+
+    const enqueue = (event: HostBrowserInputEvent): void => {
+      if (cleared) return;
+      const last = queue[queue.length - 1];
+      if (
+        event.type === 'mouse' &&
+        event.eventType === 'mouseMoved' &&
+        last?.type === 'mouse' &&
+        last.eventType === 'mouseMoved'
+      ) {
+        queue[queue.length - 1] = event;
+      } else if (
+        event.type === 'wheel' &&
+        last?.type === 'wheel' &&
+        (last.modifiers ?? 0) === (event.modifiers ?? 0)
+      ) {
+        queue[queue.length - 1] = {
+          ...event,
+          deltaX: last.deltaX + event.deltaX,
+          deltaY: last.deltaY + event.deltaY,
+          ...(event.modifiers !== undefined
+            ? { modifiers: event.modifiers }
+            : last.modifiers !== undefined
+              ? { modifiers: last.modifiers }
+              : {}),
+        };
+      } else {
+        queue.push(event);
+      }
+
+      if (!inFlight) {
+        void drain();
+      }
+    };
+
+    const clear = (): void => {
+      cleared = true;
+      queue.length = 0;
+    };
+
+    return { enqueue, clear };
+  };
+
+  const handleClientWsMessage = async (
+    clientId: string,
+    raw: string,
+    enqueueInput: (event: HostBrowserInputEvent) => void,
+  ): Promise<void> => {
     if (!hostBrowser || !isEnabled()) return;
     let parsed: unknown;
     try {
@@ -986,32 +1073,27 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       const x = Number(msg.x);
       const y = Number(msg.y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-      if (eventType === 'mousePressed' && lastActiveSurface !== 'host-browser') {
-        setActiveSurface('host-browser');
-      }
       const rawButton = typeof msg.button === 'string' ? msg.button : undefined;
       const button: HostBrowserMouseButton | undefined =
         rawButton && VALID_MOUSE_BUTTONS.has(rawButton)
           ? (rawButton as HostBrowserMouseButton)
           : undefined;
-      await hostBrowser
-        .dispatchInput({
-          type: 'mouse',
-          eventType: eventType as 'mouseMoved' | 'mousePressed' | 'mouseReleased',
-          x,
-          y,
-          ...(button ? { button } : {}),
-          ...(typeof msg.buttons === 'number' && Number.isFinite(msg.buttons)
-            ? { buttons: msg.buttons }
-            : {}),
-          ...(typeof msg.clickCount === 'number' && Number.isFinite(msg.clickCount)
-            ? { clickCount: msg.clickCount }
-            : {}),
-          ...(typeof msg.modifiers === 'number' && Number.isFinite(msg.modifiers)
-            ? { modifiers: msg.modifiers }
-            : {}),
-        })
-        .catch(() => undefined);
+      enqueueInput({
+        type: 'mouse',
+        eventType: eventType as 'mouseMoved' | 'mousePressed' | 'mouseReleased',
+        x,
+        y,
+        ...(button ? { button } : {}),
+        ...(typeof msg.buttons === 'number' && Number.isFinite(msg.buttons)
+          ? { buttons: msg.buttons }
+          : {}),
+        ...(typeof msg.clickCount === 'number' && Number.isFinite(msg.clickCount)
+          ? { clickCount: msg.clickCount }
+          : {}),
+        ...(typeof msg.modifiers === 'number' && Number.isFinite(msg.modifiers)
+          ? { modifiers: msg.modifiers }
+          : {}),
+      });
       return;
     }
 
@@ -1024,18 +1106,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(deltaX) || !Number.isFinite(deltaY)) {
         return;
       }
-      await hostBrowser
-        .dispatchInput({
-          type: 'wheel',
-          x,
-          y,
-          deltaX,
-          deltaY,
-          ...(typeof msg.modifiers === 'number' && Number.isFinite(msg.modifiers)
-            ? { modifiers: msg.modifiers }
-            : {}),
-        })
-        .catch(() => undefined);
+      enqueueInput({
+        type: 'wheel',
+        x,
+        y,
+        deltaX,
+        deltaY,
+        ...(typeof msg.modifiers === 'number' && Number.isFinite(msg.modifiers)
+          ? { modifiers: msg.modifiers }
+          : {}),
+      });
       return;
     }
 
@@ -1044,21 +1124,19 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       const eventType = typeof msg.eventType === 'string' ? msg.eventType : '';
       if (!VALID_KEY_EVENT_TYPES.has(eventType)) return;
       // Privacy invariant: never log human keystroke payloads
-      await hostBrowser
-        .dispatchInput({
-          type: 'key',
-          eventType: eventType as 'keyDown' | 'keyUp' | 'char',
-          ...(typeof msg.key === 'string' ? { key: msg.key } : {}),
-          ...(typeof msg.code === 'string' ? { code: msg.code } : {}),
-          ...(typeof msg.text === 'string' ? { text: msg.text } : {}),
-          ...(typeof msg.windowsVirtualKeyCode === 'number' && Number.isFinite(msg.windowsVirtualKeyCode)
-            ? { windowsVirtualKeyCode: msg.windowsVirtualKeyCode }
-            : {}),
-          ...(typeof msg.modifiers === 'number' && Number.isFinite(msg.modifiers)
-            ? { modifiers: msg.modifiers }
-            : {}),
-        })
-        .catch(() => undefined);
+      enqueueInput({
+        type: 'key',
+        eventType: eventType as 'keyDown' | 'keyUp' | 'char',
+        ...(typeof msg.key === 'string' ? { key: msg.key } : {}),
+        ...(typeof msg.code === 'string' ? { code: msg.code } : {}),
+        ...(typeof msg.text === 'string' ? { text: msg.text } : {}),
+        ...(typeof msg.windowsVirtualKeyCode === 'number' && Number.isFinite(msg.windowsVirtualKeyCode)
+          ? { windowsVirtualKeyCode: msg.windowsVirtualKeyCode }
+          : {}),
+        ...(typeof msg.modifiers === 'number' && Number.isFinite(msg.modifiers)
+          ? { modifiers: msg.modifiers }
+          : {}),
+      });
     }
   };
 
@@ -1118,7 +1196,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     const hadDesktopBefore = hasDesktopFrameClients();
     wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
+    const inputQueue = createClientInputQueue(clientId);
     ensureSubscriptions();
+    if (!stateOnly) {
+      hostBrowser.notifyFrameSubscriberReady?.();
+    }
     void sendInitialWsSnapshot(ws, stateOnly);
     if (wsClients.size > 1 && hasDesktopFrameClients() !== hadDesktopBefore) {
       broadcastViewerPresenceUpdate(ws);
@@ -1132,13 +1214,17 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ? Buffer.concat(data)
           : Buffer.from(data as ArrayBuffer);
       if (buf.length > MAX_WS_INCOMING_BYTES) return;
-      void handleClientWsMessage(clientId, buf.toString('utf8'));
+      void handleClientWsMessage(clientId, buf.toString('utf8'), inputQueue.enqueue);
     });
 
     const detach = () => {
+      inputQueue.clear();
       const removed = wsClients.get(ws);
       if (!removed || !wsClients.delete(ws)) return;
       teardownSubscriptionsIfIdle();
+      if (!removed.stateOnly) {
+        hostBrowser.notifyFrameSubscriberReady?.();
+      }
       if (wsClients.size > 0 && isDesktopFrameClient(removed) && !hasDesktopFrameClients()) {
         broadcastViewerPresenceUpdate();
       }
@@ -1797,6 +1883,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return lastActiveSurface === 'host-browser';
     },
     shouldRouteDefaultCdp: () => isEnabled(),
+    hasTrackedTarget: (targetId: string) =>
+      isEnabled() && Boolean(hostBrowser?.isRunning() && hostBrowser.hasTrackedTarget?.(targetId)),
     cdpTargets: async () => {
       if (!isEnabled() || !hostBrowser) return [];
       return hostBrowser.cdpTargets();

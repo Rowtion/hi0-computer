@@ -1,134 +1,40 @@
-export type AgentOrbPreset =
-  | 'ink'
-  | 'cloud'
-  | 'auto'
-  | 'nebula'
-  | 'slate'
-  | 'cobalt'
-  | 'jade'
-  | 'amber'
-  | 'custom';
-export type AgentOrbEyeStyle = 'capsule' | 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
-export type AgentOrbSilhouette = 'sphere' | 'nebula';
+import {
+  DEFAULT_ORB_STYLE,
+  ORB_EYE_STYLES,
+  ORB_PRESET_DEFINITIONS,
+  ORB_SILHOUETTES,
+  normalizeOrbSilhouette,
+  type AgentOrbEyeStyle,
+  type AgentOrbPreset,
+  type AgentOrbSilhouette,
+  type AgentOrbSilhouetteInput,
+  type AgentOrbStyle,
+  type AgentOrbStyleInput,
+  type NormalizedAgentOrbStyle,
+  type OrbPresetDefinition,
+} from '@hi0/protocol';
 
-export interface AgentOrbStyle {
-  preset: AgentOrbPreset;
-  silhouette?: AgentOrbSilhouette | 'spirit';
-  bodyColor: string;
-  accentColor: string;
-  eyeColor: string;
-  eyeStyle: AgentOrbEyeStyle;
-  mistSoftness: number;
-  auraIntensity: number;
-}
-
-export interface NormalizedAgentOrbStyle extends AgentOrbStyle {
-  silhouette: AgentOrbSilhouette;
-}
-
-export interface OrbPresetItem extends NormalizedAgentOrbStyle {
-  preset: Exclude<AgentOrbPreset, 'custom'>;
-}
-
-export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
-  'capsule',
-  'dot',
-  'oval',
-  'happy',
-  'calm',
-  'spark',
-] as const;
-
-export const ORB_SILHOUETTES: readonly AgentOrbSilhouette[] = ['sphere', 'nebula'] as const;
-
-export const ORB_PRESET_INK: OrbPresetItem = {
-  preset: 'ink',
-  silhouette: 'sphere',
-  bodyColor: '#07080d',
-  accentColor: '#2c3244',
-  eyeColor: '#ffffff',
-  eyeStyle: 'capsule',
-  mistSoftness: 0.58,
-  auraIntensity: 0,
+export {
+  DEFAULT_ORB_STYLE,
+  ORB_EYE_STYLES,
+  ORB_PRESET_DEFINITIONS,
+  ORB_SILHOUETTES,
+  normalizeOrbSilhouette,
+  type AgentOrbEyeStyle,
+  type AgentOrbPreset,
+  type AgentOrbSilhouette,
+  type AgentOrbSilhouetteInput,
+  type AgentOrbStyle,
+  type AgentOrbStyleInput,
+  type NormalizedAgentOrbStyle,
+  type OrbPresetDefinition,
 };
 
-export const ORB_PRESET_CLOUD: OrbPresetItem = {
-  preset: 'cloud',
-  silhouette: 'sphere',
-  bodyColor: '#ffffff',
-  accentColor: '#d6dfee',
-  eyeColor: '#0d1017',
-  eyeStyle: 'capsule',
-  mistSoftness: 0.58,
-  auraIntensity: 0,
-};
+export type OrbPresetItem = OrbPresetDefinition;
 
-export const ORB_PRESETS: readonly OrbPresetItem[] = [
-  ORB_PRESET_INK,
-  ORB_PRESET_CLOUD,
-  {
-    preset: 'auto',
-    silhouette: 'sphere',
-    bodyColor: '#ffffff',
-    accentColor: '#d6dfee',
-    eyeColor: '#0d1017',
-    eyeStyle: 'capsule',
-    mistSoftness: 0.58,
-    auraIntensity: 0,
-  },
-  {
-    preset: 'nebula',
-    silhouette: 'nebula',
-    bodyColor: '#07080d',
-    accentColor: '#5c9eff',
-    eyeColor: '#ffffff',
-    eyeStyle: 'capsule',
-    mistSoftness: 0.58,
-    auraIntensity: 0.24,
-  },
-  {
-    preset: 'slate',
-    silhouette: 'sphere',
-    bodyColor: '#293140',
-    accentColor: '#7a8ca8',
-    eyeColor: '#f8fafc',
-    eyeStyle: 'capsule',
-    mistSoftness: 0.52,
-    auraIntensity: 0.14,
-  },
-  {
-    preset: 'cobalt',
-    silhouette: 'sphere',
-    bodyColor: '#132a52',
-    accentColor: '#5c9eff',
-    eyeColor: '#f4f9ff',
-    eyeStyle: 'capsule',
-    mistSoftness: 0.56,
-    auraIntensity: 0.24,
-  },
-  {
-    preset: 'jade',
-    silhouette: 'sphere',
-    bodyColor: '#e7f2ed',
-    accentColor: '#72b89e',
-    eyeColor: '#102620',
-    eyeStyle: 'capsule',
-    mistSoftness: 0.56,
-    auraIntensity: 0.18,
-  },
-  {
-    preset: 'amber',
-    silhouette: 'sphere',
-    bodyColor: '#fbf1e2',
-    accentColor: '#e5a454',
-    eyeColor: '#24180c',
-    eyeStyle: 'capsule',
-    mistSoftness: 0.52,
-    auraIntensity: 0.2,
-  },
-] as const;
-
-export const DEFAULT_ORB_STYLE: NormalizedAgentOrbStyle = { ...ORB_PRESET_INK };
+export const ORB_PRESET_INK: OrbPresetItem = ORB_PRESET_DEFINITIONS[0];
+export const ORB_PRESET_CLOUD: OrbPresetItem = ORB_PRESET_DEFINITIONS[1];
+export const ORB_PRESETS: readonly OrbPresetItem[] = ORB_PRESET_DEFINITIONS;
 
 export function hexToRgb01(
   hex: string,
@@ -153,7 +59,7 @@ export function perceivedLuma(hex: string): number {
 }
 
 export function normalizeClientOrbStyle(
-  raw?: Partial<AgentOrbStyle> | null,
+  raw?: AgentOrbStyleInput | null,
 ): NormalizedAgentOrbStyle {
   if (!raw || typeof raw !== 'object') return { ...DEFAULT_ORB_STYLE };
   const matched =
@@ -166,12 +72,7 @@ export function normalizeClientOrbStyle(
       ? (raw.eyeStyle as AgentOrbEyeStyle)
       : base.eyeStyle;
   // Normalize any legacy persisted `'spirit'` cat-ear silhouette cleanly to `'sphere'`
-  const silhouette: AgentOrbSilhouette =
-    raw.silhouette === 'nebula'
-      ? 'nebula'
-      : raw.silhouette === 'sphere' || raw.silhouette === 'spirit'
-        ? 'sphere'
-        : base.silhouette;
+  const silhouette: AgentOrbSilhouette = normalizeOrbSilhouette(raw.silhouette) ?? base.silhouette;
   const isThemeAuto = (matched?.preset ?? base.preset) === 'auto' && raw.preset !== 'custom';
   return {
     preset:
@@ -208,7 +109,7 @@ export function normalizeClientOrbStyle(
 }
 
 export function resolveThemeAwareOrbStyle(
-  raw?: Partial<AgentOrbStyle> | null,
+  raw?: AgentOrbStyleInput | null,
   theme?: 'light' | 'dark' | null,
 ): NormalizedAgentOrbStyle {
   const norm = normalizeClientOrbStyle(raw);

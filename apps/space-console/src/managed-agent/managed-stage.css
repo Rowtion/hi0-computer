@@ -1527,9 +1527,6 @@
   color: var(--hi0-danger);
 }
 
-/* Legacy v0.3 left-edge sidebar styles removed; Top-Edge Morphing Notch & Centered Bento
-   Dashboard styles are owned exclusively by desktop-sidebar.css to prevent cascade overrides. */
-
 /* ── Wallpaper-Level Desktop Widget Layer (z-index: 2, below Wayland windows) ── */
 
 .hi0-dwidget-layer {
@@ -3749,7 +3746,7 @@
 }
 
 .hi0-iui__list-btn:hover .hi0-iui__list-link-icon {
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
   transform: translate(1px, -1px);
 }
 
@@ -4214,7 +4211,7 @@
 }
 
 .hi0-iui__table tr[data-has-source='true']:hover .hi0-iui__table-link-icon {
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
   transform: translate(1px, -1px);
 }
 

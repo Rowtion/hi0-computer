@@ -5,7 +5,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -601,18 +602,34 @@ pub fn parse_hub_status_probe(
     }
 }
 
-pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
+#[cfg(any(windows, test))]
+pub const STALE_HUB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+const STALE_HUB_CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const STARTUP_HUB_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
+
+pub fn probe_hub_status_detailed_with_timeout(port: u16, timeout: Duration) -> HubProbeResult {
+    let deadline = Instant::now() + timeout;
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(900)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return HubProbeResult::NotHi0;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return HubProbeResult::NotHi0;
+    }
+    let _ = stream.set_read_timeout(Some(remaining));
+    let _ = stream.set_write_timeout(Some(remaining));
     let req =
         format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return HubProbeResult::NotHi0;
     }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return HubProbeResult::NotHi0;
+    }
+    let _ = stream.set_read_timeout(Some(remaining));
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
@@ -628,10 +645,42 @@ pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
     )
 }
 
-pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
-    match probe_hub_status_detailed(port) {
+pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
+    probe_hub_status_detailed_with_timeout(port, STARTUP_HUB_PROBE_TIMEOUT)
+}
+
+pub fn probe_hub_status_with_timeout(port: u16, timeout: Duration) -> Option<HubStatusProbe> {
+    match probe_hub_status_detailed_with_timeout(port, timeout) {
         HubProbeResult::Ready(probe) => Some(probe),
         _ => None,
+    }
+}
+
+pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
+    probe_hub_status_with_timeout(port, STARTUP_HUB_PROBE_TIMEOUT)
+}
+
+/// Polls `child.try_wait()` up to `timeout`. Returns `Ok(true)` if the child exited within the
+/// timeout, or kills and reaps the child and returns `Ok(false)` on timeout.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        let wait = (deadline - now).min(poll_interval);
+        std::thread::sleep(wait);
     }
 }
 
@@ -659,7 +708,7 @@ pub fn terminate_stale_hub_on_port(port: u16) {
     #[cfg(windows)]
     {
         let script = build_terminate_stale_hub_ps_script(port);
-        let _ = Command::new(system_powershell_exe())
+        match Command::new(system_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -672,7 +721,34 @@ pub fn terminate_stale_hub_on_port(port: u16) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .spawn()
+        {
+            Ok(mut child) => {
+                match wait_child_with_timeout(
+                    &mut child,
+                    STALE_HUB_CLEANUP_TIMEOUT,
+                    STALE_HUB_CLEANUP_POLL_INTERVAL,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log_shell(&format!(
+                            "stale Hi0 Hub cleanup timed out after {}s for port {port}; killed powershell.exe",
+                            STALE_HUB_CLEANUP_TIMEOUT.as_secs()
+                        ));
+                    }
+                    Err(err) => {
+                        log_shell(&format!(
+                            "stale Hi0 Hub cleanup wait error for port {port}: {err}"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                log_shell(&format!(
+                    "failed to spawn powershell.exe for stale Hi0 Hub cleanup on port {port}: {err}"
+                ));
+            }
+        }
         for _ in 0..25 {
             if is_local_port_available(port) {
                 log_shell(&format!("stale Hi0 Hub released port {port}"));
@@ -815,6 +891,48 @@ pub fn resolve_runtime_paths() -> Option<ResolvedRuntime> {
 }
 
 pub const HI0_SHELL_CMD_PREFIX: &str = "__HI0_SHELL_CMD__ ";
+pub const HI0_HUB_LISTENING_PREFIX: &str = "[hi0-hub] listening";
+
+#[derive(Debug, Default)]
+pub struct HubListeningSignal {
+    signaled: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl HubListeningSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        let mut signaled = self.signaled.lock().unwrap_or_else(|e| e.into_inner());
+        *signaled = true;
+        self.cvar.notify_all();
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut signaled = self.signaled.lock().unwrap_or_else(|e| e.into_inner());
+        if *signaled {
+            *signaled = false;
+            return true;
+        }
+        let (mut signaled, _) = self
+            .cvar
+            .wait_timeout_while(signaled, timeout, |s| !*s)
+            .unwrap_or_else(|e| e.into_inner());
+        if *signaled {
+            *signaled = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn is_hub_listening_line(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    trimmed.starts_with(HI0_HUB_LISTENING_PREFIX)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -841,40 +959,59 @@ pub fn parse_shell_wake_command(line: &str) -> Option<ShellWakeCommand> {
     }
 }
 
-pub fn attach_hub_stdout_bridge<F>(stdout: ChildStdout, on_command: F)
-where
+fn pump_hub_stdout_reader<R, W, F>(
+    reader_src: R,
+    mut log_writer: Option<W>,
+    listening_signal: &HubListeningSignal,
+    on_command: &F,
+) where
+    R: Read,
+    W: Write,
+    F: Fn(ShellWakeCommand),
+{
+    let mut reader = BufReader::new(reader_src);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Ok(line) = std::str::from_utf8(&buf) {
+                    if let Some(cmd) = parse_shell_wake_command(line) {
+                        on_command(cmd);
+                        continue;
+                    }
+                    if is_hub_listening_line(line) {
+                        listening_signal.notify();
+                    }
+                }
+                if let Some(ref mut f) = log_writer {
+                    let _ = f.write_all(&buf);
+                    let _ = f.flush();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+pub fn attach_hub_stdout_bridge<F>(
+    stdout: ChildStdout,
+    listening_signal: Arc<HubListeningSignal>,
+    on_command: F,
+) where
     F: Fn(ShellWakeCommand) + Send + 'static,
 {
     let logs = log_dir();
     let _ = fs::create_dir_all(&logs);
     let hub_log_path = logs.join("hi0-hub.log");
-    let mut log_file = OpenOptions::new()
+    let log_file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&hub_log_path)
         .ok();
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if let Ok(line) = std::str::from_utf8(&buf) {
-                        if let Some(cmd) = parse_shell_wake_command(line) {
-                            on_command(cmd);
-                            continue;
-                        }
-                    }
-                    if let Some(ref mut f) = log_file {
-                        let _ = f.write_all(&buf);
-                        let _ = f.flush();
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+        pump_hub_stdout_reader(stdout, log_file, &listening_signal, &on_command);
     });
 }
 
@@ -987,5 +1124,96 @@ pub fn open_logs_folder() {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = Command::new("xdg-open").arg(&dir).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        is_hub_listening_line, pump_hub_stdout_reader, HubListeningSignal, ShellWakeCommand,
+        HI0_SHELL_CMD_PREFIX,
+    };
+
+    #[test]
+    fn detects_hub_listening_prefix_with_crlf_and_lf() {
+        assert!(is_hub_listening_line(
+            "[hi0-hub] listening on http://127.0.0.1:1108\n"
+        ));
+        assert!(is_hub_listening_line(
+            "[hi0-hub] listening on http://127.0.0.1:1108 (cloud-local)\r\n"
+        ));
+        assert!(!is_hub_listening_line("[hi0-hub] bootstrap phase=idle\n"));
+        assert!(!is_hub_listening_line(
+            "listening on http://127.0.0.1:1108\n"
+        ));
+    }
+
+    #[test]
+    fn listening_signal_wakes_immediately_and_resets_after_consumption() {
+        let signal = Arc::new(HubListeningSignal::new());
+
+        // Pre-signaled before wait_timeout returns immediately
+        signal.notify();
+        let start = Instant::now();
+        assert!(signal.wait_timeout(Duration::from_millis(500)));
+        assert!(start.elapsed() < Duration::from_millis(100));
+
+        // Second wait without a new notification times out instead of busy-spinning
+        let start_timeout = Instant::now();
+        assert!(!signal.wait_timeout(Duration::from_millis(25)));
+        assert!(start_timeout.elapsed() >= Duration::from_millis(20));
+
+        // Notification from another thread wakes wait_timeout promptly
+        let bg_signal = Arc::clone(&signal);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            bg_signal.notify();
+        });
+        let start_wake = Instant::now();
+        assert!(signal.wait_timeout(Duration::from_millis(500)));
+        assert!(start_wake.elapsed() < Duration::from_millis(200));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn stdout_reader_signals_on_listening_preserves_log_and_forwards_wake_commands() {
+        let input = format!(
+            "[hi0-hub] booting...\n\
+             {HI0_SHELL_CMD_PREFIX}{{\"action\":\"show_window\",\"focus\":true,\"reason\":\"agent\"}}\n\
+             [hi0-hub] listening on http://127.0.0.1:1108\r\n\
+             [hi0-hub] ready\n"
+        );
+        let signal = HubListeningSignal::new();
+        let mut logged = Vec::<u8>::new();
+        let commands = Mutex::new(Vec::<ShellWakeCommand>::new());
+
+        pump_hub_stdout_reader(
+            Cursor::new(input.as_bytes()),
+            Some(&mut logged),
+            &signal,
+            &|cmd| {
+                commands.lock().unwrap().push(cmd);
+            },
+        );
+
+        // Listening signal must have fired
+        assert!(signal.wait_timeout(Duration::from_millis(10)));
+
+        // Wake command was forwarded and omitted from hi0-hub.log, while listening line was preserved
+        let captured = commands.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].action, "show_window");
+        assert!(captured[0].focus);
+
+        let log_text = String::from_utf8(logged).unwrap();
+        assert!(log_text.contains("[hi0-hub] booting..."));
+        assert!(log_text.contains("[hi0-hub] listening on http://127.0.0.1:1108"));
+        assert!(log_text.contains("[hi0-hub] ready"));
+        assert!(!log_text.contains(HI0_SHELL_CMD_PREFIX));
     }
 }
