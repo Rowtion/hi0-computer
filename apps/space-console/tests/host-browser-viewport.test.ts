@@ -2324,3 +2324,221 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
 
   resetSpatialDeliverableForTest();
 });
+
+test('createHostBrowserInputCoalescer defers layout reads, coalesces wheel deltas without dropping distance, and flushes on modifier change', async () => {
+  const { createHostBrowserInputCoalescer } = await import(
+    '../src/components/HostBrowserViewport'
+  );
+
+  let interactive = true;
+  let rectReads = 0;
+  let nextRafId = 1;
+  const rafQueue = new Map<number, () => void>();
+  const sent: Array<Record<string, unknown>> = [];
+
+  const runFrames = () => {
+    const callbacks = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, cb] of callbacks) cb();
+  };
+
+  const coalescer = createHostBrowserInputCoalescer({
+    isInteractive: () => interactive,
+    getCanvasRect: () => {
+      rectReads += 1;
+      return { left: 100, top: 50, width: 640, height: 400 };
+    },
+    getLogicalViewport: () => ({ width: 1280, height: 800 }),
+    sendMessage: (msg) => {
+      sent.push(msg as unknown as Record<string, unknown>);
+      return true;
+    },
+    requestFrame: (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelFrame: (id) => {
+      rafQueue.delete(id);
+    },
+  });
+
+  // 1. 120 Hz wheel burst within one animation frame: 0 rect reads while queuing, 1 rect read + 1 WS message on flush, zero dropped delta
+  for (let i = 0; i < 8; i++) {
+    coalescer.queueWheel({
+      clientX: 100 + 320,
+      clientY: 50 + 200,
+      deltaX: 2.5,
+      deltaY: 15,
+      deltaMode: 0,
+      modifiers: 0,
+    });
+  }
+  assert.equal(rectReads, 0, 'queueWheel must not read canvas layout synchronously');
+  assert.equal(sent.length, 0, 'wheel ticks must coalesce until animation frame flush');
+  assert.equal(rafQueue.size, 1, 'only one animation frame callback should be scheduled');
+
+  runFrames();
+  assert.equal(rectReads, 1, 'canvas layout must be read exactly once per animation frame flush');
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], {
+    type: 'wheel',
+    x: 640,
+    y: 400,
+    deltaX: 20,
+    deltaY: 120,
+    modifiers: 0,
+  });
+
+  // 2. Modifier change mid-scroll (e.g. pressing Ctrl for zoom) flushes prior deltas before starting new modifier group
+  sent.length = 0;
+  rectReads = 0;
+  coalescer.queueWheel({
+    clientX: 100 + 160,
+    clientY: 50 + 100,
+    deltaX: 0,
+    deltaY: 40,
+    deltaMode: 0,
+    modifiers: 0,
+  });
+  coalescer.queueWheel({
+    clientX: 100 + 160,
+    clientY: 50 + 100,
+    deltaX: 0,
+    deltaY: 60,
+    deltaMode: 0,
+    modifiers: 0,
+  });
+  // Ctrl pressed (modifiers = 2): must flush the accumulated 100px unmodified scroll immediately
+  coalescer.queueWheel({
+    clientX: 100 + 320,
+    clientY: 50 + 200,
+    deltaX: 0,
+    deltaY: -30,
+    deltaMode: 0,
+    modifiers: 2,
+  });
+  coalescer.queueWheel({
+    clientX: 100 + 320,
+    clientY: 50 + 200,
+    deltaX: 0,
+    deltaY: -20,
+    deltaMode: 0,
+    modifiers: 2,
+  });
+  assert.equal(sent.length, 1, 'modifier change must flush prior accumulated wheel group immediately');
+  assert.deepEqual(sent[0], {
+    type: 'wheel',
+    x: 320,
+    y: 200,
+    deltaX: 0,
+    deltaY: 100,
+    modifiers: 0,
+  });
+
+  runFrames();
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], {
+    type: 'wheel',
+    x: 640,
+    y: 400,
+    deltaX: 0,
+    deltaY: -50,
+    modifiers: 2,
+  });
+
+  // 3. Multi-frame wheel burst preserves exact total scroll distance across frames
+  sent.length = 0;
+  let expectedTotalY = 0;
+  for (let frame = 0; frame < 4; frame++) {
+    for (let tick = 1; tick <= 5; tick++) {
+      const dy = tick * 10;
+      expectedTotalY += dy;
+      coalescer.queueWheel({
+        clientX: 100 + 320,
+        clientY: 50 + 200,
+        deltaX: 0,
+        deltaY: dy,
+        deltaMode: 0,
+        modifiers: 0,
+      });
+    }
+    runFrames();
+  }
+  assert.equal(sent.length, 4);
+  const actualTotalY = sent.reduce((sum, m) => sum + Number(m.deltaY ?? 0), 0);
+  assert.equal(actualTotalY, expectedTotalY, 'zero scroll distance may be dropped across frames');
+
+  // 4. queueMove defers getCanvasRect until RAF flush and coalesces to latest coordinates
+  sent.length = 0;
+  rectReads = 0;
+  coalescer.queueMove({ clientX: 110, clientY: 60, buttons: 0, modifiers: 0 });
+  coalescer.queueMove({ clientX: 120, clientY: 70, buttons: 1, modifiers: 8 });
+  coalescer.queueMove({ clientX: 100 + 320, clientY: 50 + 200, buttons: 1, modifiers: 8 });
+  assert.equal(rectReads, 0, 'queueMove must not read canvas layout synchronously');
+  assert.equal(sent.length, 0);
+
+  runFrames();
+  assert.equal(rectReads, 1, 'queueMove must read canvas layout once on animation frame flush');
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], {
+    type: 'mouse',
+    eventType: 'mouseMoved',
+    x: 640,
+    y: 400,
+    button: 'left',
+    modifiers: 8,
+  });
+
+  // 5. Explicit flushWheel / flushMove with premeasured rect performs zero additional layout reads
+  sent.length = 0;
+  rectReads = 0;
+  coalescer.queueMove({ clientX: 100 + 160, clientY: 50 + 100, buttons: 0, modifiers: 0 });
+  coalescer.queueWheel({
+    clientX: 100 + 160,
+    clientY: 50 + 100,
+    deltaX: 5,
+    deltaY: 25,
+    deltaMode: 0,
+    modifiers: 0,
+  });
+  const premeasuredRect = { left: 100, top: 50, width: 640, height: 400 };
+  coalescer.flushMove(premeasuredRect, { width: 1280, height: 800 });
+  coalescer.flushWheel(premeasuredRect, { width: 1280, height: 800 });
+  assert.equal(rectReads, 0, 'premeasured rect must avoid extra getCanvasRect calls');
+  assert.equal(rafQueue.size, 0, 'flushing must cancel scheduled animation frames');
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0]?.type, 'mouse');
+  assert.equal(sent[1]?.type, 'wheel');
+
+  // 6. cancel() cancels scheduled frames and drops queued entries (used on unmount / interactive=false)
+  sent.length = 0;
+  coalescer.queueMove({ clientX: 200, clientY: 100, buttons: 0, modifiers: 0 });
+  coalescer.queueWheel({
+    clientX: 200,
+    clientY: 100,
+    deltaX: 0,
+    deltaY: 50,
+    deltaMode: 0,
+    modifiers: 0,
+  });
+  assert.equal(rafQueue.size, 2);
+  coalescer.cancel();
+  assert.equal(rafQueue.size, 0, 'cancel() must cancel all pending animation frames');
+  runFrames();
+  assert.equal(sent.length, 0, 'cancelled inputs must not be sent');
+
+  // 7. Turning interactive=false before RAF fires suppresses dispatch cleanly
+  coalescer.queueWheel({
+    clientX: 200,
+    clientY: 100,
+    deltaX: 0,
+    deltaY: 50,
+    deltaMode: 0,
+    modifiers: 0,
+  });
+  interactive = false;
+  runFrames();
+  assert.equal(sent.length, 0, 'non-interactive flush must not send queued wheel events');
+});
+
