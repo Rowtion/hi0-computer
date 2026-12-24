@@ -3951,4 +3951,418 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
     clientWs.close();
   });
+
+  it('deduplicates hostBrowser.cdpTargets and skips unused preflight fetches during dashboard UI synthesis', async () => {
+    const tmpDir = makeTempDir('dedup-synth-preflight');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_preflight_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPreflightDedupTest00000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let cdpTargetsCalls = 0;
+    let listRecentOutputsCalls = 0;
+    let userContextCalls = 0;
+    let approxLocationCalls = 0;
+    let firstCdpWindow: { start: number; end: number } | null = null;
+    let firstOutputsWindow: { start: number; end: number } | null = null;
+
+    const origGetUserContextBlock = hub.managedAgentHost.getUserContextBlock?.bind(hub.managedAgentHost);
+    hub.managedAgentHost.getUserContextBlock = (lang?: string) => {
+      userContextCalls += 1;
+      return origGetUserContextBlock?.(lang) || 'User prefers concise briefings.';
+    };
+
+    let capturedSynthReq: Record<string, unknown> | null = null;
+    let synthInvokedAtMs = 0;
+    hub.managedAgentHost.synthesizeIntelligentUi = async (sid, opts) => {
+      synthInvokedAtMs = Date.now();
+      capturedSynthReq = opts as unknown as Record<string, unknown>;
+      return {
+        ok: true,
+        outputId: opts.outputId ?? 'iui_dash_dedup',
+        sessionId: sid,
+        mode: 'dashboard',
+        rawText: JSON.stringify({
+          type: 'dashboard',
+          title: 'HN Digest',
+          summary: 'Top stories summary.',
+          sections: [{ kind: 'list', title: 'Stories', items: [{ label: 'Story A', value: '120 pts' }] }],
+        }),
+        durationMs: 10,
+        model: 'gemini-3.1-pro',
+      };
+    };
+
+    const rawHostTargets = [
+      {
+        targetId: 'tab-hn',
+        type: 'page',
+        title: 'Hacker News',
+        url: 'https://news.ycombinator.com/',
+      },
+      {
+        targetId: 'tab-settings',
+        type: 'page',
+        title: 'Settings',
+        url: 'chrome://settings',
+      },
+      {
+        targetId: 'tab-devtools',
+        type: 'page',
+        title: 'DevTools',
+        url: 'devtools://devtools/bundled/inspector.html',
+      },
+      {
+        targetId: 'tab-ext',
+        type: 'page',
+        title: 'Extension Popup',
+        url: 'chrome-extension://abcdef/popup.html',
+      },
+    ];
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      stageVisionIntervalMs: 60_000,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        shouldPreferForDesktopScreenshot: () => true,
+        launchApp: async () => ({ ok: true, app: 'chromium', pid: 1234 }),
+        cdpTargets: async () => {
+          cdpTargetsCalls += 1;
+          const start = Date.now();
+          await new Promise((r) => setTimeout(r, 50));
+          const end = Date.now();
+          if (!firstCdpWindow) firstCdpWindow = { start, end };
+          return rawHostTargets;
+        },
+        cdpCommand: (async (_method: string, _params?: Record<string, unknown>, targetId?: string) => {
+          if (targetId === 'tab-hn') {
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: 'https://news.ycombinator.com/',
+                    title: 'Hacker News',
+                    headings: ['Top Stories'],
+                    topItems: ['Story A', 'Story B'],
+                  },
+                },
+              },
+            };
+          }
+          return { ok: false, error: 'unexpected target' };
+        }) as never,
+      },
+      listRecentOutputs: async () => {
+        listRecentOutputsCalls += 1;
+        const start = Date.now();
+        await new Promise((r) => setTimeout(r, 80));
+        const end = Date.now();
+        if (!firstOutputsWindow) firstOutputsWindow = { start, end };
+        return [
+          {
+            path: '/workspace/out/report.html',
+            name: 'report.html',
+            size: 128,
+            mtimeMs: Date.now(),
+          },
+        ] as never;
+      },
+      getApproximateLocation: () => {
+        approxLocationCalls += 1;
+        return 'San Francisco, CA';
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for preflight dedup test',
+    );
+
+    // Verify getStageExtras ran cdpTargets and listRecentOutputs concurrently during session startup
+    if (firstCdpWindow && firstOutputsWindow) {
+      const cdpWin = firstCdpWindow as { start: number; end: number };
+      const outWin = firstOutputsWindow as { start: number; end: number };
+      assert.ok(
+        Math.max(cdpWin.start, outWin.start) < Math.min(cdpWin.end, outWin.end),
+        `buildStageExtras should run cdpTargets and listRecentOutputs concurrently`,
+      );
+    }
+
+    // Reset counters before triggering dashboard UI synthesis
+    cdpTargetsCalls = 0;
+    listRecentOutputsCalls = 0;
+    userContextCalls = 0;
+    approxLocationCalls = 0;
+
+    const preflightStartMs = Date.now();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_dash_dedup_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Create a Hacker News digest dashboard',
+          title: 'HN Digest',
+          kind: 'dashboard',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => Boolean(capturedSynthReq) && browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      3_000,
+      'dashboard synthesis completion',
+    );
+
+    const preflightElapsedMs = synthInvokedAtMs - preflightStartMs;
+    assert.equal(cdpTargetsCalls, 1, 'dashboard synthesis must call hostBrowser.cdpTargets exactly once');
+    assert.equal(listRecentOutputsCalls, 0, 'dashboard synthesis must skip listRecentOutputs');
+    assert.equal(userContextCalls, 0, 'dashboard synthesis must skip getUserContextBlock');
+    assert.equal(approxLocationCalls, 0, 'dashboard synthesis must skip getApproximateLocation');
+    assert.ok(
+      preflightElapsedMs < 140,
+      `preflight latency (${preflightElapsedMs}ms) should avoid duplicate cdpTargets (50ms) and listRecentOutputs (80ms)`,
+    );
+
+    const req = capturedSynthReq as unknown as {
+      stageSources: Array<{ url: string; title?: string; headings?: string[] }>;
+      openWindows?: Array<{ appId?: string; title?: string; active?: boolean }>;
+    };
+    assert.equal(req.stageSources.length, 1, 'stageSources should include only http(s) hydrated tabs');
+    assert.equal(req.stageSources[0]?.url, 'https://news.ycombinator.com/');
+    assert.deepEqual(req.stageSources[0]?.headings, ['Top Stories']);
+
+    assert.ok(Array.isArray(req.openWindows), 'openWindows must be preserved');
+    assert.deepEqual(req.openWindows, [
+      { appId: 'chromium', title: 'Hacker News', active: true },
+      { appId: 'chromium', title: 'Settings', active: false },
+    ]);
+    clientWs.close();
+  });
+
+  it('skips hostBrowser.cdpTargets and falls back to vm.cdpTargets when hostBrowser is not running', async () => {
+    const tmpDir = makeTempDir('vm-fallback-synth');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_vm_fb_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyVmFallbackTest00000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let hostBrowserTargetsCalls = 0;
+    let vmTargetsCalls = 0;
+    let capturedSynthReq: Record<string, unknown> | null = null;
+
+    hub.managedAgentHost.synthesizeIntelligentUi = async (sid, opts) => {
+      capturedSynthReq = opts as unknown as Record<string, unknown>;
+      return {
+        ok: true,
+        outputId: opts.outputId ?? 'iui_vm_fb',
+        sessionId: sid,
+        mode: 'dashboard',
+        rawText: JSON.stringify({
+          type: 'dashboard',
+          title: 'VM Tab Digest',
+          summary: 'VM summary.',
+          sections: [],
+        }),
+        durationMs: 5,
+        model: 'gemini-3.1-pro',
+      };
+    };
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      stageVisionIntervalMs: 60_000,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => false,
+        launchApp: async () => ({ ok: true, app: 'chromium', pid: 1234 }),
+        cdpTargets: async () => {
+          hostBrowserTargetsCalls += 1;
+          return [];
+        },
+        cdpCommand: async () => ({ ok: false, error: 'not running' }),
+      },
+      vm: {
+        launchApp: async (app) => ({ ok: true, app, pid: 5678 }),
+        cdpTargets: async () => {
+          vmTargetsCalls += 1;
+          return [
+            {
+              targetId: 'vm-tab-1',
+              type: 'page',
+              title: 'VM Research Page',
+              url: 'https://example.org/research',
+            },
+          ];
+        },
+        cdpCommand: (async () => ({
+          ok: true,
+          result: {
+            result: {
+              value: {
+                readyState: 'complete',
+                url: 'https://example.org/research',
+                title: 'VM Research Page',
+                headings: ['Findings'],
+              },
+            },
+          },
+        })) as never,
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for vm fallback test',
+    );
+
+    hostBrowserTargetsCalls = 0;
+    vmTargetsCalls = 0;
+
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_vm_fb_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Summarize the VM research page',
+          title: 'VM Tab Digest',
+          kind: 'dashboard',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => Boolean(capturedSynthReq) && browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      3_000,
+      'vm fallback dashboard synthesis completion',
+    );
+
+    assert.equal(hostBrowserTargetsCalls, 0, 'must not call hostBrowser.cdpTargets when not running');
+    assert.equal(vmTargetsCalls, 1, 'must fall back to vm.cdpTargets');
+    const req = capturedSynthReq as unknown as {
+      stageSources: Array<{ url: string; title?: string }>;
+    };
+    assert.equal(req.stageSources.length, 1);
+    assert.equal(req.stageSources[0]?.url, 'https://example.org/research');
+    clientWs.close();
+  });
 });
