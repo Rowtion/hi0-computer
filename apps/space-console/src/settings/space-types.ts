@@ -15,6 +15,7 @@ declare global {
       setTheme?: (theme: 'light' | 'dark' | 'system') => void;
       quitForUpdate?: () => void;
       requestAttention?: () => void;
+      openLogsFolder?: () => void;
     };
   }
 }

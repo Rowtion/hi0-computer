@@ -402,76 +402,140 @@ class AtspiBridge:
             visited = 0
             target_pid = pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
             truncated_reasons: set[str] = set()
+            states_cache: dict[int, tuple[list[str], frozenset[str]]] = {}
+            role_cache: dict[int, str] = {}
+            name_cache: dict[int, str] = {}
+            bounds_cache: dict[int, dict | None] = {}
+            child_count_cache: dict[int, int] = {}
+            children_cache: dict[int, dict[int, object | None]] = {}
 
-            try:
-                desktop_count = int(desktop.get_child_count() or 0)
-            except Exception:
-                desktop_count = 0
+            def _cached_states(acc) -> tuple[list[str], frozenset[str]]:
+                acc_id = id(acc)
+                hit = states_cache.get(acc_id)
+                if hit is not None:
+                    return hit
+                st_list = self._safe_states(acc)
+                hit = (st_list, frozenset(st_list))
+                states_cache[acc_id] = hit
+                return hit
 
-            target_apps = []
-            if target_pid is not None:
+            def _cached_role(acc) -> str:
+                acc_id = id(acc)
+                hit = role_cache.get(acc_id)
+                if hit is not None:
+                    return hit
+                try:
+                    val = str(acc.get_role_name() or "")
+                except Exception:
+                    val = ""
+                role_cache[acc_id] = val
+                return val
+
+            def _cached_name(acc) -> str:
+                acc_id = id(acc)
+                hit = name_cache.get(acc_id)
+                if hit is not None:
+                    return hit
+                try:
+                    val = str(acc.get_name() or "")
+                except Exception:
+                    val = ""
+                name_cache[acc_id] = val
+                return val
+
+            def _cached_bounds(acc) -> dict | None:
+                acc_id = id(acc)
+                if acc_id in bounds_cache:
+                    return bounds_cache[acc_id]
+                val = self._safe_rect(acc, Atspi.CoordType.WINDOW)
+                bounds_cache[acc_id] = val
+                return val
+
+            def _cached_child_count(acc) -> int:
+                acc_id = id(acc)
+                hit = child_count_cache.get(acc_id)
+                if hit is not None:
+                    return hit
+                try:
+                    cnt = int(acc.get_child_count() or 0)
+                except Exception:
+                    cnt = 0
+                child_count_cache[acc_id] = cnt
+                return cnt
+
+            def _cached_child_at(acc, idx: int):
+                acc_id = id(acc)
+                cmap = children_cache.get(acc_id)
+                if cmap is None:
+                    cmap = {}
+                    children_cache[acc_id] = cmap
+                if idx in cmap:
+                    return cmap[idx]
+                try:
+                    ch = acc.get_child_at_index(idx)
+                except Exception:
+                    ch = None
+                cmap[idx] = ch
+                return ch
+
+            desktop_count = _cached_child_count(desktop)
+            desktop_apps: list[tuple[int, object]] = []
+            desktop_apps_loaded = False
+
+            def _get_desktop_apps() -> list[tuple[int, object]]:
+                nonlocal desktop_apps_loaded
+                if desktop_apps_loaded:
+                    return desktop_apps
                 for i in range(desktop_count):
                     if time.monotonic() >= deadline:
                         truncated_reasons.add("timeout")
                         break
-                    try:
-                        app = desktop.get_child_at_index(i)
-                    except Exception:
-                        continue
-                    if app is None:
-                        continue
+                    app = _cached_child_at(desktop, i)
+                    if app is not None:
+                        desktop_apps.append((i, app))
+                desktop_apps_loaded = True
+                return desktop_apps
+
+            target_apps = []
+            if target_pid is not None:
+                for i, app in _get_desktop_apps():
+                    if time.monotonic() >= deadline:
+                        truncated_reasons.add("timeout")
+                        break
                     try:
                         app_pid = int(app.get_process_id())
                     except Exception:
                         app_pid = None
                     if app_pid == target_pid:
-                        try:
-                            target_apps.append((i, app, str(app.get_name() or "")))
-                        except Exception:
-                            target_apps.append((i, app, ""))
+                        target_apps.append((i, app, _cached_name(app)))
 
             if not target_apps and time.monotonic() < deadline:
-                for i in range(desktop_count):
+                for i, app in _get_desktop_apps():
                     if time.monotonic() >= deadline:
                         truncated_reasons.add("timeout")
                         break
-                    try:
-                        app = desktop.get_child_at_index(i)
-                        if app is None:
-                            continue
-                        app_name = str(app.get_name() or "")
-                    except Exception:
-                        continue
+                    app_name = _cached_name(app)
                     if needle and not _atspi_app_matches(needle, app_name):
                         continue
                     target_apps.append((i, app, app_name))
 
             if not target_apps and title_needle and time.monotonic() < deadline:
-                for i in range(desktop_count):
+                for i, app in _get_desktop_apps():
                     if time.monotonic() >= deadline:
                         truncated_reasons.add("timeout")
                         break
-                    try:
-                        app = desktop.get_child_at_index(i)
-                        if app is None:
-                            continue
-                        app_name = str(app.get_name() or "")
-                        win_count = int(app.get_child_count() or 0)
-                    except Exception:
-                        continue
+                    app_name = _cached_name(app)
+                    win_count = _cached_child_count(app)
                     for wi in range(win_count):
                         if time.monotonic() >= deadline:
                             truncated_reasons.add("timeout")
                             break
-                        try:
-                            win = app.get_child_at_index(wi)
-                            if win is None:
-                                continue
-                            if _atspi_title_matches(title_needle, str(win.get_name() or "")):
-                                target_apps.append((i, app, app_name))
-                                break
-                        except Exception:
+                        win = _cached_child_at(app, wi)
+                        if win is None:
                             continue
+                        if _atspi_title_matches(title_needle, _cached_name(win)):
+                            target_apps.append((i, app, app_name))
+                            break
 
             if not target_apps:
                 is_timed_out = "timeout" in truncated_reasons
@@ -579,18 +643,32 @@ class AtspiBridge:
                 }
             )
 
+            _PURE_LAYOUT_ROLES = frozenset(
+                {
+                    "panel",
+                    "filler",
+                    "frame",
+                    "grouping",
+                    "scroll pane",
+                    "viewport",
+                    "split pane",
+                    "layered pane",
+                    "root pane",
+                    "glass pane",
+                    "separator",
+                }
+            )
+            _MODAL_PROBE_BUDGET = 128
+
             def _is_blocking_top_level_modal(w_obj) -> bool:
-                st = set(self._safe_states(w_obj))
+                _, st = _cached_states(w_obj)
                 if "defunct" in st or ("showing" not in st and "visible" not in st):
                     return False
-                try:
-                    wrole = str(w_obj.get_role_name() or "").lower()
-                except Exception:
-                    wrole = ""
+                wrole = _cached_role(w_obj).lower()
                 return "modal" in st or wrole in _ALWAYS_BLOCKING_WINDOW_ROLES
 
             def _is_blocking_nested_modal(w_obj) -> bool:
-                st = set(self._safe_states(w_obj))
+                _, st = _cached_states(w_obj)
                 if "defunct" in st or ("showing" not in st and "visible" not in st):
                     return False
                 # Strict modal-state gate for nested subtrees so non-modal GtkInfoBar / ARIA alerts
@@ -599,76 +677,68 @@ class AtspiBridge:
 
             def _find_in_window_modal_dialogs(root_win, root_path: list[int]) -> list[tuple[object, list[int], str]]:
                 """Find showing modal dialog subtrees nested inside a non-dialog window (depth <= 3)."""
-                try:
-                    root_role = str(root_win.get_role_name() or "").lower()
-                except Exception:
-                    root_role = ""
+                root_role = _cached_role(root_win).lower()
                 if root_role in _DIALOG_ROLES:
                     return []
                 found: list[tuple[object, list[int], str]] = []
                 probe_q = deque([(root_win, root_path, 0)])
-                while probe_q:
+                probed = 0
+                while probe_q and probed < _MODAL_PROBE_BUDGET:
+                    if time.monotonic() >= deadline:
+                        truncated_reasons.add("timeout")
+                        break
                     acc, p, d = probe_q.popleft()
                     if d >= 3:
                         continue
-                    try:
-                        cnt = min(int(acc.get_child_count() or 0), 32)
-                    except Exception:
-                        cnt = 0
+                    cnt = min(_cached_child_count(acc), 32)
                     for ci in range(cnt):
-                        try:
-                            ch = acc.get_child_at_index(ci)
-                        except Exception:
-                            ch = None
+                        if time.monotonic() >= deadline:
+                            truncated_reasons.add("timeout")
+                            return found
+                        if probed >= _MODAL_PROBE_BUDGET:
+                            break
+                        probed += 1
+                        ch = _cached_child_at(acc, ci)
                         if ch is None:
                             continue
                         if _is_blocking_nested_modal(ch):
-                            try:
-                                if int(ch.get_child_count() or 0) > 0:
-                                    found.append((ch, [*p, ci], str(ch.get_name() or "")))
-                                    continue
-                            except Exception:
-                                pass
+                            if _cached_child_count(ch) > 0:
+                                found.append((ch, [*p, ci], _cached_name(ch)))
+                                continue
                         if d + 1 < 3:
                             probe_q.append((ch, [*p, ci], d + 1))
                 return found
 
-            def _is_closed_menu_container(role_str: str, st_set: set[str], acc_obj) -> bool:
+            def _is_closed_menu_container(role_str: str, st_set: frozenset[str] | set[str], acc_obj) -> bool:
                 if role_str not in ("menu", "popup menu"):
                     return False
                 if "expanded" in st_set or "selected" in st_set:
                     return False
-                try:
-                    c_count = acc_obj.get_child_count()
-                    if c_count <= 0:
-                        return False
-                    for probe_idx in range(min(c_count, 5)):
-                        probe_child = acc_obj.get_child_at_index(probe_idx)
-                        if probe_child is None:
-                            continue
-                        pst = set(self._safe_states(probe_child))
-                        if "showing" in pst:
-                            return False
-                        prect = self._safe_rect(probe_child, Atspi.CoordType.WINDOW)
-                        if _has_mapped_bounds(prect):
-                            return False
-                    return True
-                except Exception:
+                c_count = _cached_child_count(acc_obj)
+                if c_count <= 0:
                     return False
+                for probe_idx in range(min(c_count, 5)):
+                    probe_child = _cached_child_at(acc_obj, probe_idx)
+                    if probe_child is None:
+                        continue
+                    _, pst = _cached_states(probe_child)
+                    if "showing" in pst:
+                        return False
+                    prect = _cached_bounds(probe_child)
+                    if _has_mapped_bounds(prect):
+                        return False
+                return True
 
             def walk_bfs(root_win, root_path: list[int], cur_win_bounds: dict | None = None) -> None:
                 nonlocal visited, offscreen_skipped
                 queue = deque([(root_win, root_path, 1, False)])
 
                 def _enqueue_children(parent, parent_path: list[int], parent_depth: int, child_in_popup: bool) -> None:
-                    try:
-                        cnt = parent.get_child_count()
-                    except Exception:
-                        cnt = 0
+                    cnt = _cached_child_count(parent)
                     if cnt > 120:
                         truncated_reasons.add("child_cap")
                     for ci in range(min(cnt, 120)):
-                        ch = parent.get_child_at_index(ci)
+                        ch = _cached_child_at(parent, ci)
                         if ch is not None:
                             queue.append((ch, [*parent_path, ci], parent_depth + 1, child_in_popup))
 
@@ -684,14 +754,10 @@ class AtspiBridge:
                         truncated_reasons.add("depth_cap")
                         continue
                     visited += 1
-                    try:
-                        states = self._safe_states(acc)
-                        state_set = set(states)
-                        if "defunct" in state_set:
-                            continue
-                        role = str(acc.get_role_name() or "")
-                    except Exception:
+                    states, state_set = _cached_states(acc)
+                    if "defunct" in state_set:
                         continue
+                    role = _cached_role(acc)
 
                     role_low = role.lower()
                     next_in_popup = in_popup or (role_low in _POPUP_ROLES)
@@ -703,10 +769,7 @@ class AtspiBridge:
 
                     # Fast viewport check BEFORE expensive D-Bus text/action/relation queries:
                     # skip scrolled-away offscreen leaf rows/items unless query, popup menu, or include_offscreen is active.
-                    try:
-                        bounds = self._safe_rect(acc, Atspi.CoordType.WINDOW)
-                    except Exception:
-                        bounds = None
+                    bounds = _cached_bounds(acc)
                     if (
                         depth > 1
                         and not query_needle
@@ -720,16 +783,36 @@ class AtspiBridge:
                         _enqueue_children(acc, path, depth, next_in_popup)
                         continue
 
+                    mapped = _has_mapped_bounds(bounds)
+                    is_showing = "showing" in state_set or (mapped and "visible" in state_set)
+                    if not query_needle and not is_showing:
+                        if _is_closed_menu_container(role, state_set, acc):
+                            truncated_reasons.add("collapsed_menu_skipped")
+                            continue
+                        _enqueue_children(acc, path, depth, next_in_popup)
+                        continue
+
+                    if (
+                        not query_needle
+                        and depth > 2
+                        and role_low in _PURE_LAYOUT_ROLES
+                        and "editable" not in state_set
+                        and "focusable" not in state_set
+                    ):
+                        _enqueue_children(acc, path, depth, next_in_popup)
+                        continue
+
                     try:
-                        name = self._resolve_node_name(acc, role, include_description=False)
+                        cached_nm = name_cache.get(id(acc))
+                        if cached_nm is not None and cached_nm.strip():
+                            name = cached_nm
+                        else:
+                            name = self._resolve_node_name(acc, role, include_description=False)
                         actions = self._safe_actions(acc)
                         text = self._safe_text(acc)
                         screen_bounds = None
                     except Exception:
                         continue
-
-                    mapped = _has_mapped_bounds(bounds)
-                    is_showing = "showing" in state_set or (mapped and "visible" in state_set)
                     is_meaningful = (
                         role in interactive_roles
                         or len(actions) > 0
@@ -812,11 +895,12 @@ class AtspiBridge:
             all_windows: list[tuple[int, int, str, object, str]] = []
             matched_windows: list[tuple[int, int, str, object, str]] = []
             for app_idx, app, app_name in target_apps:
-                for wi in range(app.get_child_count()):
-                    win = app.get_child_at_index(wi)
+                win_count = _cached_child_count(app)
+                for wi in range(win_count):
+                    win = _cached_child_at(app, wi)
                     if win is None:
                         continue
-                    wtitle = str(win.get_name() or "")
+                    wtitle = _cached_name(win)
                     entry = (app_idx, wi, app_name, win, wtitle)
                     all_windows.append(entry)
                     if not title_needle or _atspi_title_matches(title_needle, wtitle):
@@ -824,12 +908,9 @@ class AtspiBridge:
 
             def _win_priority(item: tuple[int, int, str, object, str]) -> tuple[int, int]:
                 _, wi_idx, _, w_obj, _ = item
-                st = set(self._safe_states(w_obj))
-                rect = self._safe_rect(w_obj, Atspi.CoordType.WINDOW)
-                try:
-                    wrole = str(w_obj.get_role_name() or "").lower()
-                except Exception:
-                    wrole = ""
+                _, st = _cached_states(w_obj)
+                rect = _cached_bounds(w_obj)
+                wrole = _cached_role(w_obj).lower()
                 is_showing = "showing" in st or "visible" in st
                 has_area = bool(rect and rect.get("width", 0) > 0 and rect.get("height", 0) > 0)
                 score = 0
@@ -843,11 +924,8 @@ class AtspiBridge:
                     score += 2
                 if has_area:
                     score += 2
-                try:
-                    if w_obj.get_child_count() > 0:
-                        score += 1
-                except Exception:
-                    pass
+                if _cached_child_count(w_obj) > 0:
+                    score += 1
                 return (score, wi_idx if (is_showing and has_area) else -wi_idx)
 
             if not matched_windows and all_windows:
@@ -881,7 +959,7 @@ class AtspiBridge:
                 if time.monotonic() >= deadline:
                     truncated_reasons.add("timeout")
                     break
-                cur_win_bounds = self._safe_rect(win, Atspi.CoordType.WINDOW)
+                cur_win_bounds = _cached_bounds(win)
                 if not picked_app:
                     picked_app = app_name
                     picked_win = wtitle
@@ -896,7 +974,7 @@ class AtspiBridge:
                     modal_blocking = True
                     modal_title = nested_modals[0][2] or wtitle
                     for dlg_obj, dlg_path, _dlg_name in nested_modals:
-                        dlg_bounds = self._safe_rect(dlg_obj, Atspi.CoordType.WINDOW) or cur_win_bounds
+                        dlg_bounds = _cached_bounds(dlg_obj) or cur_win_bounds
                         walk_bfs(dlg_obj, dlg_path, dlg_bounds)
                         if len(nodes) >= limit:
                             break

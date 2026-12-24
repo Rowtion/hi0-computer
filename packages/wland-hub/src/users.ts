@@ -59,7 +59,7 @@ interface PersistedUsersFile {
   users: OsUser[];
 }
 
-/** Only the 5 Tier-1 verified external AI clients carry branded identity defaults. */
+/** Only the 6 Tier-1 verified external AI clients carry branded identity defaults. */
 const TIER1_AGENT_PROFILES: ReadonlyArray<{
   match: RegExp;
   id: string;
@@ -69,8 +69,9 @@ const TIER1_AGENT_PROFILES: ReadonlyArray<{
   { match: /^(antigravity|agy)([-_\s]?(ide|cli|agent))?$/i, id: 'antigravity', displayName: 'Antigravity', color: '#14b8a6' },
   { match: /^(codex|chatgpt)([-_\s]?(cli|app|desktop))?$/i, id: 'codex', displayName: 'ChatGPT · Codex', color: '#10b981' },
   { match: /^claude[-_\s]?desktop$/i, id: 'claude-desktop', displayName: 'Claude Desktop', color: '#d97757' },
-  { match: /^(cursor|grok[-_\s]?build)([-_\s]?(vscode|ide|agent))?$/i, id: 'cursor', displayName: 'Grok Build', color: '#3b82f6' },
+  { match: /^(cursor|grok[-_\s]?build)([-_\s]?(vscode|ide|agent))?$/i, id: 'cursor', displayName: 'Cursor', color: '#3b82f6' },
   { match: /^claude([-_\s]?code)?$/i, id: 'claude-code', displayName: 'Claude Code', color: '#f97316' },
+  { match: /^gemini([-_\s]?cli)?$/i, id: 'gemini-cli', displayName: 'Gemini CLI', color: '#3186ff' },
 ];
 
 const FALLBACK_USER_COLORS = [
@@ -255,8 +256,8 @@ export class OsUserManager {
                     ? 'Hi0 Admin'
                     : id;
             const migratedName =
-              id === 'cursor' && /^cursor$/i.test(rawName)
-                ? 'Grok Build'
+              id === 'cursor' && /^(cursor|grok[-_\s]?build)$/i.test(rawName)
+                ? 'Cursor'
                 : id === 'codex' && /^codex$/i.test(rawName)
                   ? 'ChatGPT · Codex'
                   : rawName;

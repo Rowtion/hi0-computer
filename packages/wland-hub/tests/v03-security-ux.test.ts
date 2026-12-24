@@ -537,11 +537,11 @@ test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-drive
     );
     assert.equal(cliCalls.length, 0);
 
-    // Verify vm-driver.ts coerces legacy shelluser -> guiuser, uses 0o755 dirs, and delegates Plan A setpriv cap-locking
+    // Verify vm-driver.ts has no legacy shelluser reference, uses 0o755 dirs, and delegates Plan A setpriv cap-locking
     const vmDriverSrc = readFileSync(fileURLToPath(new URL('../src/vm-driver.ts', import.meta.url)), 'utf8');
     const { GUEST_SETPRIV_ARGS } = await import('../src/vm-exec-security.js');
     assert.equal(vmDriverSrc.includes('0o777'), false);
-    assert.match(vmDriverSrc, /requestedUser === 'shelluser' \? 'guiuser' : requestedUser/);
+    assert.equal(vmDriverSrc.includes('shelluser'), false);
     assert.match(vmDriverSrc, /user:\s*'root'/);
     assert.equal(vmDriverSrc.includes('/usr/local/sbin/hi0-install-app'), false);
     assert.equal(vmDriverSrc.includes('/usr/local/sbin/hi0-uninstall-app'), false);
@@ -557,13 +557,14 @@ test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-drive
   }
 });
 
-test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rejects admin in resolveOrCreate, preserves Grok Build, and blocks evil WS Origin + retired /ws/mcp-viewer', async () => {
+test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rejects admin in resolveOrCreate, normalizes grok-build alias to Cursor, and blocks evil WS Origin + retired /ws/mcp-viewer', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-mcp-'));
   try {
     const users = new OsUserManager({ storePath: join(tmpDir, 'users.json') });
-    // Grok Build display name preserved
+    // grok-build alias maps to cursor with canonical Cursor display name
     const grok = users.resolveOrCreate('grok-build');
-    assert.equal(grok.displayName, 'Grok Build');
+    assert.equal(grok.id, 'cursor');
+    assert.equal(grok.displayName, 'Cursor');
 
     // resolveOrCreate('admin') rejected
     assert.throws(() => users.resolveOrCreate('admin'), /admin|reserved|forbidden/i);
