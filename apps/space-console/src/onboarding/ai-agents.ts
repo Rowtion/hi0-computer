@@ -26,13 +26,46 @@ export interface HostMcpClientStatus {
   userId: string;
   transport: 'http' | 'stdio';
   detected: boolean;
+  /** True when the local client config file has a valid hi0 MCP entry matching this Hub. */
+  configured?: boolean;
+  /** Backward-compatible alias for `configured` (local config file installed). */
   connected: boolean;
+  /** True when the Hub has recorded a live MCP handshake (`lastSeenAt` present). */
+  liveHandshake?: boolean;
+  /** Epoch ms timestamp of the last live MCP request from this client, or null. */
+  lastSeenAt?: number | null;
   needsUpgrade?: boolean;
   configuredHubUrl?: string;
   serverName: string;
   configPath: string;
   endpoint: string;
   manualCommand: string;
+}
+
+export type AgentConnectionState = 'not_connected' | 'awaiting_handshake' | 'connected';
+
+export function isBuiltinClientConfigured(
+  client: Pick<HostMcpClientStatus, 'configured' | 'connected'>,
+): boolean {
+  return Boolean(client.configured ?? client.connected);
+}
+
+export function isBuiltinClientLiveConnected(
+  client: Pick<HostMcpClientStatus, 'liveHandshake' | 'lastSeenAt'>,
+  userLastSeenAt?: number | null,
+): boolean {
+  if (typeof client.liveHandshake === 'boolean') return client.liveHandshake;
+  const seen = client.lastSeenAt ?? userLastSeenAt ?? null;
+  return Boolean(seen);
+}
+
+export function resolveBuiltinClientState(
+  client: Pick<HostMcpClientStatus, 'configured' | 'connected' | 'liveHandshake' | 'lastSeenAt'>,
+  userLastSeenAt?: number | null,
+): AgentConnectionState {
+  if (isBuiltinClientLiveConnected(client, userLastSeenAt)) return 'connected';
+  if (isBuiltinClientConfigured(client)) return 'awaiting_handshake';
+  return 'not_connected';
 }
 
 export interface BuiltinAgentMeta {
@@ -134,23 +167,29 @@ export function selectDetectedBuiltinClients(
 ): HostMcpClientStatus[] {
   const connectedFirst = Boolean(options?.connectedFirst);
   return filterTier1Clients(clients)
-    .filter((c) => c.detected || c.connected)
+    .filter((c) => c.detected || isBuiltinClientConfigured(c))
     .sort((a, b) => {
-      if (connectedFirst && a.connected !== b.connected) {
-        return a.connected ? -1 : 1;
+      if (connectedFirst) {
+        const stateRank = (s: AgentConnectionState) =>
+          s === 'connected' ? 0 : s === 'awaiting_handshake' ? 1 : 2;
+        const aStateRank = stateRank(resolveBuiltinClientState(a));
+        const bStateRank = stateRank(resolveBuiltinClientState(b));
+        if (aStateRank !== bStateRank) return aStateRank - bStateRank;
       }
       const aRank = TIER1_AGENT_IDS.indexOf(a.id);
       const bRank = TIER1_AGENT_IDS.indexOf(b.id);
       if (aRank !== bRank) return aRank - bRank;
-      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      const aConfigured = isBuiltinClientConfigured(a);
+      const bConfigured = isBuiltinClientConfigured(b);
+      if (aConfigured !== bConfigured) return aConfigured ? -1 : 1;
       return 0;
     });
 }
 
 export function resolveBuiltinClientStatus(
-  client: Pick<HostMcpClientStatus, 'connected' | 'needsUpgrade'>,
+  client: Pick<HostMcpClientStatus, 'configured' | 'connected' | 'needsUpgrade'>,
 ): BuiltinClientDisplayStatus {
-  if (client.connected) return 'connected';
+  if (isBuiltinClientConfigured(client)) return 'connected';
   if (client.needsUpgrade) return 'upgrade';
   return 'available';
 }

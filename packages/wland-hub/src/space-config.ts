@@ -20,6 +20,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
+import type { Readable } from 'node:stream';
 import {
   getDefaultBaseDataDir,
   isPathEqualOrInside,
@@ -515,6 +516,237 @@ export function safeWriteSharedFile(
         // Ignore close failure
       }
     }
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
+export const DEFAULT_MAX_SPACE_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+
+/**
+ * Sanitize an untrusted upload filename by stripping directory separators,
+ * control characters, illegal path characters, and leading dots.
+ */
+export function sanitizeUploadFilename(rawName: string): string {
+  const leaf = rawName
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((segment) => segment.length > 0)
+    .pop() ?? '';
+  let cleaned = leaf
+    .replace(/[\x00-\x1f\x7f]+/g, '')
+    .replace(/[<>:"/\\|?*]+/g, '-')
+    .replace(/^\.+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '');
+
+  if (!cleaned) {
+    return 'upload';
+  }
+  if (WINDOWS_RESERVED_BASENAME_RE.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+
+  const dotIdx = cleaned.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < cleaned.length - 1) {
+    const stem = cleaned
+      .slice(0, dotIdx)
+      .trim()
+      .replace(/[. ]+$/, '')
+      .slice(0, 120) || 'upload';
+    const ext = cleaned
+      .slice(dotIdx + 1)
+      .replace(/[^a-zA-Z0-9_-]+/g, '')
+      .slice(0, 24);
+    return ext ? `${stem}.${ext}` : stem;
+  }
+  return cleaned.slice(0, 120) || 'upload';
+}
+
+export interface SpaceUploadStreamResult {
+  name: string;
+  relPath: string;
+  path: string;
+  size: number;
+}
+
+/**
+ * Stream an uploaded file safely and atomically into `<spaceDir>/input/<filename>`.
+ * Enforces ancestor confinement, symlink rejection (`lstatSync` + `O_NOFOLLOW`),
+ * streaming byte-cap abort without unbounded buffering, and non-clobbering numeric
+ * collision suffixes (`report-2.csv`, `report-3.csv`, ...).
+ */
+export async function safeStreamWriteSpaceUpload(options: {
+  spaceDir: string;
+  rawFilename: string;
+  stream: Readable;
+  maxBytes?: number;
+  mode?: number;
+}): Promise<SpaceUploadStreamResult> {
+  const maxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : DEFAULT_MAX_SPACE_UPLOAD_BYTES;
+
+  const { rootReal, full: inputDir } = resolveSharedTargetPath(options.spaceDir, 'input');
+  if (
+    !isPathEqualOrInside(inputDir, rootReal) ||
+    normalizeComparablePath(inputDir) === normalizeComparablePath(rootReal)
+  ) {
+    throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
+  }
+  assertSafeSharedAncestors(rootReal, inputDir, true);
+
+  const sanitized = sanitizeUploadFilename(options.rawFilename);
+  const initialCandidate = join(inputDir, sanitized);
+  try {
+    const lst = lstatSync(initialCandidate);
+    if (lst.isSymbolicLink()) {
+      throw Object.assign(new Error('Refusing to write through symbolic link in shared directory'), {
+        code: 'ELOOP',
+      });
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const tmpPath = join(
+    inputDir,
+    `.${sanitized}.hi0tmp.${process.pid}.${randomBytes(6).toString('hex')}`,
+  );
+  const createFlags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(tmpPath, createFlags, options.mode ?? 0o600);
+  let closed = false;
+
+  const closeFdSafe = (): void => {
+    if (closed) return;
+    closed = true;
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failure
+    }
+  };
+
+  try {
+    let totalBytes = 0;
+    await new Promise<void>((resolveStream, rejectStream) => {
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        options.stream.off('data', onData);
+        options.stream.off('end', onEnd);
+        options.stream.off('error', onError);
+        options.stream.off('aborted', onAborted);
+        if (err) rejectStream(err);
+        else resolveStream();
+      };
+
+      const onData = (chunk: Buffer | Uint8Array | string) => {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : typeof chunk === 'string'
+            ? Buffer.from(chunk, 'utf8')
+            : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxBytes) {
+          options.stream.pause();
+          finish(
+            Object.assign(new Error(`Upload exceeds maximum allowed size of ${maxBytes} bytes`), {
+              code: 'EFBIG',
+              maxBytes,
+            }),
+          );
+          return;
+        }
+        try {
+          let offset = 0;
+          while (offset < buf.byteLength) {
+            offset += writeSync(fd, buf, offset, buf.byteLength - offset);
+          }
+        } catch (writeErr) {
+          options.stream.pause();
+          finish(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+        }
+      };
+
+      const onEnd = () => finish();
+      const onError = (err: Error) => finish(err);
+      const onAborted = () =>
+        finish(Object.assign(new Error('Upload stream aborted'), { code: 'ECONNRESET' }));
+
+      options.stream.on('data', onData);
+      options.stream.on('end', onEnd);
+      options.stream.on('error', onError);
+      options.stream.on('aborted', onAborted);
+    });
+
+    closeFdSafe();
+    assertSafeSharedAncestors(rootReal, inputDir, false);
+
+    const dotIdx = sanitized.lastIndexOf('.');
+    const stem = dotIdx > 0 ? sanitized.slice(0, dotIdx) : sanitized;
+    const ext = dotIdx > 0 ? sanitized.slice(dotIdx) : '';
+
+    let finalName = sanitized;
+    let finalPath = join(inputDir, finalName);
+    for (let suffix = 2; suffix <= 10_000; suffix += 1) {
+      let exists = false;
+      try {
+        const lst = lstatSync(finalPath);
+        if (lst.isSymbolicLink()) {
+          throw Object.assign(
+            new Error('Refusing to write through symbolic link in shared directory'),
+            { code: 'ELOOP' },
+          );
+        }
+        exists = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      if (!exists) break;
+      finalName = `${stem}-${suffix}${ext}`;
+      finalPath = join(inputDir, finalName);
+      if (suffix === 10_000) {
+        throw Object.assign(new Error('Too many filename collisions in /workspace/input'), {
+          code: 'EEXIST',
+        });
+      }
+    }
+
+    if (
+      !isPathEqualOrInside(finalPath, inputDir) ||
+      normalizeComparablePath(dirname(finalPath)) !== normalizeComparablePath(inputDir)
+    ) {
+      throw Object.assign(new Error('Upload target escapes /workspace/input'), { code: 'EACCES' });
+    }
+
+    renameSync(tmpPath, finalPath);
+
+    return {
+      name: finalName,
+      relPath: `input/${finalName}`,
+      path: `/workspace/input/${finalName}`,
+      size: totalBytes,
+    };
+  } catch (err) {
+    closeFdSafe();
     try {
       rmSync(tmpPath, { force: true });
     } catch {

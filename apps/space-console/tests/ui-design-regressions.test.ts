@@ -1061,10 +1061,19 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   // 4) HostBrowserViewport cleans up window drag listeners on blur (iframe focus loss safety)
   const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
   assert.match(vpSrc, /window\.addEventListener\('blur', onWinBlur\)/);
-  // 5) HandoffBanner clamps reason to 2 lines and sits cleanly at top: 12px above browser chrome
+  // 5) HandoffBanner clamps reason to 2 lines, sits cleanly at top: 12px above browser chrome,
+  //    and renders countdown timer, visible Done CTA label, and Cancel control
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
   assert.match(handoffCss, /\.hi0-handoff-cluster\s*\{[^}]*top:\s*12px;/s);
   assert.match(handoffCss, /-webkit-line-clamp:\s*2;/);
+  const handoffBannerSrc = readFileSync(
+    resolve(consoleRoot, 'src/security/HandoffBanner.tsx'),
+    'utf8',
+  );
+  assert.match(handoffBannerSrc, /hi0-handoff-bar__timer/);
+  assert.match(handoffBannerSrc, /hi0-handoff-action--primary[\s\S]*?<span>\{ctaLabel\}<\/span>/);
+  assert.match(handoffBannerSrc, /\/api\/agent\/handoff\/cancel/);
+  assert.match(handoffBannerSrc, /hi0-handoff-action--secondary[\s\S]*?<span>\{cancelLabel\}<\/span>/);
   // 6) Quick Look auto-preview requires activity.snapshot hydration + mtime >= agentRunStartedAt - 2000
   assert.match(appSrc, /activitySnapshotReadyRef\.current/);
   assert.match(appSrc, /if \(o\.mtimeMs < runStartFloor\) return false;/);
@@ -1419,4 +1428,84 @@ test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without 
   assert.match(src, /if \(!open \|\| !isNeedEngine \|\| !isAppleEngine\) return;/);
   assert.match(src, /else if \(isAppleEngine\)\s*\{\s*const res = await hubFetch\('\/api\/system\/bootstrap\/install-apple-container'/);
   assert.match(src, /const activeEngineSnap = isWslEngine \? wslInstaller : isAppleEngine \? appleInstaller : null;/);
+});
+
+test('SettingsModal exposes Network & Firewall route, inline Language switcher, Maintenance subpage, and AgentActivityDrawer Manage firewall shortcut', async () => {
+  const { SettingsModal } = await import('../src/settings/SettingsModal');
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+
+  const baseSettingsProps = {
+    open: true,
+    onOpenChange: () => undefined,
+    theme: 'light' as const,
+    onThemeChange: () => undefined,
+    customWallpaperUrl: null,
+    uploadingWallpaper: false,
+    onUploadWallpaper: () => undefined,
+    onRemoveCustomWallpaper: () => undefined,
+    resetting: false,
+    onResetVm: () => undefined,
+    workspaceDir: '/Users/demo/Hi0',
+    egressMode: 'allowlist' as const,
+  };
+
+  // 1. Main Settings view has inline Language switcher, Network & Firewall + Maintenance drill-downs, and zero inline danger buttons
+  const generalHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseSettingsProps,
+      requestedRoute: null,
+    }),
+  );
+  assert.match(generalHtml, /data-setting-row="language"/);
+  assert.match(generalHtml, /简体中文/);
+  assert.match(generalHtml, /English/);
+  assert.match(generalHtml, /data-route-link="network"/);
+  assert.match(generalHtml, /data-route-link="general\/maintenance"/);
+  assert.doesNotMatch(generalHtml, /Clear Data|Reset Container|Uninstall…/);
+
+  // 2. Network & Firewall route renders NetworkSettingsSection with egress mode segmented control
+  const networkHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseSettingsProps,
+      requestedRoute: { route: 'network', seq: 1 },
+    }),
+  );
+  assert.match(networkHtml, /data-section="network-egress"/);
+  assert.match(networkHtml, /Network &amp; Firewall/);
+  assert.match(networkHtml, /Allowlist/);
+
+  // 3. Reset & Maintenance subpage isolates Clear Browser Data, Reset Container, and Uninstall
+  const maintenanceHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseSettingsProps,
+      requestedRoute: { route: 'general/maintenance', seq: 2 },
+    }),
+  );
+  assert.match(maintenanceHtml, /data-section="general-maintenance"/);
+  assert.match(maintenanceHtml, /Reset &amp; Maintenance/);
+  assert.match(maintenanceHtml, /Clear Data/);
+  assert.match(maintenanceHtml, /Reset Container/);
+  assert.match(maintenanceHtml, /Uninstall/);
+
+  // 4. AgentActivityDrawer blocked-domain alert renders Manage firewall shortcut alongside Allow
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      blockedNotice: null,
+      blockedEgressDomain: 'api.anthropic.com',
+      onOpenNetworkSettings: () => undefined,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(blockedHtml, /api\.anthropic\.com/);
+  assert.match(blockedHtml, /data-action="manage-firewall"/);
+  assert.match(blockedHtml, /data-action="allow-domain"/);
 });

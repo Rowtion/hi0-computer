@@ -1028,3 +1028,105 @@ test('Gemini CLI detection is disjoint from Antigravity and preserves ~/.gemini/
     rmSync(tmpGeminiBin, { recursive: true, force: true });
   }
 });
+
+test('Hub /api/mcp/clients separates static configured status from liveHandshake and lastSeenAt', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-handshake-'));
+  try {
+    const hubHome = join(tmp, 'home');
+    mkdirSync(hubHome, { recursive: true });
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      userStorePath: join(tmp, 'users.json'),
+      spaceStorePath: join(tmp, 'spaces.json'),
+      hostBrowser: null,
+    });
+    try {
+      const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+      // 1. Before install: configured=false, liveHandshake=false, lastSeenAt=null
+      const beforeRes = await fetch(`${hub.url}/api/mcp/clients`, { headers: auth });
+      assert.equal(beforeRes.status, 200);
+      const beforeJson = (await beforeRes.json()) as {
+        ok: boolean;
+        clients: Array<{
+          id: string;
+          configured: boolean;
+          connected: boolean;
+          liveHandshake: boolean;
+          lastSeenAt: number | null;
+        }>;
+      };
+      const ccBefore = beforeJson.clients.find((c) => c.id === 'claude-code')!;
+      assert.equal(ccBefore.configured, false);
+      assert.equal(ccBefore.connected, false);
+      assert.equal(ccBefore.liveHandshake, false);
+      assert.equal(ccBefore.lastSeenAt, null);
+
+      // 2. After /install: configured=true (backward-compat connected=true), liveHandshake=false, lastSeenAt=null
+      const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(installRes.status, 200);
+      const installJson = (await installRes.json()) as {
+        ok: boolean;
+        client: {
+          id: string;
+          configured: boolean;
+          connected: boolean;
+          liveHandshake: boolean;
+          lastSeenAt: number | null;
+        };
+        user: { id: string; token: string };
+      };
+      assert.equal(installJson.client.configured, true);
+      assert.equal(installJson.client.connected, true);
+      assert.equal(installJson.client.liveHandshake, false);
+      assert.equal(installJson.client.lastSeenAt, null);
+
+      // 3. After a live MCP initialize call with the client Bearer token: liveHandshake=true & non-null lastSeenAt
+      const initRes = await fetch(`${hub.url}/mcp?user=claude-code`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${installJson.user.token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'claude-code', version: '1.0.0' },
+          },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+
+      const afterRes = await fetch(`${hub.url}/api/mcp/clients`, { headers: auth });
+      assert.equal(afterRes.status, 200);
+      const afterJson = (await afterRes.json()) as {
+        ok: boolean;
+        clients: Array<{
+          id: string;
+          configured: boolean;
+          connected: boolean;
+          liveHandshake: boolean;
+          lastSeenAt: number | null;
+        }>;
+      };
+      const ccAfter = afterJson.clients.find((c) => c.id === 'claude-code')!;
+      assert.equal(ccAfter.configured, true);
+      assert.equal(ccAfter.connected, true);
+      assert.equal(ccAfter.liveHandshake, true);
+      assert.ok(typeof ccAfter.lastSeenAt === 'number' && ccAfter.lastSeenAt > 0);
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

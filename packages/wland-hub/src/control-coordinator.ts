@@ -106,6 +106,7 @@ export function createControlCoordinator(deps: {
   const handbackWaiters = new Set<{
     resolve: (res: HandbackWaitResolution) => void;
     timer: ReturnType<typeof setTimeout>;
+    deadlineAt: number;
   }>();
 
   function getLastHumanClientId(): string {
@@ -179,6 +180,16 @@ export function createControlCoordinator(deps: {
     return handbackWaiters.size > 0;
   }
 
+  function getExternalTakeoverDeadlineAt(): number | null {
+    let latest: number | null = null;
+    for (const waiter of handbackWaiters) {
+      if (latest === null || waiter.deadlineAt > latest) {
+        latest = waiter.deadlineAt;
+      }
+    }
+    return latest;
+  }
+
   async function wipeGuestClipboard(): Promise<boolean> {
     if (!deps.setGuestClipboard) return false;
     try {
@@ -210,6 +221,7 @@ export function createControlCoordinator(deps: {
     clipboardCleared: boolean;
   }> {
     const startedAt = Date.now();
+    const deadlineAt = startedAt + timeoutMs;
     return new Promise((resolve) => {
       let settled = false;
       const finish = (res: HandbackWaitResolution) => {
@@ -253,8 +265,11 @@ export function createControlCoordinator(deps: {
       };
       const waiter = {
         resolve: finish,
+        deadlineAt,
         timer: setTimeout(() => {
+          if (settled) return;
           finish({ handedBack: false, clipboardCleared: false });
+          deps.broadcastControlEvent(deps.makeStateEvent());
         }, timeoutMs),
       };
       waiter.timer.unref?.();
@@ -264,7 +279,10 @@ export function createControlCoordinator(deps: {
           onAbort();
         } else {
           signal.addEventListener('abort', onAbort, { once: true });
+          deps.broadcastControlEvent(deps.makeStateEvent());
         }
+      } else {
+        deps.broadcastControlEvent(deps.makeStateEvent());
       }
     });
   }
@@ -497,6 +515,7 @@ export function createControlCoordinator(deps: {
     scheduleExternalAgentIdleYield,
     touchExternalAgentIdleTimer,
     hasWaitingExternalTakeover,
+    getExternalTakeoverDeadlineAt,
     wipeGuestClipboard,
     resolveHandbackWaiters,
     waitForExternalHandback,

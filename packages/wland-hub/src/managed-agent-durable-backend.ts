@@ -36,6 +36,7 @@ import {
   type ManagedLiveExecutionSnapshot,
   type ManagedResolvedProviderConfig,
   type ManagedSessionEventPayload,
+  type ProviderSecretStore,
   type RememberUserProfileResult,
   type ResolvedProviderCredentials,
 } from '@hi0/managed-agent';
@@ -74,6 +75,8 @@ export interface DurableManagedAgentBackendOptions {
   heartbeatIntervalMs?: number;
   /** Optional hooks for partial test overrides (`probeProvider`, `oauthDriver`). */
   hooks?: DefaultManagedBackendHooks;
+  /** Optional external OS-vault secret store for provider API keys (e.g. GeminiKeyVault). */
+  secretStore?: ProviderSecretStore;
 }
 
 interface InflightTurnAccumulator {
@@ -170,6 +173,7 @@ export function createDurableManagedAgentBackend(
     db,
     dbPath,
     recoverRunningOnOpen: true,
+    ...(options.secretStore ? { secretStore: options.secretStore } : {}),
   });
 
   const effortPolicy = new AdaptiveEffortPolicy();
