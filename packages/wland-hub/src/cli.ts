@@ -4,7 +4,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { CftInstaller, isCftAutoInstallDisabled } from './cft-installer.js';
-import { logEmitterError, registerProcessFaultHandlers } from './emitter-lifecycle.js';
+import { registerProcessFaultHandlers } from './emitter-lifecycle.js';
+import { createCliShutdownHandler } from './lifecycle.js';
 import { createHubServer } from './server.js';
 import { findAvailableLocalPort } from './port-utils.js';
 import { RuntimeBootstrapManager } from './runtime-bootstrap.js';
@@ -158,20 +159,9 @@ async function main() {
     }
   }
 
-  let shuttingDown = false;
-  const shutdown = async (exitCode = 0) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    const forceExitTimer = setTimeout(() => process.exit(exitCode || 1), 5_000);
-    forceExitTimer.unref();
-    try {
-      await hub.close();
-    } catch (closeErr) {
-      logEmitterError({ subsystem: 'hub-cli', operation: 'shutdown.close' }, closeErr);
-    } finally {
-      process.exit(exitCode);
-    }
-  };
+  const shutdown = createCliShutdownHandler({
+    close: () => hub.close(),
+  });
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
   registerProcessFaultHandlers(process, {
