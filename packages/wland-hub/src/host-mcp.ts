@@ -19,6 +19,7 @@ export const HOST_MCP_CLIENT_IDS = [
   'claude-desktop',
   'cursor',
   'claude-code',
+  'gemini-cli',
 ] as const;
 
 export type HostMcpClientId = (typeof HOST_MCP_CLIENT_IDS)[number];
@@ -738,11 +739,11 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
   },
   {
     id: 'cursor',
-    name: 'Grok Build',
+    name: 'Cursor',
     transport: 'http',
     format: 'json',
     jsonKeyPath: ['mcpServers'],
-    openApps: ['Grok Build', 'Cursor'],
+    openApps: ['Cursor', 'Grok Build'],
     winExecutables: (home) =>
       winProgramPaths(home, ['cursor\\Cursor.exe', 'Grok Build\\Grok Build.exe']),
     resolveConfigPath: (home) => join(home, '.cursor', 'mcp.json'),
@@ -783,6 +784,27 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
       withHttpBearerHeader({ type: 'http', url: endpoint }, token),
     buildManualCommand: ({ endpoint, token }) =>
       `claude mcp add --transport http --scope user --header "Authorization: Bearer ${token ?? '<YOUR_HI0_TOKEN>'}" ${SERVER_KEY} "${endpoint}"`,
+  },
+  {
+    id: 'gemini-cli',
+    name: 'Gemini CLI',
+    transport: 'stdio',
+    format: 'json',
+    jsonKeyPath: ['mcpServers'],
+    openApps: ['iTerm', 'Terminal'],
+    resolveConfigPath: (home) => join(home, '.gemini', 'settings.json'),
+    detectPaths: (home) => [
+      join(home, '.gemini', 'settings.json'),
+      '/opt/homebrew/bin/gemini',
+      '/usr/local/bin/gemini',
+      '/usr/bin/gemini',
+      join(home, '.local', 'bin', 'gemini'),
+      join(home, '.npm-global', 'bin', 'gemini'),
+      ...winCliPaths(home, 'gemini'),
+    ],
+    buildJsonEntry: (ctx) => stdioEntry(ctx),
+    buildManualCommand: (ctx) =>
+      `gemini mcp add --scope user -e HI0_HUB_URL="${ctx.hubUrl}" -e HI0_USER="${ctx.userId}" -e HI0_TOKEN="${ctx.token ?? '<YOUR_HI0_TOKEN>'}" ${SERVER_KEY} "${ctx.stdioCommand}" "${ctx.stdioScriptPath}"`,
   },
 ];
 

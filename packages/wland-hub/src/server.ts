@@ -2194,6 +2194,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     hostMemoryGb,
     appUpdater,
     checkForUpdate: options.checkForUpdate,
+    getDoctorDeps: () => ({
+      hubUrl: `http://${host}:${actualPort ?? port}`,
+      homeDir: options.hostHomeDir,
+    }),
     egressProxy,
     spaceConfig,
     bootstrap: options.bootstrap,
@@ -3057,7 +3061,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           manifestUrl: safeManifestUrl,
           forceRetry: body?.forceRetry !== false,
         })
-        .catch(() => null);
+        .catch((err) => {
+          console.error('[hi0-hub] Unexpected runtime bootstrap rejection:', err);
+        });
       // Warm up pinned Chrome for Testing in parallel with container image bootstrap
       void options.cftInstaller?.ensureInstalled().catch(() => null);
       sendJson(res, 200, { ok: true, bootstrap: options.bootstrap.getSnapshot() });
@@ -3180,6 +3186,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, { ok: true, appId, apps });
       } catch (err) {
         sendJson(res, 500, { ok: false, error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/session/restart') {
+      if (!options.vm) {
+        sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
+        return;
+      }
+      try {
+        options.bootstrap?.setVmReconfiguring?.(true);
+        const vm = options.vm.restart
+          ? await options.vm.restart()
+          : await options.vm.reset();
+        cachedAppsSnapshot = null;
+        iconStore.clear();
+        appliedQuota = { ...systemPreferences.resourceQuota };
+        healGuestRelaysAfterVmRestart();
+        sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: (err as Error).message });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
       }
       return;
     }

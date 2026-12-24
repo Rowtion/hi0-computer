@@ -112,7 +112,7 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
   );
 });
 
-test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
+test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
   const {
     selectOnboardingClients,
     computeDefaultSelectedClientIds,
@@ -126,8 +126,12 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
     'claude-desktop',
     'cursor',
     'claude-code',
+    'gemini-cli',
   ]);
-  assert.equal(BUILTIN_AGENT_META.cursor.name, 'Grok Build');
+  assert.equal(BUILTIN_AGENT_META.cursor.name, 'Cursor');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].name, 'Gemini CLI');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].openTipKey, 'onboarding.agents.openTip.terminal');
+  assert.equal(BUILTIN_AGENT_META['gemini-cli'].connectHintKey, 'onboarding.agents.connectHint.terminal');
 
   const makeClient = (
     id: string,
@@ -149,6 +153,7 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   const rawSample = [
     makeClient('windsurf', true, false),
     makeClient('kiro', true, false),
+    makeClient('gemini-cli', true, false),
     makeClient('claude-code', true, false),
     makeClient('cursor', false, false),
     makeClient('codex', true, false),
@@ -160,7 +165,16 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   const ordered = selectOnboardingClients(sample);
   assert.deepEqual(
     ordered.map((c) => c.id),
-    ['antigravity', 'codex', 'claude-desktop', 'claude-code'],
+    ['antigravity', 'codex', 'claude-desktop', 'claude-code', 'gemini-cli'],
+  );
+
+  // When only Gemini CLI is detected, onboarding exposes it in the connection checklist
+  const geminiOnly = selectOnboardingClients(
+    filterTier1Clients([makeClient('gemini-cli', true, false)]),
+  );
+  assert.deepEqual(
+    geminiOnly.map((c) => ({ id: c.id, name: c.name })),
+    [{ id: 'gemini-cli', name: 'Gemini CLI' }],
   );
 
   // Non-Tier-1 clients are filtered out cleanly
@@ -1192,6 +1206,59 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(macShellSwift, /willUseFullScreenPresentationOptions/);
   assert.match(macShellSwift, /windowWillEnterFullScreen/);
   assert.match(macShellSwift, /windowDidExitFullScreen/);
+});
+
+test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without Apple Container fallback', async () => {
+  const {
+    resolveOnboardingEngineState,
+    resolveEngineDescKey,
+    shouldShowEngineRecheckAction,
+  } = await import('../src/onboarding/Hi0Onboarding');
+
+  const dockerState = resolveOnboardingEngineState({ runtimeEngine: 'docker', hostPlatform: 'linux' });
+  assert.equal(dockerState.isLinuxEngine, true);
+  assert.equal(dockerState.isAppleEngine, false);
+  assert.equal(dockerState.isWslEngine, false);
+  assert.equal(resolveEngineDescKey(dockerState), 'onboarding.os.linuxDockerDesc');
+  assert.equal(shouldShowEngineRecheckAction(dockerState), true);
+
+  const podmanState = resolveOnboardingEngineState({ runtimeEngine: 'podman', hostPlatform: 'linux' });
+  assert.equal(podmanState.isLinuxEngine, true);
+  assert.equal(podmanState.isAppleEngine, false);
+  assert.equal(podmanState.isWslEngine, false);
+  assert.equal(resolveEngineDescKey(podmanState), 'onboarding.os.linuxPodmanDesc');
+  assert.equal(shouldShowEngineRecheckAction(podmanState), true);
+
+  // Undefined runtimeEngine on Linux falls back to hostPlatform rather than Apple Container
+  const linuxFallbackState = resolveOnboardingEngineState({ hostPlatform: 'linux' });
+  assert.equal(linuxFallbackState.runtimeEngine, 'docker');
+  assert.equal(linuxFallbackState.isLinuxEngine, true);
+  assert.equal(linuxFallbackState.isAppleEngine, false);
+  assert.equal(resolveEngineDescKey(linuxFallbackState), 'onboarding.os.linuxDockerDesc');
+  assert.equal(shouldShowEngineRecheckAction(linuxFallbackState), true);
+
+  // macOS and Windows retain their respective installer branches
+  const appleState = resolveOnboardingEngineState({ runtimeEngine: 'apple-container', hostPlatform: 'darwin' });
+  assert.equal(appleState.isAppleEngine, true);
+  assert.equal(appleState.isLinuxEngine, false);
+  assert.equal(resolveEngineDescKey(appleState), 'onboarding.os.appleDesc');
+  assert.equal(shouldShowEngineRecheckAction(appleState), false);
+  assert.equal(resolveEngineDescKey(appleState, { appleInstallerPhase: 'opened' }), 'onboarding.os.appleOpened');
+  assert.equal(shouldShowEngineRecheckAction(appleState, { appleInstallerPhase: 'opened' }), true);
+
+  const wslState = resolveOnboardingEngineState({ runtimeEngine: 'wsl2', hostPlatform: 'win32' });
+  assert.equal(wslState.isWslEngine, true);
+  assert.equal(wslState.isLinuxEngine, false);
+  assert.equal(resolveEngineDescKey(wslState), 'onboarding.os.wslDesc');
+  assert.equal(shouldShowEngineRecheckAction(wslState), false);
+  assert.equal(resolveEngineDescKey(wslState, { wslNeedsReboot: true }), 'onboarding.os.wslReboot');
+  assert.equal(shouldShowEngineRecheckAction(wslState, { wslNeedsReboot: true }), true);
+
+  // Ensure Apple Container polling and install POST are explicitly guarded by isAppleEngine
+  const src = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+  assert.match(src, /if \(!open \|\| !isNeedEngine \|\| !isAppleEngine\) return;/);
+  assert.match(src, /else if \(isAppleEngine\)\s*\{\s*const res = await hubFetch\('\/api\/system\/bootstrap\/install-apple-container'/);
+  assert.match(src, /const activeEngineSnap = isWslEngine \? wslInstaller : isAppleEngine \? appleInstaller : null;/);
 });
 
 test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {

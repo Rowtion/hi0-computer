@@ -2,10 +2,11 @@ import claudeColorIconUrl from '../assets/ai-icons/claude-color.svg';
 import openaiIconUrl from '../assets/ai-icons/openai.svg';
 import cursorIconUrl from '../assets/ai-icons/cursor.svg';
 import antigravityColorIconUrl from '../assets/ai-icons/antigravity-color.svg';
+import geminiColorIconUrl from '../assets/ai-icons/gemini-color.svg';
 import type { MessageKey } from '../i18n';
 
 /**
- * 5 Tier-1 verified external AI clients supported for one-click MCP setup.
+ * 6 Tier-1 verified external AI clients supported for one-click MCP setup.
  * All other MCP clients connect cleanly via "Other Clients / Copy Standard MCP Config".
  */
 export const TIER1_AGENT_IDS = [
@@ -14,6 +15,7 @@ export const TIER1_AGENT_IDS = [
   'claude-desktop',
   'cursor',
   'claude-code',
+  'gemini-cli',
 ] as const;
 
 export type BuiltinClientId = (typeof TIER1_AGENT_IDS)[number];
@@ -66,7 +68,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     connectHintKey: 'onboarding.agents.connectHint.restart',
   },
   cursor: {
-    name: 'Grok Build',
+    name: 'Cursor',
     avClass: 'hi0-ob-av-dark',
     iconUrl: cursorIconUrl,
     invertIcon: true,
@@ -80,6 +82,13 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     openTipKey: 'onboarding.agents.openTip.terminal',
     connectHintKey: 'onboarding.agents.connectHint.terminal',
   },
+  'gemini-cli': {
+    name: 'Gemini CLI',
+    avClass: 'hi0-ob-av-light',
+    iconUrl: geminiColorIconUrl,
+    openTipKey: 'onboarding.agents.openTip.terminal',
+    connectHintKey: 'onboarding.agents.connectHint.terminal',
+  },
 };
 
 const BUILTIN_AGENT_ID_SET = new Set<string>(TIER1_AGENT_IDS);
@@ -89,7 +98,7 @@ export function isBuiltinClientId(value: string | null | undefined): value is Bu
 }
 
 /**
- * Filter and sort Hub `/api/mcp/clients` responses strictly to the 5 Tier-1 clients,
+ * Filter and sort Hub `/api/mcp/clients` responses strictly to the 6 Tier-1 clients,
  * normalizing display names to the canonical Tier-1 labels.
  */
 export function filterTier1Clients(

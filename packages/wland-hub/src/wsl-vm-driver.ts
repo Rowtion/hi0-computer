@@ -23,6 +23,7 @@ import {
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
   type VmDriverOptions,
+  type VmStatus,
 } from './vm-driver.js';
 import {
   buildWslCgroupCapLockedUserExecArgs,
@@ -670,6 +671,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private guestEntryProc: ChildProcess | null = null;
   private activeMappedPorts: { displayPort: number; launcherPort: number } | null = null;
   private lastEntryStderr = '';
+  private lastImportedArchivePath: string | null = null;
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
@@ -1215,6 +1217,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   async loadImageArchive(archivePath: string): Promise<void> {
     if (this.localMode) return;
+    this.lastImportedArchivePath = archivePath;
 
     const previousDistro = this._activeDistroName;
     const previousInstallDir = this._activeInstallDir;
@@ -1425,6 +1428,25 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         );
       }
     });
+  }
+
+  protected async restartGuestUnlocked(): Promise<void> {
+    await this.stopAndRemoveGuestUnlocked();
+    await this.ensureGuestStartedUnlocked();
+  }
+
+  protected override async resetUnlocked(): Promise<VmStatus> {
+    if (this.localMode) {
+      throw new Error('Container reset is disabled in cloud local mode');
+    }
+    await this.unregisterDistro();
+    this.appliedCpus = this.cpus;
+    this.appliedMemory = this.memory;
+    if (this.lastImportedArchivePath && existsSync(this.lastImportedArchivePath)) {
+      await this.loadImageArchive(this.lastImportedArchivePath);
+      return this.ensureRunningUnlocked();
+    }
+    return this.status();
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {

@@ -1820,6 +1820,11 @@ test('Async preview streaming: concurrent 10 MiB preview requests stream without
     // Warmup
     const warm = await fetch(url, { method: 'HEAD' });
     assert.equal(warm.status, 200);
+    const warmGet = await fetch(url);
+    assert.equal(warmGet.status, 200);
+    for await (const chunk of warmGet.body!) {
+      void chunk.byteLength;
+    }
 
     const elMonitor = monitorEventLoopDelay({ resolution: 1 });
     elMonitor.enable();
@@ -1830,7 +1835,7 @@ test('Async preview streaming: concurrent 10 MiB preview requests stream without
       if (current > peakRss) peakRss = current;
     }, 5);
 
-    const concurrency = 8;
+    const concurrency = 10;
     try {
       const byteCounts = await Promise.all(
         Array.from({ length: concurrency }, async () => {
@@ -1855,14 +1860,14 @@ test('Async preview streaming: concurrent 10 MiB preview requests stream without
     const elP99Ms = elMonitor.percentile(99) / 1e6;
     assert.ok(
       elP99Ms < 250,
-      `Expected streaming event-loop p99 delay < 250ms for 8x10 MiB concurrent requests, got ${elP99Ms.toFixed(2)}ms`,
+      `Expected streaming event-loop p99 delay < 250ms for ${concurrency}x10 MiB concurrent requests, got ${elP99Ms.toFixed(2)}ms`,
     );
 
     const rssDeltaBytes = peakRss - startRss;
-    // Sync buffering 8x10 MiB spikes RSS by ~70-80+ MiB; streaming stays well under 60 MiB
+    // Sync buffering 10x10 MiB spikes RSS by >= 100 MiB (single-side) / 200 MiB (both sides); streaming stays well under 80 MiB
     assert.ok(
-      rssDeltaBytes < 60 * 1024 * 1024,
-      `Expected streaming RSS delta < 60 MiB for 8x10 MiB concurrent requests, got ${(rssDeltaBytes / (1024 * 1024)).toFixed(1)} MiB`,
+      rssDeltaBytes < 80 * 1024 * 1024,
+      `Expected streaming RSS delta < 80 MiB for ${concurrency}x10 MiB concurrent requests, got ${(rssDeltaBytes / (1024 * 1024)).toFixed(1)} MiB`,
     );
   } finally {
     await preview.close();
