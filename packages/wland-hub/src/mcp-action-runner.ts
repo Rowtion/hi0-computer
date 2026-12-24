@@ -171,8 +171,10 @@ export function createMcpActionRunner(deps: {
     trigger: ShellWakeTrigger;
     sessionKey?: string;
   }) => void;
+  snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
 }) {
   let actionSeq = 0;
+  const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
 
   function redactArbitraryValue(value: unknown, depth = 0): unknown {
     if (depth > 8 || value === null || value === undefined) return value;
@@ -436,13 +438,15 @@ export function createMcpActionRunner(deps: {
       tool === 'ui_screenshot' &&
       typeof effectiveInput.saveAs === 'string' &&
       effectiveInput.saveAs.trim().length > 0;
+    const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
     const shouldDiffWorkspace =
-      tool === 'shell_exec' ||
-      tool === 'hi0_execute' ||
-      isMutatingWorkspaceFiles ||
-      hasScreenshotSaveAs;
+      !isNestedCodeMode &&
+      (tool === 'shell_exec' ||
+        tool === 'hi0_execute' ||
+        isMutatingWorkspaceFiles ||
+        hasScreenshotSaveAs);
     const wsBefore = shouldDiffWorkspace
-      ? snapshotWorkspaceTree(currentSpaceState.spaceDir || deps.workspaceDir)
+      ? await takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir)
       : null;
 
     deps.broadcastControlEvent({
@@ -485,14 +489,9 @@ export function createMcpActionRunner(deps: {
       effectiveInput.command.trim().length > 0 &&
       effectiveInput.background !== true &&
       !effectiveInput.jobAction;
-    const fgShellController = isForegroundShellCommand ? new AbortController() : null;
-    const fgShellRunId = isForegroundShellCommand ? actionId : null;
-    const onCallerAbortShell =
-      fgShellController && meta?.signal ? () => fgShellController.abort() : null;
-    if (fgShellController && meta?.signal && onCallerAbortShell) {
-      if (meta.signal.aborted) fgShellController.abort();
-      else meta.signal.addEventListener('abort', onCallerAbortShell, { once: true });
-    }
+    let fgShellController: AbortController | null = null;
+    let fgShellRunId: string | null = null;
+    let onCallerAbortShell: (() => void) | null = null;
 
     const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
       if (!rawChunk) return;
@@ -508,28 +507,7 @@ export function createMcpActionRunner(deps: {
       }
     };
 
-    if (fgShellRunId && typeof effectiveInput.command === 'string') {
-      deps.shellRuns.startRun(
-        {
-          runId: fgShellRunId,
-          actionId,
-          client,
-          userId: osUser.id,
-          userDisplayName: osUser.displayName,
-          userColor: osUser.color,
-          command: effectiveInput.command,
-          cwd:
-            typeof effectiveInput.cwd === 'string' && effectiveInput.cwd.trim()
-              ? effectiveInput.cwd.trim()
-              : '/workspace',
-          background: false,
-        },
-        fgShellController,
-      );
-    }
-
     const isBuiltinToolCall = meta?.client === 'hi0-builtin';
-    const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
 
     {
       const preSnap = deps.arbiter.getSnapshot();
@@ -643,6 +621,35 @@ export function createMcpActionRunner(deps: {
     const egressPolicy = deps.getNetworkEgressPolicy();
 
     try {
+      if (isForegroundShellCommand && typeof effectiveInput.command === 'string') {
+        fgShellController = new AbortController();
+        fgShellRunId = actionId;
+        const controller = fgShellController;
+        onCallerAbortShell = meta?.signal ? () => controller.abort() : null;
+        if (meta?.signal && onCallerAbortShell) {
+          if (meta.signal.aborted) controller.abort();
+          else meta.signal.addEventListener('abort', onCallerAbortShell, { once: true });
+        }
+        deps.shellRuns.startRun(
+          {
+            runId: fgShellRunId,
+            actionId,
+            client,
+            userId: osUser.id,
+            userDisplayName: osUser.displayName,
+            userColor: osUser.color,
+            command: effectiveInput.command,
+            cwd:
+              typeof effectiveInput.cwd === 'string' && effectiveInput.cwd.trim()
+                ? effectiveInput.cwd.trim()
+                : '/workspace',
+            background: false,
+          },
+          controller,
+        );
+      }
+
+      try {
       if (
         (tool === 'hi0_search' || tool === 'hi0_execute') &&
         typeof effectiveInput.workspacePath === 'string' &&
@@ -752,12 +759,17 @@ export function createMcpActionRunner(deps: {
           result = appListRes;
         } else {
           const query = typeof effectiveInput.query === 'string' ? effectiveInput.query.trim() : '';
-          const includeSdk = effectiveInput.includeSdk !== false;
-          const recipes = searchCodeModeRecipes(query, 3);
+          const includeSdk =
+            typeof effectiveInput.includeSdk === 'boolean'
+              ? effectiveInput.includeSdk
+              : !isBuiltinToolCall;
+          const includeWindows = effectiveInput.includeWindows === true;
+          const recipes = query ? searchCodeModeRecipes(query, 3) : [];
           const appListData =
             appListRes.data && typeof appListRes.data === 'object' && !Array.isArray(appListRes.data)
               ? (appListRes.data as Record<string, unknown>)
               : {};
+          const { windows: _omittedWindows, ...appListDataWithoutWindows } = appListData;
           const MCP_APP_ENGLISH_TITLES: Record<string, string> = {
             chromium: 'Chromium',
             foot: 'Terminal',
@@ -793,7 +805,7 @@ export function createMcpActionRunner(deps: {
             epoch: snap.epoch,
             controlState: snap.state,
             data: {
-              ...appListData,
+              ...(includeWindows ? appListData : appListDataWithoutWindows),
               apps: compactApps,
               windowsText,
               networkEgress: {
@@ -809,13 +821,17 @@ export function createMcpActionRunner(deps: {
               query: query || null,
               defaultCwd: defaultSessionCwd,
               ...(mountedWorkspaceInfo ? { mountedWorkspace: mountedWorkspaceInfo } : {}),
-              recipes: recipes.map((r) => ({
-                id: r.id,
-                title: r.title,
-                language: r.language,
-                summary: r.summary,
-                example: r.example,
-              })),
+              ...(recipes.length > 0
+                ? {
+                    recipes: recipes.map((r) => ({
+                      id: r.id,
+                      title: r.title,
+                      language: r.language,
+                      summary: r.summary,
+                      example: r.example,
+                    })),
+                  }
+                : {}),
               ...(includeSdk ? { sdkReference: getSdkQuickReference() } : {}),
               ...(recentDeliverables.length > 0 ? { recentDeliverables } : {}),
               ...(sessionTracker
@@ -941,6 +957,7 @@ export function createMcpActionRunner(deps: {
                 language,
                 code,
                 cwd: execCwd,
+                workspaceDir: wsRootLive,
                 timeoutMs,
                 signal: abortCtrl.signal,
                 onOutputChunk: appendOutput,
@@ -2363,9 +2380,6 @@ export function createMcpActionRunner(deps: {
         });
       }
     } finally {
-      if (meta?.signal && onCallerAbortShell) {
-        meta.signal.removeEventListener('abort', onCallerAbortShell);
-      }
       if (deps.autoYieldOnAgentTask && !isBuiltinToolCall && !isNestedCodeMode) {
         const remainingTools = deps.decrementActiveExternalAgentTools();
         if (remainingTools === 0 && deps.arbiter.getSnapshot().state === 'AGENT_CONTROL') {
@@ -2409,7 +2423,7 @@ export function createMcpActionRunner(deps: {
     const elapsedMs = resAt - startedAt;
     const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
     const workspaceDiff = wsBefore
-      ? diffWorkspaceTree(wsBefore, snapshotWorkspaceTree(wsRoot))
+      ? diffWorkspaceTree(wsBefore, await takeWorkspaceSnapshot(wsRoot))
       : [];
 
     entry.finishedAt = Date.now();
@@ -2666,6 +2680,17 @@ export function createMcpActionRunner(deps: {
     });
 
     return result!;
+    } finally {
+      if (meta?.signal && onCallerAbortShell) {
+        meta.signal.removeEventListener('abort', onCallerAbortShell);
+      }
+      if (fgShellRunId && deps.shellRuns.getRun(fgShellRunId)?.status === 'running') {
+        deps.shellRuns.finishRun(fgShellRunId, {
+          status: fgShellController?.signal.aborted ? 'cancelled' : 'failed',
+          exitCode: fgShellController?.signal.aborted ? 130 : 1,
+        });
+      }
+    }
   }
 
   return {

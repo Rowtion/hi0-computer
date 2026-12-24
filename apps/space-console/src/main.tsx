@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { LazyMotion } from 'motion/react';
+import { LazyMotion, MotionConfig } from 'motion/react';
 import './styles/global.css';
 import './console.css';
 import './security/handoff.css';
@@ -10,6 +10,7 @@ import { getLocale, I18nProvider } from './i18n';
 import { ActionFeedbackProvider } from './lib/action-feedback';
 import { initHubAuth } from './lib/hub-auth';
 import { requestAppReload } from './lib/lazy-with-reload';
+import { LiveAnnouncerProvider } from './ui';
 
 if (typeof window !== 'undefined') {
   window.addEventListener('vite:preloadError', (ev) => {
@@ -53,9 +54,13 @@ createRoot(document.getElementById('root')!).render(
     <AppErrorBoundary>
       <I18nProvider>
         <LazyMotion features={loadMotionFeatures}>
-          <ActionFeedbackProvider>
-            <App />
-          </ActionFeedbackProvider>
+          <MotionConfig reducedMotion="user">
+            <LiveAnnouncerProvider>
+              <ActionFeedbackProvider>
+                <App />
+              </ActionFeedbackProvider>
+            </LiveAnnouncerProvider>
+          </MotionConfig>
         </LazyMotion>
       </I18nProvider>
     </AppErrorBoundary>

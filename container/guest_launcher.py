@@ -2,18 +2,17 @@
 """Minimal guest app launcher & AT-SPI2 / dev-port bridge for Hi0 App Runtime."""
 
 import argparse
-import concurrent.futures
 import contextlib
 import glob
 import hashlib
 import hmac
 import http.client
-import importlib.metadata
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
 import stat
@@ -23,7 +22,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from email.parser import HeaderParser
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -36,6 +35,12 @@ if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
 
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
+CLIENT_SOCKET_TIMEOUT_SEC = 15.0
+WAYLAND_PROBE_TIMEOUT_SEC = 0.25
+HTTP_KEEPALIVE_TIMEOUT_SEC = 30.0
+UNIX_POOL_MAX_SIZE = 16
+UNIX_POOL_IDLE_TTL_SEC = 20.0
+UNIX_BACKEND_TIMEOUT_SEC = 60.0
 
 PROC_ROOT = "/proc"
 DPKG_STATUS_PATH = "/var/lib/dpkg/status"
@@ -741,6 +746,7 @@ def _resolve_all_apps() -> tuple[list[dict], dict[str, dict]]:
 
 
 _ORPHAN_ZOMBIE_CANDIDATES: set[int] = set()
+_ORPHAN_ZOMBIE_LOCK = threading.Lock()
 
 
 def _enable_child_subreaper() -> bool:
@@ -757,52 +763,57 @@ def _enable_child_subreaper() -> bool:
 
 def _reap_confirmed_orphan_zombies() -> int:
     """Reap orphaned grandchild zombies (State=Z, PPid=self) seen across two sweeps so subprocess.run() is never raced."""
-    my_pid = os.getpid()
-    tracked_pids: set[int] = set()
-    with PROC_LOCK:
-        for p in PROCESSES.values():
-            tracked_pids.add(p.pid)
-        for p in RETIRED_PROCS:
-            tracked_pids.add(p.pid)
+    with _ORPHAN_ZOMBIE_LOCK:
+        my_pid = os.getpid()
+        tracked_pids: set[int] = set()
+        with PROC_LOCK:
+            for p in PROCESSES.values():
+                tracked_pids.add(p.pid)
+            for p in RETIRED_PROCS:
+                tracked_pids.add(p.pid)
 
-    current_zombies: set[int] = set()
-    try:
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            pid = int(entry)
-            if pid == my_pid or pid in tracked_pids:
-                continue
-            try:
-                with open(
-                    f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace"
-                ) as f:
-                    stat_text = f.read()
-                rparen = stat_text.rfind(")")
-                if rparen == -1:
-                    continue
-                fields = stat_text[rparen + 2 :].split()
-                if len(fields) >= 2 and fields[0] == "Z" and int(fields[1]) == my_pid:
-                    current_zombies.add(pid)
-            except (OSError, ValueError):
-                continue
-    except OSError:
-        return 0
-
-    reaped = 0
-    to_reap = current_zombies & _ORPHAN_ZOMBIE_CANDIDATES
-    for pid in to_reap:
+        current_zombies: set[int] = set()
         try:
-            got_pid, _ = os.waitpid(pid, os.WNOHANG)
-            if got_pid == pid:
-                reaped += 1
-        except ChildProcessError:
-            pass
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid == my_pid or pid in tracked_pids:
+                    continue
+                try:
+                    with open(
+                        f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace"
+                    ) as f:
+                        stat_text = f.read()
+                    rparen = stat_text.rfind(")")
+                    if rparen == -1:
+                        continue
+                    fields = stat_text[rparen + 2 :].split()
+                    if (
+                        len(fields) >= 2
+                        and fields[0] == "Z"
+                        and int(fields[1]) == my_pid
+                    ):
+                        current_zombies.add(pid)
+                except (OSError, ValueError):
+                    continue
         except OSError:
-            pass
-    _ORPHAN_ZOMBIE_CANDIDATES.clear()
-    _ORPHAN_ZOMBIE_CANDIDATES.update(current_zombies - to_reap)
-    return reaped
+            return 0
+
+        reaped = 0
+        to_reap = current_zombies & _ORPHAN_ZOMBIE_CANDIDATES
+        for pid in to_reap:
+            try:
+                got_pid, _ = os.waitpid(pid, os.WNOHANG)
+                if got_pid == pid:
+                    reaped += 1
+            except ChildProcessError:
+                pass
+            except OSError:
+                pass
+        _ORPHAN_ZOMBIE_CANDIDATES.clear()
+        _ORPHAN_ZOMBIE_CANDIDATES.update(current_zombies - to_reap)
+        return reaped
 
 
 def reap_retired_procs() -> None:
@@ -1719,8 +1730,6 @@ CURATED_CLI_TOOLS = [
 ]
 
 
-from hi0_guest.theme_sync import apply_theme
-
 MAX_VENV_METADATA_BYTES = 64 * 1024
 MAX_VENV_PACKAGES = 2000
 
@@ -1808,6 +1817,8 @@ def _read_metadata_file_safely(path: str, allowed_root: str) -> dict | None:
                     pass
     except OSError:
         return None
+    from email.parser import HeaderParser
+
     try:
         msg = HeaderParser().parsestr(raw.decode("utf-8", errors="replace"))
     except (UnicodeError, ValueError):
@@ -1909,6 +1920,8 @@ def _collect_cli_tools() -> list[dict]:
     if not tools:
         cli_tools: list[dict] = []
     else:
+        import concurrent.futures
+
         max_workers = min(8, len(tools))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             cli_tools = list(
@@ -1926,6 +1939,8 @@ def inspect_environment() -> dict:
     """Return a rich live inventory of Python libraries, CLI tools, listening services, and system packages."""
     by_pkg: dict[str, dict] = {}
     with contextlib.suppress(OSError, ValueError, KeyError, AttributeError):
+        import importlib.metadata
+
         for dist in importlib.metadata.distributions():
             name = dist.metadata.get("Name") or getattr(dist, "name", None)
             if not name:
@@ -1953,11 +1968,17 @@ def inspect_environment() -> dict:
 
     services: list[dict] = []
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-        entries = _parse_proc_net_listen_inodes(include_all=True)[:24]
+        entries = _load_hi0_guest_symbol("_parse_proc_net_listen_inodes")(
+            include_all=True
+        )[:24]
         all_inodes: set[int] = set()
         for entry in entries:
             all_inodes.update(entry.get("inodes") or ())
-        proc_map = _map_inodes_to_processes(all_inodes) if all_inodes else {}
+        proc_map = (
+            _load_hi0_guest_symbol("_map_inodes_to_processes")(all_inodes)
+            if all_inodes
+            else {}
+        )
         for entry in entries:
             proc_info = None
             for ino in entry.get("inodes") or ():
@@ -2031,7 +2052,7 @@ def status_payload() -> dict:
     recent_issues = get_recent_launch_issues()
     out: dict = {
         "ok": True,
-        "waylandReady": os.path.exists(WAYLAND_SOCKET),
+        "waylandReady": is_wayland_socket_ready(),
         "firewallActive": fw["firewallActive"],
         "blockedCidrs": fw["blockedCidrs"],
         "theme": CURRENT_THEME,
@@ -2044,6 +2065,22 @@ def status_payload() -> dict:
     if fw.get("firewallError"):
         out["firewallError"] = fw["firewallError"]
     return out
+
+
+def is_wayland_socket_ready(
+    socket_path: str | None = None, timeout: float = WAYLAND_PROBE_TIMEOUT_SEC
+) -> bool:
+    """Return True iff the Wayland AF_UNIX socket actively accepts a connection."""
+    path = WAYLAND_SOCKET if socket_path is None else socket_path
+    if not path:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(path)
+            return True
+    except OSError:
+        return False
 
 
 def set_clipboard(text: str) -> dict:
@@ -2068,26 +2105,79 @@ def set_clipboard(text: str) -> dict:
         return {"ok": False, "error": str(err)}
 
 
-from hi0_guest.atspi_bridge import AtspiBridge
-from hi0_guest.dev_ports import (
-    _is_allowed_dev_port,
-    _map_inodes_to_processes,
-    _parse_proc_net_listen_inodes,
-    _relay_bidirectional_sockets,
-    discover_dev_ports,
-)
+_LAZY_HI0_GUEST_EXPORTS: dict[str, tuple[str, str]] = {
+    "AtspiBridge": ("hi0_guest.atspi_bridge", "AtspiBridge"),
+    "_is_allowed_dev_port": ("hi0_guest.dev_ports", "_is_allowed_dev_port"),
+    "_map_inodes_to_processes": ("hi0_guest.dev_ports", "_map_inodes_to_processes"),
+    "_parse_proc_net_listen_inodes": (
+        "hi0_guest.dev_ports",
+        "_parse_proc_net_listen_inodes",
+    ),
+    "_relay_bidirectional_sockets": (
+        "hi0_guest.dev_ports",
+        "_relay_bidirectional_sockets",
+    ),
+    "apply_theme": ("hi0_guest.theme_sync", "apply_theme"),
+    "discover_dev_ports": ("hi0_guest.dev_ports", "discover_dev_ports"),
+}
+_LAZY_LOAD_LOCK = threading.RLock()
+
+
+def _load_hi0_guest_symbol(name: str):
+    cached = globals().get(name)
+    if cached is not None:
+        return cached
+    target = _LAZY_HI0_GUEST_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _LAZY_LOAD_LOCK:
+        cached = globals().get(name)
+        if cached is not None:
+            return cached
+        import importlib
+
+        mod_name, attr_name = target
+        mod = importlib.import_module(mod_name)
+        value = getattr(mod, attr_name)
+        globals()[name] = value
+        return value
+
+
+def _get_atspi_bridge():
+    cached = globals().get("ATSPI_BRIDGE")
+    if cached is not None:
+        return cached
+    with _LAZY_LOAD_LOCK:
+        cached = globals().get("ATSPI_BRIDGE")
+        if cached is not None:
+            return cached
+        bridge_cls = _load_hi0_guest_symbol("AtspiBridge")
+        bridge = bridge_cls()
+        globals()["ATSPI_BRIDGE"] = bridge
+        return bridge
+
+
+def __getattr__(name: str):
+    if name == "ATSPI_BRIDGE":
+        return _get_atspi_bridge()
+    if name in _LAZY_HI0_GUEST_EXPORTS:
+        return _load_hi0_guest_symbol(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | {"ATSPI_BRIDGE"})
+
 
 __all__ = [
-    "AtspiBridge",
-    "_is_allowed_dev_port",
-    "_map_inodes_to_processes",
-    "_parse_proc_net_listen_inodes",
-    "_relay_bidirectional_sockets",
-    "apply_theme",
-    "discover_dev_ports",
+    "AtspiBridge",  # noqa: F822
+    "_is_allowed_dev_port",  # noqa: F822
+    "_map_inodes_to_processes",  # noqa: F822
+    "_parse_proc_net_listen_inodes",  # noqa: F822
+    "_relay_bidirectional_sockets",  # noqa: F822
+    "apply_theme",  # noqa: F822
+    "discover_dev_ports",  # noqa: F822
 ]
-
-ATSPI_BRIDGE = AtspiBridge()
 
 
 def _connect_guest_loopback(port_num: int, timeout: float = 3.0) -> socket.socket:
@@ -2225,6 +2315,15 @@ def _get_unix_peer_uid(sock: socket.socket) -> int | None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = CLIENT_SOCKET_TIMEOUT_SEC
+
+    def setup(self) -> None:
+        super().setup()
+        if self.connection.family in (socket.AF_INET, socket.AF_INET6):
+            with contextlib.suppress(OSError):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
     def log_message(self, format: str, *args) -> None:
         return
 
@@ -2233,11 +2332,24 @@ class Handler(BaseHTTPRequestHandler):
             return str(self.client_address[0])
         return "unix-peer"
 
+    def _has_unread_request_body(self) -> bool:
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            return True
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return False
+        try:
+            return int(raw_len) != 0
+        except ValueError:
+            return True
+
     def _reject_forbidden(self, message: str, *, is_connect: bool = False) -> None:
         if is_connect:
-            self.send_error(403, message)
             self.close_connection = True
+            self.send_error(403, message)
         else:
+            if self._has_unread_request_body():
+                self.close_connection = True
             self._send_json(403, {"ok": False, "error": message})
 
     def _authorize_request(self, *, is_connect: bool = False) -> bool:
@@ -2274,12 +2386,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
     def _read_json_body(
         self, allow_empty: bool = False
     ) -> tuple[dict | None, str | None, int]:
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            return None, "Transfer-Encoding is not supported", 501
         raw_len = (self.headers.get("Content-Length") or "").strip()
         if not raw_len:
             return {}, None, 200
@@ -2300,7 +2417,14 @@ class Handler(BaseHTTPRequestHandler):
             )
         if length == 0:
             return {}, None, 200
-        raw = self.rfile.read(length)
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            self.close_connection = True
+            return None, "Request body read timed out", 408
+        if len(raw) < length:
+            self.close_connection = True
+            return None, "Incomplete request body", 400
         try:
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -2315,7 +2439,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/dev/ports":
             try:
-                self._send_json(200, {"ok": True, "ports": discover_dev_ports()})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "ports": _load_hi0_guest_symbol("discover_dev_ports")(),
+                    },
+                )
             except (OSError, ValueError, RuntimeError) as err:
                 self._send_json(500, {"ok": False, "error": str(err), "ports": []})
             return
@@ -2337,7 +2467,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/atspi/apps":
             try:
-                apps = ATSPI_BRIDGE.list_apps()
+                apps = _get_atspi_bridge().list_apps()
                 self._send_json(200, {"ok": True, "apps": apps})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err), "apps": []})
@@ -2490,7 +2620,7 @@ class Handler(BaseHTTPRequestHandler):
                     else None
                 )
                 include_offscreen = bool(body.get("includeOffscreen", False))
-                out = ATSPI_BRIDGE.observe(
+                out = _get_atspi_bridge().observe(
                     str(app_name) if isinstance(app_name, str) and app_name else None,
                     str(win_title)
                     if isinstance(win_title, str) and win_title
@@ -2537,7 +2667,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             try:
-                out = ATSPI_BRIDGE.act(
+                out = _get_atspi_bridge().act(
                     node_path,
                     action,
                     str(text) if text is not None else None,
@@ -2567,7 +2697,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/theme":
             mode = str(body.get("theme") or "dark")
-            res = apply_theme(mode)
+            res = _load_hi0_guest_symbol("apply_theme")(mode)
             self._send_json(200 if res.get("ok") else 500, res)
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
@@ -2594,7 +2724,10 @@ class Handler(BaseHTTPRequestHandler):
             if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
                 port_num = int(port_part)
 
-        if port_num is None or not _is_allowed_dev_port(port_num):
+        if port_num is None or not _load_hi0_guest_symbol("_is_allowed_dev_port")(
+            port_num
+        ):
+            self.close_connection = True
             self.send_error(403, "Forbidden tunnel target")
             return
 
@@ -2602,6 +2735,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             upstream = _connect_guest_loopback(port_num)
         except OSError as err:
+            self.close_connection = True
             self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
             return
 
@@ -2610,7 +2744,9 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 client_sock.settimeout(None)
-                _relay_bidirectional_sockets(client_sock, upstream)
+                _load_hi0_guest_symbol("_relay_bidirectional_sockets")(
+                    client_sock, upstream
+                )
         finally:
             with contextlib.suppress(OSError):
                 upstream.close()
@@ -2657,7 +2793,9 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path: str, timeout: float = 60.0) -> None:
+    def __init__(
+        self, socket_path: str, timeout: float = UNIX_BACKEND_TIMEOUT_SEC
+    ) -> None:
         super().__init__("localhost", timeout=timeout)
         self._socket_path = socket_path
 
@@ -2666,6 +2804,96 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         sock.settimeout(self.timeout)
         sock.connect(self._socket_path)
         self.sock = sock
+
+
+_RETRYABLE_STALE_SOCKET_ERRORS: tuple[type[BaseException], ...] = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+
+
+class _UnixConnectionPool:
+    """Bounded, thread-safe pool of persistent _UnixHTTPConnection instances."""
+
+    def __init__(
+        self,
+        socket_path: str,
+        *,
+        max_size: int = UNIX_POOL_MAX_SIZE,
+        idle_ttl: float = UNIX_POOL_IDLE_TTL_SEC,
+        timeout: float = UNIX_BACKEND_TIMEOUT_SEC,
+    ) -> None:
+        self._socket_path = socket_path
+        self._max_size = max(1, max_size)
+        self._idle_ttl = max(0.0, idle_ttl)
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._idle: deque[tuple[_UnixHTTPConnection, float]] = deque()
+        self._closed = False
+
+    @property
+    def socket_path(self) -> str:
+        return self._socket_path
+
+    def acquire(self) -> tuple[_UnixHTTPConnection, bool]:
+        """Borrow an idle Unix HTTP connection or construct a fresh one.
+
+        Returns ``(conn, reused)`` where ``reused`` is True iff ``conn`` came
+        from the idle pool.
+        """
+        now = time.monotonic()
+        expired: list[_UnixHTTPConnection] = []
+        reused_conn: _UnixHTTPConnection | None = None
+        with self._lock:
+            while self._idle:
+                conn, idle_since = self._idle.pop()
+                if (
+                    self._closed
+                    or (now - idle_since) >= self._idle_ttl
+                    or conn.sock is None
+                ):
+                    expired.append(conn)
+                else:
+                    reused_conn = conn
+                    break
+        for stale in expired:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                stale.close()
+        if reused_conn is not None:
+            return reused_conn, True
+        return _UnixHTTPConnection(self._socket_path, timeout=self._timeout), False
+
+    def release(self, conn: _UnixHTTPConnection) -> None:
+        """Return a healthy persistent connection to the pool, or close it."""
+        if conn.sock is None:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
+            return
+        now = time.monotonic()
+        to_close: list[_UnixHTTPConnection] = []
+        with self._lock:
+            while self._idle and (now - self._idle[0][1]) >= self._idle_ttl:
+                old_conn, _ = self._idle.popleft()
+                to_close.append(old_conn)
+            if self._closed or len(self._idle) >= self._max_size:
+                to_close.append(conn)
+            else:
+                self._idle.append((conn, now))
+        for stale in to_close:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                stale.close()
+
+    def close_all(self) -> None:
+        """Close all idle pooled sockets and prevent further pooling."""
+        with self._lock:
+            self._closed = True
+            drained = [conn for conn, _ in self._idle]
+            self._idle.clear()
+        for conn in drained:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
 
 
 class AuthProxyHandler(Handler):
@@ -2678,6 +2906,13 @@ class AuthProxyHandler(Handler):
 
     def _proxy_to_backend(self, method: str) -> None:
         if not self._authorize_request():
+            return
+
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            self._send_json(
+                501, {"ok": False, "error": "Transfer-Encoding is not supported"}
+            )
             return
 
         raw_len = (self.headers.get("Content-Length") or "").strip()
@@ -2707,7 +2942,23 @@ class AuthProxyHandler(Handler):
                     },
                 )
                 return
-            body_bytes = self.rfile.read(length) if length > 0 else b""
+            if length > 0:
+                try:
+                    body_bytes = self.rfile.read(length)
+                except TimeoutError:
+                    self.close_connection = True
+                    self._send_json(
+                        408, {"ok": False, "error": "Request body read timed out"}
+                    )
+                    return
+                if len(body_bytes) < length:
+                    self.close_connection = True
+                    self._send_json(
+                        400, {"ok": False, "error": "Incomplete request body"}
+                    )
+                    return
+            else:
+                body_bytes = b""
 
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
@@ -2720,31 +2971,93 @@ class AuthProxyHandler(Handler):
                 continue
             fwd_headers[k] = v
 
+        pool: _UnixConnectionPool | None = (
+            self.server.get_backend_pool()
+            if isinstance(self.server, AuthProxyHTTPServer)
+            else None
+        )
         backend_socket = getattr(
             self.server, "backend_socket", DEFAULT_LAUNCHER_BACKEND_SOCKET
         )
-        conn = _UnixHTTPConnection(backend_socket, timeout=60.0)
+
+        resp_status = 502
+        resp_reason = ""
+        resp_headers: list[tuple[str, str]] = []
+        backend_content_length: str | None = None
+        resp_body = b""
+
+        conn: _UnixHTTPConnection | None = None
+        reusable = False
         try:
-            conn.request(method, self.path, body=body_bytes, headers=fwd_headers)
-            resp = conn.getresponse()
-            resp_body = resp.read()
-            self.send_response(resp.status, resp.reason)
+            resp: http.client.HTTPResponse | None = None
+            for attempt in range(2):
+                if attempt == 0 and pool is not None:
+                    conn, reused = pool.acquire()
+                else:
+                    conn = _UnixHTTPConnection(
+                        backend_socket, timeout=UNIX_BACKEND_TIMEOUT_SEC
+                    )
+                    reused = False
+                try:
+                    conn.request(
+                        method, self.path, body=body_bytes, headers=fwd_headers
+                    )
+                    resp = conn.getresponse()
+                    break
+                except _RETRYABLE_STALE_SOCKET_ERRORS:
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        conn.close()
+                    conn = None
+                    if reused and attempt == 0:
+                        continue
+                    raise
+
+            assert conn is not None and resp is not None
+            resp_status = resp.status
+            resp_reason = resp.reason
             for k, v in resp.getheaders():
                 lk = k.lower()
-                if lk in _HOP_BY_HOP_HEADERS or lk == "content-length":
+                if lk == "content-length":
+                    if backend_content_length is None:
+                        backend_content_length = v
                     continue
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            if method != "HEAD" and resp_body:
-                self.wfile.write(resp_body)
-        except OSError as err:
+                if lk in _HOP_BY_HOP_HEADERS:
+                    continue
+                resp_headers.append((k, v))
+            resp_body = resp.read()
+            reusable = (not resp.will_close) and (conn.sock is not None)
+        except (OSError, http.client.HTTPException) as err:
+            if conn is not None:
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    conn.close()
+                conn = None
             self._send_json(
                 503, {"ok": False, "error": f"Launcher backend unavailable: {err}"}
             )
+            return
         finally:
-            with contextlib.suppress(OSError, http.client.HTTPException):
-                conn.close()
+            if conn is not None:
+                if reusable and pool is not None:
+                    pool.release(conn)
+                else:
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        conn.close()
+
+        self.send_response(resp_status, resp_reason)
+        for k, v in resp_headers:
+            self.send_header(k, v)
+        if method == "HEAD":
+            self.send_header(
+                "Content-Length",
+                backend_content_length if backend_content_length is not None else "0",
+            )
+        else:
+            self.send_header("Content-Length", str(len(resp_body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if method != "HEAD" and resp_body:
+            self.wfile.write(resp_body)
 
     def do_GET(self) -> None:
         self._proxy_to_backend("GET")
@@ -2768,6 +3081,34 @@ class AuthProxyHandler(Handler):
 class AuthProxyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     backend_socket: str = ""
+    backend_pool: _UnixConnectionPool | None = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._pool_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def get_backend_pool(self) -> _UnixConnectionPool:
+        socket_path = self.backend_socket or DEFAULT_LAUNCHER_BACKEND_SOCKET
+        pool = self.backend_pool
+        if pool is not None and pool.socket_path == socket_path:
+            return pool
+        old_pool: _UnixConnectionPool | None = None
+        with self._pool_lock:
+            pool = self.backend_pool
+            if pool is not None and pool.socket_path == socket_path:
+                return pool
+            old_pool = pool
+            pool = _UnixConnectionPool(socket_path)
+            self.backend_pool = pool
+        if old_pool is not None:
+            old_pool.close_all()
+        return pool
+
+    def server_close(self) -> None:
+        pool = self.backend_pool
+        if pool is not None:
+            pool.close_all()
+        super().server_close()
 
 
 class ThreadingUnixStreamHTTPServer(
@@ -2781,6 +3122,32 @@ class ThreadingUnixStreamHTTPServer(
         super().server_bind()
         self.server_name = "localhost"
         self.server_port = 0
+
+
+def _start_shutdown_fd_watcher(
+    fd_num: int, server: socketserver.BaseServer
+) -> threading.Thread:
+    """Shut down `server` cleanly when the inherited shutdown pipe reaches EOF."""
+
+    def _watch() -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd_num, 64)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd_num)
+            server.shutdown()
+
+    t = threading.Thread(target=_watch, name="hi0-shutdown-fd-watcher", daemon=True)
+    t.start()
+    return t
 
 
 def _start_orphan_reaper_thread() -> None:
@@ -2819,6 +3186,12 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Require SO_PEERCRED peer UID to match this UID on --unix-socket connections",
     )
+    parser.add_argument(
+        "--shutdown-fd",
+        type=int,
+        default=None,
+        help="Inherited pipe read-end FD that triggers clean --auth-proxy shutdown on EOF",
+    )
     args = parser.parse_args(argv)
 
     if args.auth_proxy:
@@ -2827,10 +3200,32 @@ def main(argv: list[str] | None = None) -> None:
 
             libc = ctypes.CDLL("libc.so.6")
             libc.prctl(38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+        env_shutdown_fd = (
+            os.environ.pop("HI0_AUTH_PROXY_SHUTDOWN_FD", "") or ""
+        ).strip()
+        shutdown_fd = (
+            args.shutdown_fd
+            if args.shutdown_fd is not None
+            else (int(env_shutdown_fd) if env_shutdown_fd.isdigit() else None)
+        )
         init_launcher_token()
         proxy_server = AuthProxyHTTPServer(("0.0.0.0", LAUNCHER_PORT), AuthProxyHandler)
         proxy_server.backend_socket = args.backend_socket
-        proxy_server.serve_forever()
+        proxy_server.backend_pool = _UnixConnectionPool(args.backend_socket)
+
+        def _handle_proxy_signal(_sig: int, _frame: object) -> None:
+            threading.Thread(target=proxy_server.shutdown, daemon=True).start()
+
+        for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(_sig, _handle_proxy_signal)
+
+        if shutdown_fd is not None and shutdown_fd >= 0:
+            _start_shutdown_fd_watcher(shutdown_fd, proxy_server)
+
+        try:
+            proxy_server.serve_forever(poll_interval=0.25)
+        finally:
+            proxy_server.server_close()
         return
 
     _enable_child_subreaper()
