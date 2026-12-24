@@ -116,9 +116,138 @@ export interface ZeroSpiritOrbProps {
   sleepAfterMs?: number;
   /** Disable cursor proximity gaze & sleep timer for static settings preview swatches. */
   interactive?: boolean;
+  /** Whether the desktop backdrop behind the orb is occluded by windows, tabs, or overlays. */
+  backdropOccluded?: boolean;
 }
 
 const DEFAULT_SLEEP_MS = 18_000;
+const ORB_CALM_IDLE_INTERVAL_MS = 62;
+const ORB_OCCLUDED_OR_SLEEP_INTERVAL_MS = 83;
+const ORB_SETTLE_EPSILON = 0.002;
+
+const GAZE_IGNORED_STATES: ReadonlySet<ZeroOrbVisualState> = new Set([
+  'dormant',
+  'sleep',
+  'error',
+  'scanning',
+  'acting',
+  'thinking',
+]);
+
+export function isOrbGazeIgnoredState(state: ZeroOrbVisualState): boolean {
+  return GAZE_IGNORED_STATES.has(state);
+}
+
+export interface DormantOrbSettleInput {
+  yaw: number;
+  pitch: number;
+  roll: number;
+  yawV: number;
+  pitchV: number;
+  rollV: number;
+  energy: number;
+  dormantMix: number;
+  errorMix: number;
+  prismMix: number;
+  scanMix: number;
+  actMix: number;
+  needsYouMix: number;
+  composeMix: number;
+  speakMix: number;
+  sleepMix: number;
+  nebulaMix: number;
+  voiceMix: number;
+  curBody: readonly [number, number, number];
+  targetBody: readonly [number, number, number];
+  curAccent: readonly [number, number, number];
+  targetAccent: readonly [number, number, number];
+  curMist: number;
+  targetMist: number;
+  curAura: number;
+  targetAura: number;
+}
+
+export function isDormantOrbSettled(input: DormantOrbSettleInput): boolean {
+  const eps = ORB_SETTLE_EPSILON;
+  return (
+    Math.abs(input.yaw) <= eps &&
+    Math.abs(input.pitch) <= eps &&
+    Math.abs(input.roll) <= eps &&
+    Math.abs(input.yawV) <= eps &&
+    Math.abs(input.pitchV) <= eps &&
+    Math.abs(input.rollV) <= eps &&
+    Math.abs(input.energy) <= eps &&
+    Math.abs(1 - input.dormantMix) <= eps &&
+    Math.abs(input.errorMix) <= eps &&
+    Math.abs(input.prismMix) <= eps &&
+    Math.abs(input.scanMix) <= eps &&
+    Math.abs(input.actMix) <= eps &&
+    Math.abs(input.needsYouMix) <= eps &&
+    Math.abs(input.composeMix) <= eps &&
+    Math.abs(input.speakMix) <= eps &&
+    Math.abs(input.sleepMix) <= eps &&
+    Math.abs(input.nebulaMix) <= eps &&
+    Math.abs(input.voiceMix) <= eps &&
+    Math.abs(input.curBody[0] - input.targetBody[0]) <= eps &&
+    Math.abs(input.curBody[1] - input.targetBody[1]) <= eps &&
+    Math.abs(input.curBody[2] - input.targetBody[2]) <= eps &&
+    Math.abs(input.curAccent[0] - input.targetAccent[0]) <= eps &&
+    Math.abs(input.curAccent[1] - input.targetAccent[1]) <= eps &&
+    Math.abs(input.curAccent[2] - input.targetAccent[2]) <= eps &&
+    Math.abs(input.curMist - input.targetMist) <= eps &&
+    Math.abs(input.curAura - input.targetAura) <= eps
+  );
+}
+
+export type OrbScheduleMode = 'paused' | 'raf' | 'throttled';
+
+export interface OrbScheduleDecision {
+  mode: OrbScheduleMode;
+  intervalMs: number;
+}
+
+export interface ResolveOrbScheduleInput {
+  visualState: ZeroOrbVisualState;
+  reducedMotion: boolean;
+  documentHidden: boolean;
+  hovered: boolean;
+  liveVoiceActive: boolean;
+  voiceLevel: number;
+  voiceMix: number;
+  blinking: boolean;
+  pointerGazeActive: boolean;
+  backdropOccluded: boolean;
+  dormantSettled: boolean;
+}
+
+export function resolveOrbScheduleDecision(input: ResolveOrbScheduleInput): OrbScheduleDecision {
+  if (input.reducedMotion || input.documentHidden) {
+    return { mode: 'paused', intervalMs: 0 };
+  }
+  const hasActiveVoice =
+    input.liveVoiceActive || input.voiceLevel > 0.01 || input.voiceMix > 0.01;
+  if (input.visualState === 'dormant') {
+    if (input.dormantSettled && !hasActiveVoice) {
+      return { mode: 'paused', intervalMs: 0 };
+    }
+    return { mode: 'raf', intervalMs: 0 };
+  }
+  if (input.visualState !== 'idle' && input.visualState !== 'sleep') {
+    return { mode: 'raf', intervalMs: 0 };
+  }
+  if (
+    input.hovered ||
+    hasActiveVoice ||
+    input.blinking ||
+    (input.visualState === 'idle' && input.pointerGazeActive)
+  ) {
+    return { mode: 'raf', intervalMs: 0 };
+  }
+  if (input.visualState === 'sleep' || input.backdropOccluded) {
+    return { mode: 'throttled', intervalMs: ORB_OCCLUDED_OR_SLEEP_INTERVAL_MS };
+  }
+  return { mode: 'throttled', intervalMs: ORB_CALM_IDLE_INTERVAL_MS };
+}
 const SLEEP_TILT_RAD = (18 * Math.PI) / 180;
 const NEEDS_YOU_TILT_RAD = (-10 * Math.PI) / 180;
 const LISTEN_TILT_RAD = (-6 * Math.PI) / 180;
@@ -567,6 +696,24 @@ function rotate3D(x: number, y: number, z: number, yaw: number, pitch: number, r
   };
 }
 
+function setDisplayIfChanged(el: SVGElement | null, value: string): void {
+  if (el && el.style.display !== value) {
+    el.style.display = value;
+  }
+}
+
+function setOpacityIfChanged(el: SVGElement | null, value: string): void {
+  if (el && el.style.opacity !== value) {
+    el.style.opacity = value;
+  }
+}
+
+function setAttrIfChanged(el: Element | null, name: string, value: string): void {
+  if (el && el.getAttribute(name) !== value) {
+    el.setAttribute(name, value);
+  }
+}
+
 function setRectCapsule(
   el: SVGRectElement | null,
   cx: number,
@@ -577,20 +724,24 @@ function setRectCapsule(
 ): void {
   if (!el) return;
   if (rx <= 0.08 || ry <= 0.08) {
-    el.style.display = 'none';
+    setDisplayIfChanged(el, 'none');
     return;
   }
-  el.style.display = 'inline';
+  setDisplayIfChanged(el, 'inline');
   const w = rx * 2;
   const h = ry * 2;
   const cr = Math.min(w, h) * 0.5;
-  el.setAttribute('x', (cx - w / 2).toFixed(2));
-  el.setAttribute('y', (cy - h / 2).toFixed(2));
-  el.setAttribute('width', w.toFixed(2));
-  el.setAttribute('height', h.toFixed(2));
-  el.setAttribute('rx', cr.toFixed(2));
-  el.setAttribute('ry', cr.toFixed(2));
-  el.setAttribute('transform', `rotate(${rollDeg.toFixed(2)} ${cx.toFixed(2)} ${cy.toFixed(2)})`);
+  setAttrIfChanged(el, 'x', (cx - w / 2).toFixed(2));
+  setAttrIfChanged(el, 'y', (cy - h / 2).toFixed(2));
+  setAttrIfChanged(el, 'width', w.toFixed(2));
+  setAttrIfChanged(el, 'height', h.toFixed(2));
+  setAttrIfChanged(el, 'rx', cr.toFixed(2));
+  setAttrIfChanged(el, 'ry', cr.toFixed(2));
+  setAttrIfChanged(
+    el,
+    'transform',
+    `rotate(${rollDeg.toFixed(2)} ${cx.toFixed(2)} ${cy.toFixed(2)})`,
+  );
 }
 
 function chevronPath(cx: number, cy: number, w: number, h: number, dir: 1 | -1): string {
@@ -624,14 +775,21 @@ export function ZeroSpiritOrb({
   voiceWakePulse = 0,
   sleepAfterMs = DEFAULT_SLEEP_MS,
   interactive = true,
+  backdropOccluded = false,
 }: ZeroSpiritOrbProps) {
   const rawUid = useId();
   const filterId = `hi0-orb-fblur-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
+  const docThemeRef = useRef<'light' | 'dark'>(docTheme);
+  docThemeRef.current = docTheme;
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const sync = () => setDocTheme(readDocumentTheme());
+    const sync = () => {
+      const next = readDocumentTheme();
+      docThemeRef.current = next;
+      setDocTheme(next);
+    };
     sync();
     const obs = new MutationObserver(sync);
     obs.observe(document.documentElement, {
@@ -677,6 +835,8 @@ export function ZeroSpiritOrb({
   styleRef.current = style;
   const hoveredRef = useRef(hovered);
   hoveredRef.current = hovered;
+  const backdropOccludedRef = useRef(Boolean(backdropOccluded));
+  backdropOccludedRef.current = Boolean(backdropOccluded);
   const voiceLevelRef = useRef(voiceLevel);
   voiceLevelRef.current = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
   const liveVoiceActiveRef = useRef(liveVoiceActive);
@@ -703,7 +863,9 @@ export function ZeroSpiritOrb({
   prevStateForShakeRef.current = visualState;
 
   const pointerRef = useRef({ x: 0, y: 0, active: false });
+  const rawPointerRef = useRef({ clientX: 0, clientY: 0, dirty: false });
   const renderOnceRef = useRef<(() => void) | null>(null);
+  const wakeLoopRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!interactive) {
@@ -721,24 +883,10 @@ export function ZeroSpiritOrb({
   useEffect(() => {
     if (!interactive) return;
     const handleMove = (ev: PointerEvent) => {
-      const el = rootRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const dx = ev.clientX - cx;
-      const dy = ev.clientY - cy;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 380 || dist < 1) {
-        pointerRef.current = { x: 0, y: 0, active: false };
-        return;
-      }
-      const strength = Math.min(1, dist / 110) * (1 - Math.max(0, (dist - 190) / 190));
-      pointerRef.current = {
-        x: (dx / dist) * strength,
-        y: (dy / dist) * strength,
-        active: true,
-      };
+      if (isOrbGazeIgnoredState(visualStateRef.current)) return;
+      rawPointerRef.current.clientX = ev.clientX;
+      rawPointerRef.current.clientY = ev.clientY;
+      rawPointerRef.current.dirty = true;
     };
     window.addEventListener('pointermove', handleMove, { passive: true });
     return () => window.removeEventListener('pointermove', handleMove);
@@ -877,16 +1025,8 @@ export function ZeroSpiritOrb({
     };
 
     let canvasPx = syncCanvasBackingSize();
-    const resizeObs =
-      typeof ResizeObserver !== 'undefined' && rootRef.current
-        ? new ResizeObserver(() => {
-            canvasPx = syncCanvasBackingSize();
-          })
-        : null;
-    if (resizeObs && rootRef.current) {
-      resizeObs.observe(rootRef.current);
-    }
 
+    const initialDormant = visualStateRef.current === 'dormant';
     let simTime = Math.random() * 6;
     let lastTs = performance.now();
     let yaw = 0;
@@ -895,7 +1035,7 @@ export function ZeroSpiritOrb({
     let pitchV = 0;
     let roll = 0;
     let rollV = 0;
-    let energy = 0.24;
+    let energy = initialDormant ? 0 : 0.24;
     let errorMix = 0;
     let prismMix = 0;
     let scanMix = 0;
@@ -904,18 +1044,20 @@ export function ZeroSpiritOrb({
     let composeMix = 0;
     let speakMix = 0;
     let sleepMix = 0;
-    let dormantMix = visualStateRef.current === 'dormant' ? 1 : 0;
+    let dormantMix = initialDormant ? 1 : 0;
     let voiceMix = 0;
     let bandLow = 0.16;
     let bandMid = 0.18;
     let bandHigh = 0.16;
-    let nebulaMix = styleRef.current.silhouette === 'nebula' ? 1 : 0;
+    let nebulaMix = !initialDormant && styleRef.current.silhouette === 'nebula' ? 1 : 0;
 
     const initBody = hexToRgb01(styleRef.current.bodyColor);
     const initAccent = hexToRgb01(styleRef.current.accentColor);
     const curBody: [number, number, number] = [...initBody];
     const curAccent: [number, number, number] = [...initAccent];
-    let curMist = styleRef.current.mistSoftness;
+    let curMist = initialDormant
+      ? Math.max(0, Math.min(1, styleRef.current.mistSoftness * (0.06 / 0.58)))
+      : styleRef.current.mistSoftness;
     let curAura = styleRef.current.auraIntensity;
 
     let nextBlinkAt = lastTs + 2600 + Math.random() * 2000;
@@ -929,13 +1071,61 @@ export function ZeroSpiritOrb({
     let nextActAt = 0;
 
     let rafId = 0;
+    let timerId = 0;
 
-    const stepFrame = (now: number, snapImmediate = false) => {
+    const cancelScheduled = () => {
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const stepFrame = (now: number, snapImmediate = false): OrbScheduleDecision => {
+      const curState = visualStateRef.current;
+
+      // Coalesce pointer reads: read layout at most once per rendered frame before any DOM writes.
+      if (interactive && rawPointerRef.current.dirty) {
+        rawPointerRef.current.dirty = false;
+        if (isOrbGazeIgnoredState(curState)) {
+          pointerRef.current.x = 0;
+          pointerRef.current.y = 0;
+          pointerRef.current.active = false;
+        } else {
+          const el = rootRef.current;
+          if (el) {
+            const rect = el.getBoundingClientRect();
+            const cxRoot = rect.left + rect.width / 2;
+            const cyRoot = rect.top + rect.height / 2;
+            const dx = rawPointerRef.current.clientX - cxRoot;
+            const dy = rawPointerRef.current.clientY - cyRoot;
+            const dist = Math.hypot(dx, dy);
+            if (dist > 380 || dist < 1) {
+              pointerRef.current.x = 0;
+              pointerRef.current.y = 0;
+              pointerRef.current.active = false;
+            } else {
+              const strength =
+                Math.min(1, dist / 110) * (1 - Math.max(0, (dist - 190) / 190));
+              pointerRef.current.x = (dx / dist) * strength;
+              pointerRef.current.y = (dy / dist) * strength;
+              pointerRef.current.active = true;
+            }
+          }
+        }
+      } else if (isOrbGazeIgnoredState(curState) && pointerRef.current.active) {
+        pointerRef.current.x = 0;
+        pointerRef.current.y = 0;
+        pointerRef.current.active = false;
+      }
+
       const dt = snapImmediate ? 0.16 : Math.min((now - lastTs) / 1000, 0.05);
       lastTs = now;
       const tSec = now / 1000;
 
-      const curState = visualStateRef.current;
       const curStyle = styleRef.current;
       const isHovered = hoveredRef.current;
       const isDormant = curState === 'dormant';
@@ -1186,8 +1376,7 @@ export function ZeroSpiritOrb({
         simTime += dt * (0.72 + energy * 0.66);
       }
 
-      const isDark =
-        document.documentElement.getAttribute('data-theme') === 'dark' ? 1.0 : 0.0;
+      const isDark = docThemeRef.current === 'dark' ? 1.0 : 0.0;
 
       if (glReady && gl && !contextLost && !gl.isContextLost() && sceneProg && blurProg && fbo && fboTex && quadBuf && sU && bU) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -1257,34 +1446,28 @@ export function ZeroSpiritOrb({
 
       const shDx = (-yaw * 2.3 + 0.45) * FLOAT_DEPTH;
       const shDy = (-pitch * 1.8 + 1.65) * FLOAT_DEPTH;
-      if (shadowGroupRef.current) {
-        shadowGroupRef.current.style.opacity = isDormant ? '0' : String(FLOAT_DEPTH);
-      }
+      setOpacityIfChanged(shadowGroupRef.current, isDormant ? '0' : String(FLOAT_DEPTH));
 
       if (isDormant) {
-        if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'none';
-        if (shPathLRef.current) shPathLRef.current.style.display = 'none';
-        if (shPathRRef.current) shPathRRef.current.style.display = 'none';
-        if (shRectLRef.current) shRectLRef.current.style.display = 'none';
-        if (shRectRRef.current) shRectRRef.current.style.display = 'none';
-        if (eyesOpenGRef.current) {
-          eyesOpenGRef.current.style.display = 'inline';
-          eyesOpenGRef.current.style.opacity = isHovered ? '0.46' : '0.26';
-        }
+        setDisplayIfChanged(eyesPathGRef.current, 'none');
+        setDisplayIfChanged(shPathLRef.current, 'none');
+        setDisplayIfChanged(shPathRRef.current, 'none');
+        setDisplayIfChanged(shRectLRef.current, 'none');
+        setDisplayIfChanged(shRectRRef.current, 'none');
+        setDisplayIfChanged(eyesOpenGRef.current, 'inline');
+        setOpacityIfChanged(eyesOpenGRef.current, isHovered ? '0.46' : '0.26');
         const dormRx = 3.25;
         const dormRy = isHovered ? 1.04 : 0.88;
         setRectCapsule(eyeLRef.current, lx, ly, dormRx * lScaleX, dormRy, 0);
         setRectCapsule(eyeRRef.current, rx, ry, dormRx * rScaleX, dormRy, 0);
       } else if (isSleep || isError) {
-        if (eyesOpenGRef.current) {
-          eyesOpenGRef.current.style.display = 'none';
-          eyesOpenGRef.current.style.opacity = '1';
-        }
-        if (shRectLRef.current) shRectLRef.current.style.display = 'none';
-        if (shRectRRef.current) shRectRRef.current.style.display = 'none';
-        if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'inline';
-        if (shPathLRef.current) shPathLRef.current.style.display = 'inline';
-        if (shPathRRef.current) shPathRRef.current.style.display = 'inline';
+        setDisplayIfChanged(eyesOpenGRef.current, 'none');
+        setOpacityIfChanged(eyesOpenGRef.current, '1');
+        setDisplayIfChanged(shRectLRef.current, 'none');
+        setDisplayIfChanged(shRectRRef.current, 'none');
+        setDisplayIfChanged(eyesPathGRef.current, 'inline');
+        setDisplayIfChanged(shPathLRef.current, 'inline');
+        setDisplayIfChanged(shPathRRef.current, 'inline');
 
         const dL = isSleep
           ? sleepCrescentPath(lx, ly, 3.35 * lScaleX)
@@ -1296,23 +1479,21 @@ export function ZeroSpiritOrb({
         const tR = `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`;
         const shTranslate = `translate(${shDx.toFixed(2)} ${shDy.toFixed(2)})`;
 
-        pathLRef.current?.setAttribute('d', dL);
-        pathLRef.current?.setAttribute('transform', tL);
-        pathRRef.current?.setAttribute('d', dR);
-        pathRRef.current?.setAttribute('transform', tR);
-        shPathLRef.current?.setAttribute('d', dL);
-        shPathLRef.current?.setAttribute('transform', `${shTranslate} ${tL}`);
-        shPathRRef.current?.setAttribute('d', dR);
-        shPathRRef.current?.setAttribute('transform', `${shTranslate} ${tR}`);
+        setAttrIfChanged(pathLRef.current, 'd', dL);
+        setAttrIfChanged(pathLRef.current, 'transform', tL);
+        setAttrIfChanged(pathRRef.current, 'd', dR);
+        setAttrIfChanged(pathRRef.current, 'transform', tR);
+        setAttrIfChanged(shPathLRef.current, 'd', dL);
+        setAttrIfChanged(shPathLRef.current, 'transform', `${shTranslate} ${tL}`);
+        setAttrIfChanged(shPathRRef.current, 'd', dR);
+        setAttrIfChanged(shPathRRef.current, 'transform', `${shTranslate} ${tR}`);
       } else {
         // All awake states keep pure, dignified vertical capsule eyes (|  |)
-        if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'none';
-        if (shPathLRef.current) shPathLRef.current.style.display = 'none';
-        if (shPathRRef.current) shPathRRef.current.style.display = 'none';
-        if (eyesOpenGRef.current) {
-          eyesOpenGRef.current.style.display = 'inline';
-          eyesOpenGRef.current.style.opacity = '1';
-        }
+        setDisplayIfChanged(eyesPathGRef.current, 'none');
+        setDisplayIfChanged(shPathLRef.current, 'none');
+        setDisplayIfChanged(shPathRRef.current, 'none');
+        setDisplayIfChanged(eyesOpenGRef.current, 'inline');
+        setOpacityIfChanged(eyesOpenGRef.current, '1');
 
         const boost =
           curState === 'needs_you'
@@ -1339,30 +1520,113 @@ export function ZeroSpiritOrb({
         setRectCapsule(shRectLRef.current, lx + shDx, ly + shDy, eRxL * 1.06, eRy * 1.05, rollDeg);
         setRectCapsule(shRectRRef.current, rx + shDx, ry + shDy, eRxR * 1.06, eRy * 1.05, rollDeg);
       }
+
+      const dormantSettled =
+        isDormant &&
+        isDormantOrbSettled({
+          yaw,
+          pitch,
+          roll,
+          yawV,
+          pitchV,
+          rollV,
+          energy,
+          dormantMix,
+          errorMix,
+          prismMix,
+          scanMix,
+          actMix,
+          needsYouMix,
+          composeMix,
+          speakMix,
+          sleepMix,
+          nebulaMix,
+          voiceMix,
+          curBody,
+          targetBody,
+          curAccent,
+          targetAccent,
+          curMist,
+          targetMist,
+          curAura,
+          targetAura: curStyle.auraIntensity,
+        });
+
+      return resolveOrbScheduleDecision({
+        visualState: curState,
+        reducedMotion,
+        documentHidden: document.hidden,
+        hovered: isHovered,
+        liveVoiceActive: voiceActive,
+        voiceLevel: rawVoiceLevel,
+        voiceMix,
+        blinking: blinkClose > 0.001,
+        pointerGazeActive: pointerRef.current.active,
+        backdropOccluded: backdropOccludedRef.current,
+        dormantSettled,
+      });
+    };
+
+    const scheduleNext = (delayMs: number) => {
+      cancelScheduled();
+      if (reducedMotion || document.hidden) return;
+      if (delayMs <= 0) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (reducedMotion || document.hidden) return;
+          rafId = window.requestAnimationFrame(tick);
+        }, delayMs);
+      }
     };
 
     const tick = (now: number) => {
+      rafId = 0;
       if (glReady && (contextLost || (gl && gl.isContextLost()))) {
         glReady = false;
         setWebglReady(false);
       }
-      stepFrame(now, false);
-      if (!reducedMotion && !document.hidden) {
-        rafId = window.requestAnimationFrame(tick);
-      } else {
-        rafId = 0;
+      const decision = stepFrame(now, false);
+      if (decision.mode === 'raf') {
+        scheduleNext(0);
+      } else if (decision.mode === 'throttled') {
+        scheduleNext(decision.intervalMs);
       }
     };
+
+    const wakeLoop = () => {
+      if (reducedMotion || document.hidden) return;
+      if (!rafId) {
+        if (timerId) {
+          window.clearTimeout(timerId);
+          timerId = 0;
+        }
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    const resizeObs =
+      typeof ResizeObserver !== 'undefined' && rootRef.current
+        ? new ResizeObserver(() => {
+            canvasPx = syncCanvasBackingSize();
+            if (reducedMotion) {
+              stepFrame(performance.now(), true);
+            } else {
+              wakeLoop();
+            }
+          })
+        : null;
+    if (resizeObs && rootRef.current) {
+      resizeObs.observe(rootRef.current);
+    }
 
     const onVisibilityChange = () => {
       if (reducedMotion) return;
       if (document.hidden) {
-        if (rafId) {
-          window.cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-      } else if (!rafId) {
-        rafId = window.requestAnimationFrame(tick);
+        cancelScheduled();
+      } else {
+        wakeLoop();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1374,6 +1638,7 @@ export function ZeroSpiritOrb({
           stepFrame(performance.now(), true);
         }
       : null;
+    wakeLoopRef.current = reducedMotion ? null : wakeLoop;
 
     if (reducedMotion) {
       stepFrame(performance.now(), true);
@@ -1385,8 +1650,9 @@ export function ZeroSpiritOrb({
       canvas.removeEventListener('webglcontextlost', onContextLost, false);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       renderOnceRef.current = null;
+      wakeLoopRef.current = null;
       resizeObs?.disconnect();
-      if (rafId) window.cancelAnimationFrame(rafId);
+      cancelScheduled();
       if (gl && !gl.isContextLost()) {
         if (quadBuf) gl.deleteBuffer(quadBuf);
         if (fbo) gl.deleteFramebuffer(fbo);
@@ -1397,14 +1663,21 @@ export function ZeroSpiritOrb({
     };
   }, [interactive]);
 
-  // Keep reduced-motion static renders up-to-date when visual state, hover, or palette changes
+  // Keep reduced-motion static renders up-to-date and wake paused/throttled loops on prop/theme changes
   useEffect(() => {
-    renderOnceRef.current?.();
+    if (renderOnceRef.current) {
+      renderOnceRef.current();
+    } else {
+      wakeLoopRef.current?.();
+    }
   }, [
     visualState,
     hovered,
     voiceLevel,
     liveVoiceActive,
+    voiceWakePulse,
+    backdropOccluded,
+    docTheme,
     style.silhouette,
     style.bodyColor,
     style.accentColor,
