@@ -3965,51 +3965,74 @@ export function App() {
       ) : null}
 
       {/* First-Party Native Full-Screen Historical Tasks Surface */}
-      <NativeAppManager
-        windows={nativeApps}
-        focusedId={focusedNativeApp}
-        recentOutputs={recentOutputs}
-        activityEntries={activityEntries}
-        liveHierarchies={liveHierarchies}
-        agentControlActive={agentActive}
-        overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
-        onFocus={focusNativeApp}
-        onMinimize={minimizeNativeApp}
-        onClose={closeNativeApp}
-        onOpenQuickLook={(relPath, siblings, originRect) =>
-          openQuickLook(relPath, siblings, originRect)
-        }
-        onOpenHostFileManager={() => void handleOpenSpaceFinder()}
-        onFilesUploaded={handleSpaceFilesUploaded}
-        onOpenMcpSettings={() => openSettingsAt('mcp')}
-        onOpenAgentSettings={() => openSettingsAt('agent')}
-      />
+      <SurfaceErrorBoundary
+        surfaceName={t('activity.historyPanel.title')}
+        presentation="overlay"
+        resetKey={nativeApps.activity?.open ? 'open' : 'closed'}
+        onClose={() => closeNativeApp('activity')}
+      >
+        <NativeAppManager
+          windows={nativeApps}
+          focusedId={focusedNativeApp}
+          recentOutputs={recentOutputs}
+          activityEntries={activityEntries}
+          liveHierarchies={liveHierarchies}
+          agentControlActive={agentActive}
+          overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
+          onFocus={focusNativeApp}
+          onMinimize={minimizeNativeApp}
+          onClose={closeNativeApp}
+          onOpenQuickLook={(relPath, siblings, originRect) =>
+            openQuickLook(relPath, siblings, originRect)
+          }
+          onOpenHostFileManager={() => void handleOpenSpaceFinder()}
+          onFilesUploaded={handleSpaceFilesUploaded}
+          onOpenMcpSettings={() => openSettingsAt('mcp')}
+          onOpenAgentSettings={() => openSettingsAt('agent')}
+        />
+      </SurfaceErrorBoundary>
 
       {/* Unified Desktop Quick Look Overlay (standalone & Task History instant preview) */}
-      <SurfaceErrorBoundary surfaceName="Quick Look" resetKey={quickLookPath ?? ''}>
-      <SpaceQuickLookOverlay
-        filePath={quickLookPath}
-        recentOutputs={quickLookSiblings ?? recentOutputs}
-        originRect={quickLookOriginRect}
-        canvasBackdrop={activityFullscreenOpen}
+      <SurfaceErrorBoundary
+        surfaceName="Quick Look"
+        presentation="overlay"
+        resetKey={quickLookPath ?? ''}
         onClose={() => {
           quickLookAutoOpenedRef.current = false;
           setQuickLookPath(null);
           setQuickLookSiblings(null);
           setQuickLookOriginRect(null);
         }}
-        onSelectPath={(rel) => {
-          quickLookAutoOpenedRef.current = false;
-          setQuickLookOriginRect(null);
-          setQuickLookPath(rel);
-        }}
-      />
+      >
+        <SpaceQuickLookOverlay
+          filePath={quickLookPath}
+          recentOutputs={quickLookSiblings ?? recentOutputs}
+          originRect={quickLookOriginRect}
+          canvasBackdrop={activityFullscreenOpen}
+          onClose={() => {
+            quickLookAutoOpenedRef.current = false;
+            setQuickLookPath(null);
+            setQuickLookSiblings(null);
+            setQuickLookOriginRect(null);
+          }}
+          onSelectPath={(rel) => {
+            quickLookAutoOpenedRef.current = false;
+            setQuickLookOriginRect(null);
+            setQuickLookPath(rel);
+          }}
+        />
       </SurfaceErrorBoundary>
 
       {/* System Settings Window (General + Appearance & Wallpaper + AI Apps + Resources & Network) */}
       {settingsOpen ? (
-        <Suspense fallback={null}>
-          <SettingsModal
+        <SurfaceErrorBoundary
+          surfaceName={t('settings.dialogAria')}
+          presentation="overlay"
+          resetKey={settingsRequestedRoute?.seq ?? 0}
+          onClose={() => setSettingsOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <SettingsModal
             open={settingsOpen}
             onOpenChange={setSettingsOpen}
             requestedRoute={settingsRequestedRoute}
@@ -4079,7 +4102,8 @@ export function App() {
               }
             }}
           />
-        </Suspense>
+          </Suspense>
+        </SurfaceErrorBoundary>
       ) : null}
 
       {setupModalOpen ? (
