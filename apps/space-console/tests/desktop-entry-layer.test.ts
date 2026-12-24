@@ -294,3 +294,110 @@ test('App.tsx cuts SpaceOutputsBoard, keeps Quick Look + Historical Tasks panel,
   assert.match(orbHtml, /hi0-spirit-orb-kbd-trigger[^>]*data-satellite="keyboard"[^>]*data-side="right"/);
   assert.match(orbHtml, /hi0-spirit-orb-settings-trigger[^>]*data-satellite="settings"[^>]*data-side="left"/);
 });
+
+function collectElementsByType<P>(
+  node: React.ReactNode,
+  targetType: React.ComponentType<P>,
+  out: Array<React.ReactElement<P>> = [],
+): Array<React.ReactElement<P>> {
+  if (Array.isArray(node)) {
+    for (const child of node) collectElementsByType(child, targetType, out);
+    return out;
+  }
+  if (!React.isValidElement(node)) return out;
+  if (node.type === targetType) {
+    out.push(node as React.ReactElement<P>);
+  }
+  const props = node.props as { children?: React.ReactNode };
+  if (props.children !== undefined) {
+    collectElementsByType(props.children, targetType, out);
+  }
+  return out;
+}
+
+function captureElementTree<P>(
+  component: (props: P) => React.ReactNode,
+  props: P,
+): React.ReactNode {
+  let tree: React.ReactNode = null;
+  function Probe() {
+    tree = component(props);
+    return null;
+  }
+  renderToStaticMarkup(React.createElement(Probe));
+  return tree;
+}
+
+test('GlassCard forwards disabled to GlassLayer and DesktopEntryLayer disables both cards when receded', async () => {
+  const { GlassCard } = await import('../src/components/liquid-glass/glass-card');
+  const { GlassLayer } = await import('../src/components/liquid-glass/glass-layer');
+  const { DesktopEntryLayer } = await import('../src/managed-agent/DesktopEntryLayer');
+
+  // GlassCard defaults disabled to false and forwards disabled={true} to GlassLayer
+  const defaultCardTree = captureElementTree(GlassCard, { children: 'Visible card' });
+  const defaultLayers = collectElementsByType(defaultCardTree, GlassLayer);
+  assert.equal(defaultLayers.length, 1);
+  assert.equal(defaultLayers[0].props.disabled, false);
+
+  const disabledCardTree = captureElementTree(GlassCard, {
+    disabled: true,
+    children: 'Receded card',
+  });
+  const disabledLayers = collectElementsByType(disabledCardTree, GlassLayer);
+  assert.equal(disabledLayers.length, 1);
+  assert.equal(disabledLayers[0].props.disabled, true);
+
+  const baseProps = {
+    visible: true,
+    wallpaperTone: 'dark' as const,
+    sessions: [],
+    outputs: [],
+    unseenOutputsCount: 0,
+    apps: [],
+    onOpenTaskHistory: () => undefined,
+    onOpenLaunchpad: () => undefined,
+  };
+
+  // Visible desktop cards keep liquid-glass enabled
+  const visibleTree = captureElementTree(DesktopEntryLayer, {
+    ...baseProps,
+    receded: false,
+  });
+  const visibleCards = collectElementsByType(visibleTree, GlassCard);
+  assert.equal(visibleCards.length, 2);
+  assert.deepEqual(
+    visibleCards.map((card) => (card.props as Record<string, unknown>)['data-entry']),
+    ['tasks', 'apps'],
+  );
+  assert.deepEqual(
+    visibleCards.map((card) => card.props.disabled),
+    [false, false],
+  );
+
+  // Receded desktop cards disable both GlassCard instances while preserving data-receded="true"
+  const recededTree = captureElementTree(DesktopEntryLayer, {
+    ...baseProps,
+    receded: true,
+  });
+  assert.ok(React.isValidElement(recededTree));
+  assert.equal((recededTree.props as Record<string, unknown>)['data-receded'], 'true');
+  const recededCards = collectElementsByType(recededTree, GlassCard);
+  assert.equal(recededCards.length, 2);
+  assert.deepEqual(
+    recededCards.map((card) => (card.props as Record<string, unknown>)['data-entry']),
+    ['tasks', 'apps'],
+  );
+  assert.deepEqual(
+    recededCards.map((card) => card.props.disabled),
+    [true, true],
+  );
+
+  // SSR markup remains intact when receded
+  const recededHtml = renderToStaticMarkup(
+    React.createElement(DesktopEntryLayer, { ...baseProps, receded: true }),
+  );
+  assert.match(recededHtml, /data-receded="true"/);
+  assert.match(recededHtml, /data-entry="tasks"/);
+  assert.match(recededHtml, /data-entry="apps"/);
+});
+
