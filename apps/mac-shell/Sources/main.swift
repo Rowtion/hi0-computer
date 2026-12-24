@@ -1151,29 +1151,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             activateObserver = nil
         }
         revokeMintedExternalMcpSessionSync()
+        stopManagedHubProcess(reason: "application terminating", synchronous: true)
+        singleInstanceLock.release()
+        logger.flush()
+    }
+
+    private func stopManagedHubProcess(
+        reason: String,
+        synchronous: Bool = false,
+        gracefulTimeout: TimeInterval = 5.5,
+        completion: (() -> Void)? = nil
+    ) {
+        guard !isExternalHubMode else {
+            completion?()
+            return
+        }
         if let pipe = hubStdinPipe {
             try? pipe.fileHandleForWriting.close()
             hubStdinPipe = nil
         }
-        if shellOwnsHub, !isExternalHubMode, let proc = hubProcess, proc.isRunning {
-            let pid = proc.processIdentifier
-            proc.terminate()
-            let deadline = ProcessInfo.processInfo.systemUptime + 5.5
+
+        let proc = hubProcess
+        let owned = shellOwnsHub
+        hubProcess = nil
+        shellOwnsHub = false
+        proc?.terminationHandler = nil
+
+        guard owned, let proc, proc.isRunning else {
+            cleanupHubStdoutBridge()
+            completion?()
+            return
+        }
+
+        let pid = proc.processIdentifier
+        logShell("stopping managed hi0-hub pid=\(pid) (\(reason))")
+        proc.terminate()
+
+        if synchronous {
+            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
             while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
             if proc.isRunning {
-                logShell("force-killing hi0-hub pid=\(pid)")
+                logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
                 kill(pid, SIGKILL)
                 let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
                 while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
                     Thread.sleep(forTimeInterval: 0.02)
                 }
             }
+            cleanupHubStdoutBridge()
+            completion?()
+            return
         }
-        cleanupHubStdoutBridge()
-        singleInstanceLock.release()
-        logger.flush()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
+            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                self?.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
+                kill(pid, SIGKILL)
+                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+            }
+            DispatchQueue.main.async {
+                self?.cleanupHubStdoutBridge()
+                completion?()
+            }
+        }
     }
 
     private func isLocalHubHost(_ host: String) -> Bool {
@@ -1283,7 +1332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if message.name == "hi0Retry" {
             guard isTrustedBootOrHubFrame(message.frameInfo) else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isTerminating else { return }
+                self.readinessPollGeneration &+= 1
                 self.cancelPendingHideUnload()
                 self.cancelPendingWebViewRetry(resetAttempts: true)
                 self.hubRestartAttempts = 0
@@ -1292,7 +1342,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.webViewLoadInFlight = false
                 self.loadingStarted = false
                 self.showBootPage()
-                self.ensureHubAndLoad()
+                if self.isExternalHubMode {
+                    self.ensureHubAndLoad()
+                    return
+                }
+                self.stopManagedHubProcess(reason: "user retry") { [weak self] in
+                    guard let self, !self.isTerminating else { return }
+                    if !self.isLocalPortAvailable(self.hubPort),
+                       let freePort = self.pickNonReservedFreeLocalPort() {
+                        self.logShell("port \(self.hubPort) occupied during retry; switching to \(freePort)")
+                        self.hubPort = freePort
+                    }
+                    self.ensureHubAndLoad()
+                }
             }
             return
         }
@@ -2543,8 +2605,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
-        var reuse: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -2681,22 +2741,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return !FileManager.default.fileExists(atPath: spaceConfigURL.path)
     }
 
-    private func runQuickCommand(_ executablePath: String, arguments: [String]) -> String? {
+    private func runQuickCommand(
+        _ executablePath: String,
+        arguments: [String],
+        timeout: TimeInterval = 3.0
+    ) -> String? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executablePath)
         proc.arguments = arguments
         let pipe = Pipe()
+        let readHandle = pipe.fileHandleForReading
+        let writeHandle = pipe.fileHandleForWriting
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
+
+        var writeClosed = false
+        func closeWriteHandle() {
+            guard !writeClosed else { return }
+            writeClosed = true
+            try? writeHandle.close()
+        }
+        var readClosed = false
+        func closeReadHandle() {
+            guard !readClosed else { return }
+            readClosed = true
+            try? readHandle.close()
+        }
+        defer {
+            closeWriteHandle()
+            closeReadHandle()
+        }
+
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
         do {
             try proc.run()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8)
         } catch {
+            proc.terminationHandler = nil
             return nil
         }
+        closeWriteHandle()
+
+        let readGroup = DispatchGroup()
+        let dataLock = NSLock()
+        var outputData = Data()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? readHandle.readToEnd() {
+                dataLock.lock()
+                outputData = data
+                dataLock.unlock()
+            }
+            readGroup.leave()
+        }
+
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            let pid = proc.processIdentifier
+            logShell("quick command timed out after \(timeout)s: \(executablePath) pid=\(pid)")
+            if proc.isRunning {
+                proc.terminate()
+                if exitSem.wait(timeout: .now() + 0.5) == .timedOut, proc.isRunning {
+                    kill(pid, SIGKILL)
+                    _ = exitSem.wait(timeout: .now() + 0.5)
+                }
+            }
+            closeReadHandle()
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            return nil
+        }
+
+        let readCompleted = readGroup.wait(timeout: .now() + 1.0) == .success
+        guard readCompleted, proc.terminationStatus == 0 else { return nil }
+        dataLock.lock()
+        let finalData = outputData
+        dataLock.unlock()
+        return String(data: finalData, encoding: .utf8)
     }
 
     private func isHi0HubProcess(pid: pid_t) -> Bool {
@@ -3153,6 +3276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let basePath = env["PATH"] ?? "/usr/bin:/bin"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + basePath
         env["HI0_HUB_PORT"] = String(hubPort)
+        env["HI0_HUB_PORT_STRICT"] = "1"
         env["HI0_HUB_SESSION_TOKEN"] = hubSessionToken
         env["HI0_PARENT_STDIN_WATCH"] = "1"
         env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
@@ -3445,6 +3569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                             : "无法连接到外部预览服务 \(self.hubURL.absoluteString)。请先启动隔离预览服务后点击重试。"
                     )
                 } else {
+                    self.stopManagedHubProcess(reason: "startup readiness timed out")
                     let displayHubLogPath = formatPathForUserDisplay(
                         resolveHi0LogDir().appendingPathComponent("hi0-hub.log")
                     )
