@@ -2210,6 +2210,7 @@ function startManagedSseStream(): void {
         headers: { Accept: 'text/event-stream' },
         cache: 'no-store',
         signal: controller.signal,
+        timeoutMs: null,
       });
 
       if (controller.signal.aborted) return;
