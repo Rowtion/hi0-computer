@@ -1534,7 +1534,7 @@ export function createDurableManagedAgentBackend(
       closed = true;
       await duplexSidecar.close();
       await fxDriver.close();
-      worldInstance.close();
+      await worldInstance.close();
       store.close();
       try {
         db.close();
