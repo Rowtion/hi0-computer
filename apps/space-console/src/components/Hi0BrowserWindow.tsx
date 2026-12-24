@@ -25,6 +25,7 @@ import {
 import { AppIcon } from '../AppIcon';
 import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
+import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
@@ -1768,11 +1769,21 @@ export function Hi0BrowserWindow({
   // and 2D Panorama Overview cards) via uniform GPU `translate3d` + `scale` in lockstep with `.hi0-browser-canvas-world`.
   const onWaylandProjectionChangeRef = useRef(onWaylandProjectionChange);
   onWaylandProjectionChangeRef.current = onWaylandProjectionChange;
+  const computeWaylandProjectionRef = useRef<(() => void) | null>(null);
+  const hasWaylandProjectionObserver =
+    Boolean(onWaylandProjectionChange) &&
+    waylandCards.length > 0 &&
+    !showInstallGuide &&
+    !focusedDeliverable;
 
   useLayoutEffect(() => {
     const emit = onWaylandProjectionChangeRef.current;
-    if (!emit) return;
+    if (!emit) {
+      computeWaylandProjectionRef.current = null;
+      return;
+    }
     if (waylandCards.length === 0 || showInstallGuide || focusedDeliverable) {
+      computeWaylandProjectionRef.current = null;
       prevProjectedWaylandKeysRef.current = new Set();
       prevProjectedCameraRef.current = activeCamera;
       emit({ mode: 'hidden' });
@@ -1842,12 +1853,8 @@ export function Hi0BrowserWindow({
       });
     };
 
+    computeWaylandProjectionRef.current = computeAndEmit;
     computeAndEmit();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(computeAndEmit);
-    if (winRef.current) ro.observe(winRef.current);
-    if (stageTrackRef.current) ro.observe(stageTrackRef.current);
-    return () => ro.disconnect();
   }, [
     activeCamera,
     effectiveLayout,
@@ -1864,6 +1871,16 @@ export function Hi0BrowserWindow({
     totalCanvasCards,
     waylandCards,
   ]);
+
+  useEffect(() => {
+    if (!hasWaylandProjectionObserver || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      computeWaylandProjectionRef.current?.();
+    });
+    if (winRef.current) ro.observe(winRef.current);
+    if (stageTrackRef.current) ro.observe(stageTrackRef.current);
+    return () => ro.disconnect();
+  }, [hasWaylandProjectionObserver]);
 
   const handleCanvasPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     const target = ev.target as HTMLElement | null;
@@ -1928,14 +1945,9 @@ export function Hi0BrowserWindow({
     const originCam = activeCameraRef.current;
     let moved = false;
 
-    const onMove = (mv: PointerEvent) => {
-      const dx = mv.clientX - startX;
-      const dy = mv.clientY - startY;
-      if (!moved && Math.hypot(dx, dy) < 5) return;
-      if (!moved) {
-        moved = true;
-        setIsCanvasPanning(true);
-      }
+    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
+      const dx = clientX - startX;
+      const dy = clientY - startY;
       const layout = spatialLayoutRef.current;
       const stageSize = effectiveStageSizeRef.current;
       setManualCamera(
@@ -1946,9 +1958,21 @@ export function Hi0BrowserWindow({
           viewportHeight: stageSize.height,
         }),
       );
+    });
+
+    const onMove = (mv: PointerEvent) => {
+      const dx = mv.clientX - startX;
+      const dy = mv.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 5) return;
+      if (!moved) {
+        moved = true;
+        setIsCanvasPanning(true);
+      }
+      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
     };
 
     const cleanup = () => {
+      rafBatch.cancel();
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', cleanup);
@@ -1960,6 +1984,9 @@ export function Hi0BrowserWindow({
 
     const onUp = () => {
       const didMove = moved;
+      if (didMove) {
+        rafBatch.flush();
+      }
       cleanup();
       if (!didMove && isBackgroundDrag) {
         setManualCamera(null);
@@ -1985,23 +2012,35 @@ export function Hi0BrowserWindow({
     const startY = ev.clientY;
     const origX = rect.x;
     const origY = rect.y;
+    const origWidth = rect.width;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+
+    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
+      const nextX = Math.max(80 - origWidth, Math.min(viewportWidth - 120, origX + (clientX - startX)));
+      const nextY = Math.max(60, Math.min(viewportHeight - 120, origY + (clientY - startY)));
+      onRectChange({ ...rect, x: nextX, y: nextY });
+    });
 
     const onMove = (mv: PointerEvent) => {
-      const nextX = Math.max(80 - rect.width, Math.min(window.innerWidth - 120, origX + (mv.clientX - startX)));
-      const nextY = Math.max(60, Math.min(window.innerHeight - 120, origY + (mv.clientY - startY)));
-      onRectChange({ ...rect, x: nextX, y: nextY });
+      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
     };
     const cleanup = () => {
+      rafBatch.cancel();
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', cleanup);
       if (activePointerCleanupRef.current === cleanup) {
         activePointerCleanupRef.current = null;
       }
     };
+    const onUp = () => {
+      rafBatch.flush();
+      cleanup();
+    };
     activePointerCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', cleanup);
   };
 
@@ -2014,13 +2053,15 @@ export function Hi0BrowserWindow({
     const startX = ev.clientX;
     const startY = ev.clientY;
     const orig = { ...rect };
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
 
-    const onMove = (mv: PointerEvent) => {
-      const dx = mv.clientX - startX;
-      const dy = mv.clientY - startY;
+    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
+      const dx = clientX - startX;
+      const dy = clientY - startY;
       let { x, y, width, height } = orig;
       if (edges.includes('e')) {
-        width = Math.max(320, Math.min(window.innerWidth - x - 8, orig.width + dx));
+        width = Math.max(320, Math.min(viewportWidth - x - 8, orig.width + dx));
       }
       if (edges.includes('w')) {
         const nextW = Math.max(320, orig.width - dx);
@@ -2028,21 +2069,30 @@ export function Hi0BrowserWindow({
         width = nextW;
       }
       if (edges.includes('s')) {
-        height = Math.max(300, Math.min(window.innerHeight - y - 96, orig.height + dy));
+        height = Math.max(300, Math.min(viewportHeight - y - 96, orig.height + dy));
       }
       onRectChange({ x, y, width, height });
+    });
+
+    const onMove = (mv: PointerEvent) => {
+      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
     };
     const cleanup = () => {
+      rafBatch.cancel();
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', cleanup);
       if (activePointerCleanupRef.current === cleanup) {
         activePointerCleanupRef.current = null;
       }
     };
+    const onUp = () => {
+      rafBatch.flush();
+      cleanup();
+    };
     activePointerCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', cleanup);
   };
 

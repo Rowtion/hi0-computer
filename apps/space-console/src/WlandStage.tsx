@@ -24,8 +24,11 @@ import {
 import {
   computeAgentStageWindowFits,
   computeSnapRect,
+  computeWaylandDragFrame,
+  createRafCoalescer,
   LAYOUT_INSETS,
   type AgentStageWindowInput,
+  type DragSnapZone,
   type SnapSide,
   type ViewportSize,
   type WindowRect,
@@ -149,8 +152,6 @@ export interface WlandStageProps {
   /** Callback invoked after OS files are dropped and uploaded to /workspace/input. */
   onFilesUploaded?: (result: SpaceUploadBatchResult) => void;
 }
-
-type DragSnapZone = 'left' | 'right' | 'maximize' | null;
 
 interface AgentWindowGeometry {
   key: string;
@@ -471,41 +472,63 @@ function attachWindowDecorations(
       const startY = ev.clientY;
       const startLeft = el.offsetLeft;
       const startTop = el.offsetTop;
+      const hostWidth = host ? host.clientWidth : null;
+      const hostHeight = host ? host.clientHeight : null;
+      const dragSnapshot = {
+        startX,
+        startY,
+        startLeft,
+        startTop,
+        elWidth: el.offsetWidth,
+        hostWidth,
+        hostHeight,
+        viewportWidth: hostWidth || window.innerWidth,
+        minContentTop: MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT,
+      };
       const pointerId = ev.pointerId;
       let activeSnapZone: DragSnapZone = null;
+      let lastLeft = startLeft;
+      let lastTop = startTop;
+      let hasMoved = false;
+      let finished = false;
       bar!.setPointerCapture(pointerId);
+
+      const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
+        const frame = computeWaylandDragFrame(dragSnapshot, clientX, clientY);
+        lastLeft = frame.left;
+        lastTop = frame.top;
+        hasMoved = true;
+        el.style.transform = `translate3d(${frame.translateX}px, ${frame.translateY}px, 0)`;
+        wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, frame.left, frame.top);
+
+        if (frame.snapZone !== activeSnapZone) {
+          activeSnapZone = frame.snapZone;
+          onDragSnapChange(frame.snapZone);
+        }
+      });
 
       const onMove = (mv: PointerEvent) => {
         if (mv.pointerId !== pointerId) return;
-        const minContentTop = MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT;
-        const maxLeft = host ? Math.max(0, host.clientWidth - 80) : startLeft + mv.clientX - startX;
-        const maxTop = host ? Math.max(minContentTop, host.clientHeight - 40) : startTop + mv.clientY - startY;
-        const nextLeft = Math.min(Math.max(startLeft + mv.clientX - startX, 80 - el.offsetWidth), maxLeft);
-        const nextTop = Math.min(Math.max(startTop + mv.clientY - startY, minContentTop), maxTop);
-        el.style.left = `${nextLeft}px`;
-        el.style.top = `${nextTop}px`;
-        wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, nextLeft, nextTop);
-
-        const vw = host?.clientWidth || window.innerWidth;
-        const nextZone: DragSnapZone =
-          mv.clientX <= 18
-            ? 'left'
-            : mv.clientX >= vw - 18
-              ? 'right'
-              : mv.clientY <= 12
-                ? 'maximize'
-                : null;
-        if (nextZone !== activeSnapZone) {
-          activeSnapZone = nextZone;
-          onDragSnapChange(nextZone);
-        }
+        rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
       };
 
-      const onUp = (up: PointerEvent) => {
-        if (up.pointerId !== pointerId) return;
+      const finish = (shouldFlushAndSnap: boolean) => {
+        if (finished) return;
+        finished = true;
         bar!.removeEventListener('pointermove', onMove);
         bar!.removeEventListener('pointerup', onUp);
-        bar!.removeEventListener('pointercancel', onUp);
+        bar!.removeEventListener('pointercancel', onCancel);
+        bar!.removeEventListener('lostpointercapture', onCancel);
+        if (shouldFlushAndSnap) {
+          rafBatch.flush();
+        } else {
+          rafBatch.cancel();
+        }
+        if (hasMoved) {
+          el.style.transform = '';
+          el.style.left = `${lastLeft}px`;
+          el.style.top = `${lastTop}px`;
+        }
         try {
           bar!.releasePointerCapture(pointerId);
         } catch {
@@ -514,16 +537,29 @@ function attachWindowDecorations(
         const finalZone = activeSnapZone;
         activeSnapZone = null;
         onDragSnapChange(null);
-        if (finalZone === 'left' || finalZone === 'right') {
-          onSnapKey(viewWin.key, finalZone);
-        } else if (finalZone === 'maximize') {
-          applyMaximizeToggle(true);
+        if (shouldFlushAndSnap) {
+          if (finalZone === 'left' || finalZone === 'right') {
+            onSnapKey(viewWin.key, finalZone);
+          } else if (finalZone === 'maximize') {
+            applyMaximizeToggle(true);
+          }
         }
+      };
+
+      const onUp = (up: PointerEvent) => {
+        if (up.pointerId !== pointerId) return;
+        finish(true);
+      };
+
+      const onCancel = (cancelEv: PointerEvent) => {
+        if (cancelEv.pointerId !== pointerId) return;
+        finish(false);
       };
 
       bar!.addEventListener('pointermove', onMove);
       bar!.addEventListener('pointerup', onUp);
-      bar!.addEventListener('pointercancel', onUp);
+      bar!.addEventListener('pointercancel', onCancel);
+      bar!.addEventListener('lostpointercapture', onCancel);
     });
 
     el.appendChild(bar);
