@@ -1325,7 +1325,7 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(generalHtml, /English/);
   assert.match(generalHtml, /data-route-link="network"/);
   assert.match(generalHtml, /data-route-link="general\/maintenance"/);
-  assert.doesNotMatch(generalHtml, /Clear Data|Reset Container|Uninstall…/);
+  assert.doesNotMatch(generalHtml, /Clear Data|Factory Reset|Uninstall…/);
 
   // 2. Network & Firewall route renders NetworkSettingsSection with egress mode segmented control
   const networkHtml = renderToStaticMarkup(
@@ -1338,7 +1338,7 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(networkHtml, /Network &amp; Firewall/);
   assert.match(networkHtml, /Allowlist/);
 
-  // 3. Reset & Maintenance subpage isolates Clear Browser Data, Reset Container, and Uninstall
+  // 3. Reset & Maintenance subpage isolates Clear Browser Data, Factory Reset, and Uninstall
   const maintenanceHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, {
       ...baseSettingsProps,
@@ -1348,7 +1348,7 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(maintenanceHtml, /data-section="general-maintenance"/);
   assert.match(maintenanceHtml, /Reset &amp; Maintenance/);
   assert.match(maintenanceHtml, /Clear Data/);
-  assert.match(maintenanceHtml, /Reset Container/);
+  assert.match(maintenanceHtml, /Factory Reset/);
   assert.match(maintenanceHtml, /Uninstall/);
 
   // 4. AgentActivityDrawer blocked-domain alert renders Manage firewall shortcut alongside Allow

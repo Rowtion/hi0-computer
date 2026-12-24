@@ -1,0 +1,96 @@
+.hi0-tech-details {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  width: 100%;
+}
+
+.hi0-tech-details--compact {
+  margin-top: 6px;
+}
+
+.hi0-tech-details__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--hi0-ink-secondary, var(--ob-ink-muted, currentColor));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.hi0-tech-details__toggle:hover {
+  color: var(--hi0-ink-strong, var(--ob-ink-strong, currentColor));
+  background: var(--hi0-surface-hover, var(--ob-ghost-hover, rgba(128, 128, 128, 0.08)));
+}
+
+.hi0-tech-details__toggle:focus-visible {
+  outline: 2px solid var(--hi0-accent, #2563eb);
+  outline-offset: 1px;
+}
+
+.hi0-tech-details__chevron {
+  flex-shrink: 0;
+  transition: transform 160ms ease;
+}
+
+.hi0-tech-details[data-open='true'] .hi0-tech-details__chevron {
+  transform: rotate(90deg);
+}
+
+.hi0-tech-details__panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--hi0-surface-sunken, var(--ob-card-bg, rgba(128, 128, 128, 0.08)));
+  border: 1px solid var(--hi0-border-subtle, var(--ob-hairline, rgba(128, 128, 128, 0.2)));
+  color: var(--hi0-ink-secondary, var(--ob-ink-strong, inherit));
+}
+
+.hi0-tech-details__body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.hi0-tech-details__line {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.hi0-tech-details__label {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--hi0-ink-secondary, var(--ob-ink-muted, inherit));
+}
+
+.hi0-tech-details__value {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--hi0-ink-primary, var(--ob-ink-strong, inherit));
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.hi0-tech-details__actions {
+  display: flex;
+  justify-content: flex-end;
+}
