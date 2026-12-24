@@ -46,8 +46,8 @@
 }
 
 .info {
-  --badge-color: var(--hi0-accent, var(--accent));
-  --badge-foreground: var(--hi0-accent, var(--accent));
+  --badge-color: var(--hi0-accent-text, var(--accent));
+  --badge-foreground: var(--hi0-accent-text, var(--accent));
   --badge-background: var(--hi0-accent-soft, var(--accent-subtle));
   --badge-border: color-mix(in oklab, var(--hi0-accent, var(--accent)) 22%, transparent);
 }

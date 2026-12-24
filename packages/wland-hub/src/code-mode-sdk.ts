@@ -24,9 +24,11 @@ import time
 
 _SOCK_PATH = os.environ.get("HI0_RPC_SOCK", "")
 _NEXT_ID = 0
-_RPC_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
 _RPC_SOCK = None
-_RPC_BUF = bytearray()
+_READER_THREAD = None
+_PENDING = {}
 _MAX_RPC_FRAME_BYTES = 3_984_588  # 3.8 MiB pre-check below host 4 MiB NDJSON line cap
 _MAX_RESULT_CHARS = 512 * 1024
 
@@ -54,55 +56,122 @@ def _open_rpc_sock():
     return s
 
 
-def _reset_rpc_sock():
-    global _RPC_SOCK
-    if _RPC_SOCK is not None:
+def _fail_rpc_sock(sock, err):
+    global _RPC_SOCK, _READER_THREAD
+    to_fail = []
+    with _STATE_LOCK:
+        if _RPC_SOCK is sock:
+            _RPC_SOCK = None
+            _READER_THREAD = None
+        for req_id in list(_PENDING.keys()):
+            if _PENDING[req_id]["sock"] is sock:
+                to_fail.append(_PENDING.pop(req_id))
+    if sock is not None:
         try:
-            _RPC_SOCK.close()
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
         except Exception:
             pass
-        _RPC_SOCK = None
-    _RPC_BUF.clear()
+    for entry in to_fail:
+        entry["error"] = err
+        entry["event"].set()
+
+
+def _rpc_reader_loop(sock):
+    buf = bytearray()
+    err = ConnectionError("RPC socket closed")
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    break
+                raw_line = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+                del buf[: nl + 1]
+                if not raw_line:
+                    continue
+                try:
+                    resp = json.loads(raw_line)
+                except Exception:
+                    continue
+                req_id = resp.get("id") if isinstance(resp, dict) else None
+                if not req_id:
+                    continue
+                with _STATE_LOCK:
+                    entry = _PENDING.pop(req_id, None)
+                if entry is not None:
+                    entry["resp"] = resp
+                    entry["event"].set()
+    except OSError as exc:
+        err = ConnectionError(f"RPC socket closed: {exc}")
+    finally:
+        _fail_rpc_sock(sock, err)
+
+
+def _ensure_rpc_sock():
+    global _RPC_SOCK, _READER_THREAD
+    with _STATE_LOCK:
+        if _RPC_SOCK is not None:
+            return _RPC_SOCK
+    sock = _open_rpc_sock()
+    reader = threading.Thread(target=_rpc_reader_loop, args=(sock,), daemon=True)
+    with _STATE_LOCK:
+        _RPC_SOCK = sock
+        _READER_THREAD = reader
+    reader.start()
+    return sock
 
 
 def _rpc(method, params=None):
-    global _NEXT_ID, _RPC_SOCK
+    global _NEXT_ID
     if not _SOCK_PATH:
         raise Hi0RpcError("HI0_RPC_SOCK not configured")
-    with _RPC_LOCK:
+    with _STATE_LOCK:
         _NEXT_ID += 1
         req_id = f"py_{os.getpid()}_{_NEXT_ID}"
-        payload = (json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
-        if len(payload) > _MAX_RPC_FRAME_BYTES:
-            raise Hi0RpcError(
-                f"RPC payload for {method} ({len(payload)} bytes) exceeds 3.8 MiB single-call limit; write large files directly via open() in /workspace or /projects instead.",
-                code="PAYLOAD_TOO_LARGE",
-            )
-        raw_line = None
-        for attempt in range(2):
-            if _RPC_SOCK is None:
-                _RPC_SOCK = _open_rpc_sock()
-                _RPC_BUF.clear()
+    payload = (json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) > _MAX_RPC_FRAME_BYTES:
+        raise Hi0RpcError(
+            f"RPC payload for {method} ({len(payload)} bytes) exceeds 3.8 MiB single-call limit; write large files directly via open() in /workspace or /projects instead.",
+            code="PAYLOAD_TOO_LARGE",
+        )
+    entry = None
+    for attempt in range(2):
+        entry = {"event": threading.Event(), "resp": None, "error": None, "sock": None}
+        with _WRITE_LOCK:
+            sock = _ensure_rpc_sock()
+            with _STATE_LOCK:
+                if _RPC_SOCK is not sock:
+                    sock = None
+                else:
+                    entry["sock"] = sock
+                    _PENDING[req_id] = entry
+            if sock is None:
+                if attempt == 1:
+                    raise ConnectionError("RPC socket closed")
+                continue
             try:
-                _RPC_SOCK.sendall(payload)
-                while True:
-                    nl = _RPC_BUF.find(b"\n")
-                    if nl != -1:
-                        raw_line = bytes(_RPC_BUF[:nl]).decode("utf-8", errors="replace").strip()
-                        del _RPC_BUF[: nl + 1]
-                        break
-                    buf = _RPC_SOCK.recv(65536)
-                    if not buf:
-                        raise ConnectionError("RPC socket closed")
-                    _RPC_BUF.extend(buf)
+                sock.sendall(payload)
                 break
-            except Exception:
-                _reset_rpc_sock()
+            except OSError as exc:
+                with _STATE_LOCK:
+                    _PENDING.pop(req_id, None)
+                _fail_rpc_sock(sock, ConnectionError(f"RPC socket closed: {exc}"))
                 if attempt == 1:
                     raise
-    if not raw_line:
+    entry["event"].wait()
+    if entry["error"] is not None:
+        raise entry["error"]
+    resp = entry["resp"]
+    if resp is None:
         raise Hi0RpcError(f"Empty RPC response for {method}")
-    resp = json.loads(raw_line)
     if not resp.get("ok"):
         err = resp.get("error") or {}
         msg = err.get("message") if isinstance(err, dict) else str(err or "RPC failed")

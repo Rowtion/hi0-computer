@@ -21,23 +21,24 @@ import {
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
-import { SUPPORTED_LOCALES, useI18n, type MessageKey } from '../i18n';
+import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { formatUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
 import {
   applyMcpClientsPayload,
+  refreshMcpClients,
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge } from '../ui';
+import { Badge, Dialog, DialogContent, Input, OverlayDialog, Select, useLiveAnnouncer } from '../ui';
 import {
   BUILTIN_AGENT_META,
-  filterTier1Clients,
   isBuiltinClientConfigured,
   resolveBuiltinClientState,
-  TIER1_AGENT_IDS,
+  resolveBuiltinClientStatus,
+  selectDetectedBuiltinClients,
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from './ai-agents';
@@ -298,17 +299,7 @@ const ONBOARDING_PRECHECK_CLIENT_IDS = new Set<BuiltinClientId>([
 export function selectOnboardingClients(
   clients: readonly HostMcpClientStatus[],
 ): HostMcpClientStatus[] {
-  return filterTier1Clients(clients)
-    .filter((c) => c.detected || isBuiltinClientConfigured(c))
-    .sort((a, b) => {
-      const aRank = TIER1_AGENT_IDS.indexOf(a.id);
-      const bRank = TIER1_AGENT_IDS.indexOf(b.id);
-      if (aRank !== bRank) return aRank - bRank;
-      const aConfigured = isBuiltinClientConfigured(a);
-      const bConfigured = isBuiltinClientConfigured(b);
-      if (aConfigured !== bConfigured) return aConfigured ? -1 : 1;
-      return 0;
-    });
+  return selectDetectedBuiltinClients(clients);
 }
 
 export function computeDefaultSelectedClientIds(
@@ -753,33 +744,15 @@ export function Hi0Onboarding({
     return () => obs.disconnect();
   }, []);
 
+  const [langPortalContainer, setLangPortalContainer] = useState<HTMLDivElement | null>(null);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
-  const langWrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!langMenuOpen) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      if (langWrapRef.current && ev.target instanceof Node && langWrapRef.current.contains(ev.target)) {
-        return;
-      }
-      setLangMenuOpen(false);
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setLangMenuOpen(false);
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [langMenuOpen]);
 
   const initialDir = workspaceDir || defaultSpaceDir || '';
   const [chosenDir, setChosenDir] = useState<string>(initialDir);
   const [editingDir, setEditingDir] = useState(false);
   const [draftDir, setDraftDir] = useState<string>(initialDir);
   const [wsError, setWsError] = useState<string | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     const next = workspaceDir || defaultSpaceDir || '';
@@ -810,7 +783,24 @@ export function Hi0Onboarding({
   const [appleInstaller, setAppleInstaller] = useState<AppleContainerInstallSnapshot | null>(null);
   const [engineBusy, setEngineBusy] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
-  const [hostClients, setHostClients] = useState<HostMcpClientStatus[]>([]);
+  const [setupStep, setSetupStep] = useState<OnboardingSetupStep>(initialStep);
+  const mcpClientsStore = useMcpClientsLease(
+    open && (confirmed || reconfigureMode),
+    open && setupStep === 'byo-agent-handoff',
+  );
+  const hostClients = mcpClientsStore.clients;
+
+  useEffect(() => {
+    if (engineError) {
+      announce(engineError, { politeness: 'assertive' });
+    }
+  }, [announce, engineError]);
+
+  useEffect(() => {
+    if (wsError) {
+      announce(wsError, { politeness: 'assertive' });
+    }
+  }, [announce, wsError]);
   const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
   const selectionInitializedRef = useRef(false);
   const [showAllConnectClients, setShowAllConnectClients] = useState(false);
@@ -819,7 +809,6 @@ export function Hi0Onboarding({
   const [handoffClientIds, setHandoffClientIds] = useState<BuiltinClientId[]>([]);
   const [openingClientId, setOpeningClientId] = useState<BuiltinClientId | null>(null);
 
-  const [setupStep, setSetupStep] = useState<OnboardingSetupStep>(initialStep);
   const [emailDraft, setEmailDraft] = useState('');
   const [cloudSoonNotice, setCloudSoonNotice] = useState(false);
   const [managedProbe, setManagedProbe] = useState<ManagedStatusProbe | null>(null);
@@ -1064,41 +1053,25 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady]);
 
-  // Fast-poll `/api/mcp/clients` while the onboarding handoff step is open so status badges
-  // flip from Awaiting Handshake to Connected immediately when `lastSeenAt` arrives.
-  const mcpStore = useMcpClientsLease(
-    open && isReady && (setupStep === 'byo-agent' || setupStep === 'byo-agent-handoff'),
-    setupStep === 'byo-agent-handoff',
-  );
-
-  // Prefetch detected host AI clients during setup and refresh when ready so the checklist is instant
+  // Refresh shared MCP client store when onboarding reaches ready state
   useEffect(() => {
-    if (!open || (!confirmed && !reconfigureMode)) return;
-    let cancelled = false;
-    void hubFetch('/api/mcp/clients')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; clients?: HostMcpClientStatus[]; users?: McpOsUser[] } | null) => {
-        if (cancelled || !data?.ok || !Array.isArray(data.clients)) return;
-        applyMcpClientsPayload({
-          clients: data.clients,
-          ...(Array.isArray(data.users) ? { users: data.users } : {}),
-        });
-        setHostClients(data.clients);
-        if (!selectionInitializedRef.current) {
-          selectionInitializedRef.current = true;
-          setSelectedClientIds(computeDefaultSelectedClientIds(data.clients));
-        } else {
-          const configuredSet = new Set(
-            data.clients.filter((c) => isBuiltinClientConfigured(c)).map((c) => c.id),
-          );
-          setSelectedClientIds((prev) => prev.filter((id) => !configuredSet.has(id)));
-        }
-      })
-      .catch(() => null);
-    return () => {
-      cancelled = true;
-    };
+    if (!open || (!confirmed && !reconfigureMode) || !isReady) return;
+    void refreshMcpClients();
   }, [open, confirmed, isReady, reconfigureMode]);
+
+  // Keep default selection synchronized with shared MCP client store
+  useEffect(() => {
+    if (!open || !mcpClientsStore.loaded) return;
+    if (!selectionInitializedRef.current) {
+      selectionInitializedRef.current = true;
+      setSelectedClientIds(computeDefaultSelectedClientIds(hostClients));
+    } else {
+      const configuredSet = new Set(
+        hostClients.filter((c) => isBuiltinClientConfigured(c)).map((c) => c.id),
+      );
+      setSelectedClientIds((prev) => prev.filter((id) => !configuredSet.has(id)));
+    }
+  }, [open, mcpClientsStore.loaded, hostClients]);
 
   // Prefetch managed agent status so voice & brain steps reflect existing credentials
   useEffect(() => {
@@ -1149,7 +1122,7 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady, reconfigureMode]);
 
-  const effectiveHostClients = mcpStore.loaded ? mcpStore.clients : hostClients;
+  const effectiveHostClients = hostClients;
   const onboardingClients = useMemo(
     () => selectOnboardingClients(effectiveHostClients),
     [effectiveHostClients],
@@ -1877,17 +1850,21 @@ export function Hi0Onboarding({
           ...(latestClients ? { clients: latestClients } : {}),
           ...(latestUsers ? { users: latestUsers } : {}),
         });
-        if (latestClients) {
-          setHostClients(latestClients);
-        }
       } else if (succeededIds.length > 0) {
-        setHostClients((prev) =>
-          prev.map((c) =>
+        applyMcpClientsPayload({
+          clients: hostClients.map((c) =>
             succeededSet.has(c.id)
-              ? { ...c, configured: true, connected: true, liveHandshake: false, lastSeenAt: null }
+              ? {
+                  ...c,
+                  configured: true,
+                  connected: true,
+                  needsUpgrade: false,
+                  liveHandshake: false,
+                  lastSeenAt: null,
+                }
               : c,
           ),
-        );
+        });
       }
       if (succeededIds.length > 0) {
         setSelectedClientIds((prev) => prev.filter((id) => !succeededSet.has(id)));
@@ -1902,9 +1879,7 @@ export function Hi0Onboarding({
     } finally {
       setConnectingClients(false);
     }
-  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged, pendingSelectedClients, t]);
-
-  if (!open) return null;
+  }, [connectingClients, exiting, handleEnterDesktop, hostClients, onAgentChanged, pendingSelectedClients, t]);
 
   const geminiVoiceAlreadyReady =
     Boolean(geminiVaultStatus?.configured || managedProbe?.geminiConfigured) && !editingVoiceKey;
@@ -1948,16 +1923,48 @@ export function Hi0Onboarding({
       : t('onboarding.os.ctaStart');
 
   return (
-    <div
-      className="hi0-os-ob"
-      data-exiting={exiting ? 'true' : undefined}
-      data-ready={isReady ? 'true' : undefined}
-      data-step={isReady ? setupStep : undefined}
-      role="dialog"
-      aria-modal="true"
+    <OverlayDialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && (reconfigureMode || (spaceInitialized && isReady))) {
+          onClose?.();
+        }
+      }}
       aria-label={headingText}
+      onEscapeKeyDown={(ev) => {
+        if (langMenuOpen) {
+          ev.preventDefault();
+          setLangMenuOpen(false);
+          return;
+        }
+        if (editingDir) {
+          ev.preventDefault();
+          setEditingDir(false);
+          return;
+        }
+        if ((!reconfigureMode && (!spaceInitialized || !isReady)) || !onClose) {
+          ev.preventDefault();
+        }
+      }}
+      onPointerDownOutside={(ev) => ev.preventDefault()}
+      onInteractOutside={(ev) => ev.preventDefault()}
+      asChild
     >
-      {/* Top native shell drag strip */}
+      <div
+        className="hi0-os-ob"
+        data-exiting={exiting ? 'true' : undefined}
+        data-ready={isReady ? 'true' : undefined}
+        data-step={isReady ? setupStep : undefined}
+      >
+      {/* Skip link for keyboard navigation */}
+      <a
+        href="#hi0-onboarding-main"
+        className="hi0-skip-link"
+        onClick={() => document.getElementById('hi0-onboarding-main')?.focus()}
+      >
+        {t('shell.skipToMain')}
+      </a>
+      {/* Top native shell drag strip (clears macOS traffic lights / Windows caption controls) */}
       <div
         className="hi0-os-ob__drag-strip"
         aria-hidden="true"
@@ -1976,58 +1983,65 @@ export function Hi0Onboarding({
         onMouseDown={(ev) => {
           if (ev.button !== 0) return;
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
+          if (target?.closest('button, a, input, [role="listbox"], [role="combobox"], .hi0-os-ob__lang-wrap, .hi0-os-ob__top-actions')) return;
           window.hi0Native?.startWindowDrag?.();
         }}
         onDoubleClick={(ev) => {
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
+          if (target?.closest('button, a, input, [role="listbox"], [role="combobox"], .hi0-os-ob__lang-wrap, .hi0-os-ob__top-actions')) return;
           window.hi0Native?.toggleWindowZoom?.();
         }}
       >
-        <div className="hi0-os-ob__mark" aria-label="Hi0 Computer">
+        <div className="hi0-os-ob__mark">
           <Hi0Wordmark aria-label="Hi0 Computer" />
         </div>
 
         <div className="hi0-os-ob__top-actions">
-          <div className="hi0-os-ob__lang-wrap" ref={langWrapRef}>
-            <button
-              type="button"
-              className="hi0-os-ob__lang-btn"
-              aria-label={t('onboarding.os.langAria')}
-              aria-haspopup="listbox"
-              aria-expanded={langMenuOpen}
-              onClick={() => setLangMenuOpen((v) => !v)}
+          <div className="hi0-os-ob__lang-wrap" ref={setLangPortalContainer}>
+            <Select.Root
+              open={langMenuOpen}
+              onOpenChange={setLangMenuOpen}
+              value={locale}
+              onValueChange={(next) => {
+                void setLocale(next as LocaleId, { persist: true });
+              }}
             >
-              <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
-              <span>{currentLocaleObj.autonym}</span>
-              <ChevronDown size={13} strokeWidth={1.8} style={{ opacity: 0.6 }} aria-hidden="true" />
-            </button>
+              <Select.Trigger
+                className="hi0-os-ob__lang-btn"
+                aria-label={`${t('onboarding.os.langAria')}: ${currentLocaleObj.autonym}`}
+              >
+                <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
+                <Select.Value>{currentLocaleObj.autonym}</Select.Value>
+                <Select.Icon asChild>
+                  <ChevronDown size={13} strokeWidth={1.8} style={{ opacity: 0.6 }} aria-hidden="true" />
+                </Select.Icon>
+              </Select.Trigger>
 
-            {langMenuOpen ? (
-              <div className="hi0-os-ob__lang-menu" role="listbox" aria-label={t('onboarding.os.langAria')}>
-                {SUPPORTED_LOCALES.map((opt) => {
-                  const selected = opt.id === locale;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className="hi0-os-ob__lang-opt"
-                      data-selected={selected}
-                      onClick={() => {
-                        void setLocale(opt.id, { persist: true });
-                        setLangMenuOpen(false);
-                      }}
-                    >
-                      <span>{opt.autonym}</span>
-                      {selected ? <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} /> : null}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
+              <Select.Portal container={langPortalContainer ?? undefined}>
+                <Select.Content
+                  className="hi0-os-ob__lang-menu"
+                  position="popper"
+                  align="end"
+                  sideOffset={8}
+                  aria-label={t('onboarding.os.langAria')}
+                >
+                  <Select.Viewport>
+                    {SUPPORTED_LOCALES.map((opt) => (
+                      <Select.Item
+                        key={opt.id}
+                        value={opt.id}
+                        className="hi0-os-ob__lang-opt"
+                      >
+                        <Select.ItemText>{opt.autonym}</Select.ItemText>
+                        <Select.ItemIndicator asChild>
+                          <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} aria-hidden="true" />
+                        </Select.ItemIndicator>
+                      </Select.Item>
+                    ))}
+                  </Select.Viewport>
+                </Select.Content>
+              </Select.Portal>
+            </Select.Root>
           </div>
 
           {reconfigureMode && onClose ? (
@@ -2045,7 +2059,7 @@ export function Hi0Onboarding({
       </header>
 
       {/* Center Stage */}
-      <main className="hi0-os-ob__center">
+      <main id="hi0-onboarding-main" className="hi0-os-ob__center" tabIndex={-1}>
         <h1 className="hi0-os-ob__title">{headingText}</h1>
         <p className="hi0-os-ob__subtitle">{subtitleText}</p>
 
@@ -2377,12 +2391,14 @@ export function Hi0Onboarding({
                         const meta = BUILTIN_AGENT_META[client.id];
                         const displayName = meta?.name ?? client.name;
                         const isChecked = selectedClientIds.includes(client.id);
-                        const statusTone = client.needsUpgrade
+                        const clientStatus = resolveBuiltinClientStatus(client);
+                        const needsUpgrade = clientStatus === 'upgrade';
+                        const statusTone = needsUpgrade
                           ? 'warn'
                           : isChecked
                             ? 'selected'
                             : 'idle';
-                        const statusLabel = client.needsUpgrade
+                        const statusLabel = needsUpgrade
                           ? t('onboarding.os.connectStatusUpgrade')
                           : isChecked
                             ? t('onboarding.os.connectStatusSelected')
@@ -2396,7 +2412,7 @@ export function Hi0Onboarding({
                             disabled={connectingClients}
                             className="hi0-os-ob__orb-tile"
                             data-selected={isChecked || undefined}
-                            data-upgrade={client.needsUpgrade ? 'true' : undefined}
+                            data-upgrade={needsUpgrade ? 'true' : undefined}
                             onClick={() => toggleClientSelection(client.id)}
                           >
                             <span
@@ -2972,10 +2988,11 @@ export function Hi0Onboarding({
           <div className="hi0-os-ob__ws" data-hidden={confirmed}>
             {editingDir ? (
               <div className="hi0-os-ob__ws-edit">
-                <input
+                <Input
                   type="text"
+                  label={t('onboarding.os.wsPrefix')}
+                  hideLabel
                   className="hi0-os-ob__ws-input"
-                  aria-label={t('onboarding.os.wsPrefix')}
                   value={draftDir}
                   onChange={(ev) => setDraftDir(ev.target.value)}
                   onKeyDown={(ev) => {
@@ -3017,6 +3034,7 @@ export function Hi0Onboarding({
           </div>
         ) : null}
       </footer>
-    </div>
+      </div>
+    </OverlayDialog>
   );
 }
