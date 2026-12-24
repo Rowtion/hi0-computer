@@ -10,12 +10,20 @@
   --measure-chat: 46rem;
   --measure-prose: min(66ch, 38rem);
   --inset-panel: clamp(1rem, 2.5vw, 1.5rem);
-  --surface-reading: var(--surface);
-  --surface-control: var(--surface-raised);
-  --surface-overlay: var(--surface-raised);
+  --surface-reading: var(--hi0-canvas);
+  --surface-control: var(--hi0-card);
+  --surface-overlay: var(--hi0-card);
   --shell-max: 1120px;
   --shell-max-split: 1360px;
   --command-height: 8.5rem;
+
+  /* Centralized shell & overlay z-index scale (below Settings 4450 / Launcher 4500 / Handoff 4550) */
+  --hi0-z-dock: 4000;
+  --hi0-z-dock-peek: 4280;
+  --hi0-z-fullscreen-activity: 4285;
+  --hi0-z-fullscreen-outputs: 4290;
+  --hi0-z-fullscreen-quicklook: 4320;
+  --hi0-z-dynamic-island: 4340;
 }
 
 @media (prefers-reduced-motion: reduce) {

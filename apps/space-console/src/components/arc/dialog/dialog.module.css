@@ -1,6 +1,9 @@
 /* Hi0 HIG 2.0 Dialog — 16px modal radius, Cloud & Abyss solid surface, 28px close button */
 .overlay { position: fixed; inset: 0; z-index: 5000; background: rgb(5 7 10 / 0.48); }
 .content { position: fixed; z-index: 5001; inset: 0; width: min(calc(100vw - var(--space-8)), 440px); height: fit-content; max-height: calc(100vh - var(--space-8)); max-height: calc(100dvh - var(--space-8)); margin: auto; overflow: auto; border: 1px solid var(--hi0-border-strong, var(--border)); border-radius: var(--radius-surface, 16px); background: var(--hi0-overlay, var(--surface-raised)); color: var(--hi0-ink, var(--foreground)); box-shadow: var(--hi0-shadow-float, var(--shadow-floating)); }
+.sheet { width: min(calc(100vw - 28px), 588px); max-height: min(740px, calc(100vh - 64px)); max-height: min(740px, calc(100dvh - 64px)); padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.fullscreen { inset: 0; width: 100vw; height: 100vh; height: 100dvh; max-width: none; max-height: none; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
+.srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .keyframes.overlay[data-state="open"] { animation: overlay-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }
 .keyframes.overlay[data-state="closed"] { animation: overlay-out 130ms cubic-bezier(0.22, 1, 0.36, 1) both; }
 .keyframes.content[data-state="open"] { animation: content-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both, content-rise-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }

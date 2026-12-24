@@ -1,7 +1,7 @@
 'use client';
 
-import { forwardRef, useEffect, useId, useRef, useState } from 'react';
-import type { InputHTMLAttributes } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import type { InputHTMLAttributes, Ref } from 'react';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { motionTokens } from '../motion-tokens';
 import styles from './input.module.css';
@@ -11,6 +11,7 @@ export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   hideLabel?: boolean;
   description?: string;
   error?: string;
+  ref?: Ref<HTMLInputElement>;
 }
 
 /* Digits roll up when a number grows and down when it shrinks; `custom` hands the latest direction to digits already leaving. */
@@ -215,10 +216,16 @@ function MessageRow({
   );
 }
 
-export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
-  { label, hideLabel = false, description, error, id, className, ...props },
+export function Input({
+  label,
+  hideLabel = false,
+  description,
+  error,
+  id,
+  className,
   ref,
-) {
+  ...props
+}: InputProps) {
   const generatedId = useId();
   const controlId = id ?? generatedId;
   const hintId = description ? `${controlId}-description` : undefined;
@@ -242,6 +249,4 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       <FieldMessage id={errorId} text={error} className={styles.error} alert />
     </div>
   );
-});
-
-Input.displayName = 'Input';
+}

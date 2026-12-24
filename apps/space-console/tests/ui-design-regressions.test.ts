@@ -1625,6 +1625,116 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(blockedHtml, /data-action="allow-domain"/);
 });
 
+test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays and portal DockOutputsStack peek to document.body', async () => {
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const activityCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/hi0-activity.css'),
+    'utf8',
+  );
+  const quickLookCss = readFileSync(
+    resolve(consoleRoot, 'src/components/space-quick-look.css'),
+    'utf8',
+  );
+  const islandCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
+  );
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/components/DockOutputsStack.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+
+  const readToken = (name: string): number => {
+    const match = tokensCss.match(new RegExp(`${name}\\s*:\\s*(\\d+)\\s*;`));
+    assert.ok(match, `tokens.css must define ${name}`);
+    return Number(match[1]);
+  };
+
+  const zDock = readToken('--hi0-z-dock');
+  const zDockPeek = readToken('--hi0-z-dock-peek');
+  const zActivity = readToken('--hi0-z-fullscreen-activity');
+  const zOutputs = readToken('--hi0-z-fullscreen-outputs');
+  const zQuickLook = readToken('--hi0-z-fullscreen-quicklook');
+  const zIsland = readToken('--hi0-z-dynamic-island');
+  const handoffMatch = handoffCss.match(/z-index\s*:\s*(\d+)\s*;/);
+  assert.ok(handoffMatch, 'handoff.css must keep its security handoff z-index');
+  const zHandoff = Number(handoffMatch[1]);
+
+  assert.ok(zDock < zDockPeek, 'dock peek must stack above dock');
+  assert.ok(zDockPeek < zActivity, 'Activity fullscreen must stack above dock peek');
+  assert.ok(zActivity < zOutputs, 'Outputs fullscreen token must sit above Activity');
+  assert.ok(zOutputs < zQuickLook, 'Quick Look must stack above Outputs');
+  assert.ok(
+    zQuickLook < zIsland,
+    'Dynamic Island must stack above Quick Look and all fullscreen panels',
+  );
+  assert.ok(zIsland < zHandoff, 'Dynamic Island must stay below security handoff modal');
+
+  // CSS rules consume centralized tokens rather than hardcoded z-index literals
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*z-index:\s*var\(--hi0-z-dock\b/s);
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*transform:\s*translateX\(-50%\)/s);
+  assert.match(
+    consoleCss,
+    /\.hi0-dock-stack-peek\s*\{[^}]*position:\s*fixed\b[^}]*z-index:\s*var\(--hi0-z-dock-peek\b/s,
+  );
+  assert.match(
+    activityCss,
+    /\.hi0-act-fullscreen\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-activity\b/s,
+  );
+  assert.match(
+    quickLookCss,
+    /\.hi0-ql-backdrop\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-quicklook\b/s,
+  );
+  assert.match(islandCss, /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island\b/s);
+  assert.match(
+    islandCss,
+    /\.hi0-di-anchor\[data-fullscreen-overlay='true'\]\s*\{[^}]*top:\s*64px/s,
+  );
+  assert.match(
+    islandCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.hi0-di-anchor\s*\{[^}]*transition:\s*none/s,
+  );
+
+  // DockOutputsStack portals .hi0-dock-stack-peek into document.body with resize/scroll/hide cleanup
+  assert.match(dockSrc, /createPortal\(/);
+  assert.match(dockSrc, /document\.body/);
+  assert.match(dockSrc, /window\.addEventListener\('resize'/);
+  assert.match(dockSrc, /window\.addEventListener\('scroll'/);
+  assert.match(dockSrc, /data-hidden/);
+
+  // App.tsx passes fullscreenOverlayActive to AgentActivityDrawer and dockHidden to DockOutputsStack
+  assert.match(
+    appSrc,
+    /fullscreenOverlayActive=\{activityFullscreenOpen \|\| Boolean\(quickLookPath\)\}/,
+  );
+  assert.match(appSrc, /dockHidden=\{dockHidden\}/);
+
+  // AgentActivityDrawer stamps data-fullscreen-overlay="true" while keeping pause & toast controls interactive
+  const { AgentActivityDrawer } = await import('../src/agent-island/AgentActivityDrawer');
+  const overlayHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      fullscreenOverlayActive: true,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onPauseAgent: () => undefined,
+      onOpenOutput: () => undefined,
+      toasts: [{ id: 't-1', title: 'Agent alert', tone: 'warning' }],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(overlayHtml, /class="hi0-di-anchor arc-ui"[^>]*data-fullscreen-overlay="true"/);
+  assert.match(overlayHtml, /hi0-di-toast-tray/);
+  assert.match(overlayHtml, /Agent alert/);
+});
+
 test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   const dynamicIslandCss = readFileSync(
@@ -1761,4 +1871,46 @@ test('mac-shell stops managed Hub on terminate, readiness timeout, and hi0Retry 
     /if message\.name == "hi0Retry"[\s\S]*?if self\.isExternalHubMode \{\s*self\.ensureHubAndLoad\(\)\s*return\s*\}[\s\S]*?self\.stopManagedHubProcess\(reason:\s*"user retry"\)[\s\S]*?!self\.isLocalPortAvailable\(self\.hubPort\)[\s\S]*?self\.pickNonReservedFreeLocalPort\(\)[\s\S]*?self\.ensureHubAndLoad\(\)/,
     'hi0Retry must stop managed Hub, switch to a free port when occupied, and call ensureHubAndLoad without stopping external Hubs',
   );
+});
+
+test('Dark-mode Quick Look preserves readable preview canvases and rim-lit floating elevation parity', () => {
+  const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+
+  // Strictly matte (glassBlur: 0px)
+  assert.doesNotMatch(qlCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
+
+  // HTML/PDF iframe preview uses explicit #ffffff paper canvas (not dark --hi0-card)
+  const iframeBlock = qlCss.match(/\.hi0-ql-iframe\s*\{([^}]*)\}/);
+  assert.ok(iframeBlock, 'space-quick-look.css must define .hi0-ql-iframe');
+  assert.match(iframeBlock[1], /background:\s*#ffffff\s*;/i);
+
+  // Dark-mode photo preview uses a light-neutral matte checkerboard so transparent dark-ink diagrams stay legible
+  const darkPhotoBlock = qlCss.match(/:root\[data-theme='dark'\]\s+\.hi0-ql-photo\s*\{([^}]*)\}/);
+  assert.ok(
+    darkPhotoBlock,
+    "space-quick-look.css must define :root[data-theme='dark'] .hi0-ql-photo",
+  );
+  assert.match(darkPhotoBlock[1], /background-color:\s*#f3f5f8\s*;/i);
+  assert.match(darkPhotoBlock[1], /background-image:\s*[\s\S]*linear-gradient\(/i);
+
+  // All floating Quick Look chrome and preview surfaces define dark rim-lit box-shadow overrides
+  for (const selector of [
+    '.hi0-ql-close',
+    '.hi0-ql-nav',
+    '.hi0-ql-meta-card',
+    '.hi0-ql-photo',
+    '.hi0-ql-card',
+    '.hi0-ql-toolbar',
+  ]) {
+    const escaped = selector.replace('.', '\\.');
+    const darkBlock = qlCss.match(
+      new RegExp(`:root\\[data-theme='dark'\\]\\s+${escaped}\\s*\\{([^}]*)\\}`),
+    );
+    assert.ok(darkBlock, `Missing :root[data-theme='dark'] ${selector} elevation override`);
+    assert.match(
+      darkBlock[1],
+      /box-shadow:[\s\S]*inset\s+0\s+1px\s+0\s+rgba\(\s*196\s*,\s*226\s*,\s*248\s*,/i,
+      `:root[data-theme='dark'] ${selector} must include Cloud & Abyss rim-light inset highlight`,
+    );
+  }
 });

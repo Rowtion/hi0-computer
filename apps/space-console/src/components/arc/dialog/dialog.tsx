@@ -34,10 +34,22 @@ export function Dialog({
   );
 }
 
+export type DialogLayout = 'modal' | 'sheet' | 'fullscreen';
+
 export interface DialogContentProps
   extends ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
-  title: string;
+  title?: string;
   description?: string;
+  /** Optional custom header node replacing the default title/close bar. */
+  header?: ReactNode;
+  /** Render children directly without the default header/body chrome (e.g. sheet or fullscreen overlays). */
+  hideHeader?: boolean;
+  /** Layout preset controlling sizing, radius, and motion. */
+  layout?: DialogLayout;
+  /** Optional className for the backdrop overlay. */
+  overlayClassName?: string;
+  /** Set false to omit the backdrop overlay (e.g. opaque fullscreen views). */
+  showOverlay?: boolean;
   children: ReactNode;
   /** Localized accessible name for the close control. */
   closeLabel?: string;
@@ -88,6 +100,11 @@ function SwapText({ text }: { text: string }) {
 export function DialogContent({
   title,
   description,
+  header,
+  hideHeader = false,
+  layout = 'modal',
+  overlayClassName,
+  showOverlay = true,
   children,
   className,
   closeLabel = 'Close dialog',
@@ -110,13 +127,38 @@ export function DialogContent({
     )
       event.preventDefault();
   };
-  const classes = [styles.content, className].filter(Boolean).join(' ');
-  const inner = (
+  const layoutClass =
+    layout === 'fullscreen' ? styles.fullscreen : layout === 'sheet' ? styles.sheet : '';
+  const classes = [styles.content, layoutClass, className].filter(Boolean).join(' ');
+  const overlayClasses = [styles.overlay, overlayClassName].filter(Boolean).join(' ');
+  const accessibleTitle = title ?? props['aria-label'] ?? 'Dialog';
+  const inner = hideHeader ? (
+    <>
+      <DialogPrimitive.Title className={styles.srOnly}>{accessibleTitle}</DialogPrimitive.Title>
+      {description ? (
+        <DialogPrimitive.Description className={styles.srOnly}>
+          {description}
+        </DialogPrimitive.Description>
+      ) : null}
+      {children}
+    </>
+  ) : header !== undefined ? (
+    <>
+      <DialogPrimitive.Title className={styles.srOnly}>{accessibleTitle}</DialogPrimitive.Title>
+      {description ? (
+        <DialogPrimitive.Description className={styles.srOnly}>
+          {description}
+        </DialogPrimitive.Description>
+      ) : null}
+      {header}
+      <div className={styles.body}>{children}</div>
+    </>
+  ) : (
     <>
       <div className={styles.header}>
         <div>
           <DialogPrimitive.Title className={styles.title}>
-            <SwapText text={title} />
+            <SwapText text={accessibleTitle} />
           </DialogPrimitive.Title>
           {description ? (
             <DialogPrimitive.Description className={styles.description}>
@@ -131,11 +173,22 @@ export function DialogContent({
       <div className={styles.body}>{children}</div>
     </>
   );
+  const canPortal = typeof document !== 'undefined';
+  const wrapPortal = (node: ReactNode, key?: string, forceMount?: true) =>
+    canPortal ? (
+      <DialogPrimitive.Portal key={key} forceMount={forceMount}>
+        {node}
+      </DialogPrimitive.Portal>
+    ) : (
+      node
+    );
   // Under a bare Radix root the open state is unknown here, so CSS keyframes keyed off data-state animate the layers instead.
   if (open === null)
-    return (
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className={`${styles.overlay} ${styles.keyframes}`} />
+    return wrapPortal(
+      <>
+        {showOverlay ? (
+          <DialogPrimitive.Overlay className={`${overlayClasses} ${styles.keyframes}`} />
+        ) : null}
         <DialogPrimitive.Content
           {...props}
           onPointerDownOutside={pressOutside}
@@ -143,58 +196,69 @@ export function DialogContent({
         >
           {inner}
         </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
+      </>,
     );
+  const isFullscreen = layout === 'fullscreen';
   // The overlay fades while the dialog rises 8px and scales up on a spring. Closing is shorter and quieter, and starts from wherever the entrance is.
   return (
     <AnimatePresence>
-      {open && (
-        <DialogPrimitive.Portal key="dialog" forceMount>
-          <DialogPrimitive.Overlay asChild forceMount>
-            <m.div
-              className={styles.overlay}
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0, transition: reduced ? fade : leave }}
-              transition={
-                reduced
-                  ? fade
-                  : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }
-              }
-            />
-          </DialogPrimitive.Overlay>
-          <DialogPrimitive.Content
-            {...props}
-            onPointerDownOutside={pressOutside}
-            asChild
-            forceMount
-          >
-            <m.div
-              className={classes}
-              initial={reduced ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.96 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={
-                reduced
-                  ? { opacity: 0, transition: fade }
-                  : { opacity: 0, y: 4, scale: 0.98, transition: leave }
-              }
-              transition={
-                reduced
-                  ? fade
-                  : {
-                      default: motionTokens.spring.smooth,
-                      opacity: {
-                        duration: motionTokens.duration.fast,
-                        ease: [...motionTokens.ease.enter],
-                      },
-                    }
-              }
+      {open &&
+        wrapPortal(
+          <>
+            {showOverlay ? (
+              <DialogPrimitive.Overlay asChild forceMount>
+                <m.div
+                  className={overlayClasses}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0, transition: reduced ? fade : leave }}
+                  transition={
+                    reduced
+                      ? fade
+                      : {
+                          duration: motionTokens.duration.standard,
+                          ease: [...motionTokens.ease.enter],
+                        }
+                  }
+                />
+              </DialogPrimitive.Overlay>
+            ) : null}
+            <DialogPrimitive.Content
+              {...props}
+              onPointerDownOutside={pressOutside}
+              asChild
+              forceMount
             >
-              {inner}
-            </m.div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      )}
+              <m.div
+                className={classes}
+                initial={
+                  reduced || isFullscreen ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.96 }
+                }
+                animate={isFullscreen ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+                exit={
+                  reduced || isFullscreen
+                    ? { opacity: 0, transition: fade }
+                    : { opacity: 0, y: 4, scale: 0.98, transition: leave }
+                }
+                transition={
+                  reduced || isFullscreen
+                    ? fade
+                    : {
+                        default: motionTokens.spring.smooth,
+                        opacity: {
+                          duration: motionTokens.duration.fast,
+                          ease: [...motionTokens.ease.enter],
+                        },
+                      }
+                }
+              >
+                {inner}
+              </m.div>
+            </DialogPrimitive.Content>
+          </>,
+          'dialog',
+          true,
+        )}
     </AnimatePresence>
   );
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import { forwardRef, isValidElement, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
+import { isValidElement, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import type { ButtonHTMLAttributes, ReactNode, Ref, RefObject } from 'react';
 import {
   AnimatePresence,
@@ -14,8 +14,8 @@ import type { TargetAndTransition, Variants } from 'motion/react';
 import { motionTokens } from '../motion-tokens';
 import styles from './button.module.css';
 
-export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
-export type ButtonSize = 'sm' | 'md' | 'lg';
+export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'chip';
+export type ButtonSize = 'sm' | 'md' | 'lg' | 'icon';
 
 export interface ButtonProps
   extends Omit<
@@ -24,7 +24,10 @@ export interface ButtonProps
   > {
   variant?: ButtonVariant;
   size?: ButtonSize;
+  iconOnly?: boolean;
+  active?: boolean;
   loading?: boolean;
+  ref?: Ref<HTMLButtonElement>;
 }
 
 /** Icon buttons press a little deeper, wide buttons a little less, so every size reads as the same push. */
@@ -160,19 +163,19 @@ function LabelPhase({
   );
 }
 
-export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  {
-    className,
-    variant = 'primary',
-    size = 'md',
-    loading = false,
-    disabled,
-    children,
-    onClick,
-    ...props
-  },
+export function Button({
+  className,
+  variant = 'primary',
+  size = 'md',
+  iconOnly = false,
+  active,
+  loading = false,
+  disabled,
+  children,
+  onClick,
   ref,
-) {
+  ...props
+}: ButtonProps) {
   const reduceMotion = useReducedMotion() ?? false;
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const contentRef = useRef<HTMLSpanElement>(null);
@@ -195,7 +198,13 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     (props as Record<string, unknown>)['data-state'] !== undefined;
   const inert =
     disabled || loading || props['aria-disabled'] === true || props['aria-disabled'] === 'true';
-  const classes = [styles.button, styles[variant], styles[size], className]
+  const classes = [
+    styles.button,
+    styles[variant],
+    styles[size],
+    iconOnly || size === 'icon' ? styles.iconOnly : '',
+    className,
+  ]
     .filter(Boolean)
     .join(' ');
 
@@ -206,6 +215,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       className={classes}
       disabled={disabled}
       aria-busy={loading || undefined}
+      data-active={active !== undefined ? (active ? 'true' : 'false') : undefined}
       custom={buttonRef}
       variants={pressVariants}
       whileTap={reduceMotion || anchorsLayer || inert ? undefined : 'pressed'}
@@ -248,6 +258,4 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       </m.span>
     </m.button>
   );
-});
-
-Button.displayName = 'Button';
+}

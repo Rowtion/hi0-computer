@@ -2047,7 +2047,7 @@ export function Hi0BrowserWindow({
     window.addEventListener('pointercancel', cleanup);
   };
 
-  const handleSubmitUrl = (ev: React.FormEvent) => {
+  const handleSubmitUrl = (ev: React.SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const trimmed = draftUrl.trim();
     setEditingUrl(false);
@@ -2056,7 +2056,7 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const handleSubmitNewTabSearch = (ev: React.FormEvent) => {
+  const handleSubmitNewTabSearch = (ev: React.SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const trimmed = newTabQuery.trim();
     if (!trimmed || !activeTab) return;

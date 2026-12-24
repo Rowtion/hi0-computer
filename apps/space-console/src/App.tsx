@@ -3620,6 +3620,7 @@ export function App() {
               embedMode={embedMode}
               ambientHidden={ambientDynamicIslandHidden}
               handoffActive={handoffVisible}
+              fullscreenOverlayActive={activityFullscreenOpen || Boolean(quickLookPath)}
               open={activityDrawerOpen}
               onOpenChange={setActivityDrawerOpen}
               controlState={controlState}
@@ -3985,6 +3986,7 @@ export function App() {
 
               <DockOutputsStack
                 windowOpen={activityFullscreenOpen}
+                dockHidden={dockHidden}
                 outputs={recentOutputs}
                 unseenCount={unseenOutputsCount}
                 onToggleOutputs={() => {

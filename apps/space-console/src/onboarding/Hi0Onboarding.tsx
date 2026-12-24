@@ -31,7 +31,7 @@ import {
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge } from '../ui';
+import { Badge, Dialog, DialogContent, Input } from '../ui';
 import {
   BUILTIN_AGENT_META,
   filterTier1Clients,
@@ -1985,1128 +1985,1163 @@ export function Hi0Onboarding({
       : t('onboarding.os.ctaStart');
 
   return (
-    <div
-      className="hi0-os-ob"
-      data-exiting={exiting ? 'true' : undefined}
-      data-ready={isReady ? 'true' : undefined}
-      data-step={isReady ? setupStep : undefined}
-      role="dialog"
-      aria-modal="true"
-      aria-label={headingText}
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && reconfigureMode && onClose) {
+          onClose();
+        }
+      }}
     >
-      {/* Top native shell drag strip */}
-      <div
-        className="hi0-os-ob__drag-strip"
-        aria-hidden="true"
-        onMouseDown={(ev) => {
-          if (ev.button !== 0) return;
-          window.hi0Native?.startWindowDrag?.();
+      <DialogContent
+        layout="fullscreen"
+        hideHeader
+        showOverlay={false}
+        title={headingText}
+        aria-label={headingText}
+        className="hi0-os-ob"
+        data-exiting={exiting ? 'true' : undefined}
+        data-ready={isReady ? 'true' : undefined}
+        data-step={isReady ? setupStep : undefined}
+        onEscapeKeyDown={(ev) => {
+          if (!reconfigureMode || !onClose) {
+            ev.preventDefault();
+          }
         }}
-        onDoubleClick={() => {
-          window.hi0Native?.toggleWindowZoom?.();
-        }}
-      />
-
-      {/* Top Bar: Brand Mark + Autonym Language Picker + Optional Return-to-Desktop Close */}
-      <header
-        className="hi0-os-ob__top"
-        onMouseDown={(ev) => {
-          if (ev.button !== 0) return;
-          const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions'))
-            return;
-          window.hi0Native?.startWindowDrag?.();
-        }}
-        onDoubleClick={(ev) => {
-          const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions'))
-            return;
-          window.hi0Native?.toggleWindowZoom?.();
-        }}
+        onPointerDownOutside={(ev) => ev.preventDefault()}
+        onInteractOutside={(ev) => ev.preventDefault()}
       >
-        <div className="hi0-os-ob__mark" aria-label="Hi0 Computer">
-          <Hi0Wordmark aria-label="Hi0 Computer" />
-        </div>
+        {/* Top native shell drag strip */}
+        <div
+          className="hi0-os-ob__drag-strip"
+          aria-hidden="true"
+          onMouseDown={(ev) => {
+            if (ev.button !== 0) return;
+            window.hi0Native?.startWindowDrag?.();
+          }}
+          onDoubleClick={() => {
+            window.hi0Native?.toggleWindowZoom?.();
+          }}
+        />
 
-        <div className="hi0-os-ob__top-actions">
-          <div className="hi0-os-ob__lang-wrap" ref={langWrapRef}>
-            <button
-              type="button"
-              className="hi0-os-ob__lang-btn"
-              aria-label={t('onboarding.os.langAria')}
-              aria-haspopup="listbox"
-              aria-expanded={langMenuOpen}
-              onClick={() => setLangMenuOpen((v) => !v)}
-            >
-              <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
-              <span>{currentLocaleObj.autonym}</span>
-              <ChevronDown
-                size={13}
-                strokeWidth={1.8}
-                style={{ opacity: 0.6 }}
-                aria-hidden="true"
-              />
-            </button>
-
-            {langMenuOpen ? (
-              <div
-                className="hi0-os-ob__lang-menu"
-                role="listbox"
-                aria-label={t('onboarding.os.langAria')}
-              >
-                {SUPPORTED_LOCALES.map((opt) => {
-                  const selected = opt.id === locale;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className="hi0-os-ob__lang-opt"
-                      data-selected={selected}
-                      onClick={() => {
-                        void setLocale(opt.id, { persist: true });
-                        setLangMenuOpen(false);
-                      }}
-                    >
-                      <span>{opt.autonym}</span>
-                      {selected ? (
-                        <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} />
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
+        {/* Top Bar: Brand Mark + Autonym Language Picker + Optional Return-to-Desktop Close */}
+        <header
+          className="hi0-os-ob__top"
+          onMouseDown={(ev) => {
+            if (ev.button !== 0) return;
+            const target = ev.target as HTMLElement | null;
+            if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions'))
+              return;
+            window.hi0Native?.startWindowDrag?.();
+          }}
+          onDoubleClick={(ev) => {
+            const target = ev.target as HTMLElement | null;
+            if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions'))
+              return;
+            window.hi0Native?.toggleWindowZoom?.();
+          }}
+        >
+          <div className="hi0-os-ob__mark" aria-label="Hi0 Computer">
+            <Hi0Wordmark aria-label="Hi0 Computer" />
           </div>
 
-          {reconfigureMode && onClose ? (
-            <button
-              type="button"
-              className="hi0-os-ob__close-btn"
-              data-action="close-onboarding"
-              onClick={handleCloseToDesktop}
-            >
-              <X size={14} strokeWidth={2} aria-hidden="true" />
-              <span>{t('onboarding.os.closeToDesktop')}</span>
-            </button>
-          ) : null}
-        </div>
-      </header>
+          <div className="hi0-os-ob__top-actions">
+            <div className="hi0-os-ob__lang-wrap" ref={langWrapRef}>
+              <button
+                type="button"
+                className="hi0-os-ob__lang-btn"
+                aria-label={t('onboarding.os.langAria')}
+                aria-haspopup="listbox"
+                aria-expanded={langMenuOpen}
+                onClick={() => setLangMenuOpen((v) => !v)}
+              >
+                <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
+                <span>{currentLocaleObj.autonym}</span>
+                <ChevronDown
+                  size={13}
+                  strokeWidth={1.8}
+                  style={{ opacity: 0.6 }}
+                  aria-hidden="true"
+                />
+              </button>
 
-      {/* Center Stage */}
-      <main className="hi0-os-ob__center">
-        <h1 className="hi0-os-ob__title">{headingText}</h1>
-        <p className="hi0-os-ob__subtitle">{subtitleText}</p>
+              {langMenuOpen ? (
+                <div
+                  className="hi0-os-ob__lang-menu"
+                  role="listbox"
+                  aria-label={t('onboarding.os.langAria')}
+                >
+                  {SUPPORTED_LOCALES.map((opt) => {
+                    const selected = opt.id === locale;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className="hi0-os-ob__lang-opt"
+                        data-selected={selected}
+                        onClick={() => {
+                          void setLocale(opt.id, { persist: true });
+                          setLangMenuOpen(false);
+                        }}
+                      >
+                        <span>{opt.autonym}</span>
+                        {selected ? (
+                          <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
 
-        <div
-          className="hi0-os-ob__mount"
-          data-shown={confirmed || reconfigureMode}
-          data-connect-mode={isReady || undefined}
-        >
-          <div className="hi0-os-ob__mount-inner">
-            {!isReady ? (
-              <div className="hi0-os-ob__card">
-                {confirmed ? (
-                  <WaveBackgroundCanvas
-                    targetProgress={waveTarget}
-                    energyMode={isReady ? 'done' : isNeedEngine || isError ? 'paused' : 'running'}
-                    isDark={isDark}
-                    reducedMotion={reducedMotion}
-                  />
-                ) : null}
+            {reconfigureMode && onClose ? (
+              <button
+                type="button"
+                className="hi0-os-ob__close-btn"
+                data-action="close-onboarding"
+                onClick={handleCloseToDesktop}
+              >
+                <X size={14} strokeWidth={2} aria-hidden="true" />
+                <span>{t('onboarding.os.closeToDesktop')}</span>
+              </button>
+            ) : null}
+          </div>
+        </header>
 
-                <div className="hi0-os-ob__content">
-                  <div className="hi0-os-ob__header">
-                    <span className="hi0-os-ob__card-title">{t('onboarding.os.cardTitle')}</span>
-                    <div className="hi0-os-ob__header-right">
-                      {downloadPct !== null ? (
-                        <span className="hi0-os-ob__pct">{downloadPct}%</span>
-                      ) : phaseHeaderLabel ? (
-                        <span className="hi0-os-ob__phase-label">{phaseHeaderLabel}</span>
-                      ) : null}
+        {/* Center Stage */}
+        <main className="hi0-os-ob__center">
+          <h1 className="hi0-os-ob__title">{headingText}</h1>
+          <p className="hi0-os-ob__subtitle">{subtitleText}</p>
+
+          <div
+            className="hi0-os-ob__mount"
+            data-shown={confirmed || reconfigureMode}
+            data-connect-mode={isReady || undefined}
+          >
+            <div className="hi0-os-ob__mount-inner">
+              {!isReady ? (
+                <div className="hi0-os-ob__card">
+                  {confirmed ? (
+                    <WaveBackgroundCanvas
+                      targetProgress={waveTarget}
+                      energyMode={isReady ? 'done' : isNeedEngine || isError ? 'paused' : 'running'}
+                      isDark={isDark}
+                      reducedMotion={reducedMotion}
+                    />
+                  ) : null}
+
+                  <div className="hi0-os-ob__content">
+                    <div className="hi0-os-ob__header">
+                      <span className="hi0-os-ob__card-title">{t('onboarding.os.cardTitle')}</span>
+                      <div className="hi0-os-ob__header-right">
+                        {downloadPct !== null ? (
+                          <span className="hi0-os-ob__pct">{downloadPct}%</span>
+                        ) : phaseHeaderLabel ? (
+                          <span className="hi0-os-ob__phase-label">{phaseHeaderLabel}</span>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="hi0-os-ob__list">
-                    <div className="hi0-os-ob__row" data-visible={confirmed} data-state={row0State}>
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row0State === 'done' ? (
-                              <CheckBadge />
-                            ) : row0State === 'warn' ? (
-                              <span className="hi0-os-ob__warn-dot" aria-hidden="true">
-                                !
-                              </span>
-                            ) : row0State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
-                                !
-                              </span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">
-                            {t('onboarding.os.taskCheck')}
-                          </span>
-                          <span className="hi0-os-ob__row-sub">{row0Sub}</span>
-                        </div>
+                    <div className="hi0-os-ob__list">
+                      <div
+                        className="hi0-os-ob__row"
+                        data-visible={confirmed}
+                        data-state={row0State}
+                      >
+                        <div className="hi0-os-ob__row-inner">
+                          <div className="hi0-os-ob__row-main">
+                            <span className="hi0-os-ob__glyph">
+                              {row0State === 'done' ? (
+                                <CheckBadge />
+                              ) : row0State === 'warn' ? (
+                                <span className="hi0-os-ob__warn-dot" aria-hidden="true">
+                                  !
+                                </span>
+                              ) : row0State === 'error' ? (
+                                <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                  !
+                                </span>
+                              ) : (
+                                <SpinnerIcon />
+                              )}
+                            </span>
+                            <span className="hi0-os-ob__row-label">
+                              {t('onboarding.os.taskCheck')}
+                            </span>
+                            <span className="hi0-os-ob__row-sub">{row0Sub}</span>
+                          </div>
 
-                        <div className="hi0-os-ob__inline-wrap" data-open={isNeedEngine}>
-                          <div className="hi0-os-ob__inline-inner">
-                            <div className="hi0-os-ob__inline-box">
-                              <p className="hi0-os-ob__inline-desc">{inlineEngineDescText}</p>
-                              <div className="hi0-os-ob__inline-actions">
-                                {shouldShowEngineRecheckAction(engineState, {
-                                  appleInstallerPhase: appleInstaller?.phase,
-                                  wslNeedsReboot: wsl.needsReboot,
-                                }) ? (
-                                  <button
-                                    type="button"
-                                    className="hi0-os-ob__sm-btn"
-                                    onClick={() => {
-                                      if (isWslEngine) wsl.clearError();
-                                      void triggerBootstrapStart();
-                                    }}
-                                  >
-                                    {t('onboarding.os.engineRecheck')}
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="hi0-os-ob__sm-btn"
-                                    disabled={
-                                      isWslEngine
-                                        ? wsl.busy
-                                        : engineBusy ||
-                                          appleInstaller?.phase === 'downloading' ||
-                                          appleInstaller?.phase === 'verifying'
-                                    }
-                                    onClick={() => void handleInstallEngine()}
-                                  >
-                                    {isWslEngine ? wslBtnText : appleBtnText}
-                                  </button>
-                                )}
+                          <div className="hi0-os-ob__inline-wrap" data-open={isNeedEngine}>
+                            <div className="hi0-os-ob__inline-inner">
+                              <div className="hi0-os-ob__inline-box">
+                                <p className="hi0-os-ob__inline-desc">{inlineEngineDescText}</p>
+                                <div className="hi0-os-ob__inline-actions">
+                                  {shouldShowEngineRecheckAction(engineState, {
+                                    appleInstallerPhase: appleInstaller?.phase,
+                                    wslNeedsReboot: wsl.needsReboot,
+                                  }) ? (
+                                    <button
+                                      type="button"
+                                      className="hi0-os-ob__sm-btn"
+                                      onClick={() => {
+                                        if (isWslEngine) wsl.clearError();
+                                        void triggerBootstrapStart();
+                                      }}
+                                    >
+                                      {t('onboarding.os.engineRecheck')}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="hi0-os-ob__sm-btn"
+                                      disabled={
+                                        isWslEngine
+                                          ? wsl.busy
+                                          : engineBusy ||
+                                            appleInstaller?.phase === 'downloading' ||
+                                            appleInstaller?.phase === 'verifying'
+                                      }
+                                      onClick={() => void handleInstallEngine()}
+                                    >
+                                      {isWslEngine ? wslBtnText : appleBtnText}
+                                    </button>
+                                  )}
+                                </div>
                               </div>
                             </div>
                           </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div
-                      className="hi0-os-ob__row"
-                      data-visible={row1Visible}
-                      data-state={row1State}
-                    >
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row1State === 'done' ? (
-                              <CheckBadge />
-                            ) : row1State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
-                                !
-                              </span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">
-                            {t('onboarding.os.taskDownload')}
-                          </span>
-                          <span className="hi0-os-ob__row-sub">{row1Sub}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div
-                      className="hi0-os-ob__row"
-                      data-visible={row2Visible}
-                      data-state={row2State}
-                    >
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row2State === 'done' ? (
-                              <CheckBadge />
-                            ) : row2State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
-                                !
-                              </span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">
-                            {t('onboarding.os.taskVerify')}
-                          </span>
-                          <span className="hi0-os-ob__row-sub">{row2Sub}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div
-                      className="hi0-os-ob__row"
-                      data-visible={row3Visible}
-                      data-state={row3State}
-                    >
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row3State === 'done' ? (
-                              <CheckBadge />
-                            ) : row3State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
-                                !
-                              </span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">
-                            {t('onboarding.os.taskBoot')}
-                          </span>
-                          <span className="hi0-os-ob__row-sub">{row3Sub}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {isError && errorBarMessage
-                    ? (() => {
-                        const formattedError = formatUserError(errorBarMessage, {
-                          fallbackMessage: t('onboarding.os.sError'),
-                          locale,
-                          context: 'setup',
-                        });
-                        return (
-                          <div className="hi0-os-ob__error-bar" role="alert">
-                            <div>{formattedError.message}</div>
-                            <TechnicalDetailsDisclosure
-                              compact
-                              details={formattedError.technicalDetail}
-                            />
+                      <div
+                        className="hi0-os-ob__row"
+                        data-visible={row1Visible}
+                        data-state={row1State}
+                      >
+                        <div className="hi0-os-ob__row-inner">
+                          <div className="hi0-os-ob__row-main">
+                            <span className="hi0-os-ob__glyph">
+                              {row1State === 'done' ? (
+                                <CheckBadge />
+                              ) : row1State === 'error' ? (
+                                <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                  !
+                                </span>
+                              ) : (
+                                <SpinnerIcon />
+                              )}
+                            </span>
+                            <span className="hi0-os-ob__row-label">
+                              {t('onboarding.os.taskDownload')}
+                            </span>
+                            <span className="hi0-os-ob__row-sub">{row1Sub}</span>
                           </div>
-                        );
-                      })()
-                    : null}
+                        </div>
+                      </div>
+
+                      <div
+                        className="hi0-os-ob__row"
+                        data-visible={row2Visible}
+                        data-state={row2State}
+                      >
+                        <div className="hi0-os-ob__row-inner">
+                          <div className="hi0-os-ob__row-main">
+                            <span className="hi0-os-ob__glyph">
+                              {row2State === 'done' ? (
+                                <CheckBadge />
+                              ) : row2State === 'error' ? (
+                                <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                  !
+                                </span>
+                              ) : (
+                                <SpinnerIcon />
+                              )}
+                            </span>
+                            <span className="hi0-os-ob__row-label">
+                              {t('onboarding.os.taskVerify')}
+                            </span>
+                            <span className="hi0-os-ob__row-sub">{row2Sub}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        className="hi0-os-ob__row"
+                        data-visible={row3Visible}
+                        data-state={row3State}
+                      >
+                        <div className="hi0-os-ob__row-inner">
+                          <div className="hi0-os-ob__row-main">
+                            <span className="hi0-os-ob__glyph">
+                              {row3State === 'done' ? (
+                                <CheckBadge />
+                              ) : row3State === 'error' ? (
+                                <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                  !
+                                </span>
+                              ) : (
+                                <SpinnerIcon />
+                              )}
+                            </span>
+                            <span className="hi0-os-ob__row-label">
+                              {t('onboarding.os.taskBoot')}
+                            </span>
+                            <span className="hi0-os-ob__row-sub">{row3Sub}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {isError && errorBarMessage
+                      ? (() => {
+                          const formattedError = formatUserError(errorBarMessage, {
+                            fallbackMessage: t('onboarding.os.sError'),
+                            locale,
+                            context: 'setup',
+                          });
+                          return (
+                            <div className="hi0-os-ob__error-bar" role="alert">
+                              <div>{formattedError.message}</div>
+                              <TechnicalDetailsDisclosure
+                                compact
+                                details={formattedError.technicalDetail}
+                              />
+                            </div>
+                          );
+                        })()
+                      : null}
+                  </div>
                 </div>
-              </div>
-            ) : setupStep === 'login' ? (
-              /* Screen 0: Account-First Sign-In Hero */
-              <div className="hi0-os-ob__login-stack">
+              ) : setupStep === 'login' ? (
+                /* Screen 0: Account-First Sign-In Hero */
+                <div className="hi0-os-ob__login-stack">
+                  <section
+                    className="hi0-os-ob__auth-card"
+                    aria-label={t('onboarding.os.loginTitle')}
+                  >
+                    <div className="hi0-os-ob__oauth-stack">
+                      <button
+                        type="button"
+                        className="hi0-os-ob__oauth-btn"
+                        onClick={() => setCloudSoonNotice(true)}
+                      >
+                        <GoogleAuthMark />
+                        <span>{t('onboarding.os.loginGoogle')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hi0-os-ob__oauth-btn"
+                        onClick={() => setCloudSoonNotice(true)}
+                      >
+                        <GithubAuthMark />
+                        <span>{t('onboarding.os.loginGithub')}</span>
+                      </button>
+                    </div>
+
+                    <div className="hi0-os-ob__divider">{t('onboarding.os.loginOrEmail')}</div>
+
+                    <form
+                      className="hi0-os-ob__email-form"
+                      onSubmit={(ev) => {
+                        ev.preventDefault();
+                        setCloudSoonNotice(true);
+                      }}
+                    >
+                      <input
+                        type="email"
+                        className="hi0-os-ob__email-input"
+                        value={emailDraft}
+                        placeholder={t('onboarding.os.loginEmailPlaceholder')}
+                        aria-label={t('onboarding.os.loginEmailPlaceholder')}
+                        autoComplete="email"
+                        onChange={(ev) => setEmailDraft(ev.target.value)}
+                      />
+                      <button type="submit" className="hi0-os-ob__email-submit">
+                        {t('onboarding.os.loginEmailCta')}
+                      </button>
+                    </form>
+
+                    {cloudSoonNotice ? (
+                      <p className="hi0-os-ob__cloud-note" role="status">
+                        <strong>{t('onboarding.os.loginSoonTitle')}</strong> —{' '}
+                        {t('onboarding.os.loginSoonBody')}
+                      </p>
+                    ) : null}
+                  </section>
+
+                  <button
+                    type="button"
+                    className="hi0-os-ob__byo-entry"
+                    data-action="open-byo-flow"
+                    onClick={() => setSetupStep('choose')}
+                  >
+                    <span>{t('onboarding.os.byoEntryLink')}</span>
+                    <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : setupStep === 'choose' ? (
+                /* Step 1: Clean 2-Row Divided Card (Zero Nested Box-in-Box) */
                 <section
-                  className="hi0-os-ob__auth-card"
-                  aria-label={t('onboarding.os.loginTitle')}
+                  className="hi0-os-ob__wizard-card"
+                  aria-label={t('onboarding.os.chooseTitle')}
                 >
-                  <div className="hi0-os-ob__oauth-stack">
+                  <div className="hi0-os-ob__wizard-nav">
                     <button
                       type="button"
-                      className="hi0-os-ob__oauth-btn"
-                      onClick={() => setCloudSoonNotice(true)}
+                      className="hi0-os-ob__nav-link"
+                      onClick={() => setSetupStep('login')}
                     >
-                      <GoogleAuthMark />
-                      <span>{t('onboarding.os.loginGoogle')}</span>
+                      <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>{t('onboarding.os.backToLogin')}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="hi0-os-ob__oauth-btn"
-                      onClick={() => setCloudSoonNotice(true)}
-                    >
-                      <GithubAuthMark />
-                      <span>{t('onboarding.os.loginGithub')}</span>
-                    </button>
+                    <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
                   </div>
 
-                  <div className="hi0-os-ob__divider">{t('onboarding.os.loginOrEmail')}</div>
-
-                  <form
-                    className="hi0-os-ob__email-form"
-                    onSubmit={(ev) => {
-                      ev.preventDefault();
-                      setCloudSoonNotice(true);
-                    }}
-                  >
-                    <input
-                      type="email"
-                      className="hi0-os-ob__email-input"
-                      value={emailDraft}
-                      placeholder={t('onboarding.os.loginEmailPlaceholder')}
-                      aria-label={t('onboarding.os.loginEmailPlaceholder')}
-                      autoComplete="email"
-                      onChange={(ev) => setEmailDraft(ev.target.value)}
-                    />
-                    <button type="submit" className="hi0-os-ob__email-submit">
-                      {t('onboarding.os.loginEmailCta')}
+                  <div className="hi0-os-ob__choice-group">
+                    <button
+                      type="button"
+                      className="hi0-os-ob__choice-row"
+                      data-choice="byo-agent"
+                      disabled={connectingClients || exiting}
+                      onClick={() => void handleUseExternalAgentEnter()}
+                    >
+                      <PlugZap
+                        size={17}
+                        strokeWidth={1.85}
+                        className="hi0-os-ob__choice-glyph"
+                        aria-hidden="true"
+                      />
+                      <span className="hi0-os-ob__choice-copy">
+                        <span className="hi0-os-ob__choice-title">
+                          {t('onboarding.os.choiceAgentTitle')}
+                        </span>
+                        <span className="hi0-os-ob__choice-desc">
+                          {t('onboarding.os.choiceAgentDesc')}
+                        </span>
+                      </span>
+                      <ChevronRight
+                        size={15}
+                        className="hi0-os-ob__choice-arrow"
+                        aria-hidden="true"
+                      />
                     </button>
-                  </form>
 
-                  {cloudSoonNotice ? (
-                    <p className="hi0-os-ob__cloud-note" role="status">
-                      <strong>{t('onboarding.os.loginSoonTitle')}</strong> —{' '}
-                      {t('onboarding.os.loginSoonBody')}
-                    </p>
+                    <button
+                      type="button"
+                      className="hi0-os-ob__choice-row"
+                      data-choice="byok-brain"
+                      onClick={() => setSetupStep('byok-brain')}
+                    >
+                      <KeyRound
+                        size={16.5}
+                        strokeWidth={1.85}
+                        className="hi0-os-ob__choice-glyph"
+                        aria-hidden="true"
+                      />
+                      <span className="hi0-os-ob__choice-copy">
+                        <span className="hi0-os-ob__choice-title">
+                          {t('onboarding.os.choiceKeyTitle')}
+                        </span>
+                        <span className="hi0-os-ob__choice-desc">
+                          {t('onboarding.os.choiceKeyDesc')}
+                        </span>
+                      </span>
+                      <ChevronRight
+                        size={15}
+                        className="hi0-os-ob__choice-arrow"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
+                </section>
+              ) : setupStep === 'byo-agent' ? (
+                /* Step 2A: Connect Local External Agents */
+                <section
+                  className="hi0-os-ob__connect-card"
+                  aria-label={t('onboarding.os.connectTitle')}
+                >
+                  <div className="hi0-os-ob__connect-head">
+                    <div className="hi0-os-ob__connect-head-left">
+                      <button
+                        type="button"
+                        className="hi0-os-ob__back-chip"
+                        onClick={() => setSetupStep('choose')}
+                      >
+                        <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                        <span>{t('onboarding.os.backPrev')}</span>
+                      </button>
+                      <span className="hi0-os-ob__card-title">
+                        {t('onboarding.os.connectTitle')}
+                      </span>
+                    </div>
+                    <Badge size="sm" tone={pendingSelectedClients.length > 0 ? 'info' : 'neutral'}>
+                      {pendingSelectedClients.length > 0
+                        ? t('onboarding.os.connectSelectedCount', {
+                            count: pendingSelectedClients.length,
+                          })
+                        : t('onboarding.os.stepBadge2of2')}
+                    </Badge>
+                  </div>
+
+                  <div className="hi0-os-ob__connect-body">
+                    {visibleConnectClients.length > 0 ? (
+                      <div
+                        className="hi0-os-ob__orb-grid"
+                        data-dense={visibleConnectClients.length > 5 || undefined}
+                      >
+                        {visibleConnectClients.map((client) => {
+                          const meta = BUILTIN_AGENT_META[client.id];
+                          const displayName = meta?.name ?? client.name;
+                          const isChecked = selectedClientIds.includes(client.id);
+                          const statusTone = client.needsUpgrade
+                            ? 'warn'
+                            : isChecked
+                              ? 'selected'
+                              : 'idle';
+                          const statusLabel = client.needsUpgrade
+                            ? t('onboarding.os.connectStatusUpgrade')
+                            : isChecked
+                              ? t('onboarding.os.connectStatusSelected')
+                              : t('onboarding.os.connectStatusAvailable');
+                          return (
+                            <button
+                              key={client.id}
+                              type="button"
+                              role="checkbox"
+                              aria-checked={isChecked}
+                              disabled={connectingClients}
+                              className="hi0-os-ob__orb-tile"
+                              data-selected={isChecked || undefined}
+                              data-upgrade={client.needsUpgrade ? 'true' : undefined}
+                              onClick={() => toggleClientSelection(client.id)}
+                            >
+                              <span
+                                className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
+                                aria-hidden="true"
+                              >
+                                {meta ? (
+                                  <img
+                                    src={meta.iconUrl}
+                                    alt=""
+                                    className={
+                                      meta.invertIcon
+                                        ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
+                                        : 'hi0-os-ob__orb-icon'
+                                    }
+                                  />
+                                ) : null}
+                                <span className="hi0-os-ob__orb-check">
+                                  <Check size={12} strokeWidth={3} />
+                                </span>
+                              </span>
+                              <span className="hi0-os-ob__orb-name">{displayName}</span>
+                              <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
+                                {statusLabel}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : !alreadyConnectedSummary && !awaitingHandshakeSummary ? (
+                      <p className="hi0-os-ob__agent-empty">{t('onboarding.os.agentEmptyHint')}</p>
+                    ) : null}
+
+                    {hiddenConnectCount > 0 ? (
+                      <button
+                        type="button"
+                        className="hi0-os-ob__orb-more"
+                        onClick={() => setShowAllConnectClients(true)}
+                      >
+                        {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
+                      </button>
+                    ) : null}
+
+                    {connectError ? (
+                      <div className="hi0-os-ob__connect-err" role="alert">
+                        {connectError}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {alreadyConnectedSummary || awaitingHandshakeSummary ? (
+                    <div className="hi0-os-ob__connect-footer">
+                      {alreadyConnectedSummary ? (
+                        <div className="hi0-os-ob__connected-note">
+                          <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                          <span>
+                            {t('onboarding.os.connectConnectedSummary', {
+                              names: alreadyConnectedSummary,
+                            })}
+                          </span>
+                        </div>
+                      ) : null}
+                      {awaitingHandshakeSummary ? (
+                        <div className="hi0-os-ob__awaiting-note">
+                          <LoaderCircle
+                            size={12.5}
+                            className="hi0-os-ob__spin"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {t('settings.mcp.status.awaitingHandshake')}: {awaitingHandshakeSummary}
+                          </span>
+                        </div>
+                      ) : null}
+                    </div>
                   ) : null}
                 </section>
-
-                <button
-                  type="button"
-                  className="hi0-os-ob__byo-entry"
-                  data-action="open-byo-flow"
-                  onClick={() => setSetupStep('choose')}
+              ) : setupStep === 'byo-agent-handoff' ? (
+                /* Step 2A-2: Non-blocking Activation Handoff with Per-Client Reload Steps */
+                <section
+                  className="hi0-os-ob__connect-card hi0-os-ob__handoff-card"
+                  aria-label={t('onboarding.os.handoffTitle')}
                 >
-                  <span>{t('onboarding.os.byoEntryLink')}</span>
-                  <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
-                </button>
-              </div>
-            ) : setupStep === 'choose' ? (
-              /* Step 1: Clean 2-Row Divided Card (Zero Nested Box-in-Box) */
-              <section
-                className="hi0-os-ob__wizard-card"
-                aria-label={t('onboarding.os.chooseTitle')}
-              >
-                <div className="hi0-os-ob__wizard-nav">
-                  <button
-                    type="button"
-                    className="hi0-os-ob__nav-link"
-                    onClick={() => setSetupStep('login')}
-                  >
-                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
-                    <span>{t('onboarding.os.backToLogin')}</span>
-                  </button>
-                  <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
-                </div>
+                  <div className="hi0-os-ob__connect-head">
+                    <div className="hi0-os-ob__connect-head-left">
+                      <button
+                        type="button"
+                        className="hi0-os-ob__back-chip"
+                        onClick={() => setSetupStep('byo-agent')}
+                      >
+                        <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                        <span>{t('onboarding.os.backPrev')}</span>
+                      </button>
+                      <span className="hi0-os-ob__card-title">
+                        {t('onboarding.os.handoffTitle')}
+                      </span>
+                    </div>
+                    <Badge
+                      size="sm"
+                      tone={
+                        handoffClients.length > 0 &&
+                        handoffClients.every(
+                          (item) =>
+                            item.client && resolveBuiltinClientState(item.client) === 'connected',
+                        )
+                          ? 'success'
+                          : 'warning'
+                      }
+                    >
+                      {handoffClients.length > 0 &&
+                      handoffClients.every(
+                        (item) =>
+                          item.client && resolveBuiltinClientState(item.client) === 'connected',
+                      )
+                        ? t('settings.mcp.status.connected')
+                        : t('settings.mcp.status.awaitingHandshake')}
+                    </Badge>
+                  </div>
 
-                <div className="hi0-os-ob__choice-group">
-                  <button
-                    type="button"
-                    className="hi0-os-ob__choice-row"
-                    data-choice="byo-agent"
-                    disabled={connectingClients || exiting}
-                    onClick={() => void handleUseExternalAgentEnter()}
-                  >
-                    <PlugZap
-                      size={17}
-                      strokeWidth={1.85}
-                      className="hi0-os-ob__choice-glyph"
-                      aria-hidden="true"
-                    />
-                    <span className="hi0-os-ob__choice-copy">
-                      <span className="hi0-os-ob__choice-title">
-                        {t('onboarding.os.choiceAgentTitle')}
-                      </span>
-                      <span className="hi0-os-ob__choice-desc">
-                        {t('onboarding.os.choiceAgentDesc')}
-                      </span>
-                    </span>
-                    <ChevronRight
-                      size={15}
-                      className="hi0-os-ob__choice-arrow"
-                      aria-hidden="true"
-                    />
-                  </button>
-
-                  <button
-                    type="button"
-                    className="hi0-os-ob__choice-row"
-                    data-choice="byok-brain"
-                    onClick={() => setSetupStep('byok-brain')}
-                  >
-                    <KeyRound
-                      size={16.5}
-                      strokeWidth={1.85}
-                      className="hi0-os-ob__choice-glyph"
-                      aria-hidden="true"
-                    />
-                    <span className="hi0-os-ob__choice-copy">
-                      <span className="hi0-os-ob__choice-title">
-                        {t('onboarding.os.choiceKeyTitle')}
-                      </span>
-                      <span className="hi0-os-ob__choice-desc">
-                        {t('onboarding.os.choiceKeyDesc')}
-                      </span>
-                    </span>
-                    <ChevronRight
-                      size={15}
-                      className="hi0-os-ob__choice-arrow"
-                      aria-hidden="true"
-                    />
-                  </button>
-                </div>
-              </section>
-            ) : setupStep === 'byo-agent' ? (
-              /* Step 2A: Connect Local External Agents */
-              <section
-                className="hi0-os-ob__connect-card"
-                aria-label={t('onboarding.os.connectTitle')}
-              >
-                <div className="hi0-os-ob__connect-head">
-                  <div className="hi0-os-ob__connect-head-left">
+                  <div className="hi0-os-ob__handoff-list">
+                    {handoffClients.map(({ id, client, meta }) => {
+                      const state = client
+                        ? resolveBuiltinClientState(client)
+                        : 'awaiting_handshake';
+                      const isLive = state === 'connected';
+                      const isAwaiting = state === 'awaiting_handshake';
+                      const isOpening = openingClientId === id;
+                      return (
+                        <div
+                          key={id}
+                          className="hi0-os-ob__handoff-row"
+                          data-client-id={id}
+                          data-state={state}
+                        >
+                          <div className="hi0-os-ob__handoff-lead">
+                            <span
+                              className={`hi0-os-ob__handoff-orb ${meta.avClass}`}
+                              aria-hidden="true"
+                            >
+                              <img
+                                src={meta.iconUrl}
+                                alt=""
+                                className={
+                                  meta.invertIcon
+                                    ? 'hi0-os-ob__handoff-icon hi0-os-ob__orb-icon--invert'
+                                    : 'hi0-os-ob__handoff-icon'
+                                }
+                              />
+                            </span>
+                            <div className="hi0-os-ob__handoff-copy">
+                              <div className="hi0-os-ob__handoff-head">
+                                <span className="hi0-os-ob__handoff-name">{meta.name}</span>
+                                <Badge
+                                  size="sm"
+                                  tone={isLive ? 'success' : isAwaiting ? 'warning' : 'neutral'}
+                                >
+                                  {isLive
+                                    ? t('settings.mcp.status.connected')
+                                    : isAwaiting
+                                      ? t('settings.mcp.status.awaitingHandshake')
+                                      : t('settings.mcp.status.notConnected')}
+                                </Badge>
+                              </div>
+                              <p className="hi0-os-ob__handoff-tip">
+                                {t(meta.openTipKey, { name: meta.name })}
+                              </p>
+                              <p className="hi0-os-ob__handoff-hint">
+                                {t(meta.connectHintKey, { name: meta.name })}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="hi0-os-ob__handoff-open-btn"
+                            data-action="open-handoff-client"
+                            disabled={isOpening}
+                            onClick={() => void handleOpenHandoffClient(id)}
+                          >
+                            <ExternalLink size={12.5} strokeWidth={2} aria-hidden="true" />
+                            <span>
+                              {isOpening
+                                ? t('onboarding.os.handoffOpeningClient')
+                                : t('onboarding.os.handoffOpenClient')}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : setupStep === 'byok-brain' ? (
+                /* Step 2B-1: Dedicated Provider Authentication */
+                <section
+                  className="hi0-os-ob__wizard-card"
+                  aria-label={t('onboarding.os.brainTitle')}
+                >
+                  <div className="hi0-os-ob__wizard-nav">
                     <button
                       type="button"
-                      className="hi0-os-ob__back-chip"
+                      className="hi0-os-ob__nav-link"
                       onClick={() => setSetupStep('choose')}
                     >
                       <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                       <span>{t('onboarding.os.backPrev')}</span>
                     </button>
-                    <span className="hi0-os-ob__card-title">{t('onboarding.os.connectTitle')}</span>
+                    <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
                   </div>
-                  <Badge size="sm" tone={pendingSelectedClients.length > 0 ? 'info' : 'neutral'}>
-                    {pendingSelectedClients.length > 0
-                      ? t('onboarding.os.connectSelectedCount', {
-                          count: pendingSelectedClients.length,
-                        })
-                      : t('onboarding.os.stepBadge2of2')}
-                  </Badge>
-                </div>
 
-                <div className="hi0-os-ob__connect-body">
-                  {visibleConnectClients.length > 0 ? (
-                    <div
-                      className="hi0-os-ob__orb-grid"
-                      data-dense={visibleConnectClients.length > 5 || undefined}
-                    >
-                      {visibleConnectClients.map((client) => {
-                        const meta = BUILTIN_AGENT_META[client.id];
-                        const displayName = meta?.name ?? client.name;
-                        const isChecked = selectedClientIds.includes(client.id);
-                        const statusTone = client.needsUpgrade
-                          ? 'warn'
-                          : isChecked
-                            ? 'selected'
-                            : 'idle';
-                        const statusLabel = client.needsUpgrade
-                          ? t('onboarding.os.connectStatusUpgrade')
-                          : isChecked
-                            ? t('onboarding.os.connectStatusSelected')
-                            : t('onboarding.os.connectStatusAvailable');
-                        return (
-                          <button
-                            key={client.id}
-                            type="button"
-                            role="checkbox"
-                            aria-checked={isChecked}
-                            disabled={connectingClients}
-                            className="hi0-os-ob__orb-tile"
-                            data-selected={isChecked || undefined}
-                            data-upgrade={client.needsUpgrade ? 'true' : undefined}
-                            onClick={() => toggleClientSelection(client.id)}
-                          >
-                            <span
-                              className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
-                              aria-hidden="true"
-                            >
-                              {meta ? (
-                                <img
-                                  src={meta.iconUrl}
-                                  alt=""
-                                  className={
-                                    meta.invertIcon
-                                      ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
-                                      : 'hi0-os-ob__orb-icon'
-                                  }
-                                />
-                              ) : null}
-                              <span className="hi0-os-ob__orb-check">
-                                <Check size={12} strokeWidth={3} />
-                              </span>
-                            </span>
-                            <span className="hi0-os-ob__orb-name">{displayName}</span>
-                            <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
-                              {statusLabel}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : !alreadyConnectedSummary && !awaitingHandshakeSummary ? (
-                    <p className="hi0-os-ob__agent-empty">{t('onboarding.os.agentEmptyHint')}</p>
-                  ) : null}
-
-                  {hiddenConnectCount > 0 ? (
+                  <div className="hi0-os-ob__wizard-body">
+                    <OnboardingByokBrainForm
+                      active={open && isReady && setupStep === 'byok-brain'}
+                      onSavedBrain={handleBrainSaved}
+                    />
+                  </div>
+                </section>
+              ) : setupStep === 'byok-models' ? (
+                /* Step 2B-2: Transparent Multi-Model System Configuration */
+                <section
+                  className="hi0-os-ob__wizard-card hi0-os-ob__wizard-card--models"
+                  aria-label={t('onboarding.os.modelSysTitle')}
+                >
+                  <div className="hi0-os-ob__wizard-nav">
                     <button
                       type="button"
-                      className="hi0-os-ob__orb-more"
-                      onClick={() => setShowAllConnectClients(true)}
-                    >
-                      {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
-                    </button>
-                  ) : null}
-
-                  {connectError ? (
-                    <div className="hi0-os-ob__connect-err" role="alert">
-                      {connectError}
-                    </div>
-                  ) : null}
-                </div>
-
-                {alreadyConnectedSummary || awaitingHandshakeSummary ? (
-                  <div className="hi0-os-ob__connect-footer">
-                    {alreadyConnectedSummary ? (
-                      <div className="hi0-os-ob__connected-note">
-                        <Check size={13} strokeWidth={2.4} aria-hidden="true" />
-                        <span>
-                          {t('onboarding.os.connectConnectedSummary', {
-                            names: alreadyConnectedSummary,
-                          })}
-                        </span>
-                      </div>
-                    ) : null}
-                    {awaitingHandshakeSummary ? (
-                      <div className="hi0-os-ob__awaiting-note">
-                        <LoaderCircle size={12.5} className="hi0-os-ob__spin" aria-hidden="true" />
-                        <span>
-                          {t('settings.mcp.status.awaitingHandshake')}: {awaitingHandshakeSummary}
-                        </span>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </section>
-            ) : setupStep === 'byo-agent-handoff' ? (
-              /* Step 2A-2: Non-blocking Activation Handoff with Per-Client Reload Steps */
-              <section
-                className="hi0-os-ob__connect-card hi0-os-ob__handoff-card"
-                aria-label={t('onboarding.os.handoffTitle')}
-              >
-                <div className="hi0-os-ob__connect-head">
-                  <div className="hi0-os-ob__connect-head-left">
-                    <button
-                      type="button"
-                      className="hi0-os-ob__back-chip"
-                      onClick={() => setSetupStep('byo-agent')}
+                      className="hi0-os-ob__nav-link"
+                      onClick={() => setSetupStep('byok-brain')}
                     >
                       <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                       <span>{t('onboarding.os.backPrev')}</span>
                     </button>
-                    <span className="hi0-os-ob__card-title">{t('onboarding.os.handoffTitle')}</span>
+                    <span className="hi0-os-ob__step-num">
+                      {savedBrain?.providerLabel
+                        ? t('onboarding.os.modelSysVerifiedBadge', {
+                            provider: savedBrain.providerLabel,
+                          })
+                        : t('onboarding.os.stepBadge2of2')}
+                    </span>
                   </div>
-                  <Badge
-                    size="sm"
-                    tone={
-                      handoffClients.length > 0 &&
-                      handoffClients.every(
-                        (item) =>
-                          item.client && resolveBuiltinClientState(item.client) === 'connected',
-                      )
-                        ? 'success'
-                        : 'warning'
-                    }
-                  >
-                    {handoffClients.length > 0 &&
-                    handoffClients.every(
-                      (item) =>
-                        item.client && resolveBuiltinClientState(item.client) === 'connected',
-                    )
-                      ? t('settings.mcp.status.connected')
-                      : t('settings.mcp.status.awaitingHandshake')}
-                  </Badge>
-                </div>
 
-                <div className="hi0-os-ob__handoff-list">
-                  {handoffClients.map(({ id, client, meta }) => {
-                    const state = client ? resolveBuiltinClientState(client) : 'awaiting_handshake';
-                    const isLive = state === 'connected';
-                    const isAwaiting = state === 'awaiting_handshake';
-                    const isOpening = openingClientId === id;
-                    return (
-                      <div
-                        key={id}
-                        className="hi0-os-ob__handoff-row"
-                        data-client-id={id}
-                        data-state={state}
-                      >
-                        <div className="hi0-os-ob__handoff-lead">
-                          <span
-                            className={`hi0-os-ob__handoff-orb ${meta.avClass}`}
-                            aria-hidden="true"
-                          >
-                            <img
-                              src={meta.iconUrl}
-                              alt=""
-                              className={
-                                meta.invertIcon
-                                  ? 'hi0-os-ob__handoff-icon hi0-os-ob__orb-icon--invert'
-                                  : 'hi0-os-ob__handoff-icon'
-                              }
-                            />
-                          </span>
-                          <div className="hi0-os-ob__handoff-copy">
-                            <div className="hi0-os-ob__handoff-head">
-                              <span className="hi0-os-ob__handoff-name">{meta.name}</span>
-                              <Badge
-                                size="sm"
-                                tone={isLive ? 'success' : isAwaiting ? 'warning' : 'neutral'}
-                              >
-                                {isLive
-                                  ? t('settings.mcp.status.connected')
-                                  : isAwaiting
-                                    ? t('settings.mcp.status.awaitingHandshake')
-                                    : t('settings.mcp.status.notConnected')}
-                              </Badge>
-                            </div>
-                            <p className="hi0-os-ob__handoff-tip">
-                              {t(meta.openTipKey, { name: meta.name })}
-                            </p>
-                            <p className="hi0-os-ob__handoff-hint">
-                              {t(meta.connectHintKey, { name: meta.name })}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="hi0-os-ob__handoff-open-btn"
-                          data-action="open-handoff-client"
-                          disabled={isOpening}
-                          onClick={() => void handleOpenHandoffClient(id)}
-                        >
-                          <ExternalLink size={12.5} strokeWidth={2} aria-hidden="true" />
-                          <span>
-                            {isOpening
-                              ? t('onboarding.os.handoffOpeningClient')
-                              : t('onboarding.os.handoffOpenClient')}
-                          </span>
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            ) : setupStep === 'byok-brain' ? (
-              /* Step 2B-1: Dedicated Provider Authentication */
-              <section
-                className="hi0-os-ob__wizard-card"
-                aria-label={t('onboarding.os.brainTitle')}
-              >
-                <div className="hi0-os-ob__wizard-nav">
-                  <button
-                    type="button"
-                    className="hi0-os-ob__nav-link"
-                    onClick={() => setSetupStep('choose')}
-                  >
-                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
-                    <span>{t('onboarding.os.backPrev')}</span>
-                  </button>
-                  <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
-                </div>
-
-                <div className="hi0-os-ob__wizard-body">
-                  <OnboardingByokBrainForm
-                    active={open && isReady && setupStep === 'byok-brain'}
-                    onSavedBrain={handleBrainSaved}
-                  />
-                </div>
-              </section>
-            ) : setupStep === 'byok-models' ? (
-              /* Step 2B-2: Transparent Multi-Model System Configuration */
-              <section
-                className="hi0-os-ob__wizard-card hi0-os-ob__wizard-card--models"
-                aria-label={t('onboarding.os.modelSysTitle')}
-              >
-                <div className="hi0-os-ob__wizard-nav">
-                  <button
-                    type="button"
-                    className="hi0-os-ob__nav-link"
-                    onClick={() => setSetupStep('byok-brain')}
-                  >
-                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
-                    <span>{t('onboarding.os.backPrev')}</span>
-                  </button>
-                  <span className="hi0-os-ob__step-num">
-                    {savedBrain?.providerLabel
-                      ? t('onboarding.os.modelSysVerifiedBadge', {
-                          provider: savedBrain.providerLabel,
-                        })
-                      : t('onboarding.os.stepBadge2of2')}
-                  </span>
-                </div>
-
-                <div className="hi0-os-ob__wizard-body">
-                  <OnboardingModelSystemStep
-                    active={open && isReady && setupStep === 'byok-models'}
-                    savedBrain={savedBrain}
-                    geminiVoiceConfigured={Boolean(managedProbe?.geminiConfigured)}
-                    onChanged={onAgentChanged}
-                    onFinish={handleEnterDesktop}
-                  />
-                </div>
-              </section>
-            ) : (
-              /* Step 2B-2: Configure Live Duplex Voice (Gemini Live) */
-              <section
-                className="hi0-os-ob__wizard-card"
-                aria-label={t('onboarding.os.voiceStepCardTitle')}
-              >
-                <div className="hi0-os-ob__wizard-nav">
-                  <button
-                    type="button"
-                    className="hi0-os-ob__nav-link"
-                    onClick={() => setSetupStep('byok-brain')}
-                  >
-                    <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
-                    <span>{t('onboarding.os.backPrev')}</span>
-                  </button>
-                  <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge3of3')}</span>
-                </div>
-
-                <div className="hi0-os-ob__wizard-body">
-                  {savedBrain || managedProbe?.configured ? (
-                    <div className="hi0-os-ob__brain-status-line">
-                      <Check size={13} strokeWidth={2.5} aria-hidden="true" />
-                      <span>
-                        {t('onboarding.os.voiceBrainSaved', {
-                          provider:
-                            savedBrain?.providerLabel || managedProbe?.activeProviderLabel || 'AI',
-                          model: savedBrain?.model || managedProbe?.activeModelLabel || 'default',
-                        })}
-                      </span>
-                    </div>
-                  ) : null}
-
-                  {geminiVoiceAlreadyReady ? (
-                    <div
-                      className="hi0-os-ob__voice-form"
-                      data-testid="gemini-voice-activation-card"
+                  <div className="hi0-os-ob__wizard-body">
+                    <OnboardingModelSystemStep
+                      active={open && isReady && setupStep === 'byok-models'}
+                      savedBrain={savedBrain}
+                      geminiVoiceConfigured={Boolean(managedProbe?.geminiConfigured)}
+                      onChanged={onAgentChanged}
+                      onFinish={handleEnterDesktop}
+                    />
+                  </div>
+                </section>
+              ) : (
+                /* Step 2B-2: Configure Live Duplex Voice (Gemini Live) */
+                <section
+                  className="hi0-os-ob__wizard-card"
+                  aria-label={t('onboarding.os.voiceStepCardTitle')}
+                >
+                  <div className="hi0-os-ob__wizard-nav">
+                    <button
+                      type="button"
+                      className="hi0-os-ob__nav-link"
+                      onClick={() => setSetupStep('byok-brain')}
                     >
-                      <div className="hi0-os-ob__voice-ready-row">
-                        <span className="hi0-os-ob__voice-ready-title">
-                          <CheckBadge />
-                          <span>{t('onboarding.os.voiceAlreadyActive')}</span>
-                        </span>
-                        <div className="hi0-os-ob__voice-key-actions">
-                          <button
-                            type="button"
-                            className="hi0-os-ob__quiet-link"
-                            disabled={clearingVoiceKey}
-                            onClick={() => {
-                              setVoiceKeyError(null);
-                              setVoiceKeyErrorCode(null);
-                              setEditingVoiceKey(true);
-                            }}
-                          >
-                            {t('onboarding.os.voiceChangeKey')}
-                          </button>
-                          <button
-                            type="button"
-                            className="hi0-os-ob__quiet-link"
-                            disabled={clearingVoiceKey}
-                            onClick={() => void handleClearVoiceKey()}
-                          >
-                            {clearingVoiceKey
-                              ? t('onboarding.os.voiceClearingKey')
-                              : t('onboarding.os.voiceClearKey')}
-                          </button>
-                        </div>
-                      </div>
+                      <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>{t('onboarding.os.backPrev')}</span>
+                    </button>
+                    <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge3of3')}</span>
+                  </div>
 
-                      <div className="hi0-os-ob__voice-key-meta">
-                        <span className="hi0-os-ob__vault-badge">
-                          <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
-                          <span>{t(voiceVaultBadgeKey)}</span>
+                  <div className="hi0-os-ob__wizard-body">
+                    {savedBrain || managedProbe?.configured ? (
+                      <div className="hi0-os-ob__brain-status-line">
+                        <Check size={13} strokeWidth={2.5} aria-hidden="true" />
+                        <span>
+                          {t('onboarding.os.voiceBrainSaved', {
+                            provider:
+                              savedBrain?.providerLabel ||
+                              managedProbe?.activeProviderLabel ||
+                              'AI',
+                            model: savedBrain?.model || managedProbe?.activeModelLabel || 'default',
+                          })}
                         </span>
-                        {geminiVaultStatus?.maskedKey ? (
-                          <span className="hi0-os-ob__voice-key-masked">
-                            {geminiVaultStatus.maskedKey}
-                          </span>
-                        ) : null}
                       </div>
+                    ) : null}
 
-                      {micCheckState === 'denied' ? (
-                        <div className="hi0-os-ob__mic-denied" role="alert">
-                          <span className="hi0-os-ob__mic-denied-title">
-                            <MicOff size={14} strokeWidth={2} aria-hidden="true" />
-                            <span>{t('onboarding.os.voiceMicDeniedTitle')}</span>
+                    {geminiVoiceAlreadyReady ? (
+                      <div
+                        className="hi0-os-ob__voice-form"
+                        data-testid="gemini-voice-activation-card"
+                      >
+                        <div className="hi0-os-ob__voice-ready-row">
+                          <span className="hi0-os-ob__voice-ready-title">
+                            <CheckBadge />
+                            <span>{t('onboarding.os.voiceAlreadyActive')}</span>
                           </span>
-                          <span className="hi0-os-ob__mic-denied-body">
-                            {micDeniedInstructions}
-                          </span>
-                          <div className="hi0-os-ob__mic-denied-actions">
+                          <div className="hi0-os-ob__voice-key-actions">
                             <button
                               type="button"
                               className="hi0-os-ob__quiet-link"
-                              onClick={() => void startMicCheck()}
-                            >
-                              {t('onboarding.os.voiceMicRetry')}
-                            </button>
-                            <button
-                              type="button"
-                              className="hi0-os-ob__quiet-link"
-                              onClick={handleEnterDesktop}
-                            >
-                              {t('onboarding.os.voiceFallbackText')}
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="hi0-os-ob__mic-card">
-                          <div className="hi0-os-ob__mic-head">
-                            <span className="hi0-os-ob__mic-label">
-                              <Mic size={14} strokeWidth={2} aria-hidden="true" />
-                              <span>{t('onboarding.os.voiceMicCheckTitle')}</span>
-                            </span>
-                            <button
-                              type="button"
-                              className="hi0-os-ob__quiet-link"
-                              disabled={micCheckState === 'checking'}
+                              disabled={clearingVoiceKey}
                               onClick={() => {
-                                if (micCheckState === 'ready') {
-                                  stopMicCheck();
-                                  setMicCheckState('idle');
-                                } else {
-                                  void startMicCheck();
-                                }
+                                setVoiceKeyError(null);
+                                setVoiceKeyErrorCode(null);
+                                setEditingVoiceKey(true);
                               }}
                             >
-                              {micCheckState === 'ready'
-                                ? t('onboarding.os.voiceMicStopBtn')
-                                : t('onboarding.os.voiceMicTestBtn')}
+                              {t('onboarding.os.voiceChangeKey')}
+                            </button>
+                            <button
+                              type="button"
+                              className="hi0-os-ob__quiet-link"
+                              disabled={clearingVoiceKey}
+                              onClick={() => void handleClearVoiceKey()}
+                            >
+                              {clearingVoiceKey
+                                ? t('onboarding.os.voiceClearingKey')
+                                : t('onboarding.os.voiceClearKey')}
                             </button>
                           </div>
-                          <div
-                            className="hi0-os-ob__mic-meter-track"
-                            role="progressbar"
-                            aria-label={t('onboarding.os.voiceMicCheckTitle')}
-                            aria-valuemin={0}
-                            aria-valuemax={100}
-                            aria-valuenow={micLevel}
-                          >
-                            <div
-                              className="hi0-os-ob__mic-meter-fill"
-                              style={{ width: `${micLevel}%` }}
-                            />
-                          </div>
-                          {micCheckState === 'ready' ? (
-                            <span className="hi0-os-ob__mic-hint">
-                              {t('onboarding.os.voiceMicReady')}
+                        </div>
+
+                        <div className="hi0-os-ob__voice-key-meta">
+                          <span className="hi0-os-ob__vault-badge">
+                            <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+                            <span>{t(voiceVaultBadgeKey)}</span>
+                          </span>
+                          {geminiVaultStatus?.maskedKey ? (
+                            <span className="hi0-os-ob__voice-key-masked">
+                              {geminiVaultStatus.maskedKey}
                             </span>
                           ) : null}
                         </div>
-                      )}
 
-                      <div className="hi0-os-ob__voice-cta-stack">
-                        <button
-                          type="button"
-                          className="hi0-os-ob__email-submit"
-                          disabled={exiting || micCheckState === 'checking'}
-                          onClick={() => void handleStartVoiceFromOnboarding()}
-                        >
-                          {t('onboarding.os.voiceStartSession')}
-                        </button>
-                        <button
-                          type="button"
-                          className="hi0-os-ob__quiet-skip"
-                          disabled={exiting}
-                          onClick={handleEnterDesktop}
-                        >
-                          {t('onboarding.os.voiceFallbackText')}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <form
-                      className="hi0-os-ob__voice-form"
-                      onSubmit={(ev) => {
-                        ev.preventDefault();
-                        void handleSaveVoiceAndEnter();
-                      }}
-                    >
-                      <div className="hi0-os-ob__field-group">
-                        <div className="hi0-os-ob__field-head">
-                          <span className="hi0-agset__field-label">Gemini API Key</span>
+                        {micCheckState === 'denied' ? (
+                          <div className="hi0-os-ob__mic-denied" role="alert">
+                            <span className="hi0-os-ob__mic-denied-title">
+                              <MicOff size={14} strokeWidth={2} aria-hidden="true" />
+                              <span>{t('onboarding.os.voiceMicDeniedTitle')}</span>
+                            </span>
+                            <span className="hi0-os-ob__mic-denied-body">
+                              {micDeniedInstructions}
+                            </span>
+                            <div className="hi0-os-ob__mic-denied-actions">
+                              <button
+                                type="button"
+                                className="hi0-os-ob__quiet-link"
+                                onClick={() => void startMicCheck()}
+                              >
+                                {t('onboarding.os.voiceMicRetry')}
+                              </button>
+                              <button
+                                type="button"
+                                className="hi0-os-ob__quiet-link"
+                                onClick={handleEnterDesktop}
+                              >
+                                {t('onboarding.os.voiceFallbackText')}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="hi0-os-ob__mic-card">
+                            <div className="hi0-os-ob__mic-head">
+                              <span className="hi0-os-ob__mic-label">
+                                <Mic size={14} strokeWidth={2} aria-hidden="true" />
+                                <span>{t('onboarding.os.voiceMicCheckTitle')}</span>
+                              </span>
+                              <button
+                                type="button"
+                                className="hi0-os-ob__quiet-link"
+                                disabled={micCheckState === 'checking'}
+                                onClick={() => {
+                                  if (micCheckState === 'ready') {
+                                    stopMicCheck();
+                                    setMicCheckState('idle');
+                                  } else {
+                                    void startMicCheck();
+                                  }
+                                }}
+                              >
+                                {micCheckState === 'ready'
+                                  ? t('onboarding.os.voiceMicStopBtn')
+                                  : t('onboarding.os.voiceMicTestBtn')}
+                              </button>
+                            </div>
+                            <div
+                              className="hi0-os-ob__mic-meter-track"
+                              role="progressbar"
+                              aria-label={t('onboarding.os.voiceMicCheckTitle')}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={micLevel}
+                            >
+                              <div
+                                className="hi0-os-ob__mic-meter-fill"
+                                style={{ width: `${micLevel}%` }}
+                              />
+                            </div>
+                            {micCheckState === 'ready' ? (
+                              <span className="hi0-os-ob__mic-hint">
+                                {t('onboarding.os.voiceMicReady')}
+                              </span>
+                            ) : null}
+                          </div>
+                        )}
+
+                        <div className="hi0-os-ob__voice-cta-stack">
                           <button
                             type="button"
-                            className="hi0-os-ob__key-link"
-                            onClick={() =>
-                              openOnboardingExternalUrl('https://aistudio.google.com/apikey')
-                            }
+                            className="hi0-os-ob__email-submit"
+                            disabled={exiting || micCheckState === 'checking'}
+                            onClick={() => void handleStartVoiceFromOnboarding()}
                           >
-                            <span>{t('onboarding.os.voiceGetKey')}</span>
-                            <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
+                            {t('onboarding.os.voiceStartSession')}
                           </button>
-                        </div>
-
-                        <div className="hi0-os-ob__key-row">
-                          <input
-                            type={showVoiceKey ? 'text' : 'password'}
-                            className="hi0-os-ob__key-input"
-                            value={voiceKeyDraft}
-                            disabled={savingVoiceKey}
-                            autoComplete="off"
-                            spellCheck={false}
-                            aria-label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
-                            placeholder="AIzaSy…"
-                            onChange={(ev) => {
-                              setVoiceKeyDraft(ev.target.value);
-                              if (voiceKeyError) {
-                                setVoiceKeyError(null);
-                                setVoiceKeyErrorCode(null);
-                              }
-                            }}
-                          />
                           <button
                             type="button"
-                            className="hi0-os-ob__key-eye"
-                            aria-label={
-                              showVoiceKey
-                                ? t('onboarding.os.voiceHideKeyAria')
-                                : t('onboarding.os.voiceShowKeyAria')
-                            }
-                            aria-pressed={showVoiceKey}
-                            onClick={() => setShowVoiceKey((v) => !v)}
+                            className="hi0-os-ob__quiet-skip"
+                            disabled={exiting}
+                            onClick={handleEnterDesktop}
                           >
-                            {showVoiceKey ? (
-                              <EyeOff size={15} strokeWidth={1.9} aria-hidden="true" />
-                            ) : (
-                              <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
-                            )}
+                            {t('onboarding.os.voiceFallbackText')}
                           </button>
                         </div>
-
-                        <span className="hi0-os-ob__vault-badge">
-                          <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
-                          <span>{t(voiceVaultBadgeKey)}</span>
-                        </span>
                       </div>
-
-                      {voiceKeyError ? (
-                        <div
-                          className="hi0-os-ob__connect-err"
-                          role="alert"
-                          data-error-code={voiceKeyErrorCode ?? undefined}
-                        >
-                          {voiceKeyError}
-                        </div>
-                      ) : null}
-
-                      <button
-                        type="submit"
-                        className="hi0-os-ob__email-submit"
-                        disabled={savingVoiceKey || exiting}
+                    ) : (
+                      <form
+                        className="hi0-os-ob__voice-form"
+                        onSubmit={(ev) => {
+                          ev.preventDefault();
+                          void handleSaveVoiceAndEnter();
+                        }}
                       >
-                        {savingVoiceKey
-                          ? t('onboarding.os.voiceValidating')
-                          : hasVoiceDraft
-                            ? t('onboarding.os.voiceValidateBtn')
-                            : t('onboarding.os.voiceSkipFinish')}
-                      </button>
+                        <div className="hi0-os-ob__field-group">
+                          <div className="hi0-os-ob__field-head">
+                            <span className="hi0-agset__field-label">Gemini API Key</span>
+                            <button
+                              type="button"
+                              className="hi0-os-ob__key-link"
+                              onClick={() =>
+                                openOnboardingExternalUrl('https://aistudio.google.com/apikey')
+                              }
+                            >
+                              <span>{t('onboarding.os.voiceGetKey')}</span>
+                              <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                          </div>
 
-                      {hasVoiceDraft ? (
+                          <div className="hi0-os-ob__key-row">
+                            <input
+                              type={showVoiceKey ? 'text' : 'password'}
+                              className="hi0-os-ob__key-input"
+                              value={voiceKeyDraft}
+                              disabled={savingVoiceKey}
+                              autoComplete="off"
+                              spellCheck={false}
+                              aria-label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
+                              placeholder="AIzaSy…"
+                              onChange={(ev) => {
+                                setVoiceKeyDraft(ev.target.value);
+                                if (voiceKeyError) {
+                                  setVoiceKeyError(null);
+                                  setVoiceKeyErrorCode(null);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="hi0-os-ob__key-eye"
+                              aria-label={
+                                showVoiceKey
+                                  ? t('onboarding.os.voiceHideKeyAria')
+                                  : t('onboarding.os.voiceShowKeyAria')
+                              }
+                              aria-pressed={showVoiceKey}
+                              onClick={() => setShowVoiceKey((v) => !v)}
+                            >
+                              {showVoiceKey ? (
+                                <EyeOff size={15} strokeWidth={1.9} aria-hidden="true" />
+                              ) : (
+                                <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+
+                          <span className="hi0-os-ob__vault-badge">
+                            <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+                            <span>{t(voiceVaultBadgeKey)}</span>
+                          </span>
+                        </div>
+
+                        {voiceKeyError ? (
+                          <div
+                            className="hi0-os-ob__connect-err"
+                            role="alert"
+                            data-error-code={voiceKeyErrorCode ?? undefined}
+                          >
+                            {voiceKeyError}
+                          </div>
+                        ) : null}
+
                         <button
-                          type="button"
-                          className="hi0-os-ob__quiet-skip"
+                          type="submit"
+                          className="hi0-os-ob__email-submit"
                           disabled={savingVoiceKey || exiting}
-                          onClick={handleEnterDesktop}
                         >
-                          {t('onboarding.os.voiceSkipFinish')}
+                          {savingVoiceKey
+                            ? t('onboarding.os.voiceValidating')
+                            : hasVoiceDraft
+                              ? t('onboarding.os.voiceValidateBtn')
+                              : t('onboarding.os.voiceSkipFinish')}
                         </button>
-                      ) : null}
-                    </form>
-                  )}
-                </div>
-              </section>
-            )}
-          </div>
-        </div>
-      </main>
 
-      {/* Bottom Anchored Primary Action + Quiet Secondary Line */}
-      <footer className="hi0-os-ob__bottom">
-        <button
-          type="button"
-          className="hi0-os-ob__cta"
-          data-hidden={hidePrimaryFooterCta || undefined}
-          disabled={startingAction || exiting || connectingClients}
-          onClick={() => {
-            if (isReady) {
-              if (setupStep === 'byo-agent') {
-                void handleConnectAgentsContinue();
-              } else if (setupStep === 'byo-agent-handoff') {
-                handleEnterDesktop();
+                        {hasVoiceDraft ? (
+                          <button
+                            type="button"
+                            className="hi0-os-ob__quiet-skip"
+                            disabled={savingVoiceKey || exiting}
+                            onClick={handleEnterDesktop}
+                          >
+                            {t('onboarding.os.voiceSkipFinish')}
+                          </button>
+                        ) : null}
+                      </form>
+                    )}
+                  </div>
+                </section>
+              )}
+            </div>
+          </div>
+        </main>
+
+        {/* Bottom Anchored Primary Action + Quiet Secondary Line */}
+        <footer className="hi0-os-ob__bottom">
+          <button
+            type="button"
+            className="hi0-os-ob__cta"
+            data-hidden={hidePrimaryFooterCta || undefined}
+            disabled={startingAction || exiting || connectingClients}
+            onClick={() => {
+              if (isReady) {
+                if (setupStep === 'byo-agent') {
+                  void handleConnectAgentsContinue();
+                } else if (setupStep === 'byo-agent-handoff') {
+                  handleEnterDesktop();
+                }
+              } else if (isError) {
+                void handleRetryBootstrap();
+              } else {
+                void handleStartConfirm();
               }
-            } else if (isError) {
-              void handleRetryBootstrap();
-            } else {
-              void handleStartConfirm();
-            }
-          }}
-        >
-          {primaryCtaLabel}
-        </button>
+            }}
+          >
+            {primaryCtaLabel}
+          </button>
 
-        {isReady && setupStep === 'login' && !reconfigureMode ? (
-          <div className="hi0-os-ob__skip-wrap">
-            <button
-              type="button"
-              className="hi0-os-ob__skip-btn"
-              disabled={exiting}
-              onClick={handleEnterDesktop}
-            >
-              {t('onboarding.os.ctaSkipKey')}
-            </button>
-          </div>
-        ) : isReady && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
-          <div className="hi0-os-ob__skip-wrap">
-            <button
-              type="button"
-              className="hi0-os-ob__skip-btn"
-              disabled={connectingClients || exiting}
-              onClick={handleEnterDesktop}
-            >
-              {t('onboarding.os.ctaSkipConnect')}
-            </button>
-          </div>
-        ) : !isReady ? (
-          <div className="hi0-os-ob__ws" data-hidden={confirmed}>
-            {editingDir ? (
-              <div className="hi0-os-ob__ws-edit">
-                <input
-                  type="text"
-                  className="hi0-os-ob__ws-input"
-                  aria-label={t('onboarding.os.wsPrefix')}
-                  value={draftDir}
-                  onChange={(ev) => setDraftDir(ev.target.value)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter') {
+          {isReady && setupStep === 'login' && !reconfigureMode ? (
+            <div className="hi0-os-ob__skip-wrap">
+              <button
+                type="button"
+                className="hi0-os-ob__skip-btn"
+                disabled={exiting}
+                onClick={handleEnterDesktop}
+              >
+                {t('onboarding.os.ctaSkipKey')}
+              </button>
+            </div>
+          ) : isReady && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
+            <div className="hi0-os-ob__skip-wrap">
+              <button
+                type="button"
+                className="hi0-os-ob__skip-btn"
+                disabled={connectingClients || exiting}
+                onClick={handleEnterDesktop}
+              >
+                {t('onboarding.os.ctaSkipConnect')}
+              </button>
+            </div>
+          ) : !isReady ? (
+            <div className="hi0-os-ob__ws" data-hidden={confirmed}>
+              {editingDir ? (
+                <div className="hi0-os-ob__ws-edit">
+                  <Input
+                    type="text"
+                    label={t('onboarding.os.wsPrefix')}
+                    hideLabel
+                    className="hi0-os-ob__ws-input"
+                    value={draftDir}
+                    onChange={(ev) => setDraftDir(ev.target.value)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === 'Enter') {
+                        setChosenDir(draftDir.trim() || chosenDir);
+                        setEditingDir(false);
+                      } else if (ev.key === 'Escape') {
+                        setEditingDir(false);
+                      }
+                    }}
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    className="hi0-os-ob__ws-link"
+                    onClick={() => {
                       setChosenDir(draftDir.trim() || chosenDir);
                       setEditingDir(false);
-                    } else if (ev.key === 'Escape') {
-                      setEditingDir(false);
-                    }
-                  }}
-                  autoFocus
-                />
-                <button
-                  type="button"
-                  className="hi0-os-ob__ws-link"
-                  onClick={() => {
-                    setChosenDir(draftDir.trim() || chosenDir);
-                    setEditingDir(false);
-                  }}
-                >
-                  {t('common.save')}
-                </button>
-              </div>
-            ) : (
-              <>
-                <span>{t('onboarding.os.wsPrefix')}</span>
-                <code>{formatDisplayPath(chosenDir)}</code>
-                <span>·</span>
-                <button
-                  type="button"
-                  className="hi0-os-ob__ws-link"
-                  onClick={() => void handleChangeWorkspace()}
-                >
-                  {t('onboarding.os.wsChange')}
-                </button>
-              </>
-            )}
-            {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}
-          </div>
-        ) : null}
-      </footer>
-    </div>
+                    }}
+                  >
+                    {t('common.save')}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <span>{t('onboarding.os.wsPrefix')}</span>
+                  <code>{formatDisplayPath(chosenDir)}</code>
+                  <span>·</span>
+                  <button
+                    type="button"
+                    className="hi0-os-ob__ws-link"
+                    onClick={() => void handleChangeWorkspace()}
+                  >
+                    {t('onboarding.os.wsChange')}
+                  </button>
+                </>
+              )}
+              {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}
+            </div>
+          ) : null}
+        </footer>
+      </DialogContent>
+    </Dialog>
   );
 }

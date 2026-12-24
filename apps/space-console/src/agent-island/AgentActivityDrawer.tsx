@@ -59,6 +59,8 @@ export interface AgentActivityDrawerProps {
   /** When true, keeps the top area clean during normal idle & built-in Agent runs; surfaces only on Needs You / Blocked / Paused / Locked / Toast / Open. */
   ambientHidden?: boolean;
   handoffActive?: boolean;
+  /** When true, a fullscreen workspace panel (Activity / Outputs / Quick Look) is open beneath the island. */
+  fullscreenOverlayActive?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   requestedTab?: { tab: 'stream' | 'outputs'; seq: number } | null;
@@ -218,6 +220,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   embedMode = false,
   ambientHidden = false,
   handoffActive = false,
+  fullscreenOverlayActive = false,
   open,
   onOpenChange,
   requestedTab,
@@ -782,6 +785,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
       ref={islandRef}
       className="hi0-di-anchor arc-ui"
       data-handoff-active={handoffActive ? 'true' : undefined}
+      data-fullscreen-overlay={fullscreenOverlayActive ? 'true' : undefined}
       role="region"
       aria-label={t('drawer.islandAria')}
       onWheel={(ev) => ev.stopPropagation()}
@@ -791,6 +795,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
           <m.div
             layout={!reducedMotion}
             className="hi0-di-shell"
+            data-hi0-scope="dark-obsidian"
             data-state={islandState}
             data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
             data-serene={isSereneIdle ? 'true' : undefined}
@@ -800,7 +805,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
               width: targetWidth,
               height: targetHeight,
               borderRadius: targetRadius,
-              maxWidth: 'calc(100vw - 28px)',
+              maxWidth:
+                fullscreenOverlayActive && !open
+                  ? 'min(340px, calc(100vw - 28px))'
+                  : 'calc(100vw - 28px)',
             }}
             transition={{ layout: diSpring }}
           >
