@@ -21,6 +21,7 @@ import {
 import { AppIcon } from '../AppIcon';
 import { t, useI18n } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import { Tabs } from '../ui';
 import type {
   HostBrowserDownloadNotice,
   HostBrowserUnavailableReason,
@@ -643,32 +644,10 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const handleTabKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>, idx: number, tabId: string) => {
-    if (tabs.length === 0) return;
-    let targetIdx: number | null = null;
-    if (ev.key === 'ArrowRight') {
-      targetIdx = (idx + 1) % tabs.length;
-    } else if (ev.key === 'ArrowLeft') {
-      targetIdx = (idx - 1 + tabs.length) % tabs.length;
-    } else if (ev.key === 'Home') {
-      targetIdx = 0;
-    } else if (ev.key === 'End') {
-      targetIdx = tabs.length - 1;
-    } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
+  const handleTabKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>, tabId: string) => {
+    if (ev.key === 'Delete' || ev.key === 'Backspace') {
       ev.preventDefault();
       onCloseTab(tabId);
-      return;
-    }
-    if (targetIdx !== null) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const targetTab = tabs[targetIdx];
-      if (targetTab) {
-        onSelectTab(targetTab.id);
-        requestAnimationFrame(() => {
-          tabButtonRefs.current.get(targetTab.id)?.focus();
-        });
-      }
     }
   };
 
@@ -711,127 +690,142 @@ export function Hi0BrowserWindow({
     return { left, top };
   })();
 
+  const activeTabDisplay = activeTab ? splitDisplayUrl(activeTab.url) : null;
+  const activeTabLabel = activeTab
+    ? activeTabDisplay?.kind === 'new-tab'
+      ? t('browser.newTab')
+      : activeTab.title || activeTabDisplay?.host || t('browser.newTab')
+    : '';
+
   return (
-    <div
-      ref={winRef}
-      className="hi0-browser-win"
-      data-focused={String(focused)}
-      data-maximized={String(maximized)}
-      style={boxStyle}
-      onPointerDownCapture={(ev) => {
-        const target = ev.target as HTMLElement | null;
-        if (target?.closest('button, input, form, [role="tab"], [role="menu"]')) {
-          return;
+    <Tabs.Root
+      value={activeTab?.id ?? ''}
+      onValueChange={(nextId) => {
+        if (nextId && nextId !== activeTab?.id) {
+          onSelectTab(nextId);
         }
-        onFocus();
       }}
+      asChild
     >
-      {/* Row 1: Unified seamless horizontal tab strip + window controls */}
       <div
-        className="hi0-browser-tabbar"
-        onPointerDown={startDrag}
-        onDoubleClick={(ev) => {
-          if ((ev.target as HTMLElement).closest('button, input, form, [role="tab"]')) return;
-          onToggleMaximize();
+        ref={winRef}
+        className="hi0-browser-win"
+        data-focused={String(focused)}
+        data-maximized={String(maximized)}
+        style={boxStyle}
+        onPointerDownCapture={(ev) => {
+          const target = ev.target as HTMLElement | null;
+          if (target?.closest('button, input, form, [role="tab"], [role="menu"]')) {
+            return;
+          }
+          onFocus();
         }}
       >
-        <span className="hi0-browser-brand" aria-hidden="true">
-          <AppIcon
-            app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
-            size={16}
-          />
-        </span>
-
+        {/* Row 1: Unified seamless horizontal tab strip + window controls */}
         <div
-          ref={tabstripRef}
-          className="hi0-browser-tabstrip"
-          role="tablist"
-          aria-label={t('browser.sidebarAria')}
-          onWheel={(ev) => {
-            if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
-              ev.currentTarget.scrollLeft += ev.deltaY;
-            }
+          className="hi0-browser-tabbar"
+          onPointerDown={startDrag}
+          onDoubleClick={(ev) => {
+            if ((ev.target as HTMLElement).closest('button, input, form, [role="tab"]')) return;
+            onToggleMaximize();
           }}
         >
-          {tabs.map((tab, idx) => {
-            const isActive = tab.id === activeTab?.id;
-            const tabDisplay = splitDisplayUrl(tab.url);
-            const tabLabel =
-              tabDisplay.kind === 'new-tab'
-                ? t('browser.newTab')
-                : tab.title || tabDisplay.host || t('browser.newTab');
-            return (
-              <div
-                key={tab.id}
-                className="hi0-browser-tab"
-                data-active={String(isActive)}
-              >
-                <button
-                  ref={(node) => {
-                    if (node) tabButtonRefs.current.set(tab.id, node);
-                    else tabButtonRefs.current.delete(tab.id);
-                  }}
-                  type="button"
-                  role="tab"
-                  tabIndex={isActive ? 0 : -1}
-                  aria-selected={isActive}
-                  className="hi0-browser-tab-trigger"
-                  title={tabDisplay.editable ? `${tabLabel} — ${tabDisplay.editable}` : tabLabel}
-                  onPointerDown={(ev) => {
-                    ev.stopPropagation();
-                    if (ev.button === 1) {
-                      ev.preventDefault();
-                      onCloseTab(tab.id);
-                    }
-                  }}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    if (!isActive) {
-                      onSelectTab(tab.id);
-                    } else {
-                      onFocus();
-                    }
-                  }}
-                  onKeyDown={(ev) => handleTabKeyDown(ev, idx, tab.id)}
-                >
-                  <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={13} />
-                  <span className="hi0-browser-tab-title">{tabLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  className="hi0-browser-tab-close"
-                  aria-label={t('browser.closeTabAria', { title: tabLabel })}
-                  title={t('common.close')}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    onCloseTab(tab.id);
-                  }}
-                >
-                  <X size={11.5} strokeWidth={2} />
-                </button>
-              </div>
-            );
-          })}
+          <span className="hi0-browser-brand" aria-hidden="true">
+            <AppIcon
+              app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
+              size={16}
+            />
+          </span>
 
-          {!showInstallGuide ? (
-            <button
-              type="button"
-              className="hi0-browser-newtab-btn"
-              title={t('browser.newTab')}
-              aria-label={t('browser.newTab')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onNewTab();
-              }}
-            >
-              <Plus size={13.5} strokeWidth={2} aria-hidden="true" />
-            </button>
-          ) : (
-            <span className="hi0-browser-guide-bar-title">Chromium</span>
-          )}
-        </div>
+          <div className="hi0-browser-tabstrip-wrap">
+            {!showInstallGuide ? (
+              <Tabs.List
+                ref={tabstripRef}
+                className="hi0-browser-tabstrip"
+                aria-label={t('browser.sidebarAria')}
+                onWheel={(ev) => {
+                  if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+                    ev.currentTarget.scrollLeft += ev.deltaY;
+                  }
+                }}
+              >
+                {tabs.map((tab) => {
+                  const isActive = tab.id === activeTab?.id;
+                  const tabDisplay = splitDisplayUrl(tab.url);
+                  const tabLabel =
+                    tabDisplay.kind === 'new-tab'
+                      ? t('browser.newTab')
+                      : tab.title || tabDisplay.host || t('browser.newTab');
+                  return (
+                    <Tabs.Trigger
+                      key={tab.id}
+                      ref={(node) => {
+                        if (node) tabButtonRefs.current.set(tab.id, node);
+                        else tabButtonRefs.current.delete(tab.id);
+                      }}
+                      value={tab.id}
+                      className="hi0-browser-tab hi0-browser-tab-trigger"
+                      data-active={String(isActive)}
+                      title={tabDisplay.editable ? `${tabLabel} — ${tabDisplay.editable}` : tabLabel}
+                      onPointerDown={(ev) => {
+                        ev.stopPropagation();
+                        if (ev.button === 1) {
+                          ev.preventDefault();
+                          onCloseTab(tab.id);
+                        }
+                      }}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        if (!isActive) {
+                          onSelectTab(tab.id);
+                        } else {
+                          onFocus();
+                        }
+                      }}
+                      onKeyDown={(ev) => handleTabKeyDown(ev, tab.id)}
+                    >
+                      <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={13} />
+                      <span className="hi0-browser-tab-title">{tabLabel}</span>
+                    </Tabs.Trigger>
+                  );
+                })}
+              </Tabs.List>
+            ) : (
+              <span className="hi0-browser-guide-bar-title">Chromium</span>
+            )}
+
+            {!showInstallGuide && activeTab ? (
+              <button
+                type="button"
+                className="hi0-browser-tab-close"
+                aria-label={t('browser.closeTabAria', { title: activeTabLabel })}
+                title={t('browser.closeTabAria', { title: activeTabLabel })}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onCloseTab(activeTab.id);
+                }}
+              >
+                <X size={12} strokeWidth={2} aria-hidden="true" />
+              </button>
+            ) : null}
+
+            {!showInstallGuide ? (
+              <button
+                type="button"
+                className="hi0-browser-newtab-btn"
+                title={t('browser.newTab')}
+                aria-label={t('browser.newTab')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onNewTab();
+                }}
+              >
+                <Plus size={13.5} strokeWidth={2} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
 
         {/* Standard Hi0 window controls */}
         <div className="hi0-win-controls">
@@ -1147,50 +1141,9 @@ export function Hi0BrowserWindow({
       ) : null}
 
       {/* Direct edge-to-edge live browser surface or Install Host Browser guide card */}
-      <div ref={viewportRef} className="hi0-browser-viewport">
-        {showInstallGuide ? (
-          <div className="hi0-browser-guide" role="region" aria-label={t('browser.installGuide.title')}>
-            <div className="hi0-browser-guide__card">
-              <div className="hi0-browser-guide__icon" aria-hidden="true">
-                <Globe size={24} strokeWidth={1.7} />
-              </div>
-              <h2 className="hi0-browser-guide__title">{t('browser.installGuide.title')}</h2>
-              <p className="hi0-browser-guide__body">
-                {unavailableReason === 'launch_failed'
-                  ? t('browser.installGuide.launchFailed')
-                  : t('browser.installGuide.body')}
-              </p>
-              <div className="hi0-browser-guide__links">
-                {HOST_BROWSER_INSTALL_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className="hi0-browser-guide__btn"
-                    onClick={() => openExternal(opt.url)}
-                  >
-                    <span>{opt.label}</span>
-                    <ExternalLink size={12.5} aria-hidden="true" />
-                  </button>
-                ))}
-              </div>
-              {onRetryAvailability ? (
-                <button
-                  type="button"
-                  className="hi0-browser-guide__recheck"
-                  disabled={rechecking}
-                  onClick={() => {
-                    setRechecking(true);
-                    Promise.resolve(onRetryAvailability()).finally(() => setRechecking(false));
-                  }}
-                >
-                  <RefreshCw size={13} className={rechecking ? 'hi0-spin' : undefined} aria-hidden="true" />
-                  <span>{t('browser.installGuide.recheck')}</span>
-                </button>
-              ) : null}
-            </div>
-          </div>
-        ) : (
-          <>
+      {!showInstallGuide && activeTab ? (
+        <Tabs.Content value={activeTab.id} forceMount asChild>
+          <div ref={viewportRef} className="hi0-browser-viewport">
             {viewportSlot}
 
             {/* Minimalist New Tab Start Surface: ONLY the large centered search/URL box */}
@@ -1273,9 +1226,59 @@ export function Hi0BrowserWindow({
             ) : null}
 
             {viewportOverlay}
-          </>
-        )}
-      </div>
+          </div>
+        </Tabs.Content>
+      ) : (
+        <div ref={viewportRef} className="hi0-browser-viewport">
+          {showInstallGuide ? (
+            <div className="hi0-browser-guide" role="region" aria-label={t('browser.installGuide.title')}>
+              <div className="hi0-browser-guide__card">
+                <div className="hi0-browser-guide__icon" aria-hidden="true">
+                  <Globe size={24} strokeWidth={1.7} />
+                </div>
+                <h2 className="hi0-browser-guide__title">{t('browser.installGuide.title')}</h2>
+                <p className="hi0-browser-guide__body">
+                  {unavailableReason === 'launch_failed'
+                    ? t('browser.installGuide.launchFailed')
+                    : t('browser.installGuide.body')}
+                </p>
+                <div className="hi0-browser-guide__links">
+                  {HOST_BROWSER_INSTALL_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className="hi0-browser-guide__btn"
+                      onClick={() => openExternal(opt.url)}
+                    >
+                      <span>{opt.label}</span>
+                      <ExternalLink size={12.5} aria-hidden="true" />
+                    </button>
+                  ))}
+                </div>
+                {onRetryAvailability ? (
+                  <button
+                    type="button"
+                    className="hi0-browser-guide__recheck"
+                    disabled={rechecking}
+                    onClick={() => {
+                      setRechecking(true);
+                      Promise.resolve(onRetryAvailability()).finally(() => setRechecking(false));
+                    }}
+                  >
+                    <RefreshCw size={13} className={rechecking ? 'hi0-spin' : undefined} aria-hidden="true" />
+                    <span>{t('browser.installGuide.recheck')}</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <>
+              {viewportSlot}
+              {viewportOverlay}
+            </>
+          )}
+        </div>
+      )}
 
       {!maximized && (
         <>
@@ -1287,5 +1290,6 @@ export function Hi0BrowserWindow({
         </>
       )}
     </div>
+    </Tabs.Root>
   );
 }

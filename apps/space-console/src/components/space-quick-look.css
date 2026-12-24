@@ -288,6 +288,14 @@
 }
 
 /* Spreadsheet multi-sheet switcher + sticky responsive data table */
+.hi0-ql-sheet-root,
+.hi0-ql-sheet-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .hi0-ql-sheet-tabs {
   display: flex;
   align-items: center;

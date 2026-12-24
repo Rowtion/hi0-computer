@@ -8,6 +8,7 @@ import type {
   LiveWorkspaceOutput,
 } from '../types/activity';
 import { useI18n } from '../i18n';
+import { Tabs } from '../ui';
 
 const Hi0ActivityApp = lazyWithReload(() =>
   import('./Hi0ActivityApp').then((m) => ({ default: m.Hi0ActivityApp })),
@@ -79,87 +80,90 @@ export function NativeAppManager({
   return (
     <AnimatePresence>
       {isOpen ? (
-        <motion.div
-          key="hi0-activity-fullscreen"
-          className="hi0-act-fullscreen"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('apps.activity')}
-          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
-          animate={{ opacity: 1, scale: 1 }}
-          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
-          transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+        <Tabs.Root
+          value="activity"
+          onValueChange={(next) => {
+            if (next === 'outputs' && onOpenOutputs) {
+              onClose('activity');
+              onOpenOutputs();
+            }
+          }}
+          asChild
         >
-          <header className="hi0-act-fullscreen__header">
-            <div className="hi0-act-fullscreen__switcher" role="tablist" aria-label={t('apps.activity')}>
-              <span className="hi0-act-fullscreen__tab" data-active="true" role="tab" aria-selected="true">
-                <Activity size={13.5} strokeWidth={1.9} aria-hidden="true" />
-                <span>{t('apps.activity')}</span>
-              </span>
-              {onOpenOutputs ? (
+          <motion.div
+            key="hi0-activity-fullscreen"
+            className="hi0-act-fullscreen"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('apps.activity')}
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
+            transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <header className="hi0-act-fullscreen__header">
+              <Tabs.List className="hi0-act-fullscreen__switcher" aria-label={t('apps.activity')}>
+                <Tabs.Trigger value="activity" className="hi0-act-fullscreen__tab" data-active="true">
+                  <Activity size={13.5} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{t('apps.activity')}</span>
+                </Tabs.Trigger>
+                {onOpenOutputs ? (
+                  <Tabs.Trigger value="outputs" className="hi0-act-fullscreen__tab" data-active="false">
+                    <Layers size={13.5} strokeWidth={1.85} aria-hidden="true" />
+                    <span>{t('dock.outputs.title')}</span>
+                    {recentOutputs.length > 0 ? (
+                      <span className="hi0-act-fullscreen__badge">{recentOutputs.length}</span>
+                    ) : null}
+                  </Tabs.Trigger>
+                ) : null}
+              </Tabs.List>
+
+              <div className="hi0-act-fullscreen__actions">
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected="false"
-                  className="hi0-act-fullscreen__tab"
-                  data-active="false"
-                  onClick={() => {
-                    onClose('activity');
-                    onOpenOutputs();
-                  }}
+                  className="hi0-act-fullscreen__close"
+                  aria-label={t('activity.fullscreen.closeAria')}
+                  title={t('activity.fullscreen.closeAria')}
+                  onClick={() => onClose('activity')}
                 >
-                  <Layers size={13.5} strokeWidth={1.85} aria-hidden="true" />
-                  <span>{t('dock.outputs.title')}</span>
-                  {recentOutputs.length > 0 ? (
-                    <span className="hi0-act-fullscreen__badge">{recentOutputs.length}</span>
-                  ) : null}
+                  <X size={16} strokeWidth={1.9} aria-hidden="true" />
                 </button>
-              ) : null}
-            </div>
+              </div>
+            </header>
 
-            <div className="hi0-act-fullscreen__actions">
-              <button
-                type="button"
-                className="hi0-act-fullscreen__close"
-                aria-label={t('activity.fullscreen.closeAria')}
-                title={t('activity.fullscreen.closeAria')}
-                onClick={() => onClose('activity')}
-              >
-                <X size={16} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-            </div>
-          </header>
-
-          <div className="hi0-act-fullscreen__body">
-            <Suspense
-              fallback={
-                <div
-                  role="status"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    width: '100%',
-                    height: '100%',
-                    fontSize: 13,
-                    color: 'var(--hi0-ink-secondary)',
-                    background: 'var(--hi0-chrome)',
-                  }}
+            <Tabs.Content value="activity" asChild>
+              <div className="hi0-act-fullscreen__body">
+                <Suspense
+                  fallback={
+                    <div
+                      role="status"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: '100%',
+                        height: '100%',
+                        fontSize: 13,
+                        color: 'var(--hi0-ink-secondary)',
+                        background: 'var(--hi0-chrome)',
+                      }}
+                    >
+                      {t('quickLook.loading')}
+                    </div>
+                  }
                 >
-                  {t('quickLook.loading')}
-                </div>
-              }
-            >
-              <Hi0ActivityApp
-                entries={activityEntries}
-                liveHierarchies={liveHierarchies}
-                recentOutputs={recentOutputs}
-                onOpenOutput={(p) => onOpenQuickLook(p)}
-                onOpenMcpSettings={onOpenMcpSettings}
-              />
-            </Suspense>
-          </div>
-        </motion.div>
+                  <Hi0ActivityApp
+                    entries={activityEntries}
+                    liveHierarchies={liveHierarchies}
+                    recentOutputs={recentOutputs}
+                    onOpenOutput={(p) => onOpenQuickLook(p)}
+                    onOpenMcpSettings={onOpenMcpSettings}
+                  />
+                </Suspense>
+              </div>
+            </Tabs.Content>
+          </motion.div>
+        </Tabs.Root>
       ) : null}
     </AnimatePresence>
   );

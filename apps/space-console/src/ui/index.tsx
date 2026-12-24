@@ -21,6 +21,10 @@ import { Alert as BaseAlert } from "../vendor/arc/registry/components/alert/aler
 import "./arc.css";
 
 export { motionTokens } from "../components/arc/motion-tokens";
+export { Tabs } from "../components/arc/tabs/tabs";
+export { RadioGroup } from "../components/arc/radio-group/radio-group";
+export { Select } from "../components/arc/select/select";
+export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
 export type { ExpandingSearchItem, ExpandingSearchProps };
 
 export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {

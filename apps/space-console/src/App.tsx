@@ -20,6 +20,7 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  Tabs,
   Tooltip,
 } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
@@ -2914,7 +2915,12 @@ export function App() {
             }
           }}
         >
-          <div className="hi0-launcher__sheet">
+          <Tabs.Root
+            value={launcherCategory}
+            onValueChange={(next) => setLauncherCategory(next as 'all' | UnifiedAppCategory)}
+            asChild
+          >
+            <div className="hi0-launcher__sheet">
             <div className="hi0-launcher__header">
               <form
                 className="hi0-launcher__spotlight-row"
@@ -2950,18 +2956,15 @@ export function App() {
 
             {!searchQuery.trim() ? (
               <LayoutGroup id="hi0-launcher-cats">
-                <div className="hi0-launcher__cats" role="tablist" aria-label={t('desktop.launcher.categoriesAria')}>
+                <Tabs.List className="hi0-launcher__cats" aria-label={t('desktop.launcher.categoriesAria')}>
                   {launcherCategoryTabs.map((cat) => {
                     const isActive = launcherCategory === cat.id;
                     return (
-                      <button
+                      <Tabs.Trigger
                         key={cat.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
+                        value={cat.id}
                         className="hi0-launcher__cat-pill"
                         data-active={isActive}
-                        onClick={() => setLauncherCategory(cat.id)}
                       >
                         {isActive ? (
                           <motion.span
@@ -2972,25 +2975,27 @@ export function App() {
                           />
                         ) : null}
                         <span className="hi0-launcher__cat-label">{cat.label}</span>
-                      </button>
+                      </Tabs.Trigger>
                     );
                   })}
-                </div>
+                </Tabs.List>
               </LayoutGroup>
             ) : null}
 
             <MacScrollArea className="hi0-launcher__scroll">
-              {filteredLauncherApps.length === 0 && searchQuery.trim() ? (
-                <div className="hi0-launcher__empty">
-                  <EmptyState
-                    title={t('desktop.launcher.noMatchTitle')}
-                    icon={<Search size={20} />}
-                  />
-                </div>
-              ) : filteredLauncherApps.length === 0 ? (
-                <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
-              ) : (
-                <div className="hi0-launcher__grid-wrap">
+              {(() => {
+                const panelBody =
+                  filteredLauncherApps.length === 0 && searchQuery.trim() ? (
+                    <div className="hi0-launcher__empty">
+                      <EmptyState
+                        title={t('desktop.launcher.noMatchTitle')}
+                        icon={<Search size={20} />}
+                      />
+                    </div>
+                  ) : filteredLauncherApps.length === 0 ? (
+                    <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
+                  ) : (
+                    <div className="hi0-launcher__grid-wrap">
                   {(() => {
                     const renderTile = (item: GuestAppInfo) => {
                       const isBuiltinModal =
@@ -3068,9 +3073,18 @@ export function App() {
                     );
                   })()}
                 </div>
-              )}
+                  );
+                return !searchQuery.trim() ? (
+                  <Tabs.Content value={launcherCategory} className="hi0-launcher__tabpanel">
+                    {panelBody}
+                  </Tabs.Content>
+                ) : (
+                  panelBody
+                );
+              })()}
             </MacScrollArea>
-          </div>
+            </div>
+          </Tabs.Root>
         </div>
       ) : null}
 

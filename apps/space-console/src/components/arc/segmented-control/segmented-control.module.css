@@ -6,7 +6,7 @@
 .track[data-fade-end] { --fade-end: 20px; }
 .button { position: relative; flex: 0 0 auto; min-height: 26px; border: 0; border-radius: var(--radius-xs, 6px); padding: 0 11px; background: transparent; color: var(--hi0-ink-secondary, var(--text-secondary)); font: inherit; font-size: var(--text-control, 13px); font-weight: 500; white-space: nowrap; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: color var(--duration-fast) var(--ease-standard); }
 @media (hover: hover) and (pointer: fine) { .button:hover { color: var(--hi0-ink-strong, var(--foreground)); } }
-.button:active, .button[aria-pressed="true"] { color: var(--hi0-ink-strong, var(--foreground)); }
+.button:active, .button[aria-checked="true"] { color: var(--hi0-ink-strong, var(--foreground)); }
 .selection { position: absolute; z-index: -1; inset: 0; border: 1px solid var(--hi0-border, var(--border)); border-radius: inherit; background: var(--hi0-card, var(--surface)); box-shadow: var(--hi0-shadow-resting, var(--shadow-resting)); }
 .label { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 6px; }
 @media (max-width: 380px) { .button { padding: 0 9px; } }

@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Badge, Button } from '../ui';
+import { Badge, Button, RadioGroup } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { RollingNumber } from '../agent-island';
 import { hubFetch } from '../lib/hub-auth';
@@ -902,10 +902,12 @@ export function SettingsModal({
                         {t('settings.appearance.mode')}
                       </div>
                       <div className="hi0-macset__group">
-                        <div
+                        <RadioGroup.Root
                           className="hi0-macset__theme-grid"
-                          role="radiogroup"
                           aria-label={t('settings.appearance.mode')}
+                          value={effectiveThemePref}
+                          onValueChange={(next) => applyThemePref(next as ThemePreference)}
+                          orientation="horizontal"
                         >
                           {(
                             [
@@ -928,14 +930,11 @@ export function SettingsModal({
                           ).map((opt) => {
                             const selected = effectiveThemePref === opt.value;
                             return (
-                              <button
+                              <RadioGroup.Item
                                 key={opt.value}
-                                type="button"
-                                role="radio"
-                                aria-checked={selected}
+                                value={opt.value}
                                 className="hi0-macset__theme-card"
                                 data-selected={selected}
-                                onClick={() => applyThemePref(opt.value)}
                               >
                                 <span
                                   className={`hi0-macset__theme-preview hi0-macset__theme-preview--${opt.value}`}
@@ -973,10 +972,10 @@ export function SettingsModal({
                                     </span>
                                   ) : null}
                                 </span>
-                              </button>
+                              </RadioGroup.Item>
                             );
                           })}
-                        </div>
+                        </RadioGroup.Root>
                       </div>
                     </div>
 

@@ -548,6 +548,7 @@ export function ExpandingSearch({
           type="button"
           className={styles.trigger}
           aria-label={label}
+          aria-expanded={expanded}
           hidden={expanded}
           onClick={expand}
         />
@@ -584,9 +585,10 @@ export function ExpandingSearch({
             keyboard.current = false;
           }}
           onFocus={() => setFocused(true)}
-          onBlur={() => {
+          onBlur={(event) => {
             // Switching windows keeps the search as it was; the field refocuses on return.
             if (typeof document !== 'undefined' && !document.hasFocus()) return;
+            if (event.relatedTarget && shellRef.current?.contains(event.relatedTarget as Node)) return;
             setFocused(false);
             if (open.current && !inputRef.current?.value.trim()) collapse(false);
           }}
@@ -597,7 +599,6 @@ export function ExpandingSearch({
             <motion.button
               key="clear"
               type="button"
-              tabIndex={-1}
               className={styles.clear}
               aria-label={clearLabel}
               onMouseDown={(event) => event.preventDefault()}

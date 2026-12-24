@@ -16,6 +16,7 @@ import type {
 import { useI18n } from '../i18n';
 import { formatActivitySummary, formatMcpToolName } from '../lib/activity-summary';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
+import { Tabs } from '../ui';
 import { MorphingLabel, RollingNumber } from './MotionPrimitives';
 import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
 import './activity-hierarchy.css';
@@ -804,47 +805,103 @@ function FullActivityTimeline({
                     }
               }
             >
-              <div className="hi0-act-console">
-                <div className="hi0-act-console__bar">
-                  {hasOutput && hasScript ? (
-                    <LayoutGroup id={`console-tabs-${step.actionId}`}>
-                      <div className="hi0-act-console__tabs" role="tablist">
-                        {(['output', 'script'] as const).map((tab) => {
-                          const selected = activePane === tab;
-                          const tabLabel =
-                            tab === 'output'
-                              ? t('activity.console.output')
-                              : step.code
-                                ? (step.language ?? 'python').toLowerCase()
-                                : t('activity.console.params');
-                          return (
-                            <button
-                              key={tab}
-                              type="button"
-                              role="tab"
-                              aria-selected={selected}
-                              className="hi0-act-console__tab"
-                              data-active={selected}
-                              onClick={(ev) => {
-                                ev.stopPropagation();
-                                setStepConsoleTabs((prev) => ({ ...prev, [step.actionId]: tab }));
+              {hasOutput && hasScript ? (
+                <Tabs.Root
+                  value={activePane}
+                  onValueChange={(next) =>
+                    setStepConsoleTabs((prev) => ({
+                      ...prev,
+                      [step.actionId]: next as ConsolePaneTab,
+                    }))
+                  }
+                  asChild
+                >
+                  <div className="hi0-act-console">
+                    <div className="hi0-act-console__bar">
+                      <LayoutGroup id={`console-tabs-${step.actionId}`}>
+                        <Tabs.List
+                          className="hi0-act-console__tabs"
+                          aria-label={t('activity.console.output')}
+                        >
+                          {(['output', 'script'] as const).map((tab) => {
+                            const selected = activePane === tab;
+                            const tabLabel =
+                              tab === 'output'
+                                ? t('activity.console.output')
+                                : step.code
+                                  ? (step.language ?? 'python').toLowerCase()
+                                  : t('activity.console.params');
+                            return (
+                              <Tabs.Trigger
+                                key={tab}
+                                value={tab}
+                                className="hi0-act-console__tab"
+                                data-active={selected}
+                                onClick={(ev) => ev.stopPropagation()}
+                              >
+                                {selected ? (
+                                  <motion.span
+                                    layoutId={`console-pill-${step.actionId}`}
+                                    className="hi0-act-console__tab-pill"
+                                    transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
+                                    aria-hidden="true"
+                                  />
+                                ) : null}
+                                <span className="hi0-act-console__tab-label">{tabLabel}</span>
+                              </Tabs.Trigger>
+                            );
+                          })}
+                        </Tabs.List>
+                      </LayoutGroup>
+
+                      {copyContent ? (
+                        <SpamSafeCopyButton
+                          copied={Boolean(copiedKeys[`step:${step.actionId}:${activePane}`])}
+                          compact
+                          title={t('activity.console.copy')}
+                          reducedMotion={reducedMotion}
+                          onCopy={() => onCopy(`step:${step.actionId}:${activePane}`, copyContent)}
+                        />
+                      ) : null}
+                    </div>
+
+                    <Tabs.Content value="output" className="hi0-act-console__body">
+                      {step.command ? (
+                        <div className="hi0-act-console__cmd">$ {step.command}</div>
+                      ) : null}
+                      {outputSpans.length > 0 || step.status === 'running' ? (
+                        <StreamingConsolePre
+                          running={step.status === 'running'}
+                          tailLen={cleanedTail.length}
+                        >
+                          {outputSpans.map((span, idx) => (
+                            <span
+                              key={idx}
+                              style={{
+                                ...(span.color ? { color: span.color } : {}),
+                                ...(span.bold ? { fontWeight: 600 } : {}),
                               }}
                             >
-                              {selected ? (
-                                <motion.span
-                                  layoutId={`console-pill-${step.actionId}`}
-                                  className="hi0-act-console__tab-pill"
-                                  transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
-                                  aria-hidden="true"
-                                />
-                              ) : null}
-                              <span className="hi0-act-console__tab-label">{tabLabel}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </LayoutGroup>
-                  ) : (
+                              {span.text}
+                            </span>
+                          ))}
+                          {step.status === 'running' ? (
+                            <span className="hi0-act-cursor" aria-hidden="true" />
+                          ) : null}
+                        </StreamingConsolePre>
+                      ) : cleanedResult ? (
+                        <pre className="hi0-act-console__pre">{cleanedResult}</pre>
+                      ) : null}
+                    </Tabs.Content>
+
+                    <Tabs.Content value="script" className="hi0-act-console__body">
+                      <pre className="hi0-act-console__pre">{scriptText}</pre>
+                    </Tabs.Content>
+                  </div>
+                </Tabs.Root>
+              ) : (
+                <div className="hi0-act-console">
+                  <div className="hi0-act-console__bar">
                     <span className="hi0-act-console__caption">
                       {activePane === 'script'
                         ? step.language ?? 'python'
@@ -852,54 +909,51 @@ function FullActivityTimeline({
                           ? `$ ${step.command}`
                           : step.cwd || toolLabel}
                     </span>
+
+                    {copyContent ? (
+                      <SpamSafeCopyButton
+                        copied={Boolean(copiedKeys[`step:${step.actionId}:${activePane}`])}
+                        compact
+                        title={t('activity.console.copy')}
+                        reducedMotion={reducedMotion}
+                        onCopy={() => onCopy(`step:${step.actionId}:${activePane}`, copyContent)}
+                      />
+                    ) : null}
+                  </div>
+
+                  {activePane === 'output' ? (
+                    <div className="hi0-act-console__body">
+                      {outputSpans.length > 0 || step.status === 'running' ? (
+                        <StreamingConsolePre
+                          running={step.status === 'running'}
+                          tailLen={cleanedTail.length}
+                        >
+                          {outputSpans.map((span, idx) => (
+                            <span
+                              key={idx}
+                              style={{
+                                ...(span.color ? { color: span.color } : {}),
+                                ...(span.bold ? { fontWeight: 600 } : {}),
+                              }}
+                            >
+                              {span.text}
+                            </span>
+                          ))}
+                          {step.status === 'running' ? (
+                            <span className="hi0-act-cursor" aria-hidden="true" />
+                          ) : null}
+                        </StreamingConsolePre>
+                      ) : cleanedResult ? (
+                        <pre className="hi0-act-console__pre">{cleanedResult}</pre>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="hi0-act-console__body">
+                      <pre className="hi0-act-console__pre">{scriptText}</pre>
+                    </div>
                   )}
-
-                  {copyContent ? (
-                    <SpamSafeCopyButton
-                      copied={Boolean(copiedKeys[`step:${step.actionId}:${activePane}`])}
-                      compact
-                      title={t('activity.console.copy')}
-                      reducedMotion={reducedMotion}
-                      onCopy={() => onCopy(`step:${step.actionId}:${activePane}`, copyContent)}
-                    />
-                  ) : null}
                 </div>
-
-                {activePane === 'output' ? (
-                  <div className="hi0-act-console__body">
-                    {hasOutput && hasScript && step.command ? (
-                      <div className="hi0-act-console__cmd">$ {step.command}</div>
-                    ) : null}
-                    {outputSpans.length > 0 || step.status === 'running' ? (
-                      <StreamingConsolePre
-                        running={step.status === 'running'}
-                        tailLen={cleanedTail.length}
-                      >
-                        {outputSpans.map((span, idx) => (
-                          <span
-                            key={idx}
-                            style={{
-                              ...(span.color ? { color: span.color } : {}),
-                              ...(span.bold ? { fontWeight: 600 } : {}),
-                            }}
-                          >
-                            {span.text}
-                          </span>
-                        ))}
-                        {step.status === 'running' ? (
-                          <span className="hi0-act-cursor" aria-hidden="true" />
-                        ) : null}
-                      </StreamingConsolePre>
-                    ) : cleanedResult ? (
-                      <pre className="hi0-act-console__pre">{cleanedResult}</pre>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="hi0-act-console__body">
-                    <pre className="hi0-act-console__pre">{scriptText}</pre>
-                  </div>
-                )}
-              </div>
+              )}
             </motion.div>
           ) : null}
         </AnimatePresence>

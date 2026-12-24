@@ -146,8 +146,17 @@
   padding: 0 4px;
 }
 
-.hi0-browser-tabstrip {
+.hi0-browser-tabstrip-wrap {
   flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.hi0-browser-tabstrip {
+  flex: 0 1 auto;
   min-width: 0;
   height: 100%;
   display: flex;
@@ -235,14 +244,11 @@
 }
 
 .hi0-browser-tab-trigger {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  padding: 0 26px 0 10px;
+  flex: 0 1 206px;
+  min-width: 92px;
+  max-width: 224px;
+  padding: 0 10px;
   border: 0;
-  border-radius: inherit;
-  background: transparent;
-  color: inherit;
   font: inherit;
   display: flex;
   align-items: center;
@@ -306,36 +312,29 @@
 }
 
 .hi0-browser-tab-close {
-  position: absolute;
-  right: 6px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 18px;
-  height: 18px;
+  align-self: center;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: var(--hi0-ink-tertiary);
-  opacity: 0;
+  color: var(--hi0-ink-secondary);
+  opacity: 0.72;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  flex-shrink: 0;
   transition: opacity 110ms ease, background 110ms ease, color 110ms ease;
 }
 
-.hi0-browser-tab[data-active='true'] .hi0-browser-tab-close {
-  opacity: 0.62;
-}
-
-.hi0-browser-tab:hover .hi0-browser-tab-close,
 .hi0-browser-tab-close:focus-visible {
-  opacity: 0.85;
+  opacity: 0.95;
 }
 
 .hi0-browser-tab-close:hover {
-  opacity: 1 !important;
+  opacity: 1;
   background: var(--hi0-control-active);
   color: var(--hi0-ink-strong);
 }

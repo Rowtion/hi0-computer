@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { useI18n } from './i18n';
+import { DropdownMenu } from './ui';
 
 export type ContextMenuEntry =
   | {
@@ -19,6 +21,7 @@ export interface ContextMenuState {
   x: number;
   y: number;
   items: ContextMenuEntry[];
+  ariaLabel?: string;
 }
 
 export interface SystemContextMenuProps {
@@ -27,46 +30,29 @@ export interface SystemContextMenuProps {
 }
 
 export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-
-  useLayoutEffect(() => {
-    if (!menu) {
-      setPos(null);
-      return;
-    }
-    const el = menuRef.current;
-    const width = el?.offsetWidth ?? 196;
-    const height = el?.offsetHeight ?? 180;
-    const pad = 10;
-    const left = Math.max(pad, Math.min(menu.x, window.innerWidth - width - pad));
-    const top = Math.max(pad, Math.min(menu.y, window.innerHeight - height - pad));
-    setPos({ left, top });
-  }, [menu]);
+  const { t } = useI18n();
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const selectedRef = useRef(false);
 
   useEffect(() => {
     if (!menu) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      if (menuRef.current && ev.target instanceof Node && menuRef.current.contains(ev.target)) {
-        return;
-      }
-      onClose();
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        onClose();
-      }
-    };
-    const onScrollOrResize = () => onClose();
+    selectedRef.current = false;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
+    const raf = requestAnimationFrame(() => {
+      const firstEnabled = contentRef.current?.querySelector<HTMLElement>(
+        '[role="menuitem"]:not([data-disabled])',
+      );
+      (firstEnabled ?? contentRef.current)?.focus({ preventScroll: true });
+    });
+
+    const onScrollOrResize = () => onClose();
     window.addEventListener('resize', onScrollOrResize);
     window.addEventListener('blur', onScrollOrResize);
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
+      cancelAnimationFrame(raf);
       window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('blur', onScrollOrResize);
     };
@@ -74,40 +60,69 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
 
   if (!menu) return null;
 
+  const menuLabel = menu.ariaLabel ?? t('menu.context.aria');
+
   return (
-    <div
-      ref={menuRef}
-      role="menu"
-      className="hi0-ctx-menu arc-ui"
-      style={{
-        left: `${pos?.left ?? menu.x}px`,
-        top: `${pos?.top ?? menu.y}px`,
-        visibility: pos ? 'visible' : 'hidden',
+    <DropdownMenu.Root
+      open
+      modal={false}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
       }}
-      onContextMenu={(ev) => ev.preventDefault()}
     >
-      {menu.items.map((entry) => {
-        if (entry.type === 'separator') {
-          return <div key={entry.id} role="separator" className="hi0-ctx-menu__sep" />;
-        }
-        return (
-          <button
-            key={entry.id}
-            type="button"
-            role="menuitem"
-            className="hi0-ctx-menu__item"
-            data-tone={entry.tone ?? 'default'}
-            disabled={entry.disabled}
-            onClick={() => {
-              onClose();
-              entry.onSelect();
-            }}
-          >
-            {entry.icon ? <span className="hi0-ctx-menu__icon">{entry.icon}</span> : null}
-            <span className="hi0-ctx-menu__label">{entry.label}</span>
-          </button>
-        );
-      })}
-    </div>
+      <DropdownMenu.Trigger asChild>
+        <span
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: `${menu.x}px`,
+            top: `${menu.y}px`,
+            width: 0,
+            height: 0,
+            pointerEvents: 'none',
+          }}
+        />
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          ref={contentRef}
+          className="hi0-ctx-menu arc-ui"
+          aria-label={menuLabel}
+          side="bottom"
+          align="start"
+          collisionPadding={10}
+          style={{ zIndex: 5400 }}
+          onContextMenu={(ev) => ev.preventDefault()}
+          onCloseAutoFocus={(ev) => {
+            ev.preventDefault();
+            if (!selectedRef.current && previousFocusRef.current?.isConnected) {
+              previousFocusRef.current.focus({ preventScroll: true });
+            }
+          }}
+        >
+          {menu.items.map((entry) => {
+            if (entry.type === 'separator') {
+              return <DropdownMenu.Separator key={entry.id} className="hi0-ctx-menu__sep" />;
+            }
+            return (
+              <DropdownMenu.Item
+                key={entry.id}
+                className="hi0-ctx-menu__item"
+                data-tone={entry.tone ?? 'default'}
+                disabled={entry.disabled}
+                onSelect={() => {
+                  selectedRef.current = true;
+                  onClose();
+                  entry.onSelect();
+                }}
+              >
+                {entry.icon ? <span className="hi0-ctx-menu__icon">{entry.icon}</span> : null}
+                <span className="hi0-ctx-menu__label">{entry.label}</span>
+              </DropdownMenu.Item>
+            );
+          })}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
   );
 }

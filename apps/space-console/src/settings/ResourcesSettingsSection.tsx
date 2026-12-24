@@ -325,6 +325,7 @@ export function ResourcesSettingsSection({
                 step={1}
                 disabled={savingPrefs || cpuOptions.length <= 1}
                 value={cpuIdx}
+                aria-valuetext={t('settings.resources.coresValue', { count: quotaCpu })}
                 style={{ '--hi0-range-pct': `${cpuPct}%` } as CSSProperties}
                 onChange={(ev) => {
                   const nextVal = cpuOptions[Number(ev.currentTarget.value)];
@@ -371,6 +372,7 @@ export function ResourcesSettingsSection({
                 step={1}
                 disabled={savingPrefs || memOptions.length <= 1}
                 value={memIdx}
+                aria-valuetext={`${quotaMemGb} GB`}
                 style={{ '--hi0-range-pct': `${memPct}%` } as CSSProperties}
                 onChange={(ev) => {
                   const nextVal = memOptions[Number(ev.currentTarget.value)];

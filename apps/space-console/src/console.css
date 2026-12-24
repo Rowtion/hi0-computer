@@ -1303,7 +1303,7 @@
 
 /* System OS Right-Click Context Menu (Solid Abyss / Cloud) */
 .hi0-ctx-menu {
-  position: fixed;
+  position: relative;
   z-index: 5400;
   min-width: 192px;
   padding: 5px;
@@ -1359,14 +1359,17 @@
   font-weight: 450;
   text-align: left;
   cursor: pointer;
+  outline: none;
   transition: background-color 100ms ease, color 100ms ease;
 }
 
-.hi0-ctx-menu__item:hover:not(:disabled) {
+.hi0-ctx-menu__item:hover:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-highlighted]:not([data-disabled]) {
   background: rgb(255 255 255 / 0.11);
 }
 
-:root[data-theme='light'] .hi0-ctx-menu__item:hover:not(:disabled) {
+:root[data-theme='light'] .hi0-ctx-menu__item:hover:not(:disabled):not([data-disabled]),
+:root[data-theme='light'] .hi0-ctx-menu__item[data-highlighted]:not([data-disabled]) {
   background: rgb(0 0 0 / 0.07);
 }
 
@@ -1378,17 +1381,20 @@
   color: #dc2626;
 }
 
-.hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled) {
+.hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-tone='danger'][data-highlighted]:not([data-disabled]) {
   background: rgb(239 68 68 / 0.18);
   color: #fca5a5;
 }
 
-:root[data-theme='light'] .hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled) {
+:root[data-theme='light'] .hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled):not([data-disabled]),
+:root[data-theme='light'] .hi0-ctx-menu__item[data-tone='danger'][data-highlighted]:not([data-disabled]) {
   background: rgb(220 38 38 / 0.12);
   color: #b91c1c;
 }
 
-.hi0-ctx-menu__item:disabled {
+.hi0-ctx-menu__item:disabled,
+.hi0-ctx-menu__item[data-disabled] {
   opacity: 0.45;
   cursor: default;
 }

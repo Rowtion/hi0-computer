@@ -39,7 +39,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Tooltip } from '../ui';
+import { Tabs, Tooltip } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import {
   DynamicIslandConnectView,
@@ -856,80 +856,79 @@ export function AgentActivityDrawer({
                   />
                 </motion.div>
               ) : (
-                <motion.div
-                  key="mode-expanded"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-expanded"
-                  style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
-                  initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
-                  animate={{
-                    opacity: 1,
-                    scale: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
-                  }}
-                  exit={{
-                    opacity: 0,
-                    scale: reducedMotion ? 1 : 0.97,
-                    transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
-                  }}
+                <Tabs.Root
+                  value={activeTab}
+                  onValueChange={(next) => startTransition(() => setActiveTab(next as 'stream' | 'outputs'))}
+                  asChild
                 >
-                  <div className="hi0-di-expanded__bar">
-                    <LayoutGroup id="hi0-di-tabs">
-                      <div className="hi0-di-tabs" role="tablist" aria-label={t('drawer.viewSwitchAria')}>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeTab === 'stream'}
-                          className="hi0-di-tab"
-                          data-active={activeTab === 'stream'}
-                          onClick={() => startTransition(() => setActiveTab('stream'))}
-                        >
-                          {activeTab === 'stream' ? (
-                            <motion.span
-                              layoutId="hi0-di-tab-thumb"
-                              className="hi0-di-tab__thumb"
-                              transition={
-                                reducedMotion
-                                  ? { duration: 0 }
-                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
-                              }
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                          <span className="hi0-di-tab__label">
-                            {visibleEntries.length > 0
-                              ? t('drawer.tab.streamCount', { count: visibleEntries.length })
-                              : t('drawer.tab.stream')}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeTab === 'outputs'}
-                          className="hi0-di-tab"
-                          data-active={activeTab === 'outputs'}
-                          onClick={() => startTransition(() => setActiveTab('outputs'))}
-                        >
-                          {activeTab === 'outputs' ? (
-                            <motion.span
-                              layoutId="hi0-di-tab-thumb"
-                              className="hi0-di-tab__thumb"
-                              transition={
-                                reducedMotion
-                                  ? { duration: 0 }
-                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
-                              }
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                          <span className="hi0-di-tab__label">
-                            {unseenOutputsCount > 0
-                              ? t('drawer.tab.outputsCount', { count: unseenOutputsCount })
-                              : t('drawer.tab.outputs')}
-                          </span>
-                        </button>
-                      </div>
-                    </LayoutGroup>
+                  <motion.div
+                    key="mode-expanded"
+                    layout={reducedMotion ? false : 'position'}
+                    className="hi0-di-expanded"
+                    style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
+                    initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
+                    animate={{
+                      opacity: 1,
+                      scale: 1,
+                      transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
+                    }}
+                    exit={{
+                      opacity: 0,
+                      scale: reducedMotion ? 1 : 0.97,
+                      transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
+                    }}
+                  >
+                    <div className="hi0-di-expanded__bar">
+                      <LayoutGroup id="hi0-di-tabs">
+                        <Tabs.List className="hi0-di-tabs" aria-label={t('drawer.viewSwitchAria')}>
+                          <Tabs.Trigger
+                            value="stream"
+                            className="hi0-di-tab"
+                            data-active={activeTab === 'stream'}
+                          >
+                            {activeTab === 'stream' ? (
+                              <motion.span
+                                layoutId="hi0-di-tab-thumb"
+                                className="hi0-di-tab__thumb"
+                                transition={
+                                  reducedMotion
+                                    ? { duration: 0 }
+                                    : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                                }
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <span className="hi0-di-tab__label">
+                              {visibleEntries.length > 0
+                                ? t('drawer.tab.streamCount', { count: visibleEntries.length })
+                                : t('drawer.tab.stream')}
+                            </span>
+                          </Tabs.Trigger>
+                          <Tabs.Trigger
+                            value="outputs"
+                            className="hi0-di-tab"
+                            data-active={activeTab === 'outputs'}
+                          >
+                            {activeTab === 'outputs' ? (
+                              <motion.span
+                                layoutId="hi0-di-tab-thumb"
+                                className="hi0-di-tab__thumb"
+                                transition={
+                                  reducedMotion
+                                    ? { duration: 0 }
+                                    : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                                }
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <span className="hi0-di-tab__label">
+                              {unseenOutputsCount > 0
+                                ? t('drawer.tab.outputsCount', { count: unseenOutputsCount })
+                                : t('drawer.tab.outputs')}
+                            </span>
+                          </Tabs.Trigger>
+                        </Tabs.List>
+                      </LayoutGroup>
 
                     <div className="hi0-di-expanded__tools">
                       {isPaused && onResumeAgent ? (
@@ -1087,7 +1086,12 @@ export function AgentActivityDrawer({
                     </div>
                   ) : null}
 
-                  <div className="hi0-island__stream-only" hidden={activeTab !== 'stream'}>
+                  <Tabs.Content
+                    value="stream"
+                    forceMount
+                    className="hi0-island__stream-only"
+                    hidden={activeTab !== 'stream'}
+                  >
                     {filteredHierarchies.length > 0 ? (
                       <MacScrollArea
                         className="hi0-island__timeline-scroll"
@@ -1110,11 +1114,17 @@ export function AgentActivityDrawer({
                     ) : (
                       <div className="hi0-island__empty">{t('drawer.emptyStream')}</div>
                     )}
-                  </div>
+                  </Tabs.Content>
 
-                  {outputsMounted ? (
-                    <div className="hi0-island__outputs-wrap" hidden={activeTab !== 'outputs'}>
-                      {visibleEntries.length > 0 ? (
+                  <Tabs.Content
+                    value="outputs"
+                    forceMount
+                    className="hi0-island__outputs-wrap"
+                    hidden={activeTab !== 'outputs'}
+                  >
+                    {outputsMounted ? (
+                      <>
+                        {visibleEntries.length > 0 ? (
                         <div className="hi0-runcard__bar">
                           <div className="hi0-runcard__stats">
                             <span>{tp('drawer.meta.steps', visibleEntries.length)}</span>
@@ -1210,8 +1220,9 @@ export function AgentActivityDrawer({
                       ) : (
                         <div className="hi0-island__empty">{t('drawer.emptyOutputs')}</div>
                       )}
-                    </div>
-                  ) : null}
+                      </>
+                    ) : null}
+                  </Tabs.Content>
 
                   {isUnconnectedSystem && hasHistoryOrOutputs ? (
                     <div className="hi0-di-history-connect-banner" role="status">
@@ -1225,7 +1236,8 @@ export function AgentActivityDrawer({
                       </button>
                     </div>
                   ) : null}
-                </motion.div>
+                  </motion.div>
+                </Tabs.Root>
               )}
             </AnimatePresence>
           </motion.div>

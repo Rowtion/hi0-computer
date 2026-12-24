@@ -123,6 +123,7 @@
   "desktop.uninstall.title": "Uninstall “{{name}}”",
   "desktop.uninstall.description": "This removes the shortcut from Launchpad and the Dock.",
   "desktop.uninstall.confirm": "Uninstall",
+  "menu.context.aria": "Context menu",
   "menu.app.switchToWindow": "Switch to Window",
   "menu.app.unpinDock": "Remove from Dock",
   "menu.app.pinDock": "Keep in Dock",
