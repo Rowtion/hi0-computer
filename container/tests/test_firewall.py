@@ -48,128 +48,152 @@ def _write_fake_iptables_bin(
     include_restore: bool = True,
     include_ip6tables: bool = True,
     restore_fail: bool = False,
+    iptables_fail: bool = False,
+    ip6tables_fail: bool = False,
+    delay_sec: float = 0.0,
     reject_cgroup_match: bool = False,
     reject_conntrack: bool = False,
     log_path: str,
     state_path: str,
 ) -> None:
     fake_ipt = f"""#!/usr/bin/env python3
-import json, os, sys
+import fcntl, json, os, sys, time
 
 TOOL = os.path.basename(sys.argv[0])
 LOG_PATH = {log_path!r}
 STATE_PATH = {state_path!r}
+LOCK_PATH = STATE_PATH + ".lock"
 REJECT_CGROUP = {reject_cgroup_match!r}
 REJECT_CONNTRACK = {reject_conntrack!r}
+FAIL_V4 = {iptables_fail!r}
+FAIL_V6 = {ip6tables_fail!r}
+DELAY_SEC = {delay_sec!r}
 args = sys.argv[1:]
 if len(args) >= 2 and args[0] == "-w":
     args = args[2:]
 
-with open(LOG_PATH, "a", encoding="utf-8") as f:
-    f.write(json.dumps({{"tool": TOOL, "args": args}}) + "\\n")
+if DELAY_SEC > 0:
+    time.sleep(DELAY_SEC)
 
-if REJECT_CGROUP and "cgroup" in args:
-    sys.stderr.write("iptables: No chain/target/match by that name (cgroup)\\n")
-    sys.exit(1)
-if REJECT_CONNTRACK and ("conntrack" in args or "state" in args):
-    sys.stderr.write("iptables: No conntrack/state match\\n")
-    sys.exit(1)
+with open(LOCK_PATH, "a", encoding="utf-8") as _lf:
+    fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"tool": TOOL, "args": args}}) + "\\n")
 
-state = {{"chains": {{}}, "hooks": {{}}}}
-if os.path.isfile(STATE_PATH):
-    with open(STATE_PATH, "r", encoding="utf-8") as f:
-        state = json.load(f)
-
-chains = state.setdefault("chains", {{}}).setdefault(TOOL, {{}})
-hooks = state.setdefault("hooks", {{}}).setdefault(TOOL, [])
-
-def save():
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f)
-
-if not args:
-    sys.exit(0)
-op = args[0]
-if op == "-N" and len(args) >= 2:
-    if args[1] in chains:
-        sys.stderr.write("Chain already exists\\n")
+    if (TOOL == "iptables" and FAIL_V4) or (TOOL == "ip6tables" and FAIL_V6):
+        sys.stderr.write(f"{{TOOL}} simulated failure\\n")
+        sys.exit(2)
+    if REJECT_CGROUP and "cgroup" in args:
+        sys.stderr.write("iptables: No chain/target/match by that name (cgroup)\\n")
         sys.exit(1)
-    chains[args[1]] = []
-    save()
-    sys.exit(0)
-if op == "-F" and len(args) >= 2:
-    if args[1] not in chains:
-        sys.stderr.write("No chain/target/match by that name\\n")
+    if REJECT_CONNTRACK and ("conntrack" in args or "state" in args):
+        sys.stderr.write("iptables: No conntrack/state match\\n")
         sys.exit(1)
-    chains[args[1]] = []
-    save()
-    sys.exit(0)
-if op == "-X" and len(args) >= 2:
-    chains.pop(args[1], None)
-    save()
-    sys.exit(0)
-if op == "-A" and len(args) >= 2:
-    chains.setdefault(args[1], []).append(" ".join(args[2:]))
-    save()
-    sys.exit(0)
-if op == "-C":
-    spec = " ".join(args[1:])
-    sys.exit(0 if spec in hooks else 1)
-if op == "-I" and len(args) >= 3:
-    spec = " ".join([args[1], *args[3:]])
-    hooks.insert(0, spec)
-    save()
-    sys.exit(0)
-if op == "-D":
-    spec = " ".join(args[1:])
-    if spec in hooks:
-        hooks.remove(spec)
+
+    state = {{"chains": {{}}, "hooks": {{}}}}
+    if os.path.isfile(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            state = json.load(f)
+
+    chains = state.setdefault("chains", {{}}).setdefault(TOOL, {{}})
+    hooks = state.setdefault("hooks", {{}}).setdefault(TOOL, [])
+
+    def save():
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    if not args:
+        sys.exit(0)
+    op = args[0]
+    if op == "-N" and len(args) >= 2:
+        if args[1] in chains:
+            sys.stderr.write("Chain already exists\\n")
+            sys.exit(1)
+        chains[args[1]] = []
         save()
         sys.exit(0)
-    sys.exit(1)
-if op == "-L" and len(args) >= 2:
-    sys.exit(0 if args[1] in ("OUTPUT", "FORWARD", "DOCKER-USER") else 1)
-sys.exit(0)
+    if op == "-F" and len(args) >= 2:
+        if args[1] not in chains:
+            sys.stderr.write("No chain/target/match by that name\\n")
+            sys.exit(1)
+        chains[args[1]] = []
+        save()
+        sys.exit(0)
+    if op == "-X" and len(args) >= 2:
+        chains.pop(args[1], None)
+        save()
+        sys.exit(0)
+    if op == "-A" and len(args) >= 2:
+        chains.setdefault(args[1], []).append(" ".join(args[2:]))
+        save()
+        sys.exit(0)
+    if op == "-C":
+        spec = " ".join(args[1:])
+        sys.exit(0 if spec in hooks else 1)
+    if op == "-I" and len(args) >= 3:
+        spec = " ".join([args[1], *args[3:]])
+        hooks.insert(0, spec)
+        save()
+        sys.exit(0)
+    if op == "-D":
+        spec = " ".join(args[1:])
+        if spec in hooks:
+            hooks.remove(spec)
+            save()
+            sys.exit(0)
+        sys.exit(1)
+    if op == "-L" and len(args) >= 2:
+        sys.exit(0 if args[1] in ("OUTPUT", "FORWARD", "DOCKER-USER") else 1)
+    sys.exit(0)
 """
 
     fake_restore = f"""#!/usr/bin/env python3
-import json, os, sys
+import fcntl, json, os, sys, time
 
 TOOL = os.path.basename(sys.argv[0])
 BASE = TOOL.replace("-restore", "")
 LOG_PATH = {log_path!r}
 STATE_PATH = {state_path!r}
+LOCK_PATH = STATE_PATH + ".lock"
 FAIL = {restore_fail!r}
+FAIL_V4 = {iptables_fail!r}
+FAIL_V6 = {ip6tables_fail!r}
+DELAY_SEC = {delay_sec!r}
 stdin_text = sys.stdin.read()
 
-with open(LOG_PATH, "a", encoding="utf-8") as f:
-    f.write(json.dumps({{"tool": TOOL, "args": sys.argv[1:], "stdin": stdin_text}}) + "\\n")
+if DELAY_SEC > 0:
+    time.sleep(DELAY_SEC)
 
-if FAIL:
-    sys.stderr.write("restore simulated failure\\n")
-    sys.exit(2)
+with open(LOCK_PATH, "a", encoding="utf-8") as _lf:
+    fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"tool": TOOL, "args": sys.argv[1:], "stdin": stdin_text}}) + "\\n")
 
-state = {{"chains": {{}}, "hooks": {{}}}}
-if os.path.isfile(STATE_PATH):
-    with open(STATE_PATH, "r", encoding="utf-8") as f:
-        state = json.load(f)
+    if FAIL or (BASE == "iptables" and FAIL_V4) or (BASE == "ip6tables" and FAIL_V6):
+        sys.stderr.write("restore simulated failure\\n")
+        sys.exit(2)
 
-chains = state.setdefault("chains", {{}}).setdefault(BASE, {{}})
-for line in stdin_text.splitlines():
-    line = line.strip()
-    if line.startswith(":") and " " in line:
-        cname = line[1:].split()[0]
-        chains.setdefault(cname, [])
-    elif line.startswith("-F "):
-        cname = line.split()[1]
-        chains[cname] = []
-    elif line.startswith("-A "):
-        parts = line.split(None, 2)
-        chains.setdefault(parts[1], []).append(parts[2] if len(parts) > 2 else "")
+    state = {{"chains": {{}}, "hooks": {{}}}}
+    if os.path.isfile(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            state = json.load(f)
 
-with open(STATE_PATH, "w", encoding="utf-8") as f:
-    json.dump(state, f)
-sys.exit(0)
+    chains = state.setdefault("chains", {{}}).setdefault(BASE, {{}})
+    for line in stdin_text.splitlines():
+        line = line.strip()
+        if line.startswith(":") and " " in line:
+            cname = line[1:].split()[0]
+            chains.setdefault(cname, [])
+        elif line.startswith("-F "):
+            cname = line.split()[1]
+            chains[cname] = []
+        elif line.startswith("-A "):
+            parts = line.split(None, 2)
+            chains.setdefault(parts[1], []).append(parts[2] if len(parts) > 2 else "")
+
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    sys.exit(0)
 """
 
     names = ["iptables"] + (["ip6tables"] if include_ip6tables else [])
@@ -199,7 +223,6 @@ class TestFirewallHardening(unittest.TestCase):
         with open(FIREWALL_SH, "r", encoding="utf-8") as f:
             src = f.read()
         self.assertNotIn("getaddrinfo", src)
-        self.assertNotIn("ThreadPoolExecutor", src)
         self.assertNotIn("HI0_EGRESS_CACHE_FILE", src)
 
     def test_is_allowed_global_ip_rejects_private_fakeip_and_special_ranges(
@@ -768,6 +791,266 @@ class TestFirewallHardening(unittest.TestCase):
             with open(status_file, "r", encoding="utf-8") as f:
                 st = json.load(f)
             self.assertEqual(st["mode"], "none")
+
+    def test_refresh_if_changed_skips_proxy_rewrites_and_reapplies_on_mismatch(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "ipt.state"),
+            )
+            status_file = os.path.join(tmp, "fw.json")
+            run_policy = os.path.join(tmp, "run-policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env_file = os.path.join(tmp, "hi0-proxy.env")
+            etc_env_file = os.path.join(tmp, "environment")
+            apt_proxy_file = os.path.join(tmp, "99hi0-proxy")
+            with open(etc_env_file, "w", encoding="utf-8") as f:
+                f.write("PATH=/usr/local/bin:/usr/bin\n")
+            _write_fake_iptables_bin(bin_dir, log_path=log_path, state_path=state_path)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env_file,
+                "HI0_ETC_ENVIRONMENT_FILE": etc_env_file,
+                "HI0_APT_PROXY_CONF_FILE": apt_proxy_file,
+                "HI0_WSL_MODE": "0",
+            }
+            req = {
+                "mode": "all",
+                "allowedDomains": [],
+                "egressProxyHost": "192.168.64.1",
+                "egressProxyPort": 48085,
+            }
+
+            p1 = subprocess.run(
+                [FIREWALL_SH, json.dumps(req)],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(p1.stdout.strip().splitlines()[-1])
+            self.assertEqual(st1["applyMethod"], "restore")
+            self.assertFalse(st1["unchanged"])
+
+            before_stats = {
+                p: (os.stat(p).st_ino, os.stat(p).st_mtime_ns)
+                for p in (proxy_env_file, etc_env_file, apt_proxy_file)
+            }
+            with open(log_path, "r", encoding="utf-8") as f:
+                before_log_len = len(f.read().splitlines())
+
+            # 1. Matching hash, hooks, and proxy files -> unchanged fast path without rewriting proxy files
+            p2 = subprocess.run(
+                [FIREWALL_SH, json.dumps({**req, "refreshIfChanged": True})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(p2.stdout.strip().splitlines()[-1])
+            self.assertEqual(st2["applyMethod"], "unchanged")
+            self.assertTrue(st2["unchanged"])
+            after_stats = {
+                p: (os.stat(p).st_ino, os.stat(p).st_mtime_ns)
+                for p in (proxy_env_file, etc_env_file, apt_proxy_file)
+            }
+            self.assertEqual(after_stats, before_stats)
+            with open(log_path, "r", encoding="utf-8") as f:
+                added = [
+                    json.loads(ln) for ln in f.read().splitlines()[before_log_len:]
+                ]
+            self.assertFalse(any(e["tool"].endswith("-restore") for e in added))
+
+            # 2. Stale proxy file -> falls through and rewrites proxy files
+            with open(apt_proxy_file, "w", encoding="utf-8") as f:
+                f.write('Acquire::http::Proxy "http://192.168.64.1:9999";\n')
+            p3 = subprocess.run(
+                [FIREWALL_SH, json.dumps({**req, "refreshIfChanged": True})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            st3 = json.loads(p3.stdout.strip().splitlines()[-1])
+            self.assertEqual(st3["applyMethod"], "restore")
+            self.assertFalse(st3["unchanged"])
+            with open(apt_proxy_file, "r", encoding="utf-8") as f:
+                self.assertIn("192.168.64.1:48085", f.read())
+
+            # 3. Policy mode mismatch -> falls through to full reapply
+            p4 = subprocess.run(
+                [
+                    FIREWALL_SH,
+                    json.dumps({**req, "mode": "none", "refreshIfChanged": True}),
+                ],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p4.returncode, 0, p4.stderr)
+            st4 = json.loads(p4.stdout.strip().splitlines()[-1])
+            self.assertEqual(st4["mode"], "none")
+            self.assertEqual(st4["applyMethod"], "restore")
+            self.assertFalse(st4["unchanged"])
+
+            # 4. Corrupt status file -> falls through to full reapply
+            with open(status_file, "w", encoding="utf-8") as f:
+                f.write("{corrupt-json")
+            p5 = subprocess.run(
+                [
+                    FIREWALL_SH,
+                    json.dumps({**req, "mode": "none", "refreshIfChanged": True}),
+                ],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p5.returncode, 0, p5.stderr)
+            st5 = json.loads(p5.stdout.strip().splitlines()[-1])
+            self.assertTrue(st5["ok"])
+            self.assertTrue(st5["firewallActive"])
+            self.assertFalse(st5["unchanged"])
+
+    def test_parallel_ipv4_and_ipv6_apply_and_failure_semantics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "ipt.state"),
+            )
+            status_file = os.path.join(tmp, "fw.json")
+            run_policy = os.path.join(tmp, "run-policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env_file = os.path.join(tmp, "hi0-proxy.env")
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env_file,
+                "HI0_WSL_MODE": "0",
+            }
+
+            # 1. Parallel IPv4 + IPv6 restore path succeeds for both families
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_restore=True,
+                include_ip6tables=True,
+                delay_sec=0.05,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            p1 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(p1.stdout.strip().splitlines()[-1])
+            self.assertTrue(st1["ok"])
+            self.assertTrue(st1["firewallActive"])
+            self.assertTrue(st1["ipv6Active"])
+            self.assertEqual(st1["applyMethod"], "restore")
+            with open(state_path, "r", encoding="utf-8") as f:
+                ipt_state = json.load(f)
+            self.assertIn("HI0_EGRESS", ipt_state["chains"]["iptables"])
+            self.assertIn("HI0_EGRESS", ipt_state["chains"]["ip6tables"])
+
+            # 2. Parallel staging fallback when restore is unavailable succeeds for both families
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_restore=True,
+                include_ip6tables=True,
+                restore_fail=True,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            p2 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "all"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(p2.stdout.strip().splitlines()[-1])
+            self.assertTrue(st2["ok"])
+            self.assertTrue(st2["firewallActive"])
+            self.assertTrue(st2["ipv6Active"])
+            self.assertEqual(st2["applyMethod"], "staging")
+
+            # 3. IPv6 failure is non-fatal (reported via ipv6Error) while IPv4 stays active
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_restore=True,
+                include_ip6tables=True,
+                ip6tables_fail=True,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            p3 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            st3 = json.loads(p3.stdout.strip().splitlines()[-1])
+            self.assertTrue(st3["ok"])
+            self.assertTrue(st3["firewallActive"])
+            self.assertFalse(st3["ipv6Active"])
+            self.assertIn("ipv6Error", st3)
+
+            # 4. IPv4 failure fails closed (ok=False, firewallActive=False)
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_restore=True,
+                include_ip6tables=True,
+                iptables_fail=True,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            p4 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p4.returncode, 0, p4.stderr)
+            st4 = json.loads(p4.stdout.strip().splitlines()[-1])
+            self.assertFalse(st4["ok"])
+            self.assertFalse(st4["firewallActive"])
+            self.assertFalse(st4["ipv6Active"])
+            self.assertEqual(st4["blockedCidrs"], [])
+            self.assertIn("iptables failed", st4.get("error", ""))
 
 
 if __name__ == "__main__":

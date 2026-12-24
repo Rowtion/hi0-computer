@@ -34,6 +34,7 @@ import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
+import { attachServerErrorGuard, guardProxySocket } from './emitter-lifecycle.js';
 import type { ManagedAgentHost } from './managed-agent-host.js';
 import {
   createLiveReflexActuators,
@@ -52,7 +53,7 @@ import {
   type CachedWebSearchRecord,
   type SharedCanvasArtifactStore,
 } from './shared-runtime-capabilities.js';
-import type { VmStatus } from './vm-driver.js';
+import type { CdpTarget, VmStatus } from './vm-driver.js';
 
 export const MANAGED_LIVE_WS_PATH = '/api/managed/live';
 const STAGE_VISION_INTERVAL_MS = 1_000;
@@ -326,6 +327,10 @@ export function createManagedLiveWebSocketController(
     noServer: true,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
   });
+  attachServerErrorGuard(wss, {
+    subsystem: 'managed-live-ws',
+    operation: 'wss',
+  });
 
   const activeClientCleanups = new Set<() => Promise<void>>();
   const activeVoiceSwitchers = new Set<
@@ -441,7 +446,7 @@ export function createManagedLiveWebSocketController(
     return null;
   };
 
-  const buildStageExtras = async (
+  const buildStageOpenWindows = async (
     canvasApp?: {
       outputId: string;
       title: string;
@@ -453,7 +458,8 @@ export function createManagedLiveWebSocketController(
       title: string;
       kind: 'html' | 'hi0-ui';
     }>,
-  ): Promise<GeminiLiveStageExtras> => {
+    prefetchedHostBrowserTargets?: readonly CdpTarget[],
+  ): Promise<NonNullable<GeminiLiveStageExtras['openWindows']>> => {
     const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
     const shadow = observeBlocked ? undefined : deps.getShadow?.();
     const rawWindows = shadow ? shadow.windows() : [];
@@ -477,7 +483,10 @@ export function createManagedLiveWebSocketController(
       }));
 
     if (!observeBlocked && deps.hostBrowser?.isRunning()) {
-      const targets = await deps.hostBrowser.cdpTargets().catch(() => []);
+      const targets =
+        prefetchedHostBrowserTargets !== undefined
+          ? prefetchedHostBrowserTargets
+          : await deps.hostBrowser.cdpTargets().catch(() => []);
       const pageTargets = targets.filter(
         (t) =>
           t.type === 'page' &&
@@ -524,7 +533,30 @@ export function createManagedLiveWebSocketController(
       });
     }
 
-    const rawOutputs = (await deps.listRecentOutputs?.()) ?? [];
+    return openWindows.slice(0, 12);
+  };
+
+  const buildStageExtras = async (
+    canvasApp?: {
+      outputId: string;
+      title: string;
+      kind: 'html' | 'hi0-ui';
+      lastEvent?: string;
+    } | null,
+    canvasCards?: ReadonlyArray<{
+      outputId: string;
+      title: string;
+      kind: 'html' | 'hi0-ui';
+    }>,
+  ): Promise<GeminiLiveStageExtras> => {
+    const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
+    const [hostBrowserTargets, rawOutputs] = await Promise.all([
+      !observeBlocked && deps.hostBrowser?.isRunning()
+        ? deps.hostBrowser.cdpTargets().catch(() => [])
+        : Promise.resolve<readonly CdpTarget[] | undefined>(undefined),
+      (async () => (await deps.listRecentOutputs?.()) ?? [])(),
+    ]);
+    const openWindows = await buildStageOpenWindows(canvasApp, canvasCards, hostBrowserTargets);
     const recentOutputs = rawOutputs.slice(0, 8).map((item) => ({
       path: item.path,
       name: item.name,
@@ -533,7 +565,7 @@ export function createManagedLiveWebSocketController(
     const approximateLocation = deps.getApproximateLocation?.()?.trim() || '';
 
     return {
-      openWindows: openWindows.slice(0, 12),
+      openWindows,
       ...(recentOutputs.length > 0 ? { recentOutputs } : {}),
       ...(userContextBlock ? { userContextBlock } : {}),
       ...(approximateLocation ? { approximateLocation } : {}),
@@ -992,11 +1024,16 @@ export function createManagedLiveWebSocketController(
       }
     };
 
-    const collectHydratedStageSources = async (): Promise<SynthesizableStageSource[]> => {
+    const collectHydratedStageSources = async (
+      prefetchedHostBrowserTargets?: readonly CdpTarget[],
+    ): Promise<SynthesizableStageSource[]> => {
       if (!isExplicitPrivacyTakeoverActive(deps.arbiter)) {
         const cdpRunner = deps.hostBrowser?.isRunning()
           ? {
-              targets: () => deps.hostBrowser!.cdpTargets().catch(() => []),
+              targets: () =>
+                prefetchedHostBrowserTargets !== undefined
+                  ? Promise.resolve(prefetchedHostBrowserTargets)
+                  : deps.hostBrowser!.cdpTargets().catch(() => []),
               evalTarget: (targetId: string) =>
                 deps
                   .hostBrowser!.cdpCommand<{ result?: { value?: RawDomPageSummary } }>(
@@ -1476,8 +1513,18 @@ export function createManagedLiveWebSocketController(
 
           void (async () => {
             try {
+            const prefetchedHostBrowserTargets =
+              synthMode === 'app' ||
+              isExplicitPrivacyTakeoverActive(deps.arbiter) ||
+              !deps.hostBrowser?.isRunning()
+                ? undefined
+                : await deps.hostBrowser.cdpTargets().catch(() => []);
+            if (cleanedUp || synthAbort.signal.aborted) return;
+
             const browserStageSources =
-              synthMode === 'app' ? [] : await collectHydratedStageSources().catch(() => []);
+              synthMode === 'app'
+                ? []
+                : await collectHydratedStageSources(prefetchedHostBrowserTargets).catch(() => []);
             let recentSearches: CachedWebSearchRecord[] =
               synthMode === 'app'
                 ? []
@@ -1564,10 +1611,14 @@ export function createManagedLiveWebSocketController(
               .join('\n\n')
               .slice(0, 2400);
 
-            const stageExtras =
+            const openWindows =
               synthMode === 'app'
                 ? null
-                : await buildStageExtras(activeCanvasApp, getActiveCanvasCards()).catch(() => null);
+                : await buildStageOpenWindows(
+                    activeCanvasApp,
+                    getActiveCanvasCards(),
+                    prefetchedHostBrowserTargets,
+                  ).catch(() => null);
             if (cleanedUp || synthAbort.signal.aborted) return;
 
             const synthReq: IntelligentUiSynthesisRequest = {
@@ -1581,7 +1632,7 @@ export function createManagedLiveWebSocketController(
                 ? { recentUserTranscript: latestUserSpeechTranscript }
                 : {}),
               stageSources,
-              ...(stageExtras?.openWindows ? { openWindows: stageExtras.openWindows } : {}),
+              ...(openWindows ? { openWindows } : {}),
               ...(typeof saveToOutputs === 'boolean' ? { saveToOutputs } : {}),
             };
 
@@ -3149,6 +3200,10 @@ export function attachManagedLiveWebSocketUpgrade(
 ): ManagedLiveWebSocketController {
   const controller = createManagedLiveWebSocketController(deps);
   httpServer.on('upgrade', (req, socket, head) => {
+    guardProxySocket(socket, {
+      subsystem: 'managed-live-ws',
+      operation: 'upgrade-socket',
+    });
     let url: URL;
     try {
       url = new URL(req.url ?? '/', `http://127.0.0.1:${deps.getServerPort() || 80}`);

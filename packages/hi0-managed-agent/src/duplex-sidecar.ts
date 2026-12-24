@@ -33,12 +33,12 @@ import {
   isNativeGoogleGeminiUrl,
 } from './providers.js';
 import type {
+  ManagedDriverEvent,
   ManagedInputImage,
   ManagedMessage,
   ManagedOAuthCredentials,
   ManagedProviderId,
   ManagedResolvedProviderConfig,
-  ManagedSessionEvent,
   ManagedSessionEventPayload,
 } from './types.js';
 import {
@@ -210,7 +210,7 @@ export interface ManagedDuplexSidecarOptions {
   emitEvent?: (
     sessionId: string,
     payload: ManagedSessionEventPayload,
-  ) => ManagedSessionEvent | void | Promise<ManagedSessionEvent | void>;
+  ) => ManagedDriverEvent | void | Promise<ManagedDriverEvent | void>;
   /** Optional persistence hook for recording completed sidecar Q&A without touching `libfx` journal. */
   onCompleted?: (result: ManagedSidecarAskResult) => void | Promise<void>;
   /** Optional custom `fetch` (for local tests or relays). */
@@ -1121,9 +1121,9 @@ export class ManagedDuplexSidecar {
       if (synthesisMode === 'app' && !abortController.signal.aborted) {
         const candidateHtml = sanitizeInteractiveHtmlApp(rawText, input.theme ?? 'dark');
         const smoke = candidateHtml
-          ? smokeTestInteractiveHtmlApp(candidateHtml)
+          ? await smokeTestInteractiveHtmlApp(candidateHtml, { signal: abortController.signal })
           : { ok: false, error: 'Empty HTML output.' };
-        if (!smoke.ok && smoke.error) {
+        if (!smoke.ok && smoke.error && !abortController.signal.aborted) {
           try {
             const repairSessionId = await sidecarAgent.newSessionId();
             const repairModelOpts: FxModelOptions = useLowEffort
@@ -1162,7 +1162,15 @@ export class ManagedDuplexSidecar {
                 repairedRawText,
                 input.theme ?? 'dark',
               );
-              if (repairedSanitized && smokeTestInteractiveHtmlApp(repairedSanitized).ok) {
+              if (
+                repairedSanitized &&
+                !abortController.signal.aborted &&
+                (
+                  await smokeTestInteractiveHtmlApp(repairedSanitized, {
+                    signal: abortController.signal,
+                  })
+                ).ok
+              ) {
                 rawText = repairedRawText;
               }
             }
