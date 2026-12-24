@@ -10,7 +10,11 @@ import {
   type HostConnectorVault,
   type TelegramConnectorPublicStatus,
 } from './connector-vault.js';
-import { ConnectorHttpError } from './github-app-connector.js';
+import {
+  ConnectorHttpError,
+  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
+  fetchWithConnectorTimeout,
+} from './connector-http.js';
 
 export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
 export const DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC = 20;
@@ -67,6 +71,7 @@ export interface TelegramPollingConnectorOptions {
   vault: HostConnectorVault;
   telegramApiBase?: string;
   fetchImpl?: typeof fetch;
+  httpTimeoutMs?: number;
   pollTimeoutSec?: number;
   backoffInitialMs?: number;
   backoffMaxMs?: number;
@@ -211,6 +216,7 @@ export class TelegramPollingConnector {
   private readonly vault: HostConnectorVault;
   private telegramApiBase: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly httpTimeoutMs: number;
   private readonly pollTimeoutSec: number;
   private readonly backoffInitialMs: number;
   private readonly backoffMaxMs: number;
@@ -233,6 +239,10 @@ export class TelegramPollingConnector {
       '',
     );
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.httpTimeoutMs = Math.max(
+      1,
+      Math.floor(options.httpTimeoutMs ?? DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS),
+    );
     this.pollTimeoutSec = Math.max(
       0,
       Math.min(50, Math.floor(options.pollTimeoutSec ?? DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC)),
@@ -365,10 +375,19 @@ export class TelegramPollingConnector {
       );
     }
 
-    const res = await this.fetchImpl(this.buildMethodUrl(token, 'getMe'), {
-      method: 'GET',
-      ...(signal ? { signal } : {}),
-    });
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      this.buildMethodUrl(token, 'getMe'),
+      {
+        method: 'GET',
+      },
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal,
+        label: 'Telegram getMe',
+        errorCode: 'TELEGRAM_HTTP_TIMEOUT',
+      },
+    );
     const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || payload.ok !== true || !payload.result || typeof payload.result !== 'object') {
       const desc =
@@ -494,23 +513,32 @@ export class TelegramPollingConnector {
 
     const messageIds: number[] = [];
     for (let i = 0; i < chunks.length; i += 1) {
-      const res = await this.fetchImpl(this.buildMethodUrl(token, 'sendMessage'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
+      const res = await fetchWithConnectorTimeout(
+        this.fetchImpl,
+        this.buildMethodUrl(token, 'sendMessage'),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+          body: JSON.stringify({
+            chat_id: input.chatId,
+            text: chunks[i],
+            ...(i === 0 &&
+            typeof input.replyToMessageId === 'number' &&
+            Number.isInteger(input.replyToMessageId) &&
+            input.replyToMessageId > 0
+              ? { reply_parameters: { message_id: input.replyToMessageId } }
+              : {}),
+          }),
         },
-        body: JSON.stringify({
-          chat_id: input.chatId,
-          text: chunks[i],
-          ...(i === 0 &&
-          typeof input.replyToMessageId === 'number' &&
-          Number.isInteger(input.replyToMessageId) &&
-          input.replyToMessageId > 0
-            ? { reply_parameters: { message_id: input.replyToMessageId } }
-            : {}),
-        }),
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
+        {
+          timeoutMs: this.httpTimeoutMs,
+          signal: input.signal,
+          label: 'Telegram sendMessage',
+          errorCode: 'TELEGRAM_HTTP_TIMEOUT',
+        },
+      );
       const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok || payload.ok !== true) {
         const desc =
@@ -659,11 +687,20 @@ export class TelegramPollingConnector {
       form.append('caption', redactSecretText(input.caption.trim()).slice(0, 1024));
     }
 
-    const res = await this.fetchImpl(this.buildMethodUrl(token, 'sendPhoto'), {
-      method: 'POST',
-      body: form,
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      this.buildMethodUrl(token, 'sendPhoto'),
+      {
+        method: 'POST',
+        body: form,
+      },
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal: input.signal,
+        label: 'Telegram sendPhoto',
+        errorCode: 'TELEGRAM_HTTP_TIMEOUT',
+      },
+    );
     const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || payload.ok !== true) {
       const desc =
@@ -706,18 +743,27 @@ export class TelegramPollingConnector {
         ? Math.max(0, Math.min(50, Math.floor(options.timeoutSec)))
         : this.pollTimeoutSec;
 
-    const res = await this.fetchImpl(this.buildMethodUrl(token, 'getUpdates'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      this.buildMethodUrl(token, 'getUpdates'),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify({
+          offset: currentOffset,
+          timeout: timeoutSec,
+          allowed_updates: ['message'],
+        }),
       },
-      body: JSON.stringify({
-        offset: currentOffset,
-        timeout: timeoutSec,
-        allowed_updates: ['message'],
-      }),
-      ...(options?.signal ? { signal: options.signal } : {}),
-    });
+      {
+        timeoutMs: timeoutSec * 1000 + this.httpTimeoutMs,
+        signal: options?.signal,
+        label: 'Telegram getUpdates',
+        errorCode: 'TELEGRAM_HTTP_TIMEOUT',
+      },
+    );
 
     const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || payload.ok !== true) {

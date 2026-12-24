@@ -339,6 +339,7 @@ export class LoopbackWebRtcPcmSink {
   private readonly pendingBeforeWorklet: Array<{ samples: Float32Array; sampleRateHz: number }> = [];
 
   private workletNode: AudioWorkletNode | null = null;
+  private workletUnavailable = false;
   private mediaDest: MediaStreamAudioDestinationNode | null = null;
   private pc1: RTCPeerConnection | null = null;
   private pc2: RTCPeerConnection | null = null;
@@ -633,12 +634,17 @@ export class LoopbackWebRtcPcmSink {
   }
 
   private async setupPlayerWorklet(): Promise<void> {
-    if (
-      this.disposed ||
-      this.isCtxClosed() ||
-      !this.ctx.audioWorklet ||
-      typeof AudioWorkletNode === 'undefined'
-    ) {
+    if (this.disposed || this.isCtxClosed()) {
+      return;
+    }
+    if (!this.ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+      this.workletUnavailable = true;
+      if (this.pendingBeforeWorklet.length > 0) {
+        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
+        for (const item of queued) {
+          this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
+        }
+      }
       return;
     }
 
@@ -671,6 +677,11 @@ export class LoopbackWebRtcPcmSink {
       }
     } catch {
       // Fallback BufferSource path handles enqueuePcm transparently if AudioWorklet is unavailable
+      this.workletUnavailable = true;
+      if (this.disposed || this.isCtxClosed()) {
+        this.pendingBeforeWorklet.length = 0;
+        return;
+      }
       if (this.pendingBeforeWorklet.length > 0) {
         const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
         for (const item of queued) {
@@ -733,7 +744,11 @@ export class LoopbackWebRtcPcmSink {
       this.postPcmToWorklet(samples, sampleRateHz);
       return;
     }
-    if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    if (
+      !this.workletUnavailable &&
+      this.ctx.audioWorklet &&
+      typeof AudioWorkletNode !== 'undefined'
+    ) {
       if (this.pendingBeforeWorklet.length < 256) {
         this.pendingBeforeWorklet.push({ samples, sampleRateHz });
       }

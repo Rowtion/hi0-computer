@@ -910,21 +910,79 @@ export function createManagedLiveWebSocketController(
     let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
     const activeUiSyntheses = new Map<
       string,
-      { abort: AbortController; dedupeKey: string; startedAt: number }
+      {
+        abort: AbortController;
+        dedupeKey: string;
+        startedAt: number;
+        sessionId: string;
+        kind: 'html' | 'hi0-ui';
+        title?: string;
+      }
     >();
     const MAX_CONCURRENT_UI_SYNTHESES = 4;
-    const abortUiSynthesisById = (targetId: string): boolean => {
+    const emitTerminalUiSynthesisFrame = (params: {
+      sessionId: string;
+      outputId: string;
+      kind: 'html' | 'hi0-ui';
+      title?: string;
+      status: 'cancelled' | 'error';
+      error?: string;
+    }): void => {
+      if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
+      sendClientJson({
+        type: 'live.output',
+        sessionId: params.sessionId,
+        outputId: params.outputId,
+        kind: params.kind,
+        ...(params.title ? { title: params.title } : {}),
+        status: params.status,
+        ...(params.error ? { error: params.error } : {}),
+        delta: '',
+        text: '',
+        final: true,
+        timestamp: Date.now(),
+      });
+    };
+    const abortUiSynthesisById = (
+      targetId: string,
+      options?: { emitTerminal?: boolean; status?: 'cancelled' | 'error'; error?: string },
+    ): boolean => {
       const entry = activeUiSyntheses.get(targetId);
       if (!entry) return false;
       activeUiSyntheses.delete(targetId);
       entry.abort.abort();
+      if (options?.emitTerminal !== false) {
+        emitTerminalUiSynthesisFrame({
+          sessionId: entry.sessionId,
+          outputId: targetId,
+          kind: entry.kind,
+          ...(entry.title ? { title: entry.title } : {}),
+          status: options?.status ?? 'cancelled',
+          ...(options?.error ? { error: options.error } : {}),
+        });
+      }
       return true;
     };
-    const abortAllUiSyntheses = (): void => {
-      for (const entry of activeUiSyntheses.values()) {
-        entry.abort.abort();
-      }
+    const abortAllUiSyntheses = (options?: {
+      emitTerminal?: boolean;
+      status?: 'cancelled' | 'error';
+      error?: string;
+    }): void => {
+      const entries = Array.from(activeUiSyntheses.entries());
       activeUiSyntheses.clear();
+      for (const [targetId, entry] of entries) {
+        entry.abort.abort();
+        if (options?.emitTerminal !== false) {
+          emitTerminalUiSynthesisFrame({
+            sessionId: entry.sessionId,
+            outputId: targetId,
+            kind: entry.kind,
+            ...(entry.title ? { title: entry.title } : {}),
+            status: options?.status ?? 'cancelled',
+            ...(options?.error ? { error: options.error } : {}),
+          });
+        }
+      }
     };
     let streamedOutputState: { id: string; emittedText: string } | null = null;
     let activeCanvasApp: {
@@ -1112,6 +1170,32 @@ export function createManagedLiveWebSocketController(
       if (outputStreamTimer) {
         clearInterval(outputStreamTimer);
         outputStreamTimer = null;
+      }
+    };
+
+    /**
+     * Atomic session-switch reset barrier.
+     * NOTE: Any new session-scoped mutable field added to `managed-live-ws.ts` MUST be reset here
+     * so state never leaks across `session.switch` boundaries.
+     */
+    const resetSessionState = (): void => {
+      clearOutputStreamTimer();
+      streamedOutputState = null;
+      rollingOutputByQuery.clear();
+      discoveredSourcesByUrl.clear();
+      discoveredPageSummariesByUrl.clear();
+      latestUserSpeechTranscript = '';
+      lastPersistedUserTranscript = '';
+      lastPersistedAssistantTranscript = '';
+      utteranceFastReflexCategories.clear();
+      recentFastReflexByCategory.clear();
+      activeCanvasApp = null;
+      syncActiveCanvasCards([]);
+      completedCanvasArtifacts.clear();
+      const hadActiveSyntheses = activeUiSyntheses.size > 0;
+      abortAllUiSyntheses();
+      if (hadActiveSyntheses) {
+        emitLiveActivity('idle');
       }
     };
 
@@ -1637,11 +1721,6 @@ export function createManagedLiveWebSocketController(
           }
 
           const synthAbort = new AbortController();
-          activeUiSyntheses.set(outputId, {
-            abort: synthAbort,
-            dedupeKey,
-            startedAt: Date.now(),
-          });
           const theme = deps.getCurrentTheme?.() === 'light' ? 'light' : 'dark';
           const effectiveKind: 'auto' | 'app' | 'dashboard' | undefined =
             kind && kind !== 'auto'
@@ -1661,6 +1740,14 @@ export function createManagedLiveWebSocketController(
               : {}),
           });
           const deliverableKind: 'html' | 'hi0-ui' = synthMode === 'app' ? 'html' : 'hi0-ui';
+          activeUiSyntheses.set(outputId, {
+            abort: synthAbort,
+            dedupeKey,
+            startedAt: Date.now(),
+            sessionId: synthesisSessionId,
+            kind: deliverableKind,
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+          });
 
           emitLiveActivity('synthesizing', {
             activeUrls: synthMode === 'app' ? [] : listEffectiveVisibleSources().map((s) => s.url),
@@ -2059,10 +2146,18 @@ export function createManagedLiveWebSocketController(
                 : `[System event] Interactive view "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} on screen. Briefly tell the user in one short sentence that it is ready.`,
             );
             } catch (err) {
-              console.warn(
-                '[hi0-live] background synthesize_intelligent_ui failed:',
-                redactSecretText(err instanceof Error ? err.message : String(err)),
-              );
+              const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+              console.warn('[hi0-live] background synthesize_intelligent_ui failed:', safeErr);
+              if (!synthAbort.signal.aborted) {
+                emitTerminalUiSynthesisFrame({
+                  sessionId: synthesisSessionId,
+                  outputId,
+                  kind: deliverableKind,
+                  ...(cleanTitle ? { title: cleanTitle } : {}),
+                  status: 'error',
+                  error: safeErr,
+                });
+              }
             } finally {
               if (activeUiSyntheses.get(outputId)?.abort === synthAbort) {
                 activeUiSyntheses.delete(outputId);
@@ -2088,18 +2183,23 @@ export function createManagedLiveWebSocketController(
         },
         renderLiveOutput: async ({ output }) => {
           clearOutputStreamTimer();
+          const originSessionId = activeSessionId;
           let savedPath: string | undefined;
           if (output.saveToOutputs && deps.saveLiveOutput) {
             const saved = await deps
               .saveLiveOutput({
                 title: output.title,
                 content: output.markdown,
-                sessionId: activeSessionId,
+                sessionId: originSessionId,
               })
               .catch(() => null);
             if (saved?.path) {
               savedPath = saved.path;
             }
+          }
+
+          if (cleanedUp || activeSessionId !== originSessionId) {
+            return savedPath ? { savedOutputPath: savedPath } : {};
           }
 
           const cleanMarkdown = redactSecretText(output.markdown);
@@ -2124,7 +2224,7 @@ export function createManagedLiveWebSocketController(
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta: suffixToStream.trim() ? suffixToStream : '',
@@ -2144,7 +2244,7 @@ export function createManagedLiveWebSocketController(
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta: '',
@@ -2160,7 +2260,7 @@ export function createManagedLiveWebSocketController(
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta: suffixToStream,
@@ -2174,7 +2274,12 @@ export function createManagedLiveWebSocketController(
 
           let idx = 0;
           const emitNextChunk = () => {
-            if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || idx >= chunks.length) {
+            if (
+              cleanedUp ||
+              activeSessionId !== originSessionId ||
+              clientWs.readyState !== WebSocket.OPEN ||
+              idx >= chunks.length
+            ) {
               clearOutputStreamTimer();
               return;
             }
@@ -2188,7 +2293,7 @@ export function createManagedLiveWebSocketController(
             }
             sendClientJson({
               type: 'live.output',
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta,
@@ -2200,7 +2305,7 @@ export function createManagedLiveWebSocketController(
           };
 
           emitNextChunk();
-          if (idx < chunks.length) {
+          if (!cleanedUp && activeSessionId === originSessionId && idx < chunks.length) {
             outputStreamTimer = setInterval(emitNextChunk, outputIntervalMs);
             outputStreamTimer.unref?.();
           }
@@ -2254,9 +2359,16 @@ export function createManagedLiveWebSocketController(
           void deps.host
             .submitInput(dispatchSessionId, cleanInstruction, { mode: 'prompt' })
             .catch(async (err) => {
-              if (recoverOnCancelledOrError && !cleanedUp) {
+              if (
+                recoverOnCancelledOrError &&
+                !cleanedUp &&
+                activeSessionId === dispatchSessionId
+              ) {
                 try {
                   const fresh = deps.host.createSession({ title: 'Live Voice' });
+                  if (cleanedUp || activeSessionId !== dispatchSessionId) {
+                    return;
+                  }
                   activeSessionId = fresh.id;
                   void bindBridgeToSession(clientBridge, activeSessionId);
                   sendClientJson({
@@ -2423,9 +2535,15 @@ export function createManagedLiveWebSocketController(
 
     let teardownWebRtcSignaling: (() => void) | null = null;
 
+    const truncateWsCloseReason = (reason: string, maxBytes = 120): string => {
+      const buf = Buffer.from(reason, 'utf8');
+      if (buf.byteLength <= maxBytes) return reason;
+      return buf.subarray(0, maxBytes).toString('utf8');
+    };
+
     const teardownClient = async (closeOptions?: {
-      code: number;
-      reason: string;
+      code?: number;
+      reason?: string;
     }): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
@@ -2448,7 +2566,7 @@ export function createManagedLiveWebSocketController(
       }
       resetStageVisionRunner?.();
       clearOutputStreamTimer();
-      abortAllUiSyntheses();
+      abortAllUiSyntheses({ emitTerminal: false });
       streamedOutputState = null;
       discoveredSourcesByUrl.clear();
       discoveredPageSummariesByUrl.clear();
@@ -2469,7 +2587,11 @@ export function createManagedLiveWebSocketController(
           clientWs.readyState === WebSocket.CONNECTING)
       ) {
         try {
-          clientWs.close(closeOptions.code, closeOptions.reason);
+          const closeCode = closeOptions.code ?? 1000;
+          const closeReason = truncateWsCloseReason(
+            closeOptions.reason?.trim() || 'Session closed',
+          );
+          clientWs.close(closeCode, closeReason);
         } catch {
           // Ignore close error
         }
@@ -2480,7 +2602,11 @@ export function createManagedLiveWebSocketController(
         clientWs.readyState === WebSocket.CONNECTING
       ) {
         try {
-          clientWs.close(1000, 'Session closed');
+          const closeCode = closeOptions?.code ?? 1000;
+          const closeReason = truncateWsCloseReason(
+            closeOptions?.reason?.trim() || 'Session closed',
+          );
+          clientWs.close(closeCode, closeReason);
         } catch {
           // Ignore close error
         }
@@ -2781,6 +2907,18 @@ export function createManagedLiveWebSocketController(
           });
           return;
         }
+        case 'audio.reconnecting': {
+          sendClientJson({
+            type: 'live.reconnecting',
+            sessionId: activeSessionId,
+            attempt: ev.attempt,
+            maxAttempts: ev.maxAttempts,
+            delayMs: ev.delayMs,
+            reason: redactSecretText(ev.reason),
+            timestamp: ev.timestamp,
+          });
+          return;
+        }
         case 'audio.error': {
           sendClientJson({
             type: 'live.error',
@@ -2791,12 +2929,21 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.closed': {
           if (!cleanedUp) {
+            const closeKind = ev.closeKind ?? 'clean';
+            const safeReason = redactSecretText(ev.reason ?? 'closed');
             sendClientJson({
               type: 'live.closed',
               sessionId: activeSessionId,
-              reason: redactSecretText(ev.reason ?? 'closed'),
+              reason: safeReason,
+              closeKind,
+              ...(ev.code !== undefined ? { code: ev.code } : {}),
             });
-            void teardownClient();
+            const wsCloseCode = closeKind === 'abnormal' ? 1011 : 1000;
+            const wsCloseReason =
+              closeKind === 'abnormal'
+                ? safeReason || 'Upstream live transport closed abnormally'
+                : 'Session closed';
+            void teardownClient({ code: wsCloseCode, reason: wsCloseReason });
           }
           return;
         }
@@ -3407,8 +3554,8 @@ export function createManagedLiveWebSocketController(
       } else if (msgType === 'session.switch' && typeof parsed.sessionId === 'string') {
         const candidateId = parsed.sessionId.trim();
         if (candidateId && deps.host.getSession(candidateId)) {
-          if (candidateId !== activeSessionId && activeUiSyntheses.size > 0) {
-            abortAllUiSyntheses();
+          if (candidateId !== activeSessionId) {
+            resetSessionState();
           }
           activeSessionId = candidateId;
           void bindBridgeToSession(clientBridge, activeSessionId);
@@ -3507,10 +3654,10 @@ export function createManagedLiveWebSocketController(
             ? parsed.outputId.trim()
             : '';
         if (targetOutputId) {
-          abortUiSynthesisById(targetOutputId);
+          abortUiSynthesisById(targetOutputId, { emitTerminal: false });
         } else {
           clearOutputStreamTimer();
-          abortAllUiSyntheses();
+          abortAllUiSyntheses({ emitTerminal: false });
           streamedOutputState = null;
         }
         if (activeUiSyntheses.size === 0) {

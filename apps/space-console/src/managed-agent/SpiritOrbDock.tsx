@@ -16,7 +16,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
@@ -42,6 +42,7 @@ import {
 } from './spatial-deliverable-store';
 import type {
   ManagedInputMode,
+  ManagedMessage,
   ManagedSessionDetail,
   ManagedSessionSummary,
   ManagedSidecarStreamEntry,
@@ -506,6 +507,44 @@ function writePersistedRail(rail: SpiritOrbRailPosition, anchor?: SpiritOrbAncho
     // Ignore storage errors
   }
 }
+
+const EMPTY_SPIRIT_MESSAGES: readonly ManagedMessage[] = [];
+
+const SpiritHistoryMessageItem = memo(function SpiritHistoryMessageItem({
+  msg,
+}: {
+  msg: ManagedMessage;
+}) {
+  return (
+    <article className={`hi0-spirit-msg hi0-spirit-msg--${msg.role}`}>
+      {msg.role === 'user' ? (
+        <div className="hi0-spirit-msg__user-bubble">{msg.text}</div>
+      ) : (
+        <div className="hi0-spirit-msg__assistant">
+          {msg.toolTraces && msg.toolTraces.length > 0 ? (
+            <div className="hi0-spirit-msg__traces">
+              {msg.toolTraces.map((tr) => (
+                <span
+                  key={tr.callId}
+                  className="hi0-spirit-trace-chip"
+                  data-status={tr.status}
+                >
+                  {tr.toolName === 'shell' ? (
+                    <Terminal size={11} aria-hidden="true" />
+                  ) : (
+                    <Wrench size={11} aria-hidden="true" />
+                  )}
+                  <span>{tr.toolName}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {msg.text ? <ManagedMarkdown text={msg.text} /> : null}
+        </div>
+      )}
+    </article>
+  );
+});
 
 export interface SpiritOrbDockProps {
   visible: boolean;
@@ -1035,7 +1074,9 @@ export function SpiritOrbDock({
 
   const messages = useMemo(
     () =>
-      session && 'messages' in session && Array.isArray(session.messages) ? session.messages : [],
+      session && 'messages' in session && Array.isArray(session.messages)
+        ? session.messages
+        : EMPTY_SPIRIT_MESSAGES,
     [session],
   );
 
@@ -2753,36 +2794,7 @@ export function SpiritOrbDock({
                   ) : null}
 
                   {messages.map((msg) => (
-                    <article
-                      key={msg.id}
-                      className={`hi0-spirit-msg hi0-spirit-msg--${msg.role}`}
-                    >
-                      {msg.role === 'user' ? (
-                        <div className="hi0-spirit-msg__user-bubble">{msg.text}</div>
-                      ) : (
-                        <div className="hi0-spirit-msg__assistant">
-                          {msg.toolTraces && msg.toolTraces.length > 0 ? (
-                            <div className="hi0-spirit-msg__traces">
-                              {msg.toolTraces.map((tr) => (
-                                <span
-                                  key={tr.callId}
-                                  className="hi0-spirit-trace-chip"
-                                  data-status={tr.status}
-                                >
-                                  {tr.toolName === 'shell' ? (
-                                    <Terminal size={11} aria-hidden="true" />
-                                  ) : (
-                                    <Wrench size={11} aria-hidden="true" />
-                                  )}
-                                  <span>{tr.toolName}</span>
-                                </span>
-                              ))}
-                            </div>
-                          ) : null}
-                          {msg.text ? <ManagedMarkdown text={msg.text} /> : null}
-                        </div>
-                      )}
-                    </article>
+                    <SpiritHistoryMessageItem key={msg.id} msg={msg} />
                   ))}
 
                   {isRunning && streaming ? (

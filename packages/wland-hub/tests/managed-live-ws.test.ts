@@ -3979,6 +3979,163 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     clientWs.close();
   });
 
+  it('forwards live.reconnecting and recovers transient upstream drops without closing clientWs, closes with 1011 on abnormal upstream termination, and keeps 1000 for clean client close', async () => {
+    const baseDir = makeTempDir('hub-reconnect');
+    const workspaceDir = makeTempDir('ws-reconnect');
+
+    let upstreamConnections = 0;
+    let activeUpstreamSock: WebSocket | null = null;
+    let failAllSubsequentUpstream = false;
+    const upstreamAudioReceived: string[] = [];
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamConnections += 1;
+      if (failAllSubsequentUpstream) {
+        sock.close(1008, 'API key revoked');
+        return;
+      }
+      activeUpstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: `v1_hub_recon_${upstreamConnections}`,
+              event_type: 'interaction.created',
+            }),
+          );
+        } else if (parsed.event_type === 'input.audio.append' && typeof parsed.data === 'string') {
+          upstreamAudioReceived.push(parsed.data);
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyHubReconnectTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveWsUrl = `ws://127.0.0.1:${hub.port}/api/managed/live`;
+
+    // 1. Transient upstream drop -> client receives live.reconnecting + live.ready without closing clientWs
+    const browserMsgs: Record<string, unknown>[] = [];
+    let clientCloseEvent: { code: number; reason: string } | null = null;
+    const clientWs = new WebSocket(liveWsUrl, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+    clientWs.on('close', (code, reason) => {
+      clientCloseEvent = { code, reason: reason.toString('utf8') };
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'initial live.ready',
+    );
+    assert.ok(activeUpstreamSock);
+
+    // Drop upstream socket unexpectedly; hub transport should reconnect automatically
+    (activeUpstreamSock as WebSocket).close(1011, 'Transient upstream drop');
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.reconnecting'),
+      2_500,
+      'live.reconnecting forwarded to client',
+    );
+    await waitForCondition(
+      () => browserMsgs.filter((m) => m.type === 'live.ready').length >= 2,
+      3_000,
+      'second live.ready after transient recovery',
+    );
+    assert.equal(clientCloseEvent, null, 'clientWs must remain open during transient upstream recovery');
+    assert.equal(clientWs.readyState, WebSocket.OPEN);
+
+    // Send mic audio after recovery and confirm delivery to new upstream socket
+    const postRecoveryPcm = Buffer.alloc(640, 0x42);
+    clientWs.send(postRecoveryPcm, { binary: true });
+    await waitForCondition(
+      () => upstreamAudioReceived.includes(postRecoveryPcm.toString('base64')),
+      2_000,
+      'audio delivered after transient reconnect',
+    );
+
+    // 2. Non-retryable abnormal upstream close -> live.closed(abnormal) + clientWs closed with code 1011
+    failAllSubsequentUpstream = true;
+    (activeUpstreamSock as WebSocket).close(1008, 'API key revoked');
+
+    await waitForCondition(
+      () => clientCloseEvent !== null,
+      3_000,
+      'clientWs closed on abnormal upstream close',
+    );
+    const closedMsg = browserMsgs.find((m) => m.type === 'live.closed');
+    assert.ok(closedMsg, 'Expected live.closed frame before abnormal close');
+    assert.equal(closedMsg.closeKind, 'abnormal');
+    assert.equal(
+      (clientCloseEvent as unknown as { code: number }).code,
+      1011,
+      'Abnormal upstream close must close clientWs with code 1011',
+    );
+
+    // 3. Clean client-initiated close still uses code 1000
+    failAllSubsequentUpstream = false;
+    const cleanMsgs: Record<string, unknown>[] = [];
+    let cleanCloseCode: number | null = null;
+    const cleanClientWs = new WebSocket(liveWsUrl, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (cleanClientWs.readyState === WebSocket.OPEN) cleanClientWs.close();
+    });
+    cleanClientWs.on('message', (raw) => {
+      cleanMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+    cleanClientWs.on('close', (code) => {
+      cleanCloseCode = code;
+    });
+
+    await waitForCondition(
+      () => cleanMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'clean session live.ready',
+    );
+    cleanClientWs.close(1000, 'Client finished');
+    await waitForCondition(() => cleanCloseCode !== null, 2_000, 'clean client close');
+    assert.equal(cleanCloseCode, 1000);
+  });
+
   it('deduplicates hostBrowser.cdpTargets and skips unused preflight fetches during dashboard UI synthesis', async () => {
     const tmpDir = makeTempDir('dedup-synth-preflight');
 
@@ -5869,5 +6026,435 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'client_pcm handoff must NOT also inject server transcript (no duplicate speech)',
     );
     wsC.close();
+  });
+
+  it('atomically resets session state on session.switch, stops outputStreamTimer without cross-session leaks, and guards dispatchOrSteer recovery catch', async () => {
+    const baseDir = makeTempDir('hub-atomic-reset');
+    const workspaceDir = makeTempDir('ws-atomic-reset');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            Buffer.from(
+              JSON.stringify({
+                interaction_id: 'v1_atomic_reset_01',
+                event_type: 'interaction.created',
+              }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyAtomicResetTestKey00000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'Session A' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Session B' });
+
+    // Force sessionA into 'cancelled' status so dispatchOrSteer enters recoverOnCancelledOrError
+    await hub.managedAgentHost.cancelSession(sessionA.id);
+
+    let rejectSubmitA!: (err: Error) => void;
+    const origSubmitInput = hub.managedAgentHost.submitInput.bind(hub.managedAgentHost);
+    const wrappedHost = Object.create(hub.managedAgentHost) as typeof hub.managedAgentHost;
+    wrappedHost.submitInput = (sessionId, text, opts) => {
+      if (sessionId === sessionA.id) {
+        return new Promise((_resolve, reject) => {
+          rejectSubmitA = reject;
+        });
+      }
+      return origSubmitInput(sessionId, text, opts);
+    };
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: wrappedHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      outputStreamIntervalMs: 80,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'live.ready',
+    );
+    // Switch explicitly to sessionA (since sessionA was cancelled, initial connect created a clean session)
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionA.id }));
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionA.id),
+      2_000,
+      'switched to sessionA',
+    );
+
+    // 1. Trigger a long progressive render_live_output in sessionA (creates multiple timer chunks)
+    const longMarkdown = Array.from({ length: 12 }, (_, i) => `Paragraph ${i + 1}: ` + 'alpha '.repeat(20)).join('\n\n');
+    upstreamClient!.send(
+      Buffer.from(
+        JSON.stringify({
+          event_type: 'function_call',
+          call_id: 'call_stream_a',
+          name: 'render_live_output',
+          arguments: { title: 'Long Report A', markdown: longMarkdown },
+        }),
+        'utf8',
+      ),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.sessionId === sessionA.id && m.final === false),
+      2_000,
+      'first non-final chunk in sessionA',
+    );
+
+    // 2. Also trigger dispatch_or_steer_worker on cancelled sessionA so its recovery catch is pending
+    upstreamClient!.send(
+      Buffer.from(
+        JSON.stringify({
+          event_type: 'function_call',
+          call_id: 'call_dispatch_a',
+          name: 'dispatch_or_steer_worker',
+          arguments: { instruction: 'do work in session A' },
+        }),
+        'utf8',
+      ),
+    );
+    await waitForCondition(() => typeof rejectSubmitA === 'function', 2_000, 'submitInput invoked for sessionA');
+
+    // 3. User switches to sessionB mid-stream and before sessionA dispatch fails
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionB.id),
+      2_000,
+      'switched to sessionB',
+    );
+
+    // 4. Reject sessionA's submitInput AFTER switching to sessionB
+    rejectSubmitA(new Error('sessionA already cancelled'));
+
+    // Wait past several outputStreamIntervalMs ticks
+    await new Promise((r) => setTimeout(r, 320));
+
+    // Verify ZERO live.output chunks were emitted under sessionB
+    const leakedOutputs = browserMsgs.filter(
+      (m) => m.type === 'live.output' && m.sessionId === sessionB.id,
+    );
+    assert.equal(
+      leakedOutputs.length,
+      0,
+      'Switching sessions during active outputStreamTimer must emit zero chunks to sessionB',
+    );
+
+    // Verify dispatchOrSteer recovery catch did NOT overwrite activeSessionId or emit another session.switched
+    const switchesAfterB = browserMsgs
+      .slice(browserMsgs.findIndex((m) => m.type === 'session.switched' && m.sessionId === sessionB.id) + 1)
+      .filter((m) => m.type === 'session.switched');
+    assert.equal(
+      switchesAfterB.length,
+      0,
+      'dispatchOrSteer recovery failure after session.switch must not overwrite activeSessionId',
+    );
+
+    clientWs.close();
+  });
+
+  it('emits terminal live.output frames when UI syntheses are evicted by deduplication, concurrency cap, session switch, or background error', async () => {
+    const baseDir = makeTempDir('hub-synth-terminal');
+    const workspaceDir = makeTempDir('ws-synth-terminal');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            Buffer.from(
+              JSON.stringify({
+                interaction_id: 'v1_synth_terminal_01',
+                event_type: 'interaction.created',
+              }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSySynthTerminalTestKey000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // Stub host.synthesizeIntelligentUi so syntheses stay in-flight until aborted
+    const wrappedHost = Object.create(hub.managedAgentHost) as typeof hub.managedAgentHost;
+    wrappedHost.synthesizeIntelligentUi = (_sessionId, input) =>
+      new Promise((_resolve, reject) => {
+        if (input.signal?.aborted) {
+          reject(new Error('aborted'));
+          return;
+        }
+        input.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: wrappedHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'live.ready',
+    );
+
+    const triggerSynth = (callId: string, title: string, goal: string) => {
+      upstreamClient!.send(
+        Buffer.from(
+          JSON.stringify({
+            event_type: 'function_call',
+            call_id: callId,
+            name: 'synthesize_intelligent_ui',
+            arguments: { title, goal, kind: 'dashboard' },
+          }),
+          'utf8',
+        ),
+      );
+    };
+
+    // 1. Deduplication eviction: trigger same title twice
+    triggerSynth('call_dedupe_1', 'Duplicate Card', 'Build duplicate card');
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.title === 'Duplicate Card' && m.status === 'synthesizing'),
+      2_000,
+      'first duplicate card synthesizing',
+    );
+    const firstDedupeId = String(
+      browserMsgs.find((m) => m.type === 'live.output' && m.title === 'Duplicate Card' && m.status === 'synthesizing')!.outputId,
+    );
+    triggerSynth('call_dedupe_2', 'Duplicate Card', 'Build duplicate card');
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) =>
+            m.type === 'live.output' &&
+            m.outputId === firstDedupeId &&
+            m.status === 'cancelled' &&
+            m.final === true,
+        ),
+      2_000,
+      'deduplicated card emits terminal cancelled frame',
+    );
+
+    // 2. Concurrency cap eviction (> 4 concurrent syntheses evicts oldest)
+    triggerSynth('call_cap_2', 'Card Two', 'Build card two');
+    triggerSynth('call_cap_3', 'Card Three', 'Build card three');
+    triggerSynth('call_cap_4', 'Card Four', 'Build card four');
+    await waitForCondition(
+      () =>
+        browserMsgs.filter((m) => m.type === 'live.output' && m.status === 'synthesizing').length >= 5,
+      2_000,
+      '4 active syntheses running',
+    );
+    const secondDedupeId = String(
+      browserMsgs.filter((m) => m.type === 'live.output' && m.title === 'Duplicate Card' && m.status === 'synthesizing')[1]!.outputId,
+    );
+    triggerSynth('call_cap_5', 'Card Five', 'Build card five');
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) =>
+            m.type === 'live.output' &&
+            m.outputId === secondDedupeId &&
+            m.status === 'cancelled' &&
+            m.final === true,
+        ),
+      2_000,
+      'oldest synthesis evicted by concurrency cap emits terminal cancelled frame',
+    );
+
+    // 3. Session switch bulk abort emits terminal cancelled frames for all remaining active syntheses
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Target Switch Session' });
+    const cardFiveId = String(
+      browserMsgs.find((m) => m.type === 'live.output' && m.title === 'Card Five' && m.status === 'synthesizing')!.outputId,
+    );
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) =>
+            m.type === 'live.output' &&
+            m.outputId === cardFiveId &&
+            m.status === 'cancelled' &&
+            m.final === true,
+        ),
+      2_000,
+      'session switch emits terminal cancelled frame for active synthesis',
+    );
+
+    // 4. Background thrown error emits terminal error frame
+    wrappedHost.synthesizeIntelligentUi = async () => ({
+      ok: true,
+      outputId: 'ignored',
+      sessionId: sessionB.id,
+      mode: 'dashboard',
+      rawText: 'not valid json',
+      durationMs: 1,
+      model: 'mock',
+    });
+    // Force an unexpected throw inside the background IIFE via getRecentWebSearches
+    const errorHttp = createServer();
+    await new Promise<void>((resolve) => errorHttp.listen(0, '127.0.0.1', () => resolve()));
+    const errorPort = (errorHttp.address() as AddressInfo).port;
+    const errorCtrl = createManagedLiveWebSocketController({
+      host: wrappedHost,
+      getServerPort: () => errorPort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      getRecentWebSearches: () => {
+        throw new Error('simulated background failure');
+      },
+    });
+    errorHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${errorPort}`);
+      errorCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await errorCtrl.close();
+      await new Promise<void>((resolve) => errorHttp.close(() => resolve()));
+    });
+
+    const errMsgs: Record<string, unknown>[] = [];
+    const errClientWs = new WebSocket(`ws://127.0.0.1:${errorPort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${errorPort}` },
+    });
+    closers.push(async () => {
+      if (errClientWs.readyState === WebSocket.OPEN) errClientWs.close();
+    });
+    errClientWs.on('message', (raw) => {
+      errMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+    await waitForCondition(
+      () => errMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'error test live.ready',
+    );
+    upstreamClient!.send(
+      Buffer.from(
+        JSON.stringify({
+          event_type: 'function_call',
+          call_id: 'call_bg_err',
+          name: 'synthesize_intelligent_ui',
+          arguments: { title: 'Broken Card', goal: 'Trigger background error', kind: 'dashboard' },
+        }),
+        'utf8',
+      ),
+    );
+    await waitForCondition(
+      () =>
+        errMsgs.some(
+          (m) =>
+            m.type === 'live.output' &&
+            m.title === 'Broken Card' &&
+            m.status === 'error' &&
+            m.final === true &&
+            String(m.error ?? '').includes('simulated background failure'),
+        ),
+      2_000,
+      'background error emits terminal live.output error frame',
+    );
+
+    errClientWs.close();
+    clientWs.close();
   });
 });

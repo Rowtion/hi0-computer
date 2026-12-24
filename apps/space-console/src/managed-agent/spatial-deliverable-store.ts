@@ -8,6 +8,7 @@ import type { LiveVoiceStageSource } from './useLiveDuplexVoice';
 
 const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
 const MAX_SPATIAL_DELIVERABLES = 6;
+const SPATIAL_COMPILE_THROTTLE_MS = 64;
 
 export function makeSpatialDeliverableCardId(outputId: string): string {
   return `${SPATIAL_DELIVERABLE_CARD_ID}:${outputId}`;
@@ -90,7 +91,89 @@ let stashPulseSeq = 0;
 let cachedStageSources: readonly LiveVoiceStageSource[] = [];
 let liveCanvasActivity: LiveCanvasActivityState = IDLE_LIVE_ACTIVITY;
 const dismissedOutputIds = new Set<string>();
+const pendingCompileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const lastCompileAtByOutputId = new Map<string, number>();
 const listeners = new Set<() => void>();
+
+function clearPendingCompileTimer(outputId: string): void {
+  const timer = pendingCompileTimers.get(outputId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingCompileTimers.delete(outputId);
+  }
+}
+
+function clearAllPendingCompileTimers(): void {
+  for (const timer of pendingCompileTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingCompileTimers.clear();
+  lastCompileAtByOutputId.clear();
+}
+
+function flushDeferredDeliverableCompile(outputId: string): void {
+  pendingCompileTimers.delete(outputId);
+
+  const compileItem = (current: SpatialDeliverableItem): SpatialDeliverableItem | null => {
+    if (current.final || current.kind !== 'hi0-ui' || !current.rawHi0UiCode) {
+      return null;
+    }
+    const extracted = extractHi0UiCodeFromDeliverableText(current.rawText);
+    const code = extracted.rawCode || current.rawHi0UiCode;
+    if (!code) return null;
+    const fenceClosed = extracted.fenceClosed;
+    const compiled = compileStreamingHi0Ui(code, { fenceClosed });
+    lastCompileAtByOutputId.set(outputId, Date.now());
+    if (!compiled.ok || !compiled.document) {
+      return null;
+    }
+    const resolvedTitle = current.title || compiled.document.title?.trim();
+    const scopeKey = resolveInlineHi0UiScopeKey(compiled.document, `spatial:${outputId}`);
+    return {
+      ...current,
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      scopeKey,
+      rawHi0UiCode: code,
+      document: compiled.document,
+      synthesizing: false,
+      streaming: true,
+      updatedAt: Date.now(),
+    };
+  };
+
+  if (dismissedOutputIds.has(outputId)) {
+    if (lastStashedDeliverable && lastStashedDeliverable.outputId === outputId) {
+      const updatedStashed = compileItem(lastStashedDeliverable);
+      if (updatedStashed) {
+        updateStashedSnapshot(updatedStashed, false);
+      }
+    }
+    return;
+  }
+
+  const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
+  if (idx < 0) return;
+  const current = activeDeliverables[idx];
+  if (!current) return;
+  const updated = compileItem(current);
+  if (!updated) return;
+
+  const next = activeDeliverables.slice();
+  next[idx] = updated;
+  activeDeliverables = next;
+  emitChange();
+}
+
+function scheduleDeferredDeliverableCompile(outputId: string, delayMs: number): void {
+  if (pendingCompileTimers.has(outputId)) return;
+  const timer = setTimeout(() => {
+    flushDeferredDeliverableCompile(outputId);
+  }, Math.max(1, delayMs));
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+    timer.unref();
+  }
+  pendingCompileTimers.set(outputId, timer);
+}
 const activityListeners = new Set<() => void>();
 const stashListeners = new Set<() => void>();
 
@@ -442,15 +525,39 @@ function buildUpdatedDeliverable(
 
   let compiledDoc: Hi0UiDocument | null = prevForId?.document ?? null;
   let isStreaming = !input.final;
+  let deferredCompileDelayMs: number | null = null;
 
   if (extracted.rawCode) {
-    const compiled = compileStreamingHi0Ui(extracted.rawCode, {
-      fenceClosed: input.final || extracted.fenceClosed,
-    });
-    if (compiled.ok && compiled.document) {
-      compiledDoc = compiled.document;
-      isStreaming = !input.final || compiled.streaming;
+    const mustCompileNow =
+      input.final || extracted.fenceClosed || !prevForId?.document;
+    const rawCodeChanged = extracted.rawCode !== prevForId?.rawHi0UiCode;
+    const lastCompileAt = lastCompileAtByOutputId.get(outputId) ?? 0;
+    const elapsed = Date.now() - lastCompileAt;
+
+    if (mustCompileNow || (rawCodeChanged && elapsed >= SPATIAL_COMPILE_THROTTLE_MS)) {
+      clearPendingCompileTimer(outputId);
+      const compiled = compileStreamingHi0Ui(extracted.rawCode, {
+        fenceClosed: input.final || extracted.fenceClosed,
+      });
+      if (input.final) {
+        lastCompileAtByOutputId.delete(outputId);
+      } else {
+        lastCompileAtByOutputId.set(outputId, Date.now());
+      }
+      if (compiled.ok && compiled.document) {
+        compiledDoc = compiled.document;
+        isStreaming = !input.final || compiled.streaming;
+      }
+    } else if (rawCodeChanged) {
+      deferredCompileDelayMs = Math.max(1, SPATIAL_COMPILE_THROTTLE_MS - elapsed);
     }
+  } else if (input.final) {
+    clearPendingCompileTimer(outputId);
+    lastCompileAtByOutputId.delete(outputId);
+  }
+
+  if (deferredCompileDelayMs !== null) {
+    scheduleDeferredDeliverableCompile(outputId, deferredCompileDelayMs);
   }
 
   const resolvedTitle =
@@ -525,12 +632,33 @@ export function upsertSpatialDeliverableFromLiveOutput(
     if (next.length > MAX_SPATIAL_DELIVERABLES) {
       // Evict oldest completed card first so in-progress parallel builds are never dropped
       const evictIdx = next.findIndex((item) => item.final && !item.synthesizing);
-      next.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+      const [evicted] = next.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+      if (evicted) {
+        clearPendingCompileTimer(evicted.outputId);
+        lastCompileAtByOutputId.delete(evicted.outputId);
+      }
     }
     activeDeliverables = next;
   }
 
-  emitChange();
+  const visibleStateChanged =
+    !prevForId ||
+    prevForId.kind !== nextDeliverable.kind ||
+    prevForId.document !== nextDeliverable.document ||
+    prevForId.title !== nextDeliverable.title ||
+    prevForId.scopeKey !== nextDeliverable.scopeKey ||
+    prevForId.html !== nextDeliverable.html ||
+    prevForId.previewUrl !== nextDeliverable.previewUrl ||
+    prevForId.synthesizing !== nextDeliverable.synthesizing ||
+    prevForId.streaming !== nextDeliverable.streaming ||
+    prevForId.final !== nextDeliverable.final ||
+    prevForId.sources !== nextDeliverable.sources ||
+    prevForId.savedOutputPath !== nextDeliverable.savedOutputPath ||
+    prevForId.startedAt !== nextDeliverable.startedAt;
+
+  if (visibleStateChanged) {
+    emitChange();
+  }
   return nextDeliverable;
 }
 
@@ -584,10 +712,16 @@ function isUnfinishedSynthesizingDeliverable(item: SpatialDeliverableItem | null
  * or all unfinished items when Live Voice turns off) while preserving completed deliverables untouched.
  */
 export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
+  if (outputId) {
+    clearPendingCompileTimer(outputId);
+    lastCompileAtByOutputId.delete(outputId);
+  }
   let changed = false;
   const remaining: SpatialDeliverableItem[] = [];
   for (const item of activeDeliverables) {
     if ((!outputId || item.outputId === outputId) && isUnfinishedSynthesizingDeliverable(item)) {
+      clearPendingCompileTimer(item.outputId);
+      lastCompileAtByOutputId.delete(item.outputId);
       dismissedOutputIds.add(item.outputId);
       changed = true;
     } else {
@@ -604,6 +738,8 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
     (!outputId || lastStashedDeliverable.outputId === outputId) &&
     isUnfinishedSynthesizingDeliverable(lastStashedDeliverable)
   ) {
+    clearPendingCompileTimer(lastStashedDeliverable.outputId);
+    lastCompileAtByOutputId.delete(lastStashedDeliverable.outputId);
     dismissedOutputIds.add(lastStashedDeliverable.outputId);
     updateStashedSnapshot(null, false);
     changed = true;
@@ -618,6 +754,8 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
 
 export function dismissSpatialDeliverable(outputId?: string): void {
   if (outputId) {
+    clearPendingCompileTimer(outputId);
+    lastCompileAtByOutputId.delete(outputId);
     dismissedOutputIds.add(outputId);
     const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
     if (idx < 0) return;
@@ -627,6 +765,7 @@ export function dismissSpatialDeliverable(outputId?: string): void {
     emitChange();
     return;
   }
+  clearAllPendingCompileTimers();
   if (activeDeliverables.length === 0) return;
   const last = activeDeliverables[activeDeliverables.length - 1] ?? null;
   for (const item of activeDeliverables) {
@@ -640,6 +779,7 @@ export function dismissSpatialDeliverable(outputId?: string): void {
 }
 
 export function resetSpatialDeliverableForTest(): void {
+  clearAllPendingCompileTimers();
   activeDeliverables = [];
   cachedStageSources = [];
   liveCanvasActivity = IDLE_LIVE_ACTIVITY;

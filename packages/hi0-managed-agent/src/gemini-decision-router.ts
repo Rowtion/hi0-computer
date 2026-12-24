@@ -22,7 +22,10 @@ export const GOOGLE_AUTO_ROUTING_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'gemini-auto',
 ]);
 
-const DEFAULT_DECISION_TIMEOUT_MS = 1_600;
+const DEFAULT_DECISION_TIMEOUT_MS = 800;
+const MIN_FALLBACK_BUDGET_MS = 120;
+const DEFAULT_ENDPOINT_COOLDOWN_MS = 30_000;
+const DEFAULT_ENDPOINT_FAILURE_THRESHOLD = 2;
 const DEFAULT_CARBON_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_CARBON_TURNS_PER_WINDOW = 12;
 const MAX_TRACKED_SESSIONS = 128;
@@ -93,7 +96,7 @@ export interface RecordRoutedTurnOutcomeInput {
 
 export interface GeminiDecisionRouterOptions {
   fetchImpl?: typeof fetch | FxFetch;
-  /** Per-request router timeout in ms (defaults to `1600` ms). */
+  /** Total per-turn router timeout budget in ms across attempts (defaults to `800` ms). */
   timeoutMs?: number;
   /** Rolling fair-use window duration for `gemini-4-carbon` turns (defaults to `24h`). */
   carbonWindowMs?: number;
@@ -410,6 +413,10 @@ export class GeminiDecisionRouter {
   private readonly carbonTurnTimestamps = new Map<string, number[]>();
   private readonly sessionLedgers = new Map<string, SessionRoutingLedger>();
   private readonly preferredDecisionModelByEndpoint = new Map<string, string>();
+  private readonly endpointHealth = new Map<
+    string,
+    { consecutiveFailures: number; cooldownUntil: number }
+  >();
 
   constructor(options: GeminiDecisionRouterOptions = {}) {
     this.fetchFn = options.fetchImpl
@@ -537,6 +544,7 @@ export class GeminiDecisionRouter {
     apiKey: string;
     decisionModel: string;
     routerInput: string;
+    timeoutMs: number;
     parentSignal?: AbortSignal;
   }): Promise<
     | {
@@ -547,16 +555,24 @@ export class GeminiDecisionRouter {
     | {
         ok: false;
         modelUnsupported: boolean;
+        transportOrTimeoutFailure: boolean;
       }
   > {
+    if (params.timeoutMs <= 0) {
+      return { ok: false, modelUnsupported: false, transportOrTimeoutFailure: true };
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, params.timeoutMs);
     timer.unref?.();
     const onParentAbort = () => controller.abort();
     if (params.parentSignal) {
       if (params.parentSignal.aborted) {
         clearTimeout(timer);
-        return { ok: false, modelUnsupported: false };
+        return { ok: false, modelUnsupported: false, transportOrTimeoutFailure: false };
       }
       params.parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
@@ -586,7 +602,7 @@ export class GeminiDecisionRouter {
         const modelUnsupported =
           (response.status === 404 || response.status === 400) &&
           /model|not\s+found|not\s+supported|invalid|gemini-decision/i.test(errBody);
-        return { ok: false, modelUnsupported };
+        return { ok: false, modelUnsupported, transportOrTimeoutFailure: false };
       }
 
       const json = (await response.json()) as {
@@ -594,7 +610,7 @@ export class GeminiDecisionRouter {
         usage?: { total_input_tokens?: unknown; total_tokens?: unknown };
       };
       if (!json || typeof json !== 'object' || !json.answers || typeof json.answers !== 'object') {
-        return { ok: false, modelUnsupported: false };
+        return { ok: false, modelUnsupported: false, transportOrTimeoutFailure: false };
       }
 
       const rawIn = json.usage?.total_input_tokens ?? json.usage?.total_tokens;
@@ -606,7 +622,8 @@ export class GeminiDecisionRouter {
         ...(inputTokens !== undefined ? { inputTokens } : {}),
       };
     } catch {
-      return { ok: false, modelUnsupported: false };
+      const transportOrTimeoutFailure = timedOut || !params.parentSignal?.aborted;
+      return { ok: false, modelUnsupported: false, transportOrTimeoutFailure };
     } finally {
       clearTimeout(timer);
       if (params.parentSignal) {
@@ -637,54 +654,77 @@ export class GeminiDecisionRouter {
     const apiKey = input.apiKey.trim();
     if (apiKey && (cleanPrompt.length > 0 || imageCount > 0)) {
       const endpoint = normalizeDecisionsEndpoint(input.baseUrl);
-      const routerInput = formatRouterDecisionInput({
-        promptText: cleanPrompt,
-        imageCount,
-        ledger,
-      });
+      const health = this.endpointHealth.get(endpoint);
+      const inCooldown = health !== undefined && this.nowFn() < health.cooldownUntil;
 
-      const preferredModel =
-        this.preferredDecisionModelByEndpoint.get(endpoint) ?? GEMINI_DECISION_PRIMARY_MODEL;
-      const candidateModels =
-        preferredModel === GEMINI_DECISION_PRIMARY_MODEL
-          ? [GEMINI_DECISION_PRIMARY_MODEL, GEMINI_DECISION_FALLBACK_MODEL]
-          : [preferredModel];
-
-      for (const candidateModel of candidateModels) {
-        const res = await this.fetchDecisionsOnce({
-          endpoint,
-          apiKey,
-          decisionModel: candidateModel,
-          routerInput,
-          parentSignal: input.signal,
+      if (!inCooldown) {
+        const routerInput = formatRouterDecisionInput({
+          promptText: cleanPrompt,
+          imageCount,
+          ledger,
         });
-        if (res.ok) {
-          source = 'decisions_api';
-          decisionModelUsed = candidateModel;
-          inputTokens = res.inputTokens;
-          this.preferredDecisionModelByEndpoint.set(endpoint, candidateModel);
-          signals = {
-            needsFrontierModel: parseNoulAnswer(
-              res.answers.needs_frontier_model,
-              heuristicSignals.needsFrontierModel,
-            ),
-            needsDeepThinkingEffort: parseNoulAnswer(
-              res.answers.needs_deep_thinking_effort,
-              heuristicSignals.needsDeepThinkingEffort,
-            ),
-            explicitDeepOrAuditIntent: parseNoulAnswer(
-              res.answers.explicit_deep_or_audit_intent,
-              heuristicSignals.explicitDeepOrAuditIntent,
-            ),
-            userCorrectionOrRetrySignal: parseNoulAnswer(
-              res.answers.user_correction_or_retry_signal,
-              heuristicSignals.userCorrectionOrRetrySignal,
-            ),
-          };
-          break;
-        }
-        if (!res.modelUnsupported) {
-          break;
+
+        const preferredModel =
+          this.preferredDecisionModelByEndpoint.get(endpoint) ?? GEMINI_DECISION_PRIMARY_MODEL;
+        const candidateModels =
+          preferredModel === GEMINI_DECISION_PRIMARY_MODEL
+            ? [GEMINI_DECISION_PRIMARY_MODEL, GEMINI_DECISION_FALLBACK_MODEL]
+            : [preferredModel];
+
+        const deadlineAt = startedAt + this.timeoutMs;
+        for (let i = 0; i < candidateModels.length; i += 1) {
+          const candidateModel = candidateModels[i];
+          const remainingMs = Math.max(0, deadlineAt - this.nowFn());
+          if (i === 0 ? remainingMs <= 0 : remainingMs < MIN_FALLBACK_BUDGET_MS) {
+            break;
+          }
+
+          const res = await this.fetchDecisionsOnce({
+            endpoint,
+            apiKey,
+            decisionModel: candidateModel,
+            routerInput,
+            timeoutMs: remainingMs,
+            parentSignal: input.signal,
+          });
+          if (res.ok) {
+            source = 'decisions_api';
+            decisionModelUsed = candidateModel;
+            inputTokens = res.inputTokens;
+            this.preferredDecisionModelByEndpoint.set(endpoint, candidateModel);
+            this.endpointHealth.delete(endpoint);
+            signals = {
+              needsFrontierModel: parseNoulAnswer(
+                res.answers.needs_frontier_model,
+                heuristicSignals.needsFrontierModel,
+              ),
+              needsDeepThinkingEffort: parseNoulAnswer(
+                res.answers.needs_deep_thinking_effort,
+                heuristicSignals.needsDeepThinkingEffort,
+              ),
+              explicitDeepOrAuditIntent: parseNoulAnswer(
+                res.answers.explicit_deep_or_audit_intent,
+                heuristicSignals.explicitDeepOrAuditIntent,
+              ),
+              userCorrectionOrRetrySignal: parseNoulAnswer(
+                res.answers.user_correction_or_retry_signal,
+                heuristicSignals.userCorrectionOrRetrySignal,
+              ),
+            };
+            break;
+          }
+          if (res.transportOrTimeoutFailure) {
+            const prevFailures = this.endpointHealth.get(endpoint)?.consecutiveFailures ?? 0;
+            const consecutiveFailures = prevFailures + 1;
+            const cooldownUntil =
+              consecutiveFailures >= DEFAULT_ENDPOINT_FAILURE_THRESHOLD
+                ? this.nowFn() + DEFAULT_ENDPOINT_COOLDOWN_MS
+                : 0;
+            this.endpointHealth.set(endpoint, { consecutiveFailures, cooldownUntil });
+          }
+          if (!res.modelUnsupported) {
+            break;
+          }
         }
       }
     }
