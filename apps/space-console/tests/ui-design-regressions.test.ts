@@ -1333,6 +1333,108 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(macShellSwift, /windowDidExitFullScreen/);
 });
 
+test('WCAG 2.2 SC 2.5.8: --hi0-target-min 24px token and hit-area expansion cover all compact buttons', () => {
+  const generatedTokens = readFileSync(
+    resolve(consoleRoot, 'src/styles/generated-tokens.css'),
+    'utf8',
+  );
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  assert.match(generatedTokens, /--hi0-target-min:\s*24px;/);
+  assert.match(tokensCss, /--hi0-target-min:\s*24px;/);
+
+  const hierCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/activity-hierarchy.css'),
+    'utf8',
+  );
+  assert.match(
+    hierCss,
+    /\.hi0-hier__segment\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(hierCss, /\.hi0-hier__segment-track\s*\{[^}]*height:\s*3\.5px;/s);
+  assert.match(
+    hierCss,
+    /\.hi0-hier__copy-btn\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(hierCss, /\.hi0-hier__copy-btn:focus-visible/);
+
+  const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
+  assert.match(
+    activityCss,
+    /\.hi0-act-segment\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(activityCss, /\.hi0-act-segment__track\s*\{[^}]*height:\s*4px;/s);
+  assert.match(
+    activityCss,
+    /\.hi0-act-console__tab\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(activityCss, /\.hi0-act-console__tab:focus-visible/);
+
+  const timelineSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/ActivityTimeline.tsx'),
+    'utf8',
+  );
+  assert.match(timelineSrc, /className="hi0-hier__segment-track"/);
+  assert.match(timelineSrc, /className="hi0-act-segment__track"/);
+
+  const networkSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/NetworkSettingsSection.tsx'),
+    'utf8',
+  );
+  assert.match(networkSrc, /className="hi0-mcp-caps__chip-remove"/);
+  assert.doesNotMatch(networkSrc, /padding:\s*0,\s*border:\s*'none'/);
+
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(
+    settingsCss,
+    /\.hi0-mcp-caps__chip-remove\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(settingsCss, /\.hi0-mcp-caps__chip-remove:focus-visible/);
+  assert.match(
+    settingsCss,
+    /\.hi0-macset__wp-custom-act\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  assert.match(
+    browserCss,
+    /\.hi0-browser-nav-error__close\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    browserCss,
+    /\.hi0-browser-download-toast__close\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-launcher__spotlight-clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(consoleCss, /\.hi0-launcher__spotlight-clear:focus-visible/);
+  assert.match(
+    consoleCss,
+    /\.hi0-launcher__tile-menu\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  const liveStreamCss = readFileSync(
+    resolve(consoleRoot, 'src/components/stage-live-stream.css'),
+    'utf8',
+  );
+  assert.match(
+    liveStreamCss,
+    /\.hi0-live-stream__expand\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(liveStreamCss, /\.hi0-live-stream__expand:focus-visible/);
+
+  const idleHomeCss = readFileSync(
+    resolve(consoleRoot, 'src/components/space-idle-home.css'),
+    'utf8',
+  );
+  assert.match(
+    idleHomeCss,
+    /\.hi0-idle-home__activity-link\s*\{[^}]*min-width:\s*var\(--hi0-target-min(?:,\s*24px)?\);[^}]*min-height:\s*var\(--hi0-target-min(?:,\s*24px)?\);/s,
+  );
+});
+
 test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi0-fs-exit-zone stays below and gated by overlays', async () => {
   // 1. Shared z-index tokens exist in tokens.css with strict layering order below onboarding (6000) and Windows controls (6200)
   const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');

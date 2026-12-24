@@ -449,6 +449,14 @@ export function runDesignSystemChecks(opts = {}) {
   const consoleTokensPath = resolve(repoRoot, 'apps/space-console/src/styles/generated-tokens.css');
   if (existsSync(consoleTokensPath)) {
     const consoleCss = readFileSync(consoleTokensPath, 'utf8');
+    if (tokens.control?.targetMin) {
+      const targetDecl = `--hi0-target-min: ${tokens.control.targetMin};`;
+      if (!consoleCss.includes(targetDecl)) {
+        failures.push(
+          `[TOKENS DRIFT] apps/space-console/src/styles/generated-tokens.css missing "${targetDecl}" (run pnpm design:build)`,
+        );
+      }
+    }
     for (const [k, v] of Object.entries(tokens.control?.height || {})) {
       const decl = `--control-height-${k}: ${v};`;
       if (!consoleCss.includes(decl)) {
