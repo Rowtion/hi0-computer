@@ -2555,68 +2555,82 @@ export class HostBrowserManager {
     waitingForDebugger: boolean,
   ): Promise<void> {
     try {
+      const setupCalls: Promise<unknown>[] = [];
+
       // Layer 1: Block forbidden local/internal URL schemes on EVERY target (pages, iframes, workers)
-      await this.sendRaw(
-        'Fetch.enable',
-        { patterns: HOST_BROWSER_BLOCKED_FETCH_PATTERNS as unknown as Record<string, unknown>[] },
-        sessionId,
-      ).catch(() => undefined);
+      setupCalls.push(
+        this.sendRaw(
+          'Fetch.enable',
+          { patterns: HOST_BROWSER_BLOCKED_FETCH_PATTERNS as unknown as Record<string, unknown>[] },
+          sessionId,
+        ).catch(() => undefined),
+      );
 
       // Layer 1b: Normalize `HeadlessChrome/` -> `Chrome/` UA with full UA-CH metadata so Sec-CH-UA stays intact
       if (this.normalizedUaOverride) {
-        await this.sendRaw(
-          'Emulation.setUserAgentOverride',
-          this.normalizedUaOverride as unknown as Record<string, unknown>,
-          sessionId,
-          5_000,
-        ).catch(() => undefined);
+        setupCalls.push(
+          this.sendRaw(
+            'Emulation.setUserAgentOverride',
+            this.normalizedUaOverride as unknown as Record<string, unknown>,
+            sessionId,
+            5_000,
+          ).catch(() => undefined),
+        );
       }
 
       if (info.type === 'page') {
         // Layer 2: Auto-attach child OOPIFs & dedicated workers paused so they inherit Fetch fence
-        await this.sendRaw(
-          'Target.setAutoAttach',
-          { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
-          sessionId,
-        ).catch(() => undefined);
+        setupCalls.push(
+          this.sendRaw(
+            'Target.setAutoAttach',
+            { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+            sessionId,
+          ).catch(() => undefined),
+        );
 
         // Layer 3: Enable Page, Runtime, and Network domains & intercept native OS file chooser dialogs
-        await this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined);
-        await this.sendRaw('Runtime.enable', {}, sessionId).catch(() => undefined);
-        await this.sendRaw('Network.enable', { maxPostDataSize: 0 }, sessionId).catch(
-          () => undefined,
+        setupCalls.push(this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined));
+        setupCalls.push(this.sendRaw('Runtime.enable', {}, sessionId).catch(() => undefined));
+        setupCalls.push(
+          this.sendRaw('Network.enable', { maxPostDataSize: 0 }, sessionId).catch(() => undefined),
         );
-        await this.sendRaw(
-          'Page.setInterceptFileChooserDialog',
-          { enabled: true },
-          sessionId,
-        ).catch(() => undefined);
+        setupCalls.push(
+          this.sendRaw('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId).catch(
+            () => undefined,
+          ),
+        );
 
         // Layer 4: Align viewport metrics & preferred color scheme immediately
         const vpSig = this.currentViewportSig();
-        await this.sendRaw(
-          'Emulation.setDeviceMetricsOverride',
-          {
-            width: this.viewport.width,
-            height: this.viewport.height,
-            deviceScaleFactor: this.viewport.dpr,
-            mobile: false,
-          },
-          sessionId,
-        )
-          .then(() => {
-            this.tabViewportSig.set(info.targetId, vpSig);
-          })
-          .catch(() => undefined);
-        if (this.colorScheme) {
-          await this.sendRaw(
-            'Emulation.setEmulatedMedia',
-            { features: [{ name: 'prefers-color-scheme', value: this.colorScheme }] },
+        setupCalls.push(
+          this.sendRaw(
+            'Emulation.setDeviceMetricsOverride',
+            {
+              width: this.viewport.width,
+              height: this.viewport.height,
+              deviceScaleFactor: this.viewport.dpr,
+              mobile: false,
+            },
             sessionId,
-            5_000,
-          ).catch(() => undefined);
+          )
+            .then(() => {
+              this.tabViewportSig.set(info.targetId, vpSig);
+            })
+            .catch(() => undefined),
+        );
+        if (this.colorScheme) {
+          setupCalls.push(
+            this.sendRaw(
+              'Emulation.setEmulatedMedia',
+              { features: [{ name: 'prefers-color-scheme', value: this.colorScheme }] },
+              sessionId,
+              5_000,
+            ).catch(() => undefined),
+          );
         }
       }
+
+      await Promise.all(setupCalls);
     } finally {
       if (waitingForDebugger) {
         await this.sendRaw('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
