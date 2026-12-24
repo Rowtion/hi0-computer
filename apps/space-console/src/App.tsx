@@ -3262,7 +3262,6 @@ export function App() {
             entries={activityEntries}
             liveHierarchies={liveHierarchies}
             recentOutputs={recentOutputs}
-            unseenOutputsCount={unseenOutputsCount}
             recentClientCount={recentMcpClients.length}
             mcpClientsLoaded={agentStatusLoaded}
             connectedAgentCount={connectedAgentCount}
@@ -3291,7 +3290,6 @@ export function App() {
             onPauseAgent={handlePauseAgent}
             onResumeAgent={handleResumeAgent}
             onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-            onViewOutputs={() => markOutputsSeen()}
             onExpandWindow={() => {
               setActivityDrawerOpen(false);
               openNativeApp('activity');
@@ -3314,7 +3312,34 @@ export function App() {
         embedMode={embedMode}
         connectedAgents={idleConnectedAgents}
         mcpClientsLoaded={agentStatusLoaded}
-        recentOutputs={recentOutputs}
+        latestRun={
+          liveHierarchies[0]
+            ? {
+                title:
+                  liveHierarchies[0].traceTitle?.trim() ||
+                  liveHierarchies[0].turnTitle?.trim() ||
+                  liveHierarchies[0].phases[liveHierarchies[0].phases.length - 1]?.title ||
+                  t('activity.defaultRunTitle'),
+                stepCount: liveHierarchies[0].stepCount,
+                status: liveHierarchies[0].turnStatus === 'running' ? 'running' : 'ok',
+              }
+            : activityEntries[0]
+              ? {
+                  title:
+                    activityEntries[0].traceTitle?.trim() ||
+                    formatActivitySummary(activityEntries[0], locale),
+                  stepCount: activityEntries.length,
+                  status: activityEntries[0].status === 'running' ? 'running' : 'ok',
+                }
+              : managedAgent.sessions[0]
+                ? {
+                    title:
+                      managedAgent.sessions[0].title.trim() ||
+                      t('managed.reopenSessionFallback'),
+                    status: managedAgent.sessions[0].status === 'running' ? 'running' : 'ok',
+                  }
+                : null
+        }
         managedConfigured={managedAgent.configured}
         managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
         managedLatestSession={managedAgent.sessions[0] ?? null}
@@ -3329,20 +3354,12 @@ export function App() {
           managedAgent.reopenStageSession(sessionId);
           requestOrbStage('panel');
         }}
-        onLaunchBrowser={() => void launchApp('chromium')}
-        onLaunchTerminal={() => void launchApp('foot')}
-        onOpenOutputs={() => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity');
-        }}
         onOpenActivity={() => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
           openNativeApp('activity', null);
         }}
         onOpenMcpSettings={() => openSettingsAt('mcp')}
-        onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
         onOpenServiceUrl={(url) => {
           if (hostBrowserOpenRef.current) {
             void hostBrowserOpenRef.current(url);

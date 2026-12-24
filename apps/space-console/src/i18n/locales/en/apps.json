@@ -117,6 +117,8 @@
   "activity.run.copyLog": "Copy run log",
   "activity.run.deliverables_one": "{{count}} file",
   "activity.run.deliverables_other": "{{count}} files",
+  "activity.run.moreDeliverables_one": "+{{count}} more file",
+  "activity.run.moreDeliverables_other": "+{{count}} more files",
   "activity.history.earlier": "Earlier",
   "activity.fullscreen.closeAria": "Close Activity (Esc)",
   "activity.defaultRunTitle": "Agent Run",

@@ -60,6 +60,7 @@ export interface Hi0ActivityAppProps {
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onOpenOutputs?: () => void;
   onOpenMcpSettings?: () => void;
   onOpenAgentSettings?: () => void;
 }
@@ -93,6 +94,7 @@ interface RunStory {
   deliverables: RunDeliverable[];
 }
 
+const RUN_DELIVERABLES_PREVIEW_LIMIT = 8;
 const RAIL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 36, mass: 0.8 };
 const PILL_SPRING = { type: 'spring' as const, stiffness: 480, damping: 35, mass: 0.72 };
 const EXPAND_SPRING = { type: 'spring' as const, stiffness: 380, damping: 34, mass: 0.78 };
@@ -183,6 +185,7 @@ export function Hi0ActivityApp({
   initialManagedSessionId = null,
   searchFocusSignal = 0,
   onOpenOutput,
+  onOpenOutputs,
   onOpenMcpSettings,
   onOpenAgentSettings,
 }: Hi0ActivityAppProps) {
@@ -205,6 +208,7 @@ export function Hi0ActivityApp({
   const [autoNarrow, setAutoNarrow] = useState(false);
 
   const [expandedHistoryRuns, setExpandedHistoryRuns] = useState<Record<string, boolean>>({});
+  const [expandedDeliverableRuns, setExpandedDeliverableRuns] = useState<Record<string, boolean>>({});
   const [copiedKeys, setCopiedKeys] = useState<Record<string, boolean>>({});
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -582,9 +586,18 @@ export function Hi0ActivityApp({
       };
     });
 
+    const isDeliverablesExpanded = Boolean(expandedDeliverableRuns[story.traceId]);
+    const visibleDeliverables = isDeliverablesExpanded
+      ? story.deliverables
+      : story.deliverables.slice(0, RUN_DELIVERABLES_PREVIEW_LIMIT);
+    const hiddenDeliverablesCount = Math.max(
+      0,
+      story.deliverables.length - visibleDeliverables.length,
+    );
+
     return (
       <div className="hi0-act-deliverables">
-        {story.deliverables.slice(0, 8).map((item) => (
+        {visibleDeliverables.map((item) => (
           <button
             key={item.relPath}
             type="button"
@@ -622,6 +635,25 @@ export function Hi0ActivityApp({
             <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
           </button>
         ))}
+        {hiddenDeliverablesCount > 0 ? (
+          <button
+            type="button"
+            className="hi0-act-deliverable hi0-act-deliverable--overflow"
+            data-action="deliverables-overflow"
+            onClick={() => {
+              if (onOpenOutputs) {
+                onOpenOutputs();
+              } else {
+                setExpandedDeliverableRuns((prev) => ({ ...prev, [story.traceId]: true }));
+              }
+            }}
+          >
+            <span className="hi0-act-deliverable__overflow-label">
+              {tp('activity.run.moreDeliverables', hiddenDeliverablesCount)}
+            </span>
+            <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
+          </button>
+        ) : null}
       </div>
     );
   }
