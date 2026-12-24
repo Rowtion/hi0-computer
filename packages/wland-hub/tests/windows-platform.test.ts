@@ -43,6 +43,7 @@ import { createHubServer } from '../src/server.js';
 import { WslRuntimeInstaller } from '../src/wsl-runtime-installer.js';
 import {
   buildWslInstallPowerShellScript,
+  evaluateWslInstallOutcome,
   parseWslInstallScriptResult,
   toWslDistroName,
   WSL2_KERNEL_UPDATE_MSI_URL,
@@ -595,6 +596,140 @@ test('buildWslInstallPowerShellScript builds offline DISM + official WSL 2 MSI C
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+test('buildWslInstallPowerShellScript quotes spaced/apostrophe MSI paths, allows modern MSI fallback, and gates legacy kernel on OS build < 22000', () => {
+  const spacedPath =
+    "C:\\Users\\O'Brien Jane\\AppData\\Local\\Hi0\\downloads\\wsl-2.7.14.0-x64.msi";
+  const script = buildWslInstallPowerShellScript({
+    resultPath: "C:\\Users\\O'Brien Jane\\AppData\\Local\\Temp\\hi0-wsl-result.json",
+    msiTempPath: "C:\\Windows\\Temp\\hi0-wsl-update.msi",
+    needsKernelUpdate: false,
+    preDownloadedMsiPath: spacedPath,
+  });
+
+  // Single-quote PowerShell escaping preserved for paths with both spaces and apostrophes
+  assert.ok(
+    script.includes(
+      "$preDownloadedMsi = 'C:\\Users\\O''Brien Jane\\AppData\\Local\\Hi0\\downloads\\wsl-2.7.14.0-x64.msi'",
+    ),
+  );
+
+  // All three msiexec.exe invocations pass a single double-quoted argument string, never an unquoted array
+  assert.doesNotMatch(script, /-ArgumentList\s+@\(\s*"\/i"/);
+  assert.ok(
+    script.includes(
+      'Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $preDownloadedMsi + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    ),
+  );
+
+  // No premature $preMsiHandled gate blocking fallback to modern MSI download on pre-downloaded MSI failure
+  assert.ok(!script.includes('$preMsiHandled'));
+  assert.match(script, /if \(-not \$kernelOk\) \{\r?\n\s+foreach \(\$url in \$modernMsiUrls\)/);
+
+  // Legacy Windows 10 kernel fallback is gated on OS build < 22000
+  assert.ok(script.includes('[int][System.Environment]::OSVersion.Version.Build'));
+  assert.match(script, /if \(-not \$kernelOk -and \$osBuild -gt 0 -and \$osBuild -lt 22000\)/);
+});
+
+test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization error, and unavailable runtime outcomes', () => {
+  // 1. Ready: postDiag.available === true
+  const ready = evaluateWslInstallOutcome(
+    { ok: true, needsReboot: false, method: 'pre-downloaded-wsl-msi', exitCode: 0 },
+    { available: true },
+  );
+  assert.deepEqual(ready, {
+    ok: true,
+    needsReboot: false,
+    output: 'Windows 隔离沙盒已就绪。',
+  });
+
+  // 2. Reboot required via report.needsReboot (e.g. DISM or msiexec exit code 3010)
+  const reportReboot = evaluateWslInstallOutcome(
+    {
+      ok: true,
+      needsReboot: true,
+      method: 'pre-downloaded-wsl-msi',
+      exitCode: 0,
+      output: 'pre-downloaded WSL msiexec exit code: 3010',
+    },
+    { available: false, message: '未检测到 WSL2 运行组件' },
+  );
+  assert.equal(reportReboot.ok, true);
+  assert.equal(reportReboot.needsReboot, true);
+  assert.match(reportReboot.output, /重启/);
+
+  // 3. Reboot required via postDiag.needsReboot
+  const diagReboot = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 1 },
+    { available: false, needsReboot: true, message: 'WSL2 已安装，请重启 Windows 后重新打开 Hi0。' },
+  );
+  assert.equal(diagReboot.ok, true);
+  assert.equal(diagReboot.needsReboot, true);
+
+  // 4. Reboot required via 3010 / reboot text in output
+  const textReboot = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 3010, output: 'DISM returned 3010' },
+    { available: false },
+  );
+  assert.equal(textReboot.ok, true);
+  assert.equal(textReboot.needsReboot, true);
+
+  // 5. BIOS virtualization error (0x80370102) takes precedence over reboot text in postDiag.message
+  const bios0x8037 = evaluateWslInstallOutcome(
+    { ok: true, needsReboot: false, method: 'microsoft-modern-wsl-msi', exitCode: 0 },
+    {
+      available: false,
+      needsReboot: true,
+      message:
+        'WSL2 虚拟化未启用（0x80370102）：请在 BIOS/UEFI 中开启虚拟化（Intel VT-x / AMD-V），并在 Windows 功能中启用“虚拟机平台”后重启电脑。',
+    },
+  );
+  assert.equal(bios0x8037.ok, false);
+  assert.equal(bios0x8037.needsReboot, false);
+  assert.match(bios0x8037.output, /BIOS/);
+
+  // 6. BIOS virtualization error (HCS_E_HYPERV_NOT_INSTALLED) in report.output
+  const biosHcs = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, output: 'Error: HCS_E_HYPERV_NOT_INSTALLED' },
+    { available: false },
+  );
+  assert.equal(biosHcs.ok, false);
+  assert.equal(biosHcs.needsReboot, false);
+  assert.match(biosHcs.output, /BIOS/);
+
+  // 7. Unavailable runtime when report.ok is true and no reboot is needed -> ok: false with diagnostic message
+  const unavailable = evaluateWslInstallOutcome(
+    { ok: true, needsReboot: false, method: 'microsoft-cdn-msi', exitCode: 0, output: 'done' },
+    {
+      available: false,
+      message: '未检测到 WSL2 运行组件，点击“一键启用 WSL2”将在后台静默安装，无需手动操作黑框。',
+    },
+  );
+  assert.deepEqual(unavailable, {
+    ok: false,
+    needsReboot: false,
+    output: '未检测到 WSL2 运行组件，点击“一键启用 WSL2”将在后台静默安装，无需手动操作黑框。',
+  });
+
+  // 8. Generic failure without diagnostic message or reboot signal
+  const genericFail = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 1, output: 'msiexec failed with /norestart' },
+    { available: false },
+  );
+  assert.equal(genericFail.ok, false);
+  assert.equal(genericFail.needsReboot, false);
+  assert.match(genericFail.output, /自动配置未完成/);
 });
 
 test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and Inno Setup apply script', async () => {

@@ -422,7 +422,6 @@ export function buildWslInstallPowerShellScript(options: {
     '    $method = "existing-wsl-service"',
     '  }',
     '',
-    '  $preMsiHandled = $false',
     '  if (-not $kernelOk -and $preDownloadedMsi.Length -gt 0 -and (Test-Path $preDownloadedMsi)) {',
     '    try {',
     '      Add-Log ("==> Verifying pre-downloaded WSL 2 MSI: " + $preDownloadedMsi)',
@@ -430,8 +429,7 @@ export function buildWslInstallPowerShellScript(options: {
     '      if ($actualHash -ne $modernMsiSha256.ToLowerInvariant()) {',
     '        Add-Log ("Pre-downloaded MSI SHA-256 mismatch: " + $actualHash)',
     '      } else {',
-    '        $preMsiHandled = $true',
-    '        $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $preDownloadedMsi, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
+    '        $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $preDownloadedMsi + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '        $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '        Add-Log ("pre-downloaded WSL msiexec exit code: " + $mCode)',
     '        if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -448,7 +446,7 @@ export function buildWslInstallPowerShellScript(options: {
     '    }',
     '  }',
     '',
-    '  if (-not $kernelOk -and -not $preMsiHandled) {',
+    '  if (-not $kernelOk) {',
     '    foreach ($url in $modernMsiUrls) {',
     '      Add-Log ("==> Downloading official Microsoft WSL 2 MSI: " + $url)',
     '      if (Download-FileFast $url $msiPath) {',
@@ -459,7 +457,7 @@ export function buildWslInstallPowerShellScript(options: {
     '            Remove-Item -Force $msiPath -ErrorAction SilentlyContinue',
     '            continue',
     '          }',
-    '          $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $msiPath, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
+    '          $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '          Add-Log ("modern WSL msiexec exit code: " + $mCode)',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -490,7 +488,13 @@ export function buildWslInstallPowerShellScript(options: {
     '    }',
     '  }',
     '',
-    '  if (-not $kernelOk) {',
+    '  $osBuild = 0',
+    '  try {',
+    '    $osBuild = [int][System.Environment]::OSVersion.Version.Build',
+    '  } catch {',
+    '    $osBuild = 0',
+    '  }',
+    '  if (-not $kernelOk -and $osBuild -gt 0 -and $osBuild -lt 22000) {',
     '    Add-Log ("==> Fallback: downloading legacy Microsoft Azure CDN WSL2 kernel update: " + $legacyMsiUrl)',
     '    try {',
     '      if (Download-FileFast $legacyMsiUrl $msiPath) {',
@@ -503,7 +507,7 @@ export function buildWslInstallPowerShellScript(options: {
     '          $finalCode = 1',
     '        } else {',
     '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList @("/i", $msiPath, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
+    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '          Add-Log ("legacy msiexec exit code: " + $mCode)',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -521,6 +525,8 @@ export function buildWslInstallPowerShellScript(options: {
     '    } finally {',
     '      if (Test-Path $msiPath) { Remove-Item -Force $msiPath -ErrorAction SilentlyContinue }',
     '    }',
+    '  } elseif (-not $kernelOk) {',
+    '    Add-Log ("Skipping legacy Windows 10 WSL2 kernel fallback on OS build " + $osBuild)',
     '  }',
     '',
     '  if ($kernelOk -and -not $needsReboot -and (Test-ModernWslInstalled)) {',
@@ -572,6 +578,50 @@ export function parseWslInstallScriptResult(rawJson: string): WslInstallScriptRe
   } catch {
     return null;
   }
+}
+
+export function evaluateWslInstallOutcome(
+  report: WslInstallScriptResult,
+  postDiag: EngineDiagnostics,
+): { ok: boolean; needsReboot: boolean; output: string } {
+  if (postDiag.available) {
+    return {
+      ok: true,
+      needsReboot: false,
+      output: 'Windows 隔离沙盒已就绪。',
+    };
+  }
+
+  const combinedText = [postDiag.message, report.output].filter(Boolean).join('\n');
+
+  if (
+    /0x80370102|HCS_E_HYPERV_NOT_INSTALLED|virtualization.*bios|BIOS.*虚拟化|BIOS/i.test(
+      combinedText,
+    )
+  ) {
+    return {
+      ok: false,
+      needsReboot: false,
+      output: '当前电脑尚未开启硬件虚拟化，请在 BIOS 中启用虚拟化后重试。',
+    };
+  }
+
+  const rebootTextPresent = /\brestart|\breboot|\b3010\b|重新启动|重启/i.test(combinedText);
+  if (report.needsReboot || postDiag.needsReboot || rebootTextPresent) {
+    return {
+      ok: true,
+      needsReboot: true,
+      output: '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。',
+    };
+  }
+
+  return {
+    ok: false,
+    needsReboot: false,
+    output:
+      postDiag.message ||
+      '自动配置未完成，请重新运行 Hi0 安装程序或点击托盘「打开日志目录」查看详情。',
+  };
 }
 
 export class WslVmDriver extends BaseHttpGuestVmDriver {
@@ -889,32 +939,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           const postDiag = await this.getEngineDiagnostics().catch(
             (): EngineDiagnostics => ({ available: false, needsReboot: report.needsReboot }),
           );
-          if (report.ok || postDiag.available) {
-            const needsReboot = Boolean(report.needsReboot || postDiag.needsReboot || !postDiag.available);
-            return {
-              ok: true,
-              needsReboot,
-              output: needsReboot
-                ? '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。'
-                : 'Windows 隔离沙盒已就绪。',
-            };
-          }
-          const rawOutput = report.output || postDiag.message || '';
-          const needsReboot = /restart|reboot|重新启动|重启|3010/i.test(rawOutput);
-          if (needsReboot) {
-            return {
-              ok: true,
-              needsReboot: true,
-              output: '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。',
-            };
-          }
-          return {
-            ok: false,
-            needsReboot: false,
-            output: /0x80370102|HCS_E_HYPERV_NOT_INSTALLED|BIOS/i.test(rawOutput)
-              ? '当前电脑尚未开启硬件虚拟化，请在 BIOS 中启用虚拟化后重试。'
-              : '自动配置未完成，请重新运行 Hi0 安装程序或点击托盘「打开日志目录」查看详情。',
-          };
+          return evaluateWslInstallOutcome(report, postDiag);
         }
 
         const rawLaunchErr = launchOutcome.stderr || launchOutcome.stdout;
@@ -944,9 +969,13 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           output: msg,
         };
       } finally {
-        rmSync(scriptPath, { force: true });
-        rmSync(resultPath, { force: true });
-        rmSync(msiTempPath, { force: true });
+        for (const tempPath of [scriptPath, resultPath, msiTempPath]) {
+          try {
+            rmSync(tempPath, { force: true });
+          } catch {
+            // Best-effort cleanup: ignore EPERM on Administrators-only %SystemRoot%\Temp
+          }
+        }
       }
     }
 
