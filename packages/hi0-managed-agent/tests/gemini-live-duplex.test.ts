@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { after, describe, it } from 'node:test';
 import type { Duplex } from 'node:stream';
 import {
@@ -2228,12 +2229,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       '</script></body></html>',
     ].join('\n');
 
-    const failedCheck = smokeTestInteractiveHtmlApp(brokenHtml);
+    const failedCheck = await smokeTestInteractiveHtmlApp(brokenHtml);
     assert.equal(failedCheck.ok, false);
     assert.match(failedCheck.error ?? '', /TypeError:.*reading '0'/);
     assert.match(failedCheck.error ?? '', /script line \d+/);
 
-    const passedCheck = smokeTestInteractiveHtmlApp(fixedHtml);
+    const passedCheck = await smokeTestInteractiveHtmlApp(fixedHtml);
     assert.equal(passedCheck.ok, true);
 
     // Verify ManagedDuplexSidecar automatically triggers a 1-shot repair pass when initial HTML fails smoke test
@@ -2283,21 +2284,77 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(promptsSeen.length, 2, 'Should trigger 1 repair turn after boot crash');
     assert.match(promptsSeen[1] ?? '', /<startup_error>/);
     assert.match(promptsSeen[1] ?? '', /TypeError/);
-    assert.equal(smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark')).ok, true);
+    assert.equal(
+      (await smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark'))).ok,
+      true,
+    );
 
     // P0-1 Security Regression: isolated child-process smoke test must block VM constructor escape
     // and terminate infinite loops in DOMContentLoaded / rAF callbacks without hanging host.
     const escapeHtml =
       '<!DOCTYPE html><html><body><script>const p = document.constructor.constructor("return process")(); p.exit(0);</script></body></html>';
-    const escapeCheck = smokeTestInteractiveHtmlApp(escapeHtml);
+    const escapeCheck = await smokeTestInteractiveHtmlApp(escapeHtml);
     assert.equal(escapeCheck.ok, false);
 
     const infiniteLoopHtml =
       '<!DOCTYPE html><html><body><script>document.addEventListener("DOMContentLoaded", () => { while (true) {} });</script></body></html>';
-    const loopCheck = smokeTestInteractiveHtmlApp(infiniteLoopHtml);
+    const loopCheck = await smokeTestInteractiveHtmlApp(infiniteLoopHtml);
     assert.equal(loopCheck.ok, false);
 
     await sidecar.close();
+  });
+
+  it('smokeTestInteractiveHtmlApp runs asynchronously without blocking the event loop and respects AbortSignal', async () => {
+    const validHtml =
+      '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillRect(0, 0, 10, 10);</script></body></html>';
+
+    const histogram = monitorEventLoopDelay({ resolution: 1 });
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks += 1;
+    }, 5);
+    histogram.enable();
+    try {
+      const result = await smokeTestInteractiveHtmlApp(validHtml);
+      assert.equal(result.ok, true);
+    } finally {
+      clearInterval(timer);
+      histogram.disable();
+    }
+
+    const maxDelayMs = histogram.max / 1e6;
+    assert.ok(
+      timerTicks >= 1,
+      `Expected concurrent timer to tick during async smoke test, got ${timerTicks} ticks`,
+    );
+    assert.ok(
+      maxDelayMs < 20,
+      `Expected max event-loop delay < 20 ms during async smoke test, got ${maxDelayMs.toFixed(2)} ms`,
+    );
+
+    // Pre-aborted signal returns cleanly without spawning
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortCheck = await smokeTestInteractiveHtmlApp(validHtml, {
+      signal: preAborted.signal,
+    });
+    assert.equal(preAbortCheck.ok, false);
+    assert.match(preAbortCheck.error ?? '', /AbortError/);
+
+    // In-flight abort cancels a long-running script well before the 800 ms timeout
+    const inflightController = new AbortController();
+    const slowHtml =
+      '<!DOCTYPE html><html><body><script>while (true) {}</script></body></html>';
+    const abortTimer = setTimeout(() => inflightController.abort(), 30);
+    try {
+      const inflightCheck = await smokeTestInteractiveHtmlApp(slowHtml, {
+        signal: inflightController.signal,
+      });
+      assert.equal(inflightCheck.ok, false);
+      assert.match(inflightCheck.error ?? '', /AbortError/);
+    } finally {
+      clearTimeout(abortTimer);
+    }
   });
 
   it('configures high-sensitivity auto VAD on gemini-live-1 WebRTC and emits deduped barge-in on post-stop user speech start', async () => {
