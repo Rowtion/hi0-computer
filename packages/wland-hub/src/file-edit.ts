@@ -138,7 +138,8 @@ export function applyTargetedFileEdits(
       if (edit.replaceAll) {
         const parts = current.split(edit.oldText);
         const occurrences = parts.length - 1;
-        const projectedLen = current.length + occurrences * (edit.newText.length - edit.oldText.length);
+        const projectedLen =
+          current.length + occurrences * (edit.newText.length - edit.oldText.length);
         if (projectedLen > 8 * 1024 * 1024) {
           return {
             ok: false,
@@ -172,9 +173,7 @@ export function applyTargetedFileEdits(
           };
         }
         current =
-          current.slice(0, firstIdx) +
-          edit.newText +
-          current.slice(firstIdx + edit.oldText.length);
+          current.slice(0, firstIdx) + edit.newText + current.slice(firstIdx + edit.oldText.length);
         appliedCount += 1;
       }
       continue;

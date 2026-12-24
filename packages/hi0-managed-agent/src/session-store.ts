@@ -413,7 +413,9 @@ export class ManagedSessionStore {
   private backfillMessageSearchIndex(): void {
     if (!this.fts5Enabled) return;
     const maxRow = this.db
-      .prepare('SELECT COALESCE(MAX(CAST(message_seq AS INTEGER)), 0) AS max_seq FROM managed_messages_fts')
+      .prepare(
+        'SELECT COALESCE(MAX(CAST(message_seq AS INTEGER)), 0) AS max_seq FROM managed_messages_fts',
+      )
       .get() as { max_seq?: number } | undefined;
     const maxIndexedSeq = typeof maxRow?.max_seq === 'number' ? maxRow.max_seq : 0;
     const pending = this.db
@@ -564,9 +566,9 @@ export class ManagedSessionStore {
   }
 
   private getSetting(key: string): string | null {
-    const row = this.db
-      .prepare('SELECT value FROM managed_settings WHERE key = ?')
-      .get(key) as { value: string } | undefined;
+    const row = this.db.prepare('SELECT value FROM managed_settings WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
     return row?.value ?? null;
   }
 
@@ -700,7 +702,11 @@ export class ManagedSessionStore {
             seen.add(id);
             infos.push(inferModelCapabilities(id, providerId, protocol, 'live'));
           }
-        } else if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+        } else if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { id?: unknown }).id === 'string'
+        ) {
           const obj = item as ManagedModelInfo;
           const id = obj.id.trim();
           if (id && !seen.has(id)) {
@@ -777,9 +783,7 @@ export class ManagedSessionStore {
       const preset = this.getPreset(pid);
       rowById.set(pid, row);
 
-      const protocol = row.protocol
-        ? normalizeRelayProtocol(row.protocol, pid)
-        : preset.protocol;
+      const protocol = row.protocol ? normalizeRelayProtocol(row.protocol, pid) : preset.protocol;
       const hasApiKey = Boolean(row.api_key && row.api_key.trim().length > 0);
       const masked = hasApiKey ? maskApiKey(row.api_key) : undefined;
       const oauthConnected = Boolean(
@@ -898,9 +902,7 @@ export class ManagedSessionStore {
     if (pid === 'custom' || isCustomProfileId(pid)) {
       const base = row?.base_url?.trim() ?? '';
       if (!base) return false;
-      return Boolean(
-        (row?.api_key && row.api_key.trim().length > 0) || isLoopbackUrl(base),
-      );
+      return Boolean((row?.api_key && row.api_key.trim().length > 0) || isLoopbackUrl(base));
     }
     return Boolean(row?.api_key && row.api_key.trim().length > 0);
   }
@@ -914,9 +916,7 @@ export class ManagedSessionStore {
     const preset = this.getPreset(pid);
     const effortMode = this.getEffortMode();
     const row = this.getRawCredentialRow(pid);
-    const protocol = row?.protocol
-      ? normalizeRelayProtocol(row.protocol, pid)
-      : preset.protocol;
+    const protocol = row?.protocol ? normalizeRelayProtocol(row.protocol, pid) : preset.protocol;
 
     const apiKey = row?.api_key && row.api_key.trim().length > 0 ? row.api_key.trim() : undefined;
     const oauth: StoredProviderOAuthToken | undefined =
@@ -963,8 +963,7 @@ export class ManagedSessionStore {
           ? rawPid
           : mintCustomProfileId(rawPid, update.label);
       } else {
-        resolvedTarget =
-          update.provider ?? update.activeProvider ?? this.getActiveProviderId();
+        resolvedTarget = update.provider ?? update.activeProvider ?? this.getActiveProviderId();
       }
 
       if (!isValidManagedProviderId(resolvedTarget)) {
@@ -972,8 +971,7 @@ export class ManagedSessionStore {
       }
 
       const desiredActive =
-        update.activeProvider ??
-        (update.setActive === true ? resolvedTarget : undefined);
+        update.activeProvider ?? (update.setActive === true ? resolvedTarget : undefined);
 
       if (desiredActive !== undefined) {
         if (!isValidManagedProviderId(desiredActive)) {
@@ -1015,29 +1013,27 @@ export class ManagedSessionStore {
 
       if (hasCredentialPatch) {
         const nextLabel =
-          update.label !== undefined
-            ? update.label.trim() || null
-            : existing?.label ?? null;
+          update.label !== undefined ? update.label.trim() || null : (existing?.label ?? null);
         const nextProtocol =
           update.protocol !== undefined
             ? normalizeRelayProtocol(update.protocol, resolvedTarget)
             : existing?.protocol
               ? normalizeRelayProtocol(existing.protocol, resolvedTarget)
-              : preset.protocol ?? null;
+              : (preset.protocol ?? null);
         const nextModel =
           update.model !== undefined
             ? update.model.trim() || preset.defaultModel
-            : existing?.model ?? preset.defaultModel;
+            : (existing?.model ?? preset.defaultModel);
         const nextBaseUrl =
           update.baseUrl !== undefined
             ? update.baseUrl.trim()
-            : existing?.base_url ?? preset.defaultBaseUrl;
+            : (existing?.base_url ?? preset.defaultBaseUrl);
         const nextApiKey =
           update.clearApiKey === true
             ? null
             : update.apiKey !== undefined
               ? update.apiKey.trim() || null
-              : existing?.api_key ?? null;
+              : (existing?.api_key ?? null);
 
         const nextDiscoveredJson =
           existing?.discovered_models_json ??
@@ -1046,10 +1042,8 @@ export class ManagedSessionStore {
             : cachedProbe?.models && cachedProbe.models.length > 0
               ? JSON.stringify(cachedProbe.models)
               : null);
-        const nextLatency =
-          existing?.last_latency_ms ?? cachedProbe?.lastLatencyMs ?? null;
-        const nextTestedAt =
-          existing?.last_tested_at ?? cachedProbe?.lastTestedAt ?? null;
+        const nextLatency = existing?.last_latency_ms ?? cachedProbe?.lastLatencyMs ?? null;
+        const nextTestedAt = existing?.last_tested_at ?? cachedProbe?.lastTestedAt ?? null;
         const createdAt = existing?.created_at ?? now;
 
         this.db
@@ -1141,16 +1135,15 @@ export class ManagedSessionStore {
       ...(input.effortMode !== undefined ? { effortMode: input.effortMode } : {}),
     });
 
-    const profile =
-      (config.customProfiles ?? []).find((p) => p.id === profileId) ?? {
-        id: profileId,
-        profileId,
-        label,
-        protocol,
-        baseUrl,
-        model,
-        hasApiKey: Boolean(config.configuredProviders[profileId]?.hasApiKey),
-      };
+    const profile = (config.customProfiles ?? []).find((p) => p.id === profileId) ?? {
+      id: profileId,
+      profileId,
+      label,
+      protocol,
+      baseUrl,
+      model,
+      hasApiKey: Boolean(config.configuredProviders[profileId]?.hasApiKey),
+    };
 
     return { profile, config };
   }
@@ -1199,9 +1192,7 @@ export class ManagedSessionStore {
           ? Math.round(probe.latencyMs)
           : existing.last_latency_ms;
       const nextTestedAt =
-        typeof probe.latencyMs === 'number' && probe.latencyMs > 0
-          ? now
-          : existing.last_tested_at;
+        typeof probe.latencyMs === 'number' && probe.latencyMs > 0 ? now : existing.last_tested_at;
 
       this.db
         .prepare(
@@ -1314,7 +1305,7 @@ export class ManagedSessionStore {
           oauth.model?.trim() || existing?.model || preset.defaultModel,
           oauth.baseUrl !== undefined
             ? oauth.baseUrl.trim()
-            : existing?.base_url ?? preset.defaultBaseUrl,
+            : (existing?.base_url ?? preset.defaultBaseUrl),
           existing?.api_key ?? null,
           accessToken,
           oauth.refreshToken?.trim() || null,
@@ -1577,10 +1568,13 @@ export class ManagedSessionStore {
 
     const now = Date.now();
     const nextTitle =
-      patch.title !== undefined ? this.scrubString(patch.title.trim()) || existing.title : existing.title;
+      patch.title !== undefined
+        ? this.scrubString(patch.title.trim()) || existing.title
+        : existing.title;
     const nextStatus = patch.status ?? existing.status;
     const nextProvider = patch.provider ?? existing.provider;
-    const nextModel = patch.model !== undefined ? patch.model.trim() || existing.model : existing.model;
+    const nextModel =
+      patch.model !== undefined ? patch.model.trim() || existing.model : existing.model;
     const nextPreview =
       patch.lastMessagePreview === undefined
         ? existing.last_message_preview
@@ -1693,7 +1687,8 @@ export class ManagedSessionStore {
     const safeText = this.scrubString(input.text);
     const safeThought = input.thought !== undefined ? this.scrubString(input.thought) : null;
     const isSidecar = input.sidecar === true || input.mode === 'ask';
-    const queryId = typeof input.queryId === 'string' && input.queryId.trim() ? input.queryId.trim() : null;
+    const queryId =
+      typeof input.queryId === 'string' && input.queryId.trim() ? input.queryId.trim() : null;
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
@@ -1805,8 +1800,7 @@ export class ManagedSessionStore {
         : patch.toolTraces === null
           ? null
           : JSON.stringify(this.scrubStructured(patch.toolTraces));
-    const nextStopReason =
-      patch.stopReason === undefined ? existing.stop_reason : patch.stopReason;
+    const nextStopReason = patch.stopReason === undefined ? existing.stop_reason : patch.stopReason;
     const now = Date.now();
 
     this.runInSavepoint(() => {
@@ -1878,10 +1872,12 @@ export class ManagedSessionStore {
   appendEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
     const timestamp = eventInput.timestamp ?? Date.now();
     const sanitized = this.sanitizeEventPayload(eventInput);
-    const { type, sessionId, timestamp: _ts, ...restPayload } = sanitized as Record<
-      string,
-      unknown
-    > & {
+    const {
+      type,
+      sessionId,
+      timestamp: _ts,
+      ...restPayload
+    } = sanitized as Record<string, unknown> & {
       type: string;
       sessionId: string;
       timestamp?: number;
@@ -1913,11 +1909,7 @@ export class ManagedSessionStore {
    * Replays persisted events strictly after `afterSeq` (`seq > afterSeq`) in monotonic order,
    * optionally filtered to a single `sessionId`.
    */
-  listEventsAfter(
-    afterSeq = 0,
-    sessionId?: string,
-    limit = 500,
-  ): ManagedSessionEvent[] {
+  listEventsAfter(afterSeq = 0, sessionId?: string, limit = 500): ManagedSessionEvent[] {
     const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
     const safeLimit = Math.max(1, Math.min(5000, limit));
 
@@ -1963,9 +1955,9 @@ export class ManagedSessionStore {
       ? (this.db
           .prepare('SELECT MAX(seq) AS max_seq FROM managed_events WHERE session_id = ?')
           .get(sessionId) as { max_seq: number | null } | undefined)
-      : (this.db
-          .prepare('SELECT MAX(seq) AS max_seq FROM managed_events')
-          .get() as { max_seq: number | null } | undefined);
+      : (this.db.prepare('SELECT MAX(seq) AS max_seq FROM managed_events').get() as
+          | { max_seq: number | null }
+          | undefined);
 
     return row?.max_seq ?? 0;
   }

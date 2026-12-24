@@ -78,10 +78,7 @@ const OPENAI_GLOBAL_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
 const OPENAI_INLINE_VIEW_TOOLS = new Set(['human_takeover']);
 const INLINE_HOST_VIEW_TOOLS = new Set(['hi0_screenshot', 'human_takeover']);
 
-export function isHi0McpAppViewToolForHost(
-  name: string,
-  profile: McpAppHostProfile,
-): boolean {
+export function isHi0McpAppViewToolForHost(name: string, profile: McpAppHostProfile): boolean {
   if (profile === 'none') return false;
   if (profile === 'antigravity') {
     return ANTIGRAVITY_AUX_PANE_TOOLS.has(name) || ANTIGRAVITY_INLINE_VIEW_TOOLS.has(name);
@@ -97,7 +94,9 @@ export function isLiveViewerEntrypointCall(
   args: Record<string, unknown>,
 ): boolean {
   if (toolName !== 'hi0_execute') return false;
-  return args.code === undefined || (typeof args.code === 'string' && args.code.trim().length === 0);
+  return (
+    args.code === undefined || (typeof args.code === 'string' && args.code.trim().length === 0)
+  );
 }
 
 export function buildToolListForClient(
@@ -429,8 +428,7 @@ export function buildMcpAppResourceDescriptors(
     {
       uri: HI0_MCP_APP_RESOURCE_URI,
       name: 'Hi0 Computer Live Desktop',
-      description:
-        'Live Wayland desktop stage for Hi0 Computer embedding space-console.',
+      description: 'Live Wayland desktop stage for Hi0 Computer embedding space-console.',
       mimeType: MCP_APP_MIME_TYPE,
       _meta: {
         ui: {

@@ -60,10 +60,7 @@ test('resolveEntryOutputs deduplicates savedPath and workspaceDiff and enriches 
     startedAt: 1_700_000_000_000,
     outputTail: '',
     savedPath: '/workspace/out/figures/heatmap.png',
-    workspaceDiff: [
-      '+ /workspace/out/figures/heatmap.png',
-      '+ out/results/report.md',
-    ],
+    workspaceDiff: ['+ /workspace/out/figures/heatmap.png', '+ out/results/report.md'],
   };
 
   const outputs = resolveEntryOutputs(entry, outputByRel);
@@ -187,10 +184,14 @@ test('selectRegisteredActivityAgents includes only registered enabled agents and
   assert.equal(agents[1].working, false);
 
   // Disconnected host client with historical lastSeenAt is hidden unless active in entries
-  const afterDisconnect = selectRegisteredActivityAgents(users, [], [
-    { id: 'claude-code', userId: 'claude-code', connected: false },
-    { id: 'cursor', userId: 'cursor', connected: true },
-  ]);
+  const afterDisconnect = selectRegisteredActivityAgents(
+    users,
+    [],
+    [
+      { id: 'claude-code', userId: 'claude-code', connected: false },
+      { id: 'cursor', userId: 'cursor', connected: true },
+    ],
+  );
   assert.deepEqual(
     afterDisconnect.map((a) => a.id),
     ['cursor'],

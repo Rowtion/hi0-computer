@@ -6,8 +6,7 @@ import type {
   ManagedRelayProtocol,
 } from '@hi0/protocol';
 
-export const FX_CODING_AGENT_MODELS_URL =
-  'https://ai-gateway.vercel.sh/coding-agent/v1/models';
+export const FX_CODING_AGENT_MODELS_URL = 'https://ai-gateway.vercel.sh/coding-agent/v1/models';
 export const MODELS_DEV_CATALOG_URL = 'https://models.dev/api.json';
 export const EXTERNAL_CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
@@ -573,7 +572,9 @@ export interface ExternalCatalogCachePayload {
   models: ManagedModelInfo[];
 }
 
-export function hydrateExternalCatalogCache(payload: ExternalCatalogCachePayload | null | undefined): void {
+export function hydrateExternalCatalogCache(
+  payload: ExternalCatalogCachePayload | null | undefined,
+): void {
   if (!payload || !Array.isArray(payload.models) || payload.models.length === 0) return;
   for (const item of payload.models) {
     if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
@@ -641,11 +642,7 @@ export function inferModelCapabilities(
 
   // Heuristic inference for December 2026 model families
   // 1. Anthropic Claude (4.x / 5.x / Fable)
-  if (
-    low.includes('claude') ||
-    providerId === 'anthropic' ||
-    protocol === 'anthropic-messages'
-  ) {
+  if (low.includes('claude') || providerId === 'anthropic' || protocol === 'anthropic-messages') {
     const is1MClaude =
       low.includes('claude-fable') ||
       /claude-(?:[a-z]+-)?[5-9]/.test(low) ||
@@ -696,10 +693,7 @@ export function inferModelCapabilities(
   }
 
   // 3. OpenAI & Codex (GPT-6.x, GPT-5.x, o-series)
-  if (
-    providerId === 'codex' ||
-    /(?:^|\/)(?:gpt-[5-9]|o[134])(?:$|[-.:])/.test(low)
-  ) {
+  if (providerId === 'codex' || /(?:^|\/)(?:gpt-[5-9]|o[134])(?:$|[-.:])/.test(low)) {
     const is1M05 = /(?:^|\/)gpt-(?:[6-9]|5[.-][4-9])/.test(low);
     const is400K = /(?:^|\/)gpt-5(?:$|-|[.-][0-3])/.test(low);
     return {
@@ -732,9 +726,7 @@ export function inferModelCapabilities(
   if (providerId === 'deepseek' || low.includes('deepseek')) {
     const isV4 = /deepseek-v[4-9]/.test(low) || /deepseek-r[2-9]/.test(low);
     const hasVision =
-      low.includes('vision') ||
-      low.includes('vl') ||
-      /deepseek-v4[.-]1-flash/.test(low);
+      low.includes('vision') || low.includes('vl') || /deepseek-v4[.-]1-flash/.test(low);
     return {
       id: trimmed,
       contextWindow: isV4 ? 1_048_576 : 128_000,
@@ -782,9 +774,7 @@ export function inferModelCapabilities(
 
   // 8. Alibaba Qwen (Qwen4 & Qwen3.5+)
   if (providerId === 'qwen' || low.includes('qwen')) {
-    const is1MQwen =
-      /qwen[4-9]/.test(low) ||
-      /qwen3[.-][5-9]-(?:max|plus|flash|omni)/.test(low);
+    const is1MQwen = /qwen[4-9]/.test(low) || /qwen3[.-][5-9]-(?:max|plus|flash|omni)/.test(low);
     const isLocalTag = providerId === 'ollama' || providerId === 'lmstudio' || low.includes(':');
     return {
       id: trimmed,
@@ -907,9 +897,7 @@ export function parseFxCodingAgentCatalog(payload: unknown): ManagedModelInfo[] 
     const vision = hasMeta
       ? tags.includes('vision') || inputModalities.includes('image')
       : undefined;
-    const toolUse = hasMeta
-      ? tags.includes('tool-use') || params.includes('tools')
-      : undefined;
+    const toolUse = hasMeta ? tags.includes('tool-use') || params.includes('tools') : undefined;
 
     results.push(
       enrichModelInfo(
@@ -950,8 +938,7 @@ export function parseModelsDevCatalog(payload: unknown): ManagedModelInfo[] {
     for (const [modelKey, rawModel] of Object.entries(modelsObj as Record<string, unknown>)) {
       if (!rawModel || typeof rawModel !== 'object') continue;
       const m = rawModel as Record<string, unknown>;
-      const id =
-        typeof m.id === 'string' && m.id.trim() ? m.id.trim() : modelKey.trim();
+      const id = typeof m.id === 'string' && m.id.trim() ? m.id.trim() : modelKey.trim();
       if (!id) continue;
 
       const limit =

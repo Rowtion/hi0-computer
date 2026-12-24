@@ -21,13 +21,7 @@ import {
 
 export const DEFAULT_MANAGED_SSE_HEARTBEAT_MS = 15_000;
 
-const VALID_INPUT_MODES = new Set<ManagedInputMode>([
-  'auto',
-  'prompt',
-  'steer',
-  'followup',
-  'ask',
-]);
+const VALID_INPUT_MODES = new Set<ManagedInputMode>(['auto', 'prompt', 'steer', 'followup', 'ask']);
 
 export interface ManagedAgentRouteDeps {
   host: ManagedAgentHost;
@@ -91,11 +85,7 @@ function parseOptionalRelayProtocol(raw: unknown): ManagedRelayProtocol | undefi
   if (low === 'anthropic-messages' || low === 'anthropic' || low === 'messages') {
     return 'anthropic-messages';
   }
-  if (
-    low === 'openai-chat-completions' ||
-    low === 'openai' ||
-    low === 'chat-completions'
-  ) {
+  if (low === 'openai-chat-completions' || low === 'openai' || low === 'chat-completions') {
     return 'openai-chat-completions';
   }
   return undefined;
@@ -286,10 +276,7 @@ export function createManagedAgentRouteController(
     }
 
     // POST / GET /api/managed/providers/models (Live upstream model list discovery)
-    if (
-      (method === 'POST' || method === 'GET') &&
-      pathname === '/api/managed/providers/models'
-    ) {
+    if ((method === 'POST' || method === 'GET') && pathname === '/api/managed/providers/models') {
       try {
         const body =
           method === 'POST'
@@ -458,19 +445,17 @@ export function createManagedAgentRouteController(
       if (method === 'PUT' || method === 'PATCH') {
         try {
           const body = await readJsonBody(req);
-          const existing = host
-            .getProviders()
-            .customProfiles.find((p) => p.id === profileId);
+          const existing = host.getProviders().customProfiles.find((p) => p.id === profileId);
           const label =
             typeof body.label === 'string' && body.label.trim()
               ? body.label.trim()
               : typeof body.name === 'string' && body.name.trim()
                 ? body.name.trim()
-                : existing?.label ?? profileId.slice('custom:'.length);
+                : (existing?.label ?? profileId.slice('custom:'.length));
           const baseUrl =
             typeof body.baseUrl === 'string' && body.baseUrl.trim()
               ? body.baseUrl.trim()
-              : existing?.baseUrl ?? '';
+              : (existing?.baseUrl ?? '');
           if (!baseUrl) {
             sendJson(res, 400, {
               ok: false,
@@ -549,8 +534,7 @@ export function createManagedAgentRouteController(
           });
           return true;
         }
-        const mode =
-          body.mode === 'pkce' || body.mode === 'device' ? body.mode : undefined;
+        const mode = body.mode === 'pkce' || body.mode === 'device' ? body.mode : undefined;
         const started = await host.startOAuth(providerId, mode);
         sendJson(res, 200, started);
       } catch (err) {
@@ -653,14 +637,10 @@ export function createManagedAgentRouteController(
       const filterSessionId = url.searchParams.get('sessionId')?.trim() || undefined;
       const rawAfterSeq =
         url.searchParams.get('afterSeq') ??
-        (typeof req.headers['last-event-id'] === 'string'
-          ? req.headers['last-event-id']
-          : null);
+        (typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : null);
       const parsedAfterSeq = rawAfterSeq !== null ? Number(rawAfterSeq) : NaN;
       const afterSeq =
-        Number.isFinite(parsedAfterSeq) && parsedAfterSeq >= 0
-          ? Math.floor(parsedAfterSeq)
-          : null;
+        Number.isFinite(parsedAfterSeq) && parsedAfterSeq >= 0 ? Math.floor(parsedAfterSeq) : null;
       const namedEvents = url.searchParams.get('namedEvents') === '1';
 
       res.writeHead(200, {

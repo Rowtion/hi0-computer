@@ -150,7 +150,10 @@ export async function handlePhase2ConnectorRoutes(
   }
 
   // PUT | POST /api/connectors/telegram/allowlist
-  if ((method === 'PUT' || method === 'POST') && pathname === '/api/connectors/telegram/allowlist') {
+  if (
+    (method === 'PUT' || method === 'POST') &&
+    pathname === '/api/connectors/telegram/allowlist'
+  ) {
     try {
       const body = await readJsonBody(req);
       const parsed = parseChatIdListInput(body.allowedChatIds) ?? [];

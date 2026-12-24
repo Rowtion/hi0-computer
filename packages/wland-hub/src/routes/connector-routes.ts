@@ -77,9 +77,7 @@ function parseStringArrayInput(raw: unknown): string[] | undefined {
   return undefined;
 }
 
-export function createConnectorRouteController(
-  deps: ConnectorRouteDeps,
-): ConnectorRouteController {
+export function createConnectorRouteController(deps: ConnectorRouteDeps): ConnectorRouteController {
   const { connectors, getHubHttpOrigin, isTrustedHubSession, readJsonBody, sendJson } = deps;
 
   function buildCallbackUrl(): string {
@@ -198,7 +196,10 @@ export function createConnectorRouteController(
     const method = (req.method ?? 'GET').toUpperCase();
 
     // GET /api/connectors/status
-    if (method === 'GET' && (pathname === '/api/connectors/status' || pathname === '/api/connectors')) {
+    if (
+      method === 'GET' &&
+      (pathname === '/api/connectors/status' || pathname === '/api/connectors')
+    ) {
       const snap = connectors.vault.getPublicSnapshot();
       const approvals = connectors.broker.approvals.list();
       sendJson(res, 200, {
@@ -265,7 +266,7 @@ export function createConnectorRouteController(
           typeof body.pem === 'string' &&
           body.pem.trim().length > 0;
 
-        let githubStatus;
+        let githubStatus: ReturnType<typeof connectors.vault.setGitHubConnection>;
         if (hasFullAppCreds) {
           githubStatus = connectors.vault.setGitHubConnection({
             appId: Number(body.appId),
@@ -287,9 +288,7 @@ export function createConnectorRouteController(
                 ? { webhookSecret: body.webhookSecret }
                 : {}),
               ...(typeof body.clientId === 'string' ? { clientId: body.clientId } : {}),
-              ...(typeof body.clientSecret === 'string'
-                ? { clientSecret: body.clientSecret }
-                : {}),
+              ...(typeof body.clientSecret === 'string' ? { clientSecret: body.clientSecret } : {}),
             },
           });
         } else {
@@ -339,7 +338,8 @@ export function createConnectorRouteController(
     if (method === 'POST' && pathname === '/api/connectors/github/poll') {
       try {
         const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
-        const repo = typeof body.repo === 'string' && body.repo.trim() ? body.repo.trim() : undefined;
+        const repo =
+          typeof body.repo === 'string' && body.repo.trim() ? body.repo.trim() : undefined;
         const polled = await connectors.github.pollNotificationsOnce({ repo });
         await connectors.githubAutonomy.flushPendingBatches();
         sendJson(res, 200, polled);
@@ -384,7 +384,7 @@ export function createConnectorRouteController(
             ? body.identityLabel.trim()
             : undefined;
 
-        let slackStatus;
+        let slackStatus: ReturnType<typeof connectors.vault.setSlackConnection>;
         if (xappToken || xoxbToken) {
           const existing = connectors.vault.getSlackSecrets();
           const finalXapp = xappToken || existing?.xappToken || '';
@@ -511,7 +511,7 @@ export function createConnectorRouteController(
             ? 202
             : outcome.status === 'denied'
               ? 403
-              : outcome.statusCode ?? 400;
+              : (outcome.statusCode ?? 400);
         sendJson(res, statusCode, outcome);
       } catch (err) {
         sendConnectorError(sendJson, res, err);

@@ -141,7 +141,13 @@ export function OnboardingModelSystemStep({
     if (!isGoogleAutoAlias(target) && target.trim()) {
       setPinnedModelDraft(target.trim());
     }
-  }, [activeCard?.model, currentPreset.defaultModel, isGemini, managed.config.model, savedBrain?.model]);
+  }, [
+    activeCard?.model,
+    currentPreset.defaultModel,
+    isGemini,
+    managed.config.model,
+    savedBrain?.model,
+  ]);
 
   const [fetchingModels, setFetchingModels] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -410,9 +416,7 @@ export function OnboardingModelSystemStep({
                 <button
                   type="button"
                   className="hi0-os-ob__key-link"
-                  onClick={() =>
-                    void openUpdateExternalUrl('https://aistudio.google.com/apikey')
-                  }
+                  onClick={() => void openUpdateExternalUrl('https://aistudio.google.com/apikey')}
                 >
                   <span>{t('onboarding.os.voiceGetKey')}</span>
                   <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />

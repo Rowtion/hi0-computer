@@ -1,31 +1,13 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
-import {
-  appendViewerTokenToUrl,
-  hubFetch,
-  onMcpViewerTokenChange,
-} from '../lib/hub-auth';
-import {
-  DEFAULT_ORB_STYLE,
-  normalizeClientOrbStyle,
-  type AgentOrbStyle,
-} from './orb-style';
+import { appendViewerTokenToUrl, hubFetch, onMcpViewerTokenChange } from '../lib/hub-auth';
+import { DEFAULT_ORB_STYLE, normalizeClientOrbStyle, type AgentOrbStyle } from './orb-style';
 import type { Hi0UiDocument } from './intelligent-ui-compiler';
 
 export type DesktopWidgetKind =
-  | 'system-stats'
-  | 'quick-apps'
-  | 'feed-card'
-  | 'clock-card'
-  | 'custom-html'
-  | 'intelligent-ui';
+  'system-stats' | 'quick-apps' | 'feed-card' | 'clock-card' | 'custom-html' | 'intelligent-ui';
 
 export type DesktopWidgetSlot =
-  | 'top-left'
-  | 'middle-left'
-  | 'bottom-left'
-  | 'top-right'
-  | 'middle-right'
-  | 'bottom-right';
+  'top-left' | 'middle-left' | 'bottom-left' | 'top-right' | 'middle-right' | 'bottom-right';
 
 export type DesktopWidgetTone = 'auto' | 'dark' | 'light';
 
@@ -253,10 +235,7 @@ export function useDesktopCustomization(enabled = true) {
     [],
   );
 
-  const clearWidgets = useCallback(
-    () => patchDesktopCustomization({ clearWidgets: true }),
-    [],
-  );
+  const clearWidgets = useCallback(() => patchDesktopCustomization({ clearWidgets: true }), []);
 
   const updateWidget = useCallback(
     (widget: Partial<DesktopWidgetItem> & { id: string }) =>

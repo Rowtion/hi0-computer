@@ -1,14 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Check,
-  ChevronDown,
-  Copy,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  LogOut,
-  PlugZap,
-} from 'lucide-react';
+import { Check, ChevronDown, Copy, ExternalLink, Eye, EyeOff, LogOut, PlugZap } from 'lucide-react';
 import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
@@ -144,10 +135,7 @@ function chooseAutoRecommendedModel(params: {
       ? 'claude-sonnet-5-5'
       : 'gpt-6.3-astra');
 
-  if (
-    cleanDiscovered.length === 0 ||
-    cleanDiscovered.some((m) => m.id === presetDefault)
-  ) {
+  if (cleanDiscovered.length === 0 || cleanDiscovered.some((m) => m.id === presetDefault)) {
     return { model: presetDefault, supportsFullGoogleStack: false };
   }
 
@@ -157,10 +145,7 @@ function chooseAutoRecommendedModel(params: {
   };
 }
 
-export function OnboardingByokBrainForm({
-  active,
-  onSavedBrain,
-}: OnboardingByokBrainFormProps) {
+export function OnboardingByokBrainForm({ active, onSavedBrain }: OnboardingByokBrainFormProps) {
   const { t } = useI18n();
   const managed = useManagedAgent(active);
 
@@ -177,12 +162,7 @@ export function OnboardingByokBrainForm({
         managed.discoveredModelsByProvider,
         managed.latencyByProvider,
       ),
-    [
-      managed.config,
-      presets,
-      managed.discoveredModelsByProvider,
-      managed.latencyByProvider,
-    ],
+    [managed.config, presets, managed.discoveredModelsByProvider, managed.latencyByProvider],
   );
 
   const connectedById = useMemo(
@@ -266,9 +246,7 @@ export function OnboardingByokBrainForm({
           savedEntry?.protocol ??
           (isActiveSaved ? managed.config.protocol : undefined) ??
           preset.protocol ??
-          (targetId === 'anthropic' || isRelay
-            ? 'anthropic-messages'
-            : 'openai-chat-completions'),
+          (targetId === 'anthropic' || isRelay ? 'anthropic-messages' : 'openai-chat-completions'),
       );
 
       setRelayLabelDraft(
@@ -388,10 +366,7 @@ export function OnboardingByokBrainForm({
 
   const handleCompleteOAuth = useCallback(
     async (silentPoll = false) => {
-      if (
-        !oauthFlow?.flowId ||
-        (selectedProviderId !== 'codex' && selectedProviderId !== 'grok')
-      ) {
+      if (!oauthFlow?.flowId || (selectedProviderId !== 'codex' && selectedProviderId !== 'grok')) {
         return;
       }
       if (!silentPoll) {
@@ -410,7 +385,9 @@ export function OnboardingByokBrainForm({
             ...(cb ? { callbackUrl: cb, callbackAddress: cb } : {}),
           }),
         });
-        const data = (await res.json().catch(() => ({ ok: false }))) as ManagedOAuthCompleteResponse;
+        const data = (await res
+          .json()
+          .catch(() => ({ ok: false }))) as ManagedOAuthCompleteResponse;
         if (!res.ok || !data.ok) {
           if (!silentPoll) {
             setOauthError(data.error || t('settings.agent.oauthFailed'));
@@ -477,7 +454,11 @@ export function OnboardingByokBrainForm({
         setSaveError(t('onboarding.os.brainNeedAuthHint'));
         return;
       }
-    } else if (currentPreset.authKind !== 'optional_key' && !savedHasApiKey && !apiKeyDraft.trim()) {
+    } else if (
+      currentPreset.authKind !== 'optional_key' &&
+      !savedHasApiKey &&
+      !apiKeyDraft.trim()
+    ) {
       setSaveError(t('onboarding.os.brainNeedAuthHint'));
       return;
     }
@@ -660,8 +641,7 @@ export function OnboardingByokBrainForm({
     return [...customSaved, ...builtins];
   }, [connectedCards, resolveProviderLabel, t]);
 
-  const oauthTargetUrl =
-    oauthFlow?.verificationUrl || oauthFlow?.url || oauthFlow?.authUrl || '';
+  const oauthTargetUrl = oauthFlow?.verificationUrl || oauthFlow?.url || oauthFlow?.authUrl || '';
   const isDeviceOAuthFlow = oauthFlow?.mode === 'device' || Boolean(oauthFlow?.userCode);
   const keyPortalUrl = PROVIDER_KEY_URLS[selectedProviderId];
   const alwaysShowBaseUrl = isRelay || isLocal;

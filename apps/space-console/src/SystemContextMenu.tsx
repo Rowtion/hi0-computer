@@ -74,12 +74,7 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
         onClose();
         return;
       }
-      if (
-        ev.key === 'ArrowDown' ||
-        ev.key === 'ArrowUp' ||
-        ev.key === 'Home' ||
-        ev.key === 'End'
-      ) {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
         const items = getEnabledItems();
         if (items.length === 0) return;
         ev.preventDefault();

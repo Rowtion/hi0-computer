@@ -36,12 +36,7 @@ import './onboarding.css';
 export type ThemePreference = 'light' | 'dark' | 'system';
 
 export type OnboardingSetupStep =
-  | 'login'
-  | 'choose'
-  | 'byo-agent'
-  | 'byok-brain'
-  | 'byok-models'
-  | 'byok-voice';
+  'login' | 'choose' | 'byo-agent' | 'byok-brain' | 'byok-models' | 'byok-voice';
 
 type RuntimeBootstrapPhase =
   | 'idle'
@@ -327,9 +322,7 @@ export function computeDefaultSelectedClientIds(
 ): BuiltinClientId[] {
   return selectOnboardingClients(clients)
     .filter(
-      (c) =>
-        !c.connected &&
-        (Boolean(c.needsUpgrade) || ONBOARDING_PRECHECK_CLIENT_IDS.has(c.id)),
+      (c) => !c.connected && (Boolean(c.needsUpgrade) || ONBOARDING_PRECHECK_CLIENT_IDS.has(c.id)),
     )
     .map((c) => c.id);
 }
@@ -447,6 +440,7 @@ function WaveBackgroundCanvas({
   propsRef.current = { targetProgress, energyMode, isDark, reducedMotion };
   const drawStaticRef = useRef<(() => void) | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -499,6 +493,7 @@ function WaveBackgroundCanvas({
       return;
     }
 
+    // biome-ignore lint/correctness/useHookAtTopLevel: WebGL gl.useProgram is not a React hook
     gl.useProgram(program);
     const buffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -631,6 +626,7 @@ function WaveBackgroundCanvas({
     };
   }, [reducedMotion]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (reducedMotion) {
       drawStaticRef.current?.();
@@ -655,7 +651,12 @@ function SpinnerIcon() {
   return (
     <svg className="hi0-os-ob__spinner" viewBox="0 0 18 18" fill="none" aria-hidden="true">
       <circle cx="9" cy="9" r="6.5" stroke="currentColor" strokeOpacity="0.22" strokeWidth="2" />
-      <path d="M9 2.5A6.5 6.5 0 0 1 15.5 9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      <path
+        d="M9 2.5A6.5 6.5 0 0 1 15.5 9"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
@@ -704,7 +705,11 @@ export function Hi0Onboarding({
   useEffect(() => {
     if (!langMenuOpen) return;
     const onPointerDown = (ev: PointerEvent) => {
-      if (langWrapRef.current && ev.target instanceof Node && langWrapRef.current.contains(ev.target)) {
+      if (
+        langWrapRef.current &&
+        ev.target instanceof Node &&
+        langWrapRef.current.contains(ev.target)
+      ) {
         return;
       }
       setLangMenuOpen(false);
@@ -776,6 +781,7 @@ export function Hi0Onboarding({
   const [savingVoiceKey, setSavingVoiceKey] = useState(false);
   const [voiceKeyError, setVoiceKeyError] = useState<string | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (!open) return;
     setSetupStep(initialStep);
@@ -916,6 +922,7 @@ export function Hi0Onboarding({
   }, [open, confirmed, isReady]);
 
   // Prefetch detected host AI clients during setup and refresh when ready so the checklist is instant
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (!open || (!confirmed && !reconfigureMode)) return;
     let cancelled = false;
@@ -929,9 +936,7 @@ export function Hi0Onboarding({
           selectionInitializedRef.current = true;
           setSelectedClientIds(computeDefaultSelectedClientIds(data.clients));
         } else {
-          const connectedSet = new Set(
-            data.clients.filter((c) => c.connected).map((c) => c.id),
-          );
+          const connectedSet = new Set(data.clients.filter((c) => c.connected).map((c) => c.id));
           setSelectedClientIds((prev) => prev.filter((id) => !connectedSet.has(id)));
         }
       })
@@ -942,6 +947,7 @@ export function Hi0Onboarding({
   }, [open, confirmed, isReady, reconfigureMode]);
 
   // Prefetch managed agent status so voice & brain steps reflect existing credentials
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (!open || (!confirmed && !reconfigureMode)) return;
     let cancelled = false;
@@ -990,10 +996,7 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady, reconfigureMode]);
 
-  const onboardingClients = useMemo(
-    () => selectOnboardingClients(hostClients),
-    [hostClients],
-  );
+  const onboardingClients = useMemo(() => selectOnboardingClients(hostClients), [hostClients]);
   const connectableClients = useMemo(
     () => onboardingClients.filter((c) => !c.connected),
     [onboardingClients],
@@ -1014,9 +1017,7 @@ export function Hi0Onboarding({
   const alreadyConnectedSummary = useMemo(() => {
     if (alreadyConnectedClients.length === 0) return '';
     const sep = locale === 'zh-Hans' ? '、' : ', ';
-    return alreadyConnectedClients
-      .map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name)
-      .join(sep);
+    return alreadyConnectedClients.map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name).join(sep);
   }, [alreadyConnectedClients, locale]);
 
   // Poll Apple Container .pkg installer status & auto-recheck when user returns from macOS Installer
@@ -1027,7 +1028,10 @@ export function Hi0Onboarding({
       try {
         const res = await hubFetch('/api/system/bootstrap/apple-container');
         if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { ok?: boolean; installer?: AppleContainerInstallSnapshot };
+        const data = (await res.json()) as {
+          ok?: boolean;
+          installer?: AppleContainerInstallSnapshot;
+        };
         if (!cancelled && data.ok && data.installer) {
           setAppleInstaller(data.installer);
           if (data.installer.phase === 'error' && data.installer.error) {
@@ -1222,7 +1226,9 @@ export function Hi0Onboarding({
           setEngineBusy(false);
         }
       } else {
-        const res = await hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' });
+        const res = await hubFetch('/api/system/bootstrap/install-apple-container', {
+          method: 'POST',
+        });
         const data = (await res.json().catch(() => ({ ok: false }))) as {
           ok?: boolean;
           installer?: AppleContainerInstallSnapshot;
@@ -1248,7 +1254,10 @@ export function Hi0Onboarding({
     () => resolveDownloadPercent(bootstrap, confirmed),
     [bootstrap, confirmed],
   );
-  const waveRatio = useMemo(() => resolveWaveStepRatio(bootstrap, confirmed), [bootstrap, confirmed]);
+  const waveRatio = useMemo(
+    () => resolveWaveStepRatio(bootstrap, confirmed),
+    [bootstrap, confirmed],
+  );
   const waveTarget = isReady ? 1.07 : confirmed ? Math.max(0.04, waveRatio) : 0;
 
   const phase = bootstrap?.phase ?? 'idle';
@@ -1356,45 +1365,47 @@ export function Hi0Onboarding({
 
   const currentLocaleObj = SUPPORTED_LOCALES.find((l) => l.id === locale) ?? SUPPORTED_LOCALES[0]!;
 
-  const headingText = !confirmed && !reconfigureMode
-    ? t('onboarding.os.hIdle')
-    : isReady
-      ? setupStep === 'login'
-        ? t('onboarding.os.loginTitle')
-        : setupStep === 'choose'
-          ? t('onboarding.os.chooseTitle')
-          : setupStep === 'byo-agent'
-            ? t('onboarding.os.connectTitle')
-            : setupStep === 'byok-brain'
-              ? t('onboarding.os.brainTitle')
-              : setupStep === 'byok-models'
-                ? t('onboarding.os.modelSysTitle')
-                : t('onboarding.os.voiceStepTitle')
-      : isNeedEngine
-        ? t('onboarding.os.hNeedEngine')
-        : isError
-          ? t('onboarding.os.hError')
-          : t('onboarding.os.hRun');
+  const headingText =
+    !confirmed && !reconfigureMode
+      ? t('onboarding.os.hIdle')
+      : isReady
+        ? setupStep === 'login'
+          ? t('onboarding.os.loginTitle')
+          : setupStep === 'choose'
+            ? t('onboarding.os.chooseTitle')
+            : setupStep === 'byo-agent'
+              ? t('onboarding.os.connectTitle')
+              : setupStep === 'byok-brain'
+                ? t('onboarding.os.brainTitle')
+                : setupStep === 'byok-models'
+                  ? t('onboarding.os.modelSysTitle')
+                  : t('onboarding.os.voiceStepTitle')
+        : isNeedEngine
+          ? t('onboarding.os.hNeedEngine')
+          : isError
+            ? t('onboarding.os.hError')
+            : t('onboarding.os.hRun');
 
-  const subtitleText = !confirmed && !reconfigureMode
-    ? t('onboarding.os.sIdle')
-    : isReady
-      ? setupStep === 'login'
-        ? t('onboarding.os.loginSubtitle')
-        : setupStep === 'choose'
-          ? t('onboarding.os.chooseSubtitle')
-          : setupStep === 'byo-agent'
-            ? t('onboarding.os.sDoneConnect')
-            : setupStep === 'byok-brain'
-              ? t('onboarding.os.brainSubtitle')
-              : setupStep === 'byok-models'
-                ? t('onboarding.os.modelSysSubtitle')
-                : t('onboarding.os.voiceStepSubtitle')
-      : isNeedEngine
-        ? t('onboarding.os.sNeedEngine')
-        : isError
-          ? t('onboarding.os.sError')
-          : t('onboarding.os.sRun');
+  const subtitleText =
+    !confirmed && !reconfigureMode
+      ? t('onboarding.os.sIdle')
+      : isReady
+        ? setupStep === 'login'
+          ? t('onboarding.os.loginSubtitle')
+          : setupStep === 'choose'
+            ? t('onboarding.os.chooseSubtitle')
+            : setupStep === 'byo-agent'
+              ? t('onboarding.os.sDoneConnect')
+              : setupStep === 'byok-brain'
+                ? t('onboarding.os.brainSubtitle')
+                : setupStep === 'byok-models'
+                  ? t('onboarding.os.modelSysSubtitle')
+                  : t('onboarding.os.voiceStepSubtitle')
+        : isNeedEngine
+          ? t('onboarding.os.sNeedEngine')
+          : isError
+            ? t('onboarding.os.sError')
+            : t('onboarding.os.sRun');
 
   const appleBtnText =
     appleInstaller?.phase === 'downloading'
@@ -1604,8 +1615,7 @@ export function Hi0Onboarding({
   const geminiVoiceAlreadyReady = Boolean(managedProbe?.geminiConfigured) && !editingVoiceKey;
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
   const hidePrimaryFooterCta =
-    (confirmed && !isReady && !isError) ||
-    (isReady && setupStep !== 'byo-agent');
+    (confirmed && !isReady && !isError) || (isReady && setupStep !== 'byo-agent');
 
   const primaryCtaLabel = isReady
     ? connectingClients
@@ -1648,12 +1658,14 @@ export function Hi0Onboarding({
         onMouseDown={(ev) => {
           if (ev.button !== 0) return;
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
+          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions'))
+            return;
           window.hi0Native?.startWindowDrag?.();
         }}
         onDoubleClick={(ev) => {
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
+          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions'))
+            return;
           window.hi0Native?.toggleWindowZoom?.();
         }}
       >
@@ -1673,11 +1685,20 @@ export function Hi0Onboarding({
             >
               <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
               <span>{currentLocaleObj.autonym}</span>
-              <ChevronDown size={13} strokeWidth={1.8} style={{ opacity: 0.6 }} aria-hidden="true" />
+              <ChevronDown
+                size={13}
+                strokeWidth={1.8}
+                style={{ opacity: 0.6 }}
+                aria-hidden="true"
+              />
             </button>
 
             {langMenuOpen ? (
-              <div className="hi0-os-ob__lang-menu" role="listbox" aria-label={t('onboarding.os.langAria')}>
+              <div
+                className="hi0-os-ob__lang-menu"
+                role="listbox"
+                aria-label={t('onboarding.os.langAria')}
+              >
                 {SUPPORTED_LOCALES.map((opt) => {
                   const selected = opt.id === locale;
                   return (
@@ -1694,7 +1715,9 @@ export function Hi0Onboarding({
                       }}
                     >
                       <span>{opt.autonym}</span>
-                      {selected ? <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} /> : null}
+                      {selected ? (
+                        <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} />
+                      ) : null}
                     </button>
                   );
                 })}
@@ -1758,14 +1781,20 @@ export function Hi0Onboarding({
                             {row0State === 'done' ? (
                               <CheckBadge />
                             ) : row0State === 'warn' ? (
-                              <span className="hi0-os-ob__warn-dot" aria-hidden="true">!</span>
+                              <span className="hi0-os-ob__warn-dot" aria-hidden="true">
+                                !
+                              </span>
                             ) : row0State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                !
+                              </span>
                             ) : (
                               <SpinnerIcon />
                             )}
                           </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskCheck')}</span>
+                          <span className="hi0-os-ob__row-label">
+                            {t('onboarding.os.taskCheck')}
+                          </span>
                           <span className="hi0-os-ob__row-sub">{row0Sub}</span>
                         </div>
 
@@ -1808,55 +1837,79 @@ export function Hi0Onboarding({
                       </div>
                     </div>
 
-                    <div className="hi0-os-ob__row" data-visible={row1Visible} data-state={row1State}>
+                    <div
+                      className="hi0-os-ob__row"
+                      data-visible={row1Visible}
+                      data-state={row1State}
+                    >
                       <div className="hi0-os-ob__row-inner">
                         <div className="hi0-os-ob__row-main">
                           <span className="hi0-os-ob__glyph">
                             {row1State === 'done' ? (
                               <CheckBadge />
                             ) : row1State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                !
+                              </span>
                             ) : (
                               <SpinnerIcon />
                             )}
                           </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskDownload')}</span>
+                          <span className="hi0-os-ob__row-label">
+                            {t('onboarding.os.taskDownload')}
+                          </span>
                           <span className="hi0-os-ob__row-sub">{row1Sub}</span>
                         </div>
                       </div>
                     </div>
 
-                    <div className="hi0-os-ob__row" data-visible={row2Visible} data-state={row2State}>
+                    <div
+                      className="hi0-os-ob__row"
+                      data-visible={row2Visible}
+                      data-state={row2State}
+                    >
                       <div className="hi0-os-ob__row-inner">
                         <div className="hi0-os-ob__row-main">
                           <span className="hi0-os-ob__glyph">
                             {row2State === 'done' ? (
                               <CheckBadge />
                             ) : row2State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                !
+                              </span>
                             ) : (
                               <SpinnerIcon />
                             )}
                           </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskVerify')}</span>
+                          <span className="hi0-os-ob__row-label">
+                            {t('onboarding.os.taskVerify')}
+                          </span>
                           <span className="hi0-os-ob__row-sub">{row2Sub}</span>
                         </div>
                       </div>
                     </div>
 
-                    <div className="hi0-os-ob__row" data-visible={row3Visible} data-state={row3State}>
+                    <div
+                      className="hi0-os-ob__row"
+                      data-visible={row3Visible}
+                      data-state={row3State}
+                    >
                       <div className="hi0-os-ob__row-inner">
                         <div className="hi0-os-ob__row-main">
                           <span className="hi0-os-ob__glyph">
                             {row3State === 'done' ? (
                               <CheckBadge />
                             ) : row3State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">
+                                !
+                              </span>
                             ) : (
                               <SpinnerIcon />
                             )}
                           </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskBoot')}</span>
+                          <span className="hi0-os-ob__row-label">
+                            {t('onboarding.os.taskBoot')}
+                          </span>
                           <span className="hi0-os-ob__row-sub">{row3Sub}</span>
                         </div>
                       </div>
@@ -1963,7 +2016,12 @@ export function Hi0Onboarding({
                     disabled={connectingClients || exiting}
                     onClick={() => void handleUseExternalAgentEnter()}
                   >
-                    <PlugZap size={17} strokeWidth={1.85} className="hi0-os-ob__choice-glyph" aria-hidden="true" />
+                    <PlugZap
+                      size={17}
+                      strokeWidth={1.85}
+                      className="hi0-os-ob__choice-glyph"
+                      aria-hidden="true"
+                    />
                     <span className="hi0-os-ob__choice-copy">
                       <span className="hi0-os-ob__choice-title">
                         {t('onboarding.os.choiceAgentTitle')}
@@ -1972,7 +2030,11 @@ export function Hi0Onboarding({
                         {t('onboarding.os.choiceAgentDesc')}
                       </span>
                     </span>
-                    <ChevronRight size={15} className="hi0-os-ob__choice-arrow" aria-hidden="true" />
+                    <ChevronRight
+                      size={15}
+                      className="hi0-os-ob__choice-arrow"
+                      aria-hidden="true"
+                    />
                   </button>
 
                   <button
@@ -1981,7 +2043,12 @@ export function Hi0Onboarding({
                     data-choice="byok-brain"
                     onClick={() => setSetupStep('byok-brain')}
                   >
-                    <KeyRound size={16.5} strokeWidth={1.85} className="hi0-os-ob__choice-glyph" aria-hidden="true" />
+                    <KeyRound
+                      size={16.5}
+                      strokeWidth={1.85}
+                      className="hi0-os-ob__choice-glyph"
+                      aria-hidden="true"
+                    />
                     <span className="hi0-os-ob__choice-copy">
                       <span className="hi0-os-ob__choice-title">
                         {t('onboarding.os.choiceKeyTitle')}
@@ -1990,7 +2057,11 @@ export function Hi0Onboarding({
                         {t('onboarding.os.choiceKeyDesc')}
                       </span>
                     </span>
-                    <ChevronRight size={15} className="hi0-os-ob__choice-arrow" aria-hidden="true" />
+                    <ChevronRight
+                      size={15}
+                      className="hi0-os-ob__choice-arrow"
+                      aria-hidden="true"
+                    />
                   </button>
                 </div>
               </section>
@@ -2198,13 +2269,8 @@ export function Hi0Onboarding({
                       <span>
                         {t('onboarding.os.voiceBrainSaved', {
                           provider:
-                            savedBrain?.providerLabel ||
-                            managedProbe?.activeProviderLabel ||
-                            'AI',
-                          model:
-                            savedBrain?.model ||
-                            managedProbe?.activeModelLabel ||
-                            'default',
+                            savedBrain?.providerLabel || managedProbe?.activeProviderLabel || 'AI',
+                          model: savedBrain?.model || managedProbe?.activeModelLabel || 'default',
                         })}
                       </span>
                     </div>

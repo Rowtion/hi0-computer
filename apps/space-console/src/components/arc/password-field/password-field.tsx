@@ -1,11 +1,11 @@
-"use client";
+'use client';
 
-import { forwardRef, useId, useState } from "react";
-import type { InputHTMLAttributes } from "react";
-import { Eye, EyeOff } from "lucide-react";
-import styles from "./password-field.module.css";
+import { forwardRef, useId, useState } from 'react';
+import type { InputHTMLAttributes } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
+import styles from './password-field.module.css';
 
-export interface PasswordFieldProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "type"> {
+export interface PasswordFieldProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> {
   label: string;
   description?: string;
   error?: string;
@@ -19,8 +19,8 @@ export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
       label,
       description,
       error,
-      revealAriaLabel = "Show secret",
-      concealAriaLabel = "Hide secret",
+      revealAriaLabel = 'Show secret',
+      concealAriaLabel = 'Hide secret',
       id,
       className,
       disabled,
@@ -35,7 +35,7 @@ export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
     const hintId = description ? `${controlId}-description` : undefined;
     const errorId = error ? `${controlId}-error` : undefined;
     const describedBy =
-      [props["aria-describedby"], hintId, errorId].filter(Boolean).join(" ") || undefined;
+      [props['aria-describedby'], hintId, errorId].filter(Boolean).join(' ') || undefined;
 
     return (
       <div className={styles.field}>
@@ -47,12 +47,12 @@ export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
             {...props}
             id={controlId}
             ref={ref}
-            type={revealed ? "text" : "password"}
+            type={revealed ? 'text' : 'password'}
             disabled={disabled}
-            autoComplete={props.autoComplete ?? "off"}
+            autoComplete={props.autoComplete ?? 'off'}
             spellCheck={false}
-            className={[styles.input, className].filter(Boolean).join(" ")}
-            aria-invalid={error ? true : props["aria-invalid"]}
+            className={[styles.input, className].filter(Boolean).join(' ')}
+            aria-invalid={error ? true : props['aria-invalid']}
             aria-describedby={describedBy}
           />
           <button
@@ -85,4 +85,4 @@ export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
   },
 );
 
-PasswordField.displayName = "PasswordField";
+PasswordField.displayName = 'PasswordField';

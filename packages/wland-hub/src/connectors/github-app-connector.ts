@@ -448,10 +448,10 @@ export class GitHubAppConnector {
    * Mints a single-use short-lived launch ticket for opening `/api/connectors/github/manifest-launch`
    * in an external system browser without exposing the Hub session token in URL query history.
    */
-  createManifestLaunchTicket(input?: {
-    appName?: string;
-    allowedRepos?: readonly string[];
-  }): { ticket: string; expiresAt: number } {
+  createManifestLaunchTicket(input?: { appName?: string; allowedRepos?: readonly string[] }): {
+    ticket: string;
+    expiresAt: number;
+  } {
     this.pruneExpiredFlows();
     const ticket = randomBytes(24).toString('base64url');
     const now = Date.now();
@@ -510,9 +510,7 @@ export class GitHubAppConnector {
     this.pendingStates.set(state, {
       state,
       appName: manifest.name,
-      ...(input.allowedRepos
-        ? { allowedRepos: normalizeAllowlistRepos(input.allowedRepos) }
-        : {}),
+      ...(input.allowedRepos ? { allowedRepos: normalizeAllowlistRepos(input.allowedRepos) } : {}),
       createdAt: now,
       expiresAt: now + MANIFEST_FLOW_TTL_MS,
     });
@@ -843,7 +841,11 @@ export class GitHubAppConnector {
         typeof data.message === 'string'
           ? data.message
           : `Failed to mint installation access token (HTTP ${res.status})`;
-      throw new ConnectorHttpError('INSTALLATION_TOKEN_FAILED', res.status || 502, redactSecretText(msg));
+      throw new ConnectorHttpError(
+        'INSTALLATION_TOKEN_FAILED',
+        res.status || 502,
+        redactSecretText(msg),
+      );
     }
 
     const expiresAtStr =
@@ -1000,7 +1002,7 @@ export class GitHubAppConnector {
     const prevEtag =
       this.etagByEndpoint.get(endpointPath) ??
       (endpointPath === '/notifications'
-        ? this.vault.getPublicSnapshot().github.lastEtag ?? undefined
+        ? (this.vault.getPublicSnapshot().github.lastEtag ?? undefined)
         : undefined);
 
     const headers: Record<string, string> = {
@@ -1153,9 +1155,10 @@ export class GitHubAppConnector {
     const { data: issueData } = await this.githubRepoFetch(fullName, `/issues/${issueNumber}`, {
       signal: options?.signal,
     });
-    const issueObj = (
-      issueData && typeof issueData === 'object' ? issueData : {}
-    ) as Record<string, unknown>;
+    const issueObj = (issueData && typeof issueData === 'object' ? issueData : {}) as Record<
+      string,
+      unknown
+    >;
     const issueUser =
       issueObj.user && typeof issueObj.user === 'object'
         ? (issueObj.user as Record<string, unknown>)
@@ -1279,7 +1282,11 @@ export class GitHubAppConnector {
     const { owner, repo, fullName } = this.assertRepoAllowlisted(input.repo);
     const branch = input.branch.trim();
     if (!branch || !/^[A-Za-z0-9._/-]+$/.test(branch) || branch.includes('..')) {
-      throw new ConnectorHttpError('INVALID_BRANCH_NAME', 400, `Invalid branch name "${input.branch}".`);
+      throw new ConnectorHttpError(
+        'INVALID_BRANCH_NAME',
+        400,
+        `Invalid branch name "${input.branch}".`,
+      );
     }
 
     const wsRoot = this.getWorkspaceDir?.();
@@ -1297,7 +1304,9 @@ export class GitHubAppConnector {
     let hostRepoDir: string;
     let dotGitPath: string;
     try {
-      hostRepoDir = relCwd ? resolveSafeSpacePath(wsRoot, relCwd) : resolveSafeSpacePath(wsRoot, '.');
+      hostRepoDir = relCwd
+        ? resolveSafeSpacePath(wsRoot, relCwd)
+        : resolveSafeSpacePath(wsRoot, '.');
       const dotGitRel = relCwd ? join(relCwd, '.git') : '.git';
       dotGitPath = resolveSafeSpacePath(wsRoot, dotGitRel);
     } catch (pathErr) {
@@ -1564,9 +1573,7 @@ export class GitHubAppConnector {
         signal: input.signal,
       });
 
-      const scrubbedOut = redactSecretText(
-        `${execRes.stdout}\n${execRes.stderr}`.trim(),
-      );
+      const scrubbedOut = redactSecretText(`${execRes.stdout}\n${execRes.stderr}`.trim());
 
       if (execRes.exitCode !== 0) {
         throw new ConnectorHttpError(
@@ -1619,8 +1626,7 @@ export class GitHubAppConnector {
         },
         execute: async (args, ctx) => {
           const repo = typeof args.repo === 'string' ? args.repo : '';
-          const state =
-            args.state === 'closed' || args.state === 'all' ? args.state : 'open';
+          const state = args.state === 'closed' || args.state === 'all' ? args.state : 'open';
           const limit =
             typeof args.limit === 'number' && Number.isFinite(args.limit)
               ? Math.max(1, Math.min(50, Math.floor(args.limit)))
@@ -1632,7 +1638,9 @@ export class GitHubAppConnector {
           );
           const list = Array.isArray(data) ? data : [];
           return list
-            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .filter((item): item is Record<string, unknown> =>
+              Boolean(item && typeof item === 'object'),
+            )
             .map((pr) => ({
               number: pr.number,
               title: pr.title,
@@ -1676,7 +1684,11 @@ export class GitHubAppConnector {
           const repo = typeof args.repo === 'string' ? args.repo : '';
           const issueNumber = Number(args.issueNumber);
           if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
-            throw new ConnectorHttpError('INVALID_ISSUE_NUMBER', 400, 'Valid issueNumber is required.');
+            throw new ConnectorHttpError(
+              'INVALID_ISSUE_NUMBER',
+              400,
+              'Valid issueNumber is required.',
+            );
           }
           const { data } = await this.githubRepoFetch(repo, `/issues/${issueNumber}`, {
             signal: ctx.signal,
@@ -1832,10 +1844,14 @@ export class GitHubAppConnector {
           type: 'object',
           properties: {
             repo: { type: 'string', description: 'Allowlisted repository in "owner/repo" format.' },
-            branch: { type: 'string', description: 'Target remote branch name (e.g. "hi0/fix-42").' },
+            branch: {
+              type: 'string',
+              description: 'Target remote branch name (e.g. "hi0/fix-42").',
+            },
             cwd: {
               type: 'string',
-              description: 'Optional workspace subdirectory path (e.g. "/workspace/gh-acme-webapp-42").',
+              description:
+                'Optional workspace subdirectory path (e.g. "/workspace/gh-acme-webapp-42").',
             },
             force: {
               type: 'boolean',
@@ -1969,7 +1985,10 @@ export class GitHubAppConnector {
           type: 'object',
           properties: {
             repo: { type: 'string', description: 'Allowlisted repository in "owner/repo" format.' },
-            branch: { type: 'string', description: 'Target remote branch name (e.g. "hi0/fix-123").' },
+            branch: {
+              type: 'string',
+              description: 'Target remote branch name (e.g. "hi0/fix-123").',
+            },
             cwd: {
               type: 'string',
               description: 'Optional workspace subdirectory path (e.g. "/workspace/repo").',

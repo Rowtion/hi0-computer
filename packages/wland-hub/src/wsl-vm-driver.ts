@@ -213,8 +213,7 @@ function parseWslDistroList(raw: string): string[] {
  * - Egress firewall applies per-UID (`guiuser`) rules so other user WSL distros remain unaffected.
  */
 /** Official Microsoft-signed WSL 2.7.14 x64 MSI (full modern WSL2 + kernel + WSLg + WslService). */
-export const WSL2_MODERN_MSI_MIRROR_URL =
-  'https://dl.hi0.app/runtime/v1/wsl-2.7.14.0-x64.msi';
+export const WSL2_MODERN_MSI_MIRROR_URL = 'https://dl.hi0.app/runtime/v1/wsl-2.7.14.0-x64.msi';
 export const WSL2_MODERN_MSI_GITHUB_URL =
   'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi';
 export const WSL2_MODERN_MSI_SHA256 =
@@ -599,7 +598,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       ...options,
       guestArch: options.guestArch ?? getDefaultGuestArch(process.arch, 'win32'),
     });
-    this.distroName = options.distroName ?? (options.vmName ? toWslDistroName(options.vmName) : 'Hi0Computer');
+    this.distroName =
+      options.distroName ?? (options.vmName ? toWslDistroName(options.vmName) : 'Hi0Computer');
     this.wslBin = options.wslBin ?? 'wsl.exe';
     this.wslInstallDir = options.wslInstallDir ?? join(this.baseDataDir, 'wsl', this.distroName);
     this.usesCustomExecWsl = typeof options.execWsl === 'function';
@@ -695,13 +695,18 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (!precheck.hasModernWsl && !precheck.hasLegacyWin10Kernel) {
         return {
           available: false,
-          message: '未检测到 WSL2 运行组件，点击“一键启用 WSL2”将在后台静默安装，无需手动操作黑框。',
+          message:
+            '未检测到 WSL2 运行组件，点击“一键启用 WSL2”将在后台静默安装，无需手动操作黑框。',
         };
       }
     }
 
     const classify = (text: string): EngineDiagnostics | null => {
-      if (/0x80370102|HCS_E_HYPERV_NOT_INSTALLED|virtualization.*bios|BIOS.*虚拟化|请启用虚拟机平台|Virtual Machine Platform/i.test(text)) {
+      if (
+        /0x80370102|HCS_E_HYPERV_NOT_INSTALLED|virtualization.*bios|BIOS.*虚拟化|请启用虚拟机平台|Virtual Machine Platform/i.test(
+          text,
+        )
+      ) {
         return {
           available: false,
           needsReboot: /restart|reboot|重新启动|重启/i.test(text),
@@ -796,9 +801,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
    *   4. Falls back to Microsoft Azure global CDN `wsl_update_x64.msi` (Mainland China DNS-safe)
    * - Writes a structured UTF-8 JSON report so real errors & reboot requirements are surfaced clearly.
    */
-  async installWslEngine(
-    opts?: { preDownloadedMsiPath?: string },
-  ): Promise<{ ok: boolean; needsReboot: boolean; output: string }> {
+  async installWslEngine(opts?: {
+    preDownloadedMsiPath?: string;
+  }): Promise<{ ok: boolean; needsReboot: boolean; output: string }> {
     const diag = await this.getEngineDiagnostics().catch(
       (): EngineDiagnostics => ({ available: false }),
     );
@@ -848,35 +853,36 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         const psBin = escapePsSingleQuote(
           join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
         );
-        const launcherCmd =
-          `try { $p = Start-Process -FilePath '${psBin}' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${encodedBootstrap}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }`;
+        const launcherCmd = `try { $p = Start-Process -FilePath '${psBin}' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${encodedBootstrap}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }`;
 
-        const launchOutcome = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
-          (resolvePromise) => {
-            execFile(
-              'powershell.exe',
-              ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', launcherCmd],
-              {
-                encoding: 'utf8',
-                timeout: 600_000,
-                windowsHide: true,
-              },
-              (err, out, errOut) => {
-                const code =
-                  err && typeof (err as { code?: unknown }).code === 'number'
-                    ? ((err as { code: number }).code as number)
-                    : err
-                      ? 1
-                      : 0;
-                resolvePromise({
-                  exitCode: code,
-                  stdout: (out ?? '').trim(),
-                  stderr: (errOut ?? '').trim(),
-                });
-              },
-            );
-          },
-        );
+        const launchOutcome = await new Promise<{
+          exitCode: number;
+          stdout: string;
+          stderr: string;
+        }>((resolvePromise) => {
+          execFile(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', launcherCmd],
+            {
+              encoding: 'utf8',
+              timeout: 600_000,
+              windowsHide: true,
+            },
+            (err, out, errOut) => {
+              const code =
+                err && typeof (err as { code?: unknown }).code === 'number'
+                  ? ((err as { code: number }).code as number)
+                  : err
+                    ? 1
+                    : 0;
+              resolvePromise({
+                exitCode: code,
+                stdout: (out ?? '').trim(),
+                stderr: (errOut ?? '').trim(),
+              });
+            },
+          );
+        });
 
         const report = existsSync(resultPath)
           ? parseWslInstallScriptResult(readFileSync(resultPath, 'utf8'))
@@ -884,13 +890,17 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
         if (report) {
           if (report.output) {
-            console.log(`[hi0-wsl] setup (${report.method ?? 'auto'}, ok=${report.ok}, reboot=${report.needsReboot}):\n${report.output}`);
+            console.log(
+              `[hi0-wsl] setup (${report.method ?? 'auto'}, ok=${report.ok}, reboot=${report.needsReboot}):\n${report.output}`,
+            );
           }
           const postDiag = await this.getEngineDiagnostics().catch(
             (): EngineDiagnostics => ({ available: false, needsReboot: report.needsReboot }),
           );
           if (report.ok || postDiag.available) {
-            const needsReboot = Boolean(report.needsReboot || postDiag.needsReboot || !postDiag.available);
+            const needsReboot = Boolean(
+              report.needsReboot || postDiag.needsReboot || !postDiag.available,
+            );
             return {
               ok: true,
               needsReboot,
@@ -919,7 +929,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
         const rawLaunchErr = launchOutcome.stderr || launchOutcome.stdout;
         if (rawLaunchErr) {
-          console.error(`[hi0-wsl] elevation launcher error (code=${launchOutcome.exitCode}): ${rawLaunchErr}`);
+          console.error(
+            `[hi0-wsl] elevation launcher error (code=${launchOutcome.exitCode}): ${rawLaunchErr}`,
+          );
         }
         if (
           launchOutcome.exitCode === 1223 ||
@@ -1304,15 +1316,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   ): GuestExecSpec {
     const requestedUser = options?.user ?? 'root';
     const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
-    const args = [
-      '-d',
-      this.distroName,
-      '-u',
-      'root',
-      '--cd',
-      options?.cwd || '/workspace',
-      '--',
-    ];
+    const args = ['-d', this.distroName, '-u', 'root', '--cd', options?.cwd || '/workspace', '--'];
     if (targetUser === 'root') {
       args.push('python3', ...pythonArgs);
     } else {

@@ -1,14 +1,5 @@
-import type {
-  ControlState,
-  HubServerEvent,
-  McpToolName,
-  TakeoverKind,
-} from '@hi0/protocol';
-import type {
-  ActivityEntry,
-  ActivitySessionTracker,
-  ActivityStreamEvent,
-} from './activity.js';
+import type { ControlState, HubServerEvent, McpToolName, TakeoverKind } from '@hi0/protocol';
+import type { ActivityEntry, ActivitySessionTracker, ActivityStreamEvent } from './activity.js';
 import type { InputArbiter } from './arbiter.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
@@ -138,10 +129,7 @@ export function createControlCoordinator(deps: {
 
   function settleExternalAgentIdle(): boolean {
     clearExternalAgentIdleTimer();
-    if (
-      activeExternalAgentTools === 0 &&
-      deps.arbiter.getSnapshot().state === 'AGENT_CONTROL'
-    ) {
+    if (activeExternalAgentTools === 0 && deps.arbiter.getSnapshot().state === 'AGENT_CONTROL') {
       transitionSeq += 1;
       if (deps.getActiveMcpAppViewerCount() === 0) {
         deps.getShadow()?.disconnect();
@@ -233,10 +221,7 @@ export function createControlCoordinator(deps: {
         if (settled) return;
         handbackWaiters.delete(waiter);
         clearTimeout(waiter.timer);
-        if (
-          handbackWaiters.size === 0 &&
-          deps.arbiter.getSnapshot().state === 'AWAITING_HUMAN'
-        ) {
+        if (handbackWaiters.size === 0 && deps.arbiter.getSnapshot().state === 'AWAITING_HUMAN') {
           transitionSeq += 1;
           if (deps.getActiveMcpAppViewerCount() === 0) {
             deps.getShadow()?.disconnect();
@@ -269,7 +254,10 @@ export function createControlCoordinator(deps: {
     });
   }
 
-  async function performHumanTakeover(clientId: string, locked: boolean | undefined): Promise<void> {
+  async function performHumanTakeover(
+    clientId: string,
+    locked: boolean | undefined,
+  ): Promise<void> {
     clearExternalAgentIdleTimer();
     const prevSnap = deps.arbiter.getSnapshot();
     const prevState = prevSnap.state;

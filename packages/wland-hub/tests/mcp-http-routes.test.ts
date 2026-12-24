@@ -238,7 +238,11 @@ test('MCP HTTP route handler enforces method/auth/Code-Mode-only rules, evicts s
     // Session eviction at maxSessions=2
     const init2 = await fetch(`${baseUrl}/mcp?user=codex`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-hi0-session-id': 'durable-1', ...authHeader },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-hi0-session-id': 'durable-1',
+        ...authHeader,
+      },
       body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'initialize', params: {} }),
     });
     const sid2 = init2.headers.get('mcp-session-id')!;

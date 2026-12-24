@@ -1,13 +1,5 @@
 export type AgentOrbPreset =
-  | 'ink'
-  | 'cloud'
-  | 'auto'
-  | 'nebula'
-  | 'slate'
-  | 'cobalt'
-  | 'jade'
-  | 'amber'
-  | 'custom';
+  'ink' | 'cloud' | 'auto' | 'nebula' | 'slate' | 'cobalt' | 'jade' | 'amber' | 'custom';
 export type AgentOrbEyeStyle = 'capsule' | 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
 export type AgentOrbSilhouette = 'sphere' | 'nebula';
 
@@ -174,12 +166,7 @@ export function normalizeClientOrbStyle(
         : base.silhouette;
   const isThemeAuto = (matched?.preset ?? base.preset) === 'auto' && raw.preset !== 'custom';
   return {
-    preset:
-      raw.preset === 'custom'
-        ? 'custom'
-        : matched
-          ? matched.preset
-          : base.preset,
+    preset: raw.preset === 'custom' ? 'custom' : matched ? matched.preset : base.preset,
     silhouette,
     bodyColor:
       !isThemeAuto && typeof raw.bodyColor === 'string' && /^#[0-9a-fA-F]{3,6}$/.test(raw.bodyColor)

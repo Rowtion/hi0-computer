@@ -25,12 +25,7 @@ export type ManagedProviderCategory = 'oauth' | 'cloud' | 'local' | 'relay' | 'c
 export type ManagedEffortMode = 'auto_fast' | 'low' | 'medium' | 'high';
 
 export type ManagedSessionStatus =
-  | 'idle'
-  | 'running'
-  | 'waiting_human'
-  | 'waiting_question'
-  | 'cancelled'
-  | 'error';
+  'idle' | 'running' | 'waiting_human' | 'waiting_question' | 'cancelled' | 'error';
 
 export type ManagedInputMode = 'auto' | 'ask' | 'prompt' | 'steer' | 'followup';
 
@@ -564,7 +559,9 @@ function frontendModelRank(modelId: string, presetOrder: readonly string[]): num
   if (/^gemini-4-/.test(low)) return 15;
   if (/^gemini-3\.[86]/.test(low)) return 20;
   if (/^gemini-3\./.test(low)) return 25;
-  if (/claude-(?:sonnet|opus|haiku)-5|(?:^|\/)gpt-6|deepseek-v4|qwen4|glm-5|kimi-k3|grok-4/.test(low)) {
+  if (
+    /claude-(?:sonnet|opus|haiku)-5|(?:^|\/)gpt-6|deepseek-v4|qwen4|glm-5|kimi-k3|grok-4/.test(low)
+  ) {
     return 15;
   }
   if (/gemini-(?:2\.5|2\.0|1\.5|1\.0)|claude-[123]\b/.test(low)) {

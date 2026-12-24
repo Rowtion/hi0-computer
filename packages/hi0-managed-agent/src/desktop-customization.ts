@@ -8,15 +8,7 @@ import {
 } from './intelligent-ui-spec.js';
 
 export type AgentOrbPreset =
-  | 'ink'
-  | 'cloud'
-  | 'auto'
-  | 'nebula'
-  | 'slate'
-  | 'cobalt'
-  | 'jade'
-  | 'amber'
-  | 'custom';
+  'ink' | 'cloud' | 'auto' | 'nebula' | 'slate' | 'cobalt' | 'jade' | 'amber' | 'custom';
 export type AgentOrbEyeStyle = 'capsule' | 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
 export type AgentOrbSilhouette = 'sphere' | 'nebula';
 
@@ -160,20 +152,10 @@ export const DEFAULT_ORB_STYLE: AgentOrbStyle = {
 };
 
 export type DesktopWidgetKind =
-  | 'system-stats'
-  | 'quick-apps'
-  | 'feed-card'
-  | 'clock-card'
-  | 'custom-html'
-  | 'intelligent-ui';
+  'system-stats' | 'quick-apps' | 'feed-card' | 'clock-card' | 'custom-html' | 'intelligent-ui';
 
 export type DesktopWidgetSlot =
-  | 'top-left'
-  | 'middle-left'
-  | 'bottom-left'
-  | 'top-right'
-  | 'middle-right'
-  | 'bottom-right';
+  'top-left' | 'middle-left' | 'bottom-left' | 'top-right' | 'middle-right' | 'bottom-right';
 
 export type DesktopWidgetTone = 'auto' | 'dark' | 'light';
 
@@ -311,7 +293,8 @@ export function normalizeOrbStyle(
           ? 'custom'
           : base.preset;
 
-  const rawSilhouette = typeof patch.silhouette === 'string' ? patch.silhouette.trim().toLowerCase() : '';
+  const rawSilhouette =
+    typeof patch.silhouette === 'string' ? patch.silhouette.trim().toLowerCase() : '';
   const silhouette: AgentOrbSilhouette =
     rawSilhouette === 'nebula'
       ? 'nebula'
@@ -400,17 +383,13 @@ export function normalizeDesktopWidget(
     rawTone && VALID_WIDGET_TONES.has(rawTone) ? rawTone : (existing?.tone ?? 'auto');
 
   const title =
-    typeof raw.title === 'string'
-      ? raw.title.trim().slice(0, 80) || undefined
-      : existing?.title;
+    typeof raw.title === 'string' ? raw.title.trim().slice(0, 80) || undefined : existing?.title;
   const subtitle =
     typeof raw.subtitle === 'string'
       ? raw.subtitle.trim().slice(0, 140) || undefined
       : existing?.subtitle;
   const badge =
-    typeof raw.badge === 'string'
-      ? raw.badge.trim().slice(0, 32) || undefined
-      : existing?.badge;
+    typeof raw.badge === 'string' ? raw.badge.trim().slice(0, 32) || undefined : existing?.badge;
 
   const width =
     typeof raw.width === 'number' && Number.isFinite(raw.width)
@@ -448,9 +427,7 @@ export function normalizeDesktopWidget(
       const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 160) : '';
       if (!label) continue;
       const meta =
-        typeof rec.meta === 'string' && rec.meta.trim()
-          ? rec.meta.trim().slice(0, 80)
-          : undefined;
+        typeof rec.meta === 'string' && rec.meta.trim() ? rec.meta.trim().slice(0, 80) : undefined;
       const url =
         typeof rec.url === 'string' && /^https?:\/\//i.test(rec.url.trim())
           ? rec.url.trim().slice(0, 500)
@@ -465,10 +442,7 @@ export function normalizeDesktopWidget(
     items = parsedItems;
   }
 
-  const html =
-    typeof raw.html === 'string'
-      ? sanitizeCustomWidgetHtml(raw.html)
-      : existing?.html;
+  const html = typeof raw.html === 'string' ? sanitizeCustomWidgetHtml(raw.html) : existing?.html;
 
   let ui: Hi0UiDocument | undefined = existing?.ui;
   if (raw.ui !== undefined) {
@@ -532,13 +506,17 @@ export class DesktopCustomizationStore {
     this.lastLoadedPath = filePath;
     if (!existsSync(filePath)) return;
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<DesktopCustomizationState>;
+      const parsed = JSON.parse(
+        readFileSync(filePath, 'utf8'),
+      ) as Partial<DesktopCustomizationState>;
       const orbStyle = normalizeOrbStyle(parsed.orbStyle, DEFAULT_ORB_STYLE);
       const widgets: DesktopWidgetItem[] = [];
       if (Array.isArray(parsed.widgets)) {
         for (const rawW of parsed.widgets.slice(0, MAX_WIDGETS)) {
           if (!rawW || typeof rawW !== 'object') continue;
-          const norm = normalizeDesktopWidget(rawW as Partial<DesktopWidgetItem> & Record<string, unknown>);
+          const norm = normalizeDesktopWidget(
+            rawW as Partial<DesktopWidgetItem> & Record<string, unknown>,
+          );
           if (norm) widgets.push(norm);
         }
       }
@@ -608,9 +586,12 @@ export class DesktopCustomizationStore {
     return this.persistAndNotify();
   }
 
-  upsertWidget(raw: Partial<DesktopWidgetItem> & Record<string, unknown>): DesktopCustomizationState {
+  upsertWidget(
+    raw: Partial<DesktopWidgetItem> & Record<string, unknown>,
+  ): DesktopCustomizationState {
     this.reloadIfPathChanged();
-    const candidateId = typeof raw.id === 'string' && raw.id.trim() ? sanitizeWidgetId(raw.id) : undefined;
+    const candidateId =
+      typeof raw.id === 'string' && raw.id.trim() ? sanitizeWidgetId(raw.id) : undefined;
     const existingIdx = candidateId
       ? this.state.widgets.findIndex((w) => w.id === candidateId)
       : -1;
@@ -676,7 +657,9 @@ export class DesktopCustomizationStore {
       const rebuilt: DesktopWidgetItem[] = [];
       for (const rawW of patch.widgets.slice(0, MAX_WIDGETS)) {
         if (!rawW || typeof rawW !== 'object') continue;
-        const norm = normalizeDesktopWidget(rawW as Partial<DesktopWidgetItem> & Record<string, unknown>);
+        const norm = normalizeDesktopWidget(
+          rawW as Partial<DesktopWidgetItem> & Record<string, unknown>,
+        );
         if (norm) rebuilt.push(norm);
       }
       nextWidgets = rebuilt;
@@ -738,7 +721,8 @@ export function createDesktopCustomizationTools(
         silhouette: {
           type: 'string',
           enum: ['sphere', 'nebula'],
-          description: 'Orb geometry: "sphere" (1:1 crisp-top sumi-ink sphere) or "nebula" (with 3D orbital ring).',
+          description:
+            'Orb geometry: "sphere" (1:1 crisp-top sumi-ink sphere) or "nebula" (with 3D orbital ring).',
         },
         bodyColor: {
           type: 'string',
@@ -785,9 +769,7 @@ export function createDesktopCustomizationTools(
         });
       }
       const updated = store.updateOrbStyle({
-        ...(typeof input.preset === 'string'
-          ? { preset: input.preset as AgentOrbPreset }
-          : {}),
+        ...(typeof input.preset === 'string' ? { preset: input.preset as AgentOrbPreset } : {}),
         ...(typeof input.silhouette === 'string'
           ? { silhouette: input.silhouette as AgentOrbSilhouette }
           : {}),
@@ -821,7 +803,8 @@ export function createDesktopCustomizationTools(
         },
         id: {
           type: 'string',
-          description: 'Stable slug ID for the widget (e.g. "sys-stats", "quick-dock", "hn-radar").',
+          description:
+            'Stable slug ID for the widget (e.g. "sys-stats", "quick-dock", "hn-radar").',
         },
         kind: {
           type: 'string',
@@ -851,7 +834,8 @@ export function createDesktopCustomizationTools(
         tone: {
           type: 'string',
           enum: ['auto', 'dark', 'light'],
-          description: 'Surface tone ("dark" for obsidian Umbriel/Arch Linux ricing, "light" for Cloud porcelain, "auto" to follow system theme).',
+          description:
+            'Surface tone ("dark" for obsidian Umbriel/Arch Linux ricing, "light" for Cloud porcelain, "auto" to follow system theme).',
         },
         title: {
           type: 'string',
@@ -883,7 +867,8 @@ export function createDesktopCustomizationTools(
             },
             required: ['label'],
           },
-          description: 'For "feed-card": structured list items with optional meta and clickable URL.',
+          description:
+            'For "feed-card": structured list items with optional meta and clickable URL.',
         },
         html: {
           type: 'string',
@@ -905,7 +890,8 @@ export function createDesktopCustomizationTools(
         },
         widget: {
           type: 'object',
-          description: 'Optional nested widget object (equivalent to passing widget fields at top level).',
+          description:
+            'Optional nested widget object (equivalent to passing widget fields at top level).',
         },
       },
       required: ['action'],
@@ -942,11 +928,7 @@ export function createDesktopCustomizationTools(
             ? (input.widget as Record<string, unknown>)
             : null;
         const targetId =
-          typeof input.id === 'string'
-            ? input.id
-            : typeof nested?.id === 'string'
-              ? nested.id
-              : '';
+          typeof input.id === 'string' ? input.id : typeof nested?.id === 'string' ? nested.id : '';
         if (!targetId.trim()) {
           return {
             type: 'libfx.tool-result',

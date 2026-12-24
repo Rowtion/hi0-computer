@@ -65,10 +65,12 @@ const SHELL_READ_RE =
   /^\s*(?:cat|head|tail|sed\s+-n|ls|tree|stat|wc|file|pwd|git\s+(?:status|log|diff|show|branch))\b/i;
 const SHELL_TEST_RE =
   /\b(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:--filter\s+\S+\s+)?(?:test|typecheck|lint|build|check)\b|\b(?:vitest|jest|pytest|unittest|cargo\s+(?:test|check|build)|go\s+(?:test|build)|node\s+(?:--import\s+\S+\s+)?--test|tsc\b|eslint\b|ruff\b|mypy\b)/i;
-const SHELL_INSTALL_RE = /^\s*(?:hi0-app\s+install|apt(?:-get)?\s+install|pip3?\s+install|npm\s+install|pnpm\s+add)\s+([^\n;&|]+)/i;
+const SHELL_INSTALL_RE =
+  /^\s*(?:hi0-app\s+install|apt(?:-get)?\s+install|pip3?\s+install|npm\s+install|pnpm\s+add)\s+([^\n;&|]+)/i;
 const SHELL_GIT_WRITE_RE = /^\s*git\s+(?:add|commit|push|checkout|switch|merge|rebase)\b/i;
 const URL_RE = /^https?:\/\//i;
-const TEMP_ARTIFACT_RE = /(?:^|\/)(?:\.~lock\.[^/]+#|\.DS_Store|thumbs\.db|[^/]+\.(?:tmp|swp|part))$/i;
+const TEMP_ARTIFACT_RE =
+  /(?:^|\/)(?:\.~lock\.[^/]+#|\.DS_Store|thumbs\.db|[^/]+\.(?:tmp|swp|part))$/i;
 
 export function isNoisePhaseArtifact(filePath: string): boolean {
   const clean = filePath.trim();
@@ -77,7 +79,10 @@ export function isNoisePhaseArtifact(filePath: string): boolean {
 }
 
 function compactPath(raw: string): string {
-  const clean = raw.replace(/^\/(?:workspace|host|projects)\//, '').replace(/^\/+/, '').trim();
+  const clean = raw
+    .replace(/^\/(?:workspace|host|projects)\//, '')
+    .replace(/^\/+/, '')
+    .trim();
   if (!clean) return raw.trim();
   const parts = clean.split('/').filter(Boolean);
   if (parts.length <= 3) return parts.join('/');
@@ -154,7 +159,15 @@ function normalizeAppLabel(raw: string): string {
 export function classifyStepForPhase(
   entry: Pick<
     ActivityEntry,
-    'tool' | 'summary' | 'command' | 'status' | 'exitCode' | 'outputTail' | 'savedPath' | 'workspaceDiff' | 'strokeCount'
+    | 'tool'
+    | 'summary'
+    | 'command'
+    | 'status'
+    | 'exitCode'
+    | 'outputTail'
+    | 'savedPath'
+    | 'workspaceDiff'
+    | 'strokeCount'
   >,
   input?: Record<string, unknown>,
   extra?: { activeApp?: string; resultTitle?: string; resultUrl?: string },
@@ -169,12 +182,15 @@ export function classifyStepForPhase(
   const rawCandidate = isScreenshotTool
     ? undefined
     : entry.savedPath || entry.workspaceDiff?.find((p) => !isNoisePhaseArtifact(p));
-  const producedArtifact = rawCandidate && !isNoisePhaseArtifact(rawCandidate) ? rawCandidate : undefined;
+  const producedArtifact =
+    rawCandidate && !isNoisePhaseArtifact(rawCandidate) ? rawCandidate : undefined;
 
   if ((tool as string) === 'hi0_execute') {
     const lang = typeof input?.language === 'string' ? input.language.trim().toLowerCase() : 'code';
-    const customTitle = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 64) : '';
-    const label = lang === 'python' ? 'Python' : lang === 'javascript' || lang === 'js' ? 'JavaScript' : 'Code';
+    const customTitle =
+      typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 64) : '';
+    const label =
+      lang === 'python' ? 'Python' : lang === 'javascript' || lang === 'js' ? 'JavaScript' : 'Code';
     return {
       kind: 'run',
       groupKey: `code-mode:${Date.now()}`,
@@ -193,13 +209,16 @@ export function classifyStepForPhase(
     return {
       kind: 'inspect',
       groupKey: 'inspect',
-      singleTitle: queryArg ? `Searched capabilities (${queryArg.slice(0, 24)})` : 'Checked space status',
+      singleTitle: queryArg
+        ? `Searched capabilities (${queryArg.slice(0, 24)})`
+        : 'Checked space status',
       absorbIntoGui: true,
     };
   }
 
   if (tool === 'human_takeover') {
-    const kind = typeof input?.kind === 'string' && input.kind.trim() ? input.kind.trim() : 'review';
+    const kind =
+      typeof input?.kind === 'string' && input.kind.trim() ? input.kind.trim() : 'review';
     return {
       kind: 'takeover',
       groupKey: `takeover:${kind}`,
@@ -209,9 +228,20 @@ export function classifyStepForPhase(
 
   if (tool === 'workspace_files') {
     if (action === 'edit' || action === 'write' || action === 'mkdir' || action === 'copy') {
-      const target = pathArg ? compactPath(pathArg) : producedArtifact ? compactPath(producedArtifact) : undefined;
+      const target = pathArg
+        ? compactPath(pathArg)
+        : producedArtifact
+          ? compactPath(producedArtifact)
+          : undefined;
       const isTestFile = Boolean(target && TEST_FILE_RE.test(target));
-      const verb = action === 'write' ? 'Wrote' : action === 'mkdir' ? 'Created folder' : action === 'copy' ? 'Copied' : 'Edited';
+      const verb =
+        action === 'write'
+          ? 'Wrote'
+          : action === 'mkdir'
+            ? 'Created folder'
+            : action === 'copy'
+              ? 'Copied'
+              : 'Edited';
       return {
         kind: 'edit',
         groupKey: isTestFile ? 'edit:test' : 'edit',
@@ -263,7 +293,9 @@ export function classifyStepForPhase(
       } else if (typeof failed === 'number' && failed > 0) {
         title = `Tests failed (${failed} failed)`;
       } else if (entry.exitCode === 0) {
-        title = /\bbuild\b|\btsc\b|typecheck/i.test(cmd) ? 'Build & typecheck passed' : 'Tests passed';
+        title = /\bbuild\b|\btsc\b|typecheck/i.test(cmd)
+          ? 'Build & typecheck passed'
+          : 'Tests passed';
       } else if (typeof entry.exitCode === 'number' && entry.exitCode !== 0) {
         title = /\bbuild\b|\btsc\b|typecheck/i.test(cmd) ? 'Build check failed' : 'Tests failed';
       }
@@ -407,7 +439,8 @@ export function classifyStepForPhase(
       };
     }
     if (tool === 'ui_pointer' && action === 'stroke') {
-      const count = typeof entry.strokeCount === 'number' && entry.strokeCount > 0 ? entry.strokeCount : 1;
+      const count =
+        typeof entry.strokeCount === 'number' && entry.strokeCount > 0 ? entry.strokeCount : 1;
       return {
         kind: 'gui',
         groupKey: `gui:${label}`,
@@ -453,7 +486,12 @@ export function classifyStepForPhase(
     return {
       kind: 'inspect',
       groupKey: 'inspect',
-      singleTitle: tool === 'app_list' ? 'Checked active apps' : label ? `Inspected ${label}` : 'Inspected screen elements',
+      singleTitle:
+        tool === 'app_list'
+          ? 'Checked active apps'
+          : label
+            ? `Inspected ${label}`
+            : 'Inspected screen elements',
       ...(label ? { target: label } : {}),
       absorbIntoGui: true,
     };
@@ -470,7 +508,10 @@ export function classifyStepForPhase(
  * Build a human-readable aggregated phase headline when multiple L4 steps fold into one L3 phase.
  */
 export function formatCoalescedPhaseTitle(
-  phase: Pick<VisualTracePhase, 'kind' | 'groupKey' | 'stepCount' | 'targets' | 'outputs' | 'status' | 'title'>,
+  phase: Pick<
+    VisualTracePhase,
+    'kind' | 'groupKey' | 'stepCount' | 'targets' | 'outputs' | 'status' | 'title'
+  >,
   latest: StepPhaseClassification,
 ): string {
   const n = phase.stepCount;
@@ -499,9 +540,7 @@ export function formatCoalescedPhaseTitle(
         ? `Updating ${phase.targets[0]}`
         : `Edited ${phase.targets[0]}`;
     }
-    return phase.status === 'running'
-      ? `Updating ${count} files`
-      : `Updated ${count} files`;
+    return phase.status === 'running' ? `Updating ${count} files` : `Updated ${count} files`;
   }
 
   if (phase.kind === 'search') {
@@ -543,7 +582,9 @@ export function formatCoalescedPhaseTitle(
   }
 
   if (phase.kind === 'inspect') {
-    return phase.status === 'running' ? 'Inspecting workspace & UI' : `Inspected workspace (${n} checks)`;
+    return phase.status === 'running'
+      ? 'Inspecting workspace & UI'
+      : `Inspected workspace (${n} checks)`;
   }
 
   if (phase.kind === 'run') {
@@ -635,7 +676,10 @@ export function applyPlanUpdate(
   };
 }
 
-export function finalizePlanOnTurnEnd(plan: VisualTracePlan | undefined, turnStatus: 'ok' | 'error' | 'blocked'): void {
+export function finalizePlanOnTurnEnd(
+  plan: VisualTracePlan | undefined,
+  turnStatus: 'ok' | 'error' | 'blocked',
+): void {
   if (!plan) return;
   for (const s of plan.steps) {
     if (s.status === 'active') {
@@ -654,25 +698,45 @@ export function inferPhaseKindFromTitle(rawTitle: string): VisualTracePhaseKind 
   if (/\b(takeover|human|login|sign\s*in|captcha|2fa|otp)\b|接管|人工|登录|验证码/i.test(title)) {
     return 'takeover';
   }
-  if (/\b(click|scroll|drag|draw|fill|type|submit|canvas|press|hover)\b|点击|滚屏|滚动|拖拽|输入|填写|绘制|画板|切换标签/i.test(title)) {
+  if (
+    /\b(click|scroll|drag|draw|fill|type|submit|canvas|press|hover)\b|点击|滚屏|滚动|拖拽|输入|填写|绘制|画板|切换标签/i.test(
+      title,
+    )
+  ) {
     return 'gui';
   }
-  if (/\b(https?:\/\/|github|hacker\s*news|trending|browser|chromium|webpage|website|navigate|url|web)\b|浏览|网页|网址|网站|热榜|访问|打开.*页|浏览器/i.test(title)) {
+  if (
+    /\b(https?:\/\/|github|hacker\s*news|trending|browser|chromium|webpage|website|navigate|url|web)\b|浏览|网页|网址|网站|热榜|访问|打开.*页|浏览器/i.test(
+      title,
+    )
+  ) {
     return 'browse';
   }
   if (/\b(search|grep|find|query|lookup)\b|搜索|查找|检索|筛选/i.test(title)) {
     return 'search';
   }
-  if (/\b(test|verify|validate|lint|typecheck|audit|pytest|unittest|vitest|jest)\b|测试|校验|验证|核验|审计/i.test(title)) {
+  if (
+    /\b(test|verify|validate|lint|typecheck|audit|pytest|unittest|vitest|jest)\b|测试|校验|验证|核验|审计/i.test(
+      title,
+    )
+  ) {
     return 'test';
   }
-  if (/\b(write|edit|create|build|generate|update|fix|patch|refactor|export|render|produce|save)\b|写入|编辑|生成|创建|修改|重构|修复|构建|制作|导出|渲染|保存/i.test(title)) {
+  if (
+    /\b(write|edit|create|build|generate|update|fix|patch|refactor|export|render|produce|save)\b|写入|编辑|生成|创建|修改|重构|修复|构建|制作|导出|渲染|保存/i.test(
+      title,
+    )
+  ) {
     return 'edit';
   }
   if (/\b(read|list|workspace|folder|directory|files?)\b|读取|列出|文件|目录|工作区/i.test(title)) {
     return 'read';
   }
-  if (/\b(observe|screenshot|snapshot|inspect|preview|view|status)\b|观察|截屏|截图|查看|预览|页面状态/i.test(title)) {
+  if (
+    /\b(observe|screenshot|snapshot|inspect|preview|view|status)\b|观察|截屏|截图|查看|预览|页面状态/i.test(
+      title,
+    )
+  ) {
     return 'inspect';
   }
   if (/\b(wait|sleep|poll)\b|等待|轮询/i.test(title)) {
@@ -704,7 +768,10 @@ export function resolveDeclaredPhaseKind(
   if (existingSteps === 0 || currentKind === 'run' || currentKind === 'custom') {
     return stepKind;
   }
-  if ((currentKind === 'inspect' || currentKind === 'read') && STRONG_ACTION_PHASE_KINDS.has(stepKind)) {
+  if (
+    (currentKind === 'inspect' || currentKind === 'read') &&
+    STRONG_ACTION_PHASE_KINDS.has(stepKind)
+  ) {
     return stepKind;
   }
   return currentKind;

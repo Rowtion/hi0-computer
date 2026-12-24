@@ -42,11 +42,25 @@ function DockOutputsSculptedIcon({
           <stop offset="0%" stopColor="#CFE4FC" />
           <stop offset="100%" stopColor="#9EC3F2" />
         </linearGradient>
-        <linearGradient id={frontGrad} x1="6" y1="20" x2="58" y2="57" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={frontGrad}
+          x1="6"
+          y1="20"
+          x2="58"
+          y2="57"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stopColor="#FCFDFE" />
           <stop offset="100%" stopColor="#E3ECF7" />
         </linearGradient>
-        <linearGradient id={accentGrad} x1="14" y1="28" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={accentGrad}
+          x1="14"
+          y1="28"
+          x2="48"
+          y2="48"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stopColor="#3B8BF6" />
           <stop offset="100%" stopColor="#14B8A6" />
         </linearGradient>
@@ -56,14 +70,44 @@ function DockOutputsSculptedIcon({
       </defs>
 
       <rect x="14" y="7.5" width="36" height="32" rx="7.5" fill={`url(#${backGrad})`} />
-      <path d="M 20,9.5 H 44" stroke="#FFFFFF" strokeOpacity="0.34" strokeWidth="1.5" strokeLinecap="round" />
+      <path
+        d="M 20,9.5 H 44"
+        stroke="#FFFFFF"
+        strokeOpacity="0.34"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
 
       <rect x="10" y="13.5" width="44" height="34" rx="8.5" fill={`url(#${midGrad})`} />
-      <rect x="10.75" y="14.25" width="42.5" height="32.5" rx="7.75" stroke="#FFFFFF" strokeOpacity="0.48" strokeWidth="1.2" />
+      <rect
+        x="10.75"
+        y="14.25"
+        width="42.5"
+        height="32.5"
+        rx="7.75"
+        stroke="#FFFFFF"
+        strokeOpacity="0.48"
+        strokeWidth="1.2"
+      />
 
       <rect x="6" y="20" width="52" height="36" rx="9.5" fill={`url(#${frontGrad})`} />
-      <rect x="6.75" y="20.75" width="50.5" height="34.5" rx="8.75" stroke="#1A3045" strokeOpacity="0.13" strokeWidth="1.4" />
-      <path d="M 15,21.8 H 49" stroke="#FFFFFF" strokeOpacity="0.85" strokeWidth="1.4" strokeLinecap="round" />
+      <rect
+        x="6.75"
+        y="20.75"
+        width="50.5"
+        height="34.5"
+        rx="8.75"
+        stroke="#1A3045"
+        strokeOpacity="0.13"
+        strokeWidth="1.4"
+      />
+      <path
+        d="M 15,21.8 H 49"
+        stroke="#FFFFFF"
+        strokeOpacity="0.85"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
 
       {thumbUrl ? (
         <g clipPath={`url(#${thumbClip})`}>
@@ -80,11 +124,27 @@ function DockOutputsSculptedIcon({
         <>
           <rect x="13.5" y="28" width="17" height="19.5" rx="4.2" fill={`url(#${accentGrad})`} />
           <circle cx="19" cy="34" r="2.3" fill="#FEF08A" />
-          <path d="M 14.5,46 L 20.5,38.5 L 24.5,42.5 L 27.5,39.5 L 30.5,46 Z" fill="#FFFFFF" fillOpacity="0.92" />
+          <path
+            d="M 14.5,46 L 20.5,38.5 L 24.5,42.5 L 27.5,39.5 L 30.5,46 Z"
+            fill="#FFFFFF"
+            fillOpacity="0.92"
+          />
 
           <path d="M 36,31.5 H 50" stroke="#1868C4" strokeWidth="3.6" strokeLinecap="round" />
-          <path d="M 36,38.5 H 48.5" stroke="#64748B" strokeOpacity="0.65" strokeWidth="2.8" strokeLinecap="round" />
-          <path d="M 36,44.5 H 44.5" stroke="#64748B" strokeOpacity="0.45" strokeWidth="2.8" strokeLinecap="round" />
+          <path
+            d="M 36,38.5 H 48.5"
+            stroke="#64748B"
+            strokeOpacity="0.65"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+          />
+          <path
+            d="M 36,44.5 H 44.5"
+            stroke="#64748B"
+            strokeOpacity="0.45"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+          />
         </>
       )}
     </svg>
@@ -101,7 +161,10 @@ export function DockOutputsStack({
   const reducedMotion = useReducedMotion() ?? false;
   const [hovered, setHovered] = useState(false);
 
-  const topImage = useMemo(() => outputs.find((item) => isImageOutputItem(item)) ?? null, [outputs]);
+  const topImage = useMemo(
+    () => outputs.find((item) => isImageOutputItem(item)) ?? null,
+    [outputs],
+  );
   const peekItems = useMemo(() => outputs.slice(0, 3), [outputs]);
 
   return (

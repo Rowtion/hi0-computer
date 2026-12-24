@@ -108,7 +108,10 @@ function computeDigest(clients: HostMcpClientStatus[], users: McpOsUser[]): stri
     .map((c) => `${c.id}:${c.detected ? 1 : 0}:${c.connected ? 1 : 0}:${c.transport}`)
     .join('|');
   const uPart = users
-    .map((u) => `${u.id}:${u.displayName}:${u.enabled ? 1 : 0}:${u.lastSeenAt ?? 0}:${u.actionCount}:${u.tokenPreview}`)
+    .map(
+      (u) =>
+        `${u.id}:${u.displayName}:${u.enabled ? 1 : 0}:${u.lastSeenAt ?? 0}:${u.actionCount}:${u.tokenPreview}`,
+    )
     .join('|');
   return `${cPart}||${uPart}`;
 }

@@ -76,9 +76,7 @@ type AnthropicToolResultBlock = {
 };
 
 type AnthropicUserContentBlock =
-  | AnthropicToolResultBlock
-  | AnthropicTextBlock
-  | AnthropicImageBlock;
+  AnthropicToolResultBlock | AnthropicTextBlock | AnthropicImageBlock;
 
 type AnthropicAssistantContentBlock =
   | AnthropicThinkingBlock
@@ -147,7 +145,11 @@ class ThinkingSignatureCache {
 
 const encoder = new TextEncoder();
 
-function normalizeEndpoint(rawUrl: string): { chatEndpoint: string; messagesUrl: string; isOfficialAnthropic: boolean } {
+function normalizeEndpoint(rawUrl: string): {
+  chatEndpoint: string;
+  messagesUrl: string;
+  isOfficialAnthropic: boolean;
+} {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
   const chatUrl = new URL(`${trimmed}/chat/completions`);
   const messagesUrl = new URL(`${trimmed}/messages`);
@@ -160,7 +162,8 @@ function normalizeEndpoint(rawUrl: string): { chatEndpoint: string; messagesUrl:
 
 function requestEndpointOf(input: string | URL | Request): string | null {
   try {
-    const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const raw =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const parsed = new URL(raw);
     return `${parsed.origin}${parsed.pathname}`;
   } catch {
@@ -255,7 +258,9 @@ function parseContentParts(rawContent: unknown): Array<AnthropicTextBlock | Anth
       const url =
         typeof imageUrlField === 'string'
           ? imageUrlField
-          : imageUrlField && typeof imageUrlField === 'object' && typeof (imageUrlField as Record<string, unknown>).url === 'string'
+          : imageUrlField &&
+              typeof imageUrlField === 'object' &&
+              typeof (imageUrlField as Record<string, unknown>).url === 'string'
             ? ((imageUrlField as Record<string, unknown>).url as string)
             : '';
       const imgBlock = parseImageUrlToAnthropicBlock(url);
@@ -263,7 +268,12 @@ function parseContentParts(rawContent: unknown): Array<AnthropicTextBlock | Anth
       continue;
     }
     if (rec.type === 'image' && typeof rec.data === 'string') {
-      const mime = typeof rec.mimeType === 'string' ? rec.mimeType : typeof rec.media_type === 'string' ? rec.media_type : 'image/png';
+      const mime =
+        typeof rec.mimeType === 'string'
+          ? rec.mimeType
+          : typeof rec.media_type === 'string'
+            ? rec.media_type
+            : 'image/png';
       blocks.push({
         type: 'image',
         source: {
@@ -465,9 +475,7 @@ export function translateOpenAIChatToAnthropicMessages(
         const name = typeof fn.name === 'string' ? fn.name.trim() : '';
         if (!name) continue;
         const id =
-          typeof tc.id === 'string' && tc.id.trim()
-            ? tc.id.trim()
-            : `toolu_${idx}_${tIdx}`;
+          typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : `toolu_${idx}_${tIdx}`;
         toolIds.push(id);
         toolUseBlocks.push({
           type: 'tool_use',
@@ -477,8 +485,7 @@ export function translateOpenAIChatToAnthropicMessages(
         });
       }
 
-      const reasoningText =
-        typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+      const reasoningText = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
       const cachedThinking = options.signatureCache?.lookup(toolIds, reasoningText) ?? null;
 
       if (cachedThinking && cachedThinking.length > 0) {
@@ -625,7 +632,11 @@ export function translateOpenAIChatToAnthropicMessages(
   const canEnableThinking =
     rawBudget !== null &&
     !forcesToolChoice &&
-    !(options.isOfficialAnthropic === true && endsWithToolResult && missingSignedThinkingOnToolContinuation);
+    !(
+      options.isOfficialAnthropic === true &&
+      endsWithToolResult &&
+      missingSignedThinkingOnToolContinuation
+    );
 
   const requestedMaxTokens =
     typeof openAiPayload.max_completion_tokens === 'number' &&
@@ -680,7 +691,10 @@ export function translateOpenAIChatToAnthropicMessages(
   return { body, stream };
 }
 
-function mapAnthropicStopReason(stopReason: string | null | undefined, sawToolUse: boolean): string {
+function mapAnthropicStopReason(
+  stopReason: string | null | undefined,
+  sawToolUse: boolean,
+): string {
   if (stopReason === 'tool_use' || (!stopReason && sawToolUse)) return 'tool_calls';
   if (stopReason === 'max_tokens') return 'length';
   if (stopReason === 'refusal') return 'content_filter';
@@ -862,7 +876,11 @@ function translateAnthropicSseStream(
   let currentEventType = '';
   let currentDataLines: string[] = [];
 
-  const formatChunk = (delta: Record<string, unknown>, finishReason: string | null = null, includeUsage = false): Uint8Array => {
+  const formatChunk = (
+    delta: Record<string, unknown>,
+    finishReason: string | null = null,
+    includeUsage = false,
+  ): Uint8Array => {
     const chunk: Record<string, unknown> = {
       id: messageId,
       object: 'chat.completion.chunk',
@@ -974,9 +992,7 @@ function translateAnthropicSseStream(
       if (typeof msg.id === 'string' && msg.id) messageId = msg.id;
       if (typeof msg.model === 'string' && msg.model) model = msg.model;
       const usage =
-        msg.usage && typeof msg.usage === 'object'
-          ? (msg.usage as Record<string, unknown>)
-          : {};
+        msg.usage && typeof msg.usage === 'object' ? (msg.usage as Record<string, unknown>) : {};
       if (typeof usage.input_tokens === 'number') inputTokens = usage.input_tokens;
       if (typeof usage.output_tokens === 'number') outputTokens = usage.output_tokens;
       if (typeof usage.cache_read_input_tokens === 'number') {
@@ -1240,8 +1256,7 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
     const incomingHeaders = new Headers(init.headers);
     const authHeader = incomingHeaders.get('authorization') ?? '';
     const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-    const explicitKey =
-      typeof options.apiKey === 'function' ? options.apiKey() : options.apiKey;
+    const explicitKey = typeof options.apiKey === 'function' ? options.apiKey() : options.apiKey;
     const resolvedApiKey =
       incomingHeaders.get('x-api-key')?.trim() ||
       bearerMatch?.[1]?.trim() ||
@@ -1249,8 +1264,7 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
       '';
 
     const openAiPayload = JSON.parse(readBodyText(init.body)) as Record<string, unknown>;
-    const fallbackModel =
-      typeof openAiPayload.model === 'string' ? openAiPayload.model.trim() : '';
+    const fallbackModel = typeof openAiPayload.model === 'string' ? openAiPayload.model.trim() : '';
     const translated = translateOpenAIChatToAnthropicMessages(openAiPayload, {
       signatureCache,
       isOfficialAnthropic,
@@ -1259,7 +1273,10 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
     const outHeaders = new Headers();
     outHeaders.set('content-type', 'application/json');
     outHeaders.set('accept', translated.stream ? 'text/event-stream' : 'application/json');
-    outHeaders.set('anthropic-version', incomingHeaders.get('anthropic-version') || anthropicVersion);
+    outHeaders.set(
+      'anthropic-version',
+      incomingHeaders.get('anthropic-version') || anthropicVersion,
+    );
     if (resolvedApiKey) {
       outHeaders.set('x-api-key', resolvedApiKey);
       if (options.sendBearerAuthorization && !isOfficialAnthropic) {
@@ -1294,11 +1311,7 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
       return translateAnthropicJsonResponse(jsonPayload, fallbackModel, signatureCache);
     }
 
-    const sseStream = translateAnthropicSseStream(
-      anthropicRes.body,
-      fallbackModel,
-      signatureCache,
-    );
+    const sseStream = translateAnthropicSseStream(anthropicRes.body, fallbackModel, signatureCache);
     return new Response(sseStream, {
       status: 200,
       headers: {

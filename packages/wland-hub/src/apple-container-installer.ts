@@ -1,12 +1,5 @@
 import { execFile } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  renameSync,
-  rmSync,
-  statSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -30,12 +23,7 @@ export const APPLE_CONTAINER_KERNEL_BINARY_NAME = 'vmlinux-6.18.56-208-debug';
 export const APPLE_CONTAINER_KERNEL_BINARY_SHA256 =
   '98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511';
 
-export type AppleContainerInstallPhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'opened'
-  | 'error';
+export type AppleContainerInstallPhase = 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
 
 export interface AppleContainerInstallSnapshot {
   phase: AppleContainerInstallPhase;

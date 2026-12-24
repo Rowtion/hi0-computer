@@ -85,10 +85,7 @@ export function resolveOptimalSafeInsetsForObstacle(
     const aspectWeight = work.width < 440 && stageW >= 720 ? 0.72 : 1;
     const score = work.width * work.height * aspectWeight;
 
-    if (
-      overlapArea < bestOverlap ||
-      (overlapArea === bestOverlap && score > bestScore)
-    ) {
+    if (overlapArea < bestOverlap || (overlapArea === bestOverlap && score > bestScore)) {
       bestOverlap = overlapArea;
       bestScore = score;
       bestInsets = insets;
@@ -166,7 +163,10 @@ export function computeSpatialWorkArea(
 
   const rawTop = Math.max(0, Number.isFinite(safeInsets?.top) ? (safeInsets!.top ?? 0) : 0);
   const rawRight = Math.max(0, Number.isFinite(safeInsets?.right) ? (safeInsets!.right ?? 0) : 0);
-  const rawBottom = Math.max(0, Number.isFinite(safeInsets?.bottom) ? (safeInsets!.bottom ?? 0) : 0);
+  const rawBottom = Math.max(
+    0,
+    Number.isFinite(safeInsets?.bottom) ? (safeInsets!.bottom ?? 0) : 0,
+  );
   const rawLeft = Math.max(0, Number.isFinite(safeInsets?.left) ? (safeInsets!.left ?? 0) : 0);
 
   // Keep a guaranteed minimum readable spatial canvas floor while allowing tall/wide floating docks to clear cleanly
@@ -410,8 +410,7 @@ export function computeSpatialCanvasLayout(
 
   for (let cols = 1; cols <= maxCols; cols += 1) {
     const rows = Math.ceil(count / cols);
-    const worldW =
-      cols * SPATIAL_WINDOW_BODY_WIDTH + (cols - 1) * SPATIAL_CANVAS_WORLD_GAP;
+    const worldW = cols * SPATIAL_WINDOW_BODY_WIDTH + (cols - 1) * SPATIAL_CANVAS_WORLD_GAP;
     // Two-step fixed-point estimate because counter-scaled headerWorldHeight depends slightly on scale
     const approxWorldH =
       rows * (SPATIAL_WINDOW_BODY_HEIGHT + SPATIAL_WINDOW_BASE_HEADER_HEIGHT * 2) +
@@ -433,8 +432,7 @@ export function computeSpatialCanvasLayout(
 
   const cols = bestCols;
   const rows = Math.ceil(count / cols);
-  const worldWidth =
-    cols * SPATIAL_WINDOW_BODY_WIDTH + (cols - 1) * SPATIAL_CANVAS_WORLD_GAP;
+  const worldWidth = cols * SPATIAL_WINDOW_BODY_WIDTH + (cols - 1) * SPATIAL_CANVAS_WORLD_GAP;
 
   // Converge exact fitScale + counter-scaled headerWorldHeight
   let fitScale = Math.min(
@@ -447,24 +445,14 @@ export function computeSpatialCanvasLayout(
   let headerCounterScale = clampNum(fitScale, 0.26, 1);
   let headerWorldHeight = Math.round(SPATIAL_WINDOW_BASE_HEADER_HEIGHT / headerCounterScale);
   let worldHeight =
-    rows * (SPATIAL_WINDOW_BODY_HEIGHT + headerWorldHeight) +
-    (rows - 1) * SPATIAL_CANVAS_WORLD_GAP;
+    rows * (SPATIAL_WINDOW_BODY_HEIGHT + headerWorldHeight) + (rows - 1) * SPATIAL_CANVAS_WORLD_GAP;
 
-  fitScale = clampNum(
-    Math.min(1, availW / worldWidth, availH / worldHeight),
-    SPATIAL_MIN_ZOOM,
-    1,
-  );
+  fitScale = clampNum(Math.min(1, availW / worldWidth, availH / worldHeight), SPATIAL_MIN_ZOOM, 1);
   headerCounterScale = clampNum(fitScale, 0.26, 1);
   headerWorldHeight = Math.round(SPATIAL_WINDOW_BASE_HEADER_HEIGHT / headerCounterScale);
   worldHeight =
-    rows * (SPATIAL_WINDOW_BODY_HEIGHT + headerWorldHeight) +
-    (rows - 1) * SPATIAL_CANVAS_WORLD_GAP;
-  fitScale = clampNum(
-    Math.min(1, availW / worldWidth, availH / worldHeight),
-    SPATIAL_MIN_ZOOM,
-    1,
-  );
+    rows * (SPATIAL_WINDOW_BODY_HEIGHT + headerWorldHeight) + (rows - 1) * SPATIAL_CANVAS_WORLD_GAP;
+  fitScale = clampNum(Math.min(1, availW / worldWidth, availH / worldHeight), SPATIAL_MIN_ZOOM, 1);
 
   const cardTotalHeight = headerWorldHeight + SPATIAL_WINDOW_BODY_HEIGHT;
   const cards: SpatialWindowPlacement[] = [];
@@ -629,8 +617,7 @@ export function computeSpotlightCanvasLayout(
     0.22,
     0.44,
   );
-  const roughRailW =
-    railCols * (refBodyW * roughRefScale) + (railCols - 1) * railGap;
+  const roughRailW = railCols * (refBodyW * roughRefScale) + (railCols - 1) * railGap;
   const roughWorldW = heroBodyW + heroGap + roughRailW;
   const roughScale = clampNum(
     Math.min(1, availW / roughWorldW, availH / heroTotalH),
@@ -794,9 +781,7 @@ export function computeNiriStripLayout(
     : Math.min(availH, Math.max(380, Math.round(availH * 0.94)), 840);
 
   const resolvedFocusedId =
-    focusedCardId && cardIds.includes(focusedCardId)
-      ? focusedCardId
-      : cardIds[cardIds.length - 1]!;
+    focusedCardId && cardIds.includes(focusedCardId) ? focusedCardId : cardIds[cardIds.length - 1]!;
 
   const specs = cardIds.map((id) => {
     const custom = cardDimensions?.get(id);
@@ -862,8 +847,7 @@ export function computeNiriStripLayout(
   const focusedPlacement =
     cards.find((c) => c.tabId === resolvedFocusedId) ?? cards[cards.length - 1]!;
   const translateX =
-    Math.round(workArea.left + (workArea.width - focusedPlacement.width) / 2) -
-    focusedPlacement.x;
+    Math.round(workArea.left + (workArea.width - focusedPlacement.width) / 2) - focusedPlacement.x;
   const translateY = Math.round(workArea.top + (workArea.height - worldHeight) / 2);
 
   return {
@@ -1018,11 +1002,7 @@ export function matchBrowserTabBySourceUrl(
     if (parsed.host !== target.host) {
       continue;
     }
-    if (
-      !samePageWithoutQueryId &&
-      parsed.cleanPath === target.cleanPath &&
-      !target.search
-    ) {
+    if (!samePageWithoutQueryId && parsed.cleanPath === target.cleanPath && !target.search) {
       samePageWithoutQueryId = tab.id;
     }
     if (!hostMatchId) {

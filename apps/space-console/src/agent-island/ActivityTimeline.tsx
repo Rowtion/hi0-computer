@@ -1,18 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
-import {
-  ArrowUpRight,
-  Check,
-  ChevronRight,
-  Copy,
-  FileText,
-  Terminal,
-} from 'lucide-react';
-import type {
-  LiveActivityEntry,
-  LiveActivityHierarchy,
-  LiveTracePhase,
-} from '../types/activity';
+import { ArrowUpRight, Check, ChevronRight, Copy, FileText, Terminal } from 'lucide-react';
+import type { LiveActivityEntry, LiveActivityHierarchy, LiveTracePhase } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary, formatMcpToolName } from '../lib/activity-summary';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
@@ -43,6 +32,7 @@ function StreamingConsolePre({
   const preRef = useRef<HTMLPreElement | null>(null);
   const pinnedRef = useRef(true);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     const el = preRef.current;
     if (!el || !running || !pinnedRef.current) return;
@@ -65,8 +55,11 @@ function StreamingConsolePre({
   );
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally parse ANSI SGR escape sequences
 const ANSI_SGR_RE = /\x1b\[([0-9;]*)m/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ANSI OSC escape sequences
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip other ANSI CSI escape sequences
 const ANSI_OTHER_RE = /\x1b\[[0-9;?]*[A-LN-Za-z]/g;
 
 const ANSI_VAR_MAP: Record<number, string> = {
@@ -207,7 +200,9 @@ export function SpamSafeCopyButton({
                 strokeLinejoin="round"
                 initial={reducedMotion ? false : { pathLength: 0 }}
                 animate={{ pathLength: 1 }}
-                transition={reducedMotion ? { duration: 0 } : { duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                transition={
+                  reducedMotion ? { duration: 0 } : { duration: 0.18, ease: [0.16, 1, 0.3, 1] }
+                }
               />
             </svg>
           </motion.span>
@@ -222,7 +217,15 @@ export function SpamSafeCopyButton({
             aria-hidden="true"
           >
             <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
-              <rect x="4.6" y="4.6" width="6.8" height="6.8" rx="1.6" stroke="currentColor" strokeWidth="1.35" />
+              <rect
+                x="4.6"
+                y="4.6"
+                width="6.8"
+                height="6.8"
+                rx="1.6"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
               <path
                 d="M2.8 9.2V3.6C2.8 3.16 3.16 2.8 3.6 2.8H9.2"
                 stroke="currentColor"
@@ -374,9 +377,7 @@ function CompactActivityTimeline({
     ? activePhaseTitle || active.turnTitle || active.traceTitle
     : active.traceTitle || active.turnTitle || activePhaseTitle;
   const showTurnSubtitle =
-    active.turnTitle &&
-    active.turnTitle !== active.traceTitle &&
-    active.turnTitle !== heroTitle;
+    active.turnTitle && active.turnTitle !== active.traceTitle && active.turnTitle !== heroTitle;
   const visiblePhases = active.phases.slice(-8);
   const segmentPhases = active.phases.slice(-12);
   const ringSegments = computeRingSegments(active.phases);
@@ -399,9 +400,18 @@ function CompactActivityTimeline({
       <div className="hi0-hier__hero">
         <div className="hi0-hier__hero-left">
           <div className="hi0-hier__avatar-ring" data-running={isRunning}>
-            <AgentAvatarSmall userId={active.userId} client={active.client} color={active.userColor} />
+            <AgentAvatarSmall
+              userId={active.userId}
+              client={active.client}
+              color={active.userColor}
+            />
           </div>
-          <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
+          <MorphingLabel
+            text={heroTitle}
+            className="hi0-hier__hero-title"
+            title={heroTitle}
+            multiline
+          />
         </div>
         <div className="hi0-hier__hero-right">
           <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
@@ -630,9 +640,7 @@ function CompactActivityTimeline({
       </LayoutGroup>
 
       <div className="hi0-hier__footer">
-        <span className="hi0-hier__footer-meta">
-          {tp('activity.run.steps', active.stepCount)}
-        </span>
+        <span className="hi0-hier__footer-meta">{tp('activity.run.steps', active.stepCount)}</span>
         {onOpenRun ? (
           <button
             type="button"
@@ -704,7 +712,7 @@ function FullActivityTimeline({
 
     const activePane: ConsolePaneTab =
       hasOutput && hasScript
-        ? stepConsoleTabs[step.actionId] ?? 'output'
+        ? (stepConsoleTabs[step.actionId] ?? 'output')
         : hasScript && !hasOutput
           ? 'script'
           : 'output';
@@ -847,7 +855,7 @@ function FullActivityTimeline({
                   ) : (
                     <span className="hi0-act-console__caption">
                       {activePane === 'script'
-                        ? step.language ?? 'python'
+                        ? (step.language ?? 'python')
                         : step.command
                           ? `$ ${step.command}`
                           : step.cwd || toolLabel}

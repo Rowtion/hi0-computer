@@ -13,6 +13,8 @@ test('renderMarkdownDocument never infinite-loops on empty heading templates or 
   const fencedWithArgs = renderMarkdownDocument('```python title.py\nprint(1)\n```\n\nhello');
   assert.equal(fencedWithArgs.length, 2);
 
-  const mixed = renderMarkdownDocument('# Title\n\n- [x] done\n- [ ] todo\n\n> quote\n\n---\n\nplain');
+  const mixed = renderMarkdownDocument(
+    '# Title\n\n- [x] done\n- [ ] todo\n\n> quote\n\n---\n\nplain',
+  );
   assert.ok(mixed.length >= 4);
 });

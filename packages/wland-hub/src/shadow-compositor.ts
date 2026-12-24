@@ -205,7 +205,9 @@ export function classifyFloatingDialogs(
   }
 
   const orderIndex = new Map<string, number>();
-  existingStripOrder.forEach((k, idx) => orderIndex.set(k, idx));
+  existingStripOrder.forEach((k, idx) => {
+    orderIndex.set(k, idx);
+  });
 
   const primaryByConn = new Map<number, string>();
   const floatingKeys = new Set<string>();
@@ -240,7 +242,10 @@ export function classifyFloatingDialogs(
       if (aInStrip !== bInStrip) return bInStrip - aInStrip;
       const areaDiff = b.width * b.height - a.width * a.height;
       if (areaDiff !== 0) return areaDiff;
-      return (orderIndex.get(a.key) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(b.key) ?? Number.MAX_SAFE_INTEGER);
+      return (
+        (orderIndex.get(a.key) ?? Number.MAX_SAFE_INTEGER) -
+        (orderIndex.get(b.key) ?? Number.MAX_SAFE_INTEGER)
+      );
     });
     const primary = sorted[0];
     primaryByConn.set(conn, primary.key);
@@ -262,8 +267,7 @@ export function classifyFloatingDialogs(
         (w.maxH > 0 && w.maxH < 720) ||
         (w.maxW > 0 && w.minW > 0 && Math.abs(w.maxW - w.minW) <= 4);
       const isCompactDialog =
-        (w.width <= 860 && w.height <= 640) ||
-        (w.width <= 1160 && w.height <= 560);
+        (w.width <= 860 && w.height <= 640) || (w.width <= 1160 && w.height <= 560);
       const isSubordinateDialogAppId = Boolean(
         w.appId &&
           primary.appId &&
@@ -307,9 +311,7 @@ export function computeCenteredStripLayout(
   const gap = 24;
   const height = Math.max(240, viewport.height - top - bottom);
   const rawSlotWidth =
-    orderedKeys.length === 1
-      ? Math.round(viewport.width * 0.8)
-      : Math.round(viewport.width * 0.66);
+    orderedKeys.length === 1 ? Math.round(viewport.width * 0.8) : Math.round(viewport.width * 0.66);
   const slotWidth = rawSlotWidth - (rawSlotWidth % 2);
   const focusedIdx = Math.max(
     0,
@@ -450,11 +452,7 @@ export class ShadowCompositor {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (!this.headless && !this.connecting) return;
-      if (
-        this.commitWaiters.size > 0 ||
-        this.windowChangeWaiters.size > 0 ||
-        this.isBusy?.()
-      ) {
+      if (this.commitWaiters.size > 0 || this.windowChangeWaiters.size > 0 || this.isBusy?.()) {
         this.lastActivityAt = Date.now();
         this.scheduleIdleCheck();
         return;
@@ -989,7 +987,7 @@ export class ShadowCompositor {
       if (!this.stripOrder.includes(w.key)) {
         const anchorKey =
           this.activeFocusKey && floatingKeys.has(this.activeFocusKey)
-            ? primaryByConn.get(byKey.get(this.activeFocusKey)?.conn ?? -1) ?? null
+            ? (primaryByConn.get(byKey.get(this.activeFocusKey)?.conn ?? -1) ?? null)
             : this.activeFocusKey;
         const anchorIdx = anchorKey ? this.stripOrder.indexOf(anchorKey) : -1;
         if (anchorIdx >= 0) {
@@ -1024,7 +1022,9 @@ export class ShadowCompositor {
       this.activeFocusKey = hlFocused.key;
     } else if (!this.activeFocusKey || !liveKeys.has(this.activeFocusKey)) {
       this.activeFocusKey =
-        (this.lastFocusedStripKey && liveKeys.has(this.lastFocusedStripKey) ? this.lastFocusedStripKey : null) ??
+        (this.lastFocusedStripKey && liveKeys.has(this.lastFocusedStripKey)
+          ? this.lastFocusedStripKey
+          : null) ??
         this.stripOrder[this.stripOrder.length - 1] ??
         Array.from(floatingKeys)[0] ??
         null;
@@ -1033,7 +1033,11 @@ export class ShadowCompositor {
     if (this.activeFocusKey && byKey.has(this.activeFocusKey)) {
       this.activeFocusAppId = byKey.get(this.activeFocusKey)?.appId ?? this.activeFocusAppId;
     }
-    if (this.activeFocusKey && !floatingKeys.has(this.activeFocusKey) && this.stripOrder.includes(this.activeFocusKey)) {
+    if (
+      this.activeFocusKey &&
+      !floatingKeys.has(this.activeFocusKey) &&
+      this.stripOrder.includes(this.activeFocusKey)
+    ) {
       this.lastFocusedStripKey = this.activeFocusKey;
     }
 
@@ -1044,18 +1048,24 @@ export class ShadowCompositor {
       const dialogWin = byKey.get(stripFocusKey);
       const lastWin = this.lastFocusedStripKey ? byKey.get(this.lastFocusedStripKey) : undefined;
       const sameConnLast =
-        dialogWin && lastWin && lastWin.conn === dialogWin.conn && this.stripOrder.includes(lastWin.key)
+        dialogWin &&
+        lastWin &&
+        lastWin.conn === dialogWin.conn &&
+        this.stripOrder.includes(lastWin.key)
           ? lastWin.key
           : undefined;
       const parentKey = sameConnLast ?? (dialogWin ? primaryByConn.get(dialogWin.conn) : undefined);
-      stripFocusKey = parentKey && this.stripOrder.includes(parentKey) ? parentKey : (this.stripOrder[0] ?? null);
+      stripFocusKey =
+        parentKey && this.stripOrder.includes(parentKey) ? parentKey : (this.stripOrder[0] ?? null);
     }
 
-    const slots = computeCenteredStripLayout(this.stripOrder, stripFocusKey, this.viewport).map((s) => ({
-      ...s,
-      floating: false,
-      parentKey: null as string | null,
-    }));
+    const slots = computeCenteredStripLayout(this.stripOrder, stripFocusKey, this.viewport).map(
+      (s) => ({
+        ...s,
+        floating: false,
+        parentKey: null as string | null,
+      }),
+    );
 
     const floatingSlots: StripSlotRect[] = [];
     for (const fKey of floatingKeys) {
@@ -1068,7 +1078,7 @@ export class ShadowCompositor {
           ? sameConnParent
           : stripFocusKey && this.stripOrder.includes(stripFocusKey)
             ? stripFocusKey
-            : this.stripOrder[0] ?? null;
+            : (this.stripOrder[0] ?? null);
       floatingSlots.push({
         key: fKey,
         order: slots.length + floatingSlots.length,
@@ -1097,7 +1107,8 @@ export class ShadowCompositor {
           }
         }
         const needMove = Math.abs(win.x - slot.x) > 4 || Math.abs(win.y - slot.y) > 4;
-        const needResize = Math.abs(win.width - slot.width) > 12 || Math.abs(win.height - slot.height) > 12;
+        const needResize =
+          Math.abs(win.width - slot.width) > 12 || Math.abs(win.height - slot.height) > 12;
         if (needResize) {
           hl.resize(slot.key, slot.width, slot.height);
         }
@@ -1435,7 +1446,11 @@ export class ShadowCompositor {
       const usableH = Math.max(240, vp.height - top - bottom);
       if (params.layout === 'maximize') {
         this.manualGeometry.add(ref);
-        this.recordManualLayout(win, { x: 0, y: 0, width: vp.width, height: vp.height }, 'maximize');
+        this.recordManualLayout(
+          win,
+          { x: 0, y: 0, width: vp.width, height: vp.height },
+          'maximize',
+        );
         if (win.minimized) hl.restore(ref);
         hl.raise(ref);
         this.activeFocusKey = ref;
@@ -1448,7 +1463,10 @@ export class ShadowCompositor {
         await applyRect({ x: 8, y: top, width: halfW, height: usableH }, 'left');
       } else if (params.layout === 'right') {
         const halfW = Math.floor((vp.width - 24) / 2);
-        await applyRect({ x: vp.width - halfW - 8, y: top, width: halfW, height: usableH }, 'right');
+        await applyRect(
+          { x: vp.width - halfW - 8, y: top, width: halfW, height: usableH },
+          'right',
+        );
       } else if (params.layout === 'center') {
         const cw = Math.round(vp.width * 0.86);
         const ch = Math.round(usableH * 0.96);
@@ -1582,7 +1600,11 @@ export class ShadowCompositor {
       button?: Button;
       stepDelayMs?: number;
       stepsPerSegment?: number;
-      onStrokeStart?: (stroke: Array<{ x: number; y: number }>, strokeIndex: number, estDurationMs: number) => void;
+      onStrokeStart?: (
+        stroke: Array<{ x: number; y: number }>,
+        strokeIndex: number,
+        estDurationMs: number,
+      ) => void;
     } = {},
   ): Promise<{ strokeCount: number; pointCount: number; eventCount: number }> {
     const hl = await this.ensureConnected();
@@ -1607,7 +1629,10 @@ export class ShadowCompositor {
               ? Math.max(1, Math.min(Math.round(options.stepsPerSegment), 24))
               : Math.max(1, Math.min(10, Math.ceil(d / 16)));
         }
-        const estDurationMs = Math.max(240, Math.min(2400, segSteps * Math.max(6, stepDelayMs) + 120));
+        const estDurationMs = Math.max(
+          240,
+          Math.min(2400, segSteps * Math.max(6, stepDelayMs) + 120),
+        );
         options.onStrokeStart(stroke, strokeIdx, estDurationMs);
       }
 

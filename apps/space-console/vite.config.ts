@@ -22,9 +22,7 @@ export default defineConfig({
             if (/\/node_modules\/(react|react-dom|scheduler)\//.test(norm)) {
               return 'vendor-react';
             }
-            if (
-              /\/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(norm)
-            ) {
+            if (/\/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(norm)) {
               return 'vendor-motion';
             }
             if (/\/node_modules\/(lucide-react|simple-icons)\//.test(norm)) {

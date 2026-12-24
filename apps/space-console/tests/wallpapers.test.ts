@@ -89,9 +89,30 @@ test('photoSize caps to PHOTO_MAX_DIMENSION, respects native dimensions, and qua
 
 test('CURATED_PHOTOS are high-res landscape, unique, and distinct from Unkernel', () => {
   const unkernelIds = new Set([
-    '1022', '1042', '1019', '1015', '1018', '1016', '1036', '1043',
-    '1041', '1051', '10', '1002', '1039', '1044', '1050', '1037',
-    '122', '28', '29', '1053', '110', '124', '15', '16',
+    '1022',
+    '1042',
+    '1019',
+    '1015',
+    '1018',
+    '1016',
+    '1036',
+    '1043',
+    '1041',
+    '1051',
+    '10',
+    '1002',
+    '1039',
+    '1044',
+    '1050',
+    '1037',
+    '122',
+    '28',
+    '29',
+    '1053',
+    '110',
+    '124',
+    '15',
+    '16',
   ]);
   const seen = new Set<string>();
   for (const photo of CURATED_PHOTOS) {
@@ -141,8 +162,7 @@ test('parsePicsumList keeps landscape entries and extracts Unsplash photo IDs', 
 test('sampleRegionLuma, meanColor, resolveTone, and photoHintCss behave accurately', () => {
   // 2x2 image: top row white (255), bottom row black (0)
   const rgba = new Uint8ClampedArray([
-    255, 255, 255, 255, 255, 255, 255, 255,
-    0, 0, 0, 255, 0, 0, 0, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255,
   ]);
   assert.ok(Math.abs(sampleRegionLuma(rgba, 2, 0, 0, 2, 1) - 1) < 1e-6);
   assert.equal(sampleRegionLuma(rgba, 2, 0, 1, 2, 2), 0);
@@ -150,7 +170,9 @@ test('sampleRegionLuma, meanColor, resolveTone, and photoHintCss behave accurate
 
   assert.equal(resolveTone(0.9).light, true);
   assert.equal(resolveTone(0.3).light, false);
-  assert.ok(photoHintCss('data:image/jpeg;base64,AA==', '#112233').includes('data:image/jpeg;base64,AA=='));
+  assert.ok(
+    photoHintCss('data:image/jpeg;base64,AA==', '#112233').includes('data:image/jpeg;base64,AA=='),
+  );
   assert.ok(photoHintCss('data:image/jpeg;base64,AA==', '#112233').includes('#112233'));
 });
 

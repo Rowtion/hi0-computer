@@ -1,13 +1,7 @@
 import { t, type MessageKey } from '../i18n';
 
 export type WorkspaceFileKind =
-  | 'preview'
-  | 'browser'
-  | 'video'
-  | 'editor'
-  | 'installer'
-  | 'archive'
-  | 'binary';
+  'preview' | 'browser' | 'video' | 'editor' | 'installer' | 'archive' | 'binary';
 
 export type DeliverableKind = 'web' | 'image' | 'doc' | 'data' | 'code' | 'other';
 export type GalleryCategory = 'image' | 'doc' | 'data' | 'code' | 'other';
@@ -479,7 +473,8 @@ export function classifyWorkspaceFile(nameOrPath: string): WorkspaceFileClassifi
       : t('fileTypes.binary.bin');
 
   const isData = DATA_EXTS.has(ext);
-  const isDocBinary = ext === '.docx' || ext === '.doc' || ext === '.pptx' || ext === '.ppt' || ext === '.odt';
+  const isDocBinary =
+    ext === '.docx' || ext === '.doc' || ext === '.pptx' || ext === '.ppt' || ext === '.odt';
 
   return {
     kind: 'binary',

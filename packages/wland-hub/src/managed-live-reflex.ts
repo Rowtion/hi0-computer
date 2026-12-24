@@ -41,16 +41,12 @@ export interface LiveReflexHostBrowserLike {
     activeTabId?: string | null;
     error?: string;
   } | null>;
-  activateTab?(
-    targetId: string,
-  ): Promise<{
+  activateTab?(targetId: string): Promise<{
     ok: boolean;
     activeTabId?: string | null;
     error?: string;
   } | null>;
-  closeTab?(
-    targetId: string,
-  ): Promise<{
+  closeTab?(targetId: string): Promise<{
     ok: boolean;
     activeTabId?: string | null;
     error?: string;
@@ -476,7 +472,11 @@ const SEARCH_ENGINE_HOST_RE =
   /(?:^|\.)(?:duckduckgo\.com|google\.[a-z.]+|bing\.com|yahoo\.com|yandex\.[a-z.]+|baidu\.com)$/i;
 
 function isPrivateOrLocalHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const host = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -510,7 +510,12 @@ export function buildReflexSearchUrl(
   rawQuery: string,
   searchBaseUrl = DEFAULT_REFLEX_SEARCH_BASE_URL,
 ): string | null {
-  const clean = rawQuery.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+  const clean = rawQuery
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from search queries
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 320);
   if (!clean) return null;
   const candidate = `${searchBaseUrl}${encodeURIComponent(clean)}`;
   return normalizeReflexUrl(candidate);
@@ -622,20 +627,20 @@ const SPOKEN_APP_ALIASES: Record<string, string> = {
   console: 'foot',
   bash: 'foot',
   zsh: 'foot',
-  '终端': 'foot',
-  '命令行': 'foot',
+  终端: 'foot',
+  命令行: 'foot',
   browser: 'chromium',
   chrome: 'chromium',
   'google-chrome': 'chromium',
-  '浏览器': 'chromium',
+  浏览器: 'chromium',
   files: 'thunar',
   'file-manager': 'thunar',
-  '文件': 'thunar',
-  '文件管理器': 'thunar',
+  文件: 'thunar',
+  文件管理器: 'thunar',
   vscode: 'code',
   'vs code': 'code',
-  '代码编辑器': 'code',
-  '编辑器': 'code',
+  代码编辑器: 'code',
+  编辑器: 'code',
 };
 
 export function resolveReflexAppId(rawApp: string): string {
@@ -788,9 +793,7 @@ export function pickActiveOrPrimaryPageTarget(
   );
   const cleanActive = typeof activeTabId === 'string' ? activeTabId.trim() : '';
   if (cleanActive) {
-    const matched = pages.find(
-      (t) => t.targetId === cleanActive || t.tabId === cleanActive,
-    );
+    const matched = pages.find((t) => t.targetId === cleanActive || t.tabId === cleanActive);
     if (matched) return matched;
   }
   return pages[0];
@@ -982,7 +985,11 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       const seenQueryKeys = new Set<string>();
       const pushSearchQuery = (rawQ: unknown) => {
         if (typeof rawQ !== 'string') return;
-        const cleanQ = rawQ.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+        const cleanQ = rawQ
+          // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from search queries
+          .replace(/[\x00-\x1f\x7f]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
         if (!cleanQ || searchQueries.length >= 4) return;
         const qKey = cleanQ.toLowerCase();
         if (seenQueryKeys.has(qKey)) return;
@@ -1070,7 +1077,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             );
             const targetNormKey = normalizeComparableUrl(normalizedUrl);
             const exactExisting = pageTargets.find(
-              (t) => !isBlankOrNewTabPageUrl(t.url) && normalizeComparableUrl(t.url) === targetNormKey,
+              (t) =>
+                !isBlankOrNewTabPageUrl(t.url) && normalizeComparableUrl(t.url) === targetNormKey,
             );
             if (exactExisting) {
               if (!opts.background) {
@@ -1085,10 +1093,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             }
 
             const blankExisting = pageTargets.find((t) => isBlankOrNewTabPageUrl(t.url));
-            const primary = pickActiveOrPrimaryPageTarget(
-              pageTargets,
-              cdpBackend.getActiveTabId(),
-            );
+            const primary = pickActiveOrPrimaryPageTarget(pageTargets, cdpBackend.getActiveTabId());
             const reusableTarget = opts.replaceActive ? primary : blankExisting;
 
             if (reusableTarget) {
@@ -1248,9 +1253,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               return {
                 ok: true,
                 targetId:
-                  tabRes?.tab?.targetId ??
-                  tabRes?.tab?.id ??
-                  (tabRes?.activeTabId ?? undefined),
+                  tabRes?.tab?.targetId ?? tabRes?.tab?.id ?? tabRes?.activeTabId ?? undefined,
                 mode: 'cold_launch',
               };
             }
@@ -1318,7 +1321,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                     normalizeComparableUrl(t.url) === normalizeComparableUrl(normalizedUrl),
                 );
                 targetId = (
-                  matched ?? pickActiveOrPrimaryPageTarget(latestTargets, activeCdp.getActiveTabId())
+                  matched ??
+                  pickActiveOrPrimaryPageTarget(latestTargets, activeCdp.getActiveTabId())
                 )?.targetId;
               }
               if (targetId || activeCdp.kind === 'host-browser') {
@@ -1602,7 +1606,9 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             }
           }
 
-          const takeNextFreshOrganic = (preferred: readonly string[] | undefined): string | null => {
+          const takeNextFreshOrganic = (
+            preferred: readonly string[] | undefined,
+          ): string | null => {
             for (const candidate of [...(preferred ?? []), ...pooledOrganicLinks]) {
               const hk = rootHostKey(candidate);
               if (!hk || usedHosts.has(hk)) continue;
@@ -1647,8 +1653,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             });
           }
 
-          const plannedBonusUrl =
-            finalSources.length < 3 ? takeNextFreshOrganic(undefined) : null;
+          const plannedBonusUrl = finalSources.length < 3 ? takeNextFreshOrganic(undefined) : null;
 
           const [navOutcomes, bonusOpened] = await Promise.all([
             Promise.all(
@@ -1846,11 +1851,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
       if (input.action === 'read_page') {
         const [raw, interactive] = await Promise.all([
-          evalCdpJson<RawDomPageSummary>(
-            cdpBackend.cdpCommand,
-            READ_PAGE_SUMMARY_EXPR,
-            targetId,
-          ),
+          evalCdpJson<RawDomPageSummary>(cdpBackend.cdpCommand, READ_PAGE_SUMMARY_EXPR, targetId),
           probeInteractivePage(cdpBackend.cdpCommand, targetId),
         ]);
         if (!raw) {
@@ -2094,7 +2095,13 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           await cdpBackend
             .cdpCommand(
               'Input.dispatchMouseEvent',
-              { type: 'mouseReleased', x: clicked.cx, y: clicked.cy, button: 'left', clickCount: 1 },
+              {
+                type: 'mouseReleased',
+                x: clicked.cx,
+                y: clicked.cy,
+                button: 'left',
+                clickCount: 1,
+              },
               targetId,
             )
             .catch(() => null);

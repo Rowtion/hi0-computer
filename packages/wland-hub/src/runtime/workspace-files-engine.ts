@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  statSync,
-} from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
 import {
@@ -177,10 +171,7 @@ export async function executeWorkspaceFilesTool(params: {
         });
       }
       if (!requestHostFolderLink) {
-        return makeFail(
-          'ACTION_BLOCKED',
-          'Host folder linking is not enabled in this runtime.',
-        );
+        return makeFail('ACTION_BLOCKED', 'Host folder linking is not enabled in this runtime.');
       }
       const rawHostProfile = typeof input._hostProfile === 'string' ? input._hostProfile : '';
       const hostProfile: McpAppHostProfile | undefined =
@@ -228,8 +219,7 @@ export async function executeWorkspaceFilesTool(params: {
       });
     }
 
-    const requiresWriteOnTarget =
-      action === 'write' || action === 'edit' || action === 'mkdir';
+    const requiresWriteOnTarget = action === 'write' || action === 'edit' || action === 'mkdir';
     const target = resolveSafeWorkspacePath(wsRoot, rel, linkedFolders, {
       requireWritable: requiresWriteOnTarget,
     });
@@ -295,10 +285,7 @@ export async function executeWorkspaceFilesTool(params: {
       const buf = Buffer.from(input.content, 'utf8');
       const MAX_WRITE_BYTES = 2 * 1024 * 1024;
       if (buf.length > MAX_WRITE_BYTES) {
-        return makeFail(
-          'ACTION_BLOCKED',
-          `File content exceeds 2MB limit (${buf.length} bytes)`,
-        );
+        return makeFail('ACTION_BLOCKED', `File content exceeds 2MB limit (${buf.length} bytes)`);
       }
       const append = input.append === true;
       const LARGE_FILE_GUARD_BYTES = 8 * 1024;
@@ -406,7 +393,10 @@ export async function executeWorkspaceFilesTool(params: {
     if (action === 'copy') {
       const destRel = typeof input.destPath === 'string' ? input.destPath.trim() : '';
       if (!rel.trim() || !destRel) {
-        return makeFail('ACTION_BLOCKED', 'path and destPath are required for workspace_files copy');
+        return makeFail(
+          'ACTION_BLOCKED',
+          'path and destPath are required for workspace_files copy',
+        );
       }
       if (!existsSync(target)) {
         return makeFail('ACTION_BLOCKED', `Source path does not exist: ${rel}`);

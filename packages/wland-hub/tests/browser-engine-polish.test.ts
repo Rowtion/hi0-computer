@@ -57,7 +57,11 @@ async function createMockCdpServer(): Promise<{
   pushEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
   close: () => Promise<void>;
 }> {
-  const sentCommands: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const sentCommands: Array<{
+    method: string;
+    params?: Record<string, unknown>;
+    sessionId?: string;
+  }> = [];
   let activeSocket: import('ws').WebSocket | null = null;
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise<void>((resolve) => wss.once('listening', resolve));
@@ -86,7 +90,10 @@ async function createMockCdpServer(): Promise<{
       } else if (msg.method === 'Target.attachToTarget') {
         result = { sessionId: 'sess-1' };
       } else if (msg.method === 'Page.getNavigationHistory') {
-        result = { currentIndex: 0, entries: [{ id: 1, url: 'https://example.test/', title: 'Test App' }] };
+        result = {
+          currentIndex: 0,
+          entries: [{ id: 1, url: 'https://example.test/', title: 'Test App' }],
+        };
       }
       ws.send(JSON.stringify({ id: msg.id, result }));
       if (msg.method === 'Target.attachToTarget') {
@@ -124,7 +131,11 @@ async function createMockCdpServer(): Promise<{
   };
 }
 
-function createFakeLaunchedBrowser(wsUrl: string, port: number, binary: HostBrowserBinary): LaunchedHostBrowser {
+function createFakeLaunchedBrowser(
+  wsUrl: string,
+  port: number,
+  binary: HostBrowserBinary,
+): LaunchedHostBrowser {
   let alive = true;
   return {
     binary,
@@ -158,7 +169,12 @@ test('HostBrowserDiagnosticsStore records console, exceptions, network failures,
     args: [{ value: 'API failed with ghp_1234567890abcdefghijklmnopqrstuvwxyz1234' }],
     stackTrace: {
       callFrames: [
-        { functionName: 'submitForm', url: 'https://app.test/main.js?token=abc', lineNumber: 41, columnNumber: 9 },
+        {
+          functionName: 'submitForm',
+          url: 'https://app.test/main.js?token=abc',
+          lineNumber: 41,
+          columnNumber: 9,
+        },
       ],
     },
   });
@@ -200,7 +216,11 @@ test('HostBrowserDiagnosticsStore records console, exceptions, network failures,
   });
   store.recordResponseReceived('t1', {
     requestId: 'r2',
-    response: { url: 'https://app.test/api/save?access_token=secret123', status: 500, statusText: 'Server Error' },
+    response: {
+      url: 'https://app.test/api/save?access_token=secret123',
+      status: 500,
+      statusText: 'Server Error',
+    },
   });
   store.recordRequestWillBeSent('t1', {
     requestId: 'r3',
@@ -261,8 +281,12 @@ test('HostBrowserManager enables Runtime/Network, auto-handles JS dialogs, and e
     // Wait a tick for Target.attachedToTarget fence install
     await new Promise((r) => setTimeout(r, 80));
 
-    assert.ok(mockCdp.sentCommands.some((c) => c.method === 'Runtime.enable' && c.sessionId === 'sess-1'));
-    assert.ok(mockCdp.sentCommands.some((c) => c.method === 'Network.enable' && c.sessionId === 'sess-1'));
+    assert.ok(
+      mockCdp.sentCommands.some((c) => c.method === 'Runtime.enable' && c.sessionId === 'sess-1'),
+    );
+    assert.ok(
+      mockCdp.sentCommands.some((c) => c.method === 'Network.enable' && c.sessionId === 'sess-1'),
+    );
 
     // Push console, network, and JS alert dialog events from mock CDP
     mockCdp.pushEvent(
@@ -272,12 +296,19 @@ test('HostBrowserManager enables Runtime/Network, auto-handles JS dialogs, and e
     );
     mockCdp.pushEvent(
       'Network.requestWillBeSent',
-      { requestId: 'req-404', type: 'Fetch', request: { method: 'GET', url: 'https://example.test/missing' } },
+      {
+        requestId: 'req-404',
+        type: 'Fetch',
+        request: { method: 'GET', url: 'https://example.test/missing' },
+      },
       'sess-1',
     );
     mockCdp.pushEvent(
       'Network.responseReceived',
-      { requestId: 'req-404', response: { url: 'https://example.test/missing', status: 404, statusText: 'Not Found' } },
+      {
+        requestId: 'req-404',
+        response: { url: 'https://example.test/missing', status: 404, statusText: 'Not Found' },
+      },
       'sess-1',
     );
     mockCdp.pushEvent(
@@ -289,7 +320,9 @@ test('HostBrowserManager enables Runtime/Network, auto-handles JS dialogs, and e
     await new Promise((r) => setTimeout(r, 60));
 
     // Verify immediate auto-dismiss was dispatched back over CDP so evaluations cannot deadlock
-    const dialogHandle = mockCdp.sentCommands.find((c) => c.method === 'Page.handleJavaScriptDialog');
+    const dialogHandle = mockCdp.sentCommands.find(
+      (c) => c.method === 'Page.handleJavaScriptDialog',
+    );
     assert.ok(dialogHandle, 'Page.handleJavaScriptDialog must be sent immediately');
     assert.equal(dialogHandle.sessionId, 'sess-1');
     assert.equal(dialogHandle.params?.accept, false);
@@ -312,7 +345,10 @@ test('HostBrowserManager enables Runtime/Network, auto-handles JS dialogs, and e
       },
     });
 
-    const invokeRoute = async (method: string, path: string): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const invokeRoute = async (
+      method: string,
+      path: string,
+    ): Promise<{ status: number; body: Record<string, unknown> }> => {
       let status = 200;
       let raw = '';
       const res = {
@@ -362,8 +398,19 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
   assert.equal(resolveCftPlatform('linux', 'arm64'), 'linux-arm64');
 
   // All 6 platforms must carry pinned 64-hex official Google SHA-256 digests
-  for (const plat of ['mac-arm64', 'mac-x64', 'win64', 'win32', 'linux64', 'linux-arm64'] as const) {
-    assert.match(CFT_EXPECTED_SHA256[plat], /^[0-9a-f]{64}$/, `Pinned SHA-256 required for ${plat}`);
+  for (const plat of [
+    'mac-arm64',
+    'mac-x64',
+    'win64',
+    'win32',
+    'linux64',
+    'linux-arm64',
+  ] as const) {
+    assert.match(
+      CFT_EXPECTED_SHA256[plat],
+      /^[0-9a-f]{64}$/,
+      `Pinned SHA-256 required for ${plat}`,
+    );
   }
 
   // Default order: Google official first, public npmmirror fallback second (zero Hi0 self-hosted binary mirror)
@@ -413,7 +460,10 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
       // Simulate Google official storage unreachable (e.g., Mainland China without proxy)
       return new Response('unavailable', { status: 503 });
     }
-    return new Response(goodZip, { status: 200, headers: { 'content-length': String(goodZip.length) } });
+    return new Response(goodZip, {
+      status: 200,
+      headers: { 'content-length': String(goodZip.length) },
+    });
   };
 
   try {
@@ -455,7 +505,10 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
         fetchFn: async (input) => {
           const url = String(input);
           if (url.startsWith(CFT_UPSTREAM_BASE_URL)) return new Response('down', { status: 503 });
-          return new Response(badZip, { status: 200, headers: { 'content-length': String(badZip.length) } });
+          return new Response(badZip, {
+            status: 200,
+            headers: { 'content-length': String(badZip.length) },
+          });
         },
         extractZipFn: async () => {
           extractedTamper = true;
@@ -485,7 +538,11 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
       });
       const unpinnedSnap = await unpinnedInstaller.ensureInstalled();
       assert.equal(unpinnedSnap.phase, 'error');
-      assert.equal(unpinnedReqs.length, 1, 'Must never hit unverified public fallback mirror without SHA-256');
+      assert.equal(
+        unpinnedReqs.length,
+        1,
+        'Must never hit unverified public fallback mirror without SHA-256',
+      );
       assert.ok(unpinnedReqs[0]?.startsWith(CFT_UPSTREAM_BASE_URL));
     } finally {
       rmSync(unpinnedCache, { recursive: true, force: true });
@@ -507,7 +564,8 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
       cftCacheDir: cacheDir,
       env: {},
       existsSyncImpl: (p) =>
-        p === expectedCftBin || p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        p === expectedCftBin ||
+        p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     });
     assert.equal(detected?.kind, 'cft');
     assert.equal(detected?.source, 'cft');
@@ -519,7 +577,8 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
       cftCacheDir: cacheDir,
       env: { HI0_HOST_BROWSER_PREFER_SYSTEM: '1' },
       existsSyncImpl: (p) =>
-        p === expectedCftBin || p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        p === expectedCftBin ||
+        p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     });
     assert.equal(detectedSys?.kind, 'chrome');
   } finally {
@@ -633,7 +692,10 @@ test('HostBrowserManager prefers CftInstaller binary and falls back gracefully t
 test('buildHostBrowserLaunchArgs disables Edge Sleeping Tabs and background JS throttling, and Code Mode SDK exposes diagnostics RPCs', () => {
   assert.ok(HOST_BROWSER_DISABLED_FEATURES.includes('msEdgeSleepingTabs'));
   assert.ok(HOST_BROWSER_DISABLED_FEATURES.includes('CalculateNativeWinOcclusion'));
-  const args = buildHostBrowserLaunchArgs({ profileDir: '/tmp/hi0-test-prof', egressBrowserPort: 19999 });
+  const args = buildHostBrowserLaunchArgs({
+    profileDir: '/tmp/hi0-test-prof',
+    egressBrowserPort: 19999,
+  });
   assert.ok(args.includes('--disable-background-timer-throttling'));
   assert.ok(args.includes('--disable-renderer-backgrounding'));
   assert.ok(args.includes('--disable-backgrounding-occluded-windows'));
@@ -649,27 +711,26 @@ test('buildHostBrowserLaunchArgs disables Edge Sleeping Tabs and background JS t
 
 const LIVE_BROWSER = detectHostBrowser();
 
-test(
-  'Live headless Chromium E2E: Shadow DOM + same-origin iframe piercing, alert() anti-deadlock, console & network capture',
-  { skip: !LIVE_BROWSER },
-  async () => {
-    const dir = makeTempDir('hi0-live-e2e-');
-    const server = http.createServer((req, res) => {
-      if (req.url === '/frame.html') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html><body style="margin:0;padding:12px">
+test('Live headless Chromium E2E: Shadow DOM + same-origin iframe piercing, alert() anti-deadlock, console & network capture', {
+  skip: !LIVE_BROWSER,
+}, async () => {
+  const dir = makeTempDir('hi0-live-e2e-');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/frame.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body style="margin:0;padding:12px">
           <button id="iframe-btn" onclick="console.error('iframe-btn-clicked')">Inside Iframe</button>
           <input id="iframe-pw" type="password" value="s3cr3t" />
         </body></html>`);
-        return;
-      }
-      if (req.url === '/api/fail') {
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end('{"error":"bad gateway"}');
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<!doctype html><html><body style="margin:0;padding:16px">
+      return;
+    }
+    if (req.url === '/api/fail') {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end('{"error":"bad gateway"}');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body style="margin:0;padding:16px">
         <div id="shadow-host"></div>
         <iframe id="child-frame" src="/frame.html" style="margin-top:24px;border:2px solid #ccc;padding:4px;width:300px;height:140px"></iframe>
         <script>
@@ -683,155 +744,174 @@ test(
           window.triggerAlert = () => { alert('Do not deadlock CDP'); return 'survived'; };
         </script>
       </body></html>`);
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const port = (server.address() as { port: number }).port;
-    const baseUrl = `http://127.0.0.1:${port}`;
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
 
-    const egress = new HostEgressProxy({
-      getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
-      allowLoopbackForTest: true,
-    });
-    await egress.startBrowserListener(0);
+  const egress = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    allowLoopbackForTest: true,
+  });
+  await egress.startBrowserListener(0);
 
-    const mgr = new HostBrowserManager({
-      profileDir: join(dir, 'profile'),
-      downloadsDir: join(dir, 'downloads'),
-      spaceDir: dir,
-      egressProxy: egress,
-      isAllowedLoopbackUrl: (u) => u.hostname === '127.0.0.1' && Number(u.port) === port,
-    });
+  const mgr = new HostBrowserManager({
+    profileDir: join(dir, 'profile'),
+    downloadsDir: join(dir, 'downloads'),
+    spaceDir: dir,
+    egressProxy: egress,
+    isAllowedLoopbackUrl: (u) => u.hostname === '127.0.0.1' && Number(u.port) === port,
+  });
 
-    try {
-      await mgr.ensureStarted();
-      const tabs = await mgr.listTabs();
-      const tabId = tabs.activeTabId ?? tabs.tabs[0]!.targetId;
-      const nav = await mgr.navigate(tabId, `${baseUrl}/`);
-      assert.equal(nav.ok, true);
+  try {
+    await mgr.ensureStarted();
+    const tabs = await mgr.listTabs();
+    const tabId = tabs.activeTabId ?? tabs.tabs[0]!.targetId;
+    const nav = await mgr.navigate(tabId, `${baseUrl}/`);
+    assert.equal(nav.ok, true);
 
-      // Wait for iframe + shadow button using CDP_WAIT_CONDITION_EXPRESSION
-      const waitRes = await mgr.cdpCommand<{ result?: { value?: { matched?: boolean } } }>(
-        'Runtime.evaluate',
-        {
-          expression: `(${CDP_WAIT_CONDITION_EXPRESSION})('Inside Iframe', '#shadow-btn', '', 2500)`,
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        tabId,
-      );
-      assert.equal(waitRes.ok, true);
-      assert.equal(waitRes.result?.result?.value?.matched, true);
+    // Wait for iframe + shadow button using CDP_WAIT_CONDITION_EXPRESSION
+    const waitRes = await mgr.cdpCommand<{ result?: { value?: { matched?: boolean } } }>(
+      'Runtime.evaluate',
+      {
+        expression: `(${CDP_WAIT_CONDITION_EXPRESSION})('Inside Iframe', '#shadow-btn', '', 2500)`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      tabId,
+    );
+    assert.equal(waitRes.ok, true);
+    assert.equal(waitRes.result?.result?.value?.matched, true);
 
-      // Observe DOM across both Shadow DOM and same-origin iframe
-      const obsRes = await mgr.cdpCommand<{
-        result?: {
-          value?: {
-            nodes: Array<{ role: string; name: string; x: number; y: number }>;
-            textSample: string;
-          };
+    // Observe DOM across both Shadow DOM and same-origin iframe
+    const obsRes = await mgr.cdpCommand<{
+      result?: {
+        value?: {
+          nodes: Array<{ role: string; name: string; x: number; y: number }>;
+          textSample: string;
         };
-      }>(
-        'Runtime.evaluate',
-        {
-          expression: `(${OBSERVE_EXPRESSION})('snap-1', 60, '')`,
-          returnByValue: true,
-        },
-        tabId,
-      );
-      assert.equal(obsRes.ok, true);
-      const obsVal = obsRes.result?.result?.value;
-      assert.ok(obsVal, 'OBSERVE_EXPRESSION should return snapshot');
-      const shadowIdx = obsVal.nodes.findIndex((n) => n.name === 'Shadow Action');
-      const iframeIdx = obsVal.nodes.findIndex((n) => n.name === 'Inside Iframe');
-      assert.ok(shadowIdx >= 0, `Expected Shadow Action button in nodes: ${JSON.stringify(obsVal.nodes)}`);
-      assert.ok(iframeIdx >= 0, `Expected Inside Iframe button in nodes: ${JSON.stringify(obsVal.nodes)}`);
-      assert.ok(obsVal.textSample.includes('Inside Iframe'));
+      };
+    }>(
+      'Runtime.evaluate',
+      {
+        expression: `(${OBSERVE_EXPRESSION})('snap-1', 60, '')`,
+        returnByValue: true,
+      },
+      tabId,
+    );
+    assert.equal(obsRes.ok, true);
+    const obsVal = obsRes.result?.result?.value;
+    assert.ok(obsVal, 'OBSERVE_EXPRESSION should return snapshot');
+    const shadowIdx = obsVal.nodes.findIndex((n) => n.name === 'Shadow Action');
+    const iframeIdx = obsVal.nodes.findIndex((n) => n.name === 'Inside Iframe');
+    assert.ok(
+      shadowIdx >= 0,
+      `Expected Shadow Action button in nodes: ${JSON.stringify(obsVal.nodes)}`,
+    );
+    assert.ok(
+      iframeIdx >= 0,
+      `Expected Inside Iframe button in nodes: ${JSON.stringify(obsVal.nodes)}`,
+    );
+    assert.ok(obsVal.textSample.includes('Inside Iframe'));
 
-      // Verify SCROLL_REF_INTO_VIEW_EXPRESSION resolves hitMatches=true for BOTH Shadow DOM and iframe nodes
-      const shadowScroll = await mgr.cdpCommand<{
-        result?: { value?: { x: number; y: number; inViewport: boolean; hitMatches: boolean } };
-      }>(
-        'Runtime.evaluate',
-        {
-          expression: `(${SCROLL_REF_INTO_VIEW_EXPRESSION})('snap-1', 'n${shadowIdx + 1}', 'button', 'Shadow Action')`,
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        tabId,
-      );
-      assert.equal(shadowScroll.result?.result?.value?.hitMatches, true);
+    // Verify SCROLL_REF_INTO_VIEW_EXPRESSION resolves hitMatches=true for BOTH Shadow DOM and iframe nodes
+    const shadowScroll = await mgr.cdpCommand<{
+      result?: { value?: { x: number; y: number; inViewport: boolean; hitMatches: boolean } };
+    }>(
+      'Runtime.evaluate',
+      {
+        expression: `(${SCROLL_REF_INTO_VIEW_EXPRESSION})('snap-1', 'n${shadowIdx + 1}', 'button', 'Shadow Action')`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      tabId,
+    );
+    assert.equal(shadowScroll.result?.result?.value?.hitMatches, true);
 
-      const iframeScroll = await mgr.cdpCommand<{
-        result?: { value?: { x: number; y: number; inViewport: boolean; hitMatches: boolean } };
-      }>(
-        'Runtime.evaluate',
-        {
-          expression: `(${SCROLL_REF_INTO_VIEW_EXPRESSION})('snap-1', 'n${iframeIdx + 1}', 'button', 'Inside Iframe')`,
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        tabId,
-      );
-      assert.equal(iframeScroll.result?.result?.value?.hitMatches, true);
+    const iframeScroll = await mgr.cdpCommand<{
+      result?: { value?: { x: number; y: number; inViewport: boolean; hitMatches: boolean } };
+    }>(
+      'Runtime.evaluate',
+      {
+        expression: `(${SCROLL_REF_INTO_VIEW_EXPRESSION})('snap-1', 'n${iframeIdx + 1}', 'button', 'Inside Iframe')`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      tabId,
+    );
+    assert.equal(iframeScroll.result?.result?.value?.hitMatches, true);
 
-      // Click Shadow button via real CDP mouse events -> triggers console.warn + 502 fetch
-      const sx = shadowScroll.result!.result!.value!.x;
-      const sy = shadowScroll.result!.result!.value!.y;
-      await mgr.dispatchInput({ type: 'mousePressed', x: sx, y: sy, button: 'left', clickCount: 1 }, tabId);
-      await mgr.dispatchInput({ type: 'mouseReleased', x: sx, y: sy, button: 'left', clickCount: 1 }, tabId);
+    // Click Shadow button via real CDP mouse events -> triggers console.warn + 502 fetch
+    const sx = shadowScroll.result!.result!.value!.x;
+    const sy = shadowScroll.result!.result!.value!.y;
+    await mgr.dispatchInput(
+      { type: 'mousePressed', x: sx, y: sy, button: 'left', clickCount: 1 },
+      tabId,
+    );
+    await mgr.dispatchInput(
+      { type: 'mouseReleased', x: sx, y: sy, button: 'left', clickCount: 1 },
+      tabId,
+    );
 
-      // Click Iframe button via translated top-level coordinates -> triggers console.error
-      const ix = iframeScroll.result!.result!.value!.x;
-      const iy = iframeScroll.result!.result!.value!.y;
-      await mgr.dispatchInput({ type: 'mousePressed', x: ix, y: iy, button: 'left', clickCount: 1 }, tabId);
-      await mgr.dispatchInput({ type: 'mouseReleased', x: ix, y: iy, button: 'left', clickCount: 1 }, tabId);
+    // Click Iframe button via translated top-level coordinates -> triggers console.error
+    const ix = iframeScroll.result!.result!.value!.x;
+    const iy = iframeScroll.result!.result!.value!.y;
+    await mgr.dispatchInput(
+      { type: 'mousePressed', x: ix, y: iy, button: 'left', clickCount: 1 },
+      tabId,
+    );
+    await mgr.dispatchInput(
+      { type: 'mouseReleased', x: ix, y: iy, button: 'left', clickCount: 1 },
+      tabId,
+    );
 
-      await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 250));
 
-      const cLogs = mgr.getConsoleLogs({ targetId: tabId });
-      assert.ok(
-        cLogs.entries.some((e) => e.level === 'warning' && e.text.includes('shadow-clicked')),
-        `Expected shadow-clicked warning, got: ${JSON.stringify(cLogs.entries)}`,
-      );
-      assert.ok(
-        cLogs.entries.some((e) => e.level === 'error' && e.text.includes('iframe-btn-clicked')),
-        `Expected iframe-btn-clicked error, got: ${JSON.stringify(cLogs.entries)}`,
-      );
+    const cLogs = mgr.getConsoleLogs({ targetId: tabId });
+    assert.ok(
+      cLogs.entries.some((e) => e.level === 'warning' && e.text.includes('shadow-clicked')),
+      `Expected shadow-clicked warning, got: ${JSON.stringify(cLogs.entries)}`,
+    );
+    assert.ok(
+      cLogs.entries.some((e) => e.level === 'error' && e.text.includes('iframe-btn-clicked')),
+      `Expected iframe-btn-clicked error, got: ${JSON.stringify(cLogs.entries)}`,
+    );
 
-      const nLogs = mgr.getNetworkLogs({ targetId: tabId, failedOnly: true });
-      assert.ok(
-        nLogs.entries.some((e) => e.status === 502 && e.url.includes('/api/fail')),
-        `Expected 502 /api/fail entry, got: ${JSON.stringify(nLogs.entries)}`,
-      );
+    const nLogs = mgr.getNetworkLogs({ targetId: tabId, failedOnly: true });
+    assert.ok(
+      nLogs.entries.some((e) => e.status === 502 && e.url.includes('/api/fail')),
+      `Expected 502 /api/fail entry, got: ${JSON.stringify(nLogs.entries)}`,
+    );
 
-      // Verify sensitive password inputs inside BOTH Shadow DOM and iframe are captured for screenshot redaction
-      const sensRes = await mgr.cdpCommand<{
-        result?: { value?: { sensitiveRects: Array<{ x: number; y: number; width: number; height: number }> } };
-      }>(
-        'Runtime.evaluate',
-        {
-          expression: buildSensitiveRectsProbeExpression(false),
-          returnByValue: true,
-        },
-        tabId,
-      );
-      assert.equal(sensRes.result?.result?.value?.sensitiveRects.length, 2);
+    // Verify sensitive password inputs inside BOTH Shadow DOM and iframe are captured for screenshot redaction
+    const sensRes = await mgr.cdpCommand<{
+      result?: {
+        value?: { sensitiveRects: Array<{ x: number; y: number; width: number; height: number }> };
+      };
+    }>(
+      'Runtime.evaluate',
+      {
+        expression: buildSensitiveRectsProbeExpression(false),
+        returnByValue: true,
+      },
+      tabId,
+    );
+    assert.equal(sensRes.result?.result?.value?.sensitiveRects.length, 2);
 
-      // Verify alert() does NOT deadlock Runtime.evaluate!
-      const alertRes = await mgr.cdpCommand<{ result?: { value?: string } }>(
-        'Runtime.evaluate',
-        { expression: 'window.triggerAlert()', returnByValue: true },
-        tabId,
-      );
-      assert.equal(alertRes.ok, true);
-      assert.equal(alertRes.result?.result?.value, 'survived');
-      const dLogs = mgr.getDialogLogs({ targetId: tabId });
-      assert.ok(dLogs.entries.some((d) => d.message === 'Do not deadlock CDP'));
-    } finally {
-      await mgr.stop();
-      await egress.stop();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      rmSync(dir, { recursive: true, force: true });
-    }
-  },
-);
+    // Verify alert() does NOT deadlock Runtime.evaluate!
+    const alertRes = await mgr.cdpCommand<{ result?: { value?: string } }>(
+      'Runtime.evaluate',
+      { expression: 'window.triggerAlert()', returnByValue: true },
+      tabId,
+    );
+    assert.equal(alertRes.ok, true);
+    assert.equal(alertRes.result?.result?.value, 'survived');
+    const dLogs = mgr.getDialogLogs({ targetId: tabId });
+    assert.ok(dLogs.entries.some((d) => d.message === 'Do not deadlock CDP'));
+  } finally {
+    await mgr.stop();
+    await egress.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

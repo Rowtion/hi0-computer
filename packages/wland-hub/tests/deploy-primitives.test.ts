@@ -98,7 +98,10 @@ test('DevPortProxyManager OAuth callback allowlist enforces port bounds, TTL cla
 
   // Re-allow & explicit revoke
   assert.equal(proxy.allowOAuthCallback(8977, 60_000).ok, true);
-  assert.equal(proxy.listOAuthCallbacks().some((c) => c.port === 8977), true);
+  assert.equal(
+    proxy.listOAuthCallbacks().some((c) => c.port === 8977),
+    true,
+  );
   assert.equal(proxy.revokeOAuthCallback(8977), true);
   assert.equal(proxy.hasActiveOAuthCallback(8977), false);
 
@@ -300,7 +303,11 @@ test('Hub Code Mode SDK + RPC expose hi0.app.expose, unexpose, allow_oauth_callb
       body: JSON.stringify({ port: 8976, ttlSeconds: 180 }),
     });
     assert.equal(allowRes.status, 200);
-    const allowJson = (await allowRes.json()) as { ok: boolean; port: number; callbackOrigin: string };
+    const allowJson = (await allowRes.json()) as {
+      ok: boolean;
+      port: number;
+      callbackOrigin: string;
+    };
     assert.equal(allowJson.ok, true);
     assert.equal(allowJson.port, 8976);
     assert.equal(allowJson.callbackOrigin, 'http://localhost:8976');
@@ -310,7 +317,10 @@ test('Hub Code Mode SDK + RPC expose hi0.app.expose, unexpose, allow_oauth_callb
       ok: boolean;
       oauthCallbacks: Array<{ port: number; expiresAt: number }>;
     };
-    assert.equal(listJson.oauthCallbacks.some((c) => c.port === 8976), true);
+    assert.equal(
+      listJson.oauthCallbacks.some((c) => c.port === 8976),
+      true,
+    );
 
     const delRes = await fetch(`${hub.url}/api/dev-ports/oauth-callback?port=8976`, {
       method: 'DELETE',
@@ -399,7 +409,11 @@ test('shouldRouteAppLaunchToHostBrowser routes named *.hi0.localhost URLs return
 test('searchCodeModeRecipes returns vendor-neutral deploy_run_project recipe for EN and ZH deployment queries', () => {
   for (const query of ['deploy', '部署 github 仓库', 'oauth localhost', '本地 预览 服务']) {
     const hits = searchCodeModeRecipes(query, 3);
-    assert.equal(hits[0]?.id, 'deploy_run_project', `Expected deploy_run_project first for query "${query}"`);
+    assert.equal(
+      hits[0]?.id,
+      'deploy_run_project',
+      `Expected deploy_run_project first for query "${query}"`,
+    );
     assert.ok(hits[0]?.summary.includes('hi0.app.expose'));
     assert.ok(hits[0]?.summary.includes('hi0.app.allow_oauth_callback'));
   }

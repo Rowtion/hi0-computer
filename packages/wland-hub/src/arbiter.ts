@@ -301,10 +301,7 @@ export class InputArbiter {
     return this.controllerClientId === null || this.controllerClientId === clientId;
   }
 
-  guardMcpTool(
-    tool: McpToolName,
-    options?: { ref?: string },
-  ): ToolResponse<never> | null {
+  guardMcpTool(tool: McpToolName, options?: { ref?: string }): ToolResponse<never> | null {
     if (this.state !== 'AGENT_CONTROL') {
       const allowedSet = this.idleYielded
         ? IDLE_YIELDED_ALLOWED_TOOLS

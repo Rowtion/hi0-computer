@@ -19,7 +19,22 @@ export const CODE_MODE_RECIPES: readonly CodeModeRecipe[] = [
   {
     id: 'spreadsheet_calc',
     title: 'Spreadsheets & Financial Models (LibreOffice Calc + openpyxl)',
-    keywords: ['calc', 'excel', 'xlsx', 'spreadsheet', 'table', 'chart', 'formula', 'model', 'csv', '表格', '财务', '模型', '收入', '图表'],
+    keywords: [
+      'calc',
+      'excel',
+      'xlsx',
+      'spreadsheet',
+      'table',
+      'chart',
+      'formula',
+      'model',
+      'csv',
+      '表格',
+      '财务',
+      '模型',
+      '收入',
+      '图表',
+    ],
     summary:
       'NEVER build spreadsheets cell-by-cell with mouse clicks. Generate the full styled .xlsx with real Excel formulas and embedded charts in Python (preinstalled openpyxl) in 1s, install `libreoffice-calc` via `sudo apt-get` if needed to showcase on stage, and call hi0.deliver(path, title).',
     language: 'python',
@@ -63,7 +78,23 @@ hi0.result({"file": out, "rows": len(rows)})`,
   {
     id: 'webpage_interactive',
     title: 'Interactive Webpages & Dashboards (Single-File HTML + Chromium)',
-    keywords: ['html', 'web', 'webpage', 'dashboard', 'page', 'site', 'interactive', 'canvas', '3d', 'three', '网页', '交互', '页面', '星球', '演示'],
+    keywords: [
+      'html',
+      'web',
+      'webpage',
+      'dashboard',
+      'page',
+      'site',
+      'interactive',
+      'canvas',
+      '3d',
+      'three',
+      '网页',
+      '交互',
+      '页面',
+      '星球',
+      '演示',
+    ],
     summary:
       'Write a clean self-contained HTML file (inline CSS/JS or CDN), launch it in Chromium on stage to verify, and publish ONLY the final index.html via hi0.deliver(path, title) — never declare separate .css/.js or debug screenshots.',
     language: 'python',
@@ -81,7 +112,20 @@ hi0.result({"url": f"file://{out}"})`,
   {
     id: 'document_pdf_report',
     title: 'Reports, Markdown & PDF Export (Markdown / python-docx / LibreOffice)',
-    keywords: ['report', 'pdf', 'docx', 'word', 'writer', 'markdown', 'doc', 'document', '报告', '文档', '调研', '总结'],
+    keywords: [
+      'report',
+      'pdf',
+      'docx',
+      'word',
+      'writer',
+      'markdown',
+      'doc',
+      'document',
+      '报告',
+      '文档',
+      '调研',
+      '总结',
+    ],
     summary:
       'Generate structured Markdown, HTML->PDF, or python-docx directly in Python, convert via `soffice --headless --convert-to pdf` if needed, then publish ONLY the final report file via hi0.deliver(path, title).',
     language: 'python',
@@ -96,7 +140,23 @@ hi0.result({"file": out})`,
   {
     id: 'charts_images_svg',
     title: 'Charts, Posters & Vector Diagrams (matplotlib / Pillow / SVG / Inkscape)',
-    keywords: ['image', 'png', 'svg', 'diagram', 'poster', 'chart', 'plot', 'gimp', 'inkscape', 'pillow', 'matplotlib', '画图', '海报', '架构图', '图片'],
+    keywords: [
+      'image',
+      'png',
+      'svg',
+      'diagram',
+      'poster',
+      'chart',
+      'plot',
+      'gimp',
+      'inkscape',
+      'pillow',
+      'matplotlib',
+      '画图',
+      '海报',
+      '架构图',
+      '图片',
+    ],
     summary:
       'Render crisp charts via matplotlib (install with `uv` or `sudo apt-get` if missing), raster edits via Pillow, or clean SVG architecture diagrams directly in Python (optionally installing & opening in Inkscape/GIMP for stage preview), then call hi0.deliver(path, title).',
     language: 'python',
@@ -117,7 +177,25 @@ hi0.result({"file": out})`,
   {
     id: 'install_apps_packages',
     title: 'Install Linux Apps & Python Packages on Demand (sudo apt + uv)',
-    keywords: ['install', 'apt', 'sudo', 'uv', 'pip', 'package', 'gimp', 'inkscape', 'libreoffice', 'ffmpeg', 'pandoc', 'vscode', 'deb', '安装', '软件', '依赖', '工具'],
+    keywords: [
+      'install',
+      'apt',
+      'sudo',
+      'uv',
+      'pip',
+      'package',
+      'gimp',
+      'inkscape',
+      'libreoffice',
+      'ffmpeg',
+      'pandoc',
+      'vscode',
+      'deb',
+      '安装',
+      '软件',
+      '依赖',
+      '工具',
+    ],
     summary:
       'The container ships minimal (`foot` terminal + Host GPU Browser + `uv` + passwordless capability-locked `sudo`). Install any CLI tool, Python package (`uv`), or Wayland-native GUI app (`sudo apt-get update && sudo apt-get install -y ...`, or `.deb`/tarball + `hi0-app register`) on demand — newly installed `.desktop` apps are auto-discovered and immediately launchable via `hi0.app.launch(...)`. Avoid X11-only GUI apps (no XWayland).',
     language: 'python',
@@ -209,7 +287,26 @@ hi0.result({
   {
     id: 'gui_loop_automation',
     title: 'Multi-Step GUI & Browser Automation with Verified Observation Loops',
-    keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', 'canvas', 'eval', 'multi-source', 'parallel', '点击', '抓取', '表单', '批量'],
+    keywords: [
+      'browser',
+      'chromium',
+      'gui',
+      'click',
+      'form',
+      'scrape',
+      'loop',
+      'filter',
+      'observe',
+      'dom',
+      'canvas',
+      'eval',
+      'multi-source',
+      'parallel',
+      '点击',
+      '抓取',
+      '表单',
+      '批量',
+    ],
     summary:
       'Use Python (`language="python"`, always preinstalled) to run continuous observe -> act -> verify loops inside ONE hi0_execute script. For browser/<canvas> pages, read live DOM, `localStorage`, JS state, or `<canvas>` pixels in 1ms via `hi0.ui.eval(js_expr)` (never write custom Python PNG/JPEG decoders!). Check `hi0.ui.observe(...)` for modals, save helper solvers >60 lines to `/workspace/*.py` via `write_file` + `edit_file` rather than regenerating giant inline `code` strings, and pass `includeScreenshot=True` on completion.',
     language: 'python',
@@ -276,10 +373,7 @@ hi0.result(hi0.desktop.list())`,
   },
 ];
 
-export function searchCodeModeRecipes(
-  query?: string,
-  limit = 3,
-): CodeModeRecipe[] {
+export function searchCodeModeRecipes(query?: string, limit = 3): CodeModeRecipe[] {
   const pool = CODE_MODE_RECIPES;
   const q = (query ?? '').trim().toLowerCase();
   if (!q) {
@@ -288,11 +382,17 @@ export function searchCodeModeRecipes(
   const tokens = q.split(/[\s,./_-]+/).filter(Boolean);
   const scored = pool.map((recipe) => {
     let score = 0;
-    const hay = `${recipe.id} ${recipe.title} ${recipe.summary} ${recipe.keywords.join(' ')}`.toLowerCase();
+    const hay =
+      `${recipe.id} ${recipe.title} ${recipe.summary} ${recipe.keywords.join(' ')}`.toLowerCase();
     if (hay.includes(q)) score += 6;
     for (const tok of tokens) {
       if (recipe.keywords.some((kw) => kw.toLowerCase() === tok)) score += 5;
-      else if (recipe.keywords.some((kw) => kw.toLowerCase().includes(tok) || tok.includes(kw.toLowerCase()))) score += 3;
+      else if (
+        recipe.keywords.some(
+          (kw) => kw.toLowerCase().includes(tok) || tok.includes(kw.toLowerCase()),
+        )
+      )
+        score += 3;
       else if (hay.includes(tok)) score += 1;
     }
     return { recipe, score };

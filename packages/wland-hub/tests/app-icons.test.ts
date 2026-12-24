@@ -19,7 +19,9 @@ test('AppIconStore caches container-extracted icons on disk and invalidates clea
   try {
     const store = new AppIconStore(dir);
     let calls = 0;
-    const fakeSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>');
+    const fakeSvg = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
+    );
 
     const app = {
       id: 'foot',

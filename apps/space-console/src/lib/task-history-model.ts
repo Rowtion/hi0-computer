@@ -1,4 +1,8 @@
-import type { ManagedSessionDetail, ManagedSessionSummary, ManagedToolTrace } from '../managed-agent/types';
+import type {
+  ManagedSessionDetail,
+  ManagedSessionSummary,
+  ManagedToolTrace,
+} from '../managed-agent/types';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { extractFileExtension } from './file-types';
 import { deliverableBoardKind, isImageOutputItem, normalizeWorkspaceRel } from './outputs-model';
@@ -46,7 +50,9 @@ function cleanOutputTitle(item: LiveWorkspaceOutput): string {
   return item.name.replace(/^\d{4}-\d{2}-\d{2}-/, '').replace(/\.[^.]+$/, '') || item.name;
 }
 
-function pickPrimaryDeliverable(outputs: readonly LiveWorkspaceOutput[]): LiveWorkspaceOutput | null {
+function pickPrimaryDeliverable(
+  outputs: readonly LiveWorkspaceOutput[],
+): LiveWorkspaceOutput | null {
   if (outputs.length === 0) return null;
   const score = (item: LiveWorkspaceOutput): number => {
     if (isImageOutputItem(item)) return 2;
@@ -57,9 +63,8 @@ function pickPrimaryDeliverable(outputs: readonly LiveWorkspaceOutput[]): LiveWo
     return 0;
   };
   return (
-    outputs
-      .slice()
-      .sort((a, b) => score(b) - score(a) || (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))[0] ?? null
+    outputs.slice().sort((a, b) => score(b) - score(a) || (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))[0] ??
+    null
   );
 }
 
@@ -159,8 +164,12 @@ export function selectTaskThumbDeliverables(
 ): LiveWorkspaceOutput[] {
   if (outputs.length <= limit) return outputs.slice();
   const images = outputs.filter((o) => isImageOutputItem(o));
-  const web = outputs.filter((o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) === 'web');
-  const rest = outputs.filter((o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) !== 'web');
+  const web = outputs.filter(
+    (o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) === 'web',
+  );
+  const rest = outputs.filter(
+    (o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) !== 'web',
+  );
   return [...images, ...web, ...rest].slice(0, limit);
 }
 
@@ -225,13 +234,23 @@ function humanizeToolAction(toolName: string, locale: string): string {
   if (lower.includes('search') || lower.includes('web_fetch') || lower.includes('fetch')) {
     return isZh ? '联网检索' : 'Web search';
   }
-  if (lower.includes('read') || lower.includes('write') || lower.includes('edit') || lower.includes('file')) {
+  if (
+    lower.includes('read') ||
+    lower.includes('write') ||
+    lower.includes('edit') ||
+    lower.includes('file')
+  ) {
     return isZh ? '读写文件' : 'Workspace files';
   }
   if (lower.includes('browser') || lower.includes('open_url') || lower.includes('navigate')) {
     return isZh ? '浏览器操作' : 'Browser';
   }
-  if (lower.includes('screenshot') || lower.includes('observe') || lower.includes('desktop') || lower.includes('ui_')) {
+  if (
+    lower.includes('screenshot') ||
+    lower.includes('observe') ||
+    lower.includes('desktop') ||
+    lower.includes('ui_')
+  ) {
     return isZh ? '桌面操作' : 'Desktop UI';
   }
   if (lower.includes('wallpaper') || lower.includes('theme') || lower.includes('desktop_custom')) {
@@ -243,7 +262,8 @@ function humanizeToolAction(toolName: string, locale: string): string {
   return toolName.replace(/_/g, ' ');
 }
 
-const WORKSPACE_PATH_RE = /(?:\/workspace\/|(?<![a-zA-Z0-9_.-])(?:out|downloads)\/)[^\s"'`<>|,)}\\;]+/g;
+const WORKSPACE_PATH_RE =
+  /(?:\/workspace\/|(?<![a-zA-Z0-9_.-])(?:out|downloads)\/)[^\s"'`<>|,)}\\;]+/g;
 
 function extractWorkspaceRels(text: string): string[] {
   if (!text) return [];
@@ -371,7 +391,8 @@ export function parseManagedToolTrace(
     if (typeof rec.savedOutputPath === 'string' && rec.savedOutputPath.trim()) {
       chunks.push(rec.savedOutputPath.trim());
     }
-    if (typeof rec.error === 'string' && rec.error.trim()) chunks.push(`ERROR: ${rec.error.trim()}`);
+    if (typeof rec.error === 'string' && rec.error.trim())
+      chunks.push(`ERROR: ${rec.error.trim()}`);
     if (chunks.length > 0) {
       outputBlock = chunks.join('\n\n');
     } else {
@@ -422,7 +443,10 @@ export function deliverableMicroBadge(name: string): {
   kind: 'image' | 'web' | 'doc' | 'data' | 'other';
 } {
   if (isImageOutputItem({ name, path: name, isDirectory: false })) {
-    return { ext: extractFileExtension(name).replace(/^\./, '').toUpperCase().slice(0, 4) || 'IMG', kind: 'image' };
+    return {
+      ext: extractFileExtension(name).replace(/^\./, '').toUpperCase().slice(0, 4) || 'IMG',
+      kind: 'image',
+    };
   }
   const kind = deliverableBoardKind(name);
   const ext = extractFileExtension(name).replace(/^\./, '').toUpperCase().slice(0, 4);

@@ -73,7 +73,10 @@ const SHORT_WINDOW_REF_RE = /^@w([1-9]\d*)$/i;
 
 function quoteCompact(raw: string | undefined, maxLen = 96): string {
   if (!raw) return '""';
-  const collapsed = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const collapsed = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
   const clipped = collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed;
   return JSON.stringify(clipped);
 }
@@ -170,7 +173,9 @@ export function formatCompactObserveSnapshot(
   headerParts.push(`nodes=${nodes.length}/${meta.totalNodes}`);
   if (meta.modalBlocking) {
     headerParts.push(
-      meta.modalTitle ? `modalBlocking=true(${quoteCompact(meta.modalTitle, 48)})` : 'modalBlocking=true',
+      meta.modalTitle
+        ? `modalBlocking=true(${quoteCompact(meta.modalTitle, 48)})`
+        : 'modalBlocking=true',
     );
   }
   if (typeof meta.offscreenSkipped === 'number' && meta.offscreenSkipped > 0) {
@@ -184,7 +189,8 @@ export function formatCompactObserveSnapshot(
   const lines: string[] = [headerParts.join(' ')];
 
   for (const n of nodes) {
-    const roleToken = n.inputType && n.role === 'textbox' ? `${n.role}:${n.inputType}` : n.role || n.tag || 'node';
+    const roleToken =
+      n.inputType && n.role === 'textbox' ? `${n.role}:${n.inputType}` : n.role || n.tag || 'node';
     const parts: string[] = [n.ref, roleToken];
 
     const primaryLabel = (n.name || n.text || '').trim();
@@ -207,7 +213,12 @@ export function formatCompactObserveSnapshot(
     if (n.disabled === true) parts.push('[disabled]');
     if (n.inViewport === false) parts.push('[offscreen]');
 
-    if (typeof n.x === 'number' && typeof n.y === 'number' && Number.isFinite(n.x) && Number.isFinite(n.y)) {
+    if (
+      typeof n.x === 'number' &&
+      typeof n.y === 'number' &&
+      Number.isFinite(n.x) &&
+      Number.isFinite(n.y)
+    ) {
       const hasSize =
         typeof n.width === 'number' &&
         typeof n.height === 'number' &&

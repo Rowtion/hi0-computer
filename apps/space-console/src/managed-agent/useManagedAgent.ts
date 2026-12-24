@@ -135,8 +135,7 @@ export function isManagedProviderConfigured(
   const entry = config.configuredProviders?.[providerId];
   const customList = config.customProfiles ?? config.profiles ?? [];
   const customProfile = customList.find((p) => (p.id || p.profileId) === providerId);
-  const isActive =
-    config.activeProvider === providerId || config.activeProfileId === providerId;
+  const isActive = config.activeProvider === providerId || config.activeProfileId === providerId;
   const authKind =
     preset?.authKind ??
     (providerId === 'codex' || providerId === 'grok'
@@ -239,12 +238,8 @@ export function listConnectedManagedProviders(
       (isActive && config.hasApiKey) || profile?.hasApiKey || entry?.hasApiKey,
     );
     const maskedApiKey =
-      (isActive ? config.maskedApiKey : undefined) ||
-      profile?.maskedApiKey ||
-      entry?.maskedApiKey;
-    const oauthConnected = Boolean(
-      (isActive && config.oauthConnected) || entry?.oauthConnected,
-    );
+      (isActive ? config.maskedApiKey : undefined) || profile?.maskedApiKey || entry?.maskedApiKey;
+    const oauthConnected = Boolean((isActive && config.oauthConnected) || entry?.oauthConnected);
     const oauthAccountLabel =
       (isActive ? config.oauthAccountLabel : undefined) || entry?.oauthAccountLabel;
     const lastLatencyMs =
@@ -253,9 +248,7 @@ export function listConnectedManagedProviders(
       entry?.lastLatencyMs ??
       (isActive ? config.lastLatencyMs : undefined);
     const lastTestedAt =
-      profile?.lastTestedAt ??
-      entry?.lastTestedAt ??
-      (isActive ? config.lastTestedAt : undefined);
+      profile?.lastTestedAt ?? entry?.lastTestedAt ?? (isActive ? config.lastTestedAt : undefined);
 
     const models = mergeProviderModelInfos({
       currentModel: model,
@@ -350,7 +343,12 @@ export function parseManagedSseChunk(buffer: string): ParsedSseBatch {
     if (!jsonRaw) continue;
     try {
       const parsed = JSON.parse(jsonRaw) as ManagedSessionEvent;
-      if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string' && typeof parsed.sessionId === 'string') {
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.type === 'string' &&
+        typeof parsed.sessionId === 'string'
+      ) {
         events.push(parsed);
       }
     } catch {
@@ -448,7 +446,11 @@ export function applyManagedEventToSnapshot(
       updatedAt: Math.max(baseSummary.updatedAt, patch.updatedAt ?? ts),
     };
     sessions = upsertSessionSummary(sessions, updated);
-    if (activeSession?.id === sid || updated.status === 'running' || updated.status === 'waiting_question') {
+    if (
+      activeSession?.id === sid ||
+      updated.status === 'running' ||
+      updated.status === 'waiting_question'
+    ) {
       activeSession = updated;
     }
     const existingDetail = sessionDetails[sid];
@@ -1046,9 +1048,7 @@ export async function fetchManagedProviderModels(
       },
       fetchImpl,
     );
-    const data = (await res
-      .json()
-      .catch(() => ({ ok: false }))) as ManagedProviderModelsResponse;
+    const data = (await res.json().catch(() => ({ ok: false }))) as ManagedProviderModelsResponse;
     if (!res.ok || data.ok === false) {
       return {
         ok: false,
@@ -1056,11 +1056,7 @@ export async function fetchManagedProviderModels(
         error: data.error || `HTTP ${res.status}`,
       };
     }
-    const recorded = recordDiscoveredManagedModels(
-      params.providerId,
-      data.models,
-      data.modelInfos,
-    );
+    const recorded = recordDiscoveredManagedModels(params.providerId, data.models, data.modelInfos);
     return { ok: true, models: [...recorded] };
   } catch (err) {
     return {
@@ -1139,8 +1135,7 @@ export async function removeManagedProvider(
   fetchImpl?: typeof fetch,
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const isOAuth =
-      opts?.authKind === 'oauth' || providerId === 'codex' || providerId === 'grok';
+    const isOAuth = opts?.authKind === 'oauth' || providerId === 'codex' || providerId === 'grok';
     if (isOAuth) {
       const res = await hubFetch(
         '/api/managed/oauth/logout',
@@ -1312,7 +1307,7 @@ export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<vo
     const persistedStageId = readPersistedStageSessionId();
     const restoredStageId =
       runningOrWaiting?.id ??
-      (prevStageCandidate(snapshot.stageSessionId, persistedStageId, mergedSessions));
+      prevStageCandidate(snapshot.stageSessionId, persistedStageId, mergedSessions);
 
     setSnapshot((prev) => ({
       ...prev,
@@ -1325,7 +1320,7 @@ export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<vo
       selectedSessionId:
         prev.selectedSessionId && mergedSessions.some((s) => s.id === prev.selectedSessionId)
           ? prev.selectedSessionId
-          : runningOrWaiting?.id ?? active?.id ?? mergedSessions[0]?.id ?? prev.selectedSessionId,
+          : (runningOrWaiting?.id ?? active?.id ?? mergedSessions[0]?.id ?? prev.selectedSessionId),
       stageSessionId:
         runningOrWaiting?.id ??
         (prev.stageSessionId && mergedSessions.some((s) => s.id === prev.stageSessionId)
@@ -1501,10 +1496,7 @@ export async function renameManagedSession(
   }
 }
 
-export async function deleteManagedSession(
-  id: string,
-  fetchImpl?: typeof fetch,
-): Promise<boolean> {
+export async function deleteManagedSession(id: string, fetchImpl?: typeof fetch): Promise<boolean> {
   if (!id) return false;
   try {
     const res = await hubFetch(
@@ -1728,10 +1720,7 @@ export async function askManagedSession(
   }
 }
 
-export function dismissManagedSidecar(
-  queryId?: string,
-  sessionId?: string | null,
-): void {
+export function dismissManagedSidecar(queryId?: string, sessionId?: string | null): void {
   const targetId =
     sessionId ??
     snapshot.stageSessionId ??
@@ -1821,9 +1810,7 @@ export async function sendManagedPrompt(
         streamingBySession: nextStreaming,
         sessions: nextSummary ? upsertSessionSummary(prev.sessions, nextSummary) : prev.sessions,
         activeSession:
-          prev.activeSession?.id === targetId && nextSummary
-            ? nextSummary
-            : prev.activeSession,
+          prev.activeSession?.id === targetId && nextSummary ? nextSummary : prev.activeSession,
         sessionDetails: nextSessionDetails,
       };
     });
@@ -2045,9 +2032,10 @@ export async function steerManagedSession(
   }
 }
 
-export async function cancelManagedSession(
-  opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
-): Promise<boolean> {
+export async function cancelManagedSession(opts?: {
+  sessionId?: string | null;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
   const targetId =
     opts?.sessionId ??
     snapshot.stageSessionId ??
@@ -2318,7 +2306,10 @@ function handleClientWake(): void {
   if (activeLeases <= 0) return;
   if (typeof document !== 'undefined' && document.hidden) return;
   void refreshManagedStatus();
-  if (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)) {
+  if (
+    !sseAbortController ||
+    (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)
+  ) {
     stopManagedSseStream();
     sseReconnectAttempt = 0;
     startManagedSseStream();
@@ -2422,33 +2413,32 @@ export function useManagedAgent(enabled = true) {
   const refreshStatus = useCallback(() => refreshManagedStatus(), []);
 
   const dismissSidecar = useCallback(
-    (queryId?: string, sessionId?: string | null) =>
-      dismissManagedSidecar(queryId, sessionId),
+    (queryId?: string, sessionId?: string | null) => dismissManagedSidecar(queryId, sessionId),
     [],
   );
 
   const selectedSession =
     (snap.selectedSessionId
-      ? snap.sessionDetails[snap.selectedSessionId] ??
-        snap.sessions.find((s) => s.id === snap.selectedSessionId)
+      ? (snap.sessionDetails[snap.selectedSessionId] ??
+        snap.sessions.find((s) => s.id === snap.selectedSessionId))
       : null) ?? null;
 
   const stageSession =
     (snap.stageSessionId
-      ? snap.sessionDetails[snap.stageSessionId] ??
-        snap.sessions.find((s) => s.id === snap.stageSessionId)
+      ? (snap.sessionDetails[snap.stageSessionId] ??
+        snap.sessions.find((s) => s.id === snap.stageSessionId))
       : null) ?? null;
 
   const stageStreaming = snap.stageSessionId
-    ? snap.streamingBySession[snap.stageSessionId] ?? null
+    ? (snap.streamingBySession[snap.stageSessionId] ?? null)
     : null;
 
   const stageHeartbeat = snap.stageSessionId
-    ? snap.heartbeatsBySession[snap.stageSessionId] ?? null
+    ? (snap.heartbeatsBySession[snap.stageSessionId] ?? null)
     : null;
 
   const stageSidecar = snap.stageSessionId
-    ? snap.sidecarBySession[snap.stageSessionId] ?? null
+    ? (snap.sidecarBySession[snap.stageSessionId] ?? null)
     : null;
 
   const stageVisible = Boolean(

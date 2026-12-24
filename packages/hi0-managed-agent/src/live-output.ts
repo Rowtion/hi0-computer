@@ -32,8 +32,7 @@ export function normalizeLiveVisualOutputInput(
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return null;
   const rawArgs = rawInput as Record<string, unknown>;
 
-  const mode: 'replace' | 'append' =
-    rawArgs.mode === 'append' && previous ? 'append' : 'replace';
+  const mode: 'replace' | 'append' = rawArgs.mode === 'append' && previous ? 'append' : 'replace';
 
   const rawMarkdown =
     typeof rawArgs.markdown === 'string'
@@ -89,9 +88,7 @@ export function normalizeLiveVisualOutputInput(
     markdown: mergedMarkdown,
     ...(uiDoc ? { ui: uiDoc } : mode === 'append' && previous?.ui ? { ui: previous.ui } : {}),
     mode,
-    ...(typeof rawArgs.saveToOutputs === 'boolean'
-      ? { saveToOutputs: rawArgs.saveToOutputs }
-      : {}),
+    ...(typeof rawArgs.saveToOutputs === 'boolean' ? { saveToOutputs: rawArgs.saveToOutputs } : {}),
     updatedAt: Date.now(),
   };
 }

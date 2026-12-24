@@ -14,13 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import {
-  Button,
-  Dialog,
-  DialogContent,
-  EmptyState,
-  Tooltip,
-} from './ui';
+import { Button, Dialog, DialogContent, EmptyState, Tooltip } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
 import { DockOutputsStack } from './components/DockOutputsStack';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
@@ -34,10 +28,7 @@ import {
   type Hi0UiHostActionHandlers,
 } from './managed-agent/IntelligentUiRenderer';
 import { SpiritOrbDock, type SpiritOrbStage } from './managed-agent/SpiritOrbDock';
-import {
-  patchLiveSubtitleStyle,
-  setPreferredLiveVoice,
-} from './managed-agent/live-subtitle-style';
+import { patchLiveSubtitleStyle, setPreferredLiveVoice } from './managed-agent/live-subtitle-style';
 import {
   writePersistedLiveVoiceModel,
   writePersistedLiveVoiceVolume,
@@ -63,11 +54,7 @@ import {
   readOutputsSeenAtMs,
   writeOutputsSeenAtMs,
 } from './outputs-seen';
-import {
-  AppIcon,
-  SystemLauncherIcon,
-  SystemSettingsIcon,
-} from './AppIcon';
+import { AppIcon, SystemLauncherIcon, SystemSettingsIcon } from './AppIcon';
 import { AgentActivityDrawer } from './agent-island';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import type {
@@ -98,10 +85,7 @@ import {
   resolveOnboardingFromServer,
   type OnboardingGateState,
 } from './onboarding/onboarding-gate';
-import {
-  BUILTIN_AGENT_META,
-  isBuiltinClientId,
-} from './onboarding/ai-agents';
+import { BUILTIN_AGENT_META, isBuiltinClientId } from './onboarding/ai-agents';
 import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
 
 const SettingsModal = lazyWithReload(() =>
@@ -144,11 +128,7 @@ import {
   useHubStatusPolling,
 } from './stores/hub-status-store';
 import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
-import {
-  WlandStage,
-  type ActiveBrowserCanvasSummary,
-  type RuntimeAppId,
-} from './WlandStage';
+import { WlandStage, type ActiveBrowserCanvasSummary, type RuntimeAppId } from './WlandStage';
 import {
   nextRandomWallpaper,
   resolveWallpaperAmbientAccent,
@@ -230,8 +210,8 @@ export function App() {
     return 'system';
   });
 
-  const [systemDark, setSystemDark] = useState<boolean>(() =>
-    window.matchMedia('(prefers-color-scheme: dark)').matches,
+  const [systemDark, setSystemDark] = useState<boolean>(
+    () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
 
   useEffect(() => {
@@ -260,13 +240,10 @@ export function App() {
 
   const remoteThemeSyncRef = useRef(false);
 
-  const handleUserThemePreferenceChange = useCallback(
-    (next: ThemePreference) => {
-      remoteThemeSyncRef.current = false;
-      setThemePreference(next);
-    },
-    [],
-  );
+  const handleUserThemePreferenceChange = useCallback((next: ThemePreference) => {
+    remoteThemeSyncRef.current = false;
+    setThemePreference(next);
+  }, []);
 
   useEffect(() => {
     if (!mcpEmbedMode) return;
@@ -491,6 +468,7 @@ export function App() {
     };
   }, [embedMode, osOnboardingOpen]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (mcpEmbedMode) return;
     if (remoteThemeSyncRef.current) {
@@ -628,7 +606,9 @@ export function App() {
   const [activityEntries, setActivityEntries] = useState<LiveActivityEntry[]>([]);
   const [liveHierarchies, setLiveHierarchies] = useState<LiveActivityHierarchy[]>([]);
   const [recentOutputs, setRecentOutputs] = useState<LiveWorkspaceOutput[]>([]);
-  const [outputsSeenAtMs, setOutputsSeenAtMs] = useState<number | null>(() => readOutputsSeenAtMs());
+  const [outputsSeenAtMs, setOutputsSeenAtMs] = useState<number | null>(() =>
+    readOutputsSeenAtMs(),
+  );
   const recentOutputsRef = useRef<LiveWorkspaceOutput[]>([]);
   recentOutputsRef.current = recentOutputs;
   const markOutputsSeen = useCallback((list?: readonly LiveWorkspaceOutput[]) => {
@@ -644,7 +624,9 @@ export function App() {
     () => countUnseenOutputs(recentOutputs, outputsSeenAtMs),
     [recentOutputs, outputsSeenAtMs],
   );
-  const [recentMcpClients, setRecentMcpClients] = useState<Array<{ name: string; lastSeenAt: number }>>([]);
+  const [recentMcpClients, setRecentMcpClients] = useState<
+    Array<{ name: string; lastSeenAt: number }>
+  >([]);
   const [blockedNotice, setBlockedNotice] = useState<BlockedAgentNotice | null>(null);
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
@@ -660,7 +642,9 @@ export function App() {
     try {
       const raw = localStorage.getItem('hi0.dock.pinned');
       const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((id): id is string => typeof id === 'string')
+        : [];
     } catch {
       return [];
     }
@@ -679,15 +663,12 @@ export function App() {
   const [toasts, setToasts] = useState<DesktopNotificationPayload[]>([]);
   const seenLaunchIssuesRef = useRef<Set<string>>(new Set());
 
-  const pushDesktopToast = useCallback(
-    (toast: DesktopNotificationPayload, durationMs = 5500) => {
-      setToasts((prev) => [...prev.slice(-2), toast]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== toast.id));
-      }, durationMs);
-    },
-    [],
-  );
+  const pushDesktopToast = useCallback((toast: DesktopNotificationPayload, durationMs = 5500) => {
+    setToasts((prev) => [...prev.slice(-2), toast]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== toast.id));
+    }, durationMs);
+  }, []);
   const [launchingIds, setLaunchingIds] = useState<ReadonlySet<string>>(() => new Set());
   const launchTimersRef = useRef<Map<string, number>>(new Map());
   const prevWindowCountRef = useRef(0);
@@ -707,29 +688,26 @@ export function App() {
     });
   }, []);
 
-  const markLaunching = useCallback(
-    (appId: string) => {
-      const prevTimer = launchTimersRef.current.get(appId);
-      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+  const markLaunching = useCallback((appId: string) => {
+    const prevTimer = launchTimersRef.current.get(appId);
+    if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+    setLaunchingIds((prev) => {
+      if (prev.has(appId)) return prev;
+      const next = new Set(prev);
+      next.add(appId);
+      return next;
+    });
+    const timer = window.setTimeout(() => {
+      launchTimersRef.current.delete(appId);
       setLaunchingIds((prev) => {
-        if (prev.has(appId)) return prev;
+        if (!prev.has(appId)) return prev;
         const next = new Set(prev);
-        next.add(appId);
+        next.delete(appId);
         return next;
       });
-      const timer = window.setTimeout(() => {
-        launchTimersRef.current.delete(appId);
-        setLaunchingIds((prev) => {
-          if (!prev.has(appId)) return prev;
-          const next = new Set(prev);
-          next.delete(appId);
-          return next;
-        });
-      }, 5000);
-      launchTimersRef.current.set(appId, timer);
-    },
-    [],
-  );
+    }, 5000);
+    launchTimersRef.current.set(appId, timer);
+  }, []);
 
   useEffect(() => {
     if (launchingIds.size === 0) return;
@@ -792,6 +770,7 @@ export function App() {
   const handoffAutoRaisedRef = useRef(false);
 
   // Sync onboarding reset & launch compatibility notifications from shared hub-status store
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     if (hubStatus.needsOnboardingReset && !embedMode && !settingsOpenRef.current) {
       try {
@@ -887,6 +866,7 @@ export function App() {
     };
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     let cancelled = false;
     let retryTimer: number | null = null;
@@ -926,6 +906,7 @@ export function App() {
     };
   }, [embedMode]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     let cancelled = false;
     let ws: WebSocket | null = null;
@@ -1068,7 +1049,9 @@ export function App() {
                 ? ext.theme === 'light' || ext.theme === 'dark'
                   ? ext.theme
                   : null
-                : ext.preference === 'light' || ext.preference === 'dark' || ext.preference === 'system'
+                : ext.preference === 'light' ||
+                    ext.preference === 'dark' ||
+                    ext.preference === 'system'
                   ? ext.preference
                   : ext.theme === 'light' || ext.theme === 'dark'
                     ? ext.theme
@@ -1088,7 +1071,11 @@ export function App() {
               if (ext.model === 'gemini-live-duplex-1' || ext.model === 'gemini-live-1') {
                 writePersistedLiveVoiceModel(ext.model);
               }
-              if (ext.subtitles && typeof ext.subtitles === 'object' && !Array.isArray(ext.subtitles)) {
+              if (
+                ext.subtitles &&
+                typeof ext.subtitles === 'object' &&
+                !Array.isArray(ext.subtitles)
+              ) {
                 patchLiveSubtitleStyle(ext.subtitles as Record<string, unknown>);
               }
             } else if (ext.type === 'ui.open_settings' && !mcpEmbedMode) {
@@ -1178,11 +1165,7 @@ export function App() {
                 upsertSpatialDeliverableFromLiveOutput({
                   outputId,
                   kind:
-                    deliv.kind === 'image'
-                      ? 'image'
-                      : deliv.kind === 'html'
-                        ? 'html'
-                        : 'hi0-ui',
+                    deliv.kind === 'image' ? 'image' : deliv.kind === 'html' ? 'html' : 'hi0-ui',
                   ...(typeof deliv.title === 'string' && deliv.title.trim()
                     ? { title: deliv.title.trim() }
                     : {}),
@@ -1194,20 +1177,14 @@ export function App() {
                   ...(typeof deliv.delta === 'string' ? { delta: deliv.delta } : {}),
                   ...(typeof deliv.text === 'string' ? { text: deliv.text } : {}),
                   ...(typeof deliv.html === 'string' ? { html: deliv.html } : {}),
-                  ...(typeof deliv.previewUrl === 'string'
-                    ? { previewUrl: deliv.previewUrl }
-                    : {}),
+                  ...(typeof deliv.previewUrl === 'string' ? { previewUrl: deliv.previewUrl } : {}),
                   ...(typeof deliv.savedOutputPath === 'string'
                     ? { savedOutputPath: deliv.savedOutputPath }
                     : {}),
                   ...(rawSources && rawSources.length > 0 ? { sources: rawSources } : {}),
                   final: Boolean(deliv.final),
-                  ...(typeof deliv.sessionId === 'string'
-                    ? { sessionId: deliv.sessionId }
-                    : {}),
-                  ...(typeof deliv.timestamp === 'number'
-                    ? { updatedAt: deliv.timestamp }
-                    : {}),
+                  ...(typeof deliv.sessionId === 'string' ? { sessionId: deliv.sessionId } : {}),
+                  ...(typeof deliv.timestamp === 'number' ? { updatedAt: deliv.timestamp } : {}),
                 });
               }
             }
@@ -1331,6 +1308,7 @@ export function App() {
     };
   }, [mcpEmbedMode, consoleClientId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     let cancelled = false;
     let ws: WebSocket | null = null;
@@ -1339,7 +1317,9 @@ export function App() {
     const connect = () => {
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      ws = new WebSocket(appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/activity`));
+      ws = new WebSocket(
+        appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/activity`),
+      );
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(String(event.data)) as
@@ -1351,8 +1331,17 @@ export function App() {
                 pendingFolderLinkRequests?: PendingHostFolderLinkRequest[];
                 liveHierarchies?: LiveActivityHierarchy[];
               }
-            | { type: 'activity.start'; entry: LiveActivityEntry; liveHierarchy?: LiveActivityHierarchy }
-            | { type: 'activity.chunk'; actionId: string; stream: 'stdout' | 'stderr'; chunk: string }
+            | {
+                type: 'activity.start';
+                entry: LiveActivityEntry;
+                liveHierarchy?: LiveActivityHierarchy;
+              }
+            | {
+                type: 'activity.chunk';
+                actionId: string;
+                stream: 'stdout' | 'stderr';
+                chunk: string;
+              }
             | {
                 type: 'activity.highlight';
                 actionId: string;
@@ -1431,16 +1420,22 @@ export function App() {
               void refreshStatus();
             }
           } else if (msg.type === 'activity.start') {
-            setActivityEntries((prev) => [msg.entry, ...prev.filter((e) => e.actionId !== msg.entry.actionId)].slice(0, 500));
+            setActivityEntries((prev) =>
+              [msg.entry, ...prev.filter((e) => e.actionId !== msg.entry.actionId)].slice(0, 500),
+            );
             if (msg.liveHierarchy) {
               const incomingH = msg.liveHierarchy;
-              setLiveHierarchies((prev) => [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12));
+              setLiveHierarchies((prev) =>
+                [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12),
+              );
             }
             if (msg.entry.client !== 'hi0-builtin') {
-              setRecentMcpClients((prev) => [
-                { name: msg.entry.client, lastSeenAt: Date.now() },
-                ...prev.filter((c) => c.name !== msg.entry.client),
-              ].slice(0, 8));
+              setRecentMcpClients((prev) =>
+                [
+                  { name: msg.entry.client, lastSeenAt: Date.now() },
+                  ...prev.filter((c) => c.name !== msg.entry.client),
+                ].slice(0, 8),
+              );
             }
           } else if (msg.type === 'activity.chunk') {
             setActivityEntries((prev) =>
@@ -1476,13 +1471,14 @@ export function App() {
               highlightTimerRef.current = null;
             }, holdMs);
           } else if (msg.type === 'activity.done') {
-            setActivityEntries((prev) => [
-              msg.entry,
-              ...prev.filter((e) => e.actionId !== msg.entry.actionId),
-            ].slice(0, 500));
+            setActivityEntries((prev) =>
+              [msg.entry, ...prev.filter((e) => e.actionId !== msg.entry.actionId)].slice(0, 500),
+            );
             if (msg.liveHierarchy) {
               const incomingH = msg.liveHierarchy;
-              setLiveHierarchies((prev) => [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12));
+              setLiveHierarchies((prev) =>
+                [incomingH, ...prev.filter((h) => h.traceId !== incomingH.traceId)].slice(0, 12),
+              );
             }
             if (Array.isArray(msg.recentOutputs)) {
               setRecentOutputs(msg.recentOutputs);
@@ -1626,7 +1622,8 @@ export function App() {
       void managedAgent.cancel();
     }
     const hasRunningExternalMcp = activityEntries.some(
-      (entry) => entry.status === 'running' && Boolean(entry.client) && entry.client !== 'hi0-builtin',
+      (entry) =>
+        entry.status === 'running' && Boolean(entry.client) && entry.client !== 'hi0-builtin',
     );
     if (managedRunning && !hasRunningExternalMcp) {
       handleTakeover(false);
@@ -1772,7 +1769,12 @@ export function App() {
     markOutputsSeen();
     const cleanRel = workspacePath.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
     const cls = classifyWorkspaceFile(cleanRel);
-    if (cls.kind === 'video' || cls.kind === 'archive' || cls.kind === 'installer' || cls.kind === 'binary') {
+    if (
+      cls.kind === 'video' ||
+      cls.kind === 'archive' ||
+      cls.kind === 'installer' ||
+      cls.kind === 'binary'
+    ) {
       void openInFinder(cleanRel);
       return;
     }
@@ -2287,7 +2289,9 @@ export function App() {
             const removeId = entry.item.id;
             const timer = window.setTimeout(() => {
               dockExitTimersRef.current.delete(removeId);
-              setRenderedDynamicDock((curr) => curr.filter((e) => !(e.item.id === removeId && e.exiting)));
+              setRenderedDynamicDock((curr) =>
+                curr.filter((e) => !(e.item.id === removeId && e.exiting)),
+              );
             }, 230);
             dockExitTimersRef.current.set(removeId, timer);
           }
@@ -2310,6 +2314,7 @@ export function App() {
     [],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   const openAppContextMenu = useCallback(
     (
       ev: React.MouseEvent,
@@ -2325,7 +2330,8 @@ export function App() {
       const isNativeOpen = Boolean(nativeId && nativeState?.open);
       const isOpen = matched.length > 0 || isNativeOpen || item.running;
       const isVisible =
-        matched.some((w) => !w.minimized) || Boolean(nativeId && nativeState?.open && !nativeState.minimized);
+        matched.some((w) => !w.minimized) ||
+        Boolean(nativeId && nativeState?.open && !nativeState.minimized);
       const isBuiltinPinned = isPinnedDockApp(item);
       const isUserPinned = pinnedDockSet.has(item.id);
 
@@ -2375,7 +2381,11 @@ export function App() {
           type: 'item',
           id: 'pin',
           label: isUserPinned ? t('menu.app.unpinDock') : t('menu.app.pinDock'),
-          icon: isUserPinned ? <PinOff size={14} aria-hidden="true" /> : <Pin size={14} aria-hidden="true" />,
+          icon: isUserPinned ? (
+            <PinOff size={14} aria-hidden="true" />
+          ) : (
+            <Pin size={14} aria-hidden="true" />
+          ),
           onSelect: () => togglePinDock(item.id),
         });
       }
@@ -2400,7 +2410,12 @@ export function App() {
         );
       }
 
-      if (source === 'launcher' && item.installed && !item.preinstalled && item.kind !== 'builtin') {
+      if (
+        source === 'launcher' &&
+        item.installed &&
+        !item.preinstalled &&
+        item.kind !== 'builtin'
+      ) {
         items.push(
           { type: 'separator', id: 'sep-uninstall' },
           {
@@ -2435,6 +2450,7 @@ export function App() {
     ],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   const handleDesktopContextMenu = useCallback(
     (ev: React.MouseEvent) => {
       if (controlState === 'AGENT_CONTROL') {
@@ -2480,26 +2496,16 @@ export function App() {
             label: t('common.refresh'),
             icon: <RefreshCw size={14} aria-hidden="true" />,
             onSelect: () => {
-              void Promise.all([
-                refreshStatus(),
-                refreshWallpaper(),
-              ]);
+              void Promise.all([refreshStatus(), refreshWallpaper()]);
             },
           },
         ],
       });
     },
-    [
-      controlState,
-      desktopCustom,
-      openSettingsAt,
-      refreshStatus,
-      refreshWallpaper,
-      t,
-      theme,
-    ],
+    [controlState, desktopCustom, openSettingsAt, refreshStatus, refreshWallpaper, t, theme],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   const intelligentUiActions = useMemo<Hi0UiHostActionHandlers>(
     () => ({
       onSendPrompt: (prompt) => {
@@ -2507,7 +2513,12 @@ export function App() {
       },
       onLaunchApp: (rawAppId) => {
         const key = rawAppId.trim().toLowerCase();
-        const canonical = key === 'browser' || key === 'web' ? 'chromium' : key === 'terminal' || key === 'shell' ? 'foot' : rawAppId;
+        const canonical =
+          key === 'browser' || key === 'web'
+            ? 'chromium'
+            : key === 'terminal' || key === 'shell'
+              ? 'foot'
+              : rawAppId;
         const found = apps.find((a) => a.id === canonical);
         if (found) handleDockAppClick(found);
         else void launchApp(canonical);
@@ -2530,7 +2541,18 @@ export function App() {
         setHoveredStageUrl(url);
       },
     }),
-    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openSettingsAt, requestOrbStage],
+    [
+      apps,
+      // biome-ignore lint/correctness/useExhaustiveDependencies: render-scope handler is intentionally kept in dependency list for current behavior
+      handleDockAppClick,
+      // biome-ignore lint/correctness/useExhaustiveDependencies: render-scope handler is intentionally kept in dependency list for current behavior
+      handleOpenExternalUrl,
+      // biome-ignore lint/correctness/useExhaustiveDependencies: render-scope handler is intentionally kept in dependency list for current behavior
+      launchApp,
+      managedAgent,
+      openSettingsAt,
+      requestOrbStage,
+    ],
   );
 
   const filteredLauncherApps = useMemo(() => {
@@ -2556,7 +2578,11 @@ export function App() {
       });
     }
     const settingsTitle = t('catalog.app.settings');
-    if (!q || settingsTitle.toLowerCase().includes(q) || '设置 系统设置 settings 偏好 preferences'.includes(q)) {
+    if (
+      !q ||
+      settingsTitle.toLowerCase().includes(q) ||
+      '设置 系统设置 settings 偏好 preferences'.includes(q)
+    ) {
       systemEntries.push({
         id: '__hi0_settings__',
         title: settingsTitle,
@@ -2591,6 +2617,7 @@ export function App() {
       }
       void launchApp(appId);
     },
+    // biome-ignore lint/correctness/useExhaustiveDependencies: render-scope handler is intentionally kept in dependency list for current behavior
     [controlState, launchApp, openNativeApp],
   );
 
@@ -2632,7 +2659,9 @@ export function App() {
     customAgentUsers,
   ]);
 
-  const activityFullscreenOpen = Boolean(nativeApps.activity?.open && !nativeApps.activity.minimized);
+  const activityFullscreenOpen = Boolean(
+    nativeApps.activity?.open && !nativeApps.activity.minimized,
+  );
   const managedStageBarVisible =
     !embedMode &&
     !setupModalOpen &&
@@ -2658,9 +2687,14 @@ export function App() {
     !handoffVisible &&
     !folderApprovalVisible;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   const managedLiveTail = useMemo(
     () => extractLiveTailLines(runningActivityEntry, 2),
-    [runningActivityEntry?.actionId, runningActivityEntry?.outputTail, runningActivityEntry?.command],
+    [
+      runningActivityEntry?.actionId,
+      runningActivityEntry?.outputTail,
+      runningActivityEntry?.command,
+    ],
   );
 
   const managedIsRunning = managedAgent.stageSession?.status === 'running';
@@ -2812,12 +2846,7 @@ export function App() {
       recentOutputs,
       pendingQuestion: managedPendingQuestion,
       onAnswerQuestion: (requestId, answers, action) =>
-        managedAgent.answerQuestion(
-          requestId,
-          answers,
-          action,
-          managedPendingQuestion?.sessionId,
-        ),
+        managedAgent.answerQuestion(requestId, answers, action, managedPendingQuestion?.sessionId),
       takeoverReason,
       blockedNotice,
       onDismissBlocked: () => setBlockedNotice(null),
@@ -2840,6 +2869,7 @@ export function App() {
     controlState,
     embedMode,
     handleHandback,
+    // biome-ignore lint/correctness/useExhaustiveDependencies: render-scope handler is intentionally kept in dependency list for current behavior
     handleOpenWorkspaceOutput,
     handleUnlockHuman,
     latestManagedAssistantSummary,
@@ -2907,15 +2937,10 @@ export function App() {
   const activeAgentIdentity = useMemo(() => {
     if (!agentActive) return null;
     const label =
-      latestActivityEntry?.userDisplayName?.trim() ||
-      latestActivityEntry?.client?.trim() ||
-      '';
+      latestActivityEntry?.userDisplayName?.trim() || latestActivityEntry?.client?.trim() || '';
     const rawColor = latestActivityEntry?.userColor || actionHighlight?.userColor || '';
     const isMutedGrey = rawColor.toLowerCase() === '#64748b';
-    const color =
-      rawColor && !isMutedGrey
-        ? rawColor
-        : wallpaperAmbientAccent;
+    const color = rawColor && !isMutedGrey ? rawColor : wallpaperAmbientAccent;
     const actionSummary =
       (runningActivityEntry ? formatActivitySummary(runningActivityEntry, locale) : '') ||
       formatActivitySummary(agentActivity, locale) ||
@@ -2926,7 +2951,16 @@ export function App() {
       actionSummary,
       working: agentWorking,
     };
-  }, [agentActive, latestActivityEntry, runningActivityEntry, actionHighlight?.userColor, agentActivity, agentWorking, wallpaperAmbientAccent, locale]);
+  }, [
+    agentActive,
+    latestActivityEntry,
+    runningActivityEntry,
+    actionHighlight?.userColor,
+    agentActivity,
+    agentWorking,
+    wallpaperAmbientAccent,
+    locale,
+  ]);
 
   const handleRetryOffline = useCallback(async () => {
     if (retryingOffline) return;
@@ -2960,7 +2994,11 @@ export function App() {
               disabled={retryingOffline}
               onClick={() => void handleRetryOffline()}
             >
-              <RefreshCw size={13.5} className={retryingOffline ? 'hi0-spin' : undefined} aria-hidden="true" />
+              <RefreshCw
+                size={13.5}
+                className={retryingOffline ? 'hi0-spin' : undefined}
+                aria-hidden="true"
+              />
               <span>{t('stage.status.retry')}</span>
             </button>
           </div>
@@ -2971,111 +3009,393 @@ export function App() {
 
   return (
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
-    <div
-      className="hi0-desktop-root"
-      role="main"
-      aria-label="Hi0 Computer workspace"
-      data-agent-active={agentActive}
-      data-agent-stage={agentStageMode}
-      data-agent-working={agentWorking}
-      data-fullscreen={Boolean(fullscreenWindow)}
-      data-spatial-overview={browserCanvasSummary.overviewActive ? 'true' : undefined}
-      data-revealing={desktopRevealing ? 'true' : undefined}
-      style={
-        {
-          '--hi0-wallpaper-accent': wallpaperAmbientAccent,
-          '--hi0-agent-accent': activeAgentIdentity?.color ?? wallpaperAmbientAccent,
-        } as React.CSSProperties
-      }
-      onContextMenu={handleDesktopContextMenu}
-    >
-      {/* Layer 0: Local Atmospheric Wallpaper */}
-      <WallpaperLayer theme={theme} />
-      <WallpaperCredit />
-      <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+      <div
+        className="hi0-desktop-root"
+        role="main"
+        aria-label="Hi0 Computer workspace"
+        data-agent-active={agentActive}
+        data-agent-stage={agentStageMode}
+        data-agent-working={agentWorking}
+        data-fullscreen={Boolean(fullscreenWindow)}
+        data-spatial-overview={browserCanvasSummary.overviewActive ? 'true' : undefined}
+        data-revealing={desktopRevealing ? 'true' : undefined}
+        style={
+          {
+            '--hi0-wallpaper-accent': wallpaperAmbientAccent,
+            '--hi0-agent-accent': activeAgentIdentity?.color ?? wallpaperAmbientAccent,
+          } as React.CSSProperties
+        }
+        onContextMenu={handleDesktopContextMenu}
+      >
+        {/* Layer 0: Local Atmospheric Wallpaper */}
+        <WallpaperLayer theme={theme} />
+        <WallpaperCredit />
+        <div className="hi0-wallpaper-scrim" aria-hidden="true" />
 
-      {/* Layer 0.5: Native Draggable Liquid Glass Desktop Cards (Historical Tasks + Apps) & Wallpaper Widgets */}
-      {!embedMode ? (
-        <>
-          <DesktopEntryLayer
-            visible={managedStageBarVisible}
-            receded={
-              browserCanvasSummary.overviewActive ||
-              activityFullscreenOpen ||
-              launcherOpen ||
-              Boolean(fullscreenWindow) ||
-              windows.some((w) => !w.minimized && w.maximized)
-            }
-            wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
-            wallpaperKey={shownWallpaper ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}` : theme}
-            sessions={managedAgent.sessions}
-            liveHierarchies={liveHierarchies}
-            outputs={recentOutputs}
-            unseenOutputsCount={unseenOutputsCount}
-            apps={
-              browserCanvasSummary.tabCount > 0
-                ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
-                : apps
-            }
-            onOpenTaskHistory={(sessionId) => {
-              markOutputsSeen();
-              setActivityDrawerOpen(false);
-              setLauncherOpen(false);
-              openNativeApp('activity', sessionId ? `managed:${sessionId}` : null);
-            }}
-            onOpenOutputItem={(relPath, siblings, originRect) => {
-              markOutputsSeen();
-              openQuickLook(relPath, siblings, originRect);
-            }}
-            onOpenLaunchpad={() => {
-              setActivityDrawerOpen(false);
-              setLauncherOpen(true);
-            }}
-            onLaunchApp={(app) => handleDockAppClick(app)}
-          />
+        {/* Layer 0.5: Native Draggable Liquid Glass Desktop Cards (Historical Tasks + Apps) & Wallpaper Widgets */}
+        {!embedMode ? (
+          <>
+            <DesktopEntryLayer
+              visible={managedStageBarVisible}
+              receded={
+                browserCanvasSummary.overviewActive ||
+                activityFullscreenOpen ||
+                launcherOpen ||
+                Boolean(fullscreenWindow) ||
+                windows.some((w) => !w.minimized && w.maximized)
+              }
+              wallpaperTone={
+                shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme
+              }
+              wallpaperKey={
+                shownWallpaper
+                  ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}`
+                  : theme
+              }
+              sessions={managedAgent.sessions}
+              liveHierarchies={liveHierarchies}
+              outputs={recentOutputs}
+              unseenOutputsCount={unseenOutputsCount}
+              apps={
+                browserCanvasSummary.tabCount > 0
+                  ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
+                  : apps
+              }
+              onOpenTaskHistory={(sessionId) => {
+                markOutputsSeen();
+                setActivityDrawerOpen(false);
+                setLauncherOpen(false);
+                openNativeApp('activity', sessionId ? `managed:${sessionId}` : null);
+              }}
+              onOpenOutputItem={(relPath, siblings, originRect) => {
+                markOutputsSeen();
+                openQuickLook(relPath, siblings, originRect);
+              }}
+              onOpenLaunchpad={() => {
+                setActivityDrawerOpen(false);
+                setLauncherOpen(true);
+              }}
+              onLaunchApp={(app) => handleDockAppClick(app)}
+            />
 
-          <DesktopWidgetLayer
-            widgets={desktopCustom.widgets}
-            receded={
-              browserCanvasSummary.overviewActive ||
-              activityFullscreenOpen ||
-              launcherOpen ||
-              Boolean(fullscreenWindow) ||
-              windows.some((w) => !w.minimized && w.maximized)
-            }
+            <DesktopWidgetLayer
+              widgets={desktopCustom.widgets}
+              receded={
+                browserCanvasSummary.overviewActive ||
+                activityFullscreenOpen ||
+                launcherOpen ||
+                Boolean(fullscreenWindow) ||
+                windows.some((w) => !w.minimized && w.maximized)
+              }
+              waylandReady={waylandReady}
+              openWindowCount={windows.filter((w) => !w.minimized).length}
+              outputsCount={recentOutputs.filter((o) => !o.isDirectory).length}
+              onRemoveWidget={(id) => void desktopCustom.removeWidget(id)}
+              onMoveWidgetSlot={(id, slot) => void desktopCustom.moveWidgetSlot(id, slot)}
+              onClearWidgets={() => void desktopCustom.clearWidgets()}
+              onSendPrompt={(prompt) => {
+                void managedAgent.sendPrompt(prompt);
+              }}
+              onLaunchBrowser={() => {
+                const browserApp = apps.find((a) => a.id === 'chromium');
+                if (browserApp) handleDockAppClick(browserApp);
+                else void launchApp('chromium');
+              }}
+              onLaunchTerminal={() => {
+                const termApp = apps.find((a) => a.id === 'foot');
+                if (termApp) handleDockAppClick(termApp);
+                else void launchApp('foot');
+              }}
+              onOpenOutputs={() => {
+                setActivityDrawerOpen(false);
+                setLauncherOpen(false);
+                openNativeApp('activity');
+              }}
+              onOpenWallpapers={() => openSettingsAt('appearance')}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenAllApps={() => setLauncherOpen(true)}
+              onLaunchAppById={(appId) => {
+                const found = apps.find((a) => a.id === appId);
+                if (found) handleDockAppClick(found);
+                else void launchApp(appId);
+              }}
+              onOpenUrl={(url) => {
+                if (hostBrowserOpenRef.current) {
+                  void hostBrowserOpenRef.current(url);
+                } else {
+                  void handleOpenExternalUrl(url);
+                }
+              }}
+            />
+          </>
+        ) : null}
+
+        {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
+        <WlandStage
           waylandReady={waylandReady}
-          openWindowCount={windows.filter((w) => !w.minimized).length}
-          outputsCount={recentOutputs.filter((o) => !o.isDirectory).length}
-          onRemoveWidget={(id) => void desktopCustom.removeWidget(id)}
-          onMoveWidgetSlot={(id, slot) => void desktopCustom.moveWidgetSlot(id, slot)}
-          onClearWidgets={() => void desktopCustom.clearWidgets()}
-          onSendPrompt={(prompt) => {
-            void managedAgent.sendPrompt(prompt);
+          systemWaking={
+            !setupModalOpen &&
+            isWaylandSystemWaking({
+              statusLoaded: hubStatus.loaded,
+              vmRunning: hubStatus.vmRunning,
+              waylandReady: hubStatus.waylandReady,
+              bootstrapPhase: hubStatus.bootstrapPhase,
+            })
+          }
+          controlState={controlState}
+          clientId={consoleClientId}
+          bootstrapIssue={bootstrapIssue}
+          retryingBootstrap={retryingBootstrap}
+          onRetryBootstrap={() => void handleRetryBootstrapFromStage()}
+          onChooseSpaceFolder={() => {
+            if (typeof window.hi0Native?.pickFolder === 'function') {
+              void handleChangeSpaceDir();
+            } else {
+              setSettingsRequestedRoute((prev) => ({
+                route: 'general',
+                seq: (prev?.seq ?? 0) + 1,
+              }));
+              setSettingsOpen(true);
+              void handleChangeSpaceDir();
+            }
           }}
-          onLaunchBrowser={() => {
-            const browserApp = apps.find((a) => a.id === 'chromium');
-            if (browserApp) handleDockAppClick(browserApp);
-            else void launchApp('chromium');
+          onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+          apps={apps}
+          agentIdentity={activeAgentIdentity}
+          actionHighlight={actionHighlight}
+          nativeFocused={focusedNativeApp !== null}
+          allocateWindowZ={allocateWindowZ}
+          getTopWindowZ={getTopWindowZ}
+          onWaylandWindowFocus={() => setFocusedNativeApp(null)}
+          onWlandReady={(wl) => {
+            wlandRef.current = wl;
           }}
-          onLaunchTerminal={() => {
-            const termApp = apps.find((a) => a.id === 'foot');
-            if (termApp) handleDockAppClick(termApp);
-            else void launchApp('foot');
+          onHostBrowserOpenReady={(openHostBrowser) => {
+            hostBrowserOpenRef.current = openHostBrowser;
           }}
+          onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
+          floatingObstacleRect={orbObstacleRect}
+          highlightedSourceUrl={hoveredStageUrl}
+          spatialTaskWindow={spatialTaskWindowData}
+          onWindowsChange={(list) => {
+            setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
+            if (list.length < prevWindowCountRef.current) {
+              if (closeRefreshTimerRef.current !== null) {
+                window.clearTimeout(closeRefreshTimerRef.current);
+              }
+              closeRefreshTimerRef.current = window.setTimeout(() => {
+                closeRefreshTimerRef.current = null;
+                void refreshStatus();
+              }, 350);
+            }
+            prevWindowCountRef.current = list.length;
+          }}
+        />
+
+        {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
+
+        {/* Top Live Activity Capsule: Host Folder Approval or Browser Handoff */}
+        {(() => {
+          const recentId = (latestActivityEntry?.userId || latestActivityEntry?.client || '')
+            .trim()
+            .toLowerCase();
+          const recentExternalClient = isBuiltinClientId(recentId)
+            ? { id: recentId, name: BUILTIN_AGENT_META[recentId].name }
+            : null;
+          return (
+            <>
+              {!folderApprovalVisible ? (
+                <HandoffBanner
+                  controlState={controlState}
+                  takeoverReason={takeoverReason}
+                  externalClient={recentExternalClient}
+                  externalWaiting={waitingExternalTakeover}
+                  onResumed={(mode) => {
+                    setTakeoverReason(null);
+                    if (mode === 'external_ready') {
+                      pushDesktopToast({
+                        id: `handoff-ext-ready-${Date.now()}`,
+                        title: t('security.handoff.externalReadyTitle'),
+                        body: recentExternalClient
+                          ? t('security.handoff.externalReadyBodyNamed', {
+                              name: recentExternalClient.name,
+                            })
+                          : t('security.handoff.externalReadyBody'),
+                        tone: 'info',
+                        createdAt: new Date().toISOString(),
+                      });
+                    }
+                    void refreshStatus();
+                  }}
+                />
+              ) : null}
+
+              <HostFolderApprovalBanner
+                pending={pendingFolderLinks}
+                externalClient={recentExternalClient}
+                onResolved={(id, decision, mode) => {
+                  setPendingFolderLinks((prev) => prev.filter((r) => r.id !== id));
+                  if (decision === 'allow') {
+                    if (mode === 'external_ready') {
+                      pushDesktopToast({
+                        id: `folder-ext-ready-${Date.now()}`,
+                        title: t('security.handoff.externalReadyTitle'),
+                        body: recentExternalClient
+                          ? t('security.handoff.externalReadyBodyNamed', {
+                              name: recentExternalClient.name,
+                            })
+                          : t('security.handoff.externalReadyBody'),
+                        tone: 'info',
+                        createdAt: new Date().toISOString(),
+                      });
+                    }
+                    void refreshStatus();
+                  }
+                }}
+              />
+            </>
+          );
+        })()}
+
+        {/* Full-viewport interaction shield during AGENT_CONTROL: in embedMode blocks clicks; on local desktop yields immediately to physical click so user is never locked out */}
+        {agentActive ? (
+          <div
+            className="hi0-agent-control-shield"
+            aria-hidden="true"
+            onPointerDown={(ev) => {
+              if (!embedMode && ev.isTrusted) {
+                handleTakeover(false);
+                return;
+              }
+              ev.preventDefault();
+              ev.stopPropagation();
+            }}
+            onMouseDown={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }}
+            onClick={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }}
+            onDoubleClick={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }}
+            onContextMenu={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }}
+          />
+        ) : null}
+
+        {/* Invisible native top drag strip + always-on Windows caption controls + Centered Floating Status Capsule */}
+        <ShellWindowChrome
+          windowsShell={windowsShell}
+          showDragStrip={!fullscreenWindow && !setupModalOpen}
+        />
+
+        {!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
+          <>
+            <AgentActivityDrawer
+              embedMode={embedMode}
+              ambientHidden={ambientDynamicIslandHidden}
+              handoffActive={handoffVisible}
+              open={activityDrawerOpen}
+              onOpenChange={setActivityDrawerOpen}
+              controlState={controlState}
+              controlLocked={controlLocked}
+              agentStageActive={agentStageMode}
+              entries={activityEntries}
+              liveHierarchies={liveHierarchies}
+              recentOutputs={recentOutputs}
+              unseenOutputsCount={unseenOutputsCount}
+              recentClientCount={recentMcpClients.length}
+              mcpClientsLoaded={agentStatusLoaded}
+              connectedAgentCount={connectedAgentCount}
+              hostMcpClients={hostMcpClients}
+              customAgentUsers={customAgentUsers}
+              onAgentChanged={() => void refreshMcpClients()}
+              managedRunning={managedIsRunning}
+              managedStatusSummary={managedStatusSummary}
+              onStopManaged={() => void managedAgent.cancel()}
+              pendingQuestion={managedPendingQuestion}
+              onAnswerQuestion={(requestId, answers, action) =>
+                managedAgent.answerQuestion(
+                  requestId,
+                  answers,
+                  action,
+                  managedPendingQuestion?.sessionId,
+                )
+              }
+              onNeedsYouCountChange={setIslandNeedsYouCount}
+              takeoverReason={takeoverReason}
+              blockedNotice={blockedNotice}
+              onDismissBlocked={() => setBlockedNotice(null)}
+              onHandback={handleHandback}
+              onLockHuman={handleLockHuman}
+              onUnlockHuman={handleUnlockHuman}
+              onPauseAgent={handlePauseAgent}
+              onResumeAgent={handleResumeAgent}
+              onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
+              onViewOutputs={() => markOutputsSeen()}
+              onExpandWindow={() => {
+                setActivityDrawerOpen(false);
+                openNativeApp('activity');
+              }}
+              toasts={toasts}
+              onDismissToast={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
+            />
+          </>
+        ) : null}
+        {!ambientDynamicIslandHidden &&
+        !handoffVisible &&
+        !folderApprovalVisible &&
+        !liveStreamVisible &&
+        agentActivity &&
+        activityEntries.length === 0 ? (
+          <div className="hi0-stage-pill" role="status">
+            <span className="hi0-pill-dot hi0-pill-dot--agent" />
+            <span>{formatActivitySummary(agentActivity, locale)}</span>
+          </div>
+        ) : null}
+
+        {/* Idle Space Home — quiet workspace entry card when zero windows are open */}
+        <SpaceIdleHome
+          visible={idleHomeVisible}
+          embedMode={embedMode}
+          connectedAgents={idleConnectedAgents}
+          mcpClientsLoaded={agentStatusLoaded}
+          recentOutputs={recentOutputs}
+          managedConfigured={managedAgent.configured}
+          managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
+          managedLatestSession={managedAgent.sessions[0] ?? null}
+          managedSending={managedAgent.sending}
+          onSubmitManagedPrompt={(text) =>
+            void managedAgent.sendPrompt(text, 'prompt', { forceNewSession: true })
+          }
+          onOpenAgentSettings={() => openSettingsAt('agent')}
+          onReopenManagedSession={(sessionId) => {
+            setActivityDrawerOpen(false);
+            setLauncherOpen(false);
+            managedAgent.reopenStageSession(sessionId);
+            requestOrbStage('panel');
+          }}
+          onLaunchBrowser={() => void launchApp('chromium')}
+          onLaunchTerminal={() => void launchApp('foot')}
           onOpenOutputs={() => {
             setActivityDrawerOpen(false);
             setLauncherOpen(false);
             openNativeApp('activity');
           }}
-          onOpenWallpapers={() => openSettingsAt('appearance')}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onOpenAllApps={() => setLauncherOpen(true)}
-          onLaunchAppById={(appId) => {
-            const found = apps.find((a) => a.id === appId);
-            if (found) handleDockAppClick(found);
-            else void launchApp(appId);
+          onOpenActivity={() => {
+            setActivityDrawerOpen(false);
+            setLauncherOpen(false);
+            openNativeApp('activity', null);
           }}
-          onOpenUrl={(url) => {
+          onOpenMcpSettings={() => openSettingsAt('mcp')}
+          onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
+          onOpenServiceUrl={(url) => {
             if (hostBrowserOpenRef.current) {
               void hostBrowserOpenRef.current(url);
             } else {
@@ -3083,887 +3403,644 @@ export function App() {
             }
           }}
         />
-        </>
-      ) : null}
 
-      {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
-      <WlandStage
-        waylandReady={waylandReady}
-        systemWaking={
-          !setupModalOpen &&
-          isWaylandSystemWaking({
-            statusLoaded: hubStatus.loaded,
-            vmRunning: hubStatus.vmRunning,
-            waylandReady: hubStatus.waylandReady,
-            bootstrapPhase: hubStatus.bootstrapPhase,
-          })
-        }
-        controlState={controlState}
-        clientId={consoleClientId}
-        bootstrapIssue={bootstrapIssue}
-        retryingBootstrap={retryingBootstrap}
-        onRetryBootstrap={() => void handleRetryBootstrapFromStage()}
-        onChooseSpaceFolder={() => {
-          if (typeof window.hi0Native?.pickFolder === 'function') {
-            void handleChangeSpaceDir();
-          } else {
-            setSettingsRequestedRoute((prev) => ({ route: 'general', seq: (prev?.seq ?? 0) + 1 }));
-            setSettingsOpen(true);
-            void handleChangeSpaceDir();
-          }
-        }}
-        onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
-        apps={apps}
-        agentIdentity={activeAgentIdentity}
-        actionHighlight={actionHighlight}
-        nativeFocused={focusedNativeApp !== null}
-        allocateWindowZ={allocateWindowZ}
-        getTopWindowZ={getTopWindowZ}
-        onWaylandWindowFocus={() => setFocusedNativeApp(null)}
-        onWlandReady={(wl) => {
-          wlandRef.current = wl;
-        }}
-        onHostBrowserOpenReady={(openHostBrowser) => {
-          hostBrowserOpenRef.current = openHostBrowser;
-        }}
-        onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
-        floatingObstacleRect={orbObstacleRect}
-        highlightedSourceUrl={hoveredStageUrl}
-        spatialTaskWindow={spatialTaskWindowData}
-        onWindowsChange={(list) => {
-          setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
-          if (list.length < prevWindowCountRef.current) {
-            if (closeRefreshTimerRef.current !== null) {
-              window.clearTimeout(closeRefreshTimerRef.current);
+        {/* Sculptural WebGL Spirit Orb (Default bottom-center, draggable to corners, side-docked panel) */}
+        <SurfaceErrorBoundary
+          surfaceName="Spirit Orb"
+          resetKey={managedAgent.stageSession?.id ?? null}
+        >
+          <SpiritOrbDock
+            visible={managedStageBarVisible}
+            suspendVoice={embedMode || setupModalOpen || onboardingChecking || hubOffline}
+            configured={managedAgent.configured}
+            topBannerVisible={topBannerVisible}
+            wallpaperTone={
+              shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme
             }
-            closeRefreshTimerRef.current = window.setTimeout(() => {
-              closeRefreshTimerRef.current = null;
-              void refreshStatus();
-            }, 350);
-          }
-          prevWindowCountRef.current = list.length;
-        }}
-      />
-
-      {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
-
-      {/* Top Live Activity Capsule: Host Folder Approval or Browser Handoff */}
-      {(() => {
-        const recentId = (latestActivityEntry?.userId || latestActivityEntry?.client || '')
-          .trim()
-          .toLowerCase();
-        const recentExternalClient = isBuiltinClientId(recentId)
-          ? { id: recentId, name: BUILTIN_AGENT_META[recentId].name }
-          : null;
-        return (
-          <>
-            {!folderApprovalVisible ? (
-              <HandoffBanner
-                controlState={controlState}
-                takeoverReason={takeoverReason}
-                externalClient={recentExternalClient}
-                externalWaiting={waitingExternalTakeover}
-                onResumed={(mode) => {
-                  setTakeoverReason(null);
-                  if (mode === 'external_ready') {
-                    pushDesktopToast({
-                      id: `handoff-ext-ready-${Date.now()}`,
-                      title: t('security.handoff.externalReadyTitle'),
-                      body: recentExternalClient
-                        ? t('security.handoff.externalReadyBodyNamed', {
-                            name: recentExternalClient.name,
-                          })
-                        : t('security.handoff.externalReadyBody'),
-                      tone: 'info',
-                      createdAt: new Date().toISOString(),
-                    });
-                  }
-                  void refreshStatus();
-                }}
-              />
-            ) : null}
-
-            <HostFolderApprovalBanner
-              pending={pendingFolderLinks}
-              externalClient={recentExternalClient}
-              onResolved={(id, decision, mode) => {
-                setPendingFolderLinks((prev) => prev.filter((r) => r.id !== id));
-                if (decision === 'allow') {
-                  if (mode === 'external_ready') {
-                    pushDesktopToast({
-                      id: `folder-ext-ready-${Date.now()}`,
-                      title: t('security.handoff.externalReadyTitle'),
-                      body: recentExternalClient
-                        ? t('security.handoff.externalReadyBodyNamed', {
-                            name: recentExternalClient.name,
-                          })
-                        : t('security.handoff.externalReadyBody'),
-                      tone: 'info',
-                      createdAt: new Date().toISOString(),
-                    });
-                  }
-                  void refreshStatus();
-                }
-              }}
-            />
-          </>
-        );
-      })()}
-
-      {/* Full-viewport interaction shield during AGENT_CONTROL: in embedMode blocks clicks; on local desktop yields immediately to physical click so user is never locked out */}
-      {agentActive ? (
-        <div
-          className="hi0-agent-control-shield"
-          aria-hidden="true"
-          onPointerDown={(ev) => {
-            if (!embedMode && ev.isTrusted) {
-              handleTakeover(false);
-              return;
+            backdropOccluded={
+              windows.some((w) => !w.minimized) ||
+              (browserCanvasSummary.tabCount > 0 && !browserCanvasSummary.minimized) ||
+              browserCanvasSummary.overviewActive ||
+              Boolean(spatialTaskWindowData) ||
+              Boolean(quickLookPath) ||
+              settingsOpen ||
+              launcherOpen ||
+              nativeApps.activity.open
             }
-            ev.preventDefault();
-            ev.stopPropagation();
-          }}
-          onMouseDown={(ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-          }}
-          onClick={(ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-          }}
-          onDoubleClick={(ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-          }}
-          onContextMenu={(ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
+            suppressOverheadThinkingPill={Boolean(spatialTaskWindowData)}
+            onLiveVoiceActiveChange={setLiveVoiceActive}
+            orbStyle={desktopCustom.orbStyle}
+            session={managedAgent.stageSession}
+            streaming={managedAgent.stageStreaming}
+            heartbeat={managedAgent.stageHeartbeat}
+            sidecarStream={managedAgent.stageSidecar}
+            requestedStage={orbRequestedStage}
+            onObstacleRectChange={handleOrbObstacleRectChange}
+            onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
+            lastError={managedAgent.lastError}
+            liveActivityTail={managedLiveTail}
+            pendingDecisionsCount={stageNeedsYouCount}
+            onSendPrompt={(text, mode, opts) => managedAgent.sendPrompt(text, mode, opts)}
+            onCancel={() => managedAgent.cancel()}
+            onAnswerQuestion={(requestId, answers, action) =>
+              managedAgent.answerQuestion(requestId, answers, action)
+            }
+            onCreateNewSession={() => managedAgent.createNewSession()}
+            onOpenFullActivitySession={(sessionId) => {
+              setActivityDrawerOpen(false);
+              setLauncherOpen(false);
+              openNativeApp('activity', `managed:${sessionId}`);
+            }}
+            onOpenAgentSettings={() => openSettingsAt('agent')}
+            onOpenSystemSettings={() => setSettingsOpen(true)}
+          />
+        </SurfaceErrorBoundary>
+
+        {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}
+        <StageLiveStreamStrip
+          entry={runningActivityEntry}
+          visible={liveStreamVisible}
+          onOpenActivity={() => {
+            setActivityDrawerOpen(false);
+            openNativeApp('activity');
           }}
         />
-      ) : null}
 
-      {/* Invisible native top drag strip + always-on Windows caption controls + Centered Floating Status Capsule */}
-      <ShellWindowChrome
-        windowsShell={windowsShell}
-        showDragStrip={!fullscreenWindow && !setupModalOpen}
-      />
-
-      {!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
-        <>
-          <AgentActivityDrawer
-            embedMode={embedMode}
-            ambientHidden={ambientDynamicIslandHidden}
-            handoffActive={handoffVisible}
-            open={activityDrawerOpen}
-            onOpenChange={setActivityDrawerOpen}
-            controlState={controlState}
-            controlLocked={controlLocked}
-            agentStageActive={agentStageMode}
-            entries={activityEntries}
-            liveHierarchies={liveHierarchies}
-            recentOutputs={recentOutputs}
-            unseenOutputsCount={unseenOutputsCount}
-            recentClientCount={recentMcpClients.length}
-            mcpClientsLoaded={agentStatusLoaded}
-            connectedAgentCount={connectedAgentCount}
-            hostMcpClients={hostMcpClients}
-            customAgentUsers={customAgentUsers}
-            onAgentChanged={() => void refreshMcpClients()}
-            managedRunning={managedIsRunning}
-            managedStatusSummary={managedStatusSummary}
-            onStopManaged={() => void managedAgent.cancel()}
-            pendingQuestion={managedPendingQuestion}
-            onAnswerQuestion={(requestId, answers, action) =>
-              managedAgent.answerQuestion(
-                requestId,
-                answers,
-                action,
-                managedPendingQuestion?.sessionId,
-              )
-            }
-            onNeedsYouCountChange={setIslandNeedsYouCount}
-            takeoverReason={takeoverReason}
-            blockedNotice={blockedNotice}
-            onDismissBlocked={() => setBlockedNotice(null)}
-            onHandback={handleHandback}
-            onLockHuman={handleLockHuman}
-            onUnlockHuman={handleUnlockHuman}
-            onPauseAgent={handlePauseAgent}
-            onResumeAgent={handleResumeAgent}
-            onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-            onViewOutputs={() => markOutputsSeen()}
-            onExpandWindow={() => {
-              setActivityDrawerOpen(false);
-              openNativeApp('activity');
-            }}
-            toasts={toasts}
-            onDismissToast={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
-          />
-        </>
-      ) : null}
-      {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && activityEntries.length === 0 ? (
-        <div className="hi0-stage-pill" role="status">
-          <span className="hi0-pill-dot hi0-pill-dot--agent" />
-          <span>{formatActivitySummary(agentActivity, locale)}</span>
-        </div>
-      ) : null}
-
-      {/* Idle Space Home — quiet workspace entry card when zero windows are open */}
-      <SpaceIdleHome
-        visible={idleHomeVisible}
-        embedMode={embedMode}
-        connectedAgents={idleConnectedAgents}
-        mcpClientsLoaded={agentStatusLoaded}
-        recentOutputs={recentOutputs}
-        managedConfigured={managedAgent.configured}
-        managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
-        managedLatestSession={managedAgent.sessions[0] ?? null}
-        managedSending={managedAgent.sending}
-        onSubmitManagedPrompt={(text) =>
-          void managedAgent.sendPrompt(text, 'prompt', { forceNewSession: true })
-        }
-        onOpenAgentSettings={() => openSettingsAt('agent')}
-        onReopenManagedSession={(sessionId) => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          managedAgent.reopenStageSession(sessionId);
-          requestOrbStage('panel');
-        }}
-        onLaunchBrowser={() => void launchApp('chromium')}
-        onLaunchTerminal={() => void launchApp('foot')}
-        onOpenOutputs={() => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity');
-        }}
-        onOpenActivity={() => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity', null);
-        }}
-        onOpenMcpSettings={() => openSettingsAt('mcp')}
-        onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
-        onOpenServiceUrl={(url) => {
-          if (hostBrowserOpenRef.current) {
-            void hostBrowserOpenRef.current(url);
-          } else {
-            void handleOpenExternalUrl(url);
-          }
-        }}
-      />
-
-      {/* Sculptural WebGL Spirit Orb (Default bottom-center, draggable to corners, side-docked panel) */}
-      <SurfaceErrorBoundary surfaceName="Spirit Orb" resetKey={managedAgent.stageSession?.id ?? null}>
-      <SpiritOrbDock
-        visible={managedStageBarVisible}
-        suspendVoice={embedMode || setupModalOpen || onboardingChecking || hubOffline}
-        configured={managedAgent.configured}
-        topBannerVisible={topBannerVisible}
-        wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
-        backdropOccluded={
-          windows.some((w) => !w.minimized) ||
-          (browserCanvasSummary.tabCount > 0 && !browserCanvasSummary.minimized) ||
-          browserCanvasSummary.overviewActive ||
-          Boolean(spatialTaskWindowData) ||
-          Boolean(quickLookPath) ||
-          settingsOpen ||
-          launcherOpen ||
-          nativeApps.activity.open
-        }
-        suppressOverheadThinkingPill={Boolean(spatialTaskWindowData)}
-        onLiveVoiceActiveChange={setLiveVoiceActive}
-        orbStyle={desktopCustom.orbStyle}
-        session={managedAgent.stageSession}
-        streaming={managedAgent.stageStreaming}
-        heartbeat={managedAgent.stageHeartbeat}
-        sidecarStream={managedAgent.stageSidecar}
-        requestedStage={orbRequestedStage}
-        onObstacleRectChange={handleOrbObstacleRectChange}
-        onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
-        lastError={managedAgent.lastError}
-        liveActivityTail={managedLiveTail}
-        pendingDecisionsCount={stageNeedsYouCount}
-        onSendPrompt={(text, mode, opts) => managedAgent.sendPrompt(text, mode, opts)}
-        onCancel={() => managedAgent.cancel()}
-        onAnswerQuestion={(requestId, answers, action) =>
-          managedAgent.answerQuestion(requestId, answers, action)
-        }
-        onCreateNewSession={() => managedAgent.createNewSession()}
-        onOpenFullActivitySession={(sessionId) => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity', `managed:${sessionId}`);
-        }}
-        onOpenAgentSettings={() => openSettingsAt('agent')}
-        onOpenSystemSettings={() => setSettingsOpen(true)}
-      />
-      </SurfaceErrorBoundary>
-
-      {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}
-      <StageLiveStreamStrip
-        entry={runningActivityEntry}
-        visible={liveStreamVisible}
-        onOpenActivity={() => {
-          setActivityDrawerOpen(false);
-          openNativeApp('activity');
-        }}
-      />
-
-      {/* Fullscreen Top Edge Exit Bar & Bottom Dock Reveal Sensor */}
-      {fullscreenWindow ? (
-        <>
-          <div
-            className="hi0-fs-exit-zone"
-            data-visible={fsBarPeek}
-            onMouseEnter={() => setFsBarPeek(true)}
-            onMouseLeave={() => setFsBarPeek(false)}
-          >
-            <div className="hi0-fs-exit-pill">
-              <span className="hi0-fs-exit-pill__title">
-                {fullscreenWindow.title || fullscreenWindow.appId || t('desktop.fullscreen.fallbackTitle')}
-              </span>
-              <button
-                type="button"
-                className="hi0-fs-exit-pill__btn"
-                onClick={() => fullscreenWindow.setFullscreen(false)}
-              >
-                {t('desktop.fullscreen.exit')}
-              </button>
-              <button
-                type="button"
-                className="hi0-fs-exit-pill__close"
-                aria-label={t('desktop.fullscreen.closeAria')}
-                onClick={() => fullscreenWindow.close()}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
+        {/* Fullscreen Top Edge Exit Bar & Bottom Dock Reveal Sensor */}
+        {fullscreenWindow ? (
+          <>
+            <div
+              className="hi0-fs-exit-zone"
+              data-visible={fsBarPeek}
+              onMouseEnter={() => setFsBarPeek(true)}
+              onMouseLeave={() => setFsBarPeek(false)}
+            >
+              <div className="hi0-fs-exit-pill">
+                <span className="hi0-fs-exit-pill__title">
+                  {fullscreenWindow.title ||
+                    fullscreenWindow.appId ||
+                    t('desktop.fullscreen.fallbackTitle')}
+                </span>
+                <button
+                  type="button"
+                  className="hi0-fs-exit-pill__btn"
+                  onClick={() => fullscreenWindow.setFullscreen(false)}
+                >
+                  {t('desktop.fullscreen.exit')}
+                </button>
+                <button
+                  type="button"
+                  className="hi0-fs-exit-pill__close"
+                  aria-label={t('desktop.fullscreen.closeAria')}
+                  onClick={() => fullscreenWindow.close()}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </div>
             </div>
-          </div>
-          <div
-            className="hi0-dock-reveal-zone"
-            aria-hidden="true"
-            onMouseEnter={() => setDockPeek(true)}
-          />
-        </>
-      ) : null}
-
-      {/* Layer 3: Legacy Bottom Dock (Retired on desktop in favor of Form 1 Spotlight Command Capsule; kept only for MCP embed fallback) */}
-      {(() => {
-        const dockHidden =
-          !embedMode ||
-          agentStageMode ||
-          managedStageBarVisible ||
-          (Boolean(fullscreenWindow) && !dockPeek);
-        return (
-      <nav
-        className="hi0-dock"
-        aria-label={t('dock.navAria')}
-        data-hidden={dockHidden}
-        aria-hidden={dockHidden || undefined}
-        inert={dockHidden ? true : undefined}
-        onMouseEnter={() => {
-          if (fullscreenWindow) setDockPeek(true);
-        }}
-        onMouseLeave={() => {
-          if (fullscreenWindow) setDockPeek(false);
-        }}
-      >
-        {/* Section 1 (Left): Pinned Apps — Launchpad, Core & User-Pinned Apps, Settings */}
-        <Tooltip content={t('dock.launchpad')}>
-          <button
-            type="button"
-            className="hi0-dock__item"
-            data-active={launcherOpen}
-            aria-label={t('dock.launchpad')}
-            aria-expanded={launcherOpen}
-            onClick={() => setLauncherOpen((prev) => !prev)}
-          >
-            <SystemLauncherIcon size={26} />
-          </button>
-        </Tooltip>
-
-        {pinnedDockItems.map((item) => {
-          const matched = findMatchingWindows(windows, item);
-          const nativeId = mapRuntimeIdToNativeApp(item.id);
-          const nativeState = nativeId ? nativeApps[nativeId] : null;
-          const isOpen = waylandReady
-            ? matched.length > 0 || Boolean(nativeState?.open)
-            : matched.length > 0 || item.running || Boolean(nativeState?.open);
-          const isFocused =
-            matched.some((w) => w.focused && !w.minimized) ||
-            Boolean(nativeId && nativeState?.open && !nativeState.minimized && focusedNativeApp === nativeId);
-          const isLaunching = launchingIds.has(item.id) && !isOpen;
-          const title = formatAppTitle(item, locale);
-
-          return (
-            <Tooltip key={item.id} content={title}>
-              <button
-                type="button"
-                className="hi0-dock__item"
-                data-app={item.id}
-                data-kind={item.kind ?? 'desktop'}
-                data-open={isOpen}
-                data-focused={isFocused}
-                data-launching={isLaunching}
-                aria-label={title}
-                onMouseDown={(ev) => ev.preventDefault()}
-                onClick={() => handleDockAppClick(item)}
-                onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
-              >
-                <AppIcon app={item} size={26} />
-                <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
-              </button>
-            </Tooltip>
-          );
-        })}
-
-        <Tooltip
-          content={
-            hasUpdateAvailable && updateInfo?.latestVersion
-              ? `${t('catalog.app.settings')} · v${updateInfo.latestVersion}`
-              : t('catalog.app.settings')
-          }
-        >
-          <button
-            type="button"
-            className="hi0-dock__item"
-            data-open={settingsOpen}
-            data-active={settingsOpen}
-            aria-label={t('catalog.app.settings')}
-            onClick={() => {
-              if (!settingsOpen && hasUpdateAvailable) {
-                setSettingsRequestedRoute({ route: 'general', seq: Date.now() });
-              }
-              setSettingsOpen((prev) => !prev);
-            }}
-          >
-            <SystemSettingsIcon size={26} />
-            {hasUpdateAvailable ? (
-              <span className="hi0-dock__badge" aria-hidden="true">
-                1
-              </span>
-            ) : null}
-            <span className="hi0-dock__dot" data-open={settingsOpen} aria-hidden="true" />
-          </button>
-        </Tooltip>
-
-        {/* Section 2 (Middle): Transient Running Apps (unpinned Linux and native apps) */}
-        {renderedDynamicDock.length > 0 ? (
-          <span
-            className="hi0-dock__sep"
-            data-exiting={renderedDynamicDock.every((entry) => entry.exiting)}
-            aria-hidden="true"
-          />
+            <div
+              className="hi0-dock-reveal-zone"
+              aria-hidden="true"
+              onMouseEnter={() => setDockPeek(true)}
+            />
+          </>
         ) : null}
 
-        {renderedDynamicDock.map(({ item, exiting }) => {
-          const matched = findMatchingWindows(windows, item);
-          const nativeId = mapRuntimeIdToNativeApp(item.id);
-          const nativeState = nativeId ? nativeApps[nativeId] : null;
-          const isOpen = !exiting && (matched.length > 0 || Boolean(nativeState?.open));
-          const isFocused =
-            !exiting &&
-            (matched.some((w) => w.focused && !w.minimized) ||
-              Boolean(nativeId && nativeState?.open && !nativeState.minimized && focusedNativeApp === nativeId));
-          const isLaunching = !exiting && launchingIds.has(item.id) && !isOpen;
-          const title = formatAppTitle(item, locale);
-
+        {/* Layer 3: Legacy Bottom Dock (Retired on desktop in favor of Form 1 Spotlight Command Capsule; kept only for MCP embed fallback) */}
+        {(() => {
+          const dockHidden =
+            !embedMode ||
+            agentStageMode ||
+            managedStageBarVisible ||
+            (Boolean(fullscreenWindow) && !dockPeek);
           return (
-            <span
-              key={item.id}
-              className="hi0-dock__slot"
-              data-dynamic="true"
-              data-exiting={exiting}
+            <nav
+              className="hi0-dock"
+              aria-label={t('dock.navAria')}
+              data-hidden={dockHidden}
+              aria-hidden={dockHidden || undefined}
+              inert={dockHidden ? true : undefined}
+              onMouseEnter={() => {
+                if (fullscreenWindow) setDockPeek(true);
+              }}
+              onMouseLeave={() => {
+                if (fullscreenWindow) setDockPeek(false);
+              }}
             >
-              <Tooltip content={title}>
+              {/* Section 1 (Left): Pinned Apps — Launchpad, Core & User-Pinned Apps, Settings */}
+              <Tooltip content={t('dock.launchpad')}>
                 <button
                   type="button"
                   className="hi0-dock__item"
-                  data-app={item.id}
-                  data-kind={item.kind ?? 'desktop'}
-                  data-open={isOpen}
-                  data-focused={isFocused}
-                  data-launching={isLaunching}
-                  disabled={exiting}
-                  aria-label={title}
-                  onMouseDown={(ev) => ev.preventDefault()}
-                  onClick={() => handleDockAppClick(item)}
-                  onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
+                  data-active={launcherOpen}
+                  aria-label={t('dock.launchpad')}
+                  aria-expanded={launcherOpen}
+                  onClick={() => setLauncherOpen((prev) => !prev)}
                 >
-                  <AppIcon app={item} size={26} />
-                  <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
+                  <SystemLauncherIcon size={26} />
                 </button>
               </Tooltip>
-            </span>
-          );
-        })}
 
-        {/* Section 3 (Right): Stacks (Workspace Outputs Stack) */}
-        <span className="hi0-dock__sep" aria-hidden="true" />
+              {pinnedDockItems.map((item) => {
+                const matched = findMatchingWindows(windows, item);
+                const nativeId = mapRuntimeIdToNativeApp(item.id);
+                const nativeState = nativeId ? nativeApps[nativeId] : null;
+                const isOpen = waylandReady
+                  ? matched.length > 0 || Boolean(nativeState?.open)
+                  : matched.length > 0 || item.running || Boolean(nativeState?.open);
+                const isFocused =
+                  matched.some((w) => w.focused && !w.minimized) ||
+                  Boolean(
+                    nativeId &&
+                      nativeState?.open &&
+                      !nativeState.minimized &&
+                      focusedNativeApp === nativeId,
+                  );
+                const isLaunching = launchingIds.has(item.id) && !isOpen;
+                const title = formatAppTitle(item, locale);
 
-        <DockOutputsStack
-          windowOpen={activityFullscreenOpen}
-          outputs={recentOutputs}
-          unseenCount={unseenOutputsCount}
-          onToggleOutputs={() => {
-            setActivityDrawerOpen(false);
-            setLauncherOpen(false);
-            if (activityFullscreenOpen) {
-              closeNativeApp('activity');
-            } else {
-              openNativeApp('activity', null);
-            }
-          }}
-        />
-      </nav>
-        );
-      })()}
+                return (
+                  <Tooltip key={item.id} content={title}>
+                    <button
+                      type="button"
+                      className="hi0-dock__item"
+                      data-app={item.id}
+                      data-kind={item.kind ?? 'desktop'}
+                      data-open={isOpen}
+                      data-focused={isFocused}
+                      data-launching={isLaunching}
+                      aria-label={title}
+                      onMouseDown={(ev) => ev.preventDefault()}
+                      onClick={() => handleDockAppClick(item)}
+                      onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
+                    >
+                      <AppIcon app={item} size={26} />
+                      <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
+                    </button>
+                  </Tooltip>
+                );
+              })}
 
-      {/* Layer 4: Frosted Glass Applications Launchpad */}
-      {launcherOpen ? (
-        <div
-          className="hi0-launcher"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('dock.launchpad')}
-          onClick={(ev) => {
-            if (ev.target === ev.currentTarget) {
-              setLauncherOpen(false);
-            }
-          }}
-        >
-          <div className="hi0-launcher__sheet">
-            <div className="hi0-launcher__header">
-              <form
-                className="hi0-launcher__spotlight-row"
-                onSubmit={(ev) => {
-                  ev.preventDefault();
-                  if (filteredLauncherApps.length > 0) {
-                    handleLauncherItemActivate(filteredLauncherApps[0].id);
+              <Tooltip
+                content={
+                  hasUpdateAvailable && updateInfo?.latestVersion
+                    ? `${t('catalog.app.settings')} · v${updateInfo.latestVersion}`
+                    : t('catalog.app.settings')
+                }
+              >
+                <button
+                  type="button"
+                  className="hi0-dock__item"
+                  data-open={settingsOpen}
+                  data-active={settingsOpen}
+                  aria-label={t('catalog.app.settings')}
+                  onClick={() => {
+                    if (!settingsOpen && hasUpdateAvailable) {
+                      setSettingsRequestedRoute({ route: 'general', seq: Date.now() });
+                    }
+                    setSettingsOpen((prev) => !prev);
+                  }}
+                >
+                  <SystemSettingsIcon size={26} />
+                  {hasUpdateAvailable ? (
+                    <span className="hi0-dock__badge" aria-hidden="true">
+                      1
+                    </span>
+                  ) : null}
+                  <span className="hi0-dock__dot" data-open={settingsOpen} aria-hidden="true" />
+                </button>
+              </Tooltip>
+
+              {/* Section 2 (Middle): Transient Running Apps (unpinned Linux and native apps) */}
+              {renderedDynamicDock.length > 0 ? (
+                <span
+                  className="hi0-dock__sep"
+                  data-exiting={renderedDynamicDock.every((entry) => entry.exiting)}
+                  aria-hidden="true"
+                />
+              ) : null}
+
+              {renderedDynamicDock.map(({ item, exiting }) => {
+                const matched = findMatchingWindows(windows, item);
+                const nativeId = mapRuntimeIdToNativeApp(item.id);
+                const nativeState = nativeId ? nativeApps[nativeId] : null;
+                const isOpen = !exiting && (matched.length > 0 || Boolean(nativeState?.open));
+                const isFocused =
+                  !exiting &&
+                  (matched.some((w) => w.focused && !w.minimized) ||
+                    Boolean(
+                      nativeId &&
+                        nativeState?.open &&
+                        !nativeState.minimized &&
+                        focusedNativeApp === nativeId,
+                    ));
+                const isLaunching = !exiting && launchingIds.has(item.id) && !isOpen;
+                const title = formatAppTitle(item, locale);
+
+                return (
+                  <span
+                    key={item.id}
+                    className="hi0-dock__slot"
+                    data-dynamic="true"
+                    data-exiting={exiting}
+                  >
+                    <Tooltip content={title}>
+                      <button
+                        type="button"
+                        className="hi0-dock__item"
+                        data-app={item.id}
+                        data-kind={item.kind ?? 'desktop'}
+                        data-open={isOpen}
+                        data-focused={isFocused}
+                        data-launching={isLaunching}
+                        disabled={exiting}
+                        aria-label={title}
+                        onMouseDown={(ev) => ev.preventDefault()}
+                        onClick={() => handleDockAppClick(item)}
+                        onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
+                      >
+                        <AppIcon app={item} size={26} />
+                        <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+                  </span>
+                );
+              })}
+
+              {/* Section 3 (Right): Stacks (Workspace Outputs Stack) */}
+              <span className="hi0-dock__sep" aria-hidden="true" />
+
+              <DockOutputsStack
+                windowOpen={activityFullscreenOpen}
+                outputs={recentOutputs}
+                unseenCount={unseenOutputsCount}
+                onToggleOutputs={() => {
+                  setActivityDrawerOpen(false);
+                  setLauncherOpen(false);
+                  if (activityFullscreenOpen) {
+                    closeNativeApp('activity');
+                  } else {
+                    openNativeApp('activity', null);
                   }
                 }}
-              >
-                <Search size={18} strokeWidth={2.1} className="hi0-launcher__spotlight-icon" aria-hidden="true" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  className="hi0-launcher__spotlight-input"
-                  aria-label={t('desktop.launcher.searchAria')}
-                  placeholder={t('common.search')}
-                  value={searchQuery}
-                  onChange={(ev) => setSearchQuery(ev.target.value)}
-                />
-                {searchQuery ? (
-                  <button
-                    type="button"
-                    className="hi0-launcher__spotlight-clear"
-                    aria-label={t('desktop.launcher.clearSearchAria')}
-                    onClick={() => setSearchQuery('')}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                ) : null}
-              </form>
-            </div>
+              />
+            </nav>
+          );
+        })()}
 
-            <MacScrollArea className="hi0-launcher__scroll">
-              {filteredLauncherApps.length === 0 && searchQuery.trim() ? (
-                <div className="hi0-launcher__empty">
-                  <EmptyState
-                    title={t('desktop.launcher.noMatchTitle')}
-                    icon={<Search size={20} />}
+        {/* Layer 4: Frosted Glass Applications Launchpad */}
+        {launcherOpen ? (
+          <div
+            className="hi0-launcher"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('dock.launchpad')}
+            onClick={(ev) => {
+              if (ev.target === ev.currentTarget) {
+                setLauncherOpen(false);
+              }
+            }}
+          >
+            <div className="hi0-launcher__sheet">
+              <div className="hi0-launcher__header">
+                <form
+                  className="hi0-launcher__spotlight-row"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    if (filteredLauncherApps.length > 0) {
+                      handleLauncherItemActivate(filteredLauncherApps[0].id);
+                    }
+                  }}
+                >
+                  <Search
+                    size={18}
+                    strokeWidth={2.1}
+                    className="hi0-launcher__spotlight-icon"
+                    aria-hidden="true"
                   />
-                </div>
-              ) : filteredLauncherApps.length === 0 ? (
-                <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
-              ) : (
-                <div className="hi0-launcher__grid-wrap">
-                  {(() => {
-                    const renderTile = (item: GuestAppInfo) => {
-                      const isBuiltinModal =
-                        item.id === '__hi0_activity__' ||
-                        item.id === '__hi0_settings__';
-                      const matched = !isBuiltinModal ? findMatchingWindows(windows, item) : [];
-                      const nativeId = mapRuntimeIdToNativeApp(item.id);
-                      const isNativeOpen = Boolean(nativeId && nativeApps[nativeId]?.open);
-                      const isRunning = item.running || matched.length > 0 || isNativeOpen;
-                      const canPinOrUnpin = item.installed && !isPinnedDockApp(item);
-                      const canCloseWindow = matched.length > 0 || isNativeOpen;
-                      const canUninstall =
-                        item.installed && !item.preinstalled && item.kind !== 'builtin';
-                      const hasTileMenu =
-                        !isBuiltinModal && (canPinOrUnpin || canCloseWindow || canUninstall);
-                      const title = isBuiltinModal ? (item.title ?? item.id) : formatAppTitle(item, locale);
-                      return (
-                        <div key={item.id} className="hi0-launcher__tile-wrap" data-app={item.id}>
-                          <button
-                            type="button"
-                            className="hi0-launcher__tile"
-                            data-app={item.id}
-                            data-installed="true"
-                            data-running={isRunning}
-                            onClick={() => handleLauncherItemActivate(item.id)}
-                            onContextMenu={(ev) => {
-                              if (hasTileMenu) openAppContextMenu(ev, item, 'launcher');
-                            }}
-                          >
-                            <span className="hi0-launcher__icon">
-                              <AppIcon app={item} size={60} />
-                            </span>
-                            <span className="hi0-launcher__name">{title}</span>
-                            {isRunning ? <span className="hi0-launcher__dot" aria-hidden="true" /> : null}
-                          </button>
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    className="hi0-launcher__spotlight-input"
+                    aria-label={t('desktop.launcher.searchAria')}
+                    placeholder={t('common.search')}
+                    value={searchQuery}
+                    onChange={(ev) => setSearchQuery(ev.target.value)}
+                  />
+                  {searchQuery ? (
+                    <button
+                      type="button"
+                      className="hi0-launcher__spotlight-clear"
+                      aria-label={t('desktop.launcher.clearSearchAria')}
+                      onClick={() => setSearchQuery('')}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  ) : null}
+                </form>
+              </div>
 
-                          {hasTileMenu ? (
+              <MacScrollArea className="hi0-launcher__scroll">
+                {filteredLauncherApps.length === 0 && searchQuery.trim() ? (
+                  <div className="hi0-launcher__empty">
+                    <EmptyState
+                      title={t('desktop.launcher.noMatchTitle')}
+                      icon={<Search size={20} />}
+                    />
+                  </div>
+                ) : filteredLauncherApps.length === 0 ? (
+                  <div className="hi0-launcher__empty-text">
+                    {t('desktop.launcher.emptyCategory')}
+                  </div>
+                ) : (
+                  <div className="hi0-launcher__grid-wrap">
+                    {(() => {
+                      const renderTile = (item: GuestAppInfo) => {
+                        const isBuiltinModal =
+                          item.id === '__hi0_activity__' || item.id === '__hi0_settings__';
+                        const matched = !isBuiltinModal ? findMatchingWindows(windows, item) : [];
+                        const nativeId = mapRuntimeIdToNativeApp(item.id);
+                        const isNativeOpen = Boolean(nativeId && nativeApps[nativeId]?.open);
+                        const isRunning = item.running || matched.length > 0 || isNativeOpen;
+                        const canPinOrUnpin = item.installed && !isPinnedDockApp(item);
+                        const canCloseWindow = matched.length > 0 || isNativeOpen;
+                        const canUninstall =
+                          item.installed && !item.preinstalled && item.kind !== 'builtin';
+                        const hasTileMenu =
+                          !isBuiltinModal && (canPinOrUnpin || canCloseWindow || canUninstall);
+                        const title = isBuiltinModal
+                          ? (item.title ?? item.id)
+                          : formatAppTitle(item, locale);
+                        return (
+                          <div key={item.id} className="hi0-launcher__tile-wrap" data-app={item.id}>
                             <button
                               type="button"
-                              className="hi0-launcher__tile-menu"
-                              aria-label={t('desktop.launcher.manageTileAria', { title })}
-                              title={title}
-                              onClick={(ev) => {
-                                const rect = ev.currentTarget.getBoundingClientRect();
-                                openAppContextMenu(ev, item, 'launcher', {
-                                  x: Math.round(rect.left),
-                                  y: Math.round(rect.bottom + 4),
-                                });
+                              className="hi0-launcher__tile"
+                              data-app={item.id}
+                              data-installed="true"
+                              data-running={isRunning}
+                              onClick={() => handleLauncherItemActivate(item.id)}
+                              onContextMenu={(ev) => {
+                                if (hasTileMenu) openAppContextMenu(ev, item, 'launcher');
                               }}
                             >
-                              <MoreHorizontal size={13} strokeWidth={2.1} aria-hidden="true" />
+                              <span className="hi0-launcher__icon">
+                                <AppIcon app={item} size={60} />
+                              </span>
+                              <span className="hi0-launcher__name">{title}</span>
+                              {isRunning ? (
+                                <span className="hi0-launcher__dot" aria-hidden="true" />
+                              ) : null}
                             </button>
-                          ) : null}
+
+                            {hasTileMenu ? (
+                              <button
+                                type="button"
+                                className="hi0-launcher__tile-menu"
+                                aria-label={t('desktop.launcher.manageTileAria', { title })}
+                                title={title}
+                                onClick={(ev) => {
+                                  const rect = ev.currentTarget.getBoundingClientRect();
+                                  openAppContextMenu(ev, item, 'launcher', {
+                                    x: Math.round(rect.left),
+                                    y: Math.round(rect.bottom + 4),
+                                  });
+                                }}
+                              >
+                                <MoreHorizontal size={13} strokeWidth={2.1} aria-hidden="true" />
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      };
+
+                      if (!searchQuery.trim() && filteredLauncherApps.length > 6) {
+                        return (
+                          <>
+                            <div className="hi0-launcher__grid">
+                              {filteredLauncherApps.slice(0, 6).map((item) => renderTile(item))}
+                            </div>
+                            <div className="hi0-launcher__divider" aria-hidden="true" />
+                            <div className="hi0-launcher__grid">
+                              {filteredLauncherApps.slice(6).map((item) => renderTile(item))}
+                            </div>
+                          </>
+                        );
+                      }
+                      return (
+                        <div className="hi0-launcher__grid">
+                          {filteredLauncherApps.map((item) => renderTile(item))}
                         </div>
                       );
-                    };
-
-                    if (!searchQuery.trim() && filteredLauncherApps.length > 6) {
-                      return (
-                        <>
-                          <div className="hi0-launcher__grid">
-                            {filteredLauncherApps.slice(0, 6).map((item) => renderTile(item))}
-                          </div>
-                          <div className="hi0-launcher__divider" aria-hidden="true" />
-                          <div className="hi0-launcher__grid">
-                            {filteredLauncherApps.slice(6).map((item) => renderTile(item))}
-                          </div>
-                        </>
-                      );
-                    }
-                    return (
-                      <div className="hi0-launcher__grid">
-                        {filteredLauncherApps.map((item) => renderTile(item))}
-                      </div>
-                    );
-                  })()}
-                </div>
-              )}
-            </MacScrollArea>
-          </div>
-        </div>
-      ) : null}
-
-      {/* First-Party Native Full-Screen Historical Tasks Surface */}
-      <NativeAppManager
-        windows={nativeApps}
-        focusedId={focusedNativeApp}
-        recentOutputs={recentOutputs}
-        activityEntries={activityEntries}
-        liveHierarchies={liveHierarchies}
-        agentControlActive={agentActive}
-        overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
-        onFocus={focusNativeApp}
-        onMinimize={minimizeNativeApp}
-        onClose={closeNativeApp}
-        onOpenQuickLook={(relPath, siblings, originRect) =>
-          openQuickLook(relPath, siblings, originRect)
-        }
-        onOpenHostFileManager={() => void handleOpenSpaceFinder()}
-        onOpenMcpSettings={() => openSettingsAt('mcp')}
-        onOpenAgentSettings={() => openSettingsAt('agent')}
-      />
-
-      {/* Unified Desktop Quick Look Overlay (standalone & Task History instant preview) */}
-      <SurfaceErrorBoundary surfaceName="Quick Look" resetKey={quickLookPath ?? ''}>
-      <SpaceQuickLookOverlay
-        filePath={quickLookPath}
-        recentOutputs={quickLookSiblings ?? recentOutputs}
-        originRect={quickLookOriginRect}
-        canvasBackdrop={activityFullscreenOpen}
-        onClose={() => {
-          quickLookAutoOpenedRef.current = false;
-          setQuickLookPath(null);
-          setQuickLookSiblings(null);
-          setQuickLookOriginRect(null);
-        }}
-        onSelectPath={(rel) => {
-          quickLookAutoOpenedRef.current = false;
-          setQuickLookOriginRect(null);
-          setQuickLookPath(rel);
-        }}
-      />
-      </SurfaceErrorBoundary>
-
-      {/* System Settings Window (General + Appearance & Wallpaper + AI Apps + Resources & Network) */}
-      {settingsOpen ? (
-        <Suspense fallback={null}>
-          <SettingsModal
-            open={settingsOpen}
-            onOpenChange={setSettingsOpen}
-            requestedRoute={settingsRequestedRoute}
-            theme={theme}
-            themePreference={themePreference}
-            onThemeChange={handleUserThemePreferenceChange}
-            onThemePreferenceChange={handleUserThemePreferenceChange}
-            customWallpaperUrl={customWallpaperUrl}
-            uploadingWallpaper={uploadingWallpaper}
-            onUploadWallpaper={(file) => void handleWallpaperFile(file)}
-            onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
-            resetting={resetting}
-            onResetVm={() => void handleResetVm()}
-            workspaceDir={workspaceDir}
-            vmResources={vmResources}
-            vmGpu={vmGpu}
-            onAgentChanged={() => {
-              void refreshMcpClients();
-              void managedAgent.refreshStatus();
-            }}
-            onOpenOnboarding={openOnboardingSetup}
-            onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
-            onChangeSpaceDir={() => void handleChangeSpaceDir()}
-            initialUpdateInfo={updateInfo}
-            onUpdateInfoChange={setUpdateInfo}
-            onUninstalled={({ removedRuntime, removedAppData }) => {
-              setSettingsOpen(false);
-              autoConnectPromptedRef.current = false;
-              void refreshMcpClients();
-              if (removedRuntime || removedAppData) {
-                try {
-                  localStorage.removeItem('hi0.onboarding.v1.done');
-                } catch {
-                  // Ignore storage errors
-                }
-                setHubWorkspaceDir('');
-                setWindows([]);
-                setOnboardingDefaultDir('');
-                setOnboardingStepReq((prev) => ({
-                  step: 'login',
-                  seq: prev.seq + 1,
-                  reconfigure: false,
-                }));
-                setOsOnboardingOpen(true);
-                void hubFetch('/api/space')
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then(
-                    (
-                      data: {
-                        ok?: boolean;
-                        defaultSpaceDir?: string;
-                        spaceDir?: string;
-                        space?: { defaultSpaceDir?: string };
-                      } | null,
-                    ) => {
-                      const nextDir =
-                        data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
-                      if (data?.ok && nextDir) {
-                        setOnboardingDefaultDir(nextDir);
-                      }
-                    },
-                  )
-                  .catch(() => null);
-              }
-            }}
-          />
-        </Suspense>
-      ) : null}
-
-      {setupModalOpen ? (
-        <Suspense fallback={null}>
-          <Hi0Onboarding
-            open
-            workspaceDir={workspaceDir}
-            defaultSpaceDir={onboardingDefaultDir}
-            spaceInitialized={onboardingDefaultDir === null}
-            reconfigureMode={onboardingStepReq.reconfigure}
-            initialStep={onboardingStepReq.step}
-            stepSeq={onboardingStepReq.seq}
-            onSpaceInitialized={(dir) => {
-              setOsOnboardingOpen(true);
-              setOnboardingDefaultDir(null);
-              setHubWorkspaceDir(dir);
-              void refreshMcpClients();
-              void refreshStatus();
-            }}
-            onAgentChanged={() => {
-              void refreshMcpClients();
-              void managedAgent.refreshStatus();
-            }}
-            onComplete={() => {
-              try {
-                localStorage.setItem('hi0.onboarding.v1.done', 'true');
-              } catch {
-                // Ignore
-              }
-              setDesktopRevealing(true);
-              window.setTimeout(() => setDesktopRevealing(false), 640);
-              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-              setOsOnboardingOpen(false);
-              void refreshMcpClients();
-              void refreshStatus();
-              void managedAgent.refreshStatus();
-            }}
-            onClose={() => {
-              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-              setOsOnboardingOpen(false);
-              void refreshStatus();
-              void managedAgent.refreshStatus();
-            }}
-          />
-        </Suspense>
-      ) : null}
-
-      <SystemContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
-
-      <Dialog
-        open={confirmUninstallApp !== null}
-        onOpenChange={(next) => {
-          if (!next) setConfirmUninstallApp(null);
-        }}
-      >
-        <DialogContent
-          title={
-            confirmUninstallApp
-              ? t('desktop.uninstall.title', { name: formatAppTitle(confirmUninstallApp, locale) })
-              : t('menu.app.uninstall')
-          }
-          closeLabel={t('common.cancel')}
-        >
-          <div className="hi0-confirm-body">
-            <p className="hi0-confirm-text">{t('desktop.uninstall.description')}</p>
-            <div className="hi0-confirm-actions">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setConfirmUninstallApp(null)}
-              >
-                {t('common.cancel')}
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                disabled={!confirmUninstallApp || uninstallingAppId === confirmUninstallApp.id}
-                onClick={() => {
-                  if (!confirmUninstallApp) return;
-                  const targetId = confirmUninstallApp.id;
-                  setConfirmUninstallApp(null);
-                  void handleUninstallApp(targetId);
-                }}
-              >
-                {t('desktop.uninstall.confirm')}
-              </Button>
+                    })()}
+                  </div>
+                )}
+              </MacScrollArea>
             </div>
           </div>
-        </DialogContent>
-      </Dialog>
-    </div>
+        ) : null}
+
+        {/* First-Party Native Full-Screen Historical Tasks Surface */}
+        <NativeAppManager
+          windows={nativeApps}
+          focusedId={focusedNativeApp}
+          recentOutputs={recentOutputs}
+          activityEntries={activityEntries}
+          liveHierarchies={liveHierarchies}
+          agentControlActive={agentActive}
+          overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
+          onFocus={focusNativeApp}
+          onMinimize={minimizeNativeApp}
+          onClose={closeNativeApp}
+          onOpenQuickLook={(relPath, siblings, originRect) =>
+            openQuickLook(relPath, siblings, originRect)
+          }
+          onOpenHostFileManager={() => void handleOpenSpaceFinder()}
+          onOpenMcpSettings={() => openSettingsAt('mcp')}
+          onOpenAgentSettings={() => openSettingsAt('agent')}
+        />
+
+        {/* Unified Desktop Quick Look Overlay (standalone & Task History instant preview) */}
+        <SurfaceErrorBoundary surfaceName="Quick Look" resetKey={quickLookPath ?? ''}>
+          <SpaceQuickLookOverlay
+            filePath={quickLookPath}
+            recentOutputs={quickLookSiblings ?? recentOutputs}
+            originRect={quickLookOriginRect}
+            canvasBackdrop={activityFullscreenOpen}
+            onClose={() => {
+              quickLookAutoOpenedRef.current = false;
+              setQuickLookPath(null);
+              setQuickLookSiblings(null);
+              setQuickLookOriginRect(null);
+            }}
+            onSelectPath={(rel) => {
+              quickLookAutoOpenedRef.current = false;
+              setQuickLookOriginRect(null);
+              setQuickLookPath(rel);
+            }}
+          />
+        </SurfaceErrorBoundary>
+
+        {/* System Settings Window (General + Appearance & Wallpaper + AI Apps + Resources & Network) */}
+        {settingsOpen ? (
+          <Suspense fallback={null}>
+            <SettingsModal
+              open={settingsOpen}
+              onOpenChange={setSettingsOpen}
+              requestedRoute={settingsRequestedRoute}
+              theme={theme}
+              themePreference={themePreference}
+              onThemeChange={handleUserThemePreferenceChange}
+              onThemePreferenceChange={handleUserThemePreferenceChange}
+              customWallpaperUrl={customWallpaperUrl}
+              uploadingWallpaper={uploadingWallpaper}
+              onUploadWallpaper={(file) => void handleWallpaperFile(file)}
+              onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
+              resetting={resetting}
+              onResetVm={() => void handleResetVm()}
+              workspaceDir={workspaceDir}
+              vmResources={vmResources}
+              vmGpu={vmGpu}
+              onAgentChanged={() => {
+                void refreshMcpClients();
+                void managedAgent.refreshStatus();
+              }}
+              onOpenOnboarding={openOnboardingSetup}
+              onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
+              onChangeSpaceDir={() => void handleChangeSpaceDir()}
+              initialUpdateInfo={updateInfo}
+              onUpdateInfoChange={setUpdateInfo}
+              onUninstalled={({ removedRuntime, removedAppData }) => {
+                setSettingsOpen(false);
+                autoConnectPromptedRef.current = false;
+                void refreshMcpClients();
+                if (removedRuntime || removedAppData) {
+                  try {
+                    localStorage.removeItem('hi0.onboarding.v1.done');
+                  } catch {
+                    // Ignore storage errors
+                  }
+                  setHubWorkspaceDir('');
+                  setWindows([]);
+                  setOnboardingDefaultDir('');
+                  setOnboardingStepReq((prev) => ({
+                    step: 'login',
+                    seq: prev.seq + 1,
+                    reconfigure: false,
+                  }));
+                  setOsOnboardingOpen(true);
+                  void hubFetch('/api/space')
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then(
+                      (
+                        data: {
+                          ok?: boolean;
+                          defaultSpaceDir?: string;
+                          spaceDir?: string;
+                          space?: { defaultSpaceDir?: string };
+                        } | null,
+                      ) => {
+                        const nextDir =
+                          data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
+                        if (data?.ok && nextDir) {
+                          setOnboardingDefaultDir(nextDir);
+                        }
+                      },
+                    )
+                    .catch(() => null);
+                }
+              }}
+            />
+          </Suspense>
+        ) : null}
+
+        {setupModalOpen ? (
+          <Suspense fallback={null}>
+            <Hi0Onboarding
+              open
+              workspaceDir={workspaceDir}
+              defaultSpaceDir={onboardingDefaultDir}
+              spaceInitialized={onboardingDefaultDir === null}
+              reconfigureMode={onboardingStepReq.reconfigure}
+              initialStep={onboardingStepReq.step}
+              stepSeq={onboardingStepReq.seq}
+              onSpaceInitialized={(dir) => {
+                setOsOnboardingOpen(true);
+                setOnboardingDefaultDir(null);
+                setHubWorkspaceDir(dir);
+                void refreshMcpClients();
+                void refreshStatus();
+              }}
+              onAgentChanged={() => {
+                void refreshMcpClients();
+                void managedAgent.refreshStatus();
+              }}
+              onComplete={() => {
+                try {
+                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
+                } catch {
+                  // Ignore
+                }
+                setDesktopRevealing(true);
+                window.setTimeout(() => setDesktopRevealing(false), 640);
+                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+                setOsOnboardingOpen(false);
+                void refreshMcpClients();
+                void refreshStatus();
+                void managedAgent.refreshStatus();
+              }}
+              onClose={() => {
+                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+                setOsOnboardingOpen(false);
+                void refreshStatus();
+                void managedAgent.refreshStatus();
+              }}
+            />
+          </Suspense>
+        ) : null}
+
+        <SystemContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+
+        <Dialog
+          open={confirmUninstallApp !== null}
+          onOpenChange={(next) => {
+            if (!next) setConfirmUninstallApp(null);
+          }}
+        >
+          <DialogContent
+            title={
+              confirmUninstallApp
+                ? t('desktop.uninstall.title', {
+                    name: formatAppTitle(confirmUninstallApp, locale),
+                  })
+                : t('menu.app.uninstall')
+            }
+            closeLabel={t('common.cancel')}
+          >
+            <div className="hi0-confirm-body">
+              <p className="hi0-confirm-text">{t('desktop.uninstall.description')}</p>
+              <div className="hi0-confirm-actions">
+                <Button size="sm" variant="secondary" onClick={() => setConfirmUninstallApp(null)}>
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={!confirmUninstallApp || uninstallingAppId === confirmUninstallApp.id}
+                  onClick={() => {
+                    if (!confirmUninstallApp) return;
+                    const targetId = confirmUninstallApp.id;
+                    setConfirmUninstallApp(null);
+                    void handleUninstallApp(targetId);
+                  }}
+                >
+                  {t('desktop.uninstall.confirm')}
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+      </div>
     </IntelligentUiActionProvider>
   );
 }

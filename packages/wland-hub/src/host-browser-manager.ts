@@ -47,12 +47,7 @@ export type {
   HostBrowserNetworkResult,
 };
 import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
-import type {
-  CdpBatchCommand,
-  CdpBatchResult,
-  CdpCommandResult,
-  CdpTarget,
-} from './vm-driver.js';
+import type { CdpBatchCommand, CdpBatchResult, CdpCommandResult, CdpTarget } from './vm-driver.js';
 
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_CODEC_JPEG = 0x01;
@@ -140,10 +135,8 @@ export function buildNormalizedUserAgentOverride(options: {
 
   const plat = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  const platformName =
-    plat === 'darwin' ? 'macOS' : plat === 'win32' ? 'Windows' : 'Linux';
-  const platformVersion =
-    plat === 'darwin' ? '15.0.0' : plat === 'win32' ? '15.0.0' : '6.0.0';
+  const platformName = plat === 'darwin' ? 'macOS' : plat === 'win32' ? 'Windows' : 'Linux';
+  const platformVersion = plat === 'darwin' ? '15.0.0' : plat === 'win32' ? '15.0.0' : '6.0.0';
   const architecture = arch === 'arm64' ? 'arm' : 'x86';
   const bitness = arch === 'ia32' ? '32' : '64';
 
@@ -266,12 +259,15 @@ const BLOCKED_NAV_LOCAL_SUFFIXES = [
 ] as const;
 
 function isLoopbackOrLocalHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0]?.replace(/\.+$/, '') ?? '';
+  const host =
+    rawHost
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, '')
+      .split('%', 1)[0]
+      ?.replace(/\.+$/, '') ?? '';
   if (!host) return true;
-  if (
-    host === 'localhost' ||
-    BLOCKED_NAV_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))
-  ) {
+  if (host === 'localhost' || BLOCKED_NAV_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
     return true;
   }
   const ipVer = isIP(host);
@@ -324,7 +320,8 @@ export function validateHostBrowserCdpCommand(
     if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
       return {
         ok: false,
-        error: 'Target.createTarget requires a non-empty string url (http:, https:, or about:blank)',
+        error:
+          'Target.createTarget requires a non-empty string url (http:, https:, or about:blank)',
       };
     }
     const checked = validateHostBrowserNavigationUrl(rawUrl, options);
@@ -352,7 +349,7 @@ export function encodeHostBrowserFrame(
 ): Buffer {
   const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
   const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
-  const s = (Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0);
+  const s = Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0;
   const body = Buffer.isBuffer(jpegBuf)
     ? jpegBuf
     : Buffer.from(jpegBuf.buffer, jpegBuf.byteOffset, jpegBuf.byteLength);
@@ -405,7 +402,9 @@ export function resolveCdpEditCommands(
   return undefined;
 }
 
-export function decodeHostBrowserFrame(packet: Buffer | Uint8Array): DecodedHostBrowserFrame | null {
+export function decodeHostBrowserFrame(
+  packet: Buffer | Uint8Array,
+): DecodedHostBrowserFrame | null {
   const buf = Buffer.isBuffer(packet)
     ? packet
     : Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength);
@@ -441,6 +440,7 @@ export function validateHostBrowserNavigationUrl(
   if (!trimmed) {
     return { ok: false, error: 'URL must not be empty' };
   }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally reject ASCII control characters in navigation URLs
   if (/[\x00-\x1f\x7f]/.test(trimmed)) {
     return { ok: false, error: 'URL contains forbidden control characters' };
   }
@@ -537,10 +537,7 @@ export interface HostBrowserViewport {
 
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
 
-export type HostBrowserUnavailableReason =
-  | 'no_host_browser'
-  | 'disabled'
-  | 'launch_failed';
+export type HostBrowserUnavailableReason = 'no_host_browser' | 'disabled' | 'launch_failed';
 
 export interface HostBrowserStatus {
   ok: true;
@@ -553,7 +550,12 @@ export interface HostBrowserStatus {
   viewport: HostBrowserViewport;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
-  binary: { name: string; kind: HostBrowserKind; path: string; source?: HostBrowserBinary['source'] } | null;
+  binary: {
+    name: string;
+    kind: HostBrowserKind;
+    path: string;
+    source?: HostBrowserBinary['source'];
+  } | null;
   cft?: CftInstallSnapshot;
   pid: number | null;
   debugPort: number | null;
@@ -834,7 +836,10 @@ export function resolveSafeHostBrowserDownloadsDir(
         return { ok: false, reason: `Failed to verify downloadsDir component (${next})` };
       }
       if (afterSt.isSymbolicLink() || !afterSt.isDirectory()) {
-        return { ok: false, reason: `downloadsDir component is a symlink or non-directory (${next})` };
+        return {
+          ok: false,
+          reason: `downloadsDir component is a symlink or non-directory (${next})`,
+        };
       }
     }
 
@@ -842,7 +847,10 @@ export function resolveSafeHostBrowserDownloadsDir(
     try {
       realNext = realpathCanonical(next);
     } catch {
-      return { ok: false, reason: `Failed to resolve realpath of downloadsDir component (${next})` };
+      return {
+        ok: false,
+        reason: `Failed to resolve realpath of downloadsDir component (${next})`,
+      };
     }
     if (!isPathEqualOrInside(realNext, realSpace, targetPlatform)) {
       return {
@@ -1091,7 +1099,8 @@ export class HostBrowserManager {
       this.idleShutdownMs = Math.max(0, Math.round(options.idleShutdownMs));
     } else {
       const envIdleRaw = this.env.HI0_HOST_BROWSER_IDLE_MS?.trim();
-      const envIdle = envIdleRaw !== undefined && envIdleRaw !== '' ? Number(envIdleRaw) : Number.NaN;
+      const envIdle =
+        envIdleRaw !== undefined && envIdleRaw !== '' ? Number(envIdleRaw) : Number.NaN;
       this.idleShutdownMs = Number.isFinite(envIdle)
         ? Math.max(0, Math.round(envIdle))
         : DEFAULT_HOST_BROWSER_IDLE_MS;
@@ -1263,9 +1272,7 @@ export class HostBrowserManager {
 
       if (typeof downloadsDir === 'string' && downloadsDir.trim()) {
         this.downloadsDir = resolve(downloadsDir.trim());
-        this.spaceDir = spaceDir?.trim()
-          ? resolve(spaceDir.trim())
-          : dirname(this.downloadsDir);
+        this.spaceDir = spaceDir?.trim() ? resolve(spaceDir.trim()) : dirname(this.downloadsDir);
       } else if (typeof spaceDir === 'string' && spaceDir.trim()) {
         this.spaceDir = resolve(spaceDir.trim());
       }
@@ -1367,12 +1374,11 @@ export class HostBrowserManager {
     const canInstallCft = Boolean(cftSnap && cftSnap.cftPlatform !== null);
     const available = bin !== null || canInstallCft;
     const running = this.isRunning();
-    const unavailableReason: HostBrowserUnavailableReason | undefined =
-      !available
-        ? 'no_host_browser'
-        : this.lastLaunchFailed && !running
-          ? 'launch_failed'
-          : undefined;
+    const unavailableReason: HostBrowserUnavailableReason | undefined = !available
+      ? 'no_host_browser'
+      : this.lastLaunchFailed && !running
+        ? 'launch_failed'
+        : undefined;
     return {
       ok: true,
       backend: 'host-cdp',
@@ -1720,7 +1726,9 @@ export class HostBrowserManager {
   }
 
   private async ensureInitialTargetsAttached(): Promise<void> {
-    const res = (await this.sendRaw('Target.getTargets', {})) as { targetInfos?: CdpTargetInfo[] } | undefined;
+    const res = (await this.sendRaw('Target.getTargets', {})) as
+      | { targetInfos?: CdpTargetInfo[] }
+      | undefined;
     const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
     for (const info of infos) {
       if (info.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
@@ -1920,7 +1928,9 @@ export class HostBrowserManager {
           metrics = nextVal;
           if (
             nextVal.readyState === 'complete' &&
-            (nextVal.visibleTextLength > 0 || nextVal.visualElementCount > 0 || Date.now() + 90 >= deadline)
+            (nextVal.visibleTextLength > 0 ||
+              nextVal.visualElementCount > 0 ||
+              Date.now() + 90 >= deadline)
           ) {
             break;
           }
@@ -1951,14 +1961,19 @@ export class HostBrowserManager {
           reason: `Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`,
         };
       }
-      if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
+      if (
+        metrics?.readyState === 'complete' &&
+        visibleTextLength === 0 &&
+        visualElementCount === 0
+      ) {
         return {
           ok: false,
           exceptions: [],
           visibleTextLength: 0,
           visualElementCount: 0,
           bodyHeight,
-          reason: 'Page rendered completely blank (0 visible text and 0 visual elements after load).',
+          reason:
+            'Page rendered completely blank (0 visible text and 0 visual elements after load).',
         };
       }
 
@@ -2088,7 +2103,9 @@ export class HostBrowserManager {
       if (msg.error) {
         const detail = msg.error.data ? ` (${msg.error.data})` : '';
         pending.reject(
-          new Error(`CDP ${pending.method} failed: ${msg.error.message ?? 'unknown error'}${detail}`),
+          new Error(
+            `CDP ${pending.method} failed: ${msg.error.message ?? 'unknown error'}${detail}`,
+          ),
         );
       } else {
         pending.resolve(msg.result ?? {});
@@ -2455,18 +2472,24 @@ export class HostBrowserManager {
     const sid = sessionId ?? this.targetToSession.get(targetId);
     const task = (async () => {
       if (!this.tabs.has(targetId) && this.tabs.size > 0) {
-        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 3_000).catch(() => undefined);
+        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 3_000).catch(
+          () => undefined,
+        );
         return;
       }
       const targetSid = sid ?? (await this.waitForTargetSession(targetId, 2_000).catch(() => null));
       if (!targetSid) {
         if (this.tabs.size > 1) {
-          await this.sendRaw('Target.closeTarget', { targetId }, undefined, 3_000).catch(() => undefined);
+          await this.sendRaw('Target.closeTarget', { targetId }, undefined, 3_000).catch(
+            () => undefined,
+          );
         }
         return;
       }
       await this.sendRaw('Page.stopLoading', {}, targetSid, 2_000).catch(() => undefined);
-      await this.sendRaw('Page.navigate', { url: 'about:blank' }, targetSid, 3_000).catch(() => undefined);
+      await this.sendRaw('Page.navigate', { url: 'about:blank' }, targetSid, 3_000).catch(
+        () => undefined,
+      );
       const tab = this.tabs.get(targetId);
       if (tab) {
         tab.url = 'about:blank';
@@ -2821,10 +2844,7 @@ export class HostBrowserManager {
     }
   }
 
-  async cdpBatch(
-    commands: readonly CdpBatchCommand[],
-    targetId?: string,
-  ): Promise<CdpBatchResult> {
+  async cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult> {
     for (const cmd of commands) {
       const check = validateHostBrowserCdpCommand(cmd.method, cmd.params, {
         isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
@@ -2922,10 +2942,7 @@ export class HostBrowserManager {
     };
   }
 
-  async newTab(
-    url?: string,
-    options?: { background?: boolean },
-  ): Promise<HostBrowserTabsResponse> {
+  async newTab(url?: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse> {
     let targetUrl = 'about:blank';
     if (url !== undefined && url.trim() !== '') {
       const checked = validateHostBrowserNavigationUrl(url, {
@@ -3326,11 +3343,7 @@ export class HostBrowserManager {
             };
           }
         }
-        await this.sendRaw(
-          'Page.navigateToHistoryEntry',
-          { entryId: entry.id },
-          sessionId,
-        );
+        await this.sendRaw('Page.navigateToHistoryEntry', { entryId: entry.id }, sessionId);
         await this.refreshTabHistoryFlags(resolvedTid);
         this.emitState();
         return { ok: true, backend: 'host-cdp', action };
@@ -3440,7 +3453,9 @@ export class HostBrowserManager {
         { expression: expr, returnByValue: true },
         resolved.sessionId,
         3_000,
-      )) as { result?: { value?: { linkUrl?: unknown; selectionText?: unknown; isEditable?: unknown } } };
+      )) as {
+        result?: { value?: { linkUrl?: unknown; selectionText?: unknown; isEditable?: unknown } };
+      };
       const val = evalRes?.result?.value;
       const rawLink = typeof val?.linkUrl === 'string' ? val.linkUrl.trim() : '';
       let safeLink: string | undefined;
@@ -3584,12 +3599,9 @@ export class HostBrowserManager {
 
   private sendScreencastAck(ackId: number, cdpSessionId: string): void {
     if (!this.isRunning()) return;
-    void this.sendRaw(
-      'Page.screencastFrameAck',
-      { sessionId: ackId },
-      cdpSessionId,
-      2_000,
-    ).catch(() => undefined);
+    void this.sendRaw('Page.screencastFrameAck', { sessionId: ackId }, cdpSessionId, 2_000).catch(
+      () => undefined,
+    );
   }
 
   private scheduleDeferredScreencastAck(ackId: number, cdpSessionId: string): void {
@@ -3691,9 +3703,18 @@ export class HostBrowserManager {
 
     // Symmetric DPR-aware cap (4096px @ 1x, 5120px @ 2x, 6144px @ 3x) so narrow tall sidebars
     // never get downscaled/blurred by an artificial 2560px height ceiling.
-    const dprCap = Math.max(4096, Math.min(6144, Math.round(2560 * Math.max(1, this.viewport.dpr))));
-    const maxWidth = Math.min(dprCap, Math.max(1, Math.round(this.viewport.width * this.viewport.dpr)));
-    const maxHeight = Math.min(dprCap, Math.max(1, Math.round(this.viewport.height * this.viewport.dpr)));
+    const dprCap = Math.max(
+      4096,
+      Math.min(6144, Math.round(2560 * Math.max(1, this.viewport.dpr))),
+    );
+    const maxWidth = Math.min(
+      dprCap,
+      Math.max(1, Math.round(this.viewport.width * this.viewport.dpr)),
+    );
+    const maxHeight = Math.min(
+      dprCap,
+      Math.max(1, Math.round(this.viewport.height * this.viewport.dpr)),
+    );
 
     await this.sendRaw('Page.bringToFront', {}, desiredSid, 2_000).catch(() => undefined);
     await this.sendRaw(
@@ -3718,7 +3739,11 @@ export class HostBrowserManager {
   private handleScreencastFrame(params: Record<string, unknown>, cdpSessionId?: string): void {
     const ackId = typeof params.sessionId === 'number' ? params.sessionId : null;
 
-    if (this.frameSubscribers.size === 0 || !cdpSessionId || cdpSessionId !== this.screencastSessionId) {
+    if (
+      this.frameSubscribers.size === 0 ||
+      !cdpSessionId ||
+      cdpSessionId !== this.screencastSessionId
+    ) {
       if (ackId !== null && cdpSessionId) {
         this.sendScreencastAck(ackId, cdpSessionId);
       }
@@ -3926,7 +3951,11 @@ export class HostBrowserManager {
         if (inputEvent.code !== undefined) params.code = inputEvent.code;
 
         let text = inputEvent.text;
-        if (text === undefined && (eventType === 'keyDown' || eventType === 'char') && !hasCommandMod) {
+        if (
+          text === undefined &&
+          (eventType === 'keyDown' || eventType === 'char') &&
+          !hasCommandMod
+        ) {
           if (inputEvent.key === 'Enter') {
             text = '\r';
           } else if (typeof inputEvent.key === 'string' && inputEvent.key.length === 1) {

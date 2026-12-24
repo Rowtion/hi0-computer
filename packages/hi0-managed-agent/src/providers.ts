@@ -179,12 +179,7 @@ export const MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] = [
     protocol: 'openai-chat-completions',
     defaultBaseUrl: 'https://api.moonshot.cn/v1',
     defaultModel: 'kimi-k3.1-pro',
-    suggestedModels: [
-      'kimi-k3.1-pro',
-      'kimi-k3.1-pro-highspeed',
-      'kimi-k3',
-      'kimi-k2.7-code',
-    ],
+    suggestedModels: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3', 'kimi-k2.7-code'],
     editableBaseUrl: true,
     envVars: ['MOONSHOT_API_KEY'],
   }),
@@ -245,13 +240,7 @@ export const MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] = [
     category: 'oauth',
     defaultBaseUrl: '',
     defaultModel: 'gpt-6.2-sol',
-    suggestedModels: [
-      'gpt-6.2-sol',
-      'gpt-6.3-astra',
-      'gpt-6.1-sol',
-      'gpt-6-luna',
-      'gpt-5.4',
-    ],
+    suggestedModels: ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-5.4'],
     supportsOAuth: true,
     editableBaseUrl: false,
     envVars: [],
@@ -295,11 +284,7 @@ export function normalizeRelayProtocol(
     if (clean === 'anthropic-messages' || clean === 'anthropic' || clean === 'messages') {
       return 'anthropic-messages';
     }
-    if (
-      clean === 'openai-chat-completions' ||
-      clean === 'openai' ||
-      clean === 'chat-completions'
-    ) {
+    if (clean === 'openai-chat-completions' || clean === 'openai' || clean === 'chat-completions') {
       return 'openai-chat-completions';
     }
   }
@@ -338,7 +323,8 @@ export function mintCustomProfileId(
     .replace(/^-+|-+$/g, '')
     .slice(0, 40);
 
-  const root = baseSlug && /^[a-z0-9]/.test(baseSlug) ? baseSlug : `relay-${randomBytes(3).toString('hex')}`;
+  const root =
+    baseSlug && /^[a-z0-9]/.test(baseSlug) ? baseSlug : `relay-${randomBytes(3).toString('hex')}`;
   let candidate = `custom:${root}` as ManagedCustomProfileId;
   if (existingIds && existingIds.has(candidate)) {
     let idx = 2;
@@ -422,7 +408,8 @@ export function validateProviderBaseUrl(
   ) {
     return {
       ok: false,
-      error: 'Remote endpoints must use https:// (http:// is allowed only on localhost / 127.0.0.1).',
+      error:
+        'Remote endpoints must use https:// (http:// is allowed only on localhost / 127.0.0.1).',
     };
   }
   return { ok: true, url: cleaned };
@@ -441,11 +428,7 @@ export function modelSupportsCustomReasoningEffort(
 ): boolean {
   const low = modelId.trim().toLowerCase();
   if (!low) return false;
-  if (
-    providerId === 'anthropic' ||
-    protocol === 'anthropic-messages' ||
-    low.includes('claude')
-  ) {
+  if (providerId === 'anthropic' || protocol === 'anthropic-messages' || low.includes('claude')) {
     return supportsAnthropicExtendedThinking(low);
   }
   if (
@@ -625,9 +608,7 @@ export function extractModelInfosFromPayload(
   if (providerId === 'gateway') {
     const fxInfos = parseFxCodingAgentCatalog(payload);
     if (fxInfos.length > 0) {
-      return fxInfos
-        .map((m) => ({ ...m, source }))
-        .sort((a, b) => a.id.localeCompare(b.id));
+      return fxInfos.map((m) => ({ ...m, source })).sort((a, b) => a.id.localeCompare(b.id));
     }
   }
 
@@ -887,9 +868,7 @@ export async function fetchProviderModels(
             ...(options.fetchImpl ? { fetch: fetchFn } : {}),
           });
           if (ids.length > 0) {
-            const infos = ids.map((id) =>
-              inferModelCapabilities(id, 'gateway', protocol, 'live'),
-            );
+            const infos = ids.map((id) => inferModelCapabilities(id, 'gateway', protocol, 'live'));
             return {
               ok: true,
               providerId: 'gateway',
@@ -947,10 +926,7 @@ export async function fetchProviderModels(
     }
 
     // 3. Google Gemini native (`/v1beta/models` with `x-goog-api-key`)
-    if (
-      options.providerId === 'gemini' &&
-      !validated.url.toLowerCase().endsWith('/openai')
-    ) {
+    if (options.providerId === 'gemini' && !validated.url.toLowerCase().endsWith('/openai')) {
       const geminiBase = validated.url.endsWith('/v1beta')
         ? validated.url
         : `${validated.url}/v1beta`;
@@ -1005,12 +981,7 @@ export async function fetchProviderModels(
       });
       if (res.ok) {
         const payload = await res.json().catch(() => ({}));
-        const infos = extractModelInfosFromPayload(
-          payload,
-          options.providerId,
-          protocol,
-          'live',
-        );
+        const infos = extractModelInfosFromPayload(payload, options.providerId, protocol, 'live');
         const finalInfos = infos.length > 0 ? infos : fallbackInfos;
         return {
           ok: true,
@@ -1404,10 +1375,7 @@ export async function probeProviderConnection(
 
   try {
     // 4. Native Google Gemini (Stage 1: `/v1beta/models`, Stage 2: `:generateContent`)
-    if (
-      options.providerId === 'gemini' &&
-      !validated.url.toLowerCase().endsWith('/openai')
-    ) {
+    if (options.providerId === 'gemini' && !validated.url.toLowerCase().endsWith('/openai')) {
       const geminiBase = validated.url.endsWith('/v1beta')
         ? validated.url
         : `${validated.url}/v1beta`;
@@ -1444,11 +1412,10 @@ export async function probeProviderConnection(
         };
       }
 
-      const cleanModel = (
-        requestedModel ||
-        discoveredInfos[0]?.id ||
-        preset.defaultModel
-      ).replace(/^models\//, '');
+      const cleanModel = (requestedModel || discoveredInfos[0]?.id || preset.defaultModel).replace(
+        /^models\//,
+        '',
+      );
       const isAutoAlias = isGoogleAutoModelAlias(cleanModel);
       const mergedDiscovered = isAutoAlias
         ? ensureTargetModelInList(cleanModel, discoveredInfos, 'gemini', protocol).modelInfos
@@ -1540,12 +1507,7 @@ export async function probeProviderConnection(
       if (modelsRes.ok) {
         stage1Succeeded = true;
         const payload = await modelsRes.json().catch(() => ({}));
-        const parsed = extractModelInfosFromPayload(
-          payload,
-          options.providerId,
-          protocol,
-          'live',
-        );
+        const parsed = extractModelInfosFromPayload(payload, options.providerId, protocol, 'live');
         if (parsed.length > 0) {
           discoveredInfos = parsed;
         }
@@ -1645,12 +1607,7 @@ export async function probeProviderConnection(
     if (modelsRes.ok) {
       stage1Succeeded = true;
       const payload = await modelsRes.json().catch(() => ({}));
-      const parsed = extractModelInfosFromPayload(
-        payload,
-        options.providerId,
-        protocol,
-        'live',
-      );
+      const parsed = extractModelInfosFromPayload(payload, options.providerId, protocol, 'live');
       if (parsed.length > 0) {
         discoveredInfos = parsed;
       }

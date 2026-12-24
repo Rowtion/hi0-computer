@@ -1,12 +1,6 @@
 import { useId } from 'react';
 import { Waypoints } from 'lucide-react';
-import {
-  siAnthropic,
-  siDeepseek,
-  siOpenrouter,
-  siQwen,
-  siVercel,
-} from 'simple-icons';
+import { siAnthropic, siDeepseek, siOpenrouter, siQwen, siVercel } from 'simple-icons';
 import {
   isCustomRelayProviderId,
   type ManagedProviderId,
@@ -92,7 +86,14 @@ export function ProviderBrandIcon({
             <stop stopColor="#F94543" />
             <stop offset="1" stopColor="#F94543" stopOpacity="0" />
           </linearGradient>
-          <linearGradient gradientUnits="userSpaceOnUse" id={g2} x1="3.5" x2="17.5" y1="13.5" y2="12">
+          <linearGradient
+            gradientUnits="userSpaceOnUse"
+            id={g2}
+            x1="3.5"
+            x2="17.5"
+            y1="13.5"
+            y2="12"
+          >
             <stop stopColor="#FABC12" />
             <stop offset="0.46" stopColor="#FABC12" stopOpacity="0" />
           </linearGradient>

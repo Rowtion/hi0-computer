@@ -123,7 +123,8 @@ export const HOST_BROWSER_DISABLED_FEATURES = [
   'CalculateNativeWinOcclusion',
 ].join(',');
 
-const DEVTOOLS_LISTENING_RE = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[^\s]+)/;
+const DEVTOOLS_LISTENING_RE =
+  /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[^\s]+)/;
 
 const PROXY_ENV_KEYS = [
   'HTTP_PROXY',
@@ -167,7 +168,9 @@ function defaultExecutableCheck(candidatePath: string, platform: NodeJS.Platform
   }
 }
 
-function buildMacCandidates(homeDir: string): Array<{ path: string; name: string; kind: HostBrowserKind }> {
+function buildMacCandidates(
+  homeDir: string,
+): Array<{ path: string; name: string; kind: HostBrowserKind }> {
   const bundles: Array<{ app: string; bin: string; name: string; kind: HostBrowserKind }> = [
     { app: 'Google Chrome.app', bin: 'Google Chrome', name: 'Google Chrome', kind: 'chrome' },
     { app: 'Microsoft Edge.app', bin: 'Microsoft Edge', name: 'Microsoft Edge', kind: 'edge' },
@@ -203,7 +206,9 @@ function buildWindowsCandidates(
   const pf = env.PROGRAMFILES || env.ProgramFiles || 'C:\\Program Files';
   const pf86 = env['PROGRAMFILES(X86)'] || env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const localAppData =
-    env.LOCALAPPDATA || env.LocalAppData || (homeDir ? win32.join(homeDir, 'AppData', 'Local') : 'C:\\Users\\Default\\AppData\\Local');
+    env.LOCALAPPDATA ||
+    env.LocalAppData ||
+    (homeDir ? win32.join(homeDir, 'AppData', 'Local') : 'C:\\Users\\Default\\AppData\\Local');
 
   const specs: Array<{ roots: string[]; rel: string[]; name: string; kind: HostBrowserKind }> = [
     {
@@ -739,7 +744,10 @@ function defaultIsPidAlive(pid: number): boolean {
     return true;
   } catch (err) {
     // ESRCH means dead; EPERM means owned by another user (treat as not ours / do not reap)
-    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH' && (err as NodeJS.ErrnoException)?.code !== 'EPERM';
+    return (
+      (err as NodeJS.ErrnoException)?.code !== 'ESRCH' &&
+      (err as NodeJS.ErrnoException)?.code !== 'EPERM'
+    );
   }
 }
 
@@ -855,14 +863,16 @@ function commandLineMatchesProfileDir(
   platform: NodeJS.Platform,
 ): boolean {
   const candidates = Array.from(
-    new Set([
-      profileDir,
-      resolve(profileDir),
-      safeRealpath(profileDir),
-      recordedProfileDir,
-      resolve(recordedProfileDir),
-      safeRealpath(recordedProfileDir),
-    ].filter(Boolean)),
+    new Set(
+      [
+        profileDir,
+        resolve(profileDir),
+        safeRealpath(profileDir),
+        recordedProfileDir,
+        resolve(recordedProfileDir),
+        safeRealpath(recordedProfileDir),
+      ].filter(Boolean),
+    ),
   );
   const haystack = platform === 'win32' ? cmdline.toLowerCase() : cmdline;
   for (const cand of candidates) {
@@ -1186,7 +1196,9 @@ async function spawnAndDiscoverHostBrowser(
  * Spawn an isolated headless Chromium-family browser instance routed exclusively
  * through `HostEgressProxy`'s loopback browser listener and return its CDP endpoint.
  */
-export async function launchHostBrowser(options: LaunchHostBrowserOptions): Promise<LaunchedHostBrowser> {
+export async function launchHostBrowser(
+  options: LaunchHostBrowserOptions,
+): Promise<LaunchedHostBrowser> {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const binary = options.binary ?? detectHostBrowser({ platform, env });

@@ -414,10 +414,7 @@ export function createSpaceRouteHandler(deps: {
             approved: false,
             error: `User denied sharing host folder "${pending.request.name}". Omit workspacePath to run in /workspace/out instead.`,
           });
-          if (
-            deps.pendingFolderLinkRequests.size === 0 &&
-            deps.isFolderApprovalTakeoverActive()
-          ) {
+          if (deps.pendingFolderLinkRequests.size === 0 && deps.isFolderApprovalTakeoverActive()) {
             deps.setFolderApprovalTakeoverActive(false);
             const snap = deps.arbiter.getSnapshot();
             const clientId = snap.controllerClientId ?? deps.getLastHumanClientId();
@@ -425,7 +422,11 @@ export function createSpaceRouteHandler(deps: {
               if (hadFolderWaiters && !hadHandbackWaiters) {
                 deps.arbiter.handback(clientId, { clearClipboard: false });
               } else {
-                deps.arbiter.takeover(clientId, { locked: false, idleYield: true, bumpEpoch: true });
+                deps.arbiter.takeover(clientId, {
+                  locked: false,
+                  idleYield: true,
+                  bumpEpoch: true,
+                });
               }
               deps.broadcastControlEvent(deps.makeStateEvent());
             }
@@ -457,10 +458,7 @@ export function createSpaceRouteHandler(deps: {
           decision: 'allow',
           containerPath: linked.containerPath,
         });
-        if (
-          deps.pendingFolderLinkRequests.size === 0 &&
-          deps.isFolderApprovalTakeoverActive()
-        ) {
+        if (deps.pendingFolderLinkRequests.size === 0 && deps.isFolderApprovalTakeoverActive()) {
           deps.setFolderApprovalTakeoverActive(false);
           const snap = deps.arbiter.getSnapshot();
           const clientId = snap.controllerClientId ?? deps.getLastHumanClientId();
@@ -680,7 +678,10 @@ export function createSpaceRouteHandler(deps: {
           const st = opened.stats;
           const etag = `"thumb-${Math.round(st.mtimeMs)}-${st.size}-${maxDim}"`;
           if (req.headers['if-none-match'] === etag) {
-            res.writeHead(304, { ETag: etag, 'Cache-Control': 'public, max-age=31536000, immutable' });
+            res.writeHead(304, {
+              ETag: etag,
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            });
             res.end();
             return true;
           }
@@ -914,7 +915,8 @@ export function createSpaceRouteHandler(deps: {
         if (!previewUrl) {
           deps.sendJson(res, 403, {
             ok: false,
-            error: 'Preview URL denied: file is missing, outside Space, or not an allowlisted preview type',
+            error:
+              'Preview URL denied: file is missing, outside Space, or not an allowlisted preview type',
           });
           return true;
         }
@@ -931,7 +933,8 @@ export function createSpaceRouteHandler(deps: {
       deps.sendJson(res, 410, {
         ok: false,
         code: 'MOVED_TO_DEDICATED_PREVIEW_ORIGIN',
-        error: 'Same-origin /api/space/preview/ is retired. Request an isolated preview URL via POST /api/space/preview-url.',
+        error:
+          'Same-origin /api/space/preview/ is retired. Request an isolated preview URL via POST /api/space/preview-url.',
       });
       return true;
     }

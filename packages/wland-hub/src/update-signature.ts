@@ -78,8 +78,7 @@ function parseEd25519PublicKey(input: string): KeyObject {
     return createPublicKey({ key: trimmed, format: 'pem', type: 'spki' });
   }
   const derOrRaw = Buffer.from(trimmed, 'base64');
-  const spki =
-    derOrRaw.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, derOrRaw]) : derOrRaw;
+  const spki = derOrRaw.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, derOrRaw]) : derOrRaw;
   return createPublicKey({ key: spki, format: 'der', type: 'spki' });
 }
 
@@ -102,7 +101,9 @@ export function signReleaseManifest<T extends Record<string, unknown>>(
 ): T & { signatureAlg: 'ed25519'; signature: string } {
   const keyObj = parseEd25519PrivateKey(privateKeyInput);
   if (keyObj.asymmetricKeyType !== 'ed25519') {
-    throw new Error(`Expected Ed25519 private key, received ${keyObj.asymmetricKeyType ?? 'unknown'}`);
+    throw new Error(
+      `Expected Ed25519 private key, received ${keyObj.asymmetricKeyType ?? 'unknown'}`,
+    );
   }
   const payload = Buffer.from(canonicalizeReleaseManifest(manifest), 'utf8');
   const sig = sign(null, payload, keyObj);
@@ -124,7 +125,10 @@ export function verifyReleaseManifestSignature(
   if (!rawSig) {
     return { valid: false, reason: 'Manifest is missing Ed25519 signature' };
   }
-  const alg = typeof manifest.signatureAlg === 'string' ? manifest.signatureAlg.trim().toLowerCase() : 'ed25519';
+  const alg =
+    typeof manifest.signatureAlg === 'string'
+      ? manifest.signatureAlg.trim().toLowerCase()
+      : 'ed25519';
   if (alg !== 'ed25519') {
     return { valid: false, reason: `Unsupported manifest signature algorithm: ${alg}` };
   }
@@ -142,7 +146,10 @@ export function verifyReleaseManifestSignature(
     };
   }
   if (keyObj.asymmetricKeyType !== 'ed25519') {
-    return { valid: false, reason: `Expected Ed25519 public key, received ${keyObj.asymmetricKeyType ?? 'unknown'}` };
+    return {
+      valid: false,
+      reason: `Expected Ed25519 public key, received ${keyObj.asymmetricKeyType ?? 'unknown'}`,
+    };
   }
   const payload = Buffer.from(canonicalizeReleaseManifest(manifest), 'utf8');
   const ok = verify(null, payload, keyObj, sigBuf);

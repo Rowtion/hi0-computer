@@ -63,11 +63,7 @@ export function classifyDeliverableCardSize(
 export function resolveDeliverableCardDimensions(
   deliverable: Pick<SpatialDeliverableItem, 'kind' | 'document' | 'naturalWidth' | 'naturalHeight'>,
 ): DeliverableCardDimensions {
-  if (
-    deliverable.kind === 'image' &&
-    deliverable.naturalWidth &&
-    deliverable.naturalHeight
-  ) {
+  if (deliverable.kind === 'image' && deliverable.naturalWidth && deliverable.naturalHeight) {
     return {
       size: 'wide',
       width: deliverable.naturalWidth,
@@ -140,7 +136,10 @@ function formatSourceDisplayName(src: { domain: string; label: string; url: stri
     return cleanDomain;
   }
   if (cleanLabel && !GROUNDING_REDIRECT_HOST_RE.test(cleanLabel)) {
-    return cleanLabel.replace(/^https?:\/\//i, '').replace(/^www\./i, '').slice(0, 42);
+    return cleanLabel
+      .replace(/^https?:\/\//i, '')
+      .replace(/^www\./i, '')
+      .slice(0, 42);
   }
   try {
     return new URL(src.url).hostname.replace(/^www\./, '');
@@ -175,9 +174,7 @@ function formatElapsedClock(totalSeconds: number): string {
   return `${mins}:${secs}`;
 }
 
-function mapDocBadgeTone(
-  tone?: string,
-): 'neutral' | 'info' | 'success' | 'warning' | 'danger' {
+function mapDocBadgeTone(tone?: string): 'neutral' | 'info' | 'success' | 'warning' | 'danger' {
   if (tone === 'info' || tone === 'success' || tone === 'warning' || tone === 'danger') {
     return tone;
   }
@@ -232,9 +229,7 @@ export function SpatialDeliverableCard({
   const isHtmlApp = deliverable.kind === 'html';
   const isImageCard = deliverable.kind === 'image';
   const directIsolatedPreviewUrl =
-    isHtmlApp &&
-    deliverable.previewUrl &&
-    isIsolatedPreviewOriginUrl(deliverable.previewUrl)
+    isHtmlApp && deliverable.previewUrl && isIsolatedPreviewOriginUrl(deliverable.previewUrl)
       ? deliverable.previewUrl
       : null;
   const resolvedImageSrc = useMemo(() => {
@@ -257,6 +252,7 @@ export function SpatialDeliverableCard({
 
   // Always load interactive HTML apps from Hub's dedicated isolated preview origin (`http://127.0.0.1:<previewPort>`)
   // instead of `about:srcdoc`, because `srcDoc` inherits the console's strict `script-src 'self'` CSP and blocks inline `<script>`.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setFetchedPreviewUrl(null);
     if (!isHtmlApp || directIsolatedPreviewUrl || !deliverable.savedOutputPath) {
@@ -289,12 +285,16 @@ export function SpatialDeliverableCard({
     return () => {
       cancelled = true;
     };
-  }, [deliverable.outputId, deliverable.savedOutputPath, directIsolatedPreviewUrl, isHtmlApp, isImageCard]);
+  }, [
+    deliverable.outputId,
+    deliverable.savedOutputPath,
+    directIsolatedPreviewUrl,
+    isHtmlApp,
+    isImageCard,
+  ]);
 
   const resolvedTitle =
-    deliverable.document?.title ||
-    deliverable.title ||
-    t('managed.deliverable.cardBadge');
+    deliverable.document?.title || deliverable.title || t('managed.deliverable.cardBadge');
 
   // Bridge concise state events posted by sandboxed interactive HTML apps (`hi0-app-event`)
   // back to the active Live Voice session so Hi0 stays aware of moves/state on screen.
@@ -395,31 +395,28 @@ export function SpatialDeliverableCard({
     };
   }, [menuOpen]);
 
-  const handleMenuKeyDown = useCallback(
-    (ev: React.KeyboardEvent<HTMLDivElement>) => {
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Tab'].includes(ev.key)) return;
-      if (ev.key === 'Tab') {
-        setMenuOpen(false);
-        return;
-      }
-      const panel = menuPanelRef.current;
-      if (!panel) return;
-      const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'),
-      );
-      if (items.length === 0) return;
-      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
-      let nextIdx = 0;
-      if (ev.key === 'Home') nextIdx = 0;
-      else if (ev.key === 'End') nextIdx = items.length - 1;
-      else if (ev.key === 'ArrowDown') nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
-      else if (ev.key === 'ArrowUp')
-        nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
-      ev.preventDefault();
-      items[nextIdx]?.focus({ preventScroll: true });
-    },
-    [],
-  );
+  const handleMenuKeyDown = useCallback((ev: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Tab'].includes(ev.key)) return;
+    if (ev.key === 'Tab') {
+      setMenuOpen(false);
+      return;
+    }
+    const panel = menuPanelRef.current;
+    if (!panel) return;
+    const items = Array.from(
+      panel.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIdx = 0;
+    if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = items.length - 1;
+    else if (ev.key === 'ArrowDown') nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+    else if (ev.key === 'ArrowUp')
+      nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
+    ev.preventDefault();
+    items[nextIdx]?.focus({ preventScroll: true });
+  }, []);
 
   const handleHoverUrl = useCallback(
     (url: string | null) => {
@@ -506,7 +503,14 @@ export function SpatialDeliverableCard({
         setSaving(false);
       }
     },
-    [actions, closeOverflowMenu, deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
+    [
+      actions,
+      closeOverflowMenu,
+      deliverable.savedOutputPath,
+      persistDeliverableToOutputs,
+      saving,
+      t,
+    ],
   );
 
   const handleCopyToMacClipboard = useCallback(
@@ -577,6 +581,7 @@ export function SpatialDeliverableCard({
   const isSynthesizingUnfinished = Boolean(deliverable.synthesizing && !hasReadyContent);
   const [synthElapsedSec, setSynthElapsedSec] = useState<number>(0);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (!isSynthesizingUnfinished) {
       setSynthElapsedSec(0);
@@ -589,7 +594,12 @@ export function SpatialDeliverableCard({
     updateElapsed();
     const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
-  }, [deliverable.outputId, deliverable.startedAt, deliverable.updatedAt, isSynthesizingUnfinished]);
+  }, [
+    deliverable.outputId,
+    deliverable.startedAt,
+    deliverable.updatedAt,
+    isSynthesizingUnfinished,
+  ]);
 
   const handleStashToOutputs = useCallback(
     (ev: React.MouseEvent) => {
@@ -677,7 +687,7 @@ export function SpatialDeliverableCard({
     if (isHtmlApp) return [];
     const raw = deliverable.sources ?? [];
     if (raw.length === 0) return [];
-    const deduped: Array<typeof raw[number] & { displayHost: string; isOpenTab: boolean }> = [];
+    const deduped: Array<(typeof raw)[number] & { displayHost: string; isOpenTab: boolean }> = [];
     const seenKeys = new Set<string>();
     for (const src of raw) {
       const key = normalizeSourceKey(src.url);
@@ -733,9 +743,7 @@ export function SpatialDeliverableCard({
       {copiedFeedback || pinnedFeedback ? (
         <span className="hi0-spatial-deliverable__status-toast" role="status" aria-live="polite">
           <Check size={12} strokeWidth={2.2} aria-hidden="true" />
-          <span>
-            {copiedFeedback ? t('managed.deliverable.copied') : t('managed.iui.pinned')}
-          </span>
+          <span>{copiedFeedback ? t('managed.deliverable.copied') : t('managed.iui.pinned')}</span>
         </span>
       ) : null}
 
@@ -906,10 +914,7 @@ export function SpatialDeliverableCard({
               onBlur={() => handleHoverUrl(null)}
               onClick={() => handleOpenUrl(src.url)}
             >
-              <span
-                className="hi0-spatial-deliverable__source-idx tabular-nums"
-                aria-hidden="true"
-              >
+              <span className="hi0-spatial-deliverable__source-idx tabular-nums" aria-hidden="true">
                 {idx + 1}
               </span>
               <span className="hi0-spatial-deliverable__source-host">{src.displayHost}</span>
@@ -972,7 +977,11 @@ export function SpatialDeliverableCard({
             </span>
           ) : null}
           {copiedFeedback || pinnedFeedback ? (
-            <span className="hi0-spatial-deliverable__status-toast" role="status" aria-live="polite">
+            <span
+              className="hi0-spatial-deliverable__status-toast"
+              role="status"
+              aria-live="polite"
+            >
               <Check size={12} strokeWidth={2.2} aria-hidden="true" />
               <span>
                 {copiedFeedback ? t('managed.deliverable.copied') : t('managed.iui.pinned')}
@@ -1016,7 +1025,11 @@ export function SpatialDeliverableCard({
                     onClick={(ev) => void handleCopyToMacClipboard(ev)}
                   >
                     <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                      {copiedFeedback ? <Check size={13} strokeWidth={2.1} /> : <Copy size={13} strokeWidth={1.9} />}
+                      {copiedFeedback ? (
+                        <Check size={13} strokeWidth={2.1} />
+                      ) : (
+                        <Copy size={13} strokeWidth={1.9} />
+                      )}
                     </span>
                     <span>
                       {copiedFeedback
@@ -1032,7 +1045,11 @@ export function SpatialDeliverableCard({
                       onClick={handlePinToDesktop}
                     >
                       <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                        {pinnedFeedback ? <Check size={13} strokeWidth={2.1} /> : <Pin size={13} strokeWidth={1.9} />}
+                        {pinnedFeedback ? (
+                          <Check size={13} strokeWidth={2.1} />
+                        ) : (
+                          <Pin size={13} strokeWidth={1.9} />
+                        )}
                       </span>
                       <span>
                         {pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
@@ -1192,7 +1209,8 @@ export function SpatialDeliverableCard({
               />
             ) : null}
           </div>
-        ) : isHtmlApp && (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
+        ) : isHtmlApp &&
+          (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
           <div className="hi0-spatial-deliverable__app-stage">
             <iframe
               ref={appFrameRef}

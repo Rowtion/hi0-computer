@@ -289,7 +289,8 @@ export const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
 // ---- Pure helpers (DOM-free, unit-testable) --------------------------------
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
-const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length < 200;
+const isNonEmptyStr = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length < 200;
 const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
 export function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
@@ -314,7 +315,13 @@ export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {
 
 export function parsePhoto(v: unknown): WallpaperPhoto | null {
   const p = v as Partial<WallpaperPhoto> | null;
-  if (!p || !isNonEmptyStr(p.id) || !/^\d+$/.test(p.id) || !isNonEmptyStr(p.author) || !isNonEmptyStr(p.src)) {
+  if (
+    !p ||
+    !isNonEmptyStr(p.id) ||
+    !/^\d+$/.test(p.id) ||
+    !isNonEmptyStr(p.author) ||
+    !isNonEmptyStr(p.src)
+  ) {
     return null;
   }
   return {
@@ -357,7 +364,10 @@ export function parsePrefs(raw: string | null, legacyV2?: string | null): Wallpa
 
   return {
     selection,
-    lastPhotoId: isNonEmptyStr(parsed.lastPhotoId) && /^\d+$/.test(parsed.lastPhotoId) ? parsed.lastPhotoId : null,
+    lastPhotoId:
+      isNonEmptyStr(parsed.lastPhotoId) && /^\d+$/.test(parsed.lastPhotoId)
+        ? parsed.lastPhotoId
+        : null,
   };
 }
 
@@ -420,7 +430,13 @@ export function photoCreditUrl(photo: WallpaperPhoto): string {
 export function parsePicsumList(list: unknown): WallpaperPhoto[] {
   if (!Array.isArray(list)) return [];
   const out: WallpaperPhoto[] = [];
-  for (const raw of list as Array<{ id?: unknown; author?: unknown; width?: unknown; height?: unknown; url?: unknown }>) {
+  for (const raw of list as Array<{
+    id?: unknown;
+    author?: unknown;
+    width?: unknown;
+    height?: unknown;
+    url?: unknown;
+  }>) {
     const src = typeof raw?.url === 'string' ? raw.url.split('/').filter(Boolean).pop() : undefined;
     const parsed = parsePhoto({
       id: raw?.id,
@@ -452,7 +468,8 @@ export function sampleRegionLuma(
   for (let y = Math.max(0, y0); y < maxY; y++) {
     for (let x = Math.max(0, x0); x < maxX; x++) {
       const idx = (y * width + x) * 4;
-      sum += 0.2126 * (rgba[idx] ?? 0) + 0.7152 * (rgba[idx + 1] ?? 0) + 0.0722 * (rgba[idx + 2] ?? 0);
+      sum +=
+        0.2126 * (rgba[idx] ?? 0) + 0.7152 * (rgba[idx + 1] ?? 0) + 0.0722 * (rgba[idx + 2] ?? 0);
       count++;
     }
   }
@@ -469,7 +486,10 @@ export function meanColor(rgba: ArrayLike<number>): string {
     g += rgba[i + 1] ?? 0;
     b += rgba[i + 2] ?? 0;
   }
-  const hex = (v: number) => Math.round(v / count).toString(16).padStart(2, '0');
+  const hex = (v: number) =>
+    Math.round(v / count)
+      .toString(16)
+      .padStart(2, '0');
   return `#${hex(r)}${hex(g)}${hex(b)}`;
 }
 
@@ -504,7 +524,10 @@ export function selectCacheEvictions(
 function readSavedPrefs(): WallpaperPrefs {
   if (typeof window === 'undefined') return { ...DEFAULT_WALLPAPER_PREFS };
   try {
-    return parsePrefs(window.localStorage.getItem(PREFS_KEY), window.localStorage.getItem(LEGACY_V2_KEY));
+    return parsePrefs(
+      window.localStorage.getItem(PREFS_KEY),
+      window.localStorage.getItem(LEGACY_V2_KEY),
+    );
   } catch {
     return { ...DEFAULT_WALLPAPER_PREFS };
   }
@@ -628,9 +651,7 @@ function applyRootAttributes(writeHint = true): void {
   if (!writeHint || !shown) return;
   try {
     const css =
-      shown.url && shown.tiny && shown.color
-        ? photoHintCss(shown.tiny, shown.color)
-        : shown.css;
+      shown.url && shown.tiny && shown.color ? photoHintCss(shown.tiny, shown.color) : shown.css;
     if (css) {
       const nextHint: WallpaperHint = {
         css,
@@ -695,9 +716,7 @@ function parseRemoteWallpaperState(raw: unknown): SharedWallpaperState | null {
   const selection = parseRemoteSelection(obj.selection);
   if (!selection) return null;
   const activePhoto = parsePhoto(obj.activePhoto);
-  const fallbackPresetId = isBuiltinPresetId(obj.fallbackPresetId)
-    ? obj.fallbackPresetId
-    : null;
+  const fallbackPresetId = isBuiltinPresetId(obj.fallbackPresetId) ? obj.fallbackPresetId : null;
   const updatedAt =
     typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : undefined;
   return {
@@ -894,7 +913,10 @@ function sampleImageMetrics(img: HTMLImageElement): {
     const bottomLuma = sampleRegionLuma(data, 32, 18, 24, 32, 32);
     const color = meanColor(data);
     canvas.width = 32;
-    canvas.height = Math.max(1, Math.round((32 * (img.naturalHeight || 9)) / (img.naturalWidth || 16)));
+    canvas.height = Math.max(
+      1,
+      Math.round((32 * (img.naturalHeight || 9)) / (img.naturalWidth || 16)),
+    );
     const tinyCtx = canvas.getContext('2d');
     tinyCtx?.drawImage(img, 0, 0, canvas.width, canvas.height);
     const tiny = canvas.toDataURL('image/jpeg', 0.6);
@@ -1049,8 +1071,12 @@ async function loadPhoto(
   return true;
 }
 
-async function rollFromCachedPool(seq: number, excludeIds: Array<string | null | undefined>): Promise<boolean> {
-  const cached = state.cachedPhotos.length > 0 ? state.cachedPhotos : await refreshCachedPhotosList();
+async function rollFromCachedPool(
+  seq: number,
+  excludeIds: Array<string | null | undefined>,
+): Promise<boolean> {
+  const cached =
+    state.cachedPhotos.length > 0 ? state.cachedPhotos : await refreshCachedPhotosList();
   const picked = pickRandomPhoto(cached, excludeIds);
   if (!picked) return false;
   const hit = await getCachedPhotoBlob(picked.id);
@@ -1063,10 +1089,13 @@ async function rollFromCachedPool(seq: number, excludeIds: Array<string | null |
   return ok;
 }
 
-async function prefetchNextRandomPhoto(excludeIds: Array<string | null | undefined>): Promise<void> {
+async function prefetchNextRandomPhoto(
+  excludeIds: Array<string | null | undefined>,
+): Promise<void> {
   if (!isNavigatorOnline() || typeof window === 'undefined') return;
   try {
-    const cached = state.cachedPhotos.length > 0 ? state.cachedPhotos : await refreshCachedPhotosList();
+    const cached =
+      state.cachedPhotos.length > 0 ? state.cachedPhotos : await refreshCachedPhotosList();
     const cachedIds = new Set(cached.map((p) => p.id));
     const unseen = CURATED_PHOTOS.filter((p) => !cachedIds.has(p.id) && !excludeIds.includes(p.id));
     const pool = unseen.length > 0 ? unseen : CURATED_PHOTOS;
@@ -1235,7 +1264,9 @@ export async function loadMorePhotos(): Promise<void> {
     const res = await fetch(`${PICSUM_ORIGIN}/v2/list?page=${page}&limit=30`, plainRequest(15_000));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const known = new Set(CURATED_PHOTOS.map((p) => p.id));
-    const parsed = parsePicsumList(await res.json()).filter((p) => !known.has(p.id)).slice(0, 12);
+    const parsed = parsePicsumList(await res.json())
+      .filter((p) => !known.has(p.id))
+      .slice(0, 12);
     patchState({ more: parsed });
   } catch {
     patchState({ error: t('wallpaper.error.galleryUnavailableMore') });
@@ -1263,7 +1294,12 @@ export function syncCustomWallpaper(url: string | null, hasCustom = Boolean(url)
     return;
   }
 
-  if (activeCustom && cleanUrl && state.prefs.selection.kind === 'custom' && (cleanUrl !== prevUrl || !state.shown)) {
+  if (
+    activeCustom &&
+    cleanUrl &&
+    state.prefs.selection.kind === 'custom' &&
+    (cleanUrl !== prevUrl || !state.shown)
+  ) {
     void selectWallpaper({ kind: 'custom' });
   }
 }

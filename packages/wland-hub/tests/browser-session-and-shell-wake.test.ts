@@ -84,10 +84,7 @@ test('Browser session preservation: DEFAULT_HOST_BROWSER_IDLE_MS=0, standard Chr
     ),
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.89 Safari/537.36',
   );
-  assert.equal(
-    normalizeHeadlessUserAgent('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36'),
-    null,
-  );
+  assert.equal(normalizeHeadlessUserAgent('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36'), null);
   assert.equal(normalizeHeadlessUserAgent(''), null);
 
   // buildNormalizedUserAgentOverride preserves UA-CH metadata (Sec-CH-UA / navigator.userAgentData)

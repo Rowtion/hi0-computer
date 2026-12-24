@@ -4,14 +4,11 @@ import { verifyReleaseManifestSignature } from './update-signature.js';
 const require = createRequire(import.meta.url);
 const pkg = require('../package.json') as { version?: string };
 
-export const CURRENT_HI0_VERSION =
-  (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.4.0').trim();
-export const DEFAULT_UPDATE_MANIFEST_URL =
-  'https://dl.hi0.app/releases/latest.json';
+export const CURRENT_HI0_VERSION = (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.4.0').trim();
+export const DEFAULT_UPDATE_MANIFEST_URL = 'https://dl.hi0.app/releases/latest.json';
 export const DEFAULT_RELEASES_API_URL =
   'https://api.github.com/repos/Rowtion/hi0-computer/releases?per_page=8';
-export const DEFAULT_RELEASES_PAGE_URL =
-  'https://github.com/Rowtion/hi0-computer/releases/latest';
+export const DEFAULT_RELEASES_PAGE_URL = 'https://github.com/Rowtion/hi0-computer/releases/latest';
 
 const ALLOWED_EXTERNAL_EXACT_HOSTS = new Set([
   'auth.openai.com',
@@ -181,8 +178,9 @@ export function selectReleaseDownloadAsset(
   if (platform === 'darwin') {
     const isArm64 = arch === 'arm64';
     return (
-      valid.find((a) => /\.dmg$/i.test(a.name) && (isArm64 ? /arm64/i.test(a.name) : !/arm64/i.test(a.name))) ??
-      valid.find((a) => /\.dmg$/i.test(a.name))
+      valid.find(
+        (a) => /\.dmg$/i.test(a.name) && (isArm64 ? /arm64/i.test(a.name) : !/arm64/i.test(a.name)),
+      ) ?? valid.find((a) => /\.dmg$/i.test(a.name))
     );
   }
   return valid.find((a) => /\.(appimage|deb|tar\.gz)$/i.test(a.name));
@@ -217,11 +215,17 @@ function parseManifestUpdateResult(
       ? artifact.sha256.trim().toLowerCase()
       : null;
   const sizeBytes =
-    typeof artifact?.sizeBytes === 'number' && Number.isFinite(artifact.sizeBytes) && artifact.sizeBytes > 0
+    typeof artifact?.sizeBytes === 'number' &&
+    Number.isFinite(artifact.sizeBytes) &&
+    artifact.sizeBytes > 0
       ? Math.round(artifact.sizeBytes)
       : null;
   const notesRaw = typeof manifest.notes === 'string' ? manifest.notes.trim() : '';
-  const notes = notesRaw ? (notesRaw.length > 600 ? `${notesRaw.slice(0, 597)}...` : notesRaw) : null;
+  const notes = notesRaw
+    ? notesRaw.length > 600
+      ? `${notesRaw.slice(0, 597)}...`
+      : notesRaw
+    : null;
   const isUnsignedWindows =
     platform === 'win32' &&
     !process.env.HI0_WINDOWS_SIGNER_SUBJECT?.trim() &&
@@ -247,36 +251,38 @@ function parseManifestUpdateResult(
   };
 }
 
-export async function checkForHi0Update(options: {
-  currentVersion?: string;
-  force?: boolean;
-  manifestUrl?: string;
-  apiUrl?: string;
-  fetchImpl?: typeof fetch;
-  platform?: NodeJS.Platform;
-  arch?: string;
-  /** Optional Ed25519 public key (base64 raw/SPKI or PEM). Defaults to HI0_UPDATE_PUBLIC_KEY env when set. */
-  publicKey?: string | null;
-  /**
-   * Reject unsigned manifests when a publicKey is configured.
-   * Defaults to `true` whenever a public key is configured (fail-closed against signature-stripping downgrades).
-   */
-  requireSignature?: boolean;
-  /**
-   * Allow fallback to the unsigned GitHub Releases API when the signed manifest is unavailable.
-   * Defaults to `false` when `requireSignature` is true (or `forAutoApply` is true).
-   */
-  allowUnsignedFallback?: boolean;
-  /** When true (auto-download/auto-apply), disallows unsigned GitHub API fallback. */
-  forAutoApply?: boolean;
-} = {}): Promise<UpdateCheckResult> {
+export async function checkForHi0Update(
+  options: {
+    currentVersion?: string;
+    force?: boolean;
+    manifestUrl?: string;
+    apiUrl?: string;
+    fetchImpl?: typeof fetch;
+    platform?: NodeJS.Platform;
+    arch?: string;
+    /** Optional Ed25519 public key (base64 raw/SPKI or PEM). Defaults to HI0_UPDATE_PUBLIC_KEY env when set. */
+    publicKey?: string | null;
+    /**
+     * Reject unsigned manifests when a publicKey is configured.
+     * Defaults to `true` whenever a public key is configured (fail-closed against signature-stripping downgrades).
+     */
+    requireSignature?: boolean;
+    /**
+     * Allow fallback to the unsigned GitHub Releases API when the signed manifest is unavailable.
+     * Defaults to `false` when `requireSignature` is true (or `forAutoApply` is true).
+     */
+    allowUnsignedFallback?: boolean;
+    /** When true (auto-download/auto-apply), disallows unsigned GitHub API fallback. */
+    forAutoApply?: boolean;
+  } = {},
+): Promise<UpdateCheckResult> {
   const currentVersion = (options.currentVersion ?? CURRENT_HI0_VERSION).trim().replace(/^v/i, '');
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const configuredPublicKey =
     options.publicKey !== undefined
-      ? (options.publicKey?.trim() || null)
-      : (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() || null);
+      ? options.publicKey?.trim() || null
+      : process.env.HI0_UPDATE_PUBLIC_KEY?.trim() || null;
   const requireSignature =
     options.requireSignature !== undefined
       ? Boolean(options.requireSignature)
@@ -328,7 +334,9 @@ export async function checkForHi0Update(options: {
             const manifestObj = mJson as Hi0ReleaseManifest;
             let signatureVerified = false;
             if (configuredPublicKey) {
-              const hasSig = typeof manifestObj.signature === 'string' && manifestObj.signature.trim().length > 0;
+              const hasSig =
+                typeof manifestObj.signature === 'string' &&
+                manifestObj.signature.trim().length > 0;
               if (hasSig || requireSignature) {
                 const verification = verifyReleaseManifestSignature(
                   manifestObj as unknown as Record<string, unknown>,
@@ -457,7 +465,10 @@ export async function checkForHi0Update(options: {
 
     const list: GithubReleaseItem[] = Array.isArray(raw) ? raw : [];
     const candidates = list
-      .filter((item) => item && !item.draft && typeof item.tag_name === 'string' && parseSemver(item.tag_name))
+      .filter(
+        (item) =>
+          item && !item.draft && typeof item.tag_name === 'string' && parseSemver(item.tag_name),
+      )
       .sort((a, b) => compareSemver(b.tag_name ?? '', a.tag_name ?? ''));
 
     const latest = candidates[0] ?? null;
@@ -490,7 +501,11 @@ export async function checkForHi0Update(options: {
     const matchedAsset = selectReleaseDownloadAsset(latest.assets, platform, arch);
     const downloadUrl = matchedAsset?.browser_download_url ?? releaseUrl;
     const notesRaw = typeof latest.body === 'string' ? latest.body.trim() : '';
-    const notes = notesRaw ? (notesRaw.length > 600 ? `${notesRaw.slice(0, 597)}...` : notesRaw) : null;
+    const notes = notesRaw
+      ? notesRaw.length > 600
+        ? `${notesRaw.slice(0, 597)}...`
+        : notesRaw
+      : null;
 
     const isUnsignedWindows =
       platform === 'win32' &&
@@ -503,7 +518,10 @@ export async function checkForHi0Update(options: {
       updateAvailable,
       ...(isUnsignedWindows ? { canSelfUpdate: false } : {}),
       prerelease: Boolean(latest.prerelease),
-      releaseName: typeof latest.name === 'string' && latest.name.trim() ? latest.name.trim() : `v${latestVersion}`,
+      releaseName:
+        typeof latest.name === 'string' && latest.name.trim()
+          ? latest.name.trim()
+          : `v${latestVersion}`,
       releaseUrl,
       downloadUrl,
       sha256: null,
@@ -531,7 +549,10 @@ export async function checkForHi0Update(options: {
       publishedAt: null,
       notes: null,
       checkedAt: now,
-      error: (err as Error)?.name === 'AbortError' ? 'Timeout' : (err as Error)?.message || 'Network error',
+      error:
+        (err as Error)?.name === 'AbortError'
+          ? 'Timeout'
+          : (err as Error)?.message || 'Network error',
     };
   } finally {
     clearTimeout(timeout);

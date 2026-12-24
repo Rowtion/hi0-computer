@@ -67,7 +67,10 @@ export async function selectSpaceDir(spaceDir: string): Promise<SpaceSelectRespo
   return data;
 }
 
-export async function openInFinder(relPath?: string, mode: 'reveal' | 'open' = 'reveal'): Promise<boolean> {
+export async function openInFinder(
+  relPath?: string,
+  mode: 'reveal' | 'open' = 'reveal',
+): Promise<boolean> {
   try {
     const res = await hubFetch('/api/space/open-finder', {
       method: 'POST',

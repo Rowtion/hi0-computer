@@ -1,12 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  Check,
-  ChevronDown,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  X,
-} from 'lucide-react';
+import { Check, ChevronDown, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-react';
 import { Badge, Button, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
@@ -70,7 +63,8 @@ export function StageModelPopover({
 
   const config = configOverride ?? managed.config;
   const presets = useMemo(
-    () => mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, presetsOverride ?? managed.presets),
+    () =>
+      mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, presetsOverride ?? managed.presets),
     [presetsOverride, managed.presets],
   );
 
@@ -174,6 +168,7 @@ export function StageModelPopover({
     return key ? t(key) : card.label;
   };
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   const filteredGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return connectedCards
@@ -199,10 +194,7 @@ export function StageModelPopover({
     const items: Array<{ card: ConnectedManagedProviderCard; modelId: string }> = [];
     for (const { card, models } of filteredGroups) {
       const shouldCompactGroup =
-        connectedCards.length > 1 &&
-        !query.trim() &&
-        !expandedGroups[card.id] &&
-        models.length > 3;
+        connectedCards.length > 1 && !query.trim() && !expandedGroups[card.id] && models.length > 3;
       const visibleModels = shouldCompactGroup ? models.slice(0, 3) : models;
       for (const m of visibleModels) {
         items.push({ card, modelId: m.id });
@@ -211,10 +203,12 @@ export function StageModelPopover({
     return items;
   }, [filteredGroups, connectedCards.length, query, expandedGroups]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setHighlightIdx(0);
   }, [query, open]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (!open || !groupsRef.current) return;
     const el = groupsRef.current.querySelector<HTMLElement>('[data-highlighted="true"]');
@@ -227,10 +221,7 @@ export function StageModelPopover({
   );
   const activeProviderId = activeCard?.id ?? config.activeProvider ?? 'anthropic';
   const activeDisplayModel =
-    modelLabel?.trim() ||
-    config.model?.trim() ||
-    activeCard?.model ||
-    'claude-sonnet-5-5';
+    modelLabel?.trim() || config.model?.trim() || activeCard?.model || 'claude-sonnet-5-5';
 
   const handleSelectModel = (card: ConnectedManagedProviderCard, nextModel: string) => {
     setOpen(false);
@@ -261,10 +252,7 @@ export function StageModelPopover({
   let runningItemIndex = 0;
 
   return (
-    <div
-      className={compact ? 'hi0-stmp hi0-stmp--compact' : 'hi0-stmp'}
-      ref={rootRef}
-    >
+    <div className={compact ? 'hi0-stmp hi0-stmp--compact' : 'hi0-stmp'} ref={rootRef}>
       <button
         ref={triggerRef}
         type="button"

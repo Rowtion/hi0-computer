@@ -87,11 +87,8 @@ test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz P
 
   // 5. PreOpenMicAudioBuffer preserves every 20ms Int16LE speech frame captured before ws.onopen
   //    in strict FIFO order, aligns to 2-byte PCM sample boundaries, and ring-evicts oldest beyond cap
-  const {
-    LIVE_MIC_AUDIO_CONSTRAINTS,
-    MAX_PREOPEN_MIC_BUFFER_BYTES,
-    PreOpenMicAudioBuffer,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { LIVE_MIC_AUDIO_CONSTRAINTS, MAX_PREOPEN_MIC_BUFFER_BYTES, PreOpenMicAudioBuffer } =
+    await import('../src/managed-agent/useLiveDuplexVoice');
   assert.deepEqual(LIVE_MIC_AUDIO_CONSTRAINTS, {
     channelCount: 1,
     echoCancellation: true,
@@ -328,7 +325,11 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
 
   // Outgoing DataChannel event succeeds and enforces 64 KiB SCTP cap
   assert.equal(
-    client.sendEvent({ event_type: 'function_result', call_id: 'call_time_1', result: '{"ok":true}' }),
+    client.sendEvent({
+      event_type: 'function_result',
+      call_id: 'call_time_1',
+      result: '{"ok":true}',
+    }),
     true,
   );
   assert.equal(
@@ -426,7 +427,11 @@ test('LoopbackWebRtcPcmSink plays fallback PCM, adjusts volume, and flushes in 0
     onPlaybackActiveChange: (active) => transitions.push(active),
   });
   const route = await sink.init();
-  assert.equal(route, 'direct_destination', 'Gracefully falls back to direct destination in non-DOM Node test');
+  assert.equal(
+    route,
+    'direct_destination',
+    'Gracefully falls back to direct destination in non-DOM Node test',
+  );
   assert.equal(sink.currentVolume, 0.8);
 
   sink.enqueuePcm(new Float32Array(2_400).fill(0.25), 24_000);
@@ -625,11 +630,8 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     anchorToRailPosition,
     resolveSafeRailPoint,
   } = await import('../src/managed-agent/SpiritOrbDock');
-  const {
-    DEFAULT_LIVE_SUBTITLE_STYLE,
-    patchLiveSubtitleStyle,
-    resetLiveSubtitleStyle,
-  } = await import('../src/managed-agent/live-subtitle-style');
+  const { DEFAULT_LIVE_SUBTITLE_STYLE, patchLiveSubtitleStyle, resetLiveSubtitleStyle } =
+    await import('../src/managed-agent/live-subtitle-style');
   const { LiveSubtitleOverlay } = await import('../src/managed-agent/LiveSubtitleOverlay');
   const {
     dismissSpatialDeliverable,
@@ -642,7 +644,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   const noop = () => {};
   const now = Date.now();
 
-    // 1. LiveSubtitleOverlay frameless air typography & voice-controlled styling (`configure_subtitles` client store):
+  // 1. LiveSubtitleOverlay frameless air typography & voice-controlled styling (`configure_subtitles` client store):
   //    clean 21px default, zero chunky stroke, wallpaper-aware empty-desktop air ink, edge-less scrim only when occluded
   resetLiveSubtitleStyle();
   assert.equal(patchLiveSubtitleStyle({ scale: 1.25 }).fontSizePx, 30);
@@ -824,10 +826,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
 
   // 4. CJK ASR space normalizer collapses 3+ consecutive single-char tokens while preserving Latin spacing
   const { normalizeLiveSpeechTranscript } = await import('../src/managed-agent/useLiveDuplexVoice');
-  assert.equal(
-    normalizeLiveSpeechTranscript('今 天 科 技 圈 有 什 么 事'),
-    '今天科技圈有什么事',
-  );
+  assert.equal(normalizeLiveSpeechTranscript('今 天 科 技 圈 有 什 么 事'), '今天科技圈有什么事');
   assert.equal(
     normalizeLiveSpeechTranscript('今天 AI 圈 和 Apple 有 什 么 新 闻'),
     '今天 AI 圈和 Apple 有什么新闻',
@@ -865,7 +864,10 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   });
   assert.ok(streamingItem);
   assert.equal(streamingItem.streaming, true);
-  assert.ok(streamingItem.document, 'Auto-closing streaming compiler must produce live document mid-stream');
+  assert.ok(
+    streamingItem.document,
+    'Auto-closing streaming compiler must produce live document mid-stream',
+  );
   assert.equal(streamingItem.document?.title, 'Latency Board');
 
   dismissSpatialDeliverable('ui_stream_1');
@@ -1047,7 +1049,11 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   assert.ok(skeleton);
   assert.equal(skeleton.kind, 'html');
   assert.equal(skeleton.synthesizing, true);
-  assert.equal(skeleton.sources.length, 0, 'Standalone HTML apps must not inherit unrelated browser sources');
+  assert.equal(
+    skeleton.sources.length,
+    0,
+    'Standalone HTML apps must not inherit unrelated browser sources',
+  );
 
   const safeHtml =
     '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\';"></head><body><div id="board"></div></body></html>';
@@ -1084,17 +1090,45 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   );
   assert.match(markup, /<iframe[^>]*class="hi0-spatial-deliverable__app-frame"/);
   assert.match(markup, /src="http:\/\/127\.0\.0\.1:50641\/preview\/deadbeef\/out\/chess\.html"/);
-  assert.doesNotMatch(markup, /\bsrcDoc=|\bsrcdoc=/i, 'Must load via isolated preview origin src (not srcDoc) to bypass parent script-src CSP');
+  assert.doesNotMatch(
+    markup,
+    /\bsrcDoc=|\bsrcdoc=/i,
+    'Must load via isolated preview origin src (not srcDoc) to bypass parent script-src CSP',
+  );
   assert.match(markup, /sandbox="allow-scripts"/);
   assert.match(markup, /referrerPolicy="no-referrer"|referrerpolicy="no-referrer"/i);
-  assert.doesNotMatch(markup, /lichess\.org/, 'Standalone HTML app must not show unrelated source pills');
-  assert.doesNotMatch(markup, /hi0-spatial-deliverable__scroll/, 'HTML app iframe must render full-bleed without scroll wrapper');
+  assert.doesNotMatch(
+    markup,
+    /lichess\.org/,
+    'Standalone HTML app must not show unrelated source pills',
+  );
+  assert.doesNotMatch(
+    markup,
+    /hi0-spatial-deliverable__scroll/,
+    'HTML app iframe must render full-bleed without scroll wrapper',
+  );
   // Focused header keeps secondary export actions cleanly tucked inside a single accessible overflow menu
   const moreMatches = markup.match(/aria-haspopup="menu"/g) ?? [];
-  assert.equal(moreMatches.length, 1, 'Focused SpatialDeliverableCard must render a single overflow actions menu trigger');
-  assert.match(markup, /hi0-spatial-deliverable__back-btn/, 'Focused SpatialDeliverableCard must render a clear Back button');
-  assert.doesNotMatch(markup, /hi0-spatial-deliverable__tile-focus-cover/, 'Focused HTML app must have zero overlay blocking clicks');
-  assert.doesNotMatch(markup, /data-saved="true"[^>]*aria-label="Saved to Outputs|已存入产出"/, 'Auto-saved card must not render confusing checkmark button that navigates away to Outputs');
+  assert.equal(
+    moreMatches.length,
+    1,
+    'Focused SpatialDeliverableCard must render a single overflow actions menu trigger',
+  );
+  assert.match(
+    markup,
+    /hi0-spatial-deliverable__back-btn/,
+    'Focused SpatialDeliverableCard must render a clear Back button',
+  );
+  assert.doesNotMatch(
+    markup,
+    /hi0-spatial-deliverable__tile-focus-cover/,
+    'Focused HTML app must have zero overlay blocking clicks',
+  );
+  assert.doesNotMatch(
+    markup,
+    /data-saved="true"[^>]*aria-label="Saved to Outputs|已存入产出"/,
+    'Auto-saved card must not render confusing checkmark button that navigates away to Outputs',
+  );
 
   // Verify voice-first hi0-ui briefing card: unified tile focus cover, prominent source pills, zero send_prompt dead buttons
   const briefingItem = upsertSpatialDeliverableFromLiveOutput({
@@ -1114,8 +1148,18 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
           {
             type: 'row',
             children: [
-              { type: 'action-button', label: '深入解读 Blackwell', intent: 'send_prompt', prompt: '解读' },
-              { type: 'action-button', label: '查看官方公告', intent: 'open_url', url: 'https://nvidianews.nvidia.com/fy26' },
+              {
+                type: 'action-button',
+                label: '深入解读 Blackwell',
+                intent: 'send_prompt',
+                prompt: '解读',
+              },
+              {
+                type: 'action-button',
+                label: '查看官方公告',
+                intent: 'open_url',
+                url: 'https://nvidianews.nvidia.com/fy26',
+              },
             ],
           },
         ],
@@ -1150,10 +1194,26 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     ),
   );
   assert.match(briefingFocusedMarkup, /hi0-spatial-deliverable__doc-title[^>]*>NVIDIA FY2026 财报/);
-  assert.match(briefingFocusedMarkup, /nvidianews\.nvidia\.com/, 'Clean publisher host must replace opaque Google redirect host');
-  assert.doesNotMatch(briefingFocusedMarkup, /vertexaisearch\.cloud\.google\.com/, 'Must never expose raw grounding redirect hostname in source pill text');
-  assert.doesNotMatch(briefingFocusedMarkup, /深入解读 Blackwell/, 'Voice-first canvas briefing must suppress dead send_prompt filler buttons');
-  assert.match(briefingFocusedMarkup, /查看官方公告/, 'Verified open_url link buttons must remain clickable');
+  assert.match(
+    briefingFocusedMarkup,
+    /nvidianews\.nvidia\.com/,
+    'Clean publisher host must replace opaque Google redirect host',
+  );
+  assert.doesNotMatch(
+    briefingFocusedMarkup,
+    /vertexaisearch\.cloud\.google\.com/,
+    'Must never expose raw grounding redirect hostname in source pill text',
+  );
+  assert.doesNotMatch(
+    briefingFocusedMarkup,
+    /深入解读 Blackwell/,
+    'Voice-first canvas briefing must suppress dead send_prompt filler buttons',
+  );
+  assert.match(
+    briefingFocusedMarkup,
+    /查看官方公告/,
+    'Verified open_url link buttons must remain clickable',
+  );
 
   const briefingTileMarkup = renderToStaticMarkup(
     React.createElement(
@@ -1181,11 +1241,31 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
       }),
     ),
   );
-  assert.match(briefingTileMarkup, /hi0-spatial-deliverable--windowless/, 'Canvas tile must use windowless editorial styling');
-  assert.match(briefingTileMarkup, /hi0-spatial-deliverable__tile-corner/, 'Canvas tile must expose quiet floating top-right expand/close buttons');
-  assert.doesNotMatch(briefingTileMarkup, /hi0-spatial-deliverable__head-slot/, 'Windowless tile must not render legacy window chrome bar');
-  assert.match(briefingTileMarkup, /hi0-spatial-deliverable__tile-focus-cover/, 'hi0-ui tile must use unified click-to-focus cover');
-  assert.match(briefingTileMarkup, /hi0-spatial-deliverable__doc-stage--tile/, 'hi0-ui tile body must disable nested pointer trapping');
+  assert.match(
+    briefingTileMarkup,
+    /hi0-spatial-deliverable--windowless/,
+    'Canvas tile must use windowless editorial styling',
+  );
+  assert.match(
+    briefingTileMarkup,
+    /hi0-spatial-deliverable__tile-corner/,
+    'Canvas tile must expose quiet floating top-right expand/close buttons',
+  );
+  assert.doesNotMatch(
+    briefingTileMarkup,
+    /hi0-spatial-deliverable__head-slot/,
+    'Windowless tile must not render legacy window chrome bar',
+  );
+  assert.match(
+    briefingTileMarkup,
+    /hi0-spatial-deliverable__tile-focus-cover/,
+    'hi0-ui tile must use unified click-to-focus cover',
+  );
+  assert.match(
+    briefingTileMarkup,
+    /hi0-spatial-deliverable__doc-stage--tile/,
+    'hi0-ui tile body must disable nested pointer trapping',
+  );
 
   // Synthesizing tile renders serene Building · 0:00 progress rail instead of blocky grey wireframe skeletons
   const buildingTileMarkup = renderToStaticMarkup(
@@ -1303,7 +1383,11 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     final: true,
     savedOutputPath: '/workspace/out/xiangqi.html',
   });
-  assert.equal(getSpatialDeliverable(), null, 'Completed background update must not pop over user workspace');
+  assert.equal(
+    getSpatialDeliverable(),
+    null,
+    'Completed background update must not pop over user workspace',
+  );
   const stashedAfterDone = getStashedDeliverableSnapshot();
   assert.ok(stashedAfterDone.pulseSeq > pulseBeforeDone, 'Completion must pulse stashed pill');
   assert.equal(stashedAfterDone.item?.synthesizing, false);
@@ -1338,10 +1422,22 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     final: false,
     updatedAt: 25_000,
   });
-  assert.equal(getSpatialDeliverables().length, 1, 'In-place update must not spawn a duplicate card');
-  assert.equal(refiningWeather?.synthesizing, false, 'Existing document stays visible instead of blanking out');
+  assert.equal(
+    getSpatialDeliverables().length,
+    1,
+    'In-place update must not spawn a duplicate card',
+  );
+  assert.equal(
+    refiningWeather?.synthesizing,
+    false,
+    'Existing document stays visible instead of blanking out',
+  );
   assert.equal(refiningWeather?.streaming, true, 'Card enters calm streaming pulse while refining');
-  assert.equal(refiningWeather?.startedAt, 25_000, 'Elapsed timer resets cleanly for the in-place refinement');
+  assert.equal(
+    refiningWeather?.startedAt,
+    25_000,
+    'Elapsed timer resets cleanly for the in-place refinement',
+  );
   assert.ok(refiningWeather?.document, 'Previous rendered document remains intact while refining');
 
   const refinedWeather = upsertSpatialDeliverableFromLiveOutput({
@@ -1358,11 +1454,8 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   assert.match(refinedWeather?.rawText ?? '', /°C/);
 
   // Verify streaming fade-in subtitle tokenizer & adaptive reveal cadence
-  const {
-    computeStreamingRevealDelayMs,
-    countCommonPrefixTokens,
-    tokenizeStreamingSubtitle,
-  } = await import('../src/managed-agent/live-duplex-timeline');
+  const { computeStreamingRevealDelayMs, countCommonPrefixTokens, tokenizeStreamingSubtitle } =
+    await import('../src/managed-agent/live-duplex-timeline');
   assert.deepEqual(tokenizeStreamingSubtitle('今天天气不错，Hi0 ready!'), [
     '今',
     '天',
@@ -1381,13 +1474,17 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   );
   // Speech-paced cadence: smooth ~165-178ms/char near the live edge, staying calm (>= 105ms) even on isFinal
   assert.ok(computeStreamingRevealDelayMs(2, false, '天') >= 150);
-  assert.ok(computeStreamingRevealDelayMs(3, false, '天') > computeStreamingRevealDelayMs(14, false, '天'));
+  assert.ok(
+    computeStreamingRevealDelayMs(3, false, '天') > computeStreamingRevealDelayMs(14, false, '天'),
+  );
   assert.ok(computeStreamingRevealDelayMs(14, false, '天') >= 100);
   assert.ok(
     computeStreamingRevealDelayMs(20, true, '天') >= 105,
     'isFinal arriving ahead of audio must never turbo-dump subtitles at 38ms/char',
   );
-  assert.ok(computeStreamingRevealDelayMs(4, false, '，') < computeStreamingRevealDelayMs(4, false, '天'));
+  assert.ok(
+    computeStreamingRevealDelayMs(4, false, '，') < computeStreamingRevealDelayMs(4, false, '天'),
+  );
 
   resetSpatialDeliverableForTest();
 });
@@ -1480,7 +1577,11 @@ test('GeminiLiveWebRtcClient preserves native NetEQ jitter buffer, never mutes n
   });
 
   await client.start();
-  fakePc.ontrack?.({ track: { kind: 'audio' }, receiver: fakeReceiver, streams: [{ getAudioTracks: () => [{ kind: 'audio' }] }] });
+  fakePc.ontrack?.({
+    track: { kind: 'audio' },
+    receiver: fakeReceiver,
+    streams: [{ getAudioTracks: () => [{ kind: 'audio' }] }],
+  });
   // Native NetEQ adaptive jitter buffer must NEVER be starved to 0ms (prevents dropouts & PLC artifacts)
   assert.equal(fakeReceiver.jitterBufferTarget, 200);
   assert.equal(fakeReceiver.playoutDelayHint, 0.25);
@@ -1489,10 +1590,18 @@ test('GeminiLiveWebRtcClient preserves native NetEQ jitter buffer, never mutes n
   dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.audio.start' }) });
   dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.audio.stop' }) });
   dcRef!.onmessage?.({
-    data: JSON.stringify({ event_type: 'output.transcript.start', source: 'user', transcript_id: 'tu1' }),
+    data: JSON.stringify({
+      event_type: 'output.transcript.start',
+      source: 'user',
+      transcript_id: 'tu1',
+    }),
   });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(sink.isSuppressedForBargeIn, false, 'Normal follow-up after audio finished must NEVER mute volume');
+  assert.equal(
+    sink.isSuppressedForBargeIn,
+    false,
+    'Normal follow-up after audio finished must NEVER mute volume',
+  );
   assert.equal(fakeAudioEl.volume, 0.85);
   assert.deepEqual(immediateBargeIns, []);
 
@@ -1501,7 +1610,11 @@ test('GeminiLiveWebRtcClient preserves native NetEQ jitter buffer, never mutes n
   dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.interrupted' }) });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(sink.isSuppressedForBargeIn, true);
-  assert.equal(fakeAudioEl.volume, 0, 'Audio element volume must drop to 0 while keeping NetEQ draining');
+  assert.equal(
+    fakeAudioEl.volume,
+    0,
+    'Audio element volume must drop to 0 while keeping NetEQ draining',
+  );
   assert.equal(sink.sampleSpeakerRms(), 0, 'Suppressed sink must report 0 speaker RMS');
   assert.deepEqual(immediateBargeIns, ['output.interrupted']);
 
@@ -1601,7 +1714,9 @@ test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFa
     },
   } as unknown as RTCRtpSender;
 
-  type FakeCaptureCb = (ev: { inputBuffer: { sampleRate: number; getChannelData: () => Float32Array } }) => void;
+  type FakeCaptureCb = (ev: {
+    inputBuffer: { sampleRate: number; getChannelData: () => Float32Array };
+  }) => void;
   const captureHolder: { fn: FakeCaptureCb | null } = { fn: null };
   const fakeCtx = {
     state: 'running',
@@ -1612,7 +1727,11 @@ test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFa
       disconnect: () => undefined,
       getFloatTimeDomainData: () => undefined,
     }),
-    createGain: () => ({ gain: { value: 1 }, connect: () => undefined, disconnect: () => undefined }),
+    createGain: () => ({
+      gain: { value: 1 },
+      connect: () => undefined,
+      disconnect: () => undefined,
+    }),
     createScriptProcessor: () => {
       const node = {
         onaudioprocess: null as FakeCaptureCb | null,
@@ -1630,7 +1749,11 @@ test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFa
     audioCtx: fakeCtx,
     rawMicStream: { getAudioTracks: () => [rawTrack] } as unknown as MediaStream,
     onEarlySpeechReady: (p) =>
-      earlyPayloads.push({ frames: p.frames, durationMs: p.durationMs, wavLen: p.wavBase64.length }),
+      earlyPayloads.push({
+        frames: p.frames,
+        durationMs: p.durationMs,
+        wavLen: p.wavBase64.length,
+      }),
   });
 
   assert.ok(captureHolder.fn, 'immediate ScriptProcessor capture must be attached at t=0');
@@ -1643,11 +1766,19 @@ test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFa
     captureHolder.fn({ inputBuffer: { sampleRate: 16_000, getChannelData: () => quietFloat } });
   }
 
-  assert.equal(earlyPayloads.length, 1, 'onEarlySpeechReady must fire once after ~440ms post-speech pause');
+  assert.equal(
+    earlyPayloads.length,
+    1,
+    'onEarlySpeechReady must fire once after ~440ms post-speech pause',
+  );
   assert.ok((earlyPayloads[0]?.wavLen ?? 0) > 100);
 
   const committed = bridge.commitForFastTranscribe(fakeSender);
   assert.equal(committed.mode, 'use_early');
-  assert.deepEqual(replacedTracks, [rawTrack], 'replaceTrack must hot-swap raw hardware mic at 0ms');
+  assert.deepEqual(
+    replacedTracks,
+    [rawTrack],
+    'replaceTrack must hot-swap raw hardware mic at 0ms',
+  );
   bridge.dispose();
 });

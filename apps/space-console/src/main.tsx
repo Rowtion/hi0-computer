@@ -36,7 +36,11 @@ function applyInitialTheme(): void {
   window.hi0Native?.setTheme?.(resolved);
 }
 
-if (typeof document !== 'undefined' && typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)) {
+if (
+  typeof document !== 'undefined' &&
+  typeof navigator !== 'undefined' &&
+  /Windows/i.test(navigator.userAgent)
+) {
   document.documentElement.dataset.os = 'windows';
 }
 

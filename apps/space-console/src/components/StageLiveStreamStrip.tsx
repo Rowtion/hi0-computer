@@ -4,6 +4,7 @@ import type { LiveActivityEntry } from '../types/activity';
 import { useI18n } from '../i18n';
 import './stage-live-stream.css';
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ANSI terminal escape sequences
 const ANSI_STRIP_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
 export function extractLiveTailLines(entry: LiveActivityEntry | null, maxLines = 2): string[] {
@@ -35,7 +36,11 @@ export function StageLiveStreamStrip({
 }: StageLiveStreamStripProps) {
   const { t } = useI18n();
 
-  const lines = useMemo(() => extractLiveTailLines(entry, 2), [entry?.actionId, entry?.outputTail, entry?.command]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
+  const lines = useMemo(
+    () => extractLiveTailLines(entry, 2),
+    [entry?.actionId, entry?.outputTail, entry?.command],
+  );
 
   if (!visible || !entry || lines.length === 0) return null;
 

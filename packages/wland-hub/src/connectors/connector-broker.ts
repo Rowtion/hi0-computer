@@ -37,10 +37,7 @@ export interface ConnectorToolDefinition {
   ) => boolean;
   summarizeCall?: (args: Record<string, unknown>) => string;
   inputSchema: ConnectorToolSchema;
-  execute: (
-    args: Record<string, unknown>,
-    ctx: ConnectorToolExecutionContext,
-  ) => Promise<unknown>;
+  execute: (args: Record<string, unknown>, ctx: ConnectorToolExecutionContext) => Promise<unknown>;
 }
 
 export interface ConnectorToolSearchHit {
@@ -56,11 +53,7 @@ export interface ConnectorToolSearchHit {
 }
 
 export type ConnectorApprovalStatus =
-  | 'pending'
-  | 'approved'
-  | 'consumed'
-  | 'denied'
-  | 'invalidated';
+  'pending' | 'approved' | 'consumed' | 'denied' | 'invalidated';
 
 export interface ConnectorApprovalItem {
   id: string;
@@ -386,7 +379,9 @@ export class ConnectorApprovalLedger {
         existing.tool === input.tool &&
         existing.argHash === argHash &&
         existing.status === 'approved' &&
-        (existing.sessionId === scopeSession || existing.sessionId === null || scopeSession === null)
+        (existing.sessionId === scopeSession ||
+          existing.sessionId === null ||
+          scopeSession === null)
       ) {
         existing.status = 'consumed';
         existing.consumedAt = Date.now();
@@ -484,11 +479,7 @@ export class ConnectorApprovalLedger {
     });
   }
 
-  decide(
-    id: string,
-    decision: 'approve' | 'deny',
-    reason?: string,
-  ): ConnectorApprovalItem {
+  decide(id: string, decision: 'approve' | 'deny', reason?: string): ConnectorApprovalItem {
     const item = this.items.get(id);
     if (!item) {
       const err = new Error(`Connector approval not found: ${id}`) as Error & {
@@ -617,7 +608,10 @@ export class ConnectorBroker {
       const nameTokens = tokenizeForBm25(`${tool.name} ${tool.title}`);
       const kwTokens = tokenizeForBm25(`${tool.connector} ${tool.keywords.join(' ')}`);
       const schemaText = Object.entries(tool.inputSchema.properties)
-        .map(([propName, spec]) => `${propName} ${typeof spec.description === 'string' ? spec.description : ''}`)
+        .map(
+          ([propName, spec]) =>
+            `${propName} ${typeof spec.description === 'string' ? spec.description : ''}`,
+        )
         .join(' ');
       const bodyTokens = tokenizeForBm25(`${tool.description} ${schemaText}`);
 
@@ -709,8 +703,7 @@ export class ConnectorBroker {
         if (termFreq <= 0) continue;
         const docFreq = df.get(qTok) ?? 0;
         const idf = Math.log(1 + (totalDocs - docFreq + 0.5) / (docFreq + 0.5));
-        const normDenom =
-          termFreq + BM25_K1 * (1 - BM25_B + BM25_B * (doc.length / avgDocLen));
+        const normDenom = termFreq + BM25_K1 * (1 - BM25_B + BM25_B * (doc.length / avgDocLen));
         score += idf * ((termFreq * (BM25_K1 + 1)) / normDenom);
       }
       // Substring bonus for exact tool-name prefix/fragment matches
@@ -777,9 +770,7 @@ export class ConnectorBroker {
     }
 
     const args =
-      input.args && typeof input.args === 'object' && !Array.isArray(input.args)
-        ? input.args
-        : {};
+      input.args && typeof input.args === 'object' && !Array.isArray(input.args) ? input.args : {};
     const sessionId = input.sessionId ?? null;
 
     if (toolDef.validateBeforeApproval) {

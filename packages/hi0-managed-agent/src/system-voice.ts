@@ -4,20 +4,10 @@ import {
   type AgentOrbPreset,
   type AgentOrbSilhouette,
 } from './desktop-customization.js';
-import {
-  normalizeSubtitleStylePatch,
-  type LiveSubtitleStylePatch,
-} from './subtitle-style.js';
+import { normalizeSubtitleStylePatch, type LiveSubtitleStylePatch } from './subtitle-style.js';
 
 export type Hi0LiveVoiceId =
-  | 'Zephyr'
-  | 'Aoede'
-  | 'Kore'
-  | 'Leda'
-  | 'Puck'
-  | 'Charon'
-  | 'Fenrir'
-  | 'Orus';
+  'Zephyr' | 'Aoede' | 'Kore' | 'Leda' | 'Puck' | 'Charon' | 'Fenrir' | 'Orus';
 
 export interface Hi0LiveVoiceDescriptor {
   id: Hi0LiveVoiceId;
@@ -184,7 +174,10 @@ export function resolveHi0VoiceSelection(
       lower,
     )
   ) {
-    if (/default|reset|默认/.test(lower) && normalizeExactHi0VoiceId(currentVoice) !== DEFAULT_HI0_LIVE_VOICE) {
+    if (
+      /default|reset|默认/.test(lower) &&
+      normalizeExactHi0VoiceId(currentVoice) !== DEFAULT_HI0_LIVE_VOICE
+    ) {
       return DEFAULT_HI0_LIVE_VOICE;
     }
     return pickRotatingVoice(GENERIC_VOICE_ROTATION, currentVoice);
@@ -194,13 +187,7 @@ export function resolveHi0VoiceSelection(
 }
 
 export type Hi0SettingsRouteTarget =
-  | 'general'
-  | 'appearance'
-  | 'agent'
-  | 'connectors'
-  | 'mcp'
-  | 'resources'
-  | 'close';
+  'general' | 'appearance' | 'agent' | 'connectors' | 'mcp' | 'resources' | 'close';
 
 export interface Hi0SystemControlPatch {
   inspect?: boolean;
@@ -231,7 +218,10 @@ const WALLPAPER_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; id: string }> = [
   { pattern: /^paper-morning$|paper|morning|晨纸|清晨|纸感/i, id: 'paper-morning' },
   { pattern: /^solid-dark$|pure[-_\s]?dark|纯黑|纯暗|暗色纯色/i, id: 'solid-dark' },
   { pattern: /^solid-light$|pure[-_\s]?light|纯白|纯亮|浅色纯色/i, id: 'solid-light' },
-  { pattern: /^random$|^next$|shuffle|change|switch|随机|换一张|换壁纸|下一张|换个背景/i, id: 'random' },
+  {
+    pattern: /^random$|^next$|shuffle|change|switch|随机|换一张|换壁纸|下一张|换个背景/i,
+    id: 'random',
+  },
 ];
 
 const ORB_PRESET_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; preset: AgentOrbPreset }> = [
@@ -427,9 +417,7 @@ export function normalizeHi0SystemControlPatch(
   if (args.subtitlesVisible !== undefined) flatSubCandidate.visible = args.subtitlesVisible;
   if (args.subtitleReset === true) flatSubCandidate.reset = true;
   const flatSubPatch =
-    Object.keys(flatSubCandidate).length > 0
-      ? normalizeSubtitleStylePatch(flatSubCandidate)
-      : null;
+    Object.keys(flatSubCandidate).length > 0 ? normalizeSubtitleStylePatch(flatSubCandidate) : null;
   if (nestedSubPatch || flatSubPatch) {
     patch.subtitles = { ...(nestedSubPatch ?? {}), ...(flatSubPatch ?? {}) };
     hasField = true;
@@ -492,7 +480,8 @@ export function normalizeHi0SystemControlPatch(
   if (orbBodyColor) {
     patch.orbBodyColor = orbBodyColor;
     if (!patch.orbPreset) {
-      patch.orbPreset = orbBodyColor === '#ffffff' ? 'cloud' : orbBodyColor === '#07080d' ? 'ink' : 'custom';
+      patch.orbPreset =
+        orbBodyColor === '#ffffff' ? 'cloud' : orbBodyColor === '#07080d' ? 'ink' : 'custom';
     }
     hasField = true;
   }
@@ -576,7 +565,9 @@ export function matchInstantLiveSystemReflex(
     const subPatch: LiveSubtitleStylePatch = {};
     const sigParts: string[] = [];
 
-    const pxMatch = /(?:字幕|subtitle|caption)[^\d]{0,12}(\d{2})\s*(?:px|像素|号)?/i.exec(compactZh);
+    const pxMatch = /(?:字幕|subtitle|caption)[^\d]{0,12}(\d{2})\s*(?:px|像素|号)?/i.exec(
+      compactZh,
+    );
     if (pxMatch) {
       const parsed = Number(pxMatch[1]);
       if (Number.isFinite(parsed) && parsed >= 16 && parsed <= 64) {

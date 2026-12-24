@@ -60,7 +60,10 @@ export function HandoffBanner({
       const isEmbedded = typeof window !== 'undefined' && window.parent && window.parent !== window;
       if (isEmbedded) {
         try {
-          window.parent.postMessage({ type: 'hi0:handoff-resumed', mode: data.mode ?? 'external_ready' }, '*');
+          window.parent.postMessage(
+            { type: 'hi0:handoff-resumed', mode: data.mode ?? 'external_ready' },
+            '*',
+          );
         } catch {
           // Ignore cross-origin postMessage restrictions
         }
@@ -100,16 +103,29 @@ export function HandoffBanner({
           exit={
             reduced
               ? { opacity: 0 }
-              : { opacity: 0, y: -8, scale: 0.97, transition: { duration: motionTokens.duration.fast } }
+              : {
+                  opacity: 0,
+                  y: -8,
+                  scale: 0.97,
+                  transition: { duration: motionTokens.duration.fast },
+                }
           }
           transition={
             reduced
               ? { duration: motionTokens.duration.instant }
-              : { default: motionTokens.spring.snappy, opacity: { duration: motionTokens.duration.fast } }
+              : {
+                  default: motionTokens.spring.snappy,
+                  opacity: { duration: motionTokens.duration.fast },
+                }
           }
         >
           <div className="hi0-handoff-bar">
-            <Hand size={14} strokeWidth={2.1} className="hi0-handoff-bar__icon" aria-hidden="true" />
+            <Hand
+              size={14}
+              strokeWidth={2.1}
+              className="hi0-handoff-bar__icon"
+              aria-hidden="true"
+            />
 
             <div className="hi0-handoff-bar__body">
               <span className="hi0-handoff-bar__reason" title={reason}>

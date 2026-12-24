@@ -1,13 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -15,15 +8,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
-import {
-  MacAppUpdater,
-} from '../src/app-updater.js';
+import { MacAppUpdater } from '../src/app-updater.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { validateHostBrowserCdpCommand } from '../src/host-browser-manager.js';
-import {
-  type HostBrowserLike,
-  normalizeHostBrowserUserUrl,
-} from '../src/host-browser-routes.js';
+import { type HostBrowserLike, normalizeHostBrowserUserUrl } from '../src/host-browser-routes.js';
 import { HostMcpRegistry } from '../src/host-mcp.js';
 import { OBSERVE_EXPRESSION } from '../src/runtime/cdp-dom-engine.js';
 import { createHubServer } from '../src/server.js';
@@ -53,7 +41,11 @@ function rawHttp(opts: {
   path: string;
   headers?: Record<string, string>;
   body?: string | Buffer;
-}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+}): Promise<{
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}> {
   return new Promise((resolve, reject) => {
     const req = httpRequest(
       {
@@ -86,7 +78,10 @@ function connectWs(
   headers?: Record<string, string>,
 ): Promise<{
   ws: WebSocket;
-  nextJson: (predicate?: (msg: Record<string, unknown>) => boolean, timeoutMs?: number) => Promise<Record<string, unknown>>;
+  nextJson: (
+    predicate?: (msg: Record<string, unknown>) => boolean,
+    timeoutMs?: number,
+  ) => Promise<Record<string, unknown>>;
   close: () => void;
 }> {
   return new Promise((resolve, reject) => {
@@ -128,7 +123,10 @@ function connectWs(
             }
           }
           return new Promise((res, rej) => {
-            const timer = setTimeout(() => rej(new Error('Timed out waiting for WS message')), timeoutMs);
+            const timer = setTimeout(
+              () => rej(new Error('Timed out waiting for WS message')),
+              timeoutMs,
+            );
             waiters.push({
               predicate,
               resolve: (msg) => {
@@ -232,7 +230,10 @@ test('P0-1 + D1: Dedicated preview origin is isolated from Hub, scopes tokens to
   const workspaceDir = join(tmpDir, 'workspace');
   mkdirSync(join(workspaceDir, 'app'), { recursive: true });
   mkdirSync(join(workspaceDir, 'other'), { recursive: true });
-  writeFileSync(join(workspaceDir, 'app', 'index.html'), '<h1>App</h1><script src="app.js"></script>');
+  writeFileSync(
+    join(workspaceDir, 'app', 'index.html'),
+    '<h1>App</h1><script src="app.js"></script>',
+  );
   writeFileSync(join(workspaceDir, 'app', 'app.js'), 'console.log("ok")');
   writeFileSync(join(workspaceDir, 'other', 'secret.html'), '<h1>SIBLING_SECRET</h1>');
   writeFileSync(join(workspaceDir, 'root.html'), '<h1>RootOnly</h1>');
@@ -252,9 +253,12 @@ test('P0-1 + D1: Dedicated preview origin is isolated from Hub, scopes tokens to
     assert.equal(hub.previewOrigin, `http://127.0.0.1:${hub.previewPort}`);
 
     // Legacy /api/space-preview/* on Hub port is permanently 410 Gone
-    const legacyRes = await fetch(`${hub.url}${LEGACY_SPACE_PREVIEW_ROUTE_PREFIX}deadbeef/app/index.html`, {
-      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
-    });
+    const legacyRes = await fetch(
+      `${hub.url}${LEGACY_SPACE_PREVIEW_ROUTE_PREFIX}deadbeef/app/index.html`,
+      {
+        headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+      },
+    );
     assert.equal(legacyRes.status, 410);
 
     // Open app/index.html via /api/browser/tabs/new -> URL must be on previewOrigin
@@ -275,12 +279,16 @@ test('P0-1 + D1: Dedicated preview origin is isolated from Hub, scopes tokens to
     const appToken = appUrl.pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
 
     // Same subtree asset succeeds
-    const assetRes = await fetch(`${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${appToken}/app/app.js`);
+    const assetRes = await fetch(
+      `${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${appToken}/app/app.js`,
+    );
     assert.equal(assetRes.status, 200);
     assert.equal(await assetRes.text(), 'console.log("ok")');
 
     // Sibling directory is rejected with 403 even with valid token
-    const siblingRes = await fetch(`${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${appToken}/other/secret.html`);
+    const siblingRes = await fetch(
+      `${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${appToken}/other/secret.html`,
+    );
     assert.equal(siblingRes.status, 403);
     assert.equal((await siblingRes.text()).includes('SIBLING_SECRET'), false);
 
@@ -295,9 +303,13 @@ test('P0-1 + D1: Dedicated preview origin is isolated from Hub, scopes tokens to
     });
     const rootUrl = new URL(((await openRoot.json()) as { url: string }).url);
     const rootToken = rootUrl.pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
-    const rootSelf = await fetch(`${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${rootToken}/root.html`);
+    const rootSelf = await fetch(
+      `${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${rootToken}/root.html`,
+    );
     assert.equal(rootSelf.status, 200);
-    const rootEscape = await fetch(`${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${rootToken}/app/index.html`);
+    const rootEscape = await fetch(
+      `${hub.previewOrigin}${SPACE_PREVIEW_ROUTE_PREFIX}${rootToken}/app/index.html`,
+    );
     assert.equal(rootEscape.status, 403);
 
     // Cross-origin request on preview server is blocked (403) while same-origin passes
@@ -315,7 +327,9 @@ test('P0-1 + D1: Dedicated preview origin is isolated from Hub, scopes tokens to
     assert.equal(sameOrigin.status, 200);
 
     // Bilingual Cloud/Abyss /new-tab served on previewOrigin
-    const zhDark = await fetch(`${hub.previewOrigin}${SPACE_PREVIEW_NEW_TAB_PATH}?theme=dark&locale=zh-Hans`);
+    const zhDark = await fetch(
+      `${hub.previewOrigin}${SPACE_PREVIEW_NEW_TAB_PATH}?theme=dark&locale=zh-Hans`,
+    );
     assert.equal(zhDark.status, 200);
     const zhHtml = await zhDark.text();
     assert.ok(zhHtml.includes('lang="zh-Hans"'));
@@ -438,7 +452,11 @@ test('P1-1 + D2: Hub Session Auth gates privileged HTTP/WS routes, supports one-
         params: {
           protocolVersion: '2025-03-26',
           clientInfo: { name: 'antigravity' },
-          capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } },
+          capabilities: {
+            extensions: {
+              'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+            },
+          },
         },
       }),
     });
@@ -460,7 +478,8 @@ test('P1-1 + D2: Hub Session Auth gates privileged HTTP/WS routes, supports one-
     const roGrantBody = (await roGrantRes.json()) as {
       result: { _meta?: { 'hi0/viewer'?: { token: string; canControl?: boolean } } };
     };
-    const roViewer = roGrantBody.result._meta?.['hi0/viewer']!;
+    const roViewer = roGrantBody.result._meta?.['hi0/viewer'];
+    assert.ok(roViewer);
     assert.equal(roViewer.canControl, false);
 
     const roMutation = await fetch(`${hub.url}/api/control/takeover`, {
@@ -521,7 +540,10 @@ test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-drive
       workspaceDir: join(tmpDir, 'ws'),
     });
     const appleArgs = appleDriver.buildContainerRunArgs();
-    assert.equal(appleArgs.some((a) => a.includes('SYS_ADMIN')), false);
+    assert.equal(
+      appleArgs.some((a) => a.includes('SYS_ADMIN')),
+      false,
+    );
 
     // Unprivileged local-service (`marimo`) delegates uninstall to guest launcher DELETE /apps/uninstall
     const marimoRes = await driver.uninstallApp('marimo');
@@ -533,7 +555,10 @@ test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-drive
     assert.equal(cliCalls.length, 0);
 
     // Verify vm-driver.ts coerces legacy shelluser -> guiuser, uses 0o755 dirs, and delegates Plan A setpriv cap-locking
-    const vmDriverSrc = readFileSync(fileURLToPath(new URL('../src/vm-driver.ts', import.meta.url)), 'utf8');
+    const vmDriverSrc = readFileSync(
+      fileURLToPath(new URL('../src/vm-driver.ts', import.meta.url)),
+      'utf8',
+    );
     const { GUEST_SETPRIV_ARGS } = await import('../src/vm-exec-security.js');
     assert.equal(vmDriverSrc.includes('0o777'), false);
     assert.match(vmDriverSrc, /requestedUser === 'shelluser' \? 'guiuser' : requestedUser/);
@@ -610,7 +635,11 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
           params: {
             protocolVersion: '2025-03-26',
             clientInfo: { name: 'antigravity' },
-            capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } },
+            capabilities: {
+              extensions: {
+                'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+              },
+            },
           },
         }),
       });
@@ -632,7 +661,7 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
       const grantBody = (await grantR.json()) as {
         result: { _meta?: { 'hi0/viewer'?: { token: string } } };
       };
-      const viewerTok = grantBody.result._meta?.['hi0/viewer']?.token!;
+      const viewerTok = grantBody.result._meta?.['hi0/viewer']?.token;
       assert.ok(viewerTok);
       await assert.rejects(
         () =>
@@ -802,7 +831,10 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
   for (const hash of WSL2_KERNEL_UPDATE_MSI_ALLOWED_SHA256) {
     assert.ok(script.toLowerCase().includes(hash.toLowerCase()));
   }
-  const wslDriverSrc = readFileSync(fileURLToPath(new URL('../src/wsl-vm-driver.ts', import.meta.url)), 'utf8');
+  const wslDriverSrc = readFileSync(
+    fileURLToPath(new URL('../src/wsl-vm-driver.ts', import.meta.url)),
+    'utf8',
+  );
   assert.ok(wslDriverSrc.includes('%SystemRoot%\\Temp'));
 });
 
@@ -832,7 +864,10 @@ test('P1-6 + P2s: retired demo routes return 404; wallpaper rejects spoofed HTML
   assert.equal(/[\u4e00-\u9fff]/.test(sysRoutesSrc), false);
 
   // uninstaller.ts uses exclusive 'wx' flag for temp script creation
-  const uninstallerSrc = readFileSync(fileURLToPath(new URL('../src/uninstaller.ts', import.meta.url)), 'utf8');
+  const uninstallerSrc = readFileSync(
+    fileURLToPath(new URL('../src/uninstaller.ts', import.meta.url)),
+    'utf8',
+  );
   assert.match(uninstallerSrc, /flag:\s*'wx'/);
 
   // Live Hub: retired demo routes, wallpaper magic-byte check, nosniff + sandbox CSP, zero-leak favicon
@@ -861,8 +896,8 @@ test('P1-6 + P2s: retired demo routes return 404; wallpaper rejects spoofed HTML
 
     // Valid PNG magic bytes -> 200, GET returns nosniff + sandbox CSP
     const validPng = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52,
     ]);
     const okWp = await fetch(`${hub.url}/api/wallpaper`, {
       method: 'POST',
@@ -909,9 +944,18 @@ test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config', () => {
   try {
     // resolveSafeSpacePath & safeRead/Write reject symlinks & dangling symlinks
     assert.throws(() => resolveSafeSpacePath(root, 'link.txt'), /symlink|escape|outside/i);
-    assert.throws(() => resolveSafeSpacePath(root, 'dirlink/newfile.txt'), /symlink|escape|outside/i);
-    assert.throws(() => safeReadFileNoFollow(join(root, 'link.txt')), /ELOOP|symlink|symbolic link/i);
-    assert.throws(() => safeWriteFileNoFollow(join(root, 'link.txt'), 'pwn'), /ELOOP|symlink|symbolic link/i);
+    assert.throws(
+      () => resolveSafeSpacePath(root, 'dirlink/newfile.txt'),
+      /symlink|escape|outside/i,
+    );
+    assert.throws(
+      () => safeReadFileNoFollow(join(root, 'link.txt')),
+      /ELOOP|symlink|symbolic link/i,
+    );
+    assert.throws(
+      () => safeWriteFileNoFollow(join(root, 'link.txt'), 'pwn'),
+      /ELOOP|symlink|symbolic link/i,
+    );
     assert.equal(safeReadFileNoFollow(join(root, 'good.txt')).data.toString('utf8'), 'INSIDE_DATA');
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -923,7 +967,10 @@ test('UX P0-1 + D11: Omnibar converts search queries & routes localhost:<port> v
   const search = normalizeHostBrowserUserUrl('weather in tokyo');
   assert.equal(search.ok, true);
   if (search.ok) {
-    assert.match(search.url, /^https:\/\/www\.google\.com\/search\?q=weather(\+|%20)in(\+|%20)tokyo/);
+    assert.match(
+      search.url,
+      /^https:\/\/www\.google\.com\/search\?q=weather(\+|%20)in(\+|%20)tokyo/,
+    );
   }
 
   // localhost:3000/app -> DevPortProxy http://3000.hi0.localhost:<hubPort>/app
@@ -947,10 +994,10 @@ test('UX P0-1 + D11: Omnibar converts search queries & routes localhost:<port> v
   });
 
   try {
-    const ws = await connectWs(
-      `ws://127.0.0.1:${hub.port}/ws/control`,
-      { Origin: hub.url, 'X-Hi0-Session-Token': hub.sessionToken },
-    );
+    const ws = await connectWs(`ws://127.0.0.1:${hub.port}/ws/control`, {
+      Origin: hub.url,
+      'X-Hi0-Session-Token': hub.sessionToken,
+    });
     try {
       const themeEvtP = ws.nextJson((m) => m.type === 'theme.changed');
       const themeRes = await fetch(`${hub.url}/api/system/theme`, {

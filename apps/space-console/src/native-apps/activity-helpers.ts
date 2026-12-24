@@ -166,10 +166,7 @@ export function resolveEntryOutputs(
 ): LiveWorkspaceOutput[] {
   const found: LiveWorkspaceOutput[] = [];
   const seen = new Set<string>();
-  const rawPaths = [
-    ...(entry.savedPath ? [entry.savedPath] : []),
-    ...(entry.workspaceDiff ?? []),
-  ];
+  const rawPaths = [...(entry.savedPath ? [entry.savedPath] : []), ...(entry.workspaceDiff ?? [])];
   for (const raw of rawPaths) {
     const cleaned = raw.replace(/^[+-~?]\s+/, '').trim();
     if (!cleaned) continue;

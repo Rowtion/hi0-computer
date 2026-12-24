@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,11 +23,7 @@ import {
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { runInit } from '../src/hi0-cli.js';
 import type { HostBrowserLike } from '../src/host-browser-routes.js';
-import {
-  getMcpPrompt,
-  MCP_PROMPTS,
-  readMcpResource,
-} from '../src/mcp-extensions.js';
+import { getMcpPrompt, MCP_PROMPTS, readMcpResource } from '../src/mcp-extensions.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { pruneThumbCacheDir } from '../src/routes/space-routes.js';
 import {
@@ -100,8 +105,16 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
     ['POST', '/api/wallpaper'],
     ['DELETE', '/api/wallpaper'],
   ] as const) {
-    assert.equal(isAllowedViewerApiRoute(method, path, true), false, `Must deny canControl=true on ${method} ${path}`);
-    assert.equal(isAllowedViewerApiRoute(method, path, false), false, `Must deny canControl=false on ${method} ${path}`);
+    assert.equal(
+      isAllowedViewerApiRoute(method, path, true),
+      false,
+      `Must deny canControl=true on ${method} ${path}`,
+    );
+    assert.equal(
+      isAllowedViewerApiRoute(method, path, false),
+      false,
+      `Must deny canControl=false on ${method} ${path}`,
+    );
   }
 
   for (const [method, path] of [
@@ -114,8 +127,16 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
     ['GET', '/api/outputs'],
     ['GET', '/api/wallpaper'],
   ] as const) {
-    assert.equal(isAllowedViewerApiRoute(method, path, true), true, `Must allow canControl=true on ${method} ${path}`);
-    assert.equal(isAllowedViewerApiRoute(method, path, false), true, `Must allow canControl=false on ${method} ${path}`);
+    assert.equal(
+      isAllowedViewerApiRoute(method, path, true),
+      true,
+      `Must allow canControl=true on ${method} ${path}`,
+    );
+    assert.equal(
+      isAllowedViewerApiRoute(method, path, false),
+      true,
+      `Must allow canControl=false on ${method} ${path}`,
+    );
   }
 
   for (const [method, path] of [
@@ -124,8 +145,16 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
     ['POST', '/api/control/takeover'],
     ['POST', '/api/control/handback'],
   ] as const) {
-    assert.equal(isAllowedViewerApiRoute(method, path, true), true, `Must allow canControl=true on ${method} ${path}`);
-    assert.equal(isAllowedViewerApiRoute(method, path, false), false, `Must deny canControl=false on ${method} ${path}`);
+    assert.equal(
+      isAllowedViewerApiRoute(method, path, true),
+      true,
+      `Must allow canControl=true on ${method} ${path}`,
+    );
+    assert.equal(
+      isAllowedViewerApiRoute(method, path, false),
+      false,
+      `Must deny canControl=false on ${method} ${path}`,
+    );
   }
 
   // Live Hub HTTP E2E verification with real MCP-minted rw + ro viewerTokens
@@ -145,9 +174,15 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
   });
 
   try {
-    const adminHdr = { 'Content-Type': 'application/json', 'X-Hi0-Session-Token': hub.sessionToken };
+    const adminHdr = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
 
-    async function mintViewerToken(id: string, trustLevel: 'collaborator' | 'readonly'): Promise<string> {
+    async function mintViewerToken(
+      id: string,
+      trustLevel: 'collaborator' | 'readonly',
+    ): Promise<string> {
       const uRes = await fetch(`${hub.url}/api/users`, {
         method: 'POST',
         headers: adminHdr,
@@ -165,7 +200,9 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
             protocolVersion: '2025-03-26',
             clientInfo: { name: 'antigravity' },
             capabilities: {
-              extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+              extensions: {
+                'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+              },
             },
           },
         }),
@@ -204,20 +241,46 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
       const hdr = { 'X-Hi0-Viewer-Token': tok };
       const jsonHdr = { 'Content-Type': 'application/json', ...hdr };
 
-      assert.equal((await fetch(`${hub.url}/api/mcp/clients`, { headers: hdr })).status, 403, `${label} GET /api/mcp/clients`);
       assert.equal(
-        (await fetch(`${hub.url}/api/system/preferences`, { method: 'PUT', headers: jsonHdr, body: '{}' })).status,
+        (await fetch(`${hub.url}/api/mcp/clients`, { headers: hdr })).status,
+        403,
+        `${label} GET /api/mcp/clients`,
+      );
+      assert.equal(
+        (
+          await fetch(`${hub.url}/api/system/preferences`, {
+            method: 'PUT',
+            headers: jsonHdr,
+            body: '{}',
+          })
+        ).status,
         403,
         `${label} PUT /api/system/preferences`,
       );
       assert.equal(
-        (await fetch(`${hub.url}/api/system/uninstall`, { method: 'POST', headers: jsonHdr, body: '{"confirm":true}' })).status,
+        (
+          await fetch(`${hub.url}/api/system/uninstall`, {
+            method: 'POST',
+            headers: jsonHdr,
+            body: '{"confirm":true}',
+          })
+        ).status,
         403,
         `${label} POST /api/system/uninstall`,
       );
-      assert.equal((await fetch(`${hub.url}/api/users`, { headers: hdr })).status, 403, `${label} GET /api/users`);
       assert.equal(
-        (await fetch(`${hub.url}/api/space/select`, { method: 'POST', headers: jsonHdr, body: '{}' })).status,
+        (await fetch(`${hub.url}/api/users`, { headers: hdr })).status,
+        403,
+        `${label} GET /api/users`,
+      );
+      assert.equal(
+        (
+          await fetch(`${hub.url}/api/space/select`, {
+            method: 'POST',
+            headers: jsonHdr,
+            body: '{}',
+          })
+        ).status,
         403,
         `${label} POST /api/space/select`,
       );
@@ -438,9 +501,15 @@ test('Wave 2: MCP / Code Mode contracts (human_takeover payment/other, ui_type s
 
   try {
     // ui_type accepts submit: true AND pressEnter: true
-    const typeSubmitRes = await runtime.executeTool('ui_type', { text: 'hello world', submit: true });
+    const typeSubmitRes = await runtime.executeTool('ui_type', {
+      text: 'hello world',
+      submit: true,
+    });
     assert.equal(typeSubmitRes.ok, true);
-    const typeEnterRes = await runtime.executeTool('ui_type', { text: 'second line', pressEnter: true });
+    const typeEnterRes = await runtime.executeTool('ui_type', {
+      text: 'second line',
+      pressEnter: true,
+    });
     assert.equal(typeEnterRes.ok, true);
     assert.deepEqual(typeCalls, [
       { text: 'hello world', pressEnter: true },
@@ -448,16 +517,27 @@ test('Wave 2: MCP / Code Mode contracts (human_takeover payment/other, ui_type s
     ]);
 
     // ui_screenshot accepts target: 'window' AND legacy scope: 'desktop'
-    const shotTarget = await runtime.executeTool('ui_screenshot', { target: 'window', app: 'foot' });
+    const shotTarget = await runtime.executeTool('ui_screenshot', {
+      target: 'window',
+      app: 'foot',
+    });
     assert.equal(shotTarget.ok, true);
     const shotScope = await runtime.executeTool('ui_screenshot', { scope: 'desktop' });
     assert.equal(shotScope.ok, true);
     assert.equal(screenshotRefs.length, 2);
     assert.ok(screenshotRefs[0] !== null, 'target="window" must pass window ref to screenshotPng');
-    assert.equal(screenshotRefs[1], null, 'scope="desktop" must pass no window ref to screenshotPng');
+    assert.equal(
+      screenshotRefs[1],
+      null,
+      'scope="desktop" must pass no window ref to screenshotPng',
+    );
 
     // ui_pointer maps right_click -> click with button="right"
-    const rcRes = await runtime.executeTool('ui_pointer', { action: 'right_click', x: 100, y: 200 });
+    const rcRes = await runtime.executeTool('ui_pointer', {
+      action: 'right_click',
+      x: 100,
+      y: 200,
+    });
     assert.equal(rcRes.ok, true);
     assert.equal(pointerCalls.length, 1);
     assert.equal(pointerCalls[0]?.action, 'click');
@@ -534,8 +614,14 @@ test('Wave 2: Egress proxy container gateway env wiring across Apple/Docker/WSL 
     assert.ok(appleArgs.includes('HTTP_PROXY=http://192.168.64.1:18888'));
     assert.ok(appleArgs.includes('HTTPS_PROXY=http://192.168.64.1:18888'));
     assert.ok(appleArgs.includes('HI0_HOST_GATEWAY_IP=192.168.64.1'));
-    assert.equal(appleArgs.some((a) => a.includes('SYS_ADMIN')), false);
-    assert.equal(appleArgs.some((a) => a.includes('/var/lib/hi0-browser-profile')), false);
+    assert.equal(
+      appleArgs.some((a) => a.includes('SYS_ADMIN')),
+      false,
+    );
+    assert.equal(
+      appleArgs.some((a) => a.includes('/var/lib/hi0-browser-profile')),
+      false,
+    );
 
     const docker = new DockerVmDriver({ baseDataDir: dir });
     docker.setEgressProxyEndpoint(endpoint);

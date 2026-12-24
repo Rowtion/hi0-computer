@@ -66,7 +66,11 @@ hi0.result({"windowCount": len(info["windows"]), "ok": True})
           return { id: req.id, ok: true, data: { windows: [{ id: 'w1' }, { id: 'w2' }] } };
         }
         if (req.method === '__hi0_deliver__') {
-          return { id: req.id, ok: true, data: { path: 'out/model.xlsx', title: String(req.params.title) } };
+          return {
+            id: req.id,
+            ok: true,
+            data: { path: 'out/model.xlsx', title: String(req.params.title) },
+          };
         }
         return { id: req.id, ok: true, data: {} };
       },
@@ -106,7 +110,8 @@ return { apps: apps.count, files: files.items.length };
 `,
       onRpcCall: async (req) => {
         if (req.method === 'app_list') return { id: req.id, ok: true, data: { count: 3 } };
-        if (req.method === 'workspace_files') return { id: req.id, ok: true, data: { items: ['a', 'b'] } };
+        if (req.method === 'workspace_files')
+          return { id: req.id, ok: true, data: { items: ['a', 'b'] } };
         return { id: req.id, ok: true, data: {} };
       },
     });
@@ -203,7 +208,11 @@ test('Hub MCP exposes 4-tool Code Mode by default, executes hi0_execute end-to-e
     const regJson = (await reg.json()) as { token?: string };
     assert.ok(regJson.token);
 
-    const mcpPost = async (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
+    const mcpPost = async (
+      method: string,
+      params: Record<string, unknown> = {},
+      sessionId?: string,
+    ) => {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${regJson.token}`,
@@ -248,7 +257,7 @@ test('Hub MCP exposes 4-tool Code Mode by default, executes hi0_execute end-to-e
       init.sessionId,
     );
     const guiSearchJson = JSON.parse(
-      ((guiSearchRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? ''),
+      (guiSearchRes.body.result?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? '',
     ) as { ok: boolean; data?: { recipes?: Array<{ id: string; language: string }> } };
     const guiRecipe = guiSearchJson.data?.recipes?.find((r) => r.id === 'gui_loop_automation');
     assert.ok(guiRecipe, 'Expected gui_loop_automation recipe');
@@ -265,8 +274,12 @@ test('Hub MCP exposes 4-tool Code Mode by default, executes hi0_execute end-to-e
       },
       init.sessionId,
     );
-    const searchText = ((searchRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
-    const searchJson = JSON.parse(searchText) as { ok: boolean; data?: { recipes?: Array<{ id: string }>; sdkReference?: string } };
+    const searchText =
+      (searchRes.body.result?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? '';
+    const searchJson = JSON.parse(searchText) as {
+      ok: boolean;
+      data?: { recipes?: Array<{ id: string }>; sdkReference?: string };
+    };
     assert.equal(searchJson.ok, true);
     assert.equal(searchJson.data?.recipes?.[0]?.id, 'spreadsheet_calc');
     assert.match(searchJson.data?.sdkReference ?? '', /hi0\.deliver/);
@@ -292,7 +305,8 @@ hi0.result({"seedLen": len(str(seed.get("content", "")))})
       },
       init.sessionId,
     );
-    const execText = ((execRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    const execText =
+      (execRes.body.result?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? '';
     const execJson = JSON.parse(execText) as {
       ok: boolean;
       data?: {
@@ -340,7 +354,8 @@ hi0.result({"seedLen": len(str(seed.get("content", "")))})
     assert.equal(lockRes.ok, true);
 
     const abortedResp = await longCallPromise;
-    const abortedText = ((abortedResp.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    const abortedText =
+      (abortedResp.body.result?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? '';
     const abortedJson = JSON.parse(abortedText) as { ok: boolean; error?: { code: string } };
     assert.equal(abortedJson.ok, false);
     assert.equal(abortedJson.error?.code, 'HUMAN_IN_CONTROL');
@@ -360,7 +375,11 @@ test('Hub always exposes 4-tool Code Mode on /api/mcp/tools (legacy external exp
     const res = await fetch(`${hub.url}/api/mcp/tools`, {
       headers: { 'X-Hi0-Session-Token': hub.sessionToken },
     });
-    const body = (await res.json()) as { ok: boolean; mode: string; tools: Array<{ name: string }> };
+    const body = (await res.json()) as {
+      ok: boolean;
+      mode: string;
+      tools: Array<{ name: string }>;
+    };
     assert.equal(body.ok, true);
     assert.equal(body.mode, 'code');
     assert.deepEqual(
@@ -481,7 +500,9 @@ hi0.result({"localWait": w1.get("local")})
         }),
       });
       assert.equal(searchRes.status, 200);
-      const searchRpc = (await searchRes.json()) as { result: { content: Array<{ text: string }> } };
+      const searchRpc = (await searchRes.json()) as {
+        result: { content: Array<{ text: string }> };
+      };
       const searchData = JSON.parse(searchRpc.result.content[0].text) as {
         ok: boolean;
         data?: {
@@ -582,7 +603,9 @@ test('hi0_execute injects UI_UNCHANGED_AFTER_ACTIONS warning when UI input loops
       activityLog: [],
       activeCodeModeAborts: new Set(),
       getMcpRuntime: () =>
-        fakeMcpRuntime as unknown as ReturnType<typeof import('../src/mcp-runtime.js').createMcpRuntime>,
+        fakeMcpRuntime as unknown as ReturnType<
+          typeof import('../src/mcp-runtime.js').createMcpRuntime
+        >,
       getShadow: () => undefined,
       getSessionTracker: () => null,
       getCurrentSpaceState: () => ({ spaceDir: tmp, linkedFolders: [] }),
@@ -674,7 +697,8 @@ test('hi0.ui.eval evaluates live JS over container/host CDP, redacts secrets, an
     const shellRuns = new ShellRunRegistry();
     const declaredOutputs = new DeclaredOutputsStore({ getSpaceDir: () => tmp });
 
-    const cdpCalls: Array<{ method: string; params?: Record<string, unknown>; targetId?: string }> = [];
+    const cdpCalls: Array<{ method: string; params?: Record<string, unknown>; targetId?: string }> =
+      [];
     const runtime = createMcpRuntime({
       arbiter,
       workspaceDir: tmp,
@@ -862,7 +886,10 @@ hi0.result({"c1": c1, "c2": c2, "p1": p1})
       { userId: 'admin', trustedInternalAdmin: true },
     );
     assert.equal(clickPressRes.ok, true, JSON.stringify(clickPressRes));
-    const cpOut = (clickPressRes.data as Record<string, unknown>).result as Record<string, Record<string, unknown>>;
+    const cpOut = (clickPressRes.data as Record<string, unknown>).result as Record<
+      string,
+      Record<string, unknown>
+    >;
     assert.equal(cpOut.c1.x, 686);
     assert.equal(cpOut.c1.y, 335);
     assert.equal(cpOut.c2.x, 686);

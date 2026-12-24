@@ -200,9 +200,7 @@ test('DesktopWidgetLayer keeps Day-0 empty null invariant, renders intelligent-u
 
   // Day-0 pure stage: 0 widgets => empty string
   assert.equal(
-    renderToStaticMarkup(
-      React.createElement(DesktopWidgetLayer, { ...baseProps, widgets: [] }),
-    ),
+    renderToStaticMarkup(React.createElement(DesktopWidgetLayer, { ...baseProps, widgets: [] })),
     '',
   );
 
@@ -377,7 +375,10 @@ test('custom-html desktop widgets enforce strict CSP, referrerPolicy=no-referrer
     resolve(consoleRoot, 'src/managed-agent/ManagedQuestionCard.tsx'),
     'utf8',
   );
-  assert.match(qCardSrc, /import\s*\{\s*isTrustedPhysicalEvent\s*\}\s*from '\.\.\/agent-island\/NeedsYouTray'/);
+  assert.match(
+    qCardSrc,
+    /import\s*\{\s*isTrustedPhysicalEvent\s*\}\s*from '\.\.\/agent-island\/NeedsYouTray'/,
+  );
   const guardMatches = qCardSrc.match(/isTrustedPhysicalEvent\(/g) ?? [];
   assert.ok(
     guardMatches.length >= 4,

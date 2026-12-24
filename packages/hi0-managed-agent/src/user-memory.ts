@@ -40,8 +40,7 @@ export interface ManagedHistoryRecallItem {
   createdAtIso: string;
 }
 
-const CJK_RUN_RE =
-  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g;
+const CJK_RUN_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g;
 const LATIN_TOKEN_RE = /[A-Za-z0-9][A-Za-z0-9_.-]{0,47}/g;
 const HAN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
 const KANA_RE = /[\u3040-\u30ff]/g;

@@ -313,7 +313,11 @@ export function formatLiveExecutionSnapshot(snapshot: ManagedLiveExecutionSnapsh
   if (recent.length > 0) {
     lines.push('<recent_conversation>');
     for (const msg of recent) {
-      const roleTag = msg.sidecar ? `${msg.role}(sidecar)` : msg.mode ? `${msg.role}(${msg.mode})` : msg.role;
+      const roleTag = msg.sidecar
+        ? `${msg.role}(sidecar)`
+        : msg.mode
+          ? `${msg.role}(${msg.mode})`
+          : msg.role;
       const body = clipHead(msg.text.replace(/\s+/g, ' '), 360);
       const toolsNote =
         msg.toolTraces && msg.toolTraces.length > 0
@@ -408,9 +412,7 @@ function buildSidecarPromptInput(
 
   for (const img of images) {
     if (!img?.data) continue;
-    const cleanBase64 = img.data
-      .replace(/^data:[^;,]+;base64,/i, '')
-      .replace(/\s+/g, '');
+    const cleanBase64 = img.data.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
     if (!cleanBase64) continue;
     blocks.push({
       type: 'image',
@@ -436,10 +438,7 @@ export class ManagedDuplexSidecar {
   private readonly sidecarDurability = memory();
   private readonly googleToolImages = new GoogleToolImageRegistry();
   private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
-  private readonly activeGoogleWireModels = new Map<
-    string,
-    { model: string; startedAt: number }
-  >();
+  private readonly activeGoogleWireModels = new Map<string, { model: string; startedAt: number }>();
   private readonly unsupportedLowEffort = new Set<string>();
   private readonly activeQueries = new Map<string, AbortController>();
 
@@ -471,10 +470,7 @@ export class ManagedDuplexSidecar {
     return `${providerId}::${model.trim().toLowerCase()}`;
   }
 
-  private async emit(
-    sessionId: string,
-    payload: ManagedSessionEventPayload,
-  ): Promise<void> {
+  private async emit(sessionId: string, payload: ManagedSessionEventPayload): Promise<void> {
     await this.options.emitEvent?.(sessionId, payload);
   }
 
@@ -518,9 +514,7 @@ export class ManagedDuplexSidecar {
       }
       const loadCreds = async () => {
         const latest =
-          this.latestConfig?.providerId === oauthProvider
-            ? this.latestConfig.oauth
-            : config.oauth;
+          this.latestConfig?.providerId === oauthProvider ? this.latestConfig.oauth : config.oauth;
         if (!latest?.accessToken) {
           throw new Error(`Missing OAuth credentials for provider "${oauthProvider}".`);
         }
@@ -660,10 +654,11 @@ export class ManagedDuplexSidecar {
         ...(hasApiKey
           ? {
               credentials: async () => ({
-                apiKey:
-                  ((this.latestConfig?.providerId === config.providerId
+                apiKey: (
+                  (this.latestConfig?.providerId === config.providerId
                     ? this.latestConfig.apiKey
-                    : config.apiKey) ?? apiKey).trim(),
+                    : config.apiKey) ?? apiKey
+                ).trim(),
               }),
             }
           : {}),
@@ -750,8 +745,7 @@ export class ManagedDuplexSidecar {
       const config = await this.options.resolveProviderConfig(input.sessionId);
       const preset = getManagedProviderPreset(config.providerId);
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-      const isNativeGoogle =
-        config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+      const isNativeGoogle = config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
       const activeModel = isNativeGoogle
         ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
           ? GOOGLE_ROUTED_FAST_MODEL
@@ -950,12 +944,10 @@ export class ManagedDuplexSidecar {
 
     try {
       const config =
-        input.providerConfigOverride ??
-        (await this.options.resolveProviderConfig(input.sessionId));
+        input.providerConfigOverride ?? (await this.options.resolveProviderConfig(input.sessionId));
       const preset = getManagedProviderPreset(config.providerId);
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-      const isNativeGoogle =
-        config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+      const isNativeGoogle = config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
       const activeModel = isNativeGoogle
         ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
           ? GOOGLE_ROUTED_FRONTIER_MODEL

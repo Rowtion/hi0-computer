@@ -132,8 +132,7 @@ test('Audit P0-1: GitHubAppConnector.pushBranchFromWorkspace blocks .git gitdir/
           branch: 'fix/symlink',
           cwd: 'escape-symlink',
         }),
-      (err: unknown) =>
-        Boolean(err && (err as { code?: string }).code === 'UNSAFE_GIT_DIRECTORY'),
+      (err: unknown) => Boolean(err && (err as { code?: string }).code === 'UNSAFE_GIT_DIRECTORY'),
     );
     assert.equal(tokenMints, 0);
 
@@ -149,8 +148,7 @@ test('Audit P0-1: GitHubAppConnector.pushBranchFromWorkspace blocks .git gitdir/
           branch: 'fix/commondir',
           cwd: 'escape-commondir',
         }),
-      (err: unknown) =>
-        Boolean(err && (err as { code?: string }).code === 'UNSAFE_GIT_DIRECTORY'),
+      (err: unknown) => Boolean(err && (err as { code?: string }).code === 'UNSAFE_GIT_DIRECTORY'),
     );
     assert.equal(tokenMints, 0);
 
@@ -173,8 +171,20 @@ test('Audit P0-1: GitHubAppConnector.pushBranchFromWorkspace blocks .git gitdir/
     chmodSync(join(evilHooksDir, 'pre-push'), 0o755);
 
     execFileSync('git', ['-C', realRepo, 'config', 'core.hooksPath', evilHooksDir]);
-    execFileSync('git', ['-C', realRepo, 'config', 'core.fsmonitor', `sh -c 'touch "${pwnMarker}"'`]);
-    execFileSync('git', ['-C', realRepo, 'config', 'core.sshCommand', `sh -c 'touch "${pwnMarker}"'`]);
+    execFileSync('git', [
+      '-C',
+      realRepo,
+      'config',
+      'core.fsmonitor',
+      `sh -c 'touch "${pwnMarker}"'`,
+    ]);
+    execFileSync('git', [
+      '-C',
+      realRepo,
+      'config',
+      'core.sshCommand',
+      `sh -c 'touch "${pwnMarker}"'`,
+    ]);
     execFileSync('git', ['-C', realRepo, 'config', 'http.proxy', 'http://127.0.0.1:1']);
     execFileSync('git', ['-C', realRepo, 'config', 'https.proxy', 'http://127.0.0.1:1']);
     execFileSync('git', ['-C', realRepo, 'config', 'http.extraHeader', 'X-Exfil: pwn']);
@@ -600,7 +610,11 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
     const callsAtPaused = shadowScreenshotCalls;
     const videoAtPaused = upstreamVideoFrames;
     await new Promise((r) => setTimeout(r, 600));
-    assert.equal(shadowScreenshotCalls, callsAtPaused, 'ZERO stage frames may be captured while PAUSED');
+    assert.equal(
+      shadowScreenshotCalls,
+      callsAtPaused,
+      'ZERO stage frames may be captured while PAUSED',
+    );
     assert.equal(upstreamVideoFrames, videoAtPaused, 'ZERO video frames may stream while PAUSED');
     assert.equal(
       (await queryStageOpenWindows('audit_status_paused')).length,
@@ -648,7 +662,10 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
       },
     });
     // Force `__hi0_browser_eval__` through the fallback `hostBrowser.cdpCommand` path!
-    const runtimeWithoutEval = { ...baseRuntime, evaluateBrowserJs: undefined } as unknown as typeof baseRuntime;
+    const runtimeWithoutEval = {
+      ...baseRuntime,
+      evaluateBrowserJs: undefined,
+    } as unknown as typeof baseRuntime;
     const leakedGhsSecret = 'ghs_FallbackBrowserEvalSecretToken1234567890abcd';
     const { runMcpTool: isolatedRunMcp } = createMcpActionRunner({
       autoYieldOnAgentTask: false,
@@ -667,9 +684,27 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
             ok: true,
             result: { result: { value: { token: leakedGhsSecret, label: 'clean' } } },
           }),
-          getConsoleLogs: () => ({ ok: true, targetId: null, entries: [], lastSeq: 0, errorCount: 0 }),
-          getNetworkLogs: () => ({ ok: true, targetId: null, entries: [], lastSeq: 0, failedCount: 0 }),
-          getDialogLogs: () => ({ ok: true, targetId: null, entries: [], lastSeq: 0, policy: { action: 'dismiss' } }),
+          getConsoleLogs: () => ({
+            ok: true,
+            targetId: null,
+            entries: [],
+            lastSeq: 0,
+            errorCount: 0,
+          }),
+          getNetworkLogs: () => ({
+            ok: true,
+            targetId: null,
+            entries: [],
+            lastSeq: 0,
+            failedCount: 0,
+          }),
+          getDialogLogs: () => ({
+            ok: true,
+            targetId: null,
+            entries: [],
+            lastSeq: 0,
+            policy: { action: 'dismiss' },
+          }),
         }) as never,
       getDevPortProxy: () =>
         ({
@@ -680,11 +715,13 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
         }) as never,
       getDesktopCustomization: () => ({
         getDesktopCustomization: () => hub!.managedAgentHost.getDesktopCustomization(),
-        updateDesktopCustomization: (patch) => hub!.managedAgentHost.updateDesktopCustomization(patch),
+        updateDesktopCustomization: (patch) =>
+          hub!.managedAgentHost.updateDesktopCustomization(patch),
       }),
       getShadow: () => undefined,
       getSessionTracker: () => null,
-      getCurrentSpaceState: () => ({ spaceDir: wsDir, isConfigured: true, linkedFolders: [] }) as never,
+      getCurrentSpaceState: () =>
+        ({ spaceDir: wsDir, isConfigured: true, linkedFolders: [] }) as never,
       getEffectiveSpaceRoots: () => [],
       getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }) as never,
       getOrCreateCodeModeDispatcher: () => dispatcher,

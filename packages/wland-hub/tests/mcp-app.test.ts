@@ -91,7 +91,10 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
       plainToolsBody.result.tools.map((t) => t.name),
       ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
     );
-    assert.equal(plainToolsBody.result.tools.some((t) => t._meta !== undefined), false);
+    assert.equal(
+      plainToolsBody.result.tools.some((t) => t._meta !== undefined),
+      false,
+    );
 
     // 2. MCP Apps host (Antigravity) advertises io.modelcontextprotocol/ui capability
     const uiInit = await fetch(`${hub.url}/mcp?user=antigravity-test`, {
@@ -138,7 +141,10 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
       };
     };
     const toolsByName = new Map(uiToolsBody.result.tools.map((t) => [t.name, t]));
-    assert.deepEqual([...toolsByName.keys()], ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover']);
+    assert.deepEqual(
+      [...toolsByName.keys()],
+      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+    );
 
     const execTool = toolsByName.get('hi0_execute');
     assert.equal(execTool?.title, 'Hi0 Computer');
@@ -175,7 +181,9 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
         }>;
       };
     };
-    const appDescriptor = resListBody.result.resources.find((r) => r.uri === HI0_MCP_APP_RESOURCE_URI);
+    const appDescriptor = resListBody.result.resources.find(
+      (r) => r.uri === HI0_MCP_APP_RESOURCE_URI,
+    );
     assert.ok(appDescriptor);
     assert.equal(appDescriptor.mimeType, MCP_APP_MIME_TYPE);
     assert.ok(appDescriptor._meta?.ui?.csp?.frameDomains?.includes(`http://127.0.0.1:${hub.port}`));
@@ -226,7 +234,9 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
         isError: boolean;
         content: Array<{ type: string; text?: string }>;
         structuredContent?: { mode?: string };
-        _meta?: { 'hi0/viewer'?: { httpUrl: string; embedUrl: string; token: string; canControl: boolean } };
+        _meta?: {
+          'hi0/viewer'?: { httpUrl: string; embedUrl: string; token: string; canControl: boolean };
+        };
       };
     };
     assert.equal(launchBody.result.isError, false);
@@ -362,14 +372,24 @@ test('MCP Apps host profile routing distinguishes Antigravity, OpenAI (ChatGPT/C
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
     });
     const listBody = (await listRes.json()) as {
-      result: { tools: Array<{ name: string; inputSchema?: { required?: string[] }; _meta?: Record<string, unknown> }> };
+      result: {
+        tools: Array<{
+          name: string;
+          inputSchema?: { required?: string[] };
+          _meta?: Record<string, unknown>;
+        }>;
+      };
     };
     const toolsByName = new Map(listBody.result.tools.map((t) => [t.name, t]));
     assert.equal(toolsByName.size, 4);
     assert.equal(toolsByName.get('hi0_execute')?._meta, undefined);
     assert.equal(toolsByName.get('hi0_execute')?.inputSchema?.required?.includes('code'), true);
-    assert.deepEqual(toolsByName.get('hi0_screenshot')?._meta?.ui, { resourceUri: HI0_MCP_APP_RESOURCE_URI });
-    assert.deepEqual(toolsByName.get('human_takeover')?._meta?.ui, { resourceUri: HI0_MCP_APP_RESOURCE_URI });
+    assert.deepEqual(toolsByName.get('hi0_screenshot')?._meta?.ui, {
+      resourceUri: HI0_MCP_APP_RESOURCE_URI,
+    });
+    assert.deepEqual(toolsByName.get('human_takeover')?._meta?.ui, {
+      resourceUri: HI0_MCP_APP_RESOURCE_URI,
+    });
 
     // OpenAI ChatGPT / Codex host gets global + thread entrypoints on hi0_execute
     const regCodex = await fetch(`${hub.url}/api/users`, {
@@ -443,7 +463,11 @@ test('McpViewerGrantStore preserves predecessor during rotation grace window, re
   await new Promise((r) => setTimeout(r, 50));
 
   const rotated = store.issue('s-rot', 'antigravity', true);
-  assert.notEqual(rotated.token, first.token, 'Grant should rotate once remaining TTL <= reuseMargin');
+  assert.notEqual(
+    rotated.token,
+    first.token,
+    'Grant should rotate once remaining TTL <= reuseMargin',
+  );
   assert.ok(store.validate(rotated.token), 'New rotated grant must be valid');
   assert.ok(
     store.validate(first.token),

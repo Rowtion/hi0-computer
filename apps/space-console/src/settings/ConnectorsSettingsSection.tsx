@@ -11,15 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { isTrustedPhysicalEvent } from '../agent-island/NeedsYouTray';
-import {
-  Alert,
-  Badge,
-  Button,
-  Input,
-  PasswordField,
-  SegmentedControl,
-  Switch,
-} from '../ui';
+import { Alert, Badge, Button, Input, PasswordField, SegmentedControl, Switch } from '../ui';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
@@ -83,12 +75,7 @@ interface ConnectorApprovalPolicy {
   requireApprovalForAllWrites: boolean;
 }
 
-type ConnectorApprovalStatus =
-  | 'pending'
-  | 'approved'
-  | 'consumed'
-  | 'denied'
-  | 'invalidated';
+type ConnectorApprovalStatus = 'pending' | 'approved' | 'consumed' | 'denied' | 'invalidated';
 
 interface ConnectorApprovalItem {
   id: string;
@@ -169,10 +156,7 @@ const DEFAULT_POLICY: ConnectorApprovalPolicy = {
   requireApprovalForAllWrites: false,
 };
 
-export function ConnectorsSettingsSection({
-  active,
-  onChanged,
-}: ConnectorsSettingsSectionProps) {
+export function ConnectorsSettingsSection({ active, onChanged }: ConnectorsSettingsSectionProps) {
   const { t } = useI18n();
 
   const [github, setGithub] = useState<GitHubConnectorStatus>(DEFAULT_GITHUB);
@@ -322,7 +306,12 @@ export function ConnectorsSettingsSection({
 
   const handleSaveManualGitHub = async () => {
     const parsedId = Number(ghManualAppId.trim());
-    if (!Number.isInteger(parsedId) || parsedId <= 0 || !ghManualSlug.trim() || !ghManualPem.trim()) {
+    if (
+      !Number.isInteger(parsedId) ||
+      parsedId <= 0 ||
+      !ghManualSlug.trim() ||
+      !ghManualPem.trim()
+    ) {
       setErrorBanner(t('settings.connectors.saveError'));
       return;
     }
@@ -783,11 +772,7 @@ export function ConnectorsSettingsSection({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       {errorBanner ? (
-        <Alert
-          tone="danger"
-          title={errorBanner}
-          onDismiss={() => setErrorBanner(null)}
-        />
+        <Alert tone="danger" title={errorBanner} onDismiss={() => setErrorBanner(null)} />
       ) : null}
 
       {/* ==================== 1–3. Collapsible Agent-Identity Integrations ==================== */}
@@ -847,7 +832,8 @@ export function ConnectorsSettingsSection({
                     </span>
                     {github.gitAuthor ? (
                       <span className="hi0-macset__row-sub hi0-macset__mono">
-                        {t('settings.connectors.github.gitAuthorLabel')}: {github.gitAuthor.name} &lt;
+                        {t('settings.connectors.github.gitAuthorLabel')}: {github.gitAuthor.name}{' '}
+                        &lt;
                         {github.gitAuthor.email}&gt;
                       </span>
                     ) : null}
@@ -941,7 +927,14 @@ export function ConnectorsSettingsSection({
                     </div>
                   ) : (
                     <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '1fr 1fr',
+                          gap: 10,
+                          width: '100%',
+                        }}
+                      >
                         <Input
                           label={t('settings.connectors.github.appIdLabel')}
                           value={ghManualAppId}
@@ -973,7 +966,9 @@ export function ConnectorsSettingsSection({
                           size="sm"
                           variant="primary"
                           loading={ghBusy}
-                          disabled={!ghManualAppId.trim() || !ghManualSlug.trim() || !ghManualPem.trim()}
+                          disabled={
+                            !ghManualAppId.trim() || !ghManualSlug.trim() || !ghManualPem.trim()
+                          }
                           onClick={() => void handleSaveManualGitHub()}
                         >
                           {t('settings.connectors.github.saveManualAction')}
@@ -1002,10 +997,7 @@ export function ConnectorsSettingsSection({
                       }}
                     />
                   </div>
-                  <Badge
-                    size="sm"
-                    tone={github.allowedRepos.length > 0 ? 'info' : 'neutral'}
-                  >
+                  <Badge size="sm" tone={github.allowedRepos.length > 0 ? 'info' : 'neutral'}>
                     {github.allowedRepos.length > 0
                       ? t('settings.connectors.github.reposCountBadge', {
                           count: github.allowedRepos.length,
@@ -1103,7 +1095,9 @@ export function ConnectorsSettingsSection({
                 <MessageSquare size={15} />
               </span>
               <span className="hi0-macset__row-text">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+                >
                   <span className="hi0-macset__row-title">
                     {t('settings.connectors.slack.sectionTitle')}
                   </span>
@@ -1193,7 +1187,14 @@ export function ConnectorsSettingsSection({
               </div>
 
               <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 1fr',
+                    gap: 10,
+                    width: '100%',
+                  }}
+                >
                   <PasswordField
                     label={t('settings.connectors.slack.xappLabel')}
                     value={slackXappDraft}
@@ -1268,7 +1269,9 @@ export function ConnectorsSettingsSection({
                 <Send size={15} />
               </span>
               <span className="hi0-macset__row-text">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+                >
                   <span className="hi0-macset__row-title">
                     {t('settings.connectors.telegram.sectionTitle')}
                   </span>
@@ -1468,10 +1471,7 @@ export function ConnectorsSettingsSection({
                       }}
                     />
                   </div>
-                  <Badge
-                    size="sm"
-                    tone={telegram.allowedChatIds.length > 0 ? 'info' : 'neutral'}
-                  >
+                  <Badge size="sm" tone={telegram.allowedChatIds.length > 0 ? 'info' : 'neutral'}>
                     {telegram.allowedChatIds.length > 0
                       ? t('settings.connectors.telegram.chatsCountBadge', {
                           count: telegram.allowedChatIds.length,
@@ -1537,9 +1537,7 @@ export function ConnectorsSettingsSection({
         </div>
         <div className="hi0-macset__group">
           <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">
-              {t('settings.connectors.policy.mergePr')}
-            </span>
+            <span className="hi0-macset__row-title">{t('settings.connectors.policy.mergePr')}</span>
             <Switch
               checked={policy.requireApprovalForMergePr}
               aria-label={t('settings.connectors.policy.mergePr')}

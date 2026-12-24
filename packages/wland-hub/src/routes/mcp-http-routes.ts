@@ -1,10 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import {
-  CODE_MODE_TOOL_NAMES,
-  type McpToolName,
-  type ToolResponse,
-} from '@hi0/protocol';
+import { CODE_MODE_TOOL_NAMES, type McpToolName, type ToolResponse } from '@hi0/protocol';
 import type { ActivitySessionTracker } from '../activity.js';
 import type { InputArbiter } from '../arbiter.js';
 import { buildMcpServerInstructions } from '../code-mode-mcp.js';
@@ -90,10 +86,7 @@ export interface McpHttpRouteDeps {
     }>;
     revokeSession: (sessionKey: string) => void;
   };
-  osUsers: Pick<
-    OsUserManager,
-    'resolveByToken' | 'resolveExisting' | 'touch' | 'get'
-  > & {
+  osUsers: Pick<OsUserManager, 'resolveByToken' | 'resolveExisting' | 'touch' | 'get'> & {
     checkToolAccess?: OsUserManager['checkToolAccess'];
     claimAutoName?: OsUserManager['claimAutoName'];
   };
@@ -571,9 +564,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         deps.osUsers.touch(resolvedUser.id, false);
         sessionId = sessionId || randomUUID();
         const clientName =
-          (typeof info?.name === 'string' && info.name.trim()) ||
-          explicitClient ||
-          resolvedUser.id;
+          (typeof info?.name === 'string' && info.name.trim()) || explicitClient || resolvedUser.id;
         const mcpAppHostProfile: McpAppHostProfile = deps.mcpApp
           ? detectMcpAppHostProfile(params)
           : 'none';

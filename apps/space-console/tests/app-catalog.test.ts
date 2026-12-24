@@ -148,20 +148,30 @@ test('isDesktopGuiApp excludes CLI tools, legacy webapp entries, and footclient 
   assert.equal(isDesktopGuiApp({ id: 'git', kind: 'cli' }), false);
   assert.equal(isDesktopGuiApp({ id: 'footclient', kind: 'desktop' }), false);
   assert.equal(isDesktopGuiApp({ id: 'foot-server', kind: 'desktop' }), false);
-  assert.equal(isDesktopGuiApp({ id: 'legacy-web', kind: 'webapp' as unknown as GuestAppInfo['kind'] }), false);
+  assert.equal(
+    isDesktopGuiApp({ id: 'legacy-web', kind: 'webapp' as unknown as GuestAppInfo['kind'] }),
+    false,
+  );
   assert.equal(isDesktopGuiApp({ id: 'foot', kind: 'builtin' }), true);
   assert.equal(isDesktopGuiApp({ id: 'inkscape', kind: 'desktop' }), true);
 });
 
 test('computeDockApps includes pinned builtins plus running GUI apps only and never leaks CLI tools', () => {
-  const blenderWin = makeWindow({ key: 'w-blender', appId: 'org.blender.Blender', title: 'Blender' });
+  const blenderWin = makeWindow({
+    key: 'w-blender',
+    appId: 'org.blender.Blender',
+    title: 'Blender',
+  });
   const dock = computeDockApps(SAMPLE_APPS, [blenderWin]);
 
   assert.deepEqual(
     dock.map((item) => item.id),
     ['chromium', 'foot', 'inkscape', 'blender'],
   );
-  assert.equal(dock.some((item) => item.id === 'git' || item.id === 'ffmpeg'), false);
+  assert.equal(
+    dock.some((item) => item.id === 'git' || item.id === 'ffmpeg'),
+    false,
+  );
 });
 
 test('matchesLauncherTab and filterLauncherApps display ONLY installed desktop GUI apps in default view and search', () => {
@@ -177,9 +187,18 @@ test('matchesLauncherTab and filterLauncherApps display ONLY installed desktop G
     all.map((a) => a.id),
     ['inkscape', 'chromium', 'foot', 'blender'],
   );
-  assert.equal(all.some((a) => !a.installed), false);
-  assert.equal(all.some((a) => a.kind === 'cli'), false);
-  assert.equal(all.some((a) => a.id === 'footclient'), false);
+  assert.equal(
+    all.some((a) => !a.installed),
+    false,
+  );
+  assert.equal(
+    all.some((a) => a.kind === 'cli'),
+    false,
+  );
+  assert.equal(
+    all.some((a) => a.id === 'footclient'),
+    false,
+  );
 
   const installed = filterLauncherApps(SAMPLE_APPS, 'installed', '');
   assert.deepEqual(
@@ -202,16 +221,32 @@ test('matchesLauncherTab and filterLauncherApps display ONLY installed desktop G
 });
 
 test('findMatchingWindows prioritizes Host GPU Browser (__hi0_browser__) and matches reverse-DNS appIds without cross-matching', () => {
-  const hostBrowserWin = makeWindow({ key: '__hi0_browser__', appId: 'chromium', title: 'Hi0 Browser' });
-  const chromiumWin = makeWindow({ key: 'w-chr', appId: 'chromium', title: 'Example Domain - Chromium' });
+  const hostBrowserWin = makeWindow({
+    key: '__hi0_browser__',
+    appId: 'chromium',
+    title: 'Hi0 Browser',
+  });
+  const chromiumWin = makeWindow({
+    key: 'w-chr',
+    appId: 'chromium',
+    title: 'Example Domain - Chromium',
+  });
   const chromiumNotionTab = makeWindow({
     key: 'w-chr-n',
     appId: 'chromium',
     title: 'Workspace - Notion',
   });
   const footWin = makeWindow({ key: 'w-f', appId: 'foot', title: 'guiuser@hi0: ~/github-bot' });
-  const inkscapeWin = makeWindow({ key: 'w-ink', appId: 'org.inkscape.Inkscape', title: 'diagram.svg' });
-  const blenderWin = makeWindow({ key: 'w-bl', appId: 'org.blender.Blender', title: 'scene.blend' });
+  const inkscapeWin = makeWindow({
+    key: 'w-ink',
+    appId: 'org.inkscape.Inkscape',
+    title: 'diagram.svg',
+  });
+  const blenderWin = makeWindow({
+    key: 'w-bl',
+    appId: 'org.blender.Blender',
+    title: 'scene.blend',
+  });
 
   const allWins = [
     chromiumWin,
@@ -259,7 +294,11 @@ test('formatAppTitle localizes first-party system apps and preserves dynamic .de
 test('resolveWindowAppBadge resolves builtins, dynamic .desktop apps, LibreOffice dialogs, and generic fallback', () => {
   const inkDoc1 = resolveWindowAppBadge('org.inkscape.Inkscape', SAMPLE_APPS, 'logo.svg');
   const inkDoc2 = resolveWindowAppBadge('org.inkscape.Inkscape', SAMPLE_APPS, 'banner.svg');
-  assert.deepEqual(inkDoc1, { id: 'inkscape', label: 'Inkscape', iconUrl: '/api/apps/inkscape/icon' });
+  assert.deepEqual(inkDoc1, {
+    id: 'inkscape',
+    label: 'Inkscape',
+    iconUrl: '/api/apps/inkscape/icon',
+  });
   assert.deepEqual(inkDoc2, inkDoc1);
 
   const chromeLong = resolveWindowAppBadge(
@@ -277,7 +316,11 @@ test('resolveWindowAppBadge resolves builtins, dynamic .desktop apps, LibreOffic
   assert.deepEqual(term, { id: 'foot', label: 'Terminal', iconUrl: '/api/apps/foot/icon' });
 
   // Any unmatched chrome-* window resolves cleanly to Chromium
-  const chromeTab = resolveWindowAppBadge('chrome-github.com__-Default', SAMPLE_APPS, 'Issues · hi0');
+  const chromeTab = resolveWindowAppBadge(
+    'chrome-github.com__-Default',
+    SAMPLE_APPS,
+    'Issues · hi0',
+  );
   assert.deepEqual(chromeTab, {
     id: 'chromium',
     label: 'Chromium',
@@ -286,8 +329,18 @@ test('resolveWindowAppBadge resolves builtins, dynamic .desktop apps, LibreOffic
 
   // Generic LibreOffice modal dialogs (`soffice.bin`) disambiguate cleanly rather than matching Impress
   const loApps = [
-    { id: 'libreoffice-impress', title: 'LibreOffice Impress', kind: 'desktop' as const, wmAppIds: ['libreoffice-impress', 'soffice.bin'] },
-    { id: 'libreoffice-calc', title: 'LibreOffice Calc', kind: 'desktop' as const, wmAppIds: ['libreoffice-calc', 'soffice.bin'] },
+    {
+      id: 'libreoffice-impress',
+      title: 'LibreOffice Impress',
+      kind: 'desktop' as const,
+      wmAppIds: ['libreoffice-impress', 'soffice.bin'],
+    },
+    {
+      id: 'libreoffice-calc',
+      title: 'LibreOffice Calc',
+      kind: 'desktop' as const,
+      wmAppIds: ['libreoffice-calc', 'soffice.bin'],
+    },
   ];
   const calcDialog = resolveWindowAppBadge('soffice.bin', loApps, '2026.xlsx - LibreOffice Calc');
   assert.equal(calcDialog.id, 'libreoffice-calc');
@@ -346,12 +399,22 @@ test('wmAppIds precisely match dynamically installed VS Code and Obsidian window
       pid: null,
     },
   ];
-  const vscodeWin = makeWindow({ key: 'w-vs', appId: 'com.microsoft.VSCode', title: 'workspace - Visual Studio Code' });
+  const vscodeWin = makeWindow({
+    key: 'w-vs',
+    appId: 'com.microsoft.VSCode',
+    title: 'workspace - Visual Studio Code',
+  });
   const obsidianWin = makeWindow({ key: 'w-ob', appId: 'md.obsidian.Obsidian', title: 'Obsidian' });
   const all = [vscodeWin, obsidianWin];
 
-  assert.deepEqual(findMatchingWindows(all, installedApps.find((a) => a.id === 'vscode')!).map((w) => w.key), ['w-vs']);
-  assert.deepEqual(findMatchingWindows(all, installedApps.find((a) => a.id === 'obsidian')!).map((w) => w.key), ['w-ob']);
+  assert.deepEqual(
+    findMatchingWindows(all, installedApps.find((a) => a.id === 'vscode')!).map((w) => w.key),
+    ['w-vs'],
+  );
+  assert.deepEqual(
+    findMatchingWindows(all, installedApps.find((a) => a.id === 'obsidian')!).map((w) => w.key),
+    ['w-ob'],
+  );
   assert.equal(resolveWindowAppBadge('com.microsoft.VSCode', installedApps).id, 'vscode');
   assert.equal(resolveWindowAppBadge('md.obsidian.Obsidian', installedApps).id, 'obsidian');
 });
@@ -403,7 +466,10 @@ test('space-console source has zero legacy store, capability-pack, or on-demand 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   const iconSrc = readFileSync(resolve(consoleRoot, 'src/AppIcon.tsx'), 'utf8');
   const catalogSrc = readFileSync(resolve(consoleRoot, 'src/app-catalog.ts'), 'utf8');
-  const extAccessSrc = readFileSync(resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'), 'utf8');
+  const extAccessSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
+    'utf8',
+  );
 
   assert.doesNotMatch(appSrc, /\/api\/apps\/install/);
   assert.doesNotMatch(appSrc, /\/api\/store/);

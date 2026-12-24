@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { type Dirent, existsSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, posix } from 'node:path';
 import type {
   ActionTier,
@@ -293,7 +293,12 @@ function formatLaunchArgForSummary(raw: string): string {
 }
 
 export function inferActionTier(tool: McpToolName, input: Record<string, unknown>): ActionTier {
-  if (tool === 'ui_pointer' || tool === 'ui_type' || tool === 'ui_screenshot' || tool === 'hi0_screenshot') {
+  if (
+    tool === 'ui_pointer' ||
+    tool === 'ui_type' ||
+    tool === 'ui_screenshot' ||
+    tool === 'hi0_screenshot'
+  ) {
     return 'T3';
   }
   if (tool === 'hi0_search' || tool === 'hi0_execute') {
@@ -320,7 +325,8 @@ export function describeMcpToolCall(
   input: Record<string, unknown>,
 ): DescribedMcpToolCall {
   if (tool === 'hi0_search') {
-    const q = typeof input.query === 'string' && input.query.trim() ? truncateInline(input.query, 72) : '';
+    const q =
+      typeof input.query === 'string' && input.query.trim() ? truncateInline(input.query, 72) : '';
     return {
       summary: q ? `Search Hi0 · ${q}` : 'Inspect Hi0 runtime & recipes',
     };
@@ -331,7 +337,10 @@ export function describeMcpToolCall(
     if (explicitTitle) {
       return { summary: explicitTitle };
     }
-    const lang = typeof input.language === 'string' && input.language.toLowerCase() === 'javascript' ? 'JS' : 'Python';
+    const lang =
+      typeof input.language === 'string' && input.language.toLowerCase() === 'javascript'
+        ? 'JS'
+        : 'Python';
     return { summary: `Run Hi0 ${lang} script` };
   }
   if (tool === 'hi0_screenshot') {
@@ -493,7 +502,8 @@ export function describeMcpToolCall(
   }
   if (tool === 'ui_screenshot') {
     const scope = typeof input.scope === 'string' ? input.scope : 'desktop';
-    const saveAs = typeof input.saveAs === 'string' && input.saveAs.trim() ? input.saveAs.trim() : '';
+    const saveAs =
+      typeof input.saveAs === 'string' && input.saveAs.trim() ? input.saveAs.trim() : '';
     return saveAs
       ? {
           summary: `Screenshot (${scope}) → ${saveAs}`,
@@ -538,7 +548,8 @@ export function describeMcpToolCall(
   }
   if (tool === 'workspace_files') {
     const action = typeof input.action === 'string' ? input.action : 'list';
-    const p = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : '/workspace';
+    const p =
+      typeof input.path === 'string' && input.path.trim() ? input.path.trim() : '/workspace';
     const path = truncateInline(p, 48);
     return {
       summary: `File ${action} · ${path}`,
@@ -560,10 +571,7 @@ export function describeMcpToolCall(
   return { summary: String(tool) };
 }
 
-export function summarizeMcpToolCall(
-  tool: McpToolName,
-  input: Record<string, unknown>,
-): string {
+export function summarizeMcpToolCall(tool: McpToolName, input: Record<string, unknown>): string {
   return describeMcpToolCall(tool, input).summary;
 }
 
@@ -591,7 +599,13 @@ export function formatToolInputPreview(
   if (tool === 'shell_exec' || tool === 'hi0_execute') return undefined;
   const lines: string[] = [];
   for (const [key, val] of Object.entries(input)) {
-    if (key.startsWith('_') || key === 'declare' || val === undefined || val === null || val === '') {
+    if (
+      key.startsWith('_') ||
+      key === 'declare' ||
+      val === undefined ||
+      val === null ||
+      val === ''
+    ) {
       continue;
     }
     if (tool === 'ui_type' && key === 'text' && input.sensitive === true) {
@@ -652,8 +666,7 @@ export function formatToolResultPreview(tool: McpToolName, data: unknown): strin
   if (tool === 'hi0_execute') {
     if (rd.result === undefined) return undefined;
     try {
-      const text =
-        typeof rd.result === 'string' ? rd.result : JSON.stringify(rd.result, null, 2);
+      const text = typeof rd.result === 'string' ? rd.result : JSON.stringify(rd.result, null, 2);
       return text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
     } catch {
       return String(rd.result);
@@ -664,7 +677,11 @@ export function formatToolResultPreview(tool: McpToolName, data: unknown): strin
     const wins = Array.isArray(rd.windows) ? rd.windows.length : 0;
     const recipes = Array.isArray(rd.recipes) ? rd.recipes : [];
     const recipeIds = recipes
-      .map((r) => (r && typeof r === 'object' && typeof (r as { id?: unknown }).id === 'string' ? (r as { id: string }).id : ''))
+      .map((r) =>
+        r && typeof r === 'object' && typeof (r as { id?: unknown }).id === 'string'
+          ? (r as { id: string }).id
+          : '',
+      )
       .filter(Boolean);
     const lines = [
       `vm: ${rd.vmReady === false ? 'not ready' : 'ready'} · apps: ${apps} · windows: ${wins}`,
@@ -731,14 +748,16 @@ const IGNORED_OUTPUT_DIRS = new Set([
   'build',
 ]);
 
-export function snapshotWorkspaceTree(workspaceDir: string | undefined): Map<string, { mtimeMs: number; size: number }> {
+export function snapshotWorkspaceTree(
+  workspaceDir: string | undefined,
+): Map<string, { mtimeMs: number; size: number }> {
   const map = new Map<string, { mtimeMs: number; size: number }>();
   if (!workspaceDir) return map;
   let scanned = 0;
 
   const walk = (absDir: string, relPrefix: string, depth: number) => {
     if (depth > MAX_SCAN_DEPTH || scanned >= MAX_SCAN_ENTRIES || !existsSync(absDir)) return;
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(absDir, { withFileTypes: true });
     } catch {
@@ -790,7 +809,11 @@ export function resolveWorkspaceOpenTarget(
   workspacePath: string,
   isDirectory = false,
 ): { app: string; args: string[] } {
-  const normalized = posix.normalize(workspacePath.startsWith('/workspace') ? workspacePath : posix.join('/workspace', workspacePath));
+  const normalized = posix.normalize(
+    workspacePath.startsWith('/workspace')
+      ? workspacePath
+      : posix.join('/workspace', workspacePath),
+  );
   if (normalized !== '/workspace' && !normalized.startsWith('/workspace/')) {
     throw new Error(`Path escapes /workspace: ${workspacePath}`);
   }
@@ -799,7 +822,10 @@ export function resolveWorkspaceOpenTarget(
   }
   const ext = extname(normalized).toLowerCase();
   if (WEB_EXTS.has(ext)) {
-    const encoded = normalized.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+    const encoded = normalized
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
     return { app: 'chromium', args: [`file://${encoded}`] };
   }
   return { app: 'foot', args: ['-D', posix.dirname(normalized)] };
@@ -982,7 +1008,10 @@ function buildHierarchySnapshot(s: InternalSessionState): ActivityLiveHierarchy 
     turnIndex: turn.turnIndex,
     turnTitle: turn.turnTitle,
     turnStartedAt: turn.startedAt,
-    turnElapsedMs: Math.max(0, (turn.status === 'running' ? now : turn.finishedAt) - turn.startedAt),
+    turnElapsedMs: Math.max(
+      0,
+      (turn.status === 'running' ? now : turn.finishedAt) - turn.startedAt,
+    ),
     turnStatus: turn.status,
     phases: turn.phases.map(clonePhaseShallow),
     ...(turn.activePhaseId ? { activePhaseId: turn.activePhaseId } : {}),
@@ -1239,7 +1268,9 @@ export class ActivitySessionTracker {
     }
 
     sess.updatedAt = now;
-    const activePhase = sess.currentTurn.phases.find((p) => p.id === sess!.currentTurn.activePhaseId);
+    const activePhase = sess.currentTurn.phases.find(
+      (p) => p.id === sess!.currentTurn.activePhaseId,
+    );
     return {
       sessionId: sess.sessionId,
       traceId: sess.traceId,
@@ -1294,7 +1325,9 @@ export class ActivitySessionTracker {
         sess.currentTurn.turnTitle = lbl;
       }
     }
-    const activePhase = sess.currentTurn.phases.find((p) => p.id === sess.currentTurn.activePhaseId);
+    const activePhase = sess.currentTurn.phases.find(
+      (p) => p.id === sess.currentTurn.activePhaseId,
+    );
     return {
       sessionId: sess.sessionId,
       traceId: sess.traceId,
@@ -1393,12 +1426,20 @@ export class ActivitySessionTracker {
     phase.elapsedMs = Math.max(0, now - phase.startedAt);
     phase.status = entry.status;
     turn.pendingDeclaredPhase = undefined;
-    if (classified.target && !phase.targets.includes(classified.target) && phase.targets.length < MAX_TARGETS_PER_PHASE) {
+    if (
+      classified.target &&
+      !phase.targets.includes(classified.target) &&
+      phase.targets.length < MAX_TARGETS_PER_PHASE
+    ) {
       phase.targets.push(classified.target);
     }
     if (Array.isArray(entry.workspaceDiff)) {
       for (const p of entry.workspaceDiff) {
-        if (!isNoisePhaseArtifact(p) && !phase.outputs.includes(p) && phase.outputs.length < MAX_OUTPUTS_PER_PHASE) {
+        if (
+          !isNoisePhaseArtifact(p) &&
+          !phase.outputs.includes(p) &&
+          phase.outputs.length < MAX_OUTPUTS_PER_PHASE
+        ) {
           phase.outputs.push(p);
         }
       }

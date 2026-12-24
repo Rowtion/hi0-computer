@@ -58,14 +58,11 @@ test('DeclaredOutputsStore enforces Strategy A purity, deduplicates updates, per
 
     // Declare ONLY the final webpage
     const t1 = 1_700_000_000_000;
-    store.declareOutputs(
-      [{ path: '/workspace/out/solar/index.html', title: '太阳系交互网页' }],
-      {
-        owner: { userId: 'claude-code', displayName: 'Claude Code', color: '#d97706' },
-        now: t1,
-        wsRoot: wsDir,
-      },
-    );
+    store.declareOutputs([{ path: '/workspace/out/solar/index.html', title: '太阳系交互网页' }], {
+      owner: { userId: 'claude-code', displayName: 'Claude Code', color: '#d97706' },
+      now: t1,
+      wsRoot: wsDir,
+    });
 
     const list1 = store.list(wsDir);
     assert.equal(list1.length, 1);
@@ -76,10 +73,10 @@ test('DeclaredOutputsStore enforces Strategy A purity, deduplicates updates, per
 
     // Re-declaring the same path preserves createdAtMs and updates title without duplicating
     const t2 = t1 + 60_000;
-    store.declareOutputs(
-      [{ path: 'out/solar/index.html', title: '太阳系 3D 交互网页' }],
-      { now: t2, wsRoot: wsDir },
-    );
+    store.declareOutputs([{ path: 'out/solar/index.html', title: '太阳系 3D 交互网页' }], {
+      now: t2,
+      wsRoot: wsDir,
+    });
 
     const list2 = store.list(wsDir);
     assert.equal(list2.length, 1);

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { type Dirent, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, posix } from 'node:path';
 import {
   BUILTIN_DEC_2026_CATALOG_MODELS,
@@ -416,9 +416,7 @@ export interface DefaultManagedBackendHooks {
     thought?: string;
     stopReason?: string;
   } | void>;
-  sidecarExecutor?: (
-    ctx: ManagedSidecarExecutorContext,
-  ) => Promise<string | { answer: string }>;
+  sidecarExecutor?: (ctx: ManagedSidecarExecutorContext) => Promise<string | { answer: string }>;
   captureStageFrame?: (sessionId: string) => Promise<ManagedStageFrame | null>;
   probeProvider?: (params: {
     provider: ManagedProviderId;
@@ -504,9 +502,7 @@ export interface ManagedAgentHostDeps {
     final: boolean;
     timestamp: number;
   }) => void;
-  backend?:
-    | ManagedAgentBackend
-    | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
+  backend?: ManagedAgentBackend | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   defaultBackendHooks?: DefaultManagedBackendHooks;
   extraTools?: readonly FxAgentHostTool[];
   /** Unified SharedCapabilityRegistry shared with Live Voice (single source of truth). */
@@ -648,7 +644,8 @@ const HI0_PRESENT_SCHEMA: McpToolSchemaDescriptor = {
       },
       outputs: {
         type: 'array',
-        description: 'Optional batch of deliverables [{ path, title }] to publish together (e.g. companion PNG figures and CSV tables).',
+        description:
+          'Optional batch of deliverables [{ path, title }] to publish together (e.g. companion PNG figures and CSV tables).',
         items: {
           type: 'object',
           properties: {
@@ -685,11 +682,7 @@ export function convertMcpToolResponseToFxResult(
   for (const block of formatted.content) {
     if (block.type === 'text' && typeof block.text === 'string') {
       textParts.push(block.text);
-    } else if (
-      block.type === 'image' &&
-      typeof block.data === 'string' &&
-      block.data.length > 0
-    ) {
+    } else if (block.type === 'image' && typeof block.data === 'string' && block.data.length > 0) {
       const mimeType =
         typeof block.mimeType === 'string' && block.mimeType.trim()
           ? block.mimeType.trim()
@@ -1103,8 +1096,9 @@ function createDefaultInMemoryBackend(
           });
           try {
             const out = await tool.execute(toolInput, toolCtx);
-            const isErr =
-              Boolean(out && typeof out === 'object' && (out as FxToolResult).isError === true);
+            const isErr = Boolean(
+              out && typeof out === 'object' && (out as FxToolResult).isError === true,
+            );
             const preview =
               typeof out === 'string'
                 ? out.slice(0, 240)
@@ -1432,16 +1426,15 @@ function createDefaultInMemoryBackend(
         ...(input.effortMode !== undefined ? { effortMode: input.effortMode } : {}),
         setActive: input.setActive !== false,
       });
-      const profile =
-        (config.customProfiles ?? []).find((p) => p.id === profileId) ?? {
-          id: profileId,
-          profileId,
-          label: input.label.trim(),
-          protocol,
-          baseUrl: input.baseUrl.trim().replace(/\/+$/, ''),
-          model: input.model?.trim() || defaultModel,
-          hasApiKey: Boolean(config.configuredProviders[profileId]?.hasApiKey),
-        };
+      const profile = (config.customProfiles ?? []).find((p) => p.id === profileId) ?? {
+        id: profileId,
+        profileId,
+        label: input.label.trim(),
+        protocol,
+        baseUrl: input.baseUrl.trim().replace(/\/+$/, ''),
+        model: input.model?.trim() || defaultModel,
+        hasApiKey: Boolean(config.configuredProviders[profileId]?.hasApiKey),
+      };
       return { profile, config };
     },
     async deleteProvider(providerId) {
@@ -1478,9 +1471,7 @@ function createDefaultInMemoryBackend(
       }
       const saved = providerStore.get(targetProvider);
       const protocol =
-        input.protocol ??
-        saved?.protocol ??
-        resolvePresetSafe(targetProvider).protocol;
+        input.protocol ?? saved?.protocol ?? resolvePresetSafe(targetProvider).protocol;
       const savedBaseUrl = saved?.baseUrl ?? resolvePresetSafe(targetProvider).defaultBaseUrl;
       const requestedBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
       const baseUrl = requestedBaseUrl || savedBaseUrl;
@@ -1531,8 +1522,7 @@ function createDefaultInMemoryBackend(
         source: ext.hasSyncedData ? 'synced' : 'builtin',
         presets,
         modelsByProvider,
-        catalogModels:
-          ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
+        catalogModels: ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
       };
     },
     async testProviderConnection(input) {
@@ -1659,8 +1649,7 @@ function createDefaultInMemoryBackend(
       }
 
       const flowId = `oauth_${randomBytes(10).toString('hex')}`;
-      const effectiveMode: 'pkce' | 'device' =
-        mode ?? (providerId === 'grok' ? 'device' : 'pkce');
+      const effectiveMode: 'pkce' | 'device' = mode ?? (providerId === 'grok' ? 'device' : 'pkce');
       pendingOAuthFlows.set(flowId, {
         flowId,
         providerId,
@@ -1834,7 +1823,9 @@ function createDefaultInMemoryBackend(
         text: cleanText,
         createdAt: now,
       });
-      const candidateTitle = scrubInMemoryText((input.titleHint || (input.role === 'user' ? cleanText : '')).replace(/\s+/g, ' ').trim()).slice(0, 64);
+      const candidateTitle = scrubInMemoryText(
+        (input.titleHint || (input.role === 'user' ? cleanText : '')).replace(/\s+/g, ' ').trim(),
+      ).slice(0, 64);
       if (
         candidateTitle &&
         (rec.title === 'Live Voice' || rec.title === 'New Session' || !rec.title.trim())
@@ -1888,8 +1879,8 @@ function createDefaultInMemoryBackend(
       const stageFrame =
         askOptions?.includeStageFrame !== false
           ? ((await hooks?.captureStageFrame?.(sessionId)) ??
-              (await factoryCtx.captureStageFrame?.(sessionId)) ??
-              null)
+            (await factoryCtx.captureStageFrame?.(sessionId)) ??
+            null)
           : null;
 
       emitEvent({
@@ -1931,11 +1922,7 @@ function createDefaultInMemoryBackend(
             },
           });
           const returnedText =
-            typeof out === 'string'
-              ? out
-              : out && typeof out.answer === 'string'
-                ? out.answer
-                : '';
+            typeof out === 'string' ? out : out && typeof out.answer === 'string' ? out.answer : '';
           if (returnedText && !answer) {
             answer = returnedText;
             emitEvent({
@@ -2240,8 +2227,7 @@ function createDefaultInMemoryBackend(
           };
         }
       }
-      const envKey =
-        process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+      const envKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
       if (envKey) {
         return { apiKey: envKey };
       }
@@ -2253,8 +2239,8 @@ function createDefaultInMemoryBackend(
       const stageFrame =
         snapOpts?.includeStageFrame !== false
           ? ((await hooks?.captureStageFrame?.(sessionId)) ??
-              (await factoryCtx.captureStageFrame?.(sessionId)) ??
-              null)
+            (await factoryCtx.captureStageFrame?.(sessionId)) ??
+            null)
           : null;
       return {
         sessionId,
@@ -2399,7 +2385,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         tool: mappedTool,
         summary: safeSummary,
         ...(commandText ? { command: commandText, cwd: cwdText } : {}),
-        ...(ev.input ? { inputPreview: redactSecretText(JSON.stringify(ev.input).slice(0, 240)) } : {}),
+        ...(ev.input
+          ? { inputPreview: redactSecretText(JSON.stringify(ev.input).slice(0, 240)) }
+          : {}),
         status: 'running',
         startedAt: now,
         outputTail: '',
@@ -3050,7 +3038,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
     const scanDir = (dirPath: string, relPrefix: string, depth: number) => {
       if (depth > 3 || candidates.length >= 24) return;
-      let entries;
+      let entries: Dirent[];
       try {
         entries = readdirSync(dirPath, { withFileTypes: true });
       } catch {
@@ -3336,8 +3324,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       if (backend.resolveLiveVoiceCredentials) {
         return backend.resolveLiveVoiceCredentials(sessionId);
       }
-      const envKey =
-        process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+      const envKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
       return envKey ? { apiKey: envKey } : null;
     },
     async getLiveExecutionSnapshot(sessionId, snapOpts) {

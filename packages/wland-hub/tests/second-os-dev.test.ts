@@ -5,11 +5,7 @@ import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import {
-  DevPortProxyManager,
-  isValidDevPort,
-  parsePortlessHost,
-} from '../src/dev-port-proxy.ts';
+import { DevPortProxyManager, isValidDevPort, parsePortlessHost } from '../src/dev-port-proxy.ts';
 import { InputArbiter } from '../src/index.ts';
 import { createMcpRuntime } from '../src/mcp-runtime.ts';
 import { createHubServer } from '../src/server.ts';
@@ -217,9 +213,18 @@ test('resolveAllowedShellCwd allows /workspace and /projects/<mountName> while b
   assert.equal(resolveAllowedShellCwd('sub/dir'), '/workspace/sub/dir');
   assert.equal(resolveAllowedShellCwd('/projects'), '/projects');
   assert.equal(resolveAllowedShellCwd('/projects/my-repo'), '/projects/my-repo');
-  assert.equal(resolveAllowedShellCwd('/projects/my-repo/packages/web'), '/projects/my-repo/packages/web');
+  assert.equal(
+    resolveAllowedShellCwd('/projects/my-repo/packages/web'),
+    '/projects/my-repo/packages/web',
+  );
 
-  for (const bad of ['/etc', '/tmp', '/workspace/../etc', '/projects/../etc', '/projects/bad name']) {
+  for (const bad of [
+    '/etc',
+    '/tmp',
+    '/workspace/../etc',
+    '/projects/../etc',
+    '/projects/bad name',
+  ]) {
     assert.throws(() => resolveAllowedShellCwd(bad), /Working directory must stay inside/);
   }
 });
@@ -495,7 +500,11 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
     await new Promise((r) => setTimeout(r, 110));
     delayOpenTunnelMs = 0;
     for (const s of openedUpstreamSockets) {
-      assert.equal(s.destroyed, true, 'Upstream tunnel socket must be destroyed when client aborts early');
+      assert.equal(
+        s.destroyed,
+        true,
+        'Upstream tunnel socket must be destroyed when client aborts early',
+      );
     }
 
     // 5. handlePortlessUpgrade rejects cross-port Origin and relays valid WS upgrades

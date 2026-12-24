@@ -21,8 +21,7 @@ export function buildCustomAgentConnectPrompt(options: {
   locale: string;
 }): string {
   const endpoint = resolveMcpEndpoint(options.origin);
-  const bearerValue =
-    options.includeToken && options.token ? options.token : MCP_TOKEN_PLACEHOLDER;
+  const bearerValue = options.includeToken && options.token ? options.token : MCP_TOKEN_PLACEHOLDER;
   const isZh = options.locale.startsWith('zh');
 
   if (isZh) {

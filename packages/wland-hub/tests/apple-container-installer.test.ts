@@ -86,7 +86,9 @@ test('AppleContainerInstaller falls back to upstream when mirror fails or mismat
       fetchFn: async (input) => {
         const url = String(input);
         fetchedUrls.push(url);
-        return url.includes('corrupt') ? makeByteResponse(badPayload) : makeByteResponse(goodPayload);
+        return url.includes('corrupt')
+          ? makeByteResponse(badPayload)
+          : makeByteResponse(goodPayload);
       },
       openPkgFn: async (pkgPath) => {
         openedPaths.push(pkgPath);
@@ -228,7 +230,9 @@ test('Hub HTTP endpoints expose Apple Container installer status and trigger ins
   try {
     const base = `http://127.0.0.1:${hub.port}`;
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    const getRes = await fetch(`${base}/api/system/bootstrap/apple-container`, { headers: authHeaders });
+    const getRes = await fetch(`${base}/api/system/bootstrap/apple-container`, {
+      headers: authHeaders,
+    });
     assert.equal(getRes.status, 200);
     const getJson = (await getRes.json()) as { ok: boolean; installer: { phase: string } };
     assert.equal(getJson.ok, true);
@@ -243,7 +247,9 @@ test('Hub HTTP endpoints expose Apple Container installer status and trigger ins
     assert.equal(postJson.ok, true);
 
     await installer.installAndOpen();
-    const afterRes = await fetch(`${base}/api/system/bootstrap/apple-container`, { headers: authHeaders });
+    const afterRes = await fetch(`${base}/api/system/bootstrap/apple-container`, {
+      headers: authHeaders,
+    });
     const afterJson = (await afterRes.json()) as { ok: boolean; installer: { phase: string } };
     assert.equal(afterJson.installer.phase, 'opened');
     assert.equal(opened.length, 1);

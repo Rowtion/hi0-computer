@@ -122,7 +122,8 @@ test('Hub streams redacted shell_exec over /ws/activity, cancels on human lock, 
 
     assert.ok(
       wsEvents.some(
-        (ev) => ev.type === 'shell.start' && (ev.run as { command?: string })?.command === 'echo hello',
+        (ev) =>
+          ev.type === 'shell.start' && (ev.run as { command?: string })?.command === 'echo hello',
       ),
       'Expected shell.start event',
     );
@@ -142,7 +143,8 @@ test('Hub streams redacted shell_exec over /ws/activity, cancels on human lock, 
     let fgRunId = '';
     for (let i = 0; i < 40; i += 1) {
       const startEv = wsEvents.find(
-        (ev) => ev.type === 'shell.start' && (ev.run as { command?: string })?.command === 'sleep 10',
+        (ev) =>
+          ev.type === 'shell.start' && (ev.run as { command?: string })?.command === 'sleep 10',
       );
       if (startEv) {
         fgRunId = (startEv.run as { runId: string }).runId;

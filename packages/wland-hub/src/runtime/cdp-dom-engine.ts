@@ -691,21 +691,25 @@ export function validateWaitSelector(raw: string): { ok: true } | { ok: false; r
   if (selector.length > 512) {
     return { ok: false, reason: 'CSS selector exceeds maximum length (512 characters).' };
   }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally reject ASCII control characters in CSS selectors
   if (/[\x00-\x1f\x7f]/.test(selector)) {
     return { ok: false, reason: 'CSS selector contains forbidden control characters.' };
   }
 
   const decodeCssIdent = (input: string): string =>
-    input.replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\(.)/g, (_m, hex: string | undefined, ch: string | undefined) => {
-      if (hex !== undefined) {
-        const cp = Number.parseInt(hex, 16);
-        if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
-          return String.fromCodePoint(cp);
+    input.replace(
+      /\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\(.)/g,
+      (_m, hex: string | undefined, ch: string | undefined) => {
+        if (hex !== undefined) {
+          const cp = Number.parseInt(hex, 16);
+          if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+            return String.fromCodePoint(cp);
+          }
+          return '';
         }
-        return '';
-      }
-      return ch ?? '';
-    });
+        return ch ?? '';
+      },
+    );
 
   // Pass 1: strip CSS comments outside quoted strings (CSS Syntax L3 discards comments
   // during tokenization without inserting whitespace, so e.g. `[*/*x*/|value^="a"]`

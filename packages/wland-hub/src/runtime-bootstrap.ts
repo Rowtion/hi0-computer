@@ -226,7 +226,12 @@ export function isRuntimeImageOutdated(
     if (remoteVer && installedVer) {
       return compareRuntimeVersions(remoteVer, installedVer) > 0;
     }
-    if (remoteSha && !installedSha && remoteVer && compareRuntimeVersions(remoteVer, minVersionWithoutMarker) >= 0) {
+    if (
+      remoteSha &&
+      !installedSha &&
+      remoteVer &&
+      compareRuntimeVersions(remoteVer, minVersionWithoutMarker) >= 0
+    ) {
       return true;
     }
     return false;
@@ -347,7 +352,9 @@ export class RuntimeBootstrapManager {
     const statePath = this.getImageStatePath();
     if (!existsSync(statePath)) return null;
     try {
-      const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<InstalledRuntimeImageState>;
+      const parsed = JSON.parse(
+        readFileSync(statePath, 'utf8'),
+      ) as Partial<InstalledRuntimeImageState>;
       if (
         typeof parsed.image !== 'string' ||
         typeof parsed.arch !== 'string' ||
@@ -359,9 +366,16 @@ export class RuntimeBootstrapManager {
         image: parsed.image,
         arch: parsed.arch,
         format: parsed.format,
-        version: typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null,
-        sha256: typeof parsed.sha256 === 'string' && parsed.sha256.trim() ? parsed.sha256.trim().toLowerCase() : null,
-        importedAt: typeof parsed.importedAt === 'string' ? parsed.importedAt : new Date(0).toISOString(),
+        version:
+          typeof parsed.version === 'string' && parsed.version.trim()
+            ? parsed.version.trim()
+            : null,
+        sha256:
+          typeof parsed.sha256 === 'string' && parsed.sha256.trim()
+            ? parsed.sha256.trim().toLowerCase()
+            : null,
+        importedAt:
+          typeof parsed.importedAt === 'string' ? parsed.importedAt : new Date(0).toISOString(),
       };
     } catch {
       return null;
@@ -624,7 +638,8 @@ export class RuntimeBootstrapManager {
         (u): u is string => typeof u === 'string' && u.trim().length > 0,
       );
       const primary = manifest.url?.trim() || '';
-      const rawUrls = opts.cnMirror && mirrors.length > 0 ? [...mirrors, primary] : [primary, ...mirrors];
+      const rawUrls =
+        opts.cnMirror && mirrors.length > 0 ? [...mirrors, primary] : [primary, ...mirrors];
       const candidateUrls = Array.from(new Set(rawUrls.filter((u) => u.length > 0)));
       if (candidateUrls.length === 0) {
         this.patch({
@@ -637,7 +652,9 @@ export class RuntimeBootstrapManager {
       }
 
       mkdirSync(this.cacheDir, { recursive: true });
-      const stem = sanitizeFileStem(`${manifest.image || this.driver.image}-${manifest.arch || 'arm64'}`);
+      const stem = sanitizeFileStem(
+        `${manifest.image || this.driver.image}-${manifest.arch || 'arm64'}`,
+      );
       const isGzip =
         manifest.compression === 'gzip' ||
         /\.tar\.gz($|\?)/i.test(manifest.url) ||
@@ -651,9 +668,13 @@ export class RuntimeBootstrapManager {
           const fsStats = statfsSync(this.cacheDir);
           const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
           const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
-          const requiredBytes = Math.round(manifest.sizeBytes * (isGzip ? 2.5 : 1.3)) - existingPartBytes;
+          const requiredBytes =
+            Math.round(manifest.sizeBytes * (isGzip ? 2.5 : 1.3)) - existingPartBytes;
           if (Number.isFinite(freeBytes) && freeBytes > 0 && requiredBytes > freeBytes) {
-            const needGb = (Math.max(requiredBytes, manifest.sizeBytes) / (1024 * 1024 * 1024)).toFixed(1);
+            const needGb = (
+              Math.max(requiredBytes, manifest.sizeBytes) /
+              (1024 * 1024 * 1024)
+            ).toFixed(1);
             const freeGb = (freeBytes / (1024 * 1024 * 1024)).toFixed(1);
             this.patch({
               phase: 'error',
@@ -710,7 +731,12 @@ export class RuntimeBootstrapManager {
           if (isStale() || signal.aborted) break;
           const beforeBytes = readPartProgressBytes();
           try {
-            const usedParallel = await this.tryDownloadParallel(url, partPath, manifest.sizeBytes ?? 0, signal);
+            const usedParallel = await this.tryDownloadParallel(
+              url,
+              partPath,
+              manifest.sizeBytes ?? 0,
+              signal,
+            );
             if (!usedParallel) {
               await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
             }
@@ -723,7 +749,10 @@ export class RuntimeBootstrapManager {
             const madeProgress = afterBytes > beforeBytes;
             // Silently auto-resume on transient mid-stream EOF/disconnects when progress was made
             // (or once when there is no alternate mirror to fail over to).
-            if (attempt < MAX_URL_AUTO_RESUMES && (madeProgress || (candidateUrls.length === 1 && attempt === 1))) {
+            if (
+              attempt < MAX_URL_AUTO_RESUMES &&
+              (madeProgress || (candidateUrls.length === 1 && attempt === 1))
+            ) {
               await new Promise((r) => setTimeout(r, 400 * attempt));
               continue;
             }
@@ -904,7 +933,8 @@ export class RuntimeBootstrapManager {
       version: chosen.version,
       url: chosen.url.trim(),
       mirrors: Array.isArray(chosen.mirrors) ? chosen.mirrors : [],
-      sizeBytes: typeof chosen.sizeBytes === 'number' && chosen.sizeBytes > 0 ? chosen.sizeBytes : undefined,
+      sizeBytes:
+        typeof chosen.sizeBytes === 'number' && chosen.sizeBytes > 0 ? chosen.sizeBytes : undefined,
       sha256: typeof chosen.sha256 === 'string' ? chosen.sha256.trim() : undefined,
       compression: chosen.compression === 'gzip' ? 'gzip' : 'none',
       createdAt: chosen.createdAt,
@@ -930,7 +960,8 @@ export class RuntimeBootstrapManager {
       maxChunkRetries: 6,
       matchUrlInMeta: false,
       onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
-        const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
+        const percent =
+          totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
         this.patch({
           phase: 'downloading',
           sourceUrl: url,
@@ -959,7 +990,8 @@ export class RuntimeBootstrapManager {
       expectedSizeBytes: manifestSizeBytes,
       resume: true,
       onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
-        const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
+        const percent =
+          totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
         this.patch({
           phase: 'downloading',
           sourceUrl: url,

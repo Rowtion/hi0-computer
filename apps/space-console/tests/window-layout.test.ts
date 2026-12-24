@@ -11,12 +11,7 @@ import {
 } from '../src/window-layout';
 
 function rectsOverlap(a: WindowRect, b: WindowRect): boolean {
-  return (
-    a.x < b.x + b.width &&
-    a.x + a.width > b.x &&
-    a.y < b.y + b.height &&
-    a.y + a.height > b.y
-  );
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 }
 
 function assertInsideWorkArea(rect: WindowRect, viewport: { width: number; height: number }): void {
@@ -145,8 +140,12 @@ test('computeAgentStageWindowFits preserves left/right split-screen separation d
   assert.equal(rectsOverlap(fitRect(leftDesk), fitRect(rightDesk)), false);
   assert.ok(leftDesk.renderedVisualTop >= AGENT_STAGE_FIT_INSETS.top - 0.5);
   assert.ok(rightDesk.renderedVisualTop >= AGENT_STAGE_FIT_INSETS.top - 0.5);
-  assert.ok(leftDesk.renderedY + leftDesk.renderedHeight <= 800 - AGENT_STAGE_FIT_INSETS.bottom + 0.5);
-  assert.ok(rightDesk.renderedX + rightDesk.renderedWidth <= 1280 - AGENT_STAGE_FIT_INSETS.side + 0.5);
+  assert.ok(
+    leftDesk.renderedY + leftDesk.renderedHeight <= 800 - AGENT_STAGE_FIT_INSETS.bottom + 0.5,
+  );
+  assert.ok(
+    rightDesk.renderedX + rightDesk.renderedWidth <= 1280 - AGENT_STAGE_FIT_INSETS.side + 0.5,
+  );
 
   // 2. Narrow 360x700 Antigravity MCP sidebar: must shrink uniformly while keeping left & right side-by-side
   const narrowFits = computeAgentStageWindowFits(splitWindows, { width: 360, height: 700 });
@@ -157,7 +156,9 @@ test('computeAgentStageWindowFits preserves left/right split-screen separation d
   assert.ok(leftNarrow.scale < 0.35);
   assert.ok(leftNarrow.renderedX >= AGENT_STAGE_FIT_INSETS.side - 0.5);
   assert.ok(rightNarrow.renderedX > leftNarrow.renderedX + leftNarrow.renderedWidth);
-  assert.ok(rightNarrow.renderedX + rightNarrow.renderedWidth <= 360 - AGENT_STAGE_FIT_INSETS.side + 0.5);
+  assert.ok(
+    rightNarrow.renderedX + rightNarrow.renderedWidth <= 360 - AGENT_STAGE_FIT_INSETS.side + 0.5,
+  );
   assert.equal(rectsOverlap(fitRect(leftNarrow), fitRect(rightNarrow)), false);
 
   // 3. Spacious 1600x1000 stage: y=36 with 34px titlebar only shifts downward at 1:1 scale (no blur/shrinking)
@@ -167,7 +168,9 @@ test('computeAgentStageWindowFits preserves left/right split-screen separation d
   assert.ok(leftWide && rightWide);
   assert.equal(leftWide.scale, 1);
   assert.equal(rightWide.scale, 1);
-  assert.ok(Math.abs(rightWide.renderedX - (leftWide.renderedX + leftWide.renderedWidth) - 8) < 0.05);
+  assert.ok(
+    Math.abs(rightWide.renderedX - (leftWide.renderedX + leftWide.renderedWidth) - 8) < 0.05,
+  );
   assert.ok(leftWide.renderedVisualTop >= AGENT_STAGE_FIT_INSETS.top - 0.5);
 });
 

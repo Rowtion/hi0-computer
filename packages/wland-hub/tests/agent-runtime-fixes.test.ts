@@ -248,7 +248,10 @@ test('P2 saveAs normalizes /workspace/out/... without duplicating out/out/, and 
       saveAs: 'nested/bar.png',
     });
     assert.equal(shotRel.ok, true);
-    assert.equal((shotRel.data as { savedPath: string }).savedPath, '/workspace/out/nested/bar.png');
+    assert.equal(
+      (shotRel.data as { savedPath: string }).savedPath,
+      '/workspace/out/nested/bar.png',
+    );
     assert.equal(existsSync(join(tmp, 'out', 'nested', 'bar.png')), true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -317,7 +320,12 @@ test('P1/P2 app_list probes real channels (no cdp when cdpTargets=[]) and reconc
   assert.equal(listRes.ok, true);
   const wins = (
     listRes.data as {
-      windows: Array<{ windowId: string; channels: string[]; offscreen: boolean; partiallyOffscreen: boolean }>;
+      windows: Array<{
+        windowId: string;
+        channels: string[];
+        offscreen: boolean;
+        partiallyOffscreen: boolean;
+      }>;
     }
   ).windows;
   assert.deepEqual(wins[0].channels, ['compositor']);
@@ -448,7 +456,10 @@ test('T2 AT-SPI: uses post-focus window coords, never silently fakes compositor 
     ref: obsData.nodes[0].ref,
   });
   assert.equal(okAct.ok, true);
-  assert.equal((okAct.data as { channel: string; method: string; actionUsed: string }).channel, 'atspi');
+  assert.equal(
+    (okAct.data as { channel: string; method: string; actionUsed: string }).channel,
+    'atspi',
+  );
   assert.equal((okAct.data as { method: string }).method, 'atspi_do_action');
   assert.equal((okAct.data as { actionUsed: string }).actionUsed, 'click');
 
@@ -469,7 +480,10 @@ test('T2 AT-SPI: uses post-focus window coords, never silently fakes compositor 
     ref: obsData.nodes[0].ref,
   });
   assert.equal(autoDegrade.ok, true);
-  assert.equal((autoDegrade.data as { channel: string; degradedFrom?: string }).channel, 'compositor');
+  assert.equal(
+    (autoDegrade.data as { channel: string; degradedFrom?: string }).channel,
+    'compositor',
+  );
   assert.equal((autoDegrade.data as { degradedFrom?: string }).degradedFrom, 'atspi');
 
   // ui_pointer drag echoes endX/endY
@@ -556,8 +570,9 @@ test('Batch 1 (#0 + #6): unlocked temporary takeover allows non-GUI tools while 
   });
   const listRes = await runtime.executeTool('app_list');
   assert.equal(listRes.ok, true);
-  const resources = (listRes.data as { resources?: { cpuCores: number; memoryTotalMb: number; diskFreeGb: number } })
-    .resources;
+  const resources = (
+    listRes.data as { resources?: { cpuCores: number; memoryTotalMb: number; diskFreeGb: number } }
+  ).resources;
   assert.deepEqual(resources, {
     cpuCores: 4,
     memoryTotalMb: 4096,
@@ -591,8 +606,22 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
       async getEnvironment() {
         return {
           ok: true,
-          python: { executable: '/usr/bin/python3', version: '3.13.0', pipAvailable: true, uvAvailable: false, venvs: [], packages: [{ name: 'numpy', version: '2.1.0', source: 'system' }] },
-          cliTools: [{ name: 'python3', installed: true, path: '/usr/bin/python3', version: 'Python 3.13.0' }],
+          python: {
+            executable: '/usr/bin/python3',
+            version: '3.13.0',
+            pipAvailable: true,
+            uvAvailable: false,
+            venvs: [],
+            packages: [{ name: 'numpy', version: '2.1.0', source: 'system' }],
+          },
+          cliTools: [
+            {
+              name: 'python3',
+              installed: true,
+              path: '/usr/bin/python3',
+              version: 'Python 3.13.0',
+            },
+          ],
           services: [],
           systemPackageCount: 412,
         };
@@ -618,7 +647,10 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
 
     // Environment inspector
     const envRes = await fetch(`${base}/api/system/env`, { headers: authHeaders });
-    const envJson = (await envRes.json()) as { ok: boolean; python: { packages: Array<{ name: string }> } };
+    const envJson = (await envRes.json()) as {
+      ok: boolean;
+      python: { packages: Array<{ name: string }> };
+    };
     assert.equal(envJson.ok, true);
     assert.equal(envJson.python.packages[0].name, 'numpy');
 
@@ -643,7 +675,10 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
     const pRes = await fetch(`${base}/api/system/preferences`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ language: 'en-US', resourceQuota: { cpuCores: origCpu === 2 ? 4 : 2, memoryGb: origMem } }),
+      body: JSON.stringify({
+        language: 'en-US',
+        resourceQuota: { cpuCores: origCpu === 2 ? 4 : 2, memoryGb: origMem },
+      }),
     });
     const pJson = (await pRes.json()) as {
       ok: boolean;
@@ -660,7 +695,10 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
     const pRevert = await fetch(`${base}/api/system/preferences`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ language: 'en-US', resourceQuota: { cpuCores: origCpu, memoryGb: origMem } }),
+      body: JSON.stringify({
+        language: 'en-US',
+        resourceQuota: { cpuCores: origCpu, memoryGb: origMem },
+      }),
     });
     const pRevertJson = (await pRevert.json()) as { ok: boolean; restartRequired: boolean };
     assert.equal(pRevertJson.ok, true);
@@ -676,7 +714,9 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
     assert.equal(rdJson.content, '# Hi0 Batch 2');
 
     // Path escape must return 403
-    const esc = await fetch(`${base}/api/space/text?path=../../etc/passwd`, { headers: authHeaders });
+    const esc = await fetch(`${base}/api/space/text?path=../../etc/passwd`, {
+      headers: authHeaders,
+    });
     assert.equal(esc.status, 403);
 
     const retiredMk = await fetch(`${base}/api/space/mkdir`, {
@@ -713,7 +753,13 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
     const arbiter = new InputArbiter();
     const dispatchedMouseEvents: Array<Record<string, unknown>> = [];
     let cancelledSignal = false;
-    let resolveBgJob!: (res: { exitCode: number; stdout: string; stderr: string; cwd: string; user: string }) => void;
+    let resolveBgJob!: (res: {
+      exitCode: number;
+      stdout: string;
+      stderr: string;
+      cwd: string;
+      user: string;
+    }) => void;
 
     const vm = makeBaseVm({
       async cdpCommand<T>(method: string, params?: Record<string, unknown>) {
@@ -732,9 +778,39 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
                   title: '你画我猜',
                   viewport: { width: 1000, height: 700 },
                   nodes: [
-                    { tag: 'canvas', role: 'img', name: '画板画布', text: '', inViewport: true, x: 400, y: 340, width: 600, height: 420 },
-                    { tag: 'button', role: 'button', name: '颜色 红色', text: '', inViewport: true, x: 120, y: 650, width: 24, height: 24 },
-                    { tag: 'button', role: 'button', name: '隐藏按钮', text: 'hidden', inViewport: false, x: 120, y: 900, width: 40, height: 20 },
+                    {
+                      tag: 'canvas',
+                      role: 'img',
+                      name: '画板画布',
+                      text: '',
+                      inViewport: true,
+                      x: 400,
+                      y: 340,
+                      width: 600,
+                      height: 420,
+                    },
+                    {
+                      tag: 'button',
+                      role: 'button',
+                      name: '颜色 红色',
+                      text: '',
+                      inViewport: true,
+                      x: 120,
+                      y: 650,
+                      width: 24,
+                      height: 24,
+                    },
+                    {
+                      tag: 'button',
+                      role: 'button',
+                      name: '隐藏按钮',
+                      text: 'hidden',
+                      inViewport: false,
+                      x: 120,
+                      y: 900,
+                      width: 40,
+                      height: 20,
+                    },
                   ],
                 },
               },
@@ -750,7 +826,13 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
             opts?.onChunk?.('stdout', 'step 1/2\n');
             opts?.signal?.addEventListener('abort', () => {
               cancelledSignal = true;
-              resolve({ exitCode: 130, stdout: 'step 1/2\n', stderr: 'Job cancelled', cwd: '/workspace', user: 'shelluser' });
+              resolve({
+                exitCode: 130,
+                stdout: 'step 1/2\n',
+                stderr: 'Job cancelled',
+                cwd: '/workspace',
+                user: 'shelluser',
+              });
             });
           });
         }
@@ -800,12 +882,22 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
       targetId: 'T1',
       stepDelayMs: 0,
       strokes: [
-        [{ x: 100, y: 100 }, { x: 200, y: 150 }],
-        [{ x: 250, y: 100 }, { x: 250, y: 200 }],
+        [
+          { x: 100, y: 100 },
+          { x: 200, y: 150 },
+        ],
+        [
+          { x: 250, y: 100 },
+          { x: 250, y: 200 },
+        ],
       ],
     });
     assert.equal(strokeRes.ok, true);
-    const strokeData = strokeRes.data as { strokeCount: number; pointCount: number; eventCount: number };
+    const strokeData = strokeRes.data as {
+      strokeCount: number;
+      pointCount: number;
+      eventCount: number;
+    };
     assert.equal(strokeData.strokeCount, 2);
     assert.equal(strokeData.pointCount, 4);
     assert.ok(strokeData.eventCount > 10);
@@ -817,7 +909,10 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
     assert.equal(badStroke.ok, false);
 
     // 4. workspace_files write / mkdir / copy + traversal escape guard
-    const mkRes = await runtime.executeTool('workspace_files', { action: 'mkdir', path: 'out/charts' });
+    const mkRes = await runtime.executeTool('workspace_files', {
+      action: 'mkdir',
+      path: 'out/charts',
+    });
     assert.equal(mkRes.ok, true);
     const wrRes = await runtime.executeTool('workspace_files', {
       action: 'write',
@@ -860,7 +955,10 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
     const bgList = await runtime.executeTool('shell_exec', { jobAction: 'list' });
     assert.equal((bgList.data as { jobs: unknown[] }).jobs.length, 1);
 
-    const bgCancel = await runtime.executeTool('shell_exec', { jobAction: 'cancel', jobId: bgJobId });
+    const bgCancel = await runtime.executeTool('shell_exec', {
+      jobAction: 'cancel',
+      jobId: bgJobId,
+    });
     assert.equal(bgCancel.ok, true);
     assert.equal((bgCancel.data as { status: string }).status, 'cancelled');
     assert.equal(cancelledSignal, true);
@@ -868,7 +966,11 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
 
     const spillRes = await runtime.executeTool('shell_exec', { command: 'BIG_STDOUT' });
     assert.equal(spillRes.ok, true);
-    const spillData = spillRes.data as { stdoutTruncated: boolean; logPath: string; stdout: string };
+    const spillData = spillRes.data as {
+      stdoutTruncated: boolean;
+      logPath: string;
+      stdout: string;
+    };
     assert.equal(spillData.stdoutTruncated, true);
     assert.ok(spillData.logPath.startsWith('/workspace/out/logs/'));
     assert.ok(spillData.stdout.length < 40_000);
@@ -1030,7 +1132,13 @@ test('ui_observe compacts duplicate text/internal fields and filters noisy GTK A
           role: 'frame',
           name: 'Notes',
           text: 'Notes',
-          actions: ['settings.spellcheck', 'win.close-current-page', 'window.minimize', 'default.activate', 'click'],
+          actions: [
+            'settings.spellcheck',
+            'win.close-current-page',
+            'window.minimize',
+            'default.activate',
+            'click',
+          ],
           path: '/org/a11y/atspi/accessible/1',
           bounds: { x: 0, y: 0, width: 800, height: 600 },
         },
@@ -1038,7 +1146,10 @@ test('ui_observe compacts duplicate text/internal fields and filters noisy GTK A
     }),
   });
   const runtime = createMcpRuntime({ arbiter, vm });
-  const res = await runtime.executeTool('ui_observe', { channel: 'atspi', app: 'gnome-text-editor' });
+  const res = await runtime.executeTool('ui_observe', {
+    channel: 'atspi',
+    app: 'gnome-text-editor',
+  });
   assert.equal(res.ok, true);
   const data = res.data as { nodes: Array<Record<string, unknown>> };
   assert.equal(data.nodes.length, 1);
@@ -1081,7 +1192,16 @@ test('classifyFloatingDialogs keeps modal dialogs off the strip and centered ove
   const { primaryByConn, floatingKeys } = classifyFloatingDialogs(
     [
       { key: 'c6s26', conn: 6, width: 1024, height: 680, minW: 400, minH: 300, maxW: 0, maxH: 0 },
-      { key: 'c6s59', conn: 6, width: 460, height: 220, minW: 460, minH: 220, maxW: 460, maxH: 220 },
+      {
+        key: 'c6s59',
+        conn: 6,
+        width: 460,
+        height: 220,
+        minW: 460,
+        minH: 220,
+        maxW: 460,
+        maxH: 220,
+      },
       { key: 'c37s28', conn: 37, width: 1024, height: 680, minW: 0, minH: 0, maxW: 0, maxH: 0 },
       { key: 'c37s32', conn: 37, width: 640, height: 420, minW: 0, minH: 0, maxW: 0, maxH: 0 },
     ],
@@ -1155,7 +1275,8 @@ test('ui_act auto-routes coordinate clicks to compositor when focused desktop wi
       return [fakeWin];
     },
     findWindow(q: { windowId?: string; app?: string }) {
-      if (q.windowId === fakeWin.key || (q.app && q.app.toLowerCase().includes('gimp'))) return fakeWin;
+      if (q.windowId === fakeWin.key || (q.app && q.app.toLowerCase().includes('gimp')))
+        return fakeWin;
       return undefined;
     },
     async windowAction() {
@@ -1221,7 +1342,10 @@ test('ui_observe degrades Electron CDP connection refused to AT-SPI2 and marks u
   const runtime = createMcpRuntime({ arbiter, vm });
   const res = await runtime.executeTool('ui_observe', { app: 'vscode' });
   assert.equal(res.ok, true);
-  const data = res.data as { channel: string; nodes: Array<{ name: string; inViewport?: boolean }> };
+  const data = res.data as {
+    channel: string;
+    nodes: Array<{ name: string; inViewport?: boolean }>;
+  };
   assert.equal(data.channel, 'atspi');
   const okBtn = data.nodes.find((n) => n.name === 'OK');
   const hidden = data.nodes.find((n) => n.name === 'Collapsed Item');
@@ -1348,10 +1472,16 @@ test('ui_act(hover) on AT-SPI ref moves real Wayland pointer and ui_pointer(key)
 
   // ui_pointer(key) with windowId focuses the window if unfocused and reports newly opened modal in windowDelta
   mainWin.focused = false;
-  const ptr = await runtime.executeTool('ui_pointer', { action: 'key', key: 'ctrl+s', windowId: 'c8s26' });
+  const ptr = await runtime.executeTool('ui_pointer', {
+    action: 'key',
+    key: 'ctrl+s',
+    windowId: 'c8s26',
+  });
   assert.equal(ptr.ok, true);
   assert.ok(focusCalls.includes('c8s26'));
-  const delta = (ptr.data as { windowDelta?: { opened?: Array<{ windowId: string; title: string }> } }).windowDelta;
+  const delta = (
+    ptr.data as { windowDelta?: { opened?: Array<{ windowId: string; title: string }> } }
+  ).windowDelta;
   assert.equal(delta?.opened?.[0]?.windowId, 'c8s56');
   assert.equal(delta?.opened?.[0]?.title, 'Confirm File Format');
 });
@@ -1379,7 +1509,17 @@ test('ui_observe retries transient Electron CDP Connection refused during cold s
                 title: 'VS Code',
                 viewport: { width: 1024, height: 680 },
                 nodes: [
-                  { tag: 'div', role: 'treeitem', name: 'data1', text: 'data1', inViewport: true, x: 80, y: 120, width: 120, height: 22 },
+                  {
+                    tag: 'div',
+                    role: 'treeitem',
+                    name: 'data1',
+                    text: 'data1',
+                    inViewport: true,
+                    x: 80,
+                    y: 120,
+                    width: 120,
+                    height: 22,
+                  },
                 ],
               },
             },
@@ -1390,7 +1530,11 @@ test('ui_observe retries transient Electron CDP Connection refused during cold s
     },
   });
   const runtime = createMcpRuntime({ arbiter, vm });
-  const obs = await runtime.executeTool('ui_observe', { channel: 'cdp', cdpPort: 9230, query: 'data1' });
+  const obs = await runtime.executeTool('ui_observe', {
+    channel: 'cdp',
+    cdpPort: 9230,
+    query: 'data1',
+  });
   assert.equal(obs.ok, true);
   assert.equal(attempts, 2);
   assert.equal((obs.data as { channel: string; nodes: unknown[] }).channel, 'cdp');
@@ -1561,7 +1705,13 @@ test('pixelsToWheelDetents converts pixel deltas to Wayland detents; coordinateS
   assert.equal(ptrClick.ok, true);
   assert.ok(focusCalls.includes('c18s26'));
   assert.ok(pointerCalls.some((p) => p.action === 'click' && p.x === 228 && p.y === 90));
-  const ptrData = ptrClick.data as { x: number; y: number; mimeType?: string; dataBase64?: string; screenshotScope?: string };
+  const ptrData = ptrClick.data as {
+    x: number;
+    y: number;
+    mimeType?: string;
+    dataBase64?: string;
+    screenshotScope?: string;
+  };
   assert.equal(ptrData.x, 228);
   assert.equal(ptrData.y, 90);
   assert.equal(ptrData.mimeType, 'image/png');
@@ -1579,7 +1729,12 @@ test('pixelsToWheelDetents converts pixel deltas to Wayland detents; coordinateS
     ],
   });
   assert.equal(ptrStroke.ok, true);
-  assert.deepEqual(strokeCalls[0], [[{ x: 138, y: 60 }, { x: 178, y: 100 }]]);
+  assert.deepEqual(strokeCalls[0], [
+    [
+      { x: 138, y: 60 },
+      { x: 178, y: 100 },
+    ],
+  ]);
 
   // 5. ui_type(clear=true) sends Ctrl+A + Backspace before typing and honors submit=true
   void shotCount;

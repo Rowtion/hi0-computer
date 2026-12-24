@@ -48,6 +48,7 @@ function PhotoThumb({
   const [cachedSrc, setCachedSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setFailed(false);
   }, [photo.id, online]);
@@ -261,10 +262,7 @@ export function WallpaperSettingsSection({
                   data-selected={activeKey === key}
                   onClick={() => void selectWallpaper({ kind: 'preset', id: preset.id })}
                 >
-                  <span
-                    className="hi0-macset__wp-thumb"
-                    style={{ background: preset.background }}
-                  >
+                  <span className="hi0-macset__wp-thumb" style={{ background: preset.background }}>
                     {preset.image ? (
                       <img
                         src={preset.image}
@@ -289,7 +287,9 @@ export function WallpaperSettingsSection({
       {/* Block 2: Curated Wallpapers (Slot #1 = Random Wallpaper, Last = More Wallpapers) */}
       <div>
         <div className="hi0-macset__section-head">
-          <span className="hi0-macset__section-label">{t('settings.wallpaper.curatedSection')}</span>
+          <span className="hi0-macset__section-label">
+            {t('settings.wallpaper.curatedSection')}
+          </span>
           {!online ? (
             <span className="hi0-macset__wp-offline-pill">
               <WifiOff size={11} aria-hidden="true" />

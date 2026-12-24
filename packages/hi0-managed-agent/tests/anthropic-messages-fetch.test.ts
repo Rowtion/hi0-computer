@@ -32,7 +32,10 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return text ? (JSON.parse(text) as Record<string, unknown>) : {};
 }
 
-function writeFragmentedSse(res: ServerResponse, events: Array<{ event: string; data: unknown }>): void {
+function writeFragmentedSse(
+  res: ServerResponse,
+  events: Array<{ event: string; data: unknown }>,
+): void {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache',
@@ -125,7 +128,9 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
         return;
       }
 
-      const callNumber = captured.filter((c) => c.url === '/v1/messages' && c.body.stream !== false).length;
+      const callNumber = captured.filter(
+        (c) => c.url === '/v1/messages' && c.body.stream !== false,
+      ).length;
 
       if (callNumber === 1) {
         // Turn 1: thinking + signature + zero-arg tool_use + streamed-arg tool_use
@@ -302,9 +307,7 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     });
 
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-    serversToClose.push(
-      () => new Promise<void>((resolve) => server.close(() => resolve())),
-    );
+    serversToClose.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
     const port = (server.address() as AddressInfo).port;
     const baseUrl = `http://127.0.0.1:${port}/v1`;
 

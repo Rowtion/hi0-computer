@@ -70,12 +70,7 @@ export function AgentModelsSettingsSection({
         managed.discoveredModelsByProvider,
         managed.latencyByProvider,
       ),
-    [
-      managed.config,
-      presets,
-      managed.discoveredModelsByProvider,
-      managed.latencyByProvider,
-    ],
+    [managed.config, presets, managed.discoveredModelsByProvider, managed.latencyByProvider],
   );
 
   const connectedById = useMemo(() => {
@@ -142,8 +137,7 @@ export function AgentModelsSettingsSection({
       const data = (await res.json().catch(() => ({ ok: false }))) as ManagedProviderTestResponse;
       recordDiscoveredManagedModels(card.id, data.models, data.modelInfos);
       if (res.ok && data.ok) {
-        const ms =
-          typeof data.latencyMs === 'number' ? Math.max(1, Math.round(data.latencyMs)) : 1;
+        const ms = typeof data.latencyMs === 'number' ? Math.max(1, Math.round(data.latencyMs)) : 1;
         recordManagedProviderLatency(card.id, ms);
         await refreshManagedStatus();
       } else {
@@ -207,8 +201,7 @@ export function AgentModelsSettingsSection({
   };
 
   const isByokConfigured = managed.configured || connectedCards.length > 0;
-  const activeBrainCard =
-    connectedCards.find((c) => c.isActive) ?? connectedCards[0] ?? null;
+  const activeBrainCard = connectedCards.find((c) => c.isActive) ?? connectedCards[0] ?? null;
   const geminiVoiceReady = Boolean(
     connectedById.get('gemini')?.hasApiKey ||
       managed.config.configuredProviders?.gemini?.hasApiKey ||
@@ -221,16 +214,12 @@ export function AgentModelsSettingsSection({
         <div className="hi0-macset__row">
           <div className="hi0-macset__row-text">
             <span className="hi0-macset__row-title-line">
-              <span className="hi0-macset__row-title">
-                {t('settings.agent.rowAccountTitle')}
-              </span>
+              <span className="hi0-macset__row-title">{t('settings.agent.rowAccountTitle')}</span>
               <span className="hi0-macset__inline-pill">
                 {t('settings.agent.accountModeInactivePill')}
               </span>
             </span>
-            <span className="hi0-macset__row-sub">
-              {t('settings.agent.rowAccountInactiveSub')}
-            </span>
+            <span className="hi0-macset__row-sub">{t('settings.agent.rowAccountInactiveSub')}</span>
           </div>
           <div className="hi0-macset__row-right">
             <Button
@@ -254,9 +243,7 @@ export function AgentModelsSettingsSection({
   const rawBrainModel = (activeBrainCard?.model || managed.config.model || '').trim();
   const isGoogleAutoRoute =
     activeProviderId === 'gemini' &&
-    ['auto', 'hi0-auto', 'hi0-google-auto', 'gemini-auto'].includes(
-      rawBrainModel.toLowerCase(),
-    );
+    ['auto', 'hi0-auto', 'hi0-google-auto', 'gemini-auto'].includes(rawBrainModel.toLowerCase());
   const activeBrainModel = isGoogleAutoRoute
     ? t('settings.agent.googleAutoRouteSummary')
     : rawBrainModel;
@@ -277,9 +264,7 @@ export function AgentModelsSettingsSection({
             {activeBrainModel ? (
               <span
                 className={
-                  isGoogleAutoRoute
-                    ? 'hi0-macset__row-sub'
-                    : 'hi0-macset__row-sub hi0-macset__mono'
+                  isGoogleAutoRoute ? 'hi0-macset__row-sub' : 'hi0-macset__row-sub hi0-macset__mono'
                 }
               >
                 {activeBrainModel}

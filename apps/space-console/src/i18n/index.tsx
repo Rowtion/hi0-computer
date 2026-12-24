@@ -100,7 +100,9 @@ function syncEnvironmentLocale(locale: LocaleId, writeStorage = true): void {
       }
     }
     try {
-      const nativeBridge = (window as Window & { hi0Native?: { setLocale?: (loc: string) => void } }).hi0Native;
+      const nativeBridge = (
+        window as Window & { hi0Native?: { setLocale?: (loc: string) => void } }
+      ).hi0Native;
       nativeBridge?.setLocale?.(locale);
     } catch {
       // Non-fatal if shell bridge does not support setLocale
@@ -210,8 +212,8 @@ export function adaptTextForHostOs(
   if (out.includes('访达') || out.includes('Finder')) {
     const fileManager =
       hostOs === 'windows'
-        ? WIN_EXPLORER_LABEL[locale] ?? 'File Explorer'
-        : LINUX_FOLDER_LABEL[locale] ?? 'Folder';
+        ? (WIN_EXPLORER_LABEL[locale] ?? 'File Explorer')
+        : (LINUX_FOLDER_LABEL[locale] ?? 'Folder');
     out = out.replace(/访达|Finder/g, fileManager);
   }
   if (out.includes('macOS 钥匙串') || out.includes('macOS Keychain')) {
@@ -228,7 +230,11 @@ export function adaptTextForHostOs(
   return out;
 }
 
-function interpolate(template: string, vars?: MessageVars, locale: LocaleId = DEFAULT_LOCALE): string {
+function interpolate(
+  template: string,
+  vars?: MessageVars,
+  locale: LocaleId = DEFAULT_LOCALE,
+): string {
   const rendered = !vars
     ? template
     : template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => {
@@ -267,7 +273,12 @@ export function t(key: MessageKey, vars?: MessageVars, localeOverride?: LocaleId
 /**
  * Translate a dynamic string key (for catalog/record keys) with fallback text.
  */
-export function tDynamic(key: string, fallback: string, vars?: MessageVars, localeOverride?: LocaleId): string {
+export function tDynamic(
+  key: string,
+  fallback: string,
+  vars?: MessageVars,
+  localeOverride?: LocaleId,
+): string {
   const locale = localeOverride ?? currentSnapshot.locale;
   const raw = lookupRaw(key, locale) ?? fallback;
   return interpolate(raw, vars, locale);
@@ -322,7 +333,10 @@ export function formatTime(
 ): string {
   const locale = localeOverride ?? currentSnapshot.locale;
   try {
-    return new Intl.DateTimeFormat(locale, options ?? { hour: '2-digit', minute: '2-digit' }).format(value);
+    return new Intl.DateTimeFormat(
+      locale,
+      options ?? { hour: '2-digit', minute: '2-digit' },
+    ).format(value);
   } catch {
     return new Date(value).toLocaleTimeString();
   }
@@ -392,6 +406,7 @@ export function useI18n(): I18nContextValue {
     [],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   return useMemo<I18nContextValue>(
     () => ({
       locale: snap.locale,
@@ -404,7 +419,8 @@ export function useI18n(): I18nContextValue {
       formatDate: (value, options) => formatDate(value, options, snap.locale),
       formatTime: (value, options) => formatTime(value, options, snap.locale),
       formatNumber: (value, options) => formatNumber(value, options, snap.locale),
-      formatRelativeTime: (value, unit, options) => formatRelativeTime(value, unit, options, snap.locale),
+      formatRelativeTime: (value, unit, options) =>
+        formatRelativeTime(value, unit, options, snap.locale),
     }),
     [snap.locale, snap.loading, snap.version, boundSetLocale],
   );
@@ -418,18 +434,22 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     void hubFetch('/api/system/preferences', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { ok?: boolean; persisted?: boolean; preferences?: { language?: string } } | null) => {
-        if (cancelled || !data?.ok || data.persisted === false) return;
-        const serverLocale = normalizeLocale(data.preferences?.language);
-        if (serverLocale) {
-          hubPersistedLocale = serverLocale;
-          if (serverLocale !== getLocale()) {
-            void setLocale(serverLocale, { persist: false, syncStorage: true });
-          } else {
-            syncEnvironmentLocale(serverLocale, true);
+      .then(
+        (
+          data: { ok?: boolean; persisted?: boolean; preferences?: { language?: string } } | null,
+        ) => {
+          if (cancelled || !data?.ok || data.persisted === false) return;
+          const serverLocale = normalizeLocale(data.preferences?.language);
+          if (serverLocale) {
+            hubPersistedLocale = serverLocale;
+            if (serverLocale !== getLocale()) {
+              void setLocale(serverLocale, { persist: false, syncStorage: true });
+            } else {
+              syncEnvironmentLocale(serverLocale, true);
+            }
           }
-        }
-      })
+        },
+      )
       .catch(() => {
         // Ignore while booting
       });

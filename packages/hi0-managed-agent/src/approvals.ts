@@ -176,9 +176,7 @@ export function classifyToolRisk(
       return {
         risk: 'delete',
         title: 'Confirm workspace file deletion',
-        summary: target
-          ? `workspace_files(${action}): ${target}`
-          : `workspace_files(${action})`,
+        summary: target ? `workspace_files(${action}): ${target}` : `workspace_files(${action})`,
         target,
       };
     }
@@ -340,10 +338,7 @@ export function classifyToolRisk(
   return null;
 }
 
-export function requiresHumanApproval(
-  risk: ApprovalRiskKind,
-  mode: ApprovalPolicyMode,
-): boolean {
+export function requiresHumanApproval(risk: ApprovalRiskKind, mode: ApprovalPolicyMode): boolean {
   if (mode === 'full-access') {
     return false;
   }

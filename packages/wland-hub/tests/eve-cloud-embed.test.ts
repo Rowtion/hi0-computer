@@ -14,7 +14,11 @@ test('Hub defaults to X-Frame-Options DENY and enables sanitized CSP frame-ances
   const spaceDir = join(baseDir, 'space');
   const { mkdirSync } = await import('node:fs');
   mkdirSync(staticDir, { recursive: true });
-  writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html><body>Hi0</body></html>', 'utf8');
+  writeFileSync(
+    join(staticDir, 'index.html'),
+    '<!doctype html><html><body>Hi0</body></html>',
+    'utf8',
+  );
 
   const lockedHub = await createHubServer({
     port: 0,
@@ -92,7 +96,10 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and ret
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    const idleRes = await fetch(`${hub.url}/api/control/idle`, { method: 'POST', headers: authHeaders });
+    const idleRes = await fetch(`${hub.url}/api/control/idle`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(idleRes.status, 200);
     const idleBody = (await idleRes.json()) as {
       ok: boolean;
@@ -105,7 +112,10 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and ret
     assert.equal(idleBody.control.locked, false);
     assert.equal(idleBody.control.idleYielded, true);
 
-    const pingRes = await fetch(`${hub.url}/api/demo/ping`, { method: 'POST', headers: authHeaders });
+    const pingRes = await fetch(`${hub.url}/api/demo/ping`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(pingRes.status, 404);
 
     const liveRes = await fetch(`${hub.url}/api/traces/live`, { headers: authHeaders });

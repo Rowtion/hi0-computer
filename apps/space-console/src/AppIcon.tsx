@@ -31,13 +31,7 @@ export interface AppIconProps {
  *  - Balanced 64×64 optical footprint (4px–6px outer margin) & strict optical centering.
  */
 
-function buildPrecisionGearPath(
-  cx = 32,
-  cy = 32,
-  teeth = 8,
-  outerR = 26.5,
-  innerR = 20.0,
-): string {
+function buildPrecisionGearPath(cx = 32, cy = 32, teeth = 8, outerR = 26.5, innerR = 20.0): string {
   const pts: Array<[number, number]> = [];
   const step = (Math.PI * 2) / teeth;
   const halfTip = step * 0.185;
@@ -200,8 +194,14 @@ function OfficialChromiumIcon({ size }: { size: number }) {
       </defs>
       <g clipPath={`url(#${clipId})`}>
         <circle cx="32" cy="32" r="27" fill={`url(#${rightId})`} />
-        <path d="M 43.69,38.75 L 32,59 A 27,27 0 0 1 8.62,18.5 L 20.31,38.75 Z" fill={`url(#${leftId})`} />
-        <path d="M 20.31,38.75 L 8.62,18.5 A 27,27 0 0 1 55.38,18.5 L 32,18.5 Z" fill={`url(#${topId})`} />
+        <path
+          d="M 43.69,38.75 L 32,59 A 27,27 0 0 1 8.62,18.5 L 20.31,38.75 Z"
+          fill={`url(#${leftId})`}
+        />
+        <path
+          d="M 20.31,38.75 L 8.62,18.5 A 27,27 0 0 1 55.38,18.5 L 32,18.5 Z"
+          fill={`url(#${topId})`}
+        />
       </g>
       <circle cx="32" cy="32" r="13.4" fill="#FFFFFF" />
       <circle cx="32" cy="32" r="10.2" fill={`url(#${coreId})`} />
@@ -213,9 +213,18 @@ function OfficialChromiumIcon({ size }: { size: number }) {
 function OfficialVsCodeIcon({ size }: { size: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
-      <path d="M46.5 6.8L56.8 11.8C58.1 12.4 59 13.8 59 15.3V48.7C59 50.2 58.1 51.6 56.8 52.2L46.5 57.2C44.9 58 43 57.7 41.7 56.5L11.2 29.8C9.9 28.6 9.9 26.6 11.2 25.4L15.1 21.8C16.2 20.8 17.9 20.7 19.1 21.6L46.5 42.3V6.8Z" fill="#007ACC" />
-      <path d="M46.5 57.2L56.8 52.2C58.1 51.6 59 50.2 59 48.7V15.3C59 13.8 58.1 12.4 56.8 11.8L46.5 6.8C44.9 6 43 6.3 41.7 7.5L11.2 34.2C9.9 35.4 9.9 37.4 11.2 38.6L15.1 42.2C16.2 43.2 17.9 43.3 19.1 42.4L46.5 21.7V57.2Z" fill="#1F9CF0" />
-      <path d="M46.5 6.8C47.7 6.2 49.1 6.3 50.2 7L57.2 11.9C58.3 12.6 59 13.9 59 15.3V48.7C58.3 51.4 57.2 52.1 57.2 52.1L50.2 57C49.1 57.7 47.7 57.8 46.5 57.2V6.8Z" fill="#38BDF8" />
+      <path
+        d="M46.5 6.8L56.8 11.8C58.1 12.4 59 13.8 59 15.3V48.7C59 50.2 58.1 51.6 56.8 52.2L46.5 57.2C44.9 58 43 57.7 41.7 56.5L11.2 29.8C9.9 28.6 9.9 26.6 11.2 25.4L15.1 21.8C16.2 20.8 17.9 20.7 19.1 21.6L46.5 42.3V6.8Z"
+        fill="#007ACC"
+      />
+      <path
+        d="M46.5 57.2L56.8 52.2C58.1 51.6 59 50.2 59 48.7V15.3C59 13.8 58.1 12.4 56.8 11.8L46.5 6.8C44.9 6 43 6.3 41.7 7.5L11.2 34.2C9.9 35.4 9.9 37.4 11.2 38.6L15.1 42.2C16.2 43.2 17.9 43.3 19.1 42.4L46.5 21.7V57.2Z"
+        fill="#1F9CF0"
+      />
+      <path
+        d="M46.5 6.8C47.7 6.2 49.1 6.3 50.2 7L57.2 11.9C58.3 12.6 59 13.9 59 15.3V48.7C58.3 51.4 57.2 52.1 57.2 52.1L50.2 57C49.1 57.7 47.7 57.8 46.5 57.2V6.8Z"
+        fill="#38BDF8"
+      />
     </svg>
   );
 }
@@ -267,7 +276,13 @@ function BuiltinTerminalIcon({ size }: { size: number }) {
       </defs>
       <rect x="5" y="10" width="54" height="44" rx="11" fill={`url(#${bezelId})`} />
       <rect x="7.5" y="12.5" width="49" height="39" rx="8.8" fill={`url(#${screenId})`} />
-      <path d="M 15,11.2 H 49" stroke="#FFFFFF" strokeOpacity="0.28" strokeWidth="1.4" strokeLinecap="round" />
+      <path
+        d="M 15,11.2 H 49"
+        stroke="#FFFFFF"
+        strokeOpacity="0.28"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
       <path
         d="M 16.5,24.5 L 26.5,32 L 16.5,39.5"
         stroke="#60A5FA"
@@ -297,10 +312,27 @@ function BuiltinPreviewIcon({ size }: { size: number }) {
       <g clipPath={`url(#${clipId})`}>
         <rect x="5" y="10" width="54" height="44" fill={`url(#${uid})`} />
         <circle cx="20.5" cy="22.5" r="5.4" fill="#FEF08A" />
-        <path d="M 24,54 L 40.5,33 C 41.8,31.4 44.2,31.4 45.5,33 L 62,54 Z" fill="#FFFFFF" fillOpacity="0.62" />
-        <path d="M 1,54 L 20.5,30.5 C 21.8,28.9 24.2,28.9 25.5,30.5 L 44.5,54 Z" fill="#FFFFFF" fillOpacity="0.95" />
+        <path
+          d="M 24,54 L 40.5,33 C 41.8,31.4 44.2,31.4 45.5,33 L 62,54 Z"
+          fill="#FFFFFF"
+          fillOpacity="0.62"
+        />
+        <path
+          d="M 1,54 L 20.5,30.5 C 21.8,28.9 24.2,28.9 25.5,30.5 L 44.5,54 Z"
+          fill="#FFFFFF"
+          fillOpacity="0.95"
+        />
       </g>
-      <rect x="5.75" y="10.75" width="52.5" height="42.5" rx="10.25" stroke="#FFFFFF" strokeOpacity="0.24" strokeWidth="1.5" />
+      <rect
+        x="5.75"
+        y="10.75"
+        width="52.5"
+        height="42.5"
+        rx="10.25"
+        stroke="#FFFFFF"
+        strokeOpacity="0.24"
+        strokeWidth="1.5"
+      />
     </svg>
   );
 }
@@ -310,31 +342,95 @@ export function SystemLauncherIcon({ size = 34 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
       <defs>
-        <linearGradient id={`${uid}-tl`} x1="7.5" y1="7.5" x2="29" y2="29" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={`${uid}-tl`}
+          x1="7.5"
+          y1="7.5"
+          x2="29"
+          y2="29"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stopColor="#62BCFF" />
           <stop offset="100%" stopColor="#1D72E8" />
         </linearGradient>
-        <linearGradient id={`${uid}-tr`} x1="35" y1="7.5" x2="56.5" y2="29" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={`${uid}-tr`}
+          x1="35"
+          y1="7.5"
+          x2="56.5"
+          y2="29"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stopColor="#52DCF2" />
           <stop offset="100%" stopColor="#1296C8" />
         </linearGradient>
-        <linearGradient id={`${uid}-bl`} x1="7.5" y1="35" x2="29" y2="56.5" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={`${uid}-bl`}
+          x1="7.5"
+          y1="35"
+          x2="29"
+          y2="56.5"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stopColor="#728EFF" />
           <stop offset="100%" stopColor="#3F56D8" />
         </linearGradient>
-        <linearGradient id={`${uid}-br`} x1="35" y1="35" x2="56.5" y2="56.5" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={`${uid}-br`}
+          x1="35"
+          y1="35"
+          x2="56.5"
+          y2="56.5"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stopColor="#7A90AC" />
           <stop offset="100%" stopColor="#3C4C63" />
         </linearGradient>
       </defs>
       <rect x="7.5" y="7.5" width="21.5" height="21.5" rx="6.8" fill={`url(#${uid}-tl)`} />
-      <rect x="8.25" y="8.25" width="20" height="20" rx="6.1" stroke="#FFFFFF" strokeOpacity="0.28" strokeWidth="1" />
+      <rect
+        x="8.25"
+        y="8.25"
+        width="20"
+        height="20"
+        rx="6.1"
+        stroke="#FFFFFF"
+        strokeOpacity="0.28"
+        strokeWidth="1"
+      />
       <rect x="35" y="7.5" width="21.5" height="21.5" rx="6.8" fill={`url(#${uid}-tr)`} />
-      <rect x="35.75" y="8.25" width="20" height="20" rx="6.1" stroke="#FFFFFF" strokeOpacity="0.28" strokeWidth="1" />
+      <rect
+        x="35.75"
+        y="8.25"
+        width="20"
+        height="20"
+        rx="6.1"
+        stroke="#FFFFFF"
+        strokeOpacity="0.28"
+        strokeWidth="1"
+      />
       <rect x="7.5" y="35" width="21.5" height="21.5" rx="6.8" fill={`url(#${uid}-bl)`} />
-      <rect x="8.25" y="35.75" width="20" height="20" rx="6.1" stroke="#FFFFFF" strokeOpacity="0.24" strokeWidth="1" />
+      <rect
+        x="8.25"
+        y="35.75"
+        width="20"
+        height="20"
+        rx="6.1"
+        stroke="#FFFFFF"
+        strokeOpacity="0.24"
+        strokeWidth="1"
+      />
       <rect x="35" y="35" width="21.5" height="21.5" rx="6.8" fill={`url(#${uid}-br)`} />
-      <rect x="35.75" y="35.75" width="20" height="20" rx="6.1" stroke="#FFFFFF" strokeOpacity="0.22" strokeWidth="1" />
+      <rect
+        x="35.75"
+        y="35.75"
+        width="20"
+        height="20"
+        rx="6.1"
+        stroke="#FFFFFF"
+        strokeOpacity="0.22"
+        strokeWidth="1"
+      />
     </svg>
   );
 }
@@ -356,7 +452,14 @@ export function SystemSettingsIcon({ size = 34 }: { size?: number }) {
         </linearGradient>
       </defs>
       <path d={PRECISION_GEAR_PATH} fill={`url(#${bodyId})`} />
-      <circle cx="32" cy="32" r="14.5" stroke={`url(#${ringId})`} strokeWidth="3.2" fill="#3B4354" />
+      <circle
+        cx="32"
+        cy="32"
+        r="14.5"
+        stroke={`url(#${ringId})`}
+        strokeWidth="3.2"
+        fill="#3B4354"
+      />
       <circle cx="32" cy="32" r="7.2" fill="#E6ECF5" />
     </svg>
   );
@@ -378,7 +481,15 @@ function SystemActivityIcon({ size = 34 }: { size?: number }) {
         </linearGradient>
       </defs>
       <rect x="6" y="6" width="52" height="52" rx="14" fill={`url(#${uid})`} />
-      <rect x="6.5" y="6.5" width="51" height="51" rx="13.5" stroke="#FFFFFF" strokeOpacity="0.14" />
+      <rect
+        x="6.5"
+        y="6.5"
+        width="51"
+        height="51"
+        rx="13.5"
+        stroke="#FFFFFF"
+        strokeOpacity="0.14"
+      />
       <path
         d="M15 35H23L27.5 22L34.5 42L39.5 31L42.5 35H49"
         stroke={`url(#${pulseId})`}
@@ -484,19 +595,14 @@ function resolveKnownVectorIconElement(
 
 export function AppIcon({ app, size = 64 }: AppIconProps) {
   const knownVector = resolveKnownVectorIconElement(app, size);
-  if (knownVector) {
-    return knownVector;
-  }
-
   const canHaveRealIcon = Boolean(app.installed && app.kind !== 'cli');
-  const iconUrl = canHaveRealIcon
-    ? `/api/apps/${encodeURIComponent(app.id)}/icon?v=8&i=1`
-    : null;
+  const iconUrl = canHaveRealIcon ? `/api/apps/${encodeURIComponent(app.id)}/icon?v=8&i=1` : null;
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset image load state whenever iconUrl changes
   useEffect(() => {
     setImgFailed(false);
     const el = imgRef.current;
@@ -506,6 +612,10 @@ export function AppIcon({ app, size = 64 }: AppIconProps) {
       setImgLoaded(false);
     }
   }, [iconUrl]);
+
+  if (knownVector) {
+    return knownVector;
+  }
 
   const radius = Math.max(6, Math.round(size * 0.22));
   const [bg1, bg2] = FALLBACK_TONES[hashSeed(app.id) % FALLBACK_TONES.length];

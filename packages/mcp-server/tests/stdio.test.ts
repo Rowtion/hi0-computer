@@ -57,14 +57,10 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and en
   });
   const agentToken = await registerTestAgent(hub, 'mcp-stdio', 'MCP Stdio');
 
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
-  );
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
   const rl = createInterface({ input: child.stdout });
   const pending = new Map<number, PendingRpcEntry>();
@@ -141,7 +137,10 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and en
       result?: { resources?: Array<{ uri: string }> };
     };
     assert.ok(resourcesRes.result?.resources?.some((r) => r.uri === 'hi0://space/overview'));
-    assert.equal(resourcesRes.result?.resources?.some((r) => r.uri === 'hi0://store/catalog'), false);
+    assert.equal(
+      resourcesRes.result?.resources?.some((r) => r.uri === 'hi0://store/catalog'),
+      false,
+    );
 
     const overviewRes = (await rpc(6, 'resources/read', {
       uri: 'hi0://space/overview',
@@ -195,14 +194,10 @@ test('MCP stdio server negotiates single-stack SEP-1865 MCP Apps (zero hi0_app_*
   });
   const agentToken = await registerTestAgent(hub, 'antigravity-stdio', 'Antigravity Stdio');
 
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
-  );
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
   const rl = createInterface({ input: child.stdout });
   const pending = new Map<number, PendingRpcEntry>();
@@ -279,7 +274,10 @@ test('MCP stdio server negotiates single-stack SEP-1865 MCP Apps (zero hi0_app_*
       };
     };
     assert.equal(removedPollRes.result?.isError, true);
-    assert.match(removedPollRes.result?.content?.[0]?.text ?? '', /ACTION_BLOCKED|Unknown MCP tool/i);
+    assert.match(
+      removedPollRes.result?.content?.[0]?.text ?? '',
+      /ACTION_BLOCKED|Unknown MCP tool/i,
+    );
 
     const execLaunchRes = (await rpc(4, 'tools/call', {
       name: 'hi0_execute',
@@ -322,19 +320,15 @@ test('stdio MCP server negotiates OpenAI (ChatGPT/Codex) MCP Apps profile and li
   });
   const agentToken = await registerTestAgent(hub, 'codex', 'Codex');
 
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: {
-        ...process.env,
-        HI0_HUB_URL: hub.url,
-        HI0_USER: 'codex',
-        HI0_TOKEN: agentToken,
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: {
+      ...process.env,
+      HI0_HUB_URL: hub.url,
+      HI0_USER: 'codex',
+      HI0_TOKEN: agentToken,
     },
-  );
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
   const rl = createInterface({ input: child.stdout });
   const pending = new Map<
@@ -426,14 +420,15 @@ test('P0-7: stdio dispatches ping and tools/list out-of-band without deadlocking
   });
   const agentToken = await registerTestAgent(hub, 'antigravity-oob', 'Antigravity OOB');
 
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_USER: 'antigravity-oob', HI0_TOKEN: agentToken },
-      stdio: ['pipe', 'pipe', 'pipe'],
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: {
+      ...process.env,
+      HI0_HUB_URL: hub.url,
+      HI0_USER: 'antigravity-oob',
+      HI0_TOKEN: agentToken,
     },
-  );
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
   const rl = createInterface({ input: child.stdout });
   const pending = new Map<number, PendingRpcEntry>();
@@ -483,7 +478,12 @@ test('P0-7: stdio dispatches ping and tools/list out-of-band without deadlocking
       'tools/call',
       {
         name: 'human_takeover',
-        arguments: { reason: 'Sign in test', kind: 'payment', waitForHandback: true, timeoutSeconds: 30 },
+        arguments: {
+          reason: 'Sign in test',
+          kind: 'payment',
+          waitForHandback: true,
+          timeoutSeconds: 30,
+        },
       },
       10_000,
     );
@@ -550,14 +550,10 @@ test('MCP stdio server serves bundled live-desktop.html and offline live_viewer 
   });
   const offlineHubUrl = `http://127.0.0.1:${unusedPort}`;
 
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: { ...process.env, HI0_HUB_URL: offlineHubUrl },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
-  );
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: { ...process.env, HI0_HUB_URL: offlineHubUrl },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
   const rl = createInterface({ input: child.stdout });
   const pending = new Map<number, PendingRpcEntry>();
@@ -618,7 +614,11 @@ test('MCP stdio server serves bundled live-desktop.html and offline live_viewer 
       };
       error?: unknown;
     };
-    assert.equal(readRes.error, undefined, 'Offline resources/read must serve bundled UI instead of failing');
+    assert.equal(
+      readRes.error,
+      undefined,
+      'Offline resources/read must serve bundled UI instead of failing',
+    );
     assert.equal(readRes.result?.contents?.[0]?.mimeType, 'text/html;profile=mcp-app');
     assert.ok((readRes.result?.contents?.[0]?.text ?? '').startsWith('<!doctype html>'));
     assert.ok(
@@ -709,19 +709,15 @@ test('stdio server aborts in-flight human_takeover on notifications/cancelled an
   });
   const agentToken = await registerTestAgent(hub, 'antigravity-cancel', 'Antigravity');
 
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: {
-        ...process.env,
-        HI0_HUB_URL: hub.url,
-        HI0_USER: 'antigravity-cancel',
-        HI0_TOKEN: agentToken,
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
+  const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/stdio.ts')], {
+    env: {
+      ...process.env,
+      HI0_HUB_URL: hub.url,
+      HI0_USER: 'antigravity-cancel',
+      HI0_TOKEN: agentToken,
     },
-  );
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   const rl = createInterface({ input: child.stdout });
   const receivedResponses: Array<Record<string, unknown>> = [];
   const pending = new Map<

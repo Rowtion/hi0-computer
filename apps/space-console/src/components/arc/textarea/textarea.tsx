@@ -1,8 +1,8 @@
-"use client";
+'use client';
 
-import { forwardRef, useCallback, useEffect, useId, useRef } from "react";
-import type { ChangeEvent, TextareaHTMLAttributes } from "react";
-import styles from "./textarea.module.css";
+import { forwardRef, useCallback, useEffect, useId, useRef } from 'react';
+import type { ChangeEvent, TextareaHTMLAttributes } from 'react';
+import styles from './textarea.module.css';
 
 export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   label: string;
@@ -36,7 +36,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
   const setRefs = useCallback(
     (node: HTMLTextAreaElement | null) => {
       innerRef.current = node;
-      if (typeof ref === "function") ref(node);
+      if (typeof ref === 'function') ref(node);
       else if (ref) ref.current = node;
     },
     [ref],
@@ -46,12 +46,13 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
     if (!autoGrow) return;
     const el = innerRef.current;
     if (!el) return;
-    el.style.height = "auto";
+    el.style.height = 'auto';
     const next = Math.min(maxHeightPx, Math.max(36, el.scrollHeight));
     el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > maxHeightPx ? "auto" : "hidden";
+    el.style.overflowY = el.scrollHeight > maxHeightPx ? 'auto' : 'hidden';
   }, [autoGrow, maxHeightPx]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     syncHeight();
   }, [value, syncHeight]);
@@ -69,7 +70,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
   const hintId = description ? `${controlId}-description` : undefined;
   const errorId = error ? `${controlId}-error` : undefined;
   const describedBy =
-    [props["aria-describedby"], hintId, errorId].filter(Boolean).join(" ") || undefined;
+    [props['aria-describedby'], hintId, errorId].filter(Boolean).join(' ') || undefined;
 
   return (
     <div className={styles.field}>
@@ -82,10 +83,10 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
         ref={setRefs}
         value={value}
         onChange={handleChange}
-        className={[styles.textarea, autoGrow ? styles.compact : "", className]
+        className={[styles.textarea, autoGrow ? styles.compact : '', className]
           .filter(Boolean)
-          .join(" ")}
-        aria-invalid={error ? true : props["aria-invalid"]}
+          .join(' ')}
+        aria-invalid={error ? true : props['aria-invalid']}
         aria-describedby={describedBy}
       />
       {description ? (
@@ -102,4 +103,4 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
   );
 });
 
-Textarea.displayName = "Textarea";
+Textarea.displayName = 'Textarea';

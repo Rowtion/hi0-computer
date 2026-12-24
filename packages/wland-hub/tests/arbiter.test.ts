@@ -12,7 +12,13 @@ test('human takeover blocks all agent observation, shell, and UI tools', () => {
   assert.equal(arbiter.canForwardClientDisplayCall('console-1'), true);
   assert.equal(arbiter.canForwardClientDisplayCall('console-2'), false);
 
-  for (const tool of ['shell_exec', 'ui_observe', 'ui_screenshot', 'ui_act', 'workspace_files'] as const) {
+  for (const tool of [
+    'shell_exec',
+    'ui_observe',
+    'ui_screenshot',
+    'ui_act',
+    'workspace_files',
+  ] as const) {
     const blocked = arbiter.guardMcpTool(tool);
     assert.ok(blocked);
     assert.equal(blocked.ok, false);
@@ -76,14 +82,22 @@ test('ActivitySessionTracker new_session discards empty placeholder sessions and
   const tracker = new ActivitySessionTracker();
 
   // Simulate pre-declaration peek creating an empty placeholder, followed immediately by new_session
-  tracker.peekLiveMeta({ sessionId: 'stdio_1', client: 'antigravity', title: 'Search Hi0 · chart' });
+  tracker.peekLiveMeta({
+    sessionId: 'stdio_1',
+    client: 'antigravity',
+    title: 'Search Hi0 · chart',
+  });
   const declared = tracker.applyDeclaration(
     { action: 'new_session', sessionTitle: 'Live Verification', turnTitle: 'Browse & Chart' },
     { sessionId: 'stdio_1', client: 'antigravity' },
   );
   assert.equal(declared.traceTitle, 'Live Verification');
   const hierarchies = tracker.getLiveHierarchies();
-  assert.equal(hierarchies.length, 1, 'Empty pre-declaration placeholder must not leak as orphan session');
+  assert.equal(
+    hierarchies.length,
+    1,
+    'Empty pre-declaration placeholder must not leak as orphan session',
+  );
   assert.equal(hierarchies[0]?.traceTitle, 'Live Verification');
 
   // Record a completed step, then start another new_session while previous is still running
@@ -107,7 +121,11 @@ test('ActivitySessionTracker new_session discards empty placeholder sessions and
   const afterSecond = tracker.getLiveHierarchies();
   assert.equal(afterSecond.length, 2);
   const prev = afterSecond.find((h) => h.traceTitle === 'Live Verification');
-  assert.equal(prev?.turnStatus, 'ok', 'Previous running session must settle when new_session starts');
+  assert.equal(
+    prev?.turnStatus,
+    'ok',
+    'Previous running session must settle when new_session starts',
+  );
 });
 
 test('ActivitySessionTracker deduplicates identical declared phases and settles earlier running phases', async () => {
@@ -125,7 +143,11 @@ test('ActivitySessionTracker deduplicates identical declared phases and settles 
 
   const mid = tracker.getLiveHierarchies()[0];
   assert.equal(mid?.phases.length, 2, 'Consecutive duplicate phase titles must coalesce');
-  assert.equal(mid?.phases[0]?.status, 'ok', 'Earlier declared phase must settle when next phase starts');
+  assert.equal(
+    mid?.phases[0]?.status,
+    'ok',
+    'Earlier declared phase must settle when next phase starts',
+  );
   assert.equal(mid?.phases[1]?.status, 'running');
 
   tracker.recordCompletedActivity({
@@ -142,5 +164,8 @@ test('ActivitySessionTracker deduplicates identical declared phases and settles 
   });
   const done = tracker.getLiveHierarchies()[0];
   assert.equal(done?.turnStatus, 'ok');
-  assert.ok(done?.phases.every((p) => p.status === 'ok'), 'All phases must settle after activity completion');
+  assert.ok(
+    done?.phases.every((p) => p.status === 'ok'),
+    'All phases must settle after activity completion',
+  );
 });

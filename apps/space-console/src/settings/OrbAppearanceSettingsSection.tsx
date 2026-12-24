@@ -24,12 +24,11 @@ import {
 } from '../managed-agent/orb-style';
 import { useDesktopCustomization } from '../managed-agent/useDesktopCustomization';
 
-const NEBULA_STYLE =
-  ORB_PRESETS.find((p) => p.preset === 'nebula') ?? {
-    ...ORB_PRESET_INK,
-    preset: 'nebula' as const,
-    silhouette: 'nebula' as const,
-  };
+const NEBULA_STYLE = ORB_PRESETS.find((p) => p.preset === 'nebula') ?? {
+  ...ORB_PRESET_INK,
+  preset: 'nebula' as const,
+  silhouette: 'nebula' as const,
+};
 
 const ORB_CARDS: readonly {
   preset: Exclude<AgentOrbPreset, 'custom' | 'slate' | 'cobalt' | 'jade' | 'amber'>;
@@ -266,7 +265,9 @@ export function OrbAppearanceSettingsSection({
           </div>
 
           <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">{t('settings.appearance.subtitlesVisible')}</span>
+            <span className="hi0-macset__row-title">
+              {t('settings.appearance.subtitlesVisible')}
+            </span>
             <SegmentedControl
               label={t('settings.appearance.subtitlesVisible')}
               value={subtitleStyle.visible ? 'on' : 'off'}
@@ -294,7 +295,9 @@ export function OrbAppearanceSettingsSection({
           </div>
 
           <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">{t('settings.appearance.subtitlesPlacement')}</span>
+            <span className="hi0-macset__row-title">
+              {t('settings.appearance.subtitlesPlacement')}
+            </span>
             <SegmentedControl
               label={t('settings.appearance.subtitlesPlacement')}
               value={subtitleStyle.placement}

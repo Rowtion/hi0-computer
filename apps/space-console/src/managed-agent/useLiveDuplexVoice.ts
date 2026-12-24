@@ -34,11 +34,7 @@ import {
   upsertSpatialDeliverableFromLiveOutput,
 } from './spatial-deliverable-store';
 
-export {
-  formatRollingLiveCaption,
-  LIVE_CAPTION_COMPLETED_TTL_MS,
-  resolveVisibleDualTrackCaptions,
-};
+export { formatRollingLiveCaption, LIVE_CAPTION_COMPLETED_TTL_MS, resolveVisibleDualTrackCaptions };
 
 export type LiveVoiceStatus = 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
 
@@ -55,7 +51,10 @@ const LIVE_VOICE_TRANSPORT_STORAGE_KEY = 'hi0.liveVoice.transport';
 function resolvePreferredLiveTransport(): LiveVoiceTransportMode {
   if (typeof window !== 'undefined') {
     try {
-      const param = new URLSearchParams(window.location.search).get('liveTransport')?.trim().toLowerCase();
+      const param = new URLSearchParams(window.location.search)
+        .get('liveTransport')
+        ?.trim()
+        .toLowerCase();
       if (param === 'webrtc' && typeof RTCPeerConnection === 'function') return 'webrtc';
       if (param === 'ws' || param === 'websocket') return 'websocket';
     } catch {
@@ -153,23 +152,13 @@ export function reduceLiveVoiceToolCallEvent(
   const name = typeof msg.name === 'string' ? msg.name.trim() : '';
   if (!name) return prev;
   const callId =
-    typeof msg.callId === 'string' && msg.callId.trim()
-      ? msg.callId.trim()
-      : `ltc_${now}`;
+    typeof msg.callId === 'string' && msg.callId.trim() ? msg.callId.trim() : `ltc_${now}`;
   const status: 'started' | 'completed' | 'error' =
-    msg.status === 'started'
-      ? 'started'
-      : msg.status === 'error'
-        ? 'error'
-        : 'completed';
+    msg.status === 'started' ? 'started' : msg.status === 'error' ? 'error' : 'completed';
   const rawDetail = typeof msg.detail === 'string' ? msg.detail.trim().slice(0, 64) : '';
   const detail = rawDetail || (prev && prev.callId === callId ? prev.detail : undefined);
   const startedAt =
-    status === 'started'
-      ? now
-      : prev && prev.callId === callId
-        ? prev.startedAt
-        : now;
+    status === 'started' ? now : prev && prev.callId === callId ? prev.startedAt : now;
   return {
     callId,
     name,
@@ -388,10 +377,7 @@ export function downsampleFloat32ToInt16Pcm(
     let offsetResult = 0;
     let offsetBuffer = 0;
     while (offsetResult < outLength) {
-      const nextOffsetBuffer = Math.min(
-        input.length,
-        Math.round((offsetResult + 1) * ratio),
-      );
+      const nextOffsetBuffer = Math.min(input.length, Math.round((offsetResult + 1) * ratio));
       let accum = 0;
       let count = 0;
       for (let i = offsetBuffer; i < nextOffsetBuffer; i += 1) {
@@ -400,8 +386,7 @@ export function downsampleFloat32ToInt16Pcm(
       }
       const sample = count > 0 ? accum / count : (input[offsetBuffer] ?? 0);
       const clamped = Math.max(-1, Math.min(1, sample));
-      out[offsetResult] =
-        clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      out[offsetResult] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
       offsetResult += 1;
       offsetBuffer = nextOffsetBuffer;
     }
@@ -495,9 +480,7 @@ export function normalizeLiveSpeechTranscript(raw: string): string {
 
 const LIVE_MIC_WORKLET_URL = '/worklets/live-mic-capture.js';
 
-export function useLiveDuplexVoice(
-  options: UseLiveDuplexVoiceOptions,
-): UseLiveDuplexVoiceResult {
+export function useLiveDuplexVoice(options: UseLiveDuplexVoiceOptions): UseLiveDuplexVoiceResult {
   const { sessionId, configured, onOpenAgentSettings } = options;
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
@@ -509,7 +492,9 @@ export function useLiveDuplexVoice(
   const [liveOutput, setLiveOutput] = useState<LiveVoiceVisualOutput | null>(null);
   const [liveSources, setLiveSources] = useState<readonly LiveVoiceStageSource[]>([]);
   const [recentToolCall, setRecentToolCall] = useState<LiveVoiceRecentToolCall | null>(null);
-  const [liveActivityPhase, setLiveActivityPhase] = useState<'idle' | 'browsing' | 'synthesizing'>('idle');
+  const [liveActivityPhase, setLiveActivityPhase] = useState<'idle' | 'browsing' | 'synthesizing'>(
+    'idle',
+  );
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [activeModel, setActiveModel] = useState<string | null>(null);
@@ -1253,7 +1238,10 @@ export function useLiveDuplexVoice(
         if (transportModeRef.current !== 'websocket') return;
         const sock = wsRef.current;
         if (!sock) return;
-        if (sock.readyState === WebSocket.CONNECTING || preOpenMicBufferRef.current.chunkCount > 0) {
+        if (
+          sock.readyState === WebSocket.CONNECTING ||
+          preOpenMicBufferRef.current.chunkCount > 0
+        ) {
           preOpenMicBufferRef.current.push(pcmBuffer);
           if (sock.readyState === WebSocket.OPEN) {
             flushPreOpenMicBuffer();
@@ -1726,16 +1714,13 @@ export function useLiveDuplexVoice(
               msg.kind === 'html' || msg.kind === 'hi0-ui' ? msg.kind : undefined;
             const fullText = typeof msg.text === 'string' ? msg.text : '';
             const deltaText = typeof msg.delta === 'string' ? msg.delta : '';
-            const htmlDoc =
-              typeof msg.html === 'string' && msg.html.trim() ? msg.html : undefined;
+            const htmlDoc = typeof msg.html === 'string' && msg.html.trim() ? msg.html : undefined;
             const previewUrl =
               typeof msg.previewUrl === 'string' && msg.previewUrl.trim()
                 ? msg.previewUrl.trim()
                 : undefined;
             const outputStatus =
-              typeof msg.status === 'string' && msg.status.trim()
-                ? msg.status.trim()
-                : undefined;
+              typeof msg.status === 'string' && msg.status.trim() ? msg.status.trim() : undefined;
             const title =
               typeof msg.title === 'string' && msg.title.trim() ? msg.title.trim() : undefined;
             const savedOutputPath =
@@ -1796,8 +1781,7 @@ export function useLiveDuplexVoice(
               ) {
                 return prev;
               }
-              const nextKind =
-                kind ?? (prev && prev.outputId === outputId ? prev.kind : undefined);
+              const nextKind = kind ?? (prev && prev.outputId === outputId ? prev.kind : undefined);
               return {
                 outputId,
                 ...(nextKind ? { kind: nextKind } : {}),
@@ -1874,11 +1858,7 @@ export function useLiveDuplexVoice(
           case 'tool.call': {
             const now = Date.now();
             const nextStatus: 'started' | 'completed' | 'error' =
-              msg.status === 'started'
-                ? 'started'
-                : msg.status === 'error'
-                  ? 'error'
-                  : 'completed';
+              msg.status === 'started' ? 'started' : msg.status === 'error' ? 'error' : 'completed';
             let applied = false;
             setRecentToolCall((prev) => {
               const next = reduceLiveVoiceToolCallEvent(prev, msg, now);
@@ -1893,11 +1873,7 @@ export function useLiveDuplexVoice(
               toolCallFadeTimerRef.current = null;
             }
             const clearDelayMs =
-              nextStatus === 'started'
-                ? 45_000
-                : nextStatus === 'error'
-                  ? 1_600
-                  : 900;
+              nextStatus === 'started' ? 45_000 : nextStatus === 'error' ? 1_600 : 900;
             toolCallFadeTimerRef.current = setTimeout(() => {
               toolCallFadeTimerRef.current = null;
               if (!mountedRef.current) return;
@@ -2038,8 +2014,7 @@ export function useLiveDuplexVoice(
         }
 
         // Wait for local loopback control WS to open (typically <5ms) before sending SDP offer
-        const wsReady =
-          ws.readyState === WebSocket.OPEN ? true : await wsOpenPromise;
+        const wsReady = ws.readyState === WebSocket.OPEN ? true : await wsOpenPromise;
         if (!wsReady || startEpochRef.current !== myEpoch || !mountedRef.current) return;
 
         const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume());
@@ -2333,8 +2308,7 @@ export function useLiveDuplexVoice(
     };
   }, [releaseAllResources]);
 
-  const active =
-    status === 'connecting' || status === 'listening' || status === 'speaking';
+  const active = status === 'connecting' || status === 'listening' || status === 'speaking';
 
   return {
     status,

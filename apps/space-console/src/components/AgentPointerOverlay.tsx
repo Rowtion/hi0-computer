@@ -124,6 +124,7 @@ export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps
   );
   const rafRef = useRef<number | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current);
@@ -242,7 +243,7 @@ export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps
       ) : null}
 
       {/* 2. SVG trajectory layer for drag & freehand stroke (exact window-local coordinate space) */}
-      {(showDragTrail || strokePathStr) ? (
+      {showDragTrail || strokePathStr ? (
         <svg
           className="hi0-agent-pointer-svg"
           viewBox={`0 0 ${winW} ${winH}`}

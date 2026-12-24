@@ -68,8 +68,7 @@ export function computeStdioFetchTimeoutMs(
       : 0;
   const defaultWaitMs = toolName === 'human_takeover' ? 180_000 : 0;
   const requestedTimeout = Math.max(fromMs, fromSec, defaultWaitMs);
-  const maxAllowed =
-    Math.max(CODE_MODE_MAX_TIMEOUT_MS, HUMAN_TAKEOVER_MAX_TIMEOUT_MS) + 60_000;
+  const maxAllowed = Math.max(CODE_MODE_MAX_TIMEOUT_MS, HUMAN_TAKEOVER_MAX_TIMEOUT_MS) + 60_000;
   return Math.max(90_000, Math.min(Math.max(requestedTimeout + 30_000, 90_000), maxAllowed));
 }
 
@@ -91,7 +90,9 @@ async function handleToolCall(
   if (!name) {
     return {
       isError: true,
-      content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Tool name is required' }) }],
+      content: [
+        { type: 'text', text: JSON.stringify({ ok: false, error: 'Tool name is required' }) },
+      ],
     };
   }
 
@@ -344,7 +345,8 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
           throw new Error(`Hub returned HTTP ${res.status}`);
         }
         const data = (await res.json()) as { resources?: unknown[] };
-        if (hasId) sendResult(id, { resources: Array.isArray(data.resources) ? data.resources : [] });
+        if (hasId)
+          sendResult(id, { resources: Array.isArray(data.resources) ? data.resources : [] });
       } catch {
         // Hub is offline or restarting: still expose the bundled Live Desktop MCP App UI
         // so the sidebar renders its clean "Hi0 Computer is not running" screen + auto-retry.
@@ -555,8 +557,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
 }
 
 const isEntrypoint =
-  typeof process.argv[1] === 'string' &&
-  /(?:^|[\\/])stdio\.(?:js|ts)$/i.test(process.argv[1]);
+  typeof process.argv[1] === 'string' && /(?:^|[\\/])stdio\.(?:js|ts)$/i.test(process.argv[1]);
 
 if (isEntrypoint) {
   startMcpStdioServer();

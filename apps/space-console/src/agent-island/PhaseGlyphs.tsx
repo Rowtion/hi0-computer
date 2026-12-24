@@ -124,7 +124,8 @@ export function RunCompletionRing({
       <svg width={size} height={size} viewBox="0 0 26 26" fill="none">
         {Array.from({ length: count }, (_, idx) => {
           const rawState = segments[idx] ?? 'pending';
-          const segState = rawState === 'active' ? 'active' : rawState === 'done' ? 'done' : 'pending';
+          const segState =
+            rawState === 'active' ? 'active' : rawState === 'done' ? 'done' : 'pending';
           const rot = -90 + idx * (360 / count) + gapDeg / 2;
           return (
             <circle

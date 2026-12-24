@@ -97,7 +97,8 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
     assert.equal(mgr.checkToolAccess(readonlyUser, 'ui_act').allowed, false);
     assert.equal(mgr.checkToolAccess(readonlyUser, 'shell_exec').allowed, false);
     assert.equal(
-      mgr.checkToolAccess(readonlyUser, 'workspace_files', { action: 'write', path: 'out/x.txt' }).allowed,
+      mgr.checkToolAccess(readonlyUser, 'workspace_files', { action: 'write', path: 'out/x.txt' })
+        .allowed,
       false,
     );
 
@@ -130,13 +131,10 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
 test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.bak files, and injects Bearer tokens in manualCommand', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-host-mcp-'));
   try {
-    assert.deepEqual([...HOST_MCP_CLIENT_IDS], [
-      'antigravity',
-      'codex',
-      'claude-desktop',
-      'cursor',
-      'claude-code',
-    ]);
+    assert.deepEqual(
+      [...HOST_MCP_CLIENT_IDS],
+      ['antigravity', 'codex', 'claude-desktop', 'cursor', 'claude-code'],
+    );
 
     writeFileSync(
       join(tmp, '.claude.json'),
@@ -337,7 +335,9 @@ test('Hub /api/mcp/clients 1-click install provisions Bearer token, enforces Cod
     assert.equal(installBody.client.connected, true);
     assert.equal(installBody.user.id, 'claude-code');
 
-    const provisionedClaudeCfg = JSON.parse(readFileSync(join(fakeHome, '.claude.json'), 'utf8')) as {
+    const provisionedClaudeCfg = JSON.parse(
+      readFileSync(join(fakeHome, '.claude.json'), 'utf8'),
+    ) as {
       mcpServers?: { hi0?: { headers?: { Authorization?: string } } };
     };
     const provisionedAuth = provisionedClaudeCfg.mcpServers?.hi0?.headers?.Authorization ?? '';
@@ -445,7 +445,10 @@ test('Hub /api/mcp/clients 1-click install provisions Bearer token, enforces Cod
     };
     assert.equal(removeClientJson.ok, true);
     assert.equal(removeClientJson.client.connected, false);
-    assert.equal(removeClientJson.users.some((u) => u.id === 'claude-code'), false);
+    assert.equal(
+      removeClientJson.users.some((u) => u.id === 'claude-code'),
+      false,
+    );
   } finally {
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
@@ -488,7 +491,12 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
     writeFileSync(
       join(tmp, '.gemini', 'antigravity', 'mcp_config.json'),
       JSON.stringify(
-        { mcpServers: { keepV1: { command: 'v1' }, hi0: { command: '/old/node', args: ['/old/stdio.js'] } } },
+        {
+          mcpServers: {
+            keepV1: { command: 'v1' },
+            hi0: { command: '/old/node', args: ['/old/stdio.js'] },
+          },
+        },
         null,
         2,
       ),
@@ -520,19 +528,31 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
 
     assert.equal(reg.getClient('antigravity')?.connected, true);
     reg.install('antigravity');
-    const v2AfterInstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
-    const v1AfterInstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
+    const v2AfterInstall = JSON.parse(
+      readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'),
+    );
+    const v1AfterInstall = JSON.parse(
+      readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'),
+    );
     assert.ok(v2AfterInstall.mcpServers.hi0);
     assert.ok(v2AfterInstall.mcpServers.keepV2);
     assert.equal(v1AfterInstall.mcpServers.hi0, undefined);
     assert.ok(v1AfterInstall.mcpServers.keepV1);
 
     v1AfterInstall.mcpServers.hi0 = { command: '/stale/node', args: ['/stale/stdio.js'] };
-    writeFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), JSON.stringify(v1AfterInstall), 'utf8');
+    writeFileSync(
+      join(tmp, '.gemini', 'antigravity', 'mcp_config.json'),
+      JSON.stringify(v1AfterInstall),
+      'utf8',
+    );
     reg.uninstall('antigravity');
     assert.equal(reg.getClient('antigravity')?.connected, false);
-    const v2AfterUninstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
-    const v1AfterUninstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
+    const v2AfterUninstall = JSON.parse(
+      readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'),
+    );
+    const v1AfterUninstall = JSON.parse(
+      readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'),
+    );
     assert.equal(v2AfterUninstall.mcpServers.hi0, undefined);
     assert.equal(v1AfterUninstall.mcpServers.hi0, undefined);
 
@@ -540,7 +560,9 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
     const claudeManifest = JSON.parse(
       readFileSync(join(repoRoot, 'plugins', 'claude-desktop', 'manifest.json'), 'utf8'),
     ) as {
-      server: { mcp_config: { platform_overrides: { win32: { command: string; args: string[] } } } };
+      server: {
+        mcp_config: { platform_overrides: { win32: { command: string; args: string[] } } };
+      };
     };
     assert.equal(
       claudeManifest.server.mcp_config.platform_overrides.win32.command,
@@ -580,7 +602,9 @@ test('HostMcpRegistry detects stale legacy port 17700 as needsUpgrade (never con
             other: { command: 'other-bin' },
             hi0: {
               command: '/Applications/Hi0.app/Contents/Resources/runtime/node',
-              args: ['/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js'],
+              args: [
+                '/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js',
+              ],
               env: {
                 HI0_HUB_URL: 'http://127.0.0.1:17700',
                 HI0_USER: 'antigravity',
@@ -658,15 +682,24 @@ test('HostMcpRegistry detects stale legacy port 17700 as needsUpgrade (never con
       homeDir: tmp,
       hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: '/Applications/Hi0.app/Contents/Resources/runtime/node',
-      stdioScriptPath: '/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js',
+      stdioScriptPath:
+        '/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js',
       pathExists: (p) => p.startsWith(tmp) && existsSync(p),
     });
 
     // Before migration: stale 17700 configs MUST NOT falsely report connected: true
     for (const id of ['antigravity', 'codex', 'claude-code'] as const) {
       const c = reg.getClient(id)!;
-      assert.equal(c.connected, false, `${id} pointing to legacy port 17700 must not report connected`);
-      assert.equal(c.needsUpgrade, true, `${id} pointing to legacy port 17700 must report needsUpgrade`);
+      assert.equal(
+        c.connected,
+        false,
+        `${id} pointing to legacy port 17700 must not report connected`,
+      );
+      assert.equal(
+        c.needsUpgrade,
+        true,
+        `${id} pointing to legacy port 17700 must report needsUpgrade`,
+      );
       assert.ok(c.configuredHubUrl?.includes('17700'));
     }
 
@@ -686,7 +719,9 @@ test('HostMcpRegistry detects stale legacy port 17700 as needsUpgrade (never con
       assert.equal(c.needsUpgrade, undefined, `${id} should clear needsUpgrade after migration`);
     }
 
-    const agyAfter = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    const agyAfter = JSON.parse(
+      readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'),
+    );
     assert.equal(agyAfter.mcpServers.hi0.env.HI0_HUB_URL, 'http://127.0.0.1:1108');
     assert.equal(agyAfter.mcpServers.hi0.env.HI0_TOKEN, 'hi0_u_keep_agy');
     assert.ok(agyAfter.mcpServers.other);
@@ -809,10 +844,7 @@ test('HostMcpRegistry detects token drift & broken stdio paths as needsUpgrade, 
       assert.equal(rotJson.clients.find((c) => c.id === 'claude-code')?.connected, true);
 
       const ccDisk = JSON.parse(readFileSync(join(hubHome, '.claude.json'), 'utf8'));
-      assert.equal(
-        ccDisk.mcpServers.hi0.headers.Authorization,
-        `Bearer ${rotJson.token}`,
-      );
+      assert.equal(ccDisk.mcpServers.hi0.headers.Authorization, `Bearer ${rotJson.token}`);
     } finally {
       await hub.close();
     }

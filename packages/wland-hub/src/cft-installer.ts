@@ -16,13 +16,7 @@ import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 
 const execFileAsync = promisify(execFile);
 
-export type CftPlatform =
-  | 'mac-arm64'
-  | 'mac-x64'
-  | 'win64'
-  | 'win32'
-  | 'linux64'
-  | 'linux-arm64';
+export type CftPlatform = 'mac-arm64' | 'mac-x64' | 'win64' | 'win32' | 'linux64' | 'linux-arm64';
 
 export const CFT_PINNED_VERSION = '159.0.8154.107';
 export const CFT_UPSTREAM_BASE_URL = 'https://storage.googleapis.com/chrome-for-testing-public';
@@ -43,12 +37,7 @@ export const CFT_EXPECTED_SHA256: Readonly<Record<CftPlatform, string>> = {
 };
 
 export type CftInstallPhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'extracting'
-  | 'ready'
-  | 'error';
+  'idle' | 'downloading' | 'verifying' | 'extracting' | 'ready' | 'error';
 
 export interface CftInstallSnapshot {
   phase: CftInstallPhase;
@@ -365,7 +354,12 @@ export class CftInstaller implements CftInstallerLike {
 
   getInstalledBinaryPath(): string | null {
     if (!this.cftPlatform) return null;
-    const binPath = buildCftBinaryPath(this.cacheDir, this.version, this.cftPlatform, this.platform);
+    const binPath = buildCftBinaryPath(
+      this.cacheDir,
+      this.version,
+      this.cftPlatform,
+      this.platform,
+    );
     return existsSync(binPath) ? binPath : null;
   }
 

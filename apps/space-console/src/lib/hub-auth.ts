@@ -34,17 +34,10 @@ export function appendViewerToken(url: string, token: string | null): string {
   return `${base}${sep}viewerToken=${encodeURIComponent(token)}${hash}`;
 }
 
-export function isSameOriginApiRequest(
-  input: RequestInfo | URL,
-  origin: string,
-): boolean {
+export function isSameOriginApiRequest(input: RequestInfo | URL, origin: string): boolean {
   try {
     const rawUrl =
-      typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.href
-          : input.url;
+      typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (!rawUrl) return false;
     if (rawUrl.startsWith('/api/')) return true;
     const parsed = new URL(rawUrl, origin);
@@ -136,7 +129,8 @@ export function hubFetch(
     return fetchImpl(input, init);
   }
   const headers = new Headers(
-    init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined),
+    init?.headers ??
+      (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined),
   );
   if (!headers.has('X-Hi0-Viewer-Token')) {
     headers.set('X-Hi0-Viewer-Token', token);

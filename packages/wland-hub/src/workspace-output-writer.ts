@@ -43,7 +43,9 @@ function sanitizeDeliverableFilename(
       .replace(/[^a-z0-9._-]+/g, '-')
       .replace(/^-+|-+$/g, '');
     if (base && /^[a-z0-9][a-z0-9._-]{0,72}$/.test(base)) {
-      return /\.(?:md|txt|json|csv|html)$/i.test(base) ? base : `${base.replace(/\.[^.]+$/, '')}.md`;
+      return /\.(?:md|txt|json|csv|html)$/i.test(base)
+        ? base
+        : `${base.replace(/\.[^.]+$/, '')}.md`;
     }
   }
   return buildDeliverableMarkdownFilename(title, now);
@@ -295,6 +297,7 @@ export interface SaveUploadedFileToWorkspaceInputResult {
 function sanitizeUploadedInputFilename(rawName: string): string {
   const leaf = rawName.replace(/\\/g, '/').split('/').pop() ?? '';
   const cleaned = leaf
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from output filenames
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .replace(/[<>:"/\\|?*]+/g, '-')
     .replace(/^\.+/, '')

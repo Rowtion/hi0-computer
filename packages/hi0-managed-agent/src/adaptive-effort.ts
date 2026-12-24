@@ -32,7 +32,9 @@ export function isComplexEngineeringPrompt(promptText: string): boolean {
   return COMPLEX_PROMPT_PATTERNS.some((re) => re.test(trimmed));
 }
 
-export function isUnsupportedModelCapabilityCode(code: unknown): code is
+export function isUnsupportedModelCapabilityCode(
+  code: unknown,
+): code is
   | 'LIBFX_MODEL_UNSUPPORTED_FAST'
   | 'LIBFX_MODEL_UNSUPPORTED_EFFORT'
   | 'LIBFX_MODEL_UNSUPPORTED_ULTRAFAST' {
@@ -91,7 +93,11 @@ export class AdaptiveEffortPolicy {
 
     let desiredEffort: FxEffort;
 
-    if (input.effortMode === 'low' || input.effortMode === 'medium' || input.effortMode === 'high') {
+    if (
+      input.effortMode === 'low' ||
+      input.effortMode === 'medium' ||
+      input.effortMode === 'high'
+    ) {
       desiredEffort = input.effortMode;
     } else if (input.background) {
       desiredEffort = 'high';

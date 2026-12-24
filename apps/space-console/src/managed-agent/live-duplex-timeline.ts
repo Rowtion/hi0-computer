@@ -3,8 +3,7 @@ import type { LiveVoiceCaption } from './useLiveDuplexVoice';
 /** Auto-fade TTL (`4.5 s`) for completed caption tracks so finished lines clear cleanly. */
 export const LIVE_CAPTION_COMPLETED_TTL_MS = 4_500;
 
-const CJK_CAPTION_CHAR_TEST =
-  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const CJK_CAPTION_CHAR_TEST = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
 const INTRA_CJK_WHITESPACE_REGEX =
   /([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s+(?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])/g;
 const LIVE_CAPTION_CONTROL_TAG_RE =
@@ -124,8 +123,7 @@ export function resolveVisibleDualTrackCaptions(input: {
   const isDualTrack = Boolean(userTrack && assistantTrack);
   let primaryTrack: LiveVoiceCaption | null = null;
   if (userTrack && assistantTrack) {
-    primaryTrack =
-      userTrack.updatedAt >= assistantTrack.updatedAt ? userTrack : assistantTrack;
+    primaryTrack = userTrack.updatedAt >= assistantTrack.updatedAt ? userTrack : assistantTrack;
   } else {
     primaryTrack = assistantTrack ?? userTrack ?? null;
   }
@@ -192,10 +190,7 @@ export function tokenizeStreamingSubtitle(raw: string): string[] {
 }
 
 /** Counts leading tokens that match verbatim between previous and next token arrays. */
-export function countCommonPrefixTokens(
-  prev: readonly string[],
-  next: readonly string[],
-): number {
+export function countCommonPrefixTokens(prev: readonly string[], next: readonly string[]): number {
   const limit = Math.min(prev.length, next.length);
   let i = 0;
   while (i < limit && prev[i] === next[i]) {

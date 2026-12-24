@@ -47,11 +47,8 @@ function encodeTestFrame(
 }
 
 test('decodeHostBrowserFrame decodes valid binary JPEG frames and rejects invalid headers', async () => {
-  const {
-    decodeHostBrowserFrame,
-    HOST_BROWSER_FRAME_FORMAT_JPEG,
-    HOST_BROWSER_FRAME_MAGIC,
-  } = await import('../src/components/HostBrowserViewport');
+  const { decodeHostBrowserFrame, HOST_BROWSER_FRAME_FORMAT_JPEG, HOST_BROWSER_FRAME_MAGIC } =
+    await import('../src/components/HostBrowserViewport');
 
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
   const highSeq = 0xf0000042; // > 2^31 unsigned uint32BE
@@ -78,9 +75,21 @@ test('decodeHostBrowserFrame decodes valid binary JPEG frames and rejects invali
 
   // Invalid inputs
   assert.equal(decodeHostBrowserFrame(new ArrayBuffer(0)), null);
-  assert.equal(decodeHostBrowserFrame(new ArrayBuffer(10)), null, 'header without JPEG bytes must fail');
-  assert.equal(decodeHostBrowserFrame(encodeTestFrame(1280, 800, 1, jpeg, 0x47, 0x01)), null, 'bad magic');
-  assert.equal(decodeHostBrowserFrame(encodeTestFrame(1280, 800, 1, jpeg, 0x48, 0x02)), null, 'bad format');
+  assert.equal(
+    decodeHostBrowserFrame(new ArrayBuffer(10)),
+    null,
+    'header without JPEG bytes must fail',
+  );
+  assert.equal(
+    decodeHostBrowserFrame(encodeTestFrame(1280, 800, 1, jpeg, 0x47, 0x01)),
+    null,
+    'bad magic',
+  );
+  assert.equal(
+    decodeHostBrowserFrame(encodeTestFrame(1280, 800, 1, jpeg, 0x48, 0x02)),
+    null,
+    'bad format',
+  );
   assert.equal(decodeHostBrowserFrame(encodeTestFrame(0, 800, 1, jpeg)), null, 'zero width');
   assert.equal(decodeHostBrowserFrame(encodeTestFrame(1280, 0, 1, jpeg)), null, 'zero height');
 });
@@ -142,10 +151,13 @@ test('computeContainedRect and mapClientPointToViewport map coordinates accurate
   assert.deepEqual(mapClientPointToViewport(5000, -10, rect, viewport), { x: 1280, y: 0 });
 
   // Degenerate zero rect does not produce NaN
-  assert.deepEqual(mapClientPointToViewport(100, 100, { left: 0, top: 0, width: 0, height: 0 }, viewport), {
-    x: 0,
-    y: 0,
-  });
+  assert.deepEqual(
+    mapClientPointToViewport(100, 100, { left: 0, top: 0, width: 0, height: 0 }, viewport),
+    {
+      x: 0,
+      y: 0,
+    },
+  );
 });
 
 test('computeCdpModifiers, mouse buttons, key payload builder, backoff, and WS URL helper follow frozen contract', async () => {
@@ -178,30 +190,24 @@ test('computeCdpModifiers, mouse buttons, key payload builder, backoff, and WS U
   assert.equal(mapMouseButtonsMask(4), 'middle');
   assert.equal(mapMouseButtonsMask(0), undefined);
 
-  assert.deepEqual(
-    buildHostBrowserKeyMessage('keyDown', { key: 'a', code: 'KeyA' }),
-    {
-      type: 'key',
-      eventType: 'keyDown',
-      key: 'a',
-      code: 'KeyA',
-      text: 'a',
-      windowsVirtualKeyCode: 65,
-      modifiers: 0,
-    },
-  );
-  assert.deepEqual(
-    buildHostBrowserKeyMessage('keyDown', { key: 'Enter', code: 'Enter' }),
-    {
-      type: 'key',
-      eventType: 'keyDown',
-      key: 'Enter',
-      code: 'Enter',
-      text: '\r',
-      windowsVirtualKeyCode: 13,
-      modifiers: 0,
-    },
-  );
+  assert.deepEqual(buildHostBrowserKeyMessage('keyDown', { key: 'a', code: 'KeyA' }), {
+    type: 'key',
+    eventType: 'keyDown',
+    key: 'a',
+    code: 'KeyA',
+    text: 'a',
+    windowsVirtualKeyCode: 65,
+    modifiers: 0,
+  });
+  assert.deepEqual(buildHostBrowserKeyMessage('keyDown', { key: 'Enter', code: 'Enter' }), {
+    type: 'key',
+    eventType: 'keyDown',
+    key: 'Enter',
+    code: 'Enter',
+    text: '\r',
+    windowsVirtualKeyCode: 13,
+    modifiers: 0,
+  });
   assert.deepEqual(
     buildHostBrowserKeyMessage('keyDown', { key: 'c', code: 'KeyC', ctrlKey: true }),
     {
@@ -381,10 +387,17 @@ test('HostBrowserViewport and Hi0BrowserWindow render cleanly with interactive/r
     }),
   );
   assert.match(browserWinHtml, /class="hi0-host-browser-viewport"/);
-  assert.doesNotMatch(browserWinHtml, /about:blank/, 'blank host tab should show localized New Tab instead of raw about:blank');
+  assert.doesNotMatch(
+    browserWinHtml,
+    /about:blank/,
+    'blank host tab should show localized New Tab instead of raw about:blank',
+  );
 
   // Verify DESIGN.md Cloud & Abyss v2.2 matte compliance (no glass blur, no Sparkles, no #000000 planes)
-  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  const vpSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
+    'utf8',
+  );
   const cssSrc = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
   assert.doesNotMatch(vpSrc, /Sparkles|\u2728|backdrop-filter|#000000/i);
   assert.doesNotMatch(cssSrc, /backdrop-filter\s*:\s*[^;]*blur\s*\(|#000000/i);
@@ -520,10 +533,9 @@ test('hidden background tabs sleep /ws/host-browser and /ws/display streams clea
 });
 
 test('shouldSendHostBrowserResize blocks narrow MCP side-pane and read-only resizes (< 1024px)', async () => {
-  const {
-    MIN_UNATTENDED_BROWSER_RESIZE_WIDTH,
-    shouldSendHostBrowserResize,
-  } = await import('../src/components/HostBrowserViewport');
+  const { MIN_UNATTENDED_BROWSER_RESIZE_WIDTH, shouldSendHostBrowserResize } = await import(
+    '../src/components/HostBrowserViewport'
+  );
 
   assert.equal(MIN_UNATTENDED_BROWSER_RESIZE_WIDTH, 1024);
 
@@ -569,11 +581,18 @@ test('shouldSendHostBrowserResize blocks narrow MCP side-pane and read-only resi
     false,
   );
   assert.equal(
-    shouldSendHostBrowserResize({ width: Number.NaN, interactive: true, clientId: 'local-console' }),
+    shouldSendHostBrowserResize({
+      width: Number.NaN,
+      interactive: true,
+      clientId: 'local-console',
+    }),
     false,
   );
 
-  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  const vpSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
+    'utf8',
+  );
   assert.match(vpSrc, /!shouldSendHostBrowserResize\(/);
 });
 
@@ -693,7 +712,12 @@ test('HostBrowserViewport IME composition controller dispatches CJK/dead-key cha
   ime.onInput({ isComposing: true, inputType: 'insertCompositionText', data: 'ni' }, sink);
   assert.equal(sink.value, 'ni', 'must preserve preedit buffer while actively composing');
 
-  const commitEnterDown = makeKeyEvent({ key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true });
+  const commitEnterDown = makeKeyEvent({
+    key: 'Enter',
+    code: 'Enter',
+    keyCode: 229,
+    isComposing: true,
+  });
   ime.onKeyDown(commitEnterDown);
   assert.equal(commitEnterDown.prevented, false);
 
@@ -709,7 +733,12 @@ test('HostBrowserViewport IME composition controller dispatches CJK/dead-key cha
   ime.onInput({ isComposing: false, inputType: 'insertText', data: '你好' }, sink);
 
   // Stray Enter keyUp right after compositionend must be suppressed
-  const commitEnterUp = makeKeyEvent({ key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false });
+  const commitEnterUp = makeKeyEvent({
+    key: 'Enter',
+    code: 'Enter',
+    keyCode: 13,
+    isComposing: false,
+  });
   ime.onKeyUp(commitEnterUp);
   assert.deepEqual(sent, [
     { type: 'key', eventType: 'char', text: '你' },
@@ -888,15 +917,17 @@ test('resolveHostBrowserTargetViewport computes aspect-matched >=1024px desktop 
     null,
   );
 
-  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  const vpSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
+    'utf8',
+  );
   assert.match(vpSrc, /resolveHostBrowserTargetViewport\(/);
 });
 
 test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-order and visibility on activeSurface', async () => {
-  const {
-    normalizeHostBrowserActiveSurface,
-    resolveHostBrowserSurfaceHandoff,
-  } = await import('../src/components/HostBrowserViewport');
+  const { normalizeHostBrowserActiveSurface, resolveHostBrowserSurfaceHandoff } = await import(
+    '../src/components/HostBrowserViewport'
+  );
   const { Hi0BrowserWindow } = await import('../src/components/Hi0BrowserWindow');
 
   assert.equal(normalizeHostBrowserActiveSurface('host-browser'), 'host-browser');
@@ -1022,7 +1053,11 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
   );
   assert.match(errorAndGuideHtml, /role="alert"/, 'omnibar error must render inline alert');
   assert.match(errorAndGuideHtml, /Enter a valid http:\/\/ or https:\/\/ URL/);
-  assert.match(errorAndGuideHtml, /hi0-browser-guide/, 'missing host browser must show friendly install guide card');
+  assert.match(
+    errorAndGuideHtml,
+    /hi0-browser-guide/,
+    'missing host browser must show friendly install guide card',
+  );
   assert.match(errorAndGuideHtml, /Google Chrome/);
   assert.match(errorAndGuideHtml, /Microsoft Edge/);
   assert.match(errorAndGuideHtml, /Brave/);
@@ -1197,8 +1232,16 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
 
   // Structural regression checks on WlandStage.tsx (D7 + D12 hard cut)
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
-  assert.doesNotMatch(stageSrc, /parseHostedWaylandBrowserTabId/, 'container-wayland /browser/t/ DOM reparenting must stay deleted');
-  assert.doesNotMatch(stageSrc, /isLegacyLinuxFilesAppId/, 'nautilus force-kill loop must stay deleted');
+  assert.doesNotMatch(
+    stageSrc,
+    /parseHostedWaylandBrowserTabId/,
+    'container-wayland /browser/t/ DOM reparenting must stay deleted',
+  );
+  assert.doesNotMatch(
+    stageSrc,
+    /isLegacyLinuxFilesAppId/,
+    'nautilus force-kill loop must stay deleted',
+  );
   assert.match(stageSrc, /computeAgentStageWindowFits\(/);
   assert.match(stageSrc, /resolveHostBrowserSurfaceHandoff\(/);
   assert.doesNotMatch(
@@ -1217,8 +1260,15 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
     'WlandStage must deduplicate POST /api/windows/state payloads',
   );
 
-  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
-  assert.match(vpSrc, /stateOnly:\s*true/, 'Hidden Host Browser controller must use lightweight stateOnly=1 WS');
+  const vpSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
+    'utf8',
+  );
+  assert.match(
+    vpSrc,
+    /stateOnly:\s*true/,
+    'Hidden Host Browser controller must use lightweight stateOnly=1 WS',
+  );
   assert.doesNotMatch(
     vpSrc,
     /setInterval\([\s\S]{0,180}refreshStatusRef/,
@@ -1227,10 +1277,9 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
 });
 
 test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, and context menu without right-toolbar clutter', async () => {
-  const {
-    Hi0BrowserWindow,
-    isNewTabBrowserUrl,
-  } = await import('../src/components/Hi0BrowserWindow');
+  const { Hi0BrowserWindow, isNewTabBrowserUrl } = await import(
+    '../src/components/Hi0BrowserWindow'
+  );
 
   assert.equal(isNewTabBrowserUrl(''), true);
   assert.equal(isNewTabBrowserUrl('about:blank'), true);
@@ -1336,7 +1385,10 @@ test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey syn
     setMcpViewerTokenForTest(null);
   }
 
-  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  const vpSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
+    'utf8',
+  );
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
 
@@ -1524,7 +1576,10 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     },
   ];
   assert.equal(
-    matchBrowserTabBySourceUrl(fiveTabs, 'https://wayland.freedesktop.org/docs/html/#chap-Protocol'),
+    matchBrowserTabBySourceUrl(
+      fiveTabs,
+      'https://wayland.freedesktop.org/docs/html/#chap-Protocol',
+    ),
     't4',
   );
   assert.equal(matchBrowserTabBySourceUrl(fiveTabs, 'https://www.lwn.net/Articles/999/'), 't5');
@@ -1596,10 +1651,7 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.match(spatialHtml, /hi0-browser-stage-track" data-layout="overview"/);
   assert.match(spatialHtml, /hi0-browser-canvas-world/);
   for (let i = 0; i < fiveTabs.length; i += 1) {
-    assert.match(
-      spatialHtml,
-      new RegExp(`data-tab-id="t${i + 1}" data-col-index="${i}"`),
-    );
+    assert.match(spatialHtml, new RegExp(`data-tab-id="t${i + 1}" data-col-index="${i}"`));
   }
   assert.match(
     spatialHtml,
@@ -1662,10 +1714,7 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     browserCss,
     /\.hi0-browser-live-slot\[data-layout='overview'\]\[data-ready='false'\]\s*\{[^}]*opacity:\s*0[^}]*pointer-events:\s*none/s,
   );
-  assert.match(
-    browserCss,
-    /\.hi0-browser-stage-track\s*\{[^}]*overscroll-behavior:\s*contain/s,
-  );
+  assert.match(browserCss, /\.hi0-browser-stage-track\s*\{[^}]*overscroll-behavior:\s*contain/s);
 
   // 10. Zero-overlap obstacle avoidance across tall center outputs + 12 simultaneous tabs across all 6 magnetic anchors
   const twelveIds = Array.from({ length: 12 }, (_, i) => `tab-${i + 1}`);
@@ -1921,7 +1970,9 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     `Spotlight hero scale (${spotlightLayout.fitCamera.scale}) must be prominently larger than equal 5-tile grid`,
   );
   assert.ok(
-    refPlacements.every((r) => (r.cardScale ?? 1) < 0.5 && r.x > heroPlacement.x + heroPlacement.width),
+    refPlacements.every(
+      (r) => (r.cardScale ?? 1) < 0.5 && r.x > heroPlacement.x + heroPlacement.width,
+    ),
     'Reference webpages must recede neatly into the right-hand rail beside the Spotlight hero',
   );
 
@@ -2156,9 +2207,15 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
       { width: c.bodyWidth, height: c.bodyHeight, windowless: false },
     ]),
   );
-  const rigidOverview = computeSpatialCanvasLayout(['1:3', 't1', 't2'], stageBox, stageInsets, rigidDimsMap, {
-    fixedHeaderHeight: SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
-  });
+  const rigidOverview = computeSpatialCanvasLayout(
+    ['1:3', 't1', 't2'],
+    stageBox,
+    stageInsets,
+    rigidDimsMap,
+    {
+      fixedHeaderHeight: SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
+    },
+  );
   for (const id of ['1:3', 't1', 't2']) {
     const sCard = rigidStrip.cards.find((c) => c.tabId === id)!;
     const oCard = rigidOverview.cards.find((c) => c.tabId === id)!;
@@ -2168,8 +2225,14 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     assert.equal(oCard.bodyWidth, sCard.bodyWidth);
     assert.equal(oCard.bodyHeight, sCard.bodyHeight);
   }
-  assert.match(unifiedOverviewHtml, /left:0px;top:0px;width:\d+px;height:\d+px;transform-origin:0 0;transform:translate3d\(/);
-  assert.match(terminalSpotlightHtml, /left:0px;top:0px;width:\d+px;height:\d+px;transform-origin:0 0;transform:translate3d\(/);
+  assert.match(
+    unifiedOverviewHtml,
+    /left:0px;top:0px;width:\d+px;height:\d+px;transform-origin:0 0;transform:translate3d\(/,
+  );
+  assert.match(
+    terminalSpotlightHtml,
+    /left:0px;top:0px;width:\d+px;height:\d+px;transform-origin:0 0;transform:translate3d\(/,
+  );
 
   resetSpatialDeliverableForTest();
 });

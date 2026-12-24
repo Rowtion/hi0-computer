@@ -26,10 +26,7 @@ export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
 
 export type BrowserBackendKind = 'host-cdp';
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
-export type HostBrowserUnavailableReason =
-  | 'no_host_browser'
-  | 'disabled'
-  | 'launch_failed';
+export type HostBrowserUnavailableReason = 'no_host_browser' | 'disabled' | 'launch_failed';
 
 export interface HostBrowserViewportSize {
   width: number;
@@ -250,10 +247,7 @@ export function decodeHostBrowserFrame(
  * Clamp raw container CSS measurements into a valid browser viewport size.
  * Returns null for transient collapsed/hidden (< 100px) or non-finite measurements.
  */
-export function clampBrowserViewportSize(
-  width: number,
-  height: number,
-): ViewportSizeLike | null {
+export function clampBrowserViewportSize(width: number, height: number): ViewportSizeLike | null {
   if (!Number.isFinite(width) || !Number.isFinite(height)) {
     return null;
   }
@@ -272,10 +266,7 @@ export function isMcpSidebarViewer(clientId?: string): boolean {
   return clientId === 'mcp-console' || Boolean(clientId && clientId.startsWith('mcp-app:'));
 }
 
-function isProtectedHostBrowserViewer(opts: {
-  interactive: boolean;
-  clientId?: string;
-}): boolean {
+function isProtectedHostBrowserViewer(opts: { interactive: boolean; clientId?: string }): boolean {
   return !opts.interactive || isMcpSidebarViewer(opts.clientId);
 }
 
@@ -355,10 +346,7 @@ export function shouldSendHostBrowserResize(opts: {
   if (!Number.isFinite(opts.width) || opts.width <= 0) {
     return false;
   }
-  if (
-    isProtectedHostBrowserViewer(opts) &&
-    opts.width < MIN_UNATTENDED_BROWSER_RESIZE_WIDTH
-  ) {
+  if (isProtectedHostBrowserViewer(opts) && opts.width < MIN_UNATTENDED_BROWSER_RESIZE_WIDTH) {
     return false;
   }
   return true;
@@ -602,12 +590,7 @@ export function computeCdpModifiers(ev: {
   metaKey?: boolean;
   shiftKey?: boolean;
 }): number {
-  return (
-    (ev.altKey ? 1 : 0) |
-    (ev.ctrlKey ? 2 : 0) |
-    (ev.metaKey ? 4 : 0) |
-    (ev.shiftKey ? 8 : 0)
-  );
+  return (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
 }
 
 export function mapMouseButton(button: number): HostBrowserMouseButton | undefined {
@@ -695,12 +678,7 @@ export function isHostBrowserImeKeyEvent(ev: {
   keyCode?: number;
   key?: string;
 }): boolean {
-  return (
-    Boolean(ev.isComposing) ||
-    ev.keyCode === 229 ||
-    ev.key === 'Process' ||
-    ev.key === 'Dead'
-  );
+  return Boolean(ev.isComposing) || ev.keyCode === 229 || ev.key === 'Process' || ev.key === 'Dead';
 }
 
 /**
@@ -937,9 +915,14 @@ export function reconcileHostBrowserTabs(
       nextLastServerActiveTabId: lastServerActiveTabId,
     };
   }
-  if (serverActiveTabId && !closingIds.has(serverActiveTabId) && tabs.some((t) => t.id === serverActiveTabId)) {
+  if (
+    serverActiveTabId &&
+    !closingIds.has(serverActiveTabId) &&
+    tabs.some((t) => t.id === serverActiveTabId)
+  ) {
     const isInitial = lastServerActiveTabId === null;
-    const serverChanged = lastServerActiveTabId !== null && lastServerActiveTabId !== serverActiveTabId;
+    const serverChanged =
+      lastServerActiveTabId !== null && lastServerActiveTabId !== serverActiveTabId;
     const shouldAdopt =
       serverChanged ||
       (isInitial && !userPickedTab) ||
@@ -1035,8 +1018,7 @@ export function resolveHostBrowserPointerHighlight(opts: {
   }
   if (opts.hostBrowserCursor) {
     const isClick =
-      opts.hostBrowserCursor.action === 'click' ||
-      opts.hostBrowserCursor.action === 'mousePressed';
+      opts.hostBrowserCursor.action === 'click' || opts.hostBrowserCursor.action === 'mousePressed';
     return {
       actionId: `host-browser-cursor-${opts.hostBrowserCursor.ts}`,
       x: opts.hostBrowserCursor.x,
@@ -1072,7 +1054,11 @@ export interface UseHostBrowserControllerOptions {
   activeTabIdRef: React.MutableRefObject<string | null>;
   lastServerActiveTabIdRef: React.MutableRefObject<string | null>;
   userPickedTabRef: React.MutableRefObject<boolean>;
-  onTabsSynced: (tabs: BrowserTabItem[], activeTabId: string | null, becameNonEmpty: boolean) => void;
+  onTabsSynced: (
+    tabs: BrowserTabItem[],
+    activeTabId: string | null,
+    becameNonEmpty: boolean,
+  ) => void;
   onActiveSurfaceChange?: (
     surface: HostBrowserActiveSurface,
     meta: { changed: boolean; source: 'status' | 'ws' },
@@ -1082,7 +1068,9 @@ export interface UseHostBrowserControllerOptions {
 
 export function useHostBrowserController(opts: UseHostBrowserControllerOptions) {
   const [available, setAvailable] = useState(false);
-  const [unavailableReason, setUnavailableReason] = useState<HostBrowserUnavailableReason | null>(null);
+  const [unavailableReason, setUnavailableReason] = useState<HostBrowserUnavailableReason | null>(
+    null,
+  );
   const [viewport, setViewport] = useState<HostBrowserViewportSize>({
     width: 1280,
     height: 800,
@@ -1146,7 +1134,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
         updateViewport(data.viewport);
         if (data.lastDownload) {
           setLastDownload((prev) =>
-            prev?.id === data.lastDownload?.id ? prev : data.lastDownload ?? null,
+            prev?.id === data.lastDownload?.id ? prev : (data.lastDownload ?? null),
           );
         }
         const cur = optsRef.current;
@@ -1376,7 +1364,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     updateViewport(state.viewport);
     if (state.lastDownload) {
       setLastDownload((prev) =>
-        prev?.id === state.lastDownload?.id ? prev : state.lastDownload ?? null,
+        prev?.id === state.lastDownload?.id ? prev : (state.lastDownload ?? null),
       );
     }
     const cur = optsRef.current;
@@ -1398,7 +1386,11 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
       cur.userPickedTabRef.current,
     );
     cur.lastServerActiveTabIdRef.current = reconciled.nextLastServerActiveTabId;
-    cur.onTabsSynced(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
+    cur.onTabsSynced(
+      reconciled.tabs,
+      reconciled.activeTabId,
+      !hadTabs && reconciled.tabs.length > 0,
+    );
     applyActiveSurface(state.activeSurface, 'ws');
   };
   handleStateChangeRef.current = handleStateChange;
@@ -1431,11 +1423,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   };
 }
 
-function normalizeWheelDelta(
-  delta: number,
-  deltaMode: number,
-  pageExtent: number,
-): number {
+function normalizeWheelDelta(delta: number, deltaMode: number, pageExtent: number): number {
   if (!Number.isFinite(delta)) return 0;
   if (deltaMode === 1) return delta * 16;
   if (deltaMode === 2) return delta * Math.max(200, pageExtent);
@@ -1496,9 +1484,9 @@ export function HostBrowserViewport({
   const onConnectionChangeRef = useRef(onConnectionChange);
   onConnectionChangeRef.current = onConnectionChange;
 
-  const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting'>(
-    'connecting',
-  );
+  const [connectionState, setConnectionState] = useState<
+    'connecting' | 'connected' | 'reconnecting'
+  >('connecting');
   useEffect(() => {
     onConnectionChangeRef.current?.(connectionState);
   }, [connectionState]);
@@ -1511,7 +1499,9 @@ export function HostBrowserViewport({
   const hasFrameRef = useRef(false);
 
   const [containerSize, setContainerSize] = useState<ViewportSizeLike>({ width: 0, height: 0 });
-  const [serverViewport, setServerViewport] = useState<HostBrowserViewportSize | null>(remoteViewport);
+  const [serverViewport, setServerViewport] = useState<HostBrowserViewportSize | null>(
+    remoteViewport,
+  );
   const [lastFrameSize, setLastFrameSize] = useState<ViewportSizeLike | null>(null);
   const [lastBitmapSize, setLastBitmapSize] = useState<ViewportSizeLike | null>(null);
 
@@ -1523,6 +1513,7 @@ export function HostBrowserViewport({
   const hasDesktopViewerRef = useRef<boolean | undefined>(undefined);
 
   // Sync external remoteViewport updates (from /api/browser/status or parent)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally keyed to specific property rather than full object identity
   useEffect(() => {
     if (remoteViewport && remoteViewport.width > 0 && remoteViewport.height > 0) {
       serverViewportRef.current = remoteViewport;
@@ -1674,10 +1665,12 @@ export function HostBrowserViewport({
     sendCurrentViewportResizeRef.current(false);
   }, [interactive]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     sendCurrentViewportResizeRef.current(true);
   }, [preserveDesktopLayout]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     wakeReconnectRef.current();
   }, [reconnectWakeKey, interactive]);
@@ -2116,6 +2109,7 @@ export function HostBrowserViewport({
   }, [clientId, wsUrl]);
 
   // Native non-passive wheel listener to prevent host page scrolling while wheeling inside canvas
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -2125,7 +2119,12 @@ export function HostBrowserViewport({
       ev.preventDefault();
       ev.stopPropagation();
       const vp = getLogicalViewport();
-      const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvas.getBoundingClientRect(), vp);
+      const pt = mapClientPointToViewport(
+        ev.clientX,
+        ev.clientY,
+        canvas.getBoundingClientRect(),
+        vp,
+      );
       const deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, vp.width);
       const deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, vp.height);
       sendMessage({

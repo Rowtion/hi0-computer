@@ -16,10 +16,7 @@
  *    without fragile JS RMS echo gates or macOS CoreAudio `AudioContext.destination` muting.
  */
 
-export type LiveAudioOutputRoute =
-  | 'webrtc_remote'
-  | 'webrtc_loopback'
-  | 'direct_destination';
+export type LiveAudioOutputRoute = 'webrtc_remote' | 'webrtc_loopback' | 'direct_destination';
 
 const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
 const LIVE_MIC_CAPTURE_WORKLET_URL = '/worklets/live-mic-capture.js';
@@ -56,9 +53,8 @@ function computeFloatRms(buf: Float32Array): number {
  */
 export function isAppleWebKitBrowser(): boolean {
   if (typeof window !== 'undefined') {
-    const nativePlatform = (
-      window as unknown as { hi0Native?: { platform?: string } }
-    ).hi0Native?.platform;
+    const nativePlatform = (window as unknown as { hi0Native?: { platform?: string } }).hi0Native
+      ?.platform;
     if (nativePlatform === 'macos') return true;
   }
   if (typeof navigator === 'undefined') return false;
@@ -336,7 +332,8 @@ export class LoopbackWebRtcPcmSink {
   private readonly masterVolumeGain: GainNode;
   private readonly analyser: AnalyserNode;
   private readonly analyserBuf: Float32Array;
-  private readonly pendingBeforeWorklet: Array<{ samples: Float32Array; sampleRateHz: number }> = [];
+  private readonly pendingBeforeWorklet: Array<{ samples: Float32Array; sampleRateHz: number }> =
+    [];
 
   private workletNode: AudioWorkletNode | null = null;
   private mediaDest: MediaStreamAudioDestinationNode | null = null;
@@ -683,10 +680,7 @@ export class LoopbackWebRtcPcmSink {
   private postPcmToWorklet(samples: Float32Array, sampleRateHz: number): void {
     if (!this.workletNode) return;
     const copy = samples.slice(0);
-    this.workletNode.port.postMessage(
-      { type: 'pcm', samples: copy, sampleRateHz },
-      [copy.buffer],
-    );
+    this.workletNode.port.postMessage({ type: 'pcm', samples: copy, sampleRateHz }, [copy.buffer]);
   }
 
   private enqueueFallbackBufferSource(samples: Float32Array, sampleRateHz: number): void {

@@ -142,7 +142,10 @@ test('compileStreamingHi0Ui progressively auto-closes EVERY single character pre
     }
   }
 
-  assert.ok(firstDocSeenAt > 0 && firstDocSeenAt < 45, 'Title/id shell should stream in within first ~45 chars');
+  assert.ok(
+    firstDocSeenAt > 0 && firstDocSeenAt < 45,
+    'Title/id shell should stream in within first ~45 chars',
+  );
   assert.equal(maxTopChildrenSeen, 7, 'All 7 top-level child nodes must progressively stream in');
 
   const finalRes = compileStreamingHi0Ui(fullPayload, { fenceClosed: true });
@@ -277,7 +280,14 @@ test('DesktopCustomizationStore & desktop_customize validate, persist, and reloa
           root: {
             type: 'stack',
             children: [
-              { type: 'slider', stateKey: 'batch', label: 'Batch Size', min: 1, max: 64, defaultValue: 16 },
+              {
+                type: 'slider',
+                stateKey: 'batch',
+                label: 'Batch Size',
+                min: 1,
+                max: 64,
+                defaultValue: 16,
+              },
               { type: 'metric', label: 'Allocated VRAM', expression: 'batch * 0.75', unit: 'GB' },
             ],
           },
@@ -331,14 +341,24 @@ test('voice-first UI synthesis bans send_prompt filler buttons, strips them clea
         {
           type: 'row',
           children: [
-            { type: 'action-button', label: '深入解读 Blackwell', intent: 'send_prompt', prompt: '解读 Blackwell' },
+            {
+              type: 'action-button',
+              label: '深入解读 Blackwell',
+              intent: 'send_prompt',
+              prompt: '解读 Blackwell',
+            },
             { type: 'action-button', label: '估值分析', intent: 'send_prompt', prompt: '估值分析' },
           ],
         },
         {
           type: 'row',
           children: [
-            { type: 'action-button', label: 'SEC 10-K', intent: 'open_url', url: 'https://www.sec.gov/nvda' },
+            {
+              type: 'action-button',
+              label: 'SEC 10-K',
+              intent: 'open_url',
+              url: 'https://www.sec.gov/nvda',
+            },
             { type: 'action-button', label: '死按钮', intent: 'send_prompt', prompt: 'x' },
           ],
         },
@@ -366,11 +386,19 @@ test('voice-first UI synthesis bans send_prompt filler buttons, strips them clea
 test('freeform HTML track unlocks creative visual intents, injects Hi0 editorial CSS tokens idempotently, and embeds previousContent for in-place refinement', () => {
   // Explicit model choice always wins
   assert.equal(inferIntelligentUiSynthesisMode({ goal: 'Revenue summary', kind: 'app' }), 'app');
-  assert.equal(inferIntelligentUiSynthesisMode({ goal: 'Chess board', kind: 'dashboard' }), 'dashboard');
+  assert.equal(
+    inferIntelligentUiSynthesisMode({ goal: 'Chess board', kind: 'dashboard' }),
+    'dashboard',
+  );
 
   // Auto-routing opens freeform HTML track for diagrams, landing pages, posters, 3D scenes, and games
   assert.equal(inferIntelligentUiSynthesisMode({ goal: '画一张微服务架构图展示请求流' }), 'app');
-  assert.equal(inferIntelligentUiSynthesisMode({ goal: 'Build a fancy single-page website for a coffee corner' }), 'app');
+  assert.equal(
+    inferIntelligentUiSynthesisMode({
+      goal: 'Build a fancy single-page website for a coffee corner',
+    }),
+    'app',
+  );
   assert.equal(inferIntelligentUiSynthesisMode({ goal: '做一个 3D 模型咖啡角展示' }), 'app');
   // Fast declarative Apple Editorial track stays default for weather, financial briefings, and comparisons
   assert.equal(inferIntelligentUiSynthesisMode({ goal: '查一下东京未来一周天气' }), 'dashboard');
@@ -378,7 +406,8 @@ test('freeform HTML track unlocks creative visual intents, injects Hi0 editorial
   assert.equal(shouldAutoGroundDashboardGoal('Tokyo 7-day weather forecast'), true);
 
   // Sandboxed HTML sanitization injects Hi0 editorial CSS variables once (dark & light)
-  const rawHtml = '<!DOCTYPE html><html><head><title>Studio</title></head><body><main>Hi</main></body></html>';
+  const rawHtml =
+    '<!DOCTYPE html><html><head><title>Studio</title></head><body><main>Hi</main></body></html>';
   const darkHardened = sanitizeInteractiveHtmlApp(rawHtml, 'dark');
   assert.match(darkHardened, /<style data-hi0-tokens>/);
   assert.match(darkHardened, /color-scheme:\s*dark;/);
@@ -396,9 +425,13 @@ test('freeform HTML track unlocks creative visual intents, injects Hi0 editorial
   // In-place refinement embeds previous card content cleanly in prompt
   const refinePrompt = buildIntelligentUiSynthesisPrompt({
     goal: '把气温全部换成摄氏度',
-    previousContent: '```hi0-ui\n{"version":1,"id":"w1","title":"New York","root":{"type":"hero-stat","value":50,"unit":"°F"}}\n```',
+    previousContent:
+      '```hi0-ui\n{"version":1,"id":"w1","title":"New York","root":{"type":"hero-stat","value":50,"unit":"°F"}}\n```',
   });
-  assert.match(refinePrompt, /<existing_card_to_refine>[\s\S]*°F[\s\S]*<\/existing_card_to_refine>/);
+  assert.match(
+    refinePrompt,
+    /<existing_card_to_refine>[\s\S]*°F[\s\S]*<\/existing_card_to_refine>/,
+  );
 
   // New orthogonal primitives normalize cleanly with A2UI layout weights
   const weightedList = normalizeHi0UiNode({

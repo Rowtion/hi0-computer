@@ -99,14 +99,21 @@ await runCheck('Workspace dist artifacts present', async () => {
   }
   const fwSrc = sha256File(join(ROOT, 'container/firewall.sh'));
   const fwDist = sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.sh'));
-  assert.equal(fwDist, fwSrc, 'packages/wland-hub/dist/firewall.sh is out of sync with container/firewall.sh');
+  assert.equal(
+    fwDist,
+    fwSrc,
+    'packages/wland-hub/dist/firewall.sh is out of sync with container/firewall.sh',
+  );
   return `v${version}, firewall.sh synced`;
 });
 
 // 2. macOS app bundle & DMG freshness (checked if present or --require-dmg)
 const appBundleDir = join(ROOT, 'dist', 'Hi0.app');
 const dmgPath = join(ROOT, 'dist', `Hi0-${version}.dmg`);
-if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) || existsSync(dmgPath))) {
+if (
+  process.platform === 'darwin' &&
+  (REQUIRE_DMG || existsSync(appBundleDir) || existsSync(dmgPath))
+) {
   await runCheck(`macOS bundle & DMG freshness (Hi0-${version}.dmg)`, async () => {
     assert.ok(existsSync(appBundleDir), `Missing ${appBundleDir}`);
     assert.ok(existsSync(dmgPath), `Missing ${dmgPath}`);
@@ -134,7 +141,10 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
       appBundleDir,
       'Contents/Resources/runtime/packages/wland-hub/node_modules/@hi0/managed-agent/dist/index.js',
     );
-    assert.ok(existsSync(bundledIndex), 'Missing bundled space-console/dist/index.html inside Hi0.app');
+    assert.ok(
+      existsSync(bundledIndex),
+      'Missing bundled space-console/dist/index.html inside Hi0.app',
+    );
     assert.ok(existsSync(bundledFw), 'Missing bundled firewall.sh inside Hi0.app');
     assert.ok(
       existsSync(bundledManagedAgent),
@@ -158,7 +168,11 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
     );
 
     const dangling = findDanglingSymlinks(join(appBundleDir, 'Contents/Resources/runtime'));
-    assert.equal(dangling.length, 0, `Dangling symlinks in Hi0.app runtime: ${dangling.slice(0, 3).join(', ')}`);
+    assert.equal(
+      dangling.length,
+      0,
+      `Dangling symlinks in Hi0.app runtime: ${dangling.slice(0, 3).join(', ')}`,
+    );
 
     const dmgStat = lstatSync(dmgPath);
     const sizeMb = (dmgStat.size / (1024 * 1024)).toFixed(1);
@@ -235,7 +249,10 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
         }
         await new Promise((r) => setTimeout(r, 150));
       }
-      assert.ok(ready, `Bundled cli.js timed out waiting for /api/health\nstdout=${stdout}\nstderr=${stderr}`);
+      assert.ok(
+        ready,
+        `Bundled cli.js timed out waiting for /api/health\nstdout=${stdout}\nstderr=${stderr}`,
+      );
 
       const auth = { 'X-Hi0-Session-Token': sessionToken };
       for (const [ep, needsAuth] of [
@@ -306,7 +323,9 @@ if (!OFFLINE) {
       if (expectedBytes > 0) {
         assert.equal(contentLen, expectedBytes, `Content-Length mismatch for ${img.url}`);
       }
-      checked.push(`${img.arch || 'unknown'}:${img.format || 'oci'} (${(contentLen / (1024 * 1024)).toFixed(1)} MB)`);
+      checked.push(
+        `${img.arch || 'unknown'}:${img.format || 'oci'} (${(contentLen / (1024 * 1024)).toFixed(1)} MB)`,
+      );
     }
     return `v${manifest.version || '?'} · ${checked.join(', ')}`;
   });
@@ -314,7 +333,9 @@ if (!OFFLINE) {
 
 // 4. Isolated live Hub contract verification on port: 0
 await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
-  const serverMod = await import(pathToFileURL(join(ROOT, 'packages/wland-hub/dist/server.js')).href);
+  const serverMod = await import(
+    pathToFileURL(join(ROOT, 'packages/wland-hub/dist/server.js')).href
+  );
   const hubMod = await import(pathToFileURL(join(ROOT, 'packages/wland-hub/dist/index.js')).href);
   const { createHubServer } = serverMod;
   const { HI0_MCP_APP_RESOURCE_URI, MCP_APP_EXTENSION_ID, MCP_APP_MIME_TYPE } = hubMod;
@@ -323,7 +344,10 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
   const wsDir = join(tmpRoot, 'workspace');
   const demoDir = join(wsDir, 'out', 'qa-demo');
   mkdirSync(demoDir, { recursive: true });
-  writeFileSync(join(demoDir, 'index.html'), '<!doctype html><html><body><img src="./chart.png"></body></html>');
+  writeFileSync(
+    join(demoDir, 'index.html'),
+    '<!doctype html><html><body><img src="./chart.png"></body></html>',
+  );
   writeFileSync(
     join(demoDir, 'chart.png'),
     Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de', 'hex'),
@@ -353,7 +377,10 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
     const stRes = await fetch(`${hub.url}/api/status`, { headers: authHeaders });
     assert.equal(stRes.status, 200);
     const st = await stRes.json();
-    assert.ok(st.previewOrigin && st.previewOrigin !== hub.url, 'previewOrigin must be separate from Hub origin');
+    assert.ok(
+      st.previewOrigin && st.previewOrigin !== hub.url,
+      'previewOrigin must be separate from Hub origin',
+    );
 
     const mcpHeaders = {
       'Content-Type': 'application/json',
@@ -369,7 +396,9 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
         params: {
           protocolVersion: '2025-03-26',
           clientInfo: { name: 'antigravity' },
-          capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+          capabilities: {
+            extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } },
+          },
         },
       }),
     });
@@ -383,12 +412,20 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
     });
     const resListBody = await resList.json();
     const appRes = resListBody.result.resources.find((r) => r.uri === HI0_MCP_APP_RESOURCE_URI);
-    assert.ok(appRes?._meta?.ui?.csp?.frameDomains?.includes(st.previewOrigin), 'frameDomains missing previewOrigin');
+    assert.ok(
+      appRes?._meta?.ui?.csp?.frameDomains?.includes(st.previewOrigin),
+      'frameDomains missing previewOrigin',
+    );
 
     const launchRes = await fetch(`${hub.url}/mcp?user=qa-verifier`, {
       method: 'POST',
       headers: { ...mcpHeaders, 'Mcp-Session-Id': mcpSid },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hi0_execute', arguments: {} } }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: {} },
+      }),
     });
     const launchBody = await launchRes.json();
     const viewerToken = launchBody.result?._meta?.['hi0/viewer']?.token;
@@ -413,8 +450,14 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
       assert.equal(r.headers.get('cross-origin-resource-policy'), 'cross-origin');
       const csp = r.headers.get('content-security-policy');
       if (targetUrl === htmlUrl) {
-        assert.ok(csp && csp.includes(`connect-src ${st.previewOrigin}`), `Expected hardened preview CSP on HTML, got: ${csp}`);
-        assert.ok(csp.includes("form-action 'none'") && csp.includes("object-src 'none'"), `Expected form-action/object-src lockdown on HTML CSP: ${csp}`);
+        assert.ok(
+          csp && csp.includes(`connect-src ${st.previewOrigin}`),
+          `Expected hardened preview CSP on HTML, got: ${csp}`,
+        );
+        assert.ok(
+          csp.includes("form-action 'none'") && csp.includes("object-src 'none'"),
+          `Expected form-action/object-src lockdown on HTML CSP: ${csp}`,
+        );
         assert.match(csp, /frame-ancestors 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
       } else {
         assert.equal(csp, null);
@@ -449,23 +492,37 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
     const searchText = searchBody.result?.content?.[0]?.text || '{}';
     const searchParsed = JSON.parse(searchText);
     assert.equal(searchParsed.ok, true);
-    assert.equal(searchParsed.data?.recentSessions?.length, 1, 'Expected strictly 1 session, zero orphan sessions');
+    assert.equal(
+      searchParsed.data?.recentSessions?.length,
+      1,
+      'Expected strictly 1 session, zero orphan sessions',
+    );
     assert.equal(searchParsed.data?.recentSessions?.[0]?.title, 'Release QA Session');
 
     const epochBefore = hub.arbiter.getSnapshot().epoch;
-    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST', headers: authHeaders });
+    const pauseRes = await fetch(`${hub.url}/api/control/pause`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(pauseRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
     assert.equal(hub.arbiter.canForwardClientDisplayCall('local-console'), true);
     assert.ok(hub.arbiter.guardMcpTool('hi0_execute'), 'Agent tools must be blocked while PAUSED');
 
-    const resumeRes = await fetch(`${hub.url}/api/control/resume`, { method: 'POST', headers: authHeaders });
+    const resumeRes = await fetch(`${hub.url}/api/control/resume`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(resumeRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
     assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 1);
 
     // Human takeover -> external_ready handoff resume sets idleYielded=true and allows next agent GUI tool
-    hub.arbiter.requestHumanTakeover({ windowId: 'chromium', kind: 'review', reason: 'QA takeover' });
+    hub.arbiter.requestHumanTakeover({
+      windowId: 'chromium',
+      kind: 'review',
+      reason: 'QA takeover',
+    });
     assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
     const handoffRes = await fetch(`${hub.url}/api/agent/handoff/resume`, {
       method: 'POST',
@@ -487,13 +544,27 @@ const failed = results.filter((r) => !r.ok);
 console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length === 0) {
   console.log('\nLayer 3 — 2-Minute Human Visual Final Checklist (before shipping release):');
-  console.log('  [ ] Fresh DMG install opens window automatically (not hidden in tray) with WebGL onboarding wave');
-  console.log('  [ ] Cloud (light) & Abyss (dark) wallpaper consistent between standalone window & MCP sidebar');
-  console.log('  [ ] Chromium New Tab displays centered search box only & localized "新标签页 / New Tab" tab title');
-  console.log('  [ ] HTML/PNG/MD/PDF Quick Look renders crisply inside MCP sidebar (zero white blank frame)');
-  console.log('  [ ] Dynamic Island stays in unified Working + Stop across tool gaps (no separate Take Over pill)');
-  console.log('  [ ] Activity window has zero orphan running sessions and zero green/red pass-fail icons');
-  console.log('  [ ] Quitting Hi0 shows clean dark "Hi0 Computer 未启动" offline screen in MCP sidebar\n');
+  console.log(
+    '  [ ] Fresh DMG install opens window automatically (not hidden in tray) with WebGL onboarding wave',
+  );
+  console.log(
+    '  [ ] Cloud (light) & Abyss (dark) wallpaper consistent between standalone window & MCP sidebar',
+  );
+  console.log(
+    '  [ ] Chromium New Tab displays centered search box only & localized "新标签页 / New Tab" tab title',
+  );
+  console.log(
+    '  [ ] HTML/PNG/MD/PDF Quick Look renders crisply inside MCP sidebar (zero white blank frame)',
+  );
+  console.log(
+    '  [ ] Dynamic Island stays in unified Working + Stop across tool gaps (no separate Take Over pill)',
+  );
+  console.log(
+    '  [ ] Activity window has zero orphan running sessions and zero green/red pass-fail icons',
+  );
+  console.log(
+    '  [ ] Quitting Hi0 shows clean dark "Hi0 Computer 未启动" offline screen in MCP sidebar\n',
+  );
 } else {
   process.exitCode = 1;
 }

@@ -14,10 +14,7 @@ import {
   type FxSessionPromptInput,
   type FxToolContext,
 } from 'libfx/node';
-import {
-  AdaptiveEffortPolicy,
-  isUnsupportedModelCapabilityCode,
-} from './adaptive-effort.js';
+import { AdaptiveEffortPolicy, isUnsupportedModelCapabilityCode } from './adaptive-effort.js';
 import { createAnthropicMessagesFetch } from './anthropic-messages-fetch.js';
 import {
   GeminiDecisionRouter,
@@ -261,9 +258,7 @@ function buildPromptInput(
   }
   for (const img of images) {
     if (!img?.data) continue;
-    const cleanBase64 = img.data
-      .replace(/^data:[^;,]+;base64,/i, '')
-      .replace(/\s+/g, '');
+    const cleanBase64 = img.data.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
     if (!cleanBase64) continue;
     blocks.push({
       type: 'image',
@@ -298,9 +293,7 @@ function normalizeQuestionItems(rawInput: Record<string, unknown>): ManagedQuest
         const label = typeof optRec.label === 'string' ? optRec.label.trim() : '';
         if (!label) continue;
         const id =
-          typeof optRec.id === 'string' && optRec.id.trim()
-            ? optRec.id.trim()
-            : `opt_${oIdx + 1}`;
+          typeof optRec.id === 'string' && optRec.id.trim() ? optRec.id.trim() : `opt_${oIdx + 1}`;
         const description =
           typeof optRec.description === 'string' && optRec.description.trim()
             ? optRec.description.trim()
@@ -313,8 +306,7 @@ function normalizeQuestionItems(rawInput: Record<string, unknown>): ManagedQuest
       }
     }
 
-    const id =
-      typeof qRec.id === 'string' && qRec.id.trim() ? qRec.id.trim() : `q_${i + 1}`;
+    const id = typeof qRec.id === 'string' && qRec.id.trim() ? qRec.id.trim() : `q_${i + 1}`;
     const header =
       typeof qRec.header === 'string' && qRec.header.trim()
         ? qRec.header.trim().slice(0, 80)
@@ -376,10 +368,7 @@ export class ManagedFxDriver {
   private readonly activeTurnIds = new Map<string, string>();
   private readonly googleToolImages = new GoogleToolImageRegistry();
   private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
-  private readonly activeGoogleWireModels = new Map<
-    string,
-    { model: string; startedAt: number }
-  >();
+  private readonly activeGoogleWireModels = new Map<string, { model: string; startedAt: number }>();
   private readonly listeners = new Set<(event: ManagedSessionEvent) => void>();
   private localSeq = 0;
 
@@ -744,7 +733,7 @@ export class ManagedFxDriver {
           typeof res === 'object' &&
           (res as { type?: unknown }).type === 'libfx.tool-result' &&
           Array.isArray((res as { images?: unknown }).images) &&
-          ((res as { images: unknown[] }).images.length > 0)
+          (res as { images: unknown[] }).images.length > 0
         ) {
           this.googleToolImages.record(
             ctx.executionId,
@@ -816,9 +805,7 @@ export class ManagedFxDriver {
       }
       const loadCreds = async () => {
         const latest =
-          this.latestConfig?.providerId === oauthProvider
-            ? this.latestConfig.oauth
-            : config.oauth;
+          this.latestConfig?.providerId === oauthProvider ? this.latestConfig.oauth : config.oauth;
         if (!latest?.accessToken) {
           throw new Error(`Missing OAuth credentials for provider "${oauthProvider}".`);
         }
@@ -900,8 +887,7 @@ export class ManagedFxDriver {
       throw new Error(`Base URL is required for provider "${config.providerId}".`);
     }
     const apiKey = (config.apiKey ?? '').trim();
-    const requiresApiKey =
-      preset.authKind !== 'optional_key' && !isLoopbackUrl(rawBaseUrl);
+    const requiresApiKey = preset.authKind !== 'optional_key' && !isLoopbackUrl(rawBaseUrl);
     if (requiresApiKey && !apiKey) {
       throw new Error(`API key is not configured for provider "${config.providerId}".`);
     }
@@ -945,10 +931,11 @@ export class ManagedFxDriver {
         ...(hasApiKey
           ? {
               credentials: async () => ({
-                apiKey:
-                  ((this.latestConfig?.providerId === config.providerId
+                apiKey: (
+                  (this.latestConfig?.providerId === config.providerId
                     ? this.latestConfig.apiKey
-                    : config.apiKey) ?? apiKey).trim(),
+                    : config.apiKey) ?? apiKey
+                ).trim(),
               }),
             }
           : {}),
@@ -1000,11 +987,7 @@ export class ManagedFxDriver {
           await oldAgent.close();
           // Reuse baseAgentName cleanly so existing durable sessions continue seamlessly!
           this.agentGeneration = 0;
-          const rebuilt = this.buildAgentOptionsAndSignature(
-            config,
-            tools,
-            this.baseAgentName,
-          );
+          const rebuilt = this.buildAgentOptionsAndSignature(config, tools, this.baseAgentName);
           this.fxAgent = this.createAgentFn(rebuilt.agentOptions);
           this.currentAgentSignature = rebuilt.signature;
           return this.fxAgent;
@@ -1317,8 +1300,7 @@ export class ManagedFxDriver {
 
     const preset = getManagedProviderPreset(config.providerId);
     const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-    const isNativeGoogle =
-      config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+    const isNativeGoogle = config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
     const useGoogleRouter = isGoogleIntelligentRoutingEnabled(config, isNativeGoogle);
 
     let activeModel = isNativeGoogle
@@ -1465,11 +1447,7 @@ export class ManagedFxDriver {
       if (heartbeatIntervalMs > 0) {
         const silenceThresholdMs = Math.max(10, heartbeatIntervalMs - 25);
         heartbeatTimer = setInterval(() => {
-          if (
-            !attemptActive ||
-            runRecord.cancelled ||
-            runRecord.abortController.signal.aborted
-          ) {
+          if (!attemptActive || runRecord.cancelled || runRecord.abortController.signal.aborted) {
             return;
           }
           if (this.getPendingQuestion(sessionId)) {
@@ -1480,8 +1458,7 @@ export class ManagedFxDriver {
             return;
           }
           const activeList = [...runRecord.liveState.activeTools.values()];
-          const latestTool =
-            activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
+          const latestTool = activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
           const phase: ManagedTurnHeartbeatPhase = latestTool
             ? 'executing_tool'
             : runRecord.liveState.hadTextSinceBoundary

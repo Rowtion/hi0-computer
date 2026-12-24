@@ -403,7 +403,9 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       verifiedModel: string;
       stage: string;
       models: string[];
-      config: { configuredProviders: Record<string, { lastLatencyMs?: number; models?: string[] }> };
+      config: {
+        configuredProviders: Record<string, { lastLatencyMs?: number; models?: string[] }>;
+      };
     };
     assert.equal(testJson.ok, true);
     assert.equal(testJson.provider, 'anthropic');
@@ -570,11 +572,9 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
 
           if (ctx.text === 'hang-until-cancel') {
             await new Promise<void>((_, reject) => {
-              ctx.signal.addEventListener(
-                'abort',
-                () => reject(new Error('Aborted')),
-                { once: true },
-              );
+              ctx.signal.addEventListener('abort', () => reject(new Error('Aborted')), {
+                once: true,
+              });
             });
             return;
           }
@@ -665,9 +665,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     );
     assert.equal(steerStartRes.status, 200);
 
-    await sse.waitForEvent(
-      (e) => e.type === 'text.delta' && e.delta.includes('Working step 1'),
-    );
+    await sse.waitForEvent((e) => e.type === 'text.delta' && e.delta.includes('Working step 1'));
 
     const steerRes = await fetch(
       `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/steer`,
@@ -719,9 +717,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       },
     );
     assert.equal(cancelRes.status, 200);
-    await sse.waitForEvent(
-      (e) => e.type === 'turn.failed' && e.code === 'CANCELLED',
-    );
+    await sse.waitForEvent((e) => e.type === 'turn.failed' && e.code === 'CANCELLED');
 
     sse.destroy();
 
@@ -736,10 +732,10 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     };
     assert.ok(detailJson.session.messages.some((m) => m.text.includes('Selected: Pure SVG')));
 
-    const delRes = await fetch(
-      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}`,
-      { method: 'DELETE', headers: authHeaders },
-    );
+    const delRes = await fetch(`${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
     assert.equal(delRes.status, 200);
 
     const afterDelRes = await fetch(
@@ -946,7 +942,9 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       'Expected shell milestone in ActivityTracker',
     );
     assert.ok(
-      activityJson.entries.some((e) => e.summary.includes('Present deliverable: Executive Summary')),
+      activityJson.entries.some((e) =>
+        e.summary.includes('Present deliverable: Executive Summary'),
+      ),
       'Expected hi0_present milestone in ActivityTracker',
     );
 
@@ -1036,12 +1034,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     ] as const) {
       const payload = JSON.stringify({ title: 'Spoofed', text: 'status?' });
       assert.equal(
-        await sendRawHttp(
-          method,
-          path,
-          { ...authHeaders, Host: 'evil.example.com' },
-          payload,
-        ),
+        await sendRawHttp(method, path, { ...authHeaders, Host: 'evil.example.com' }, payload),
         403,
       );
       assert.equal(
@@ -1404,9 +1397,10 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     );
 
     // 4. Primary worker turn finishes cleanly with 0 interruption
-    const completedEv = (await sse.waitForEvent(
-      (ev) => ev.type === 'turn.completed',
-    )) as Extract<ManagedSessionEvent, { type: 'turn.completed' }>;
+    const completedEv = (await sse.waitForEvent((ev) => ev.type === 'turn.completed')) as Extract<
+      ManagedSessionEvent,
+      { type: 'turn.completed' }
+    >;
     assert.equal(shellAborted, false);
     assert.match(completedEv.message?.text ?? '', /Pipeline finished with 0 interruption/);
     sse.destroy();

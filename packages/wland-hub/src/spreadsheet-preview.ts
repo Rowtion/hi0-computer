@@ -1,6 +1,10 @@
 import { extname } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
-import { resolveSafeSpacePath, safeReadFileNoFollow, type LinkedHostFolder } from './space-config.js';
+import {
+  resolveSafeSpacePath,
+  safeReadFileNoFollow,
+  type LinkedHostFolder,
+} from './space-config.js';
 import { normalizeSpaceRelPath } from './space-fs.js';
 
 export const MAX_SPREADSHEET_FILE_BYTES = 12 * 1024 * 1024;
@@ -59,35 +63,38 @@ interface ParsedStyles {
 
 function decodeXmlEntities(raw: string): string {
   if (!raw || !raw.includes('&')) return raw;
-  return raw.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_match, entity: string) => {
-    switch (entity) {
-      case 'amp':
-        return '&';
-      case 'lt':
-        return '<';
-      case 'gt':
-        return '>';
-      case 'quot':
-        return '"';
-      case 'apos':
-        return "'";
-      default: {
-        if (entity.startsWith('#x') || entity.startsWith('#X')) {
-          const code = Number.parseInt(entity.slice(2), 16);
-          return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-            ? String.fromCodePoint(code)
-            : '';
+  return raw.replace(
+    /&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g,
+    (_match, entity: string) => {
+      switch (entity) {
+        case 'amp':
+          return '&';
+        case 'lt':
+          return '<';
+        case 'gt':
+          return '>';
+        case 'quot':
+          return '"';
+        case 'apos':
+          return "'";
+        default: {
+          if (entity.startsWith('#x') || entity.startsWith('#X')) {
+            const code = Number.parseInt(entity.slice(2), 16);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+              ? String.fromCodePoint(code)
+              : '';
+          }
+          if (entity.startsWith('#')) {
+            const code = Number.parseInt(entity.slice(1), 10);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+              ? String.fromCodePoint(code)
+              : '';
+          }
+          return '';
         }
-        if (entity.startsWith('#')) {
-          const code = Number.parseInt(entity.slice(1), 10);
-          return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-            ? String.fromCodePoint(code)
-            : '';
-        }
-        return '';
       }
-    }
-  });
+    },
+  );
 }
 
 function normalizeZipEntryName(raw: string): string {
@@ -184,7 +191,10 @@ function extractZipEntryText(
   if ((entry.flags & 0x1) !== 0) {
     throw new Error('ENCRYPTED_ZIP');
   }
-  if (entry.uncompressedSize > MAX_XML_ENTRY_BYTES || entry.uncompressedSize > budget.remainingBytes) {
+  if (
+    entry.uncompressedSize > MAX_XML_ENTRY_BYTES ||
+    entry.uncompressedSize > budget.remainingBytes
+  ) {
     throw new Error('ZIP_ENTRY_TOO_LARGE');
   }
   const offset = entry.localHeaderOffset;
@@ -297,10 +307,7 @@ function stripExcelFormatLiterals(code: string): string {
 }
 
 function isDateFormat(numFmtId: number, formatCode?: string): boolean {
-  if (
-    (numFmtId >= 14 && numFmtId <= 22) ||
-    (numFmtId >= 45 && numFmtId <= 47)
-  ) {
+  if ((numFmtId >= 14 && numFmtId <= 22) || (numFmtId >= 45 && numFmtId <= 47)) {
     return true;
   }
   if (!formatCode) return false;
@@ -330,7 +337,11 @@ function formatExcelSerialDate(serial: number, includeTime: boolean): string {
   return `${y}-${mo}-${da} ${hh}:${mm}`;
 }
 
-function formatExcelNumber(raw: string, styleIdx: number | undefined, styles: ParsedStyles): string {
+function formatExcelNumber(
+  raw: string,
+  styleIdx: number | undefined,
+  styles: ParsedStyles,
+): string {
   const num = Number(raw);
   if (!Number.isFinite(num)) return raw;
 
@@ -355,7 +366,8 @@ function formatExcelNumber(raw: string, styleIdx: number | undefined, styles: Pa
   if (isPercent) {
     const pct = num * 100;
     const decMatch = cleaned.match(/\.([0#]+)/);
-    const decimals = numFmtId === 9 ? 0 : numFmtId === 10 ? 2 : decMatch ? Math.min(decMatch[1].length, 4) : 1;
+    const decimals =
+      numFmtId === 9 ? 0 : numFmtId === 10 ? 2 : decMatch ? Math.min(decMatch[1].length, 4) : 1;
     const fixed = Number(pct.toFixed(decimals));
     return `${fixed}%`;
   }
@@ -371,7 +383,9 @@ function formatExcelNumber(raw: string, styleIdx: number | undefined, styles: Pa
     numFmtId === 40 ||
     cleaned.includes(',');
   const decMatch = cleaned.match(/\.([0#]+)/);
-  const isCustomIntegerFmt = Boolean(cleaned && /[#0]/.test(cleaned) && !cleaned.includes('.') && !/general/i.test(cleaned));
+  const isCustomIntegerFmt = Boolean(
+    cleaned && /[#0]/.test(cleaned) && !cleaned.includes('.') && !/general/i.test(cleaned),
+  );
   const fixedDecimals =
     numFmtId === 2 || numFmtId === 4 || numFmtId === 39 || numFmtId === 40
       ? 2
@@ -386,7 +400,10 @@ function formatExcelNumber(raw: string, styleIdx: number | undefined, styles: Pa
     const abs = Math.abs(cleanFloat);
     const formattedAbs = abs.toLocaleString('en-US', {
       useGrouping: wantsGrouping || Boolean(currencyPrefix),
-      minimumFractionDigits: fixedDecimals !== null && (decMatch?.[1]?.includes('0') || fixedDecimals <= 2) ? fixedDecimals : 0,
+      minimumFractionDigits:
+        fixedDecimals !== null && (decMatch?.[1]?.includes('0') || fixedDecimals <= 2)
+          ? fixedDecimals
+          : 0,
       maximumFractionDigits: fixedDecimals !== null ? fixedDecimals : 6,
     });
     const sign = cleanFloat < 0 ? '-' : '';
@@ -492,7 +509,7 @@ function parseWorksheetXml(
   const sheetDataMatch = xml.match(
     /<(?:[\w.-]+:)?sheetData\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?sheetData>/,
   );
-  const body = sheetDataMatch ? sheetDataMatch[1] ?? '' : '';
+  const body = sheetDataMatch ? (sheetDataMatch[1] ?? '') : '';
   const rowRe = /<(?:[\w.-]+:)?row\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?row>)/g;
   const cellRe = /<(?:[\w.-]+:)?c\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?c>)/g;
 
@@ -533,13 +550,20 @@ function parseWorksheetXml(
         const rawV = vMatch ? decodeXmlEntities(vMatch[1] ?? '') : '';
         if (cellType === 's') {
           const idx = Number.parseInt(rawV, 10);
-          value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx] : '';
+          value =
+            Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length
+              ? sharedStrings[idx]
+              : '';
         } else if (cellType === 'b') {
           value = rawV === '1' ? 'TRUE' : rawV === '0' ? 'FALSE' : rawV;
         } else if (cellType === 'str' || cellType === 'e') {
           value = rawV;
         } else if (rawV !== '') {
-          value = formatExcelNumber(rawV, Number.isInteger(styleIdx) ? styleIdx : undefined, styles);
+          value = formatExcelNumber(
+            rawV,
+            Number.isInteger(styleIdx) ? styleIdx : undefined,
+            styles,
+          );
         } else {
           const fMatch = cBody.match(/<(?:[\w.-]+:)?f\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?f>/);
           if (fMatch && fMatch[1]?.trim()) {
@@ -579,7 +603,9 @@ function parseWorksheetXml(
   // Normalize all rows to the same column width for crisp table rendering
   const visibleCols = Math.min(totalCols, MAX_COLS_PER_SHEET);
   const rows = rawRows.map((r) =>
-    r.length < visibleCols ? [...r, ...Array.from({ length: visibleCols - r.length }, () => '')] : r,
+    r.length < visibleCols
+      ? [...r, ...Array.from({ length: visibleCols - r.length }, () => '')]
+      : r,
   );
 
   return {
@@ -641,7 +667,9 @@ export function readSafeSpaceSpreadsheet(
     let raw: Buffer;
     let st: { size: number; mtimeMs: number };
     try {
-      const readRes = safeReadFileNoFollow(target, { failIfLargerThan: MAX_SPREADSHEET_FILE_BYTES });
+      const readRes = safeReadFileNoFollow(target, {
+        failIfLargerThan: MAX_SPREADSHEET_FILE_BYTES,
+      });
       raw = readRes.data;
       st = readRes.stats;
     } catch (readErr) {

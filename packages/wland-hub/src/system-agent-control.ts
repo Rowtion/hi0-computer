@@ -275,8 +275,7 @@ export async function executeHi0SystemControl(
   // 4. Theme
   let resolvedConcreteTheme: 'light' | 'dark' | null = null;
   if (patch.theme) {
-    resolvedConcreteTheme =
-      patch.theme === 'system' ? deps.getCurrentTheme() : patch.theme;
+    resolvedConcreteTheme = patch.theme === 'system' ? deps.getCurrentTheme() : patch.theme;
     nextPrefs = {
       ...nextPrefs,
       theme: resolvedConcreteTheme,
@@ -398,7 +397,8 @@ export function createHi0SystemSettingsTool(
         action: {
           type: 'string',
           enum: ['get', 'set'],
-          description: 'Use "get" to inspect current Hi0 system settings, or "set" (default) to update them.',
+          description:
+            'Use "get" to inspect current Hi0 system settings, or "set" (default) to update them.',
         },
         voice: {
           type: 'string',
@@ -416,7 +416,8 @@ export function createHi0SystemSettingsTool(
         },
         subtitleColor: {
           type: 'string',
-          description: 'Live subtitle color ("auto", "white", "amber", "cyan", "red", or "#RRGGBB").',
+          description:
+            'Live subtitle color ("auto", "white", "amber", "cyan", "red", or "#RRGGBB").',
         },
         subtitlePlacement: {
           type: 'string',
@@ -470,11 +471,13 @@ export function createHi0SystemSettingsTool(
         },
         orbAccentColor: {
           type: 'string',
-          description: 'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
+          description:
+            'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
         },
         orbEyeColor: {
           type: 'string',
-          description: 'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
+          description:
+            'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
         },
         orbSilhouette: {
           type: 'string',

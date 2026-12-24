@@ -285,10 +285,7 @@ describe('Phase 2 Zero-Public-IP Agent-Identity Connectors (Telegram Long-Pollin
         });
         const ready = inboundUpdateQueue.filter((u) => Number(u.update_id) >= offset);
         // Drain delivered items below offset
-        while (
-          inboundUpdateQueue.length > 0 &&
-          Number(inboundUpdateQueue[0]!.update_id) < offset
-        ) {
+        while (inboundUpdateQueue.length > 0 && Number(inboundUpdateQueue[0]!.update_id) < offset) {
           inboundUpdateQueue.shift();
         }
         const delivered = ready.splice(0, 20);
@@ -531,8 +528,16 @@ describe('Phase 2 Zero-Public-IP Agent-Identity Connectors (Telegram Long-Pollin
     for (const chunk of replyChunks) {
       assert.equal(chunk.chatId, '123456789');
       assert.ok(chunk.text.length <= 4000);
-      assert.equal(chunk.text.includes(leakedApiKey), false, 'Assistant reply must redact sk-ant key');
-      assert.equal(chunk.text.includes(botToken), false, 'Assistant reply must redact Telegram botToken');
+      assert.equal(
+        chunk.text.includes(leakedApiKey),
+        false,
+        'Assistant reply must redact sk-ant key',
+      );
+      assert.equal(
+        chunk.text.includes(botToken),
+        false,
+        'Assistant reply must redact Telegram botToken',
+      );
     }
 
     // 4. BM25 tool discovery & approval policy verification
@@ -540,7 +545,10 @@ describe('Phase 2 Zero-Public-IP Agent-Identity Connectors (Telegram Long-Pollin
     assert.equal(searchPhoto[0]?.name, 'telegram_send_photo');
     assert.equal(searchPhoto[0]?.requiresApproval, true);
 
-    const searchStatus = hub.connectors.broker.searchConnectorTools('telegram bot polling status', 3);
+    const searchStatus = hub.connectors.broker.searchConnectorTools(
+      'telegram bot polling status',
+      3,
+    );
     assert.equal(searchStatus[0]?.name, 'telegram_get_status');
     assert.equal(searchStatus[0]?.requiresApproval, false);
 

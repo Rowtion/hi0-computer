@@ -13,18 +13,14 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import {
-  Alert,
-  Badge,
-  Button,
-  EmptyState,
-  Input,
-  SegmentedControl,
-  Textarea,
-} from '../ui';
+import { Alert, Badge, Button, EmptyState, Input, SegmentedControl, Textarea } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { useI18n } from '../i18n';
-import { buildOutputThumbUrl, isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
+import {
+  buildOutputThumbUrl,
+  isImageOutputItem,
+  normalizeWorkspaceRel,
+} from '../lib/outputs-model';
 import {
   deliverableMicroBadge,
   parseManagedToolTrace,
@@ -113,7 +109,9 @@ function DeliverablePreviewChip({
   return (
     <button
       type="button"
-      className={compact ? 'hi0-msess__out-chip hi0-msess__out-chip--compact' : 'hi0-msess__out-chip'}
+      className={
+        compact ? 'hi0-msess__out-chip hi0-msess__out-chip--compact' : 'hi0-msess__out-chip'
+      }
       data-kind={badge.kind}
       title={item.path}
       onClick={(ev) => {
@@ -205,8 +203,7 @@ function ToolTracesList({
             : tr.status === 'failed' || tr.isError
               ? 'error'
               : 'done';
-        const stepSiblings =
-          taskOutputs.length > 0 ? taskOutputs : parsed.producedOutputs;
+        const stepSiblings = taskOutputs.length > 0 ? taskOutputs : parsed.producedOutputs;
 
         return (
           <div
@@ -644,9 +641,7 @@ export function ManagedSessionDetailView({
           />
         ) : null}
 
-        {session.status === 'error' && lastError ? (
-          <Alert tone="danger" title={lastError} />
-        ) : null}
+        {session.status === 'error' && lastError ? <Alert tone="danger" title={lastError} /> : null}
       </div>
 
       <div className="hi0-msess__composer">

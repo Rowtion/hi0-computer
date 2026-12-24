@@ -152,11 +152,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       'Which phase is executing?',
       'What is the score on screen?',
     ]) {
-      assert.equal(
-        classifyRunningInputIntent(q),
-        'ask',
-        `Expected "${q}" to classify as "ask"`,
-      );
+      assert.equal(classifyRunningInputIntent(q), 'ask', `Expected "${q}" to classify as "ask"`);
     }
 
     // Imperative overrides & redirections (even with trailing question marks) -> 'steer'
@@ -301,7 +297,10 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       mode: 'prompt',
     });
 
-    const emitToStore = (sessionId: string, payload: Parameters<ManagedSessionStore['appendEvent']>[0] | Record<string, unknown>) => {
+    const emitToStore = (
+      sessionId: string,
+      payload: Parameters<ManagedSessionStore['appendEvent']>[0] | Record<string, unknown>,
+    ) => {
       const p = payload as Record<string, unknown> & { type: string };
       if (p.type === 'session.updated' && !('session' in p)) {
         const cur = store.getSession(sessionId);
@@ -437,7 +436,10 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     sidecarInspectedPayload = null;
 
     // 1. Start primary 1.8s worker turn
-    const primarySubmitted = await driver.submitInput(session.id, 'Run 2048 simulation to completion');
+    const primarySubmitted = await driver.submitInput(
+      session.id,
+      'Run 2048 simulation to completion',
+    );
     assert.equal(primarySubmitted.action, 'started');
 
     // Wait until the 1.8s tool is actively running
@@ -457,7 +459,11 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       askElapsedMs < 300,
       `Expected sidecar askWhileRunning < 300ms, took ${askElapsedMs}ms`,
     );
-    assert.equal(driver.isSessionRunning(session.id), true, 'Primary worker turn must still be running');
+    assert.equal(
+      driver.isSessionRunning(session.id),
+      true,
+      'Primary worker turn must still be running',
+    );
     assert.equal(toolInterrupted, false, 'Primary tool must have 0 interruption');
     assert.match(askResult.answer, /PHASE_ALPHA_4921/);
     assert.match(askResult.answer, /SCORE_1480/);
@@ -680,10 +686,12 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     });
 
     assert.equal(sidecar.getAudioTransport()?.id, 'gemini-live-pcm-mock');
-    await sidecar.getAudioTransport()!.attach(
-      { sessionId: 'sess_audio', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
-      () => ({ sessionId: 'sess_audio', isRunning: true, recentMessages: [] }),
-    );
+    await sidecar
+      .getAudioTransport()!
+      .attach(
+        { sessionId: 'sess_audio', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
+        () => ({ sessionId: 'sess_audio', isRunning: true, recentMessages: [] }),
+      );
     await sidecar.getAudioTransport()!.sendAudioFrame({
       pcm16: new Uint8Array([0, 1, 2, 3]),
       sampleRateHz: 16000,

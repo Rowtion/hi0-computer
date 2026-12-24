@@ -8,7 +8,10 @@ import {
   validateWaitSelector,
   type McpVmController,
 } from '../src/mcp-runtime.js';
-import { OBSERVE_EXPRESSION, SCROLL_REF_INTO_VIEW_EXPRESSION } from '../src/runtime/cdp-dom-engine.js';
+import {
+  OBSERVE_EXPRESSION,
+  SCROLL_REF_INTO_VIEW_EXPRESSION,
+} from '../src/runtime/cdp-dom-engine.js';
 import { AppleContainerVmDriver, type CdpBatchCommand } from '../src/vm-driver.js';
 
 function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
@@ -81,7 +84,11 @@ test('isAllowedNavigationUrl enforces strict scheme, host, userinfo, and /worksp
     'file://evil.example/workspace/report.html',
     'file:///workspace/a%00b.html',
   ]) {
-    assert.equal(isAllowedNavigationUrl(bad), false, `Expected rejected URL: ${JSON.stringify(bad)}`);
+    assert.equal(
+      isAllowedNavigationUrl(bad),
+      false,
+      `Expected rejected URL: ${JSON.stringify(bad)}`,
+    );
   }
 });
 
@@ -220,12 +227,22 @@ test('evalPage executes inside cached CDP Isolated JS World, evicts on navigate/
 
 test('dispatchCdpClick, dispatchCdpKey, and fast CDP strokes pipeline via single cdpBatch RTT', async () => {
   const arbiter = new InputArbiter();
-  const batchCalls: Array<{ commands: readonly CdpBatchCommand[]; targetId?: string; cdpPort?: number }> = [];
+  const batchCalls: Array<{
+    commands: readonly CdpBatchCommand[];
+    targetId?: string;
+    cdpPort?: number;
+  }> = [];
   const singleMouseOrKeyCalls: string[] = [];
 
   const vm = makeBaseVm({
     cdpTargets: async () => [
-      { targetId: 'tab-fast', type: 'page', title: 'Canvas', url: 'https://excalidraw.com', attached: true },
+      {
+        targetId: 'tab-fast',
+        type: 'page',
+        title: 'Canvas',
+        url: 'https://excalidraw.com',
+        attached: true,
+      },
     ],
     cdpCommand: async <T>(method: string) => {
       if (method === 'Input.dispatchMouseEvent' || method === 'Input.dispatchKeyEvent') {
@@ -308,7 +325,9 @@ test('ui_wait uses event-driven MutationObserver expression and bounded snapshot
           return {
             ok: true,
             targetId: targetId ?? 't0',
-            result: { result: { value: { matched: true, url: 'https://example.com/done', title: 'Done' } } } as T,
+            result: {
+              result: { value: { matched: true, url: 'https://example.com/done', title: 'Done' } },
+            } as T,
           };
         }
         if (expr.includes('scrollIntoView')) {
@@ -317,7 +336,13 @@ test('ui_wait uses event-driven MutationObserver expression and bounded snapshot
             targetId: targetId ?? 't0',
             result: {
               result: {
-                value: { x: 50, y: 50, inViewport: true, hitMatches: true, viewport: { width: 1280, height: 800 } },
+                value: {
+                  x: 50,
+                  y: 50,
+                  inViewport: true,
+                  hitMatches: true,
+                  viewport: { width: 1280, height: 800 },
+                },
               },
             } as T,
           };
@@ -483,11 +508,26 @@ test('ui_wait blocks value-attribute selector before CDP target resolution and f
   const vm = makeBaseVm({
     cdpTargets: async () => {
       targetCalls += 1;
-      return [{ targetId: 't0', type: 'page', title: 'Login', url: 'https://example.com', attached: true }];
+      return [
+        {
+          targetId: 't0',
+          type: 'page',
+          title: 'Login',
+          url: 'https://example.com',
+          attached: true,
+        },
+      ];
     },
-    cdpCommand: async <T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+    cdpCommand: async <T = Record<string, unknown>>(
+      method: string,
+      params?: Record<string, unknown>,
+      targetId?: string,
+    ) => {
       cdpCalls += 1;
-      if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('invalidSelector')) {
+      if (
+        method === 'Runtime.evaluate' &&
+        String(params?.expression ?? '').includes('invalidSelector')
+      ) {
         return {
           ok: true,
           targetId: targetId ?? 't0',
@@ -563,12 +603,17 @@ test('ui_act refuses mutated AT-SPI and CDP refs with STALE_REF and surfaces AT-
         ok: false,
         stale: true,
         errorCode: 'ELEMENT_MISMATCH',
-        error: "AT-SPI node name changed (expected 'Cancel', got 'Delete All'); re-observe required.",
+        error:
+          "AT-SPI node name changed (expected 'Cancel', got 'Delete All'); re-observe required.",
         expectedName: 'Cancel',
         actualName: 'Delete All',
       };
     },
-    cdpCommand: async <T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+    cdpCommand: async <T = Record<string, unknown>>(
+      method: string,
+      params?: Record<string, unknown>,
+      targetId?: string,
+    ) => {
       if (method === 'Input.dispatchMouseEvent') {
         cdpMouseCalls += 1;
       }
@@ -707,8 +752,15 @@ test('ui_act refuses mutated AT-SPI and CDP refs with STALE_REF and surfaces AT-
       error: 'AT-SPI node path expired',
     }),
   });
-  const expiredRuntime = createMcpRuntime({ arbiter: new InputArbiter(), vm: expiredVm, shadow: fakeShadow });
-  const expObs = await expiredRuntime.executeTool('ui_observe', { channel: 'atspi', app: 'nautilus' });
+  const expiredRuntime = createMcpRuntime({
+    arbiter: new InputArbiter(),
+    vm: expiredVm,
+    shadow: fakeShadow,
+  });
+  const expObs = await expiredRuntime.executeTool('ui_observe', {
+    channel: 'atspi',
+    app: 'nautilus',
+  });
   assert.equal(expObs.ok, true);
   const expRef = (expObs.data as { nodes: Array<{ ref: string }> }).nodes[0].ref;
   const expClick = await expiredRuntime.executeTool('ui_act', { action: 'click', ref: expRef });
@@ -730,9 +782,17 @@ test('SCROLL_REF_INTO_VIEW_EXPRESSION shares identical accessible name resolutio
     id: 'btn-save',
     innerText: '',
     textContent: '',
-    getAttribute: (attr: string) => (attr === 'name' ? '   ' : attr === 'placeholder' ? 'Save Draft' : null),
+    getAttribute: (attr: string) =>
+      attr === 'name' ? '   ' : attr === 'placeholder' ? 'Save Draft' : null,
     scrollIntoView: () => {},
-    getBoundingClientRect: () => ({ left: 20, top: 20, width: 100, height: 32, right: 120, bottom: 52 }),
+    getBoundingClientRect: () => ({
+      left: 20,
+      top: 20,
+      width: 100,
+      height: 32,
+      right: 120,
+      bottom: 52,
+    }),
     contains: () => false,
   };
   const fakeWindow = {
@@ -753,12 +813,12 @@ test('SCROLL_REF_INTO_VIEW_EXPRESSION shares identical accessible name resolutio
     'requestAnimationFrame',
     'CSS',
     `return (${SCROLL_REF_INTO_VIEW_EXPRESSION});`,
-  )(
-    fakeWindow,
-    fakeDocument,
-    (cb: () => void) => cb(),
-    { escape: (s: string) => s },
-  ) as (snapId: string, nodeId: string, expectedRole: string, expectedName: string) => Promise<Record<string, unknown>>;
+  )(fakeWindow, fakeDocument, (cb: () => void) => cb(), { escape: (s: string) => s }) as (
+    snapId: string,
+    nodeId: string,
+    expectedRole: string,
+    expectedName: string,
+  ) => Promise<Record<string, unknown>>;
 
   const okRes = await runScroll('s1', 'n1', 'button', 'Save Draft');
   assert.equal(okRes.mismatch, undefined);

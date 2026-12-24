@@ -41,7 +41,11 @@ export function Hi0ComputerMark({
 /**
  * Canonical Hi0 OS v2 static brand wordmark (matches docs/design/brand/hi0-logo.svg 1:1).
  */
-export function Hi0Wordmark({ className, style, 'aria-label': ariaLabel = 'Hi0' }: Hi0WordmarkProps) {
+export function Hi0Wordmark({
+  className,
+  style,
+  'aria-label': ariaLabel = 'Hi0',
+}: Hi0WordmarkProps) {
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"

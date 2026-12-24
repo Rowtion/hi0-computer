@@ -135,7 +135,10 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
       await agent.close();
     }
 
-    assert.ok(capturedWirePayload, 'libfx WASM should send request without rejecting vision prompt');
+    assert.ok(
+      capturedWirePayload,
+      'libfx WASM should send request without rejecting vision prompt',
+    );
     assert.equal(capturedWirePayload.model, 'gemini-3.1-pro-preview');
   });
 

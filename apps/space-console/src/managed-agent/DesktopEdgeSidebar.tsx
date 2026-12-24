@@ -116,7 +116,10 @@ const EXCLUDED_SIDEBAR_APP_IDS = new Set([
 ]);
 
 function stripDesktopSuffix(rawId: string): string {
-  return rawId.trim().toLowerCase().replace(/\.desktop$/, '');
+  return rawId
+    .trim()
+    .toLowerCase()
+    .replace(/\.desktop$/, '');
 }
 
 function isExcludedSidebarAppId(rawId: string): boolean {
@@ -173,8 +176,7 @@ export function deduplicateSidebarApps(apps: readonly GuestAppInfo[]): GuestAppI
     if (!existing) {
       byCanonicalId.set(canonicalId, normalizedApp);
     } else {
-      const preferIncomingBase =
-        existing.kind !== 'builtin' && normalizedApp.kind === 'builtin';
+      const preferIncomingBase = existing.kind !== 'builtin' && normalizedApp.kind === 'builtin';
       const base = preferIncomingBase ? normalizedApp : existing;
       const running = existing.running || normalizedApp.running;
       const pid =
@@ -210,12 +212,7 @@ export function groupSidebarSessions(
 
   for (const sess of sorted) {
     if (q) {
-      const hay = [
-        sess.title,
-        sess.lastMessagePreview ?? '',
-        sess.model,
-        sess.provider,
-      ]
+      const hay = [sess.title, sess.lastMessagePreview ?? '', sess.model, sess.provider]
         .join(' ')
         .toLowerCase();
       if (!hay.includes(q)) continue;
@@ -230,9 +227,7 @@ export function groupSidebarSessions(
   return { active, recent };
 }
 
-export function formatOutputCardTitle(
-  item: Pick<LiveWorkspaceOutput, 'name' | 'title'>,
-): string {
+export function formatOutputCardTitle(item: Pick<LiveWorkspaceOutput, 'name' | 'title'>): string {
   const explicit = item.title?.trim();
   if (explicit) return explicit;
   const ext = extractFileExtension(item.name);
@@ -250,7 +245,8 @@ export function formatOutputCardTitle(
 
 export type SidebarOutputKind = 'app' | 'doc' | 'data' | 'code' | 'image' | 'file';
 
-const SIDEBAR_CODE_EXT_RE = /^\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|sh|zsh|bash|css|scss|sql|yaml|yml|toml|c|cpp|h|java|swift)$/i;
+const SIDEBAR_CODE_EXT_RE =
+  /^\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|sh|zsh|bash|css|scss|sql|yaml|yml|toml|c|cpp|h|java|swift)$/i;
 
 export function resolveSidebarOutputKind(item: LiveWorkspaceOutput): SidebarOutputKind {
   if (isImageOutputItem(item)) return 'image';
@@ -388,10 +384,7 @@ export function reduceSidebarSessionInteraction(
   }
 }
 
-export function resolveCommittedRenameTitle(
-  draft: string,
-  previousTitle: string,
-): string | null {
+export function resolveCommittedRenameTitle(draft: string, previousTitle: string): string | null {
   const next = draft.replace(/\s+/g, ' ').trim();
   const prev = previousTitle.replace(/\s+/g, ' ').trim();
   if (!next || next === prev) return null;
@@ -417,10 +410,7 @@ function sessionStatusLabel(
   }
 }
 
-function sidebarOutputKindLabel(
-  kind: SidebarOutputKind,
-  tFn: (key: MessageKey) => string,
-): string {
+function sidebarOutputKindLabel(kind: SidebarOutputKind, tFn: (key: MessageKey) => string): string {
   switch (kind) {
     case 'app':
       return tFn('managed.sidebar.kindApp');
@@ -955,10 +945,7 @@ export function DesktopEdgeSidebar({
                   />
                   <span className="hi0-dsidebar__session-title">{resolvedTitle}</span>
                   {statusText ? (
-                    <span
-                      className="hi0-dsidebar__session-status-tag"
-                      data-status={sess.status}
-                    >
+                    <span className="hi0-dsidebar__session-status-tag" data-status={sess.status}>
                       {statusText}
                     </span>
                   ) : relTime ? (
@@ -1146,11 +1133,7 @@ export function DesktopEdgeSidebar({
 
       {/* Subtle backdrop scrim when Waterfall Dynamic Island is expanded */}
       {open ? (
-        <div
-          className="hi0-edge-backdrop"
-          aria-hidden="true"
-          onClick={() => onOpenChange(false)}
-        />
+        <div className="hi0-edge-backdrop" aria-hidden="true" onClick={() => onOpenChange(false)} />
       ) : null}
 
       <aside
@@ -1433,158 +1416,57 @@ export function DesktopEdgeSidebar({
                 ) : null}
               </div>
             ) : currentView === 'outputs' ? (
-            <div className="hi0-dsidebar__panel" data-tab-panel="outputs">
-              <button
-                type="button"
-                className="hi0-dsidebar__top-link"
-                data-action="open-outputs-board"
-                onClick={() => {
-                  onOpenChange(false);
-                  onOpenOutputsBoard();
-                }}
-              >
-                <FolderOutput size={14} aria-hidden="true" />
-                <span className="hi0-dsidebar__top-link-label">
-                  {t('managed.sidebar.openOutputsBoard')}
-                </span>
-                <ArrowUpRight size={13} aria-hidden="true" />
-              </button>
-
-              {collapsedOutputs.length === 0 ? (
-                <div className="hi0-dsidebar__empty-wrap">
-                  <EmptyState
-                    icon={<FolderOutput size={22} strokeWidth={1.6} />}
-                    title={t('managed.sidebar.noOutputs')}
-                  />
-                </div>
-              ) : (
-                <ul className="hi0-dsidebar__out-list">
-                  {collapsedOutputs.slice(0, 30).map((entry) => renderOutputRow(entry))}
-                </ul>
-              )}
-            </div>
-          ) : currentView === 'apps' ? (
-            <div className="hi0-dsidebar__panel" data-tab-panel="apps">
-              {dedupedApps.length > 6 ? (
-                <div className="hi0-dsidebar__search-box">
-                  <Search
-                    size={13.5}
-                    className="hi0-dsidebar__search-glyph"
-                    aria-hidden="true"
-                  />
-                  <Input
-                    label={t('managed.sidebar.searchAppsLabel')}
-                    hideLabel
-                    type="search"
-                    className="hi0-dsidebar__search-input"
-                    placeholder={t('managed.sidebar.searchAppsPlaceholder')}
-                    value={appQuery}
-                    onChange={(ev) => setAppQuery(ev.target.value)}
-                  />
-                  {appQuery ? (
-                    <Tooltip content={t('common.close')}>
-                      <button
-                        type="button"
-                        className="hi0-dsidebar__search-clear"
-                        aria-label={t('common.close')}
-                        onClick={() => setAppQuery('')}
-                      >
-                        <X size={12} aria-hidden="true" />
-                      </button>
-                    </Tooltip>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {dedupedApps.length === 0 ? (
-                <div className="hi0-dsidebar__empty-wrap">
-                  <EmptyState
-                    icon={<AppWindow size={22} strokeWidth={1.6} />}
-                    title={t('managed.sidebar.noApps')}
-                  />
-                </div>
-              ) : filteredApps.length === 0 ? (
-                <div className="hi0-dsidebar__empty-wrap">
-                  <EmptyState
-                    icon={<Search size={20} strokeWidth={1.6} />}
-                    title={t('managed.sidebar.noAppsMatch')}
-                  />
-                </div>
-              ) : (
-                <ul className="hi0-dsidebar__app-list">
-                  {filteredApps.map((app) => {
-                    const title = formatAppTitle(app, locale);
-                    return (
-                      <li key={app.id}>
-                        <button
-                          type="button"
-                          className="hi0-dsidebar__app-row"
-                          data-app-id={app.id}
-                          data-running={app.running || undefined}
-                          onClick={() => {
-                            onOpenChange(false);
-                            onLaunchApp(app);
-                          }}
-                        >
-                          <span className="hi0-dsidebar__app-row-icon">
-                            <AppIcon app={app} size={20} />
-                          </span>
-                          <span className="hi0-dsidebar__app-row-title">{title}</span>
-                          {app.running ? (
-                            <span className="hi0-dsidebar__app-running">
-                              <span className="hi0-dsidebar__app-dot" aria-hidden="true" />
-                              <span>{t('managed.sidebar.appRunning')}</span>
-                            </span>
-                          ) : null}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-
-              {widgetCount > 0 ? (
-                <div className="hi0-dsidebar__widget-strip" data-action="widget-reset-bar">
-                  <span className="hi0-dsidebar__widget-count tabular-nums">
-                    {t('managed.sidebar.activeWidgets', { count: widgetCount })}
+              <div className="hi0-dsidebar__panel" data-tab-panel="outputs">
+                <button
+                  type="button"
+                  className="hi0-dsidebar__top-link"
+                  data-action="open-outputs-board"
+                  onClick={() => {
+                    onOpenChange(false);
+                    onOpenOutputsBoard();
+                  }}
+                >
+                  <FolderOutput size={14} aria-hidden="true" />
+                  <span className="hi0-dsidebar__top-link-label">
+                    {t('managed.sidebar.openOutputsBoard')}
                   </span>
-                  <button
-                    type="button"
-                    className="hi0-dsidebar__widget-reset"
-                    onClick={() => onClearWidgets()}
-                  >
-                    <RotateCcw size={11.5} strokeWidth={2} aria-hidden="true" />
-                    <span>{t('managed.sidebar.resetCleanDesktop')}</span>
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : (
-            <div className="hi0-dsidebar__panel" data-tab-panel="sessions">
-              <div className="hi0-dsidebar__sessions-toolbar">
-                {sessions.length > 3 ? (
-                  <div className="hi0-dsidebar__search-box">
-                    <Search
-                      size={13.5}
-                      className="hi0-dsidebar__search-glyph"
-                      aria-hidden="true"
+                  <ArrowUpRight size={13} aria-hidden="true" />
+                </button>
+
+                {collapsedOutputs.length === 0 ? (
+                  <div className="hi0-dsidebar__empty-wrap">
+                    <EmptyState
+                      icon={<FolderOutput size={22} strokeWidth={1.6} />}
+                      title={t('managed.sidebar.noOutputs')}
                     />
+                  </div>
+                ) : (
+                  <ul className="hi0-dsidebar__out-list">
+                    {collapsedOutputs.slice(0, 30).map((entry) => renderOutputRow(entry))}
+                  </ul>
+                )}
+              </div>
+            ) : currentView === 'apps' ? (
+              <div className="hi0-dsidebar__panel" data-tab-panel="apps">
+                {dedupedApps.length > 6 ? (
+                  <div className="hi0-dsidebar__search-box">
+                    <Search size={13.5} className="hi0-dsidebar__search-glyph" aria-hidden="true" />
                     <Input
-                      label={t('managed.sidebar.searchSessionsLabel')}
+                      label={t('managed.sidebar.searchAppsLabel')}
                       hideLabel
                       type="search"
                       className="hi0-dsidebar__search-input"
-                      placeholder={t('managed.sidebar.searchSessionsPlaceholder')}
-                      value={sessionQuery}
-                      onChange={(ev) => setSessionQuery(ev.target.value)}
+                      placeholder={t('managed.sidebar.searchAppsPlaceholder')}
+                      value={appQuery}
+                      onChange={(ev) => setAppQuery(ev.target.value)}
                     />
-                    {sessionQuery ? (
+                    {appQuery ? (
                       <Tooltip content={t('common.close')}>
                         <button
                           type="button"
                           className="hi0-dsidebar__search-clear"
                           aria-label={t('common.close')}
-                          onClick={() => setSessionQuery('')}
+                          onClick={() => setAppQuery('')}
                         >
                           <X size={12} aria-hidden="true" />
                         </button>
@@ -1593,79 +1475,176 @@ export function DesktopEdgeSidebar({
                   </div>
                 ) : null}
 
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="hi0-dsidebar__new-session-btn"
-                  data-action="new-session"
-                  onClick={() => {
-                    onOpenChange(false);
-                    onCreateNewSession();
-                  }}
-                >
-                  <Plus size={13.5} aria-hidden="true" />
-                  <span>{t('managed.orb.newSession')}</span>
-                </Button>
+                {dedupedApps.length === 0 ? (
+                  <div className="hi0-dsidebar__empty-wrap">
+                    <EmptyState
+                      icon={<AppWindow size={22} strokeWidth={1.6} />}
+                      title={t('managed.sidebar.noApps')}
+                    />
+                  </div>
+                ) : filteredApps.length === 0 ? (
+                  <div className="hi0-dsidebar__empty-wrap">
+                    <EmptyState
+                      icon={<Search size={20} strokeWidth={1.6} />}
+                      title={t('managed.sidebar.noAppsMatch')}
+                    />
+                  </div>
+                ) : (
+                  <ul className="hi0-dsidebar__app-list">
+                    {filteredApps.map((app) => {
+                      const title = formatAppTitle(app, locale);
+                      return (
+                        <li key={app.id}>
+                          <button
+                            type="button"
+                            className="hi0-dsidebar__app-row"
+                            data-app-id={app.id}
+                            data-running={app.running || undefined}
+                            onClick={() => {
+                              onOpenChange(false);
+                              onLaunchApp(app);
+                            }}
+                          >
+                            <span className="hi0-dsidebar__app-row-icon">
+                              <AppIcon app={app} size={20} />
+                            </span>
+                            <span className="hi0-dsidebar__app-row-title">{title}</span>
+                            {app.running ? (
+                              <span className="hi0-dsidebar__app-running">
+                                <span className="hi0-dsidebar__app-dot" aria-hidden="true" />
+                                <span>{t('managed.sidebar.appRunning')}</span>
+                              </span>
+                            ) : null}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                {widgetCount > 0 ? (
+                  <div className="hi0-dsidebar__widget-strip" data-action="widget-reset-bar">
+                    <span className="hi0-dsidebar__widget-count tabular-nums">
+                      {t('managed.sidebar.activeWidgets', { count: widgetCount })}
+                    </span>
+                    <button
+                      type="button"
+                      className="hi0-dsidebar__widget-reset"
+                      onClick={() => onClearWidgets()}
+                    >
+                      <RotateCcw size={11.5} strokeWidth={2} aria-hidden="true" />
+                      <span>{t('managed.sidebar.resetCleanDesktop')}</span>
+                    </button>
+                  </div>
+                ) : null}
               </div>
-
-              {sessions.length === 0 ? (
-                <div className="hi0-dsidebar__empty-wrap">
-                  <EmptyState
-                    icon={<MessageSquare size={22} strokeWidth={1.6} />}
-                    title={t('managed.orb.emptyHint')}
-                  />
-                </div>
-              ) : groupedSessions.active.length === 0 && groupedSessions.recent.length === 0 ? (
-                <div className="hi0-dsidebar__empty-wrap">
-                  <EmptyState
-                    icon={<Search size={20} strokeWidth={1.6} />}
-                    title={t('managed.sidebar.noSessionsMatch')}
-                  />
-                </div>
-              ) : (
-                <div className="hi0-dsidebar__session-groups">
-                  {groupedSessions.active.length > 0 ? (
-                    <section
-                      className="hi0-dsidebar__group"
-                      data-session-group="active"
-                      aria-label={t('managed.sidebar.sessionsActive')}
-                    >
-                      <div className="hi0-dsidebar__section-head">
-                        <span className="hi0-dsidebar__section-label">
-                          {t('managed.sidebar.sessionsActive')}
-                        </span>
-                        <span className="hi0-dsidebar__count tabular-nums">
-                          {groupedSessions.active.length}
-                        </span>
-                      </div>
-                      <ul className="hi0-dsidebar__session-list">
-                        {groupedSessions.active.map((s) => renderSessionRow(s))}
-                      </ul>
-                    </section>
+            ) : (
+              <div className="hi0-dsidebar__panel" data-tab-panel="sessions">
+                <div className="hi0-dsidebar__sessions-toolbar">
+                  {sessions.length > 3 ? (
+                    <div className="hi0-dsidebar__search-box">
+                      <Search
+                        size={13.5}
+                        className="hi0-dsidebar__search-glyph"
+                        aria-hidden="true"
+                      />
+                      <Input
+                        label={t('managed.sidebar.searchSessionsLabel')}
+                        hideLabel
+                        type="search"
+                        className="hi0-dsidebar__search-input"
+                        placeholder={t('managed.sidebar.searchSessionsPlaceholder')}
+                        value={sessionQuery}
+                        onChange={(ev) => setSessionQuery(ev.target.value)}
+                      />
+                      {sessionQuery ? (
+                        <Tooltip content={t('common.close')}>
+                          <button
+                            type="button"
+                            className="hi0-dsidebar__search-clear"
+                            aria-label={t('common.close')}
+                            onClick={() => setSessionQuery('')}
+                          >
+                            <X size={12} aria-hidden="true" />
+                          </button>
+                        </Tooltip>
+                      ) : null}
+                    </div>
                   ) : null}
 
-                  {groupedSessions.recent.length > 0 ? (
-                    <section
-                      className="hi0-dsidebar__group"
-                      data-session-group="recent"
-                      aria-label={t('managed.sidebar.sessionsRecent')}
-                    >
-                      <div className="hi0-dsidebar__section-head">
-                        <span className="hi0-dsidebar__section-label">
-                          {t('managed.sidebar.sessionsRecent')}
-                        </span>
-                        <span className="hi0-dsidebar__count tabular-nums">
-                          {groupedSessions.recent.length}
-                        </span>
-                      </div>
-                      <ul className="hi0-dsidebar__session-list">
-                        {groupedSessions.recent.map((s) => renderSessionRow(s))}
-                      </ul>
-                    </section>
-                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="hi0-dsidebar__new-session-btn"
+                    data-action="new-session"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onCreateNewSession();
+                    }}
+                  >
+                    <Plus size={13.5} aria-hidden="true" />
+                    <span>{t('managed.orb.newSession')}</span>
+                  </Button>
                 </div>
-              )}
-            </div>
+
+                {sessions.length === 0 ? (
+                  <div className="hi0-dsidebar__empty-wrap">
+                    <EmptyState
+                      icon={<MessageSquare size={22} strokeWidth={1.6} />}
+                      title={t('managed.orb.emptyHint')}
+                    />
+                  </div>
+                ) : groupedSessions.active.length === 0 && groupedSessions.recent.length === 0 ? (
+                  <div className="hi0-dsidebar__empty-wrap">
+                    <EmptyState
+                      icon={<Search size={20} strokeWidth={1.6} />}
+                      title={t('managed.sidebar.noSessionsMatch')}
+                    />
+                  </div>
+                ) : (
+                  <div className="hi0-dsidebar__session-groups">
+                    {groupedSessions.active.length > 0 ? (
+                      <section
+                        className="hi0-dsidebar__group"
+                        data-session-group="active"
+                        aria-label={t('managed.sidebar.sessionsActive')}
+                      >
+                        <div className="hi0-dsidebar__section-head">
+                          <span className="hi0-dsidebar__section-label">
+                            {t('managed.sidebar.sessionsActive')}
+                          </span>
+                          <span className="hi0-dsidebar__count tabular-nums">
+                            {groupedSessions.active.length}
+                          </span>
+                        </div>
+                        <ul className="hi0-dsidebar__session-list">
+                          {groupedSessions.active.map((s) => renderSessionRow(s))}
+                        </ul>
+                      </section>
+                    ) : null}
+
+                    {groupedSessions.recent.length > 0 ? (
+                      <section
+                        className="hi0-dsidebar__group"
+                        data-session-group="recent"
+                        aria-label={t('managed.sidebar.sessionsRecent')}
+                      >
+                        <div className="hi0-dsidebar__section-head">
+                          <span className="hi0-dsidebar__section-label">
+                            {t('managed.sidebar.sessionsRecent')}
+                          </span>
+                          <span className="hi0-dsidebar__count tabular-nums">
+                            {groupedSessions.recent.length}
+                          </span>
+                        </div>
+                        <ul className="hi0-dsidebar__session-list">
+                          {groupedSessions.recent.map((s) => renderSessionRow(s))}
+                        </ul>
+                      </section>
+                    ) : null}
+                  </div>
+                )}
+              </div>
             )}
           </div>
 

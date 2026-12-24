@@ -5,13 +5,13 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import {
-  RuntimeBootstrapManager,
-  type RuntimeBootstrapDriver,
-} from '../src/runtime-bootstrap.js';
+import { RuntimeBootstrapManager, type RuntimeBootstrapDriver } from '../src/runtime-bootstrap.js';
 import { createHubServer } from '../src/server.js';
 
-async function startFixtureServer(payload: Buffer, opts?: { overrideSha256?: string }): Promise<{
+async function startFixtureServer(
+  payload: Buffer,
+  opts?: { overrideSha256?: string },
+): Promise<{
   server: Server;
   baseUrl: string;
   rangeRequests: string[];
@@ -189,7 +189,11 @@ test('RuntimeBootstrapManager resumes partial downloads via HTTP Range, verifies
     assert.deepEqual(fixture.rangeRequests, [`bytes=${splitAt}-`]);
     assert.ok(importedBytes);
     assert.equal(Buffer.compare(importedBytes, payload), 0);
-    assert.equal(existsSync(partPath), false, 'temporary .part archive should be cleaned after import');
+    assert.equal(
+      existsSync(partPath),
+      false,
+      'temporary .part archive should be cleaned after import',
+    );
   } finally {
     await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
@@ -265,7 +269,9 @@ test('Hub server exposes GET /api/system/bootstrap and POST /api/system/bootstra
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    const before = (await (await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders })).json()) as {
+    const before = (await (
+      await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders })
+    ).json()) as {
       ok: boolean;
       bootstrap: { phase: string; ready: boolean };
     };
@@ -283,7 +289,9 @@ test('Hub server exposes GET /api/system/bootstrap and POST /api/system/bootstra
 
     // Wait briefly for in-memory fast bootstrap to complete
     await new Promise((r) => setTimeout(r, 40));
-    const after = (await (await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders })).json()) as {
+    const after = (await (
+      await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders })
+    ).json()) as {
       ok: boolean;
       bootstrap: { phase: string; ready: boolean };
     };

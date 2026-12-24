@@ -99,7 +99,8 @@ export function SpaceIdleHome({
           for (const item of data.ports) {
             const p = typeof item.port === 'number' ? item.port : item.guestPort;
             if (typeof p !== 'number' || !Number.isFinite(p)) continue;
-            const alias = typeof item.alias === 'string' && item.alias.trim() ? item.alias.trim() : null;
+            const alias =
+              typeof item.alias === 'string' && item.alias.trim() ? item.alias.trim() : null;
             const url =
               typeof item.portlessUrl === 'string' && item.portlessUrl.trim()
                 ? item.portlessUrl.trim()
@@ -191,8 +192,7 @@ export function SpaceIdleHome({
                     <span className="hi0-idle-home__session-label">
                       {t('managed.reopenLatest', {
                         title:
-                          managedLatestSession.title.trim() ||
-                          t('managed.reopenSessionFallback'),
+                          managedLatestSession.title.trim() || t('managed.reopenSessionFallback'),
                       })}
                     </span>
                   </Button>
@@ -219,30 +219,22 @@ export function SpaceIdleHome({
           </div>
         ) : null}
 
-        <div className="hi0-idle-home__actions" role="group" aria-label={t('idle.quickActionsAria')}>
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onLaunchBrowser}
-          >
+        <div
+          className="hi0-idle-home__actions"
+          role="group"
+          aria-label={t('idle.quickActionsAria')}
+        >
+          <button type="button" className="hi0-idle-home__action" onClick={onLaunchBrowser}>
             <Globe size={15} strokeWidth={1.85} aria-hidden="true" />
             <span>{t('idle.openBrowser')}</span>
           </button>
 
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onLaunchTerminal}
-          >
+          <button type="button" className="hi0-idle-home__action" onClick={onLaunchTerminal}>
             <Terminal size={15} strokeWidth={1.85} aria-hidden="true" />
             <span>{t('catalog.app.terminal')}</span>
           </button>
 
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onOpenOutputs}
-          >
+          <button type="button" className="hi0-idle-home__action" onClick={onOpenOutputs}>
             <Layers size={15} strokeWidth={1.85} aria-hidden="true" />
             <span>{t('dock.outputs.title')}</span>
             {recentOutputs.length > 0 ? (
@@ -250,11 +242,7 @@ export function SpaceIdleHome({
             ) : null}
           </button>
 
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onOpenActivity}
-          >
+          <button type="button" className="hi0-idle-home__action" onClick={onOpenActivity}>
             <Activity size={15} strokeWidth={1.85} aria-hidden="true" />
             <span>{t('catalog.app.activity')}</span>
           </button>
@@ -317,11 +305,7 @@ export function SpaceIdleHome({
           <div className="hi0-idle-home__outputs">
             <div className="hi0-idle-home__outputs-head">
               <span className="hi0-idle-home__label">{t('idle.recentOutputsLabel')}</span>
-              <button
-                type="button"
-                className="hi0-idle-home__more"
-                onClick={onOpenOutputs}
-              >
+              <button type="button" className="hi0-idle-home__more" onClick={onOpenOutputs}>
                 <span>{t('idle.viewAllOutputs')}</span>
                 <ArrowUpRight size={12} strokeWidth={1.9} aria-hidden="true" />
               </button>
@@ -337,9 +321,7 @@ export function SpaceIdleHome({
                     onClick={() => onOpenOutputItem(rel, fileOutputs)}
                   >
                     <OutputFileIcon name={item.name} size={18} />
-                    <span className="hi0-idle-home__output-name">
-                      {item.title || item.name}
-                    </span>
+                    <span className="hi0-idle-home__output-name">{item.title || item.name}</span>
                   </button>
                 );
               })}

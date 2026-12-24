@@ -58,14 +58,7 @@ const QL_ZOOM_SPRING = { type: 'spring' as const, visualDuration: 0.35, bounce: 
 const QL_CHROME_SPRING = { type: 'spring' as const, visualDuration: 0.28, bounce: 0 };
 
 type QuickLookKind =
-  | 'image'
-  | 'pdf'
-  | 'html'
-  | 'spreadsheet'
-  | 'markdown'
-  | 'data'
-  | 'code'
-  | 'doc';
+  'image' | 'pdf' | 'html' | 'spreadsheet' | 'markdown' | 'data' | 'code' | 'doc';
 
 export interface SpreadsheetSheetData {
   name: string;
@@ -203,12 +196,7 @@ function SpreadsheetTableView({
 
   return (
     <div className="hi0-ql-sheet-body">
-      <div
-        className="hi0-ql-table-wrap"
-        tabIndex={0}
-        role="region"
-        aria-label={sheet.name}
-      >
+      <div className="hi0-ql-table-wrap" tabIndex={0} role="region" aria-label={sheet.name}>
         <table className="hi0-ql-table">
           <thead>
             <tr>
@@ -243,9 +231,7 @@ function SpreadsheetTableView({
           </tbody>
         </table>
       </div>
-      {truncatedLabel ? (
-        <div className="hi0-ql-sheet-foot">{truncatedLabel}</div>
-      ) : null}
+      {truncatedLabel ? <div className="hi0-ql-sheet-foot">{truncatedLabel}</div> : null}
     </div>
   );
 }
@@ -259,7 +245,10 @@ function stripDuplicateDeliverableTitleHeading(source: string, metaTitle: string
   if (!cleanTitle) return source;
   const match = /^\s*#\s+([^\r\n]+)\r?\n+([\s\S]*)$/.exec(source);
   if (!match) return source;
-  if ((match[1] ?? '').trim() === cleanTitle && /^\s*```(?:hi0-ui|hi0_ui|hi0ui)\b/i.test(match[2] ?? '')) {
+  if (
+    (match[1] ?? '').trim() === cleanTitle &&
+    /^\s*```(?:hi0-ui|hi0_ui|hi0ui)\b/i.test(match[2] ?? '')
+  ) {
     return match[2] ?? source;
   }
   return source;
@@ -358,12 +347,14 @@ export function SpaceQuickLookOverlay({
   const activeMtimeMs = activeMeta?.mtimeMs ?? 0;
 
   // Reset active sheet index whenever target file changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setActiveSheetIdx(0);
   }, [normRel]);
 
   // Request an isolated separate-origin URL from Hub's workspace-preview server for HTML files.
   // Never renders untrusted HTML on Hub's console origin; falls back cleanly to plain source/download.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     if (!activeRel || activeKind !== 'html') return;
     let cancelled = false;
@@ -388,7 +379,12 @@ export function SpaceQuickLookOverlay({
           error?: string;
         } | null;
         if (cancelled) return;
-        if (res.ok && body?.ok && typeof body.url === 'string' && isIsolatedPreviewOriginUrl(body.url)) {
+        if (
+          res.ok &&
+          body?.ok &&
+          typeof body.url === 'string' &&
+          isIsolatedPreviewOriginUrl(body.url)
+        ) {
           setHtmlPreview({
             path: activeRel,
             loading: false,
@@ -442,6 +438,7 @@ export function SpaceQuickLookOverlay({
   }, [activeRel, activeKind, activeMtimeMs, docRetrySeq]);
 
   // Load OOXML spreadsheet sheets (.xlsx / .xlsm) via Hub's bounded parser endpoint
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     if (!activeRel || activeKind !== 'spreadsheet') return;
     let cancelled = false;
@@ -490,6 +487,7 @@ export function SpaceQuickLookOverlay({
   }, [activeRel, activeKind, activeMtimeMs, docRetrySeq]);
 
   // Load text content for text/markdown/csv/code files
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     if (!activeRel || !activeKind) return;
     if (
@@ -670,12 +668,12 @@ export function SpaceQuickLookOverlay({
 
   const resolvedSize =
     activeMeta?.size ||
-    (sheetState.path === activeMeta?.rel ? sheetState.size ?? 0 : 0) ||
-    (docState.path === activeMeta?.rel ? docState.size ?? 0 : 0);
+    (sheetState.path === activeMeta?.rel ? (sheetState.size ?? 0) : 0) ||
+    (docState.path === activeMeta?.rel ? (docState.size ?? 0) : 0);
   const resolvedMtimeMs =
     activeMeta?.mtimeMs ||
-    (sheetState.path === activeMeta?.rel ? sheetState.mtimeMs ?? 0 : 0) ||
-    (docState.path === activeMeta?.rel ? docState.mtimeMs ?? 0 : 0);
+    (sheetState.path === activeMeta?.rel ? (sheetState.mtimeMs ?? 0) : 0) ||
+    (docState.path === activeMeta?.rel ? (docState.mtimeMs ?? 0) : 0);
 
   // Compute zoom-origin offset when invoked from a Moodboard canvas card
   const stageInitial = useMemo(() => {
@@ -943,7 +941,8 @@ export function SpaceQuickLookOverlay({
                           aria-label={t('quickLook.sheetsAria')}
                         >
                           {activeXlsxSheets.map((sh, idx) => {
-                            const selected = idx === Math.min(activeSheetIdx, activeXlsxSheets.length - 1);
+                            const selected =
+                              idx === Math.min(activeSheetIdx, activeXlsxSheets.length - 1);
                             return (
                               <button
                                 key={`${sh.name}-${idx}`}
@@ -984,9 +983,7 @@ export function SpaceQuickLookOverlay({
                 <motion.article
                   key={activeMeta.rel}
                   className={
-                    activeMeta.kind === 'data'
-                      ? 'hi0-ql-card hi0-ql-card--sheet'
-                      : 'hi0-ql-card'
+                    activeMeta.kind === 'data' ? 'hi0-ql-card hi0-ql-card--sheet' : 'hi0-ql-card'
                   }
                   data-iui-size={inlineHi0UiCardSize}
                   initial={stageInitial}

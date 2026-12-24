@@ -141,7 +141,7 @@ const SCAN_SACCADES = [-0.35, -0.12, 0.13, 0.36] as const;
 const THINK_POSES = [
   { yaw: -0.23, pitch: -0.26, roll: -0.08 },
   { yaw: 0.23, pitch: -0.26, roll: 0.08 },
-  { yaw: 0.03, pitch: -0.30, roll: 0.02 },
+  { yaw: 0.03, pitch: -0.3, roll: 0.02 },
 ] as const;
 
 // 100% pure ASCII GLSL shaders (Metal & WKWebView ANGLE compliant; zero negative-base pow calls)
@@ -507,7 +507,11 @@ const FRAG_COMPOUND_BLUR = [
   '}',
 ].join('\n');
 
-function compileShader(gl: WebGLRenderingContext, type: number, source: string): WebGLShader | null {
+function compileShader(
+  gl: WebGLRenderingContext,
+  type: number,
+  source: string,
+): WebGLShader | null {
   const shader = gl.createShader(type);
   if (!shader) return null;
   gl.shaderSource(shader, source);
@@ -748,9 +752,7 @@ export function ZeroSpiritOrb({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const reducedMotion = Boolean(
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
-    );
+    const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
     let contextLost = false;
     const onContextLost = (ev: Event) => {
       ev.preventDefault();
@@ -831,39 +833,41 @@ export function ZeroSpiritOrb({
     const scenePosLoc = gl && sceneProg ? gl.getAttribLocation(sceneProg, 'aPos') : -1;
     const blurPosLoc = gl && blurProg ? gl.getAttribLocation(blurProg, 'aPos') : -1;
 
-    const sU = gl && sceneProg
-      ? {
-          time: gl.getUniformLocation(sceneProg, 'uTime'),
-          rot: gl.getUniformLocation(sceneProg, 'uRot'),
-          energy: gl.getUniformLocation(sceneProg, 'uEnergy'),
-          error: gl.getUniformLocation(sceneProg, 'uError'),
-          dark: gl.getUniformLocation(sceneProg, 'uDark'),
-          bodyColor: gl.getUniformLocation(sceneProg, 'uBodyColor'),
-          accentColor: gl.getUniformLocation(sceneProg, 'uAccentColor'),
-          mist: gl.getUniformLocation(sceneProg, 'uMist'),
-          aura: gl.getUniformLocation(sceneProg, 'uAura'),
-          nebula: gl.getUniformLocation(sceneProg, 'uNebula'),
-          prism: gl.getUniformLocation(sceneProg, 'uPrism'),
-          scan: gl.getUniformLocation(sceneProg, 'uScan'),
-          act: gl.getUniformLocation(sceneProg, 'uAct'),
-          needsYou: gl.getUniformLocation(sceneProg, 'uNeedsYou'),
-          compose: gl.getUniformLocation(sceneProg, 'uCompose'),
-          speak: gl.getUniformLocation(sceneProg, 'uSpeak'),
-          sleep: gl.getUniformLocation(sceneProg, 'uSleep'),
-          dormant: gl.getUniformLocation(sceneProg, 'uDormant'),
-          voice: gl.getUniformLocation(sceneProg, 'uVoice'),
-          bands: gl.getUniformLocation(sceneProg, 'uBands'),
-        }
-      : null;
-    const bU = gl && blurProg
-      ? {
-          tex: gl.getUniformLocation(blurProg, 'uTex'),
-          time: gl.getUniformLocation(blurProg, 'uTime'),
-          roll: gl.getUniformLocation(blurProg, 'uRoll'),
-          energy: gl.getUniformLocation(blurProg, 'uEnergy'),
-          mist: gl.getUniformLocation(blurProg, 'uMist'),
-        }
-      : null;
+    const sU =
+      gl && sceneProg
+        ? {
+            time: gl.getUniformLocation(sceneProg, 'uTime'),
+            rot: gl.getUniformLocation(sceneProg, 'uRot'),
+            energy: gl.getUniformLocation(sceneProg, 'uEnergy'),
+            error: gl.getUniformLocation(sceneProg, 'uError'),
+            dark: gl.getUniformLocation(sceneProg, 'uDark'),
+            bodyColor: gl.getUniformLocation(sceneProg, 'uBodyColor'),
+            accentColor: gl.getUniformLocation(sceneProg, 'uAccentColor'),
+            mist: gl.getUniformLocation(sceneProg, 'uMist'),
+            aura: gl.getUniformLocation(sceneProg, 'uAura'),
+            nebula: gl.getUniformLocation(sceneProg, 'uNebula'),
+            prism: gl.getUniformLocation(sceneProg, 'uPrism'),
+            scan: gl.getUniformLocation(sceneProg, 'uScan'),
+            act: gl.getUniformLocation(sceneProg, 'uAct'),
+            needsYou: gl.getUniformLocation(sceneProg, 'uNeedsYou'),
+            compose: gl.getUniformLocation(sceneProg, 'uCompose'),
+            speak: gl.getUniformLocation(sceneProg, 'uSpeak'),
+            sleep: gl.getUniformLocation(sceneProg, 'uSleep'),
+            dormant: gl.getUniformLocation(sceneProg, 'uDormant'),
+            voice: gl.getUniformLocation(sceneProg, 'uVoice'),
+            bands: gl.getUniformLocation(sceneProg, 'uBands'),
+          }
+        : null;
+    const bU =
+      gl && blurProg
+        ? {
+            tex: gl.getUniformLocation(blurProg, 'uTex'),
+            time: gl.getUniformLocation(blurProg, 'uTime'),
+            roll: gl.getUniformLocation(blurProg, 'uRoll'),
+            energy: gl.getUniformLocation(blurProg, 'uEnergy'),
+            mist: gl.getUniformLocation(blurProg, 'uMist'),
+          }
+        : null;
 
     const syncCanvasBackingSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -949,7 +953,7 @@ export function ZeroSpiritOrb({
         idlePose = {
           yaw: dir * (0.28 + Math.random() * 0.18),
           pitch: (Math.random() - 0.55) * 0.14,
-          roll: dir * (0.10 + Math.random() * 0.06),
+          roll: dir * (0.1 + Math.random() * 0.06),
         };
         poseUntil = now + 1500 + Math.random() * 1400;
         nextPoseAt = now + 4800 + Math.random() * 4000;
@@ -967,7 +971,7 @@ export function ZeroSpiritOrb({
         actTarget = {
           yaw: (Math.random() - 0.5) * 0.56,
           pitch: (Math.random() - 0.45) * 0.22,
-          roll: (Math.random() - 0.5) * 0.10,
+          roll: (Math.random() - 0.5) * 0.1,
         };
         nextActAt = now + 980 + Math.random() * 620;
       }
@@ -986,7 +990,14 @@ export function ZeroSpiritOrb({
 
       let blinkClose = 0;
       const blinkElapsed = now - blinkStartAt;
-      if (!reducedMotion && blinkElapsed >= 0 && blinkElapsed <= 150 && !isDormant && !isSleep && !isError) {
+      if (
+        !reducedMotion &&
+        blinkElapsed >= 0 &&
+        blinkElapsed <= 150 &&
+        !isDormant &&
+        !isSleep &&
+        !isError
+      ) {
         blinkClose = Math.pow(Math.sin((blinkElapsed / 150) * Math.PI), 2);
       }
 
@@ -997,9 +1008,7 @@ export function ZeroSpiritOrb({
       if (isError) {
         const errElapsed = Math.max(0, (now - errorShakeStartRef.current) / 1000);
         const errLoop = errElapsed > 3.2 ? (errElapsed - 3.2) % 3.4 : errElapsed;
-        const shake = reducedMotion
-          ? 0
-          : Math.sin(errLoop * 24) * Math.exp(-errLoop * 5.0) * 0.44;
+        const shake = reducedMotion ? 0 : Math.sin(errLoop * 24) * Math.exp(-errLoop * 5.0) * 0.44;
         wantYaw = shake;
         wantPitch = 0.04;
         wantRoll = shake * 0.24;
@@ -1025,9 +1034,11 @@ export function ZeroSpiritOrb({
         wantPitch = tp.pitch;
         wantRoll = tp.roll;
       } else if (isSpeak) {
-        const cadence = reducedMotion ? 0 : Math.sin(tSec * 4.8) * (0.045 + voiceLevelRef.current * 0.085);
+        const cadence = reducedMotion
+          ? 0
+          : Math.sin(tSec * 4.8) * (0.045 + voiceLevelRef.current * 0.085);
         const sway = reducedMotion ? 0 : Math.sin(tSec * 2.1) * 0.075;
-        wantYaw = (pointerRef.current.active ? pointerRef.current.x * 0.30 : 0) + sway;
+        wantYaw = (pointerRef.current.active ? pointerRef.current.x * 0.3 : 0) + sway;
         wantPitch = -0.04 + cadence;
         wantRoll = sway * 0.45;
       } else if (isCompose) {
@@ -1059,7 +1070,7 @@ export function ZeroSpiritOrb({
       } else if (!reducedMotion) {
         wantYaw = Math.sin(simTime * 0.45) * 0.09;
         wantPitch = Math.cos(simTime * 0.36) * 0.04;
-        wantRoll = Math.sin(simTime * 0.40) * 0.05;
+        wantRoll = Math.sin(simTime * 0.4) * 0.05;
       }
 
       if (snapImmediate || reducedMotion) {
@@ -1089,72 +1100,76 @@ export function ZeroSpiritOrb({
           : 0;
       const targetVoice =
         voiceActive || isCompose || isSpeak
-          ? Math.min(1, Math.max(isSpeak ? 0.36 : voiceActive ? 0.24 : 0.06, rawVoiceLevel) + wakeSurge)
+          ? Math.min(
+              1,
+              Math.max(isSpeak ? 0.36 : voiceActive ? 0.24 : 0.06, rawVoiceLevel) + wakeSurge,
+            )
           : rawVoiceLevel;
-      const voiceRate = snapImmediate
-        ? 1
-        : Math.min(1, dt * (targetVoice > voiceMix ? 20.0 : 7.5));
+      const voiceRate = snapImmediate ? 1 : Math.min(1, dt * (targetVoice > voiceMix ? 20.0 : 7.5));
       voiceMix += (targetVoice - voiceMix) * voiceRate;
 
       // Smooth 3-band organic dispersion modulated by real-time vocal energy
       const vAmp = Math.max(0.14, voiceMix);
       const rawLow = Math.min(
         1,
-        vAmp * (0.68 + 0.32 * Math.max(0, Math.sin(tSec * 5.1) * 0.65 + Math.cos(tSec * 3.3) * 0.35)),
+        vAmp *
+          (0.68 + 0.32 * Math.max(0, Math.sin(tSec * 5.1) * 0.65 + Math.cos(tSec * 3.3) * 0.35)),
       );
       const rawMid = Math.min(
         1,
-        vAmp * (0.72 + 0.34 * Math.max(0, Math.sin(tSec * 7.8 + 0.6) * 0.65 + Math.cos(tSec * 5.2) * 0.35)),
+        vAmp *
+          (0.72 +
+            0.34 * Math.max(0, Math.sin(tSec * 7.8 + 0.6) * 0.65 + Math.cos(tSec * 5.2) * 0.35)),
       );
       const rawHigh = Math.min(
         1,
-        vAmp * (0.66 + 0.32 * Math.max(0, Math.sin(tSec * 11.4 + 1.4) * 0.65 + Math.cos(tSec * 8.6) * 0.35)),
+        vAmp *
+          (0.66 +
+            0.32 * Math.max(0, Math.sin(tSec * 11.4 + 1.4) * 0.65 + Math.cos(tSec * 8.6) * 0.35)),
       );
       bandLow += (rawLow - bandLow) * (snapImmediate ? 1 : Math.min(1, dt * 13.0));
       bandMid += (rawMid - bandMid) * (snapImmediate ? 1 : Math.min(1, dt * 15.0));
       bandHigh += (rawHigh - bandHigh) * (snapImmediate ? 1 : Math.min(1, dt * 16.0));
 
-      const baseE =
-        isDormant
-          ? 0.0
-          : curState === 'scanning'
-            ? 0.86
-            : isSpeak
-              ? 0.78
-              : curState === 'acting'
-                ? 0.68
-                : curState === 'thinking'
-                  ? 0.74
-                  : curState === 'needs_you' || isCompose
-                    ? 0.56
-                    : isError
-                      ? 0.66
-                      : isHovered
-                        ? 0.64
-                        : isSleep
-                          ? 0.10
-                          : 0.24;
-      const targetEnergy =
-        !isDormant && voiceMix > 0.02 ? Math.max(baseE, 0.52 + voiceMix * 0.40) : baseE;
-
-      const stateMistFactor =
-        isDormant
-          ? 0.06 / 0.58
-          : curState === 'thinking'
-            ? 0.74 / 0.58
+      const baseE = isDormant
+        ? 0.0
+        : curState === 'scanning'
+          ? 0.86
+          : isSpeak
+            ? 0.78
             : curState === 'acting'
-              ? 0.66 / 0.58
-              : isCompose
-                ? (0.58 + 0.18 * voiceMix) / 0.58
-                : isError
-                  ? 0.66 / 0.58
-                  : curState === 'needs_you'
-                    ? 0.60 / 0.58
-                    : curState === 'scanning'
-                      ? 0.45 / 0.58
+              ? 0.68
+              : curState === 'thinking'
+                ? 0.74
+                : curState === 'needs_you' || isCompose
+                  ? 0.56
+                  : isError
+                    ? 0.66
+                    : isHovered
+                      ? 0.64
                       : isSleep
-                        ? 0.42 / 0.58
-                        : 1.0;
+                        ? 0.1
+                        : 0.24;
+      const targetEnergy =
+        !isDormant && voiceMix > 0.02 ? Math.max(baseE, 0.52 + voiceMix * 0.4) : baseE;
+
+      const stateMistFactor = isDormant
+        ? 0.06 / 0.58
+        : curState === 'thinking'
+          ? 0.74 / 0.58
+          : curState === 'acting'
+            ? 0.66 / 0.58
+            : isCompose
+              ? (0.58 + 0.18 * voiceMix) / 0.58
+              : isError
+                ? 0.66 / 0.58
+                : curState === 'needs_you'
+                  ? 0.6 / 0.58
+                  : curState === 'scanning'
+                    ? 0.45 / 0.58
+                    : isSleep
+                      ? 0.42 / 0.58
+                      : 1.0;
       const targetMist = Math.max(0, Math.min(1, curStyle.mistSoftness * stateMistFactor));
       const targetNebula = !isDormant && curStyle.silhouette === 'nebula' ? 1.0 : 0.0;
 
@@ -1186,14 +1201,26 @@ export function ZeroSpiritOrb({
         simTime += dt * (0.72 + energy * 0.66);
       }
 
-      const isDark =
-        document.documentElement.getAttribute('data-theme') === 'dark' ? 1.0 : 0.0;
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark' ? 1.0 : 0.0;
 
-      if (glReady && gl && !contextLost && !gl.isContextLost() && sceneProg && blurProg && fbo && fboTex && quadBuf && sU && bU) {
+      if (
+        glReady &&
+        gl &&
+        !contextLost &&
+        !gl.isContextLost() &&
+        sceneProg &&
+        blurProg &&
+        fbo &&
+        fboTex &&
+        quadBuf &&
+        sU &&
+        bU
+      ) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
         gl.viewport(0, 0, FBO_SIZE, FBO_SIZE);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
+        // biome-ignore lint/correctness/useHookAtTopLevel: WebGL gl.useProgram is not a React hook
         gl.useProgram(sceneProg);
         gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
         gl.enableVertexAttribArray(scenePosLoc);
@@ -1225,6 +1252,7 @@ export function ZeroSpiritOrb({
         gl.viewport(0, 0, canvasPx, canvasPx);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
+        // biome-ignore lint/correctness/useHookAtTopLevel: WebGL gl.useProgram is not a React hook
         gl.useProgram(blurProg);
         gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
         gl.enableVertexAttribArray(blurPosLoc);
@@ -1316,7 +1344,7 @@ export function ZeroSpiritOrb({
 
         const boost =
           curState === 'needs_you'
-            ? 1.10
+            ? 1.1
             : isSpeak
               ? 1.06 + voiceMix * 0.11
               : isCompose
@@ -1326,13 +1354,13 @@ export function ZeroSpiritOrb({
                   : isHovered
                     ? 1.05
                     : 1.0;
-        const baseR = 3.60 * boost;
+        const baseR = 3.6 * boost;
         const rxMul = curState === 'scanning' ? 0.78 : 0.85;
         const ryMul = curState === 'scanning' ? 1.24 : 1.22;
 
         const eRxL = baseR * rxMul * lScaleX;
         const eRxR = baseR * rxMul * rScaleX;
-        const eRy = Math.max(0.38, baseR * ryMul * (1 - 0.90 * blinkClose));
+        const eRy = Math.max(0.38, baseR * ryMul * (1 - 0.9 * blinkClose));
 
         setRectCapsule(eyeLRef.current, lx, ly, eRxL, eRy, rollDeg);
         setRectCapsule(eyeRRef.current, rx, ry, eRxR, eRy, rollDeg);
@@ -1398,6 +1426,7 @@ export function ZeroSpiritOrb({
   }, [interactive]);
 
   // Keep reduced-motion static renders up-to-date when visual state, hover, or palette changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     renderOnceRef.current?.();
   }, [
@@ -1414,9 +1443,7 @@ export function ZeroSpiritOrb({
   ]);
 
   const isLightOrb = perceivedLuma(style.bodyColor) > 0.55;
-  const shadowColor = isLightOrb
-    ? 'rgba(13, 18, 30, 0.22)'
-    : 'rgba(140, 210, 255, 0.30)';
+  const shadowColor = isLightOrb ? 'rgba(13, 18, 30, 0.22)' : 'rgba(140, 210, 255, 0.30)';
   const isDormantInitial = visualState === 'dormant';
   const isPathInitial = visualState === 'sleep' || visualState === 'error';
   const initPathL =
@@ -1452,12 +1479,7 @@ export function ZeroSpiritOrb({
         />
       ) : null}
 
-      <svg
-        className="zero-orb__svg"
-        viewBox="0 0 100 100"
-        focusable="false"
-        overflow="visible"
-      >
+      <svg className="zero-orb__svg" viewBox="0 0 100 100" focusable="false" overflow="visible">
         <defs>
           <filter id={filterId} x="-60%" y="-60%" width="220%" height="220%">
             <feGaussianBlur stdDeviation="1.35" />

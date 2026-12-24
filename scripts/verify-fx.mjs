@@ -80,7 +80,8 @@ function parseArgs(argv) {
 
 function resolveHi0DataDir() {
   if (process.env.HI0_DATA_DIR?.trim()) return resolve(process.env.HI0_DATA_DIR.trim());
-  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'Hi0');
+  if (process.platform === 'darwin')
+    return join(homedir(), 'Library', 'Application Support', 'Hi0');
   if (process.platform === 'win32') return join(process.env.APPDATA || homedir(), 'Hi0');
   return join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'hi0');
 }
@@ -121,11 +122,7 @@ function resolveAuthAndSpace(dataDir, opts) {
       const users = Array.isArray(raw?.users) ? raw.users : [];
       const enabled = users.filter(
         (u) =>
-          u &&
-          u.enabled !== false &&
-          !u.readonly &&
-          typeof u.token === 'string' &&
-          u.token.trim(),
+          u && u.enabled !== false && !u.readonly && typeof u.token === 'string' && u.token.trim(),
       );
       const preferredOrder = ['fx-qa', 'custom-agent', 'codex', 'antigravity', 'admin'];
       let chosen = null;
@@ -153,11 +150,7 @@ function isValidPng(filePath) {
   if (!existsSync(filePath)) return false;
   const buf = readFileSync(filePath);
   return (
-    buf.length > 1024 &&
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47
+    buf.length > 1024 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
   );
 }
 
@@ -181,20 +174,18 @@ function synthesizeSpokenPcm16Le16k(spokenText) {
   const wavPath = join(tmpdir(), `hi0-live-voice-${Date.now()}-${randomInt(1000, 9999)}.wav`);
   try {
     if (process.platform === 'darwin') {
-      const sayRes = spawnSync(
-        'say',
-        ['-o', wavPath, '--data-format=LEI16@16000', spokenText],
-        { encoding: 'utf8', timeout: 15_000 },
-      );
+      const sayRes = spawnSync('say', ['-o', wavPath, '--data-format=LEI16@16000', spokenText], {
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
       if (sayRes.status !== 0 || !existsSync(wavPath)) {
         throw new Error(`macOS say TTS failed: ${(sayRes.stderr || sayRes.stdout || '').trim()}`);
       }
     } else {
-      const espeakRes = spawnSync(
-        'espeak-ng',
-        ['-w', wavPath, spokenText],
-        { encoding: 'utf8', timeout: 15_000 },
-      );
+      const espeakRes = spawnSync('espeak-ng', ['-w', wavPath, spokenText], {
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
       if (espeakRes.status !== 0 || !existsSync(wavPath)) {
         throw new Error(`TTS synthesis unavailable (need macOS say or espeak-ng)`);
       }
@@ -210,7 +201,9 @@ function synthesizeSpokenPcm16Le16k(spokenText) {
 
 function extractHi0UiBlocks(markdownText) {
   const blocks = [];
-  const lines = String(markdownText || '').replace(/\r\n/g, '\n').split('\n');
+  const lines = String(markdownText || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n');
   let i = 0;
   while (i < lines.length) {
     const trimmed = lines[i].trim();
@@ -558,10 +551,7 @@ function buildScenarios(runTag, mode, spaceDir) {
           !s6State.finalExistedBeforeAsk &&
           !s6State.turnFinishedWhenAskReturned;
         const ok =
-          finalOk &&
-          askReferencedLiveState &&
-          askBeforeFinish &&
-          s6State.sawSidecarCompletedSse;
+          finalOk && askReferencedLiveState && askBeforeFinish && s6State.sawSidecarCompletedSse;
         return {
           ok,
           detail: ok
@@ -659,17 +649,14 @@ function buildScenarios(runTag, mode, spaceDir) {
               if (!requestId) {
                 throw new Error('Missing requestId in question.asked event');
               }
-              await ctx.api(
-                `/api/managed/sessions/${encodeURIComponent(ctx.sessionId)}/answer`,
-                {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    requestId,
-                    action: 'answered',
-                    answers: { [qId]: chosenVal },
-                  }),
-                },
-              );
+              await ctx.api(`/api/managed/sessions/${encodeURIComponent(ctx.sessionId)}/answer`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  requestId,
+                  action: 'answered',
+                  answers: { [qId]: chosenVal },
+                }),
+              });
             } catch (err) {
               s8State.answerError = err instanceof Error ? err.message : String(err);
             }
@@ -753,13 +740,16 @@ function buildScenarios(runTag, mode, spaceDir) {
               resolveDone();
             };
 
-            const hardTimer = setTimeout(() => {
-              finish(
-                s9State.audioOutBytes > 0 && s9State.completedTools.length > 0
-                  ? null
-                  : 'Timed out waiting for live duplex voice + stage tool completion',
-              );
-            }, Math.min(45_000, opts.timeoutSec * 1000));
+            const hardTimer = setTimeout(
+              () => {
+                finish(
+                  s9State.audioOutBytes > 0 && s9State.completedTools.length > 0
+                    ? null
+                    : 'Timed out waiting for live duplex voice + stage tool completion',
+                );
+              },
+              Math.min(45_000, opts.timeoutSec * 1000),
+            );
 
             const scheduleSettleCheck = () => {
               if (
@@ -939,11 +929,7 @@ function buildScenarios(runTag, mode, spaceDir) {
         let resetCleanOk = false;
         let verifyErr = null;
         try {
-          desktopSnap = await managedApi(
-            opts.hubUrl,
-            opts.sessionToken,
-            '/api/managed/desktop',
-          );
+          desktopSnap = await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/desktop');
         } catch (err) {
           verifyErr = err instanceof Error ? err.message : String(err);
         } finally {
@@ -978,8 +964,7 @@ function buildScenarios(runTag, mode, spaceDir) {
               (w) =>
                 w &&
                 w.kind === 'intelligent-ui' &&
-                (w.id === 'qa-s10-monitor' ||
-                  JSON.stringify(w).includes(s10WidgetToken)),
+                (w.id === 'qa-s10-monitor' || JSON.stringify(w).includes(s10WidgetToken)),
             )
           : null;
         const grownHasToken = grownWidget
@@ -1216,7 +1201,9 @@ async function main() {
   if (opts.mode === 'managed') {
     const statusRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/status');
     if (!process.env.HI0_WORKSPACE_DIR?.trim()) {
-      const spRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/space').catch(() => null);
+      const spRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/space').catch(
+        () => null,
+      );
       if (typeof spRes?.spaceDir === 'string' && spRes.spaceDir.trim()) {
         spaceDir = spRes.spaceDir.trim();
       }
@@ -1374,7 +1361,9 @@ async function main() {
 
     const approve = runFx(fxBin, ['mcp', 'approve', 'hi0'], qaDir, 15_000);
     if (approve.status !== 0) {
-      throw new Error(`fx mcp approve hi0 failed: ${(approve.stderr || approve.stdout || '').trim()}`);
+      throw new Error(
+        `fx mcp approve hi0 failed: ${(approve.stderr || approve.stdout || '').trim()}`,
+      );
     }
 
     const show = runFx(fxBin, ['mcp', 'show', 'hi0', '--json'], qaDir, 20_000);

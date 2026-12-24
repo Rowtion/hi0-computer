@@ -91,8 +91,7 @@ function toDriverProviderConfig(
   const effectiveModel = modelOverride?.trim() || creds.model;
   const officialGoogleRouting =
     creds.provider === 'gemini' &&
-    (isGoogleAutoModelAlias(effectiveModel) ||
-      process.env.HI0_OFFICIAL_GOOGLE_ROUTING === '1');
+    (isGoogleAutoModelAlias(effectiveModel) || process.env.HI0_OFFICIAL_GOOGLE_ROUTING === '1');
   return {
     providerId: creds.provider,
     ...(creds.protocol ? { protocol: creds.protocol } : {}),
@@ -131,7 +130,8 @@ function resolveProbeCredentialsForBaseUrl(input: {
   requestedApiKey?: string;
   savedApiKey?: string;
 }): { baseUrl: string; apiKey?: string; baseUrlOverridden: boolean } {
-  const trimmedReqUrl = typeof input.requestedBaseUrl === 'string' ? input.requestedBaseUrl.trim() : '';
+  const trimmedReqUrl =
+    typeof input.requestedBaseUrl === 'string' ? input.requestedBaseUrl.trim() : '';
   const baseUrl = trimmedReqUrl || input.savedBaseUrl;
   const baseUrlOverridden =
     Boolean(trimmedReqUrl) &&
@@ -213,7 +213,9 @@ export function createDurableManagedAgentBackend(
       case 'session.updated': {
         const pendingQ =
           payload.status === 'waiting_question'
-            ? (fxDriver?.getPendingQuestion(sessionId) ?? store.getSession(sessionId)?.pendingQuestion ?? null)
+            ? (fxDriver?.getPendingQuestion(sessionId) ??
+              store.getSession(sessionId)?.pendingQuestion ??
+              null)
             : null;
         const updated = store.updateSession(sessionId, {
           status: payload.status,
@@ -255,7 +257,9 @@ export function createDurableManagedAgentBackend(
         factoryCtx.onTurnStarted({
           sessionId,
           sessionTitle: updated?.title || 'Managed Session',
-          turnTitle: userMsg?.text ? deriveTurnTitle(userMsg.text) : updated?.title || 'Managed Turn',
+          turnTitle: userMsg?.text
+            ? deriveTurnTitle(userMsg.text)
+            : updated?.title || 'Managed Turn',
         });
 
         store.appendEvent({
@@ -579,7 +583,9 @@ export function createDurableManagedAgentBackend(
 
     for (const preset of MANAGED_PROVIDER_PRESETS) {
       if (store.isProviderConfigured(preset.id)) {
-        return sanitizeNonLiveModel(toDriverProviderConfig(store.getProviderCredentials(preset.id)));
+        return sanitizeNonLiveModel(
+          toDriverProviderConfig(store.getProviderCredentials(preset.id)),
+        );
       }
     }
 
@@ -696,8 +702,8 @@ export function createDurableManagedAgentBackend(
     const stageFrame =
       snapOpts?.includeStageFrame !== false
         ? ((await hooks?.captureStageFrame?.(sessionId)) ??
-            (await factoryCtx.captureStageFrame?.(sessionId)) ??
-            null)
+          (await factoryCtx.captureStageFrame?.(sessionId)) ??
+          null)
         : null;
     return {
       sessionId,
@@ -908,8 +914,7 @@ export function createDurableManagedAgentBackend(
         source: ext.hasSyncedData ? 'synced' : 'builtin',
         presets: MANAGED_PROVIDER_PRESETS,
         modelsByProvider,
-        catalogModels:
-          ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
+        catalogModels: ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
       };
     },
 
@@ -938,7 +943,7 @@ export function createDurableManagedAgentBackend(
       const protocol =
         input.protocol !== undefined
           ? normalizeRelayProtocol(input.protocol, targetProvider)
-          : saved.protocol ?? preset.protocol;
+          : (saved.protocol ?? preset.protocol);
       const model =
         typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
       const { baseUrl, apiKey, baseUrlOverridden } = resolveProbeCredentialsForBaseUrl({
@@ -998,7 +1003,9 @@ export function createDurableManagedAgentBackend(
                 accessToken: saved.oauth.accessToken,
                 ...(saved.oauth.refreshToken ? { refreshToken: saved.oauth.refreshToken } : {}),
                 ...(saved.oauth.accountLabel ? { accountId: saved.oauth.accountLabel } : {}),
-                ...(saved.oauth.expiresAt !== undefined ? { expiresAt: saved.oauth.expiresAt } : {}),
+                ...(saved.oauth.expiresAt !== undefined
+                  ? { expiresAt: saved.oauth.expiresAt }
+                  : {}),
               }
             : null,
         fetchImpl: options.fetchImpl,
@@ -1277,7 +1284,12 @@ export function createDurableManagedAgentBackend(
           sessionId,
           role: 'user',
           text,
-          mode: requestedMode === 'followup' ? 'followup' : requestedMode === 'steer' ? 'steer' : 'prompt',
+          mode:
+            requestedMode === 'followup'
+              ? 'followup'
+              : requestedMode === 'steer'
+                ? 'steer'
+                : 'prompt',
         });
         persistedUserMessages.set(messageId, userMsg);
 
@@ -1438,8 +1450,7 @@ export function createDurableManagedAgentBackend(
           };
         }
       }
-      const envKey =
-        process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+      const envKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
       if (envKey) {
         return { apiKey: envKey };
       }
@@ -1475,15 +1486,16 @@ export function createDurableManagedAgentBackend(
         text: cleanText,
         updateSessionPreview: !workerBusy,
       });
-      const rawTitleHint =
-        (input.titleHint || (input.role === 'user' ? cleanText : ''))
-          .replace(/```[\s\S]*?```/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
+      const rawTitleHint = (input.titleHint || (input.role === 'user' ? cleanText : ''))
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
       const candidateTitle = redactSecretText(rawTitleHint).trim().slice(0, 64);
       if (
         candidateTitle &&
-        (existing.title === 'Live Voice' || existing.title === 'New Session' || !existing.title.trim())
+        (existing.title === 'Live Voice' ||
+          existing.title === 'New Session' ||
+          !existing.title.trim())
       ) {
         store.renameSession(sessionId, candidateTitle);
       } else {

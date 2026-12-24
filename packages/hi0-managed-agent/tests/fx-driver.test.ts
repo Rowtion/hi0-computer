@@ -5,10 +5,7 @@ import { after, describe, it } from 'node:test';
 import { AdaptiveEffortPolicy } from '../src/adaptive-effort.js';
 import { ManagedFxDriver } from '../src/fx-driver.js';
 import { composeManagedAgentInstructions } from '../src/prompts.js';
-import type {
-  ManagedResolvedProviderConfig,
-  ManagedSessionEvent,
-} from '../src/types.js';
+import type { ManagedResolvedProviderConfig, ManagedSessionEvent } from '../src/types.js';
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -147,7 +144,10 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     const prompt = composeManagedAgentInstructions({
       linkedProjectPaths: ['/projects/demo'],
     });
-    assert.ok(prompt.length < 1_600, `Expected minimal system prompt (<1600 chars), got ${prompt.length}`);
+    assert.ok(
+      prompt.length < 1_600,
+      `Expected minimal system prompt (<1600 chars), got ${prompt.length}`,
+    );
     for (const essentialClause of [
       '# Identity & Scope',
       '# Boundaries & Conventions',
@@ -227,7 +227,8 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       providerId: 'anthropic',
       model: 'claude-sonnet-5-5',
       effortMode: 'auto_fast',
-      promptText: 'Please refactor the full-stack architecture and diagnose the root cause of the race condition.',
+      promptText:
+        'Please refactor the full-stack architecture and diagnose the root cause of the race condition.',
     });
     assert.equal(complexBuild.effort, 'medium');
 
@@ -533,9 +534,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.equal(
       events.some(
         (e) =>
-          e.sessionId === 'sess_followup' &&
-          e.type === 'steer.accepted' &&
-          e.mode === 'followup',
+          e.sessionId === 'sess_followup' && e.type === 'steer.accepted' && e.mode === 'followup',
       ),
       true,
     );

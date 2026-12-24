@@ -48,7 +48,8 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
               placeItems: 'center',
               background: 'var(--hi0-canvas, #f9f9fa)',
               color: 'var(--hi0-ink-secondary, #525866)',
-              fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
+              fontFamily:
+                'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
               fontSize: 13,
             }}
           >

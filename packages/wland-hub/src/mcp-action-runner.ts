@@ -6,12 +6,7 @@ import {
   type DesktopCustomizationState,
   type DesktopWidgetItem,
 } from '@hi0/managed-agent';
-import type {
-  ErrorCode,
-  HubServerEvent,
-  McpToolName,
-  ToolResponse,
-} from '@hi0/protocol';
+import type { ErrorCode, HubServerEvent, McpToolName, ToolResponse } from '@hi0/protocol';
 import {
   describeMcpToolCall,
   diffWorkspaceTree,
@@ -27,10 +22,7 @@ import {
 } from './activity.js';
 import type { InputArbiter } from './arbiter.js';
 import { isAllowedCodeModeRpcMethod, type CodeModeDispatcher } from './code-mode-bridge.js';
-import {
-  CODE_MODE_DEFAULT_TIMEOUT_MS,
-  CODE_MODE_MAX_TIMEOUT_MS,
-} from './code-mode-mcp.js';
+import { CODE_MODE_DEFAULT_TIMEOUT_MS, CODE_MODE_MAX_TIMEOUT_MS } from './code-mode-mcp.js';
 import { searchCodeModeRecipes } from './code-mode-recipes.js';
 import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
@@ -92,7 +84,10 @@ export function createMcpActionRunner(deps: {
   getHostBrowser?: () => HostBrowserLike | null;
   getHostBrowserBridge?: () => HostBrowserRuntimeBridge | null;
   getDevPortProxy?: () => {
-    setAlias(name: string, port: number): { ok: boolean; alias?: string; port?: number; error?: string };
+    setAlias(
+      name: string,
+      port: number,
+    ): { ok: boolean; alias?: string; port?: number; error?: string };
     removeAlias(name: string): boolean;
     allowOAuthCallback(
       port: number,
@@ -120,10 +115,15 @@ export function createMcpActionRunner(deps: {
   getOrCreateCodeModeDispatcher: () => CodeModeDispatcher | null;
   recordMcpClient: (clientName: string | undefined) => string;
   listOutputsWithOwners: (wsRoot: string | undefined) => ReturnType<DeclaredOutputsStore['list']>;
-  findLinkedFolderForHostPath: (
-    rawInput: string,
-  ) =>
-    | { approved: true; hostPath: string; containerPath: string; name: string; readOnly: boolean; alreadyInSpace: boolean }
+  findLinkedFolderForHostPath: (rawInput: string) =>
+    | {
+        approved: true;
+        hostPath: string;
+        containerPath: string;
+        name: string;
+        readOnly: boolean;
+        alreadyInSpace: boolean;
+      }
     | { approved: false; hostPath?: string; error?: string };
   requestHostFolderLinkFromMcp: (req: {
     hostPath: string;
@@ -350,22 +350,22 @@ export function createMcpActionRunner(deps: {
       userId: osUser.id,
       userDisplayName: osUser.displayName,
       userColor: osUser.color,
-      ...(liveTracePreview?.sessionId ?? declaredMeta?.sessionId ?? meta?.sessionId
+      ...((liveTracePreview?.sessionId ?? declaredMeta?.sessionId ?? meta?.sessionId)
         ? { sessionId: liveTracePreview?.sessionId ?? declaredMeta?.sessionId ?? meta?.sessionId }
         : {}),
-      ...(liveTracePreview?.traceId ?? declaredMeta?.traceId
+      ...((liveTracePreview?.traceId ?? declaredMeta?.traceId)
         ? { traceId: liveTracePreview?.traceId ?? declaredMeta?.traceId }
         : {}),
-      ...(liveTracePreview?.traceTitle ?? declaredMeta?.traceTitle
+      ...((liveTracePreview?.traceTitle ?? declaredMeta?.traceTitle)
         ? { traceTitle: liveTracePreview?.traceTitle ?? declaredMeta?.traceTitle }
         : {}),
-      ...(liveTracePreview?.turnId ?? declaredMeta?.turnId
+      ...((liveTracePreview?.turnId ?? declaredMeta?.turnId)
         ? { turnId: liveTracePreview?.turnId ?? declaredMeta?.turnId }
         : {}),
-      ...(liveTracePreview?.turnTitle ?? declaredMeta?.turnTitle
+      ...((liveTracePreview?.turnTitle ?? declaredMeta?.turnTitle)
         ? { turnTitle: liveTracePreview?.turnTitle ?? declaredMeta?.turnTitle }
         : {}),
-      ...(liveTracePreview?.traceSource ?? declaredMeta?.traceSource
+      ...((liveTracePreview?.traceSource ?? declaredMeta?.traceSource)
         ? { traceSource: liveTracePreview?.traceSource ?? declaredMeta?.traceSource }
         : {}),
       ...(liveTracePreview?.phaseId ? { phaseId: liveTracePreview.phaseId } : {}),
@@ -741,10 +741,14 @@ export function createMcpActionRunner(deps: {
       if (result) {
         // Already settled by workspacePath authorization preflight
       } else if (tool === 'hi0_search') {
-        const appListRes = await mcpRuntime.executeTool('app_list', {}, {
-          userId: osUser.id,
-          sessionId: meta?.sessionId,
-        });
+        const appListRes = await mcpRuntime.executeTool(
+          'app_list',
+          {},
+          {
+            userId: osUser.id,
+            sessionId: meta?.sessionId,
+          },
+        );
         if (!appListRes.ok && appListRes.error?.code === 'HUMAN_IN_CONTROL') {
           result = appListRes;
         } else {
@@ -752,7 +756,9 @@ export function createMcpActionRunner(deps: {
           const includeSdk = effectiveInput.includeSdk !== false;
           const recipes = searchCodeModeRecipes(query, 3);
           const appListData =
-            appListRes.data && typeof appListRes.data === 'object' && !Array.isArray(appListRes.data)
+            appListRes.data &&
+            typeof appListRes.data === 'object' &&
+            !Array.isArray(appListRes.data)
               ? (appListRes.data as Record<string, unknown>)
               : {};
           const MCP_APP_ENGLISH_TITLES: Record<string, string> = {
@@ -814,9 +820,7 @@ export function createMcpActionRunner(deps: {
               })),
               ...(includeSdk ? { sdkReference: getSdkQuickReference() } : {}),
               ...(recentDeliverables.length > 0 ? { recentDeliverables } : {}),
-              ...(sessionTracker
-                ? { recentSessions: sessionTracker.listRecentSessions(5) }
-                : {}),
+              ...(sessionTracker ? { recentSessions: sessionTracker.listRecentSessions(5) } : {}),
             },
             disposition: { delivery: 'confirmed', retry: 'safe' },
           };
@@ -849,8 +853,12 @@ export function createMcpActionRunner(deps: {
               ? effectiveInput.cwd.trim()
               : defaultSessionCwd;
           const timeoutMs =
-            typeof effectiveInput.timeoutMs === 'number' && Number.isFinite(effectiveInput.timeoutMs)
-              ? Math.max(500, Math.min(CODE_MODE_MAX_TIMEOUT_MS, Math.round(effectiveInput.timeoutMs)))
+            typeof effectiveInput.timeoutMs === 'number' &&
+            Number.isFinite(effectiveInput.timeoutMs)
+              ? Math.max(
+                  500,
+                  Math.min(CODE_MODE_MAX_TIMEOUT_MS, Math.round(effectiveInput.timeoutMs)),
+                )
               : CODE_MODE_DEFAULT_TIMEOUT_MS;
           const dispatcher = deps.getOrCreateCodeModeDispatcher();
 
@@ -1152,7 +1160,11 @@ export function createMcpActionRunner(deps: {
                     const seenQ = new Set<string>();
                     const addQ = (rawQ: unknown) => {
                       if (typeof rawQ !== 'string') return;
-                      const cleanQ = rawQ.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+                      const cleanQ = rawQ
+                        // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from search queries
+                        .replace(/[\x00-\x1f\x7f]+/g, ' ')
+                        .replace(/\s+/g, ' ')
+                        .trim();
                       if (!cleanQ || searchQueries.length >= 4) return;
                       const key = cleanQ.toLowerCase();
                       if (seenQ.has(key)) return;
@@ -1278,15 +1290,21 @@ export function createMcpActionRunner(deps: {
                     }
 
                     const deduped = validatedUrls;
-                    const replaceActive =
-                      p.replaceActive === true || p.replace_active === true;
+                    const replaceActive = p.replaceActive === true || p.replace_active === true;
                     const useHostBrowser =
                       Boolean(bridge?.isEnabled()) || Boolean(browser?.isAvailable());
 
                     if (useHostBrowser && (bridge || browser)) {
                       const listTabsNow = async () =>
                         (await bridge?.listTabs?.()) ??
-                        (browser ? await browser.listTabs() : { ok: true, backend: 'host-cdp' as const, activeTabId: null, tabs: [] });
+                        (browser
+                          ? await browser.listTabs()
+                          : {
+                              ok: true,
+                              backend: 'host-cdp' as const,
+                              activeTabId: null,
+                              tabs: [],
+                            });
 
                       const before = await listTabsNow();
                       const activeTab =
@@ -1335,9 +1353,7 @@ export function createMcpActionRunner(deps: {
                         }
 
                         const inPlaceTarget =
-                          i === 0 && replaceActive && activeTab
-                            ? activeTab
-                            : reusableBlankTab;
+                          i === 0 && replaceActive && activeTab ? activeTab : reusableBlankTab;
 
                         if (inPlaceTarget) {
                           if (reusableBlankTab && inPlaceTarget.id === reusableBlankTab.id) {
@@ -1393,9 +1409,7 @@ export function createMcpActionRunner(deps: {
                           }
                           const added =
                             created.tab ??
-                            created.tabs.find(
-                              (item) => !prevIds.has(item.targetId || item.id),
-                            ) ??
+                            created.tabs.find((item) => !prevIds.has(item.targetId || item.id)) ??
                             created.tabs[created.tabs.length - 1];
                           openedTargets.push({
                             targetId: added ? added.targetId || added.id : created.activeTabId,
@@ -1647,9 +1661,7 @@ export function createMcpActionRunner(deps: {
                           if (created?.ok) {
                             const added =
                               created.tab ??
-                              created.tabs.find(
-                                (item) => !prevIds.has(item.targetId || item.id),
-                              ) ??
+                              created.tabs.find((item) => !prevIds.has(item.targetId || item.id)) ??
                               created.tabs[created.tabs.length - 1];
                             discoveredUrls.push(bonusUrl);
                             extraSlots.push({
@@ -1781,8 +1793,7 @@ export function createMcpActionRunner(deps: {
                         : typeof p.cdp_port === 'number'
                           ? p.cdp_port
                           : undefined;
-                    const awaitPromise =
-                      p.awaitPromise !== false && p.await_promise !== false;
+                    const awaitPromise = p.awaitPromise !== false && p.await_promise !== false;
 
                     const runtime = deps.getMcpRuntime();
                     if (typeof runtime.evaluateBrowserJs === 'function') {
@@ -2033,7 +2044,8 @@ export function createMcpActionRunner(deps: {
                       delete rawWidget.widget;
 
                       const current = desktopHost.getDesktopCustomization();
-                      const rawId = typeof rawWidget.id === 'string' ? rawWidget.id.trim().toLowerCase() : '';
+                      const rawId =
+                        typeof rawWidget.id === 'string' ? rawWidget.id.trim().toLowerCase() : '';
                       const cleanSlug = rawId
                         .replace(/[^a-z0-9_-]+/g, '-')
                         .replace(/^-+|-+$/g, '')
@@ -2118,24 +2130,20 @@ export function createMcpActionRunner(deps: {
                       ? { ...rawSubParams, returnDelta: false }
                       : rawSubParams;
 
-                  const subRes = await runMcpTool(
-                    rpcReq.method as McpToolName,
-                    subParams,
-                    {
-                      client,
-                      userId: osUser.id,
-                      token: meta?.token,
-                      sessionId: meta?.sessionId,
-                      hostProfile: meta?.hostProfile,
-                      turnId: meta?.turnId,
-                      turnTitle: meta?.turnTitle,
-                      phaseTitle: entry.phaseTitle,
-                      nestedCodeMode: true,
-                      trustedInternalAdmin: Boolean(
-                        meta?.trustedInternalAdmin && osUser.id === 'admin',
-                      ),
-                    },
-                  );
+                  const subRes = await runMcpTool(rpcReq.method as McpToolName, subParams, {
+                    client,
+                    userId: osUser.id,
+                    token: meta?.token,
+                    sessionId: meta?.sessionId,
+                    hostProfile: meta?.hostProfile,
+                    turnId: meta?.turnId,
+                    turnTitle: meta?.turnTitle,
+                    phaseTitle: entry.phaseTitle,
+                    nestedCodeMode: true,
+                    trustedInternalAdmin: Boolean(
+                      meta?.trustedInternalAdmin && osUser.id === 'admin',
+                    ),
+                  });
                   if (subRes.ok) {
                     return { id: rpcReq.id, ok: true, data: subRes.data ?? { ok: true } };
                   }
@@ -2161,7 +2169,11 @@ export function createMcpActionRunner(deps: {
                 const postSample = await captureDesktopFrameSample();
                 if (postSample) {
                   let unchangedCount = 0;
-                  if (uiInputActionCount >= 1 && preFirstUiHash && postSample.hash === preFirstUiHash) {
+                  if (
+                    uiInputActionCount >= 1 &&
+                    preFirstUiHash &&
+                    postSample.hash === preFirstUiHash
+                  ) {
                     unchangedCount = uiInputActionCount;
                   } else if (
                     uiInputActionCount >= 8 &&

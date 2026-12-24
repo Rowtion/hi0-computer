@@ -3,10 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { EditorLanguage } from '../lib/file-types';
 import { renderHighlightedCode } from '../native-apps/editor-render';
-import {
-  IntelligentUiMarkdownBlock,
-  useIntelligentUiActions,
-} from './IntelligentUiRenderer';
+import { IntelligentUiMarkdownBlock, useIntelligentUiActions } from './IntelligentUiRenderer';
 
 export interface ManagedMarkdownProps {
   text: string;
@@ -25,7 +22,13 @@ function parseCodeLang(raw: string): EditorLanguage {
   if (clean === 'html' || clean === 'xml' || clean === 'svg') return 'html';
   if (clean === 'rs' || clean === 'rust') return 'rust';
   if (clean === 'go' || clean === 'golang') return 'go';
-  if (clean === 'c' || clean === 'cpp' || clean === 'c++' || clean === 'java' || clean === 'swift') {
+  if (
+    clean === 'c' ||
+    clean === 'cpp' ||
+    clean === 'c++' ||
+    clean === 'java' ||
+    clean === 'swift'
+  ) {
     return 'c';
   }
   if (clean === 'sql') return 'sql';
@@ -47,13 +50,7 @@ function isHttpUrl(raw: string): boolean {
   return trimmed.startsWith('https://') || trimmed.startsWith('http://');
 }
 
-function ManagedMarkdownLink({
-  href,
-  children,
-}: {
-  href: string;
-  children: ReactNode;
-}) {
+function ManagedMarkdownLink({ href, children }: { href: string; children: ReactNode }) {
   const actions = useIntelligentUiActions();
   const isWebLink = isHttpUrl(href);
 
@@ -273,7 +270,11 @@ function renderListGroup(group: ListTreeGroup, keyPrefix: string): ReactNode {
       return (
         <li key={`${keyPrefix}-${idx}`} className="hi0-mmd__task-item">
           <span className="hi0-mmd__task-row">
-            <span className="hi0-mmd__checkbox" data-checked={checked ? 'true' : 'false'} aria-hidden="true">
+            <span
+              className="hi0-mmd__checkbox"
+              data-checked={checked ? 'true' : 'false'}
+              aria-hidden="true"
+            >
               {checked ? '✓' : ''}
             </span>
             <span>{renderRichInlineMarkdown(taskMatch[2])}</span>

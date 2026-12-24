@@ -67,7 +67,11 @@ test('normalizeLocale maps Chinese variants to zh-Hans, English variants to en, 
 
 test('both locales have 100% key parity, placeholder parity, and neutrality compliance across all 4 namespaces (chat.json removed)', () => {
   for (const { id: locale } of SUPPORTED_LOCALES) {
-    assert.equal(existsSync(join(LOCALES_DIR, locale, 'chat.json')), false, `${locale}/chat.json must stay deleted`);
+    assert.equal(
+      existsSync(join(LOCALES_DIR, locale, 'chat.json')),
+      false,
+      `${locale}/chat.json must stay deleted`,
+    );
   }
   for (const ns of NAMESPACES) {
     const master = readNamespace('zh-Hans', ns);
@@ -185,8 +189,16 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
     'quickLook.studioOffline',
     'tracePhase.checkedApps',
   ]) {
-    assert.equal(removedAppKey in zhApps, false, `zh-Hans/apps.json should not contain ${removedAppKey}`);
-    assert.equal(removedAppKey in enApps, false, `en/apps.json should not contain ${removedAppKey}`);
+    assert.equal(
+      removedAppKey in zhApps,
+      false,
+      `zh-Hans/apps.json should not contain ${removedAppKey}`,
+    );
+    assert.equal(
+      removedAppKey in enApps,
+      false,
+      `en/apps.json should not contain ${removedAppKey}`,
+    );
   }
 
   const zhSettings = readNamespace('zh-Hans', 'settings');
@@ -204,14 +216,19 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
     assert.equal(removedSettingsKey in zhSettings, false);
     assert.equal(removedSettingsKey in enSettings, false);
   }
-  assert.ok('settings.wallpaper.curatedSection' in zhSettings && 'settings.wallpaper.curatedSection' in enSettings);
+  assert.ok(
+    'settings.wallpaper.curatedSection' in zhSettings &&
+      'settings.wallpaper.curatedSection' in enSettings,
+  );
 
   const zhDesktop = readNamespace('zh-Hans', 'desktop');
   const enDesktop = readNamespace('en', 'desktop');
   assert.equal('desktop.launcher.noMatchDesc' in zhDesktop, false);
   assert.equal('desktop.launcher.noMatchDesc' in enDesktop, false);
   assert.ok('space.switchError' in zhDesktop && 'space.switchError' in enDesktop);
-  assert.ok('security.handoff.doneResume' in zhDesktop && 'security.handoff.doneResume' in enDesktop);
+  assert.ok(
+    'security.handoff.doneResume' in zhDesktop && 'security.handoff.doneResume' in enDesktop,
+  );
   for (const removedKey of [
     'catalog.app.store',
     'catalog.app.canvas',
@@ -223,8 +240,16 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
     'stage.agentStrip.aria',
     'stage.agentStrip.executingFallback',
   ]) {
-    assert.equal(removedKey in zhDesktop, false, `zh-Hans/desktop.json should not contain removed key ${removedKey}`);
-    assert.equal(removedKey in enDesktop, false, `en/desktop.json should not contain removed key ${removedKey}`);
+    assert.equal(
+      removedKey in zhDesktop,
+      false,
+      `zh-Hans/desktop.json should not contain removed key ${removedKey}`,
+    );
+    assert.equal(
+      removedKey in enDesktop,
+      false,
+      `en/desktop.json should not contain removed key ${removedKey}`,
+    );
   }
 });
 

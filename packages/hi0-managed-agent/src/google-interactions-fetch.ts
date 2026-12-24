@@ -58,9 +58,7 @@ export class GoogleToolImageRegistry {
     const normalized: StoredGoogleToolImage[] = [];
     for (const img of images) {
       if (!img || typeof img !== 'object' || typeof img.data !== 'string') continue;
-      const cleanBase64 = img.data
-        .replace(/^data:[^;,]+;base64,/i, '')
-        .replace(/\s+/g, '');
+      const cleanBase64 = img.data.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
       if (!cleanBase64) continue;
       normalized.push({
         mimeType:

@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  type Stats,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -34,10 +35,7 @@ import {
   type UninstallResult,
 } from './uninstaller.js';
 import { CURRENT_HI0_VERSION } from './update-checker.js';
-import {
-  generateUpdateSigningKeyPair,
-  signReleaseManifest,
-} from './update-signature.js';
+import { generateUpdateSigningKeyPair, signReleaseManifest } from './update-signature.js';
 import { resolveVmRuntimeKind } from './vm-driver-factory.js';
 
 const execFileAsync = promisify(execFile);
@@ -188,7 +186,10 @@ export function resolveStdioScriptPath(override?: string): string {
 }
 
 function parseNodeMajor(rawVersion: string): number {
-  const m = rawVersion.trim().replace(/^v/i, '').match(/^(\d+)/);
+  const m = rawVersion
+    .trim()
+    .replace(/^v/i, '')
+    .match(/^(\d+)/);
   return m ? Number(m[1]) : 0;
 }
 
@@ -216,11 +217,7 @@ function assertAncestorsNotSymlink(rootDir: string, targetPath: string): void {
   }
 }
 
-function copySkillDirRecursive(
-  srcDir: string,
-  destDir: string,
-  relPrefix = '',
-): string[] {
+function copySkillDirRecursive(srcDir: string, destDir: string, relPrefix = ''): string[] {
   assertNotSymlink(destDir);
   mkdirSync(destDir, { recursive: true });
   const copied: string[] = [];
@@ -245,7 +242,11 @@ function copySkillDirRecursive(
 
 export function resolveSkillInstallTargets(
   homeDir: string,
-  options?: { includeClaude?: boolean; includeCodex?: boolean; pathExists?: (p: string) => boolean },
+  options?: {
+    includeClaude?: boolean;
+    includeCodex?: boolean;
+    pathExists?: (p: string) => boolean;
+  },
 ): string[] {
   const checkExists = options?.pathExists ?? existsSync;
   const targets = [join(homeDir, '.agents', 'skills', 'hi0-computer')];
@@ -324,7 +325,7 @@ export function removeHi0Skills(homeDir: string): {
   const removed: string[] = [];
   const errors: Array<{ targetDir: string; error: string }> = [];
   for (const targetDir of candidates) {
-    let st;
+    let st: Stats;
     try {
       st = lstatSync(targetDir);
     } catch (err) {
@@ -358,7 +359,8 @@ async function checkVmRuntime(
         label: 'VM Runtime (Apple container)',
         status: 'fail',
         detail: ver.error || 'Apple container CLI not installed',
-        advice: 'Install Apple container (brew install --cask container) or open Hi0 Computer to run guided setup.',
+        advice:
+          'Install Apple container (brew install --cask container) or open Hi0 Computer to run guided setup.',
       };
     }
     const imgs = await execFn('container', ['image', 'ls'], 5_000);
@@ -402,7 +404,8 @@ async function checkVmRuntime(
       };
     }
     const list = await execFn('wsl.exe', ['-l', '-q'], 5_000);
-    const hasDistro = list.ok && /(?:hi0-computer|hi0computer)/i.test(list.stdout.replace(/\0/g, ''));
+    const hasDistro =
+      list.ok && /(?:hi0-computer|hi0computer)/i.test(list.stdout.replace(/\0/g, ''));
     return hasDistro
       ? {
           id: 'vm-runtime',
@@ -449,10 +452,7 @@ async function checkVmRuntime(
   };
 }
 
-async function checkHubStatus(
-  hubUrl: string,
-  fetchFn: typeof fetch,
-): Promise<DoctorCheckItem> {
+async function checkHubStatus(hubUrl: string, fetchFn: typeof fetch): Promise<DoctorCheckItem> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2_500);
   try {
@@ -580,7 +580,8 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
       label: 'MCP Clients',
       status: 'warn',
       detail: `${detectedClients.length} detected (${detectedClients.map((c) => c.name).join(', ')}), 0 connected`,
-      advice: 'Run `pnpm hi0 init` (or open Settings -> AI Users & Connections in Hi0 Computer) to connect them.',
+      advice:
+        'Run `pnpm hi0 init` (or open Settings -> AI Users & Connections in Hi0 Computer) to connect them.',
     });
   } else if (disconnectedDetected.length > 0) {
     checks.push({
@@ -619,7 +620,8 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
         installedTargets.length > 0
           ? `Partially installed (missing: ${missing.join(', ')})`
           : 'Not installed in ~/.agents/skills/hi0-computer',
-      advice: 'Run `pnpm hi0 init` (or `npx skills add Rowtion/hi0-computer`) to install the Code Mode skill.',
+      advice:
+        'Run `pnpm hi0 init` (or `npx skills add Rowtion/hi0-computer`) to install the Code Mode skill.',
     });
   }
 
@@ -886,7 +888,9 @@ export function formatUninstallReport(
       ? 'preview (pass --yes to execute)'
       : 'dry run'
     : 'completed';
-  lines.push(`Hi0 Computer Uninstall — ${modeLabel} (${plan.platform}, runtime=${plan.runtimeKind})`);
+  lines.push(
+    `Hi0 Computer Uninstall — ${modeLabel} (${plan.platform}, runtime=${plan.runtimeKind})`,
+  );
   lines.push('');
 
   lines.push('  Detected footprints:');
@@ -894,9 +898,7 @@ export function formatUninstallReport(
     `    • Containers / VM: ${plan.containers.length > 0 ? plan.containers.join(', ') : 'none'}`,
   );
   if (plan.runtimeKind !== 'wsl2') {
-    lines.push(
-      `    • Runtime images: ${plan.images.length > 0 ? plan.images.join(', ') : 'none'}`,
-    );
+    lines.push(`    • Runtime images: ${plan.images.length > 0 ? plan.images.join(', ') : 'none'}`);
   }
   lines.push(
     `    • MCP client entries: ${
@@ -1149,12 +1151,19 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       continue;
     }
     if ((arg === '--clients' || arg === '--client') && argv[i + 1]) {
-      const next = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+      const next = argv[++i]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
       result.clients = [...(result.clients ?? []), ...next];
       continue;
     }
     if (arg.startsWith('--clients=')) {
-      const next = arg.slice('--clients='.length).split(',').map((s) => s.trim()).filter(Boolean);
+      const next = arg
+        .slice('--clients='.length)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
       result.clients = [...(result.clients ?? []), ...next];
       continue;
     }
@@ -1215,7 +1224,11 @@ export async function runCli(
     const sub = (parsed.positionals[0] ?? 'list').toLowerCase();
     const skillDir = mergedDeps.skillSourceDir ?? resolveBundledSkillSourceDir();
     if (!skillDir || !existsSync(join(skillDir, 'SKILL.md'))) {
-      return { exitCode: 1, stdout: '', stderr: 'Bundled skills/hi0-computer/SKILL.md not found\n' };
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Bundled skills/hi0-computer/SKILL.md not found\n',
+      };
     }
     const refPath = join(skillDir, 'references', 'sdk-and-recipes.md');
     const available = [
@@ -1226,17 +1239,30 @@ export async function runCli(
         hasReferences: existsSync(refPath),
       },
       ...(existsSync(refPath)
-        ? [{ name: 'sdk-and-recipes', version: CURRENT_HI0_VERSION, path: refPath, hasReferences: false }]
+        ? [
+            {
+              name: 'sdk-and-recipes',
+              version: CURRENT_HI0_VERSION,
+              path: refPath,
+              hasReferences: false,
+            },
+          ]
         : []),
     ];
     if (sub === 'list') {
       if (parsed.json) {
-        return { exitCode: 0, stdout: `${JSON.stringify({ ok: true, version: CURRENT_HI0_VERSION, skills: available }, null, 2)}\n`, stderr: '' };
+        return {
+          exitCode: 0,
+          stdout: `${JSON.stringify({ ok: true, version: CURRENT_HI0_VERSION, skills: available }, null, 2)}\n`,
+          stderr: '',
+        };
       }
       const lines = [
         `Hi0 Computer Bundled Skills (v${CURRENT_HI0_VERSION}):`,
         '  hi0-computer      Discovery stub for Code Mode MCP (pass --full to include SDK & recipes)',
-        ...(existsSync(refPath) ? ['  sdk-and-recipes   Full hi0 Python/JS SDK & recipe reference'] : []),
+        ...(existsSync(refPath)
+          ? ['  sdk-and-recipes   Full hi0 Python/JS SDK & recipe reference']
+          : []),
         '',
         'Install via skills.sh: npx skills add Rowtion/hi0-computer',
       ];
@@ -1246,7 +1272,11 @@ export async function runCli(
       const target = (parsed.positionals[1] ?? 'hi0-computer').toLowerCase();
       if (target === 'sdk-and-recipes' || target === 'sdk' || target === 'recipes') {
         if (!existsSync(refPath)) {
-          return { exitCode: 1, stdout: '', stderr: 'Bundled references/sdk-and-recipes.md not found\n' };
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'Bundled references/sdk-and-recipes.md not found\n',
+          };
         }
         return { exitCode: 0, stdout: `${readFileSync(refPath, 'utf8').trimEnd()}\n`, stderr: '' };
       }
@@ -1296,7 +1326,11 @@ export async function runCli(
     if (sub === 'sign') {
       const manifestArg = parsed.positionals[1];
       if (!manifestArg) {
-        return { exitCode: 1, stdout: '', stderr: 'Missing manifest path: hi0 update sign <manifest.json> --private-key <path>\n' };
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: 'Missing manifest path: hi0 update sign <manifest.json> --private-key <path>\n',
+        };
       }
       if (!parsed.privateKey) {
         return { exitCode: 1, stdout: '', stderr: 'Missing --private-key <path>\n' };
@@ -1304,7 +1338,10 @@ export async function runCli(
       try {
         const manifestPath = resolve(manifestArg);
         const keyPem = readFileSync(resolve(parsed.privateKey), 'utf8');
-        const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+        const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<
+          string,
+          unknown
+        >;
         const signed = signReleaseManifest(rawManifest, keyPem);
         const outFile = resolve(parsed.outPath ?? manifestPath);
         writeFileSync(outFile, `${JSON.stringify(signed, null, 2)}\n`, 'utf8');
@@ -1313,7 +1350,11 @@ export async function runCli(
           : `Signed ${outFile} (ed25519)\n`;
         return { exitCode: 0, stdout: out, stderr: '' };
       } catch (err) {
-        return { exitCode: 1, stdout: '', stderr: `${err instanceof Error ? err.message : String(err)}\n` };
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: `${err instanceof Error ? err.message : String(err)}\n`,
+        };
       }
     }
     return {
@@ -1366,8 +1407,7 @@ export async function runCli(
 
 // Run when invoked directly as a CLI entrypoint
 const isMainModule =
-  process.argv[1] &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isMainModule) {
   runCli(process.argv.slice(2))

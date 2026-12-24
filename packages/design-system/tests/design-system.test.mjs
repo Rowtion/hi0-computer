@@ -88,7 +88,11 @@ test('zero backdrop-filter: blur(...) across space-console/src and build-mcp-app
       offenders.push(file);
     }
   }
-  assert.deepEqual(offenders, [], `Found forbidden backdrop-filter blur in: ${offenders.join(', ')}`);
+  assert.deepEqual(
+    offenders,
+    [],
+    `Found forbidden backdrop-filter blur in: ${offenders.join(', ')}`,
+  );
 });
 
 test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal ✨ ban, and zh-Hans/en 1:1 parity', async () => {
@@ -116,7 +120,11 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     for (const [rel, content] of Object.entries(compiled)) {
       const full = join(tmpRepo, rel);
       mkdirSync(dirname(full), { recursive: true });
-      writeFileSync(full, rel.endsWith('foot-dark.ini') ? `${content}\n# drift\n` : content, 'utf8');
+      writeFileSync(
+        full,
+        rel.endsWith('foot-dark.ini') ? `${content}\n# drift\n` : content,
+        'utf8',
+      );
     }
     const cssDir = join(tmpRepo, 'apps/space-console/src');
     mkdirSync(join(cssDir, 'ui'), { recursive: true });
@@ -138,7 +146,11 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
         JSON.stringify({ a: '一', ...(ns === 'core' ? { onlyZh: '多出' } : {}) }),
         'utf8',
       );
-      writeFileSync(join(cssDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+      writeFileSync(
+        join(cssDir, `i18n/locales/en/${ns}.json`),
+        JSON.stringify({ a: 'One' }),
+        'utf8',
+      );
     }
 
     const { failures } = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot });

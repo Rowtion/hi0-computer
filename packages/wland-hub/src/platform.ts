@@ -42,7 +42,8 @@ export function getDefaultBaseDataDir(options?: {
       options?.localAppData ?? process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local');
     return join(localAppData, 'Hi0');
   }
-  const xdgData = options?.xdgDataHome ?? process.env.XDG_DATA_HOME ?? join(home, '.local', 'share');
+  const xdgData =
+    options?.xdgDataHome ?? process.env.XDG_DATA_HOME ?? join(home, '.local', 'share');
   return join(xdgData, 'hi0');
 }
 
@@ -161,16 +162,16 @@ export function isUnsafeDirectOpenTarget(
  */
 export function decodeWslOutput(buf: Buffer | string): string {
   if (typeof buf === 'string') {
-    return buf.replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+    return buf.replaceAll('\u0000', '').replace(/\r\n/g, '\n');
   }
   if (buf.length === 0) return '';
   // UTF-16LE BOM
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
-    return buf.subarray(2).toString('utf16le').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+    return buf.subarray(2).toString('utf16le').replaceAll('\u0000', '').replace(/\r\n/g, '\n');
   }
   // UTF-8 BOM
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-    return buf.subarray(3).toString('utf8').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+    return buf.subarray(3).toString('utf8').replaceAll('\u0000', '').replace(/\r\n/g, '\n');
   }
   // Heuristic for BOM-less UTF-16LE (including CJK text with only sparse ASCII punctuation/newlines):
   // Valid UTF-8 text from wsl.exe never contains NUL bytes; UTF-16LE has 0x00 in odd byte positions for any ASCII char.
@@ -183,17 +184,24 @@ export function decodeWslOutput(buf: Buffer | string): string {
       if (buf[i + 1] === 0) oddNul += 1;
     }
     if (oddNul > 0 && evenNul === 0) {
-      return buf.toString('utf16le').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+      return buf.toString('utf16le').replaceAll('\u0000', '').replace(/\r\n/g, '\n');
     }
     // Pure non-ASCII CJK UTF-16LE (zero ASCII chars) is almost always invalid UTF-8
     try {
       const strictUtf8 = new TextDecoder('utf-8', { fatal: true }).decode(buf);
-      return strictUtf8.replace(/^\uFEFF/, '').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+      return strictUtf8
+        .replace(/^\uFEFF/, '')
+        .replaceAll('\u0000', '')
+        .replace(/\r\n/g, '\n');
     } catch {
-      return buf.toString('utf16le').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+      return buf.toString('utf16le').replaceAll('\u0000', '').replace(/\r\n/g, '\n');
     }
   }
-  return buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+  return buf
+    .toString('utf8')
+    .replace(/^\uFEFF/, '')
+    .replaceAll('\u0000', '')
+    .replace(/\r\n/g, '\n');
 }
 
 export async function openPathInHostFileManager(

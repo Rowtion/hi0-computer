@@ -68,9 +68,8 @@ export function decodeWebRtcDataChannelFrame(raw: string): Record<string, unknow
   }
   const rec = parsed as Record<string, unknown>;
   if (Array.isArray(rec.events)) {
-    return rec.events.filter(
-      (item): item is Record<string, unknown> =>
-        Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    return rec.events.filter((item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === 'object' && !Array.isArray(item)),
     );
   }
   if (typeof rec.event_type === 'string') {
@@ -85,11 +84,14 @@ async function decodeIncomingDataChannelData(data: unknown): Promise<string> {
     return new TextDecoder().decode(new Uint8Array(data));
   }
   if (ArrayBuffer.isView(data)) {
-    return new TextDecoder().decode(
-      new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-    );
+    return new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
   }
-  if (data && typeof data === 'object' && 'text' in data && typeof (data as Blob).text === 'function') {
+  if (
+    data &&
+    typeof data === 'object' &&
+    'text' in data &&
+    typeof (data as Blob).text === 'function'
+  ) {
     return (data as Blob).text();
   }
   return '';
@@ -149,10 +151,7 @@ export class GeminiLiveWebRtcClient {
   }
 
   /** Performs seamless peer-connection renegotiation (e.g. `interaction.requires_reconnection` or voice switch). */
-  async renegotiate(params: {
-    interactionId: string;
-    announcePrompt?: string;
-  }): Promise<void> {
+  async renegotiate(params: { interactionId: string; announcePrompt?: string }): Promise<void> {
     if (this.closed) return;
     this.pendingAnnouncePrompt = params.announcePrompt;
     await this.beginNegotiation({
@@ -445,10 +444,7 @@ export class GeminiLiveWebRtcClient {
 
     const attachDataChannel = (channel: RTCDataChannel) => {
       if (this.closed || this.generation !== myGen || this.channels.has(channel)) return;
-      if (
-        channel.label &&
-        channel.label !== GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL
-      ) {
+      if (channel.label && channel.label !== GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL) {
         return;
       }
       this.channels.add(channel);

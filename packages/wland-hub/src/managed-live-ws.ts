@@ -117,9 +117,7 @@ async function transcribePreRollWavWithGemini(
 }
 
 export type ManagedLiveRequestAuth =
-  | { kind: 'session'; canControl: true }
-  | { kind: 'viewer'; canControl: boolean }
-  | null;
+  { kind: 'session'; canControl: true } | { kind: 'viewer'; canControl: boolean } | null;
 
 export interface ManagedLiveWebSocketDeps {
   host: ManagedAgentHost;
@@ -176,10 +174,7 @@ export interface ManagedLiveWebSocketDeps {
   /** Optional timezone-verified approximate city/region for local queries. */
   getApproximateLocation?: () => string | null | undefined;
   /** Recent silent `quick_web_search` results for grounding visual UI synthesis without hallucinations. */
-  getRecentWebSearches?: (
-    sessionId: string,
-    maxAgeMs?: number,
-  ) => readonly CachedWebSearchRecord[];
+  getRecentWebSearches?: (sessionId: string, maxAgeMs?: number) => readonly CachedWebSearchRecord[];
   /** On-demand silent web search used to auto-ground factual dashboards when no sources exist yet. */
   runWebSearch?: (
     query: string,
@@ -249,11 +244,7 @@ export function isAllowedLiveWebSocketOrigin(
   }
 
   const lowerHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  const effectivePort = parsed.port
-    ? Number(parsed.port)
-    : parsed.protocol === 'https:'
-      ? 443
-      : 80;
+  const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
 
   const isLocalHost =
     lowerHost === '127.0.0.1' ||
@@ -266,7 +257,11 @@ export function isAllowedLiveWebSocketOrigin(
       return true;
     }
     const devConsolePort = Number(process.env.HI0_CONSOLE_PORT ?? '');
-    if (Number.isInteger(devConsolePort) && devConsolePort > 0 && effectivePort === devConsolePort) {
+    if (
+      Number.isInteger(devConsolePort) &&
+      devConsolePort > 0 &&
+      effectivePort === devConsolePort
+    ) {
       return true;
     }
     const hostWithPort = `${lowerHost}:${effectivePort}`;
@@ -291,11 +286,7 @@ export function isAllowedLiveWebSocketOrigin(
 }
 
 function isSessionBusyStatus(status: ManagedSessionStatus | string | undefined): boolean {
-  return (
-    status === 'running' ||
-    status === 'waiting_question' ||
-    status === 'waiting_human'
-  );
+  return status === 'running' || status === 'waiting_question' || status === 'waiting_human';
 }
 
 function sendSafeJson(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -338,9 +329,7 @@ export function createManagedLiveWebSocketController(
   >();
   let closed = false;
 
-  const captureCompactStageJpeg = async (
-    sessionId: string,
-  ): Promise<ManagedStageFrame | null> => {
+  const captureCompactStageJpeg = async (sessionId: string): Promise<ManagedStageFrame | null> => {
     // Privacy Fence (`runtime-v1.md` §1.2 & §2.2 Rule 2): Never capture or stream desktop stage frames
     // to cloud Live models while an explicit human takeover or pause is locked (`AWAITING_HUMAN`,
     // `PAUSED`, or locked `HUMAN_TAKEOVER`), while allowing unlocked casual cursor movement.
@@ -541,17 +530,13 @@ export function createManagedLiveWebSocketController(
   const handleClientConnection = async (clientWs: WebSocket, url: URL): Promise<void> => {
     const binaryAudioOut = url.searchParams.get('binary') === '1';
     const requestedTransport: 'webrtc' | 'websocket' =
-      url.searchParams.get('transport')?.trim().toLowerCase() === 'webrtc'
-        ? 'webrtc'
-        : 'websocket';
+      url.searchParams.get('transport')?.trim().toLowerCase() === 'webrtc' ? 'webrtc' : 'websocket';
     const voiceName =
       url.searchParams.get('voice')?.trim() ||
       deps.getDefaultVoice?.()?.trim() ||
       DEFAULT_HI0_LIVE_VOICE;
     const requestedModel =
-      url.searchParams.get('model')?.trim() ||
-      deps.getDefaultVoiceModel?.()?.trim() ||
-      undefined;
+      url.searchParams.get('model')?.trim() || deps.getDefaultVoiceModel?.()?.trim() || undefined;
     const preferredModeParam = url.searchParams.get('mode')?.trim();
     const preferredMode =
       preferredModeParam === 'interactions_live' || preferredModeParam === 'bidi'
@@ -702,7 +687,10 @@ export function createManagedLiveWebSocketController(
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
     const rollingOutputByQuery = new Map<string, string>();
-    const discoveredSourcesByUrl = new Map<string, { label: string; url: string; domain: string }>();
+    const discoveredSourcesByUrl = new Map<
+      string,
+      { label: string; url: string; domain: string }
+    >();
     const discoveredPageSummariesByUrl = new Map<string, SynthesizableStageSource>();
     const rollingMicChunks: Buffer[] = [];
     let rollingMicBytes = 0;
@@ -757,10 +745,7 @@ export function createManagedLiveWebSocketController(
       const startOffset = Math.max(0, full.byteLength - wantedBytes) & ~1;
       return full.subarray(startOffset);
     };
-    const visionIntervalMs = Math.max(
-      250,
-      deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
-    );
+    const visionIntervalMs = Math.max(250, deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS);
     const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 36);
 
     const emitLiveActivity = (
@@ -773,12 +758,18 @@ export function createManagedLiveWebSocketController(
         sessionId: activeSessionId,
         phase,
         activeUrls: extra?.activeUrls ? Array.from(new Set(extra.activeUrls)).slice(0, 8) : [],
-        activeTabIds: extra?.activeTabIds ? Array.from(new Set(extra.activeTabIds)).slice(0, 8) : [],
+        activeTabIds: extra?.activeTabIds
+          ? Array.from(new Set(extra.activeTabIds)).slice(0, 8)
+          : [],
         timestamp: Date.now(),
       });
     };
 
-    const listEffectiveVisibleSources = (): Array<{ label: string; url: string; domain: string }> => {
+    const listEffectiveVisibleSources = (): Array<{
+      label: string;
+      url: string;
+      domain: string;
+    }> => {
       const all = Array.from(discoveredSourcesByUrl.values());
       const nonSearch = all.filter((s) => !isSearchEnginePageUrl(s.url));
       return (nonSearch.length > 0 ? nonSearch : all).slice(-8);
@@ -793,10 +784,7 @@ export function createManagedLiveWebSocketController(
           : null;
       if (!targets) return false;
       const alivePageTargets = targets.filter(
-        (t) =>
-          t.type === 'page' &&
-          /^https?:\/\//i.test(t.url) &&
-          !isBlankOrNewTabPageUrl(t.url),
+        (t) => t.type === 'page' && /^https?:\/\//i.test(t.url) && !isBlankOrNewTabPageUrl(t.url),
       );
       if (alivePageTargets.length === 0) return false;
       const aliveKeys = new Set(
@@ -924,13 +912,11 @@ export function createManagedLiveWebSocketController(
             ? {
                 targets: () => deps.vm!.cdpTargets!().catch(() => []),
                 evalTarget: (targetId: string) =>
-                  deps
-                    .vm!.cdpCommand!<{ result?: { value?: RawDomPageSummary } }>(
-                      'Runtime.evaluate',
-                      { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
-                      targetId,
-                    )
-                    .catch(() => null),
+                  deps.vm!.cdpCommand!<{ result?: { value?: RawDomPageSummary } }>(
+                    'Runtime.evaluate',
+                    { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
+                    targetId,
+                  ).catch(() => null),
               }
             : null;
 
@@ -939,9 +925,7 @@ export function createManagedLiveWebSocketController(
           const pageTargets = rawTargets
             .filter(
               (t) =>
-                t.type === 'page' &&
-                /^https?:\/\//i.test(t.url) &&
-                !isBlankOrNewTabPageUrl(t.url),
+                t.type === 'page' && /^https?:\/\//i.test(t.url) && !isBlankOrNewTabPageUrl(t.url),
             )
             .slice(0, 6);
 
@@ -1057,14 +1041,18 @@ export function createManagedLiveWebSocketController(
           if (!a || typeof a !== 'object') return '';
           if (typeof a.query === 'string' && a.query.trim()) return a.query.trim();
           if (Array.isArray(a.queries)) {
-            const firstQ = a.queries.find((q): q is string => typeof q === 'string' && q.trim().length > 0);
+            const firstQ = a.queries.find(
+              (q): q is string => typeof q === 'string' && q.trim().length > 0,
+            );
             if (firstQ) return firstQ.trim();
           }
           const rawUrl =
             typeof a.url === 'string' && a.url.trim()
               ? a.url.trim()
               : Array.isArray(a.urls)
-                ? a.urls.find((u): u is string => typeof u === 'string' && u.trim().length > 0)?.trim() ?? ''
+                ? (a.urls
+                    .find((u): u is string => typeof u === 'string' && u.trim().length > 0)
+                    ?.trim() ?? '')
                 : '';
           if (rawUrl) {
             try {
@@ -1077,7 +1065,8 @@ export function createManagedLiveWebSocketController(
           if (typeof a.app === 'string' && a.app.trim()) return a.app.trim();
           if (typeof a.title === 'string' && a.title.trim()) return a.title.trim();
           if (typeof a.goal === 'string' && a.goal.trim()) return a.goal.trim();
-          if (typeof a.instruction === 'string' && a.instruction.trim()) return a.instruction.trim();
+          if (typeof a.instruction === 'string' && a.instruction.trim())
+            return a.instruction.trim();
           if (typeof a.text === 'string' && a.text.trim()) return a.text.trim();
           return '';
         })();
@@ -1104,7 +1093,9 @@ export function createManagedLiveWebSocketController(
         openUrlOrApp: async (input) => {
           const requestedUrls = [
             ...(typeof input.url === 'string' && input.url.trim() ? [input.url.trim()] : []),
-            ...(Array.isArray(input.urls) ? input.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0) : []),
+            ...(Array.isArray(input.urls)
+              ? input.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+              : []),
           ];
           emitLiveActivity('browsing', { activeUrls: requestedUrls });
           try {
@@ -1117,7 +1108,8 @@ export function createManagedLiveWebSocketController(
                 if (s && typeof s === 'object') {
                   const rec = s as Record<string, unknown>;
                   if (typeof rec.url === 'string' && rec.url) activeUrls.push(rec.url);
-                  if (typeof rec.targetId === 'string' && rec.targetId) activeTabIds.push(rec.targetId);
+                  if (typeof rec.targetId === 'string' && rec.targetId)
+                    activeTabIds.push(rec.targetId);
                 }
               }
             } else {
@@ -1306,7 +1298,8 @@ export function createManagedLiveWebSocketController(
           clearOutputStreamTimer();
           const synthesisSessionId = activeSessionId;
           const cleanTargetId =
-            typeof targetOutputId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(targetOutputId.trim())
+            typeof targetOutputId === 'string' &&
+            /^[a-zA-Z0-9_-]{4,64}$/.test(targetOutputId.trim())
               ? targetOutputId.trim()
               : '';
           const previousArtifact = cleanTargetId ? getCompletedArtifact(cleanTargetId) : null;
@@ -1315,7 +1308,10 @@ export function createManagedLiveWebSocketController(
           const cleanTitle =
             (title ? redactSecretText(title).trim() : undefined) ?? previousArtifact?.title;
           const cleanGoal = redactSecretText(goal).trim();
-          const dedupeKey = (cleanTitle || cleanGoal).toLowerCase().replace(/\s+/g, ' ').slice(0, 80);
+          const dedupeKey = (cleanTitle || cleanGoal)
+            .toLowerCase()
+            .replace(/\s+/g, ' ')
+            .slice(0, 80);
 
           // Parallel multi-artifact synthesis: abort an in-flight synthesis only if refining the
           // exact same `outputId`, re-triggering the exact same title/goal, or exceeding concurrency cap.
@@ -1387,138 +1383,293 @@ export function createManagedLiveWebSocketController(
 
           void (async () => {
             try {
-            const browserStageSources =
-              synthMode === 'app' ? [] : await collectHydratedStageSources().catch(() => []);
-            let recentSearches: CachedWebSearchRecord[] =
-              synthMode === 'app'
-                ? []
-                : [...(deps.getRecentWebSearches?.(synthesisSessionId, 10 * 60 * 1000) ?? [])];
+              const browserStageSources =
+                synthMode === 'app' ? [] : await collectHydratedStageSources().catch(() => []);
+              let recentSearches: CachedWebSearchRecord[] =
+                synthMode === 'app'
+                  ? []
+                  : [...(deps.getRecentWebSearches?.(synthesisSessionId, 10 * 60 * 1000) ?? [])];
 
-            // Zero-Hallucination Auto-Grounding Guard: when generating a factual/financial/research
-            // dashboard with zero browser tabs and zero recent searches, fetch live grounded facts
-            // automatically before Engine 2 synthesizes the visual briefing!
-            if (
-              synthMode === 'dashboard' &&
-              browserStageSources.length === 0 &&
-              recentSearches.length === 0 &&
-              deps.runWebSearch &&
-              shouldAutoGroundDashboardGoal(cleanGoal, cleanTitle)
-            ) {
-              const autoQuery =
-                cleanTitle && cleanTitle.length >= 4 && !cleanGoal.includes(cleanTitle)
-                  ? `${cleanTitle} ${cleanGoal}`.slice(0, 180)
-                  : cleanGoal.slice(0, 180);
-              const autoRecord = await deps
-                .runWebSearch(autoQuery, synthesisSessionId, 5)
-                .catch(() => null);
-              if (autoRecord) {
-                recentSearches = [autoRecord];
-              }
-            }
-
-            if (cleanedUp || synthAbort.signal.aborted) return;
-
-            const mergedSources: SynthesizableStageSource[] = [...browserStageSources];
-            const seenSourceKeys = new Set(
-              browserStageSources.map((s) => normalizeComparableUrl(s.url) || s.url),
-            );
-            const searchFactSections: string[] = [];
-
-            for (const rec of recentSearches.slice(-3)) {
-              if (rec.answer) {
-                searchFactSections.push(
-                  `[Verified Web Lookup: "${redactSecretText(rec.query).slice(0, 120)}"]\n${redactSecretText(rec.answer).slice(0, 1400)}`,
-                );
-              }
-              for (const src of rec.sources.slice(0, 5)) {
-                const normKey = normalizeComparableUrl(src.url) || src.url;
-                if (!normKey || seenSourceKeys.has(normKey)) continue;
-                seenSourceKeys.add(normKey);
-                const cleanDomain = resolveCleanSearchSourceDomain(src.url, src.title);
-                mergedSources.push({
-                  url: src.url,
-                  domain: cleanDomain,
-                  title: redactSecretText(src.title || cleanDomain).slice(0, 140),
-                  ...(src.snippet
-                    ? { textPreview: redactSecretText(src.snippet).slice(0, 420) }
-                    : rec.answer
-                      ? { textPreview: redactSecretText(rec.answer).slice(0, 420) }
-                      : {}),
-                });
-              }
-            }
-
-            const stageSources = mergedSources.slice(0, 8);
-            const cardSources = stageSources
-              .filter((s) => !isSearchEnginePageUrl(s.url))
-              .slice(0, 6)
-              .map((s) => ({
-                label: (s.title || s.domain).slice(0, 84),
-                url: s.url,
-                domain: s.domain,
-              }));
-
-            if (synthMode === 'dashboard' && cardSources.length > 0 && clientWs.readyState === WebSocket.OPEN) {
-              sendSafeJson(clientWs, {
-                type: 'live.sources',
-                sessionId: synthesisSessionId,
-                sources: cardSources,
-                timestamp: Date.now(),
-              });
-            }
-
-            const combinedContextNotes = [
-              contextNotes ? redactSecretText(contextNotes).trim() : '',
-              ...searchFactSections,
-            ]
-              .filter(Boolean)
-              .join('\n\n')
-              .slice(0, 2400);
-
-            const stageExtras =
-              synthMode === 'app'
-                ? null
-                : await buildStageExtras(activeCanvasApp, getActiveCanvasCards()).catch(() => null);
-            if (cleanedUp || synthAbort.signal.aborted) return;
-
-            const synthReq: IntelligentUiSynthesisRequest = {
-              goal: cleanGoal,
-              kind: synthMode,
-              theme,
-              ...(cleanTitle ? { title: cleanTitle } : {}),
-              ...(combinedContextNotes ? { contextNotes: combinedContextNotes } : {}),
-              ...(previousArtifact?.content ? { previousContent: previousArtifact.content } : {}),
-              ...(latestUserSpeechTranscript
-                ? { recentUserTranscript: latestUserSpeechTranscript }
-                : {}),
-              stageSources,
-              ...(stageExtras?.openWindows ? { openWindows: stageExtras.openWindows } : {}),
-              ...(typeof saveToOutputs === 'boolean' ? { saveToOutputs } : {}),
-            };
-
-            const displayLabel = cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI';
-            const preferZhNotice = /[\u4e00-\u9fff]/.test(
-              `${displayLabel} ${cleanGoal} ${latestUserSpeechTranscript}`,
-            );
-
-            if (synthMode === 'app') {
-              let safeHtml = '';
-              try {
-                const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
-                  ...synthReq,
-                  outputId,
-                  signal: synthAbort.signal,
-                });
-                if (cleanedUp || synthAbort.signal.aborted) return;
-                const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
-                if (extractedHtml) {
-                  const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
-                  if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
-                    safeHtml = hardened;
-                  }
+              // Zero-Hallucination Auto-Grounding Guard: when generating a factual/financial/research
+              // dashboard with zero browser tabs and zero recent searches, fetch live grounded facts
+              // automatically before Engine 2 synthesizes the visual briefing!
+              if (
+                synthMode === 'dashboard' &&
+                browserStageSources.length === 0 &&
+                recentSearches.length === 0 &&
+                deps.runWebSearch &&
+                shouldAutoGroundDashboardGoal(cleanGoal, cleanTitle)
+              ) {
+                const autoQuery =
+                  cleanTitle && cleanTitle.length >= 4 && !cleanGoal.includes(cleanTitle)
+                    ? `${cleanTitle} ${cleanGoal}`.slice(0, 180)
+                    : cleanGoal.slice(0, 180);
+                const autoRecord = await deps
+                  .runWebSearch(autoQuery, synthesisSessionId, 5)
+                  .catch(() => null);
+                if (autoRecord) {
+                  recentSearches = [autoRecord];
                 }
-              } catch {
-                safeHtml = '';
+              }
+
+              if (cleanedUp || synthAbort.signal.aborted) return;
+
+              const mergedSources: SynthesizableStageSource[] = [...browserStageSources];
+              const seenSourceKeys = new Set(
+                browserStageSources.map((s) => normalizeComparableUrl(s.url) || s.url),
+              );
+              const searchFactSections: string[] = [];
+
+              for (const rec of recentSearches.slice(-3)) {
+                if (rec.answer) {
+                  searchFactSections.push(
+                    `[Verified Web Lookup: "${redactSecretText(rec.query).slice(0, 120)}"]\n${redactSecretText(rec.answer).slice(0, 1400)}`,
+                  );
+                }
+                for (const src of rec.sources.slice(0, 5)) {
+                  const normKey = normalizeComparableUrl(src.url) || src.url;
+                  if (!normKey || seenSourceKeys.has(normKey)) continue;
+                  seenSourceKeys.add(normKey);
+                  const cleanDomain = resolveCleanSearchSourceDomain(src.url, src.title);
+                  mergedSources.push({
+                    url: src.url,
+                    domain: cleanDomain,
+                    title: redactSecretText(src.title || cleanDomain).slice(0, 140),
+                    ...(src.snippet
+                      ? { textPreview: redactSecretText(src.snippet).slice(0, 420) }
+                      : rec.answer
+                        ? { textPreview: redactSecretText(rec.answer).slice(0, 420) }
+                        : {}),
+                  });
+                }
+              }
+
+              const stageSources = mergedSources.slice(0, 8);
+              const cardSources = stageSources
+                .filter((s) => !isSearchEnginePageUrl(s.url))
+                .slice(0, 6)
+                .map((s) => ({
+                  label: (s.title || s.domain).slice(0, 84),
+                  url: s.url,
+                  domain: s.domain,
+                }));
+
+              if (
+                synthMode === 'dashboard' &&
+                cardSources.length > 0 &&
+                clientWs.readyState === WebSocket.OPEN
+              ) {
+                sendSafeJson(clientWs, {
+                  type: 'live.sources',
+                  sessionId: synthesisSessionId,
+                  sources: cardSources,
+                  timestamp: Date.now(),
+                });
+              }
+
+              const combinedContextNotes = [
+                contextNotes ? redactSecretText(contextNotes).trim() : '',
+                ...searchFactSections,
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+                .slice(0, 2400);
+
+              const stageExtras =
+                synthMode === 'app'
+                  ? null
+                  : await buildStageExtras(activeCanvasApp, getActiveCanvasCards()).catch(
+                      () => null,
+                    );
+              if (cleanedUp || synthAbort.signal.aborted) return;
+
+              const synthReq: IntelligentUiSynthesisRequest = {
+                goal: cleanGoal,
+                kind: synthMode,
+                theme,
+                ...(cleanTitle ? { title: cleanTitle } : {}),
+                ...(combinedContextNotes ? { contextNotes: combinedContextNotes } : {}),
+                ...(previousArtifact?.content ? { previousContent: previousArtifact.content } : {}),
+                ...(latestUserSpeechTranscript
+                  ? { recentUserTranscript: latestUserSpeechTranscript }
+                  : {}),
+                stageSources,
+                ...(stageExtras?.openWindows ? { openWindows: stageExtras.openWindows } : {}),
+                ...(typeof saveToOutputs === 'boolean' ? { saveToOutputs } : {}),
+              };
+
+              const displayLabel = cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI';
+              const preferZhNotice = /[\u4e00-\u9fff]/.test(
+                `${displayLabel} ${cleanGoal} ${latestUserSpeechTranscript}`,
+              );
+
+              if (synthMode === 'app') {
+                let safeHtml = '';
+                try {
+                  const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
+                    ...synthReq,
+                    outputId,
+                    signal: synthAbort.signal,
+                  });
+                  if (cleanedUp || synthAbort.signal.aborted) return;
+                  const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
+                  if (extractedHtml) {
+                    const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
+                    if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
+                      safeHtml = hardened;
+                    }
+                  }
+                } catch {
+                  safeHtml = '';
+                }
+
+                if (
+                  cleanedUp ||
+                  synthAbort.signal.aborted ||
+                  clientWs.readyState !== WebSocket.OPEN
+                ) {
+                  return;
+                }
+
+                if (safeHtml) {
+                  let savedPath: string | undefined;
+                  let previewUrl: string | undefined;
+                  if (deps.saveLiveOutput) {
+                    const saved = await deps
+                      .saveLiveOutput({
+                        title: cleanTitle || cleanGoal.slice(0, 72),
+                        content: safeHtml,
+                        filename: buildHtmlAppFilename(cleanTitle || cleanGoal, outputId),
+                        sessionId: synthesisSessionId,
+                      })
+                      .catch(() => null);
+                    if (saved?.path) {
+                      savedPath = saved.path;
+                    }
+                    if (saved?.previewUrl) {
+                      previewUrl = saved.previewUrl;
+                    }
+                  }
+
+                  try {
+                    const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
+                    deps.host.appendLiveMessage?.(synthesisSessionId, {
+                      role: 'assistant',
+                      text: savedPath
+                        ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
+                        : `Interactive app ready on canvas: ${historyLabel}`,
+                      titleHint: historyLabel,
+                    });
+                  } catch {
+                    // Non-fatal persistence safeguard
+                  }
+
+                  streamedOutputState = { id: outputId, emittedText: safeHtml };
+                  rememberCompletedCanvasArtifact({
+                    outputId,
+                    kind: 'html',
+                    title: displayLabel,
+                    content: safeHtml,
+                  });
+                  activeCanvasApp = {
+                    outputId,
+                    title: displayLabel,
+                    kind: 'html',
+                    recentEvents: [],
+                    updatedAt: Date.now(),
+                  };
+                  activeUiSyntheses.delete(outputId);
+                  if (activeUiSyntheses.size === 0) {
+                    emitLiveActivity('idle');
+                  }
+
+                  sendSafeJson(clientWs, {
+                    type: 'live.output',
+                    sessionId: synthesisSessionId,
+                    outputId,
+                    kind: 'html',
+                    ...(cleanTitle ? { title: cleanTitle } : {}),
+                    status: 'completed',
+                    delta: '',
+                    text: '',
+                    html: safeHtml,
+                    ...(previewUrl ? { previewUrl } : {}),
+                    final: true,
+                    ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                    timestamp: Date.now(),
+                  });
+
+                  transport.notifySystemEvent(
+                    preferZhNotice
+                      ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
+                      : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
+                  );
+                  return;
+                }
+              }
+
+              let lastFencedText = '';
+              let finalFencedText = '';
+
+              if (synthMode === 'dashboard') {
+                try {
+                  const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
+                    ...synthReq,
+                    outputId,
+                    signal: synthAbort.signal,
+                    onDelta: (_delta, accumulated) => {
+                      if (
+                        cleanedUp ||
+                        synthAbort.signal.aborted ||
+                        clientWs.readyState !== WebSocket.OPEN
+                      ) {
+                        return;
+                      }
+                      const fenced = redactSecretText(
+                        wrapCanonicalHi0UiMarkdownFence(accumulated, false),
+                      );
+                      if (!fenced || fenced === lastFencedText) return;
+                      const deltaChunk = fenced.startsWith(lastFencedText)
+                        ? fenced.slice(lastFencedText.length)
+                        : fenced;
+                      lastFencedText = fenced;
+                      streamedOutputState = { id: outputId, emittedText: fenced };
+                      sendSafeJson(clientWs, {
+                        type: 'live.output',
+                        sessionId: synthesisSessionId,
+                        outputId,
+                        kind: 'hi0-ui',
+                        ...(cleanTitle ? { title: cleanTitle } : {}),
+                        status: 'streaming',
+                        delta: deltaChunk,
+                        text: fenced,
+                        ...(cardSources.length > 0 ? { sources: cardSources } : {}),
+                        final: false,
+                        timestamp: Date.now(),
+                      });
+                    },
+                  });
+
+                  if (cleanedUp || synthAbort.signal.aborted) return;
+
+                  const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
+                  let parsedDoc = null;
+                  if (jsonBody) {
+                    try {
+                      const normalized = normalizeHi0UiDocument(JSON.parse(jsonBody));
+                      parsedDoc = normalized ? stripVoiceChatbotButtons(normalized) : null;
+                    } catch {
+                      parsedDoc = null;
+                    }
+                  }
+                  if (parsedDoc) {
+                    finalFencedText = redactSecretText(
+                      `\`\`\`hi0-ui\n${JSON.stringify(parsedDoc, null, 2)}\n\`\`\``,
+                    );
+                  }
+                } catch {
+                  // Fallback to grounded structured hi0-ui document below if not aborted
+                }
               }
 
               if (
@@ -1529,221 +1680,72 @@ export function createManagedLiveWebSocketController(
                 return;
               }
 
-              if (safeHtml) {
-                let savedPath: string | undefined;
-                let previewUrl: string | undefined;
-                if (deps.saveLiveOutput) {
-                  const saved = await deps
-                    .saveLiveOutput({
-                      title: cleanTitle || cleanGoal.slice(0, 72),
-                      content: safeHtml,
-                      filename: buildHtmlAppFilename(cleanTitle || cleanGoal, outputId),
-                      sessionId: synthesisSessionId,
-                    })
-                    .catch(() => null);
-                  if (saved?.path) {
-                    savedPath = saved.path;
-                  }
-                  if (saved?.previewUrl) {
-                    previewUrl = saved.previewUrl;
-                  }
-                }
-
-                try {
-                  const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
-                  deps.host.appendLiveMessage?.(synthesisSessionId, {
-                    role: 'assistant',
-                    text: savedPath
-                      ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
-                      : `Interactive app ready on canvas: ${historyLabel}`,
-                    titleHint: historyLabel,
-                  });
-                } catch {
-                  // Non-fatal persistence safeguard
-                }
-
-                streamedOutputState = { id: outputId, emittedText: safeHtml };
-                rememberCompletedCanvasArtifact({
-                  outputId,
-                  kind: 'html',
-                  title: displayLabel,
-                  content: safeHtml,
-                });
-                activeCanvasApp = {
-                  outputId,
-                  title: displayLabel,
-                  kind: 'html',
-                  recentEvents: [],
-                  updatedAt: Date.now(),
-                };
-                activeUiSyntheses.delete(outputId);
-                if (activeUiSyntheses.size === 0) {
-                  emitLiveActivity('idle');
-                }
-
-                sendSafeJson(clientWs, {
-                  type: 'live.output',
-                  sessionId: synthesisSessionId,
-                  outputId,
-                  kind: 'html',
-                  ...(cleanTitle ? { title: cleanTitle } : {}),
-                  status: 'completed',
-                  delta: '',
-                  text: '',
-                  html: safeHtml,
-                  ...(previewUrl ? { previewUrl } : {}),
-                  final: true,
-                  ...(savedPath ? { savedOutputPath: savedPath } : {}),
-                  timestamp: Date.now(),
-                });
-
-                transport.notifySystemEvent(
-                  preferZhNotice
-                    ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
-                    : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
+              if (!finalFencedText) {
+                const fallbackDoc = buildGroundedFallbackHi0UiDocument(synthReq);
+                finalFencedText = redactSecretText(
+                  `\`\`\`hi0-ui\n${JSON.stringify(fallbackDoc, null, 2)}\n\`\`\``,
                 );
-                return;
               }
-            }
 
-            let lastFencedText = '';
-            let finalFencedText = '';
+              let savedPath: string | undefined;
+              const shouldAutoSave = saveToOutputs !== false;
+              if (shouldAutoSave && deps.saveLiveOutput) {
+                const saved = await deps
+                  .saveLiveOutput({
+                    title: cleanTitle || cleanGoal.slice(0, 72),
+                    content: finalFencedText,
+                    sessionId: synthesisSessionId,
+                  })
+                  .catch(() => null);
+                if (saved?.path) {
+                  savedPath = saved.path;
+                }
+              }
 
-            if (synthMode === 'dashboard') {
               try {
-                const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
-                  ...synthReq,
-                  outputId,
-                  signal: synthAbort.signal,
-                  onDelta: (_delta, accumulated) => {
-                    if (
-                      cleanedUp ||
-                      synthAbort.signal.aborted ||
-                      clientWs.readyState !== WebSocket.OPEN
-                    ) {
-                      return;
-                    }
-                    const fenced = redactSecretText(
-                      wrapCanonicalHi0UiMarkdownFence(accumulated, false),
-                    );
-                    if (!fenced || fenced === lastFencedText) return;
-                    const deltaChunk = fenced.startsWith(lastFencedText)
-                      ? fenced.slice(lastFencedText.length)
-                      : fenced;
-                    lastFencedText = fenced;
-                    streamedOutputState = { id: outputId, emittedText: fenced };
-                    sendSafeJson(clientWs, {
-                      type: 'live.output',
-                      sessionId: synthesisSessionId,
-                      outputId,
-                      kind: 'hi0-ui',
-                      ...(cleanTitle ? { title: cleanTitle } : {}),
-                      status: 'streaming',
-                      delta: deltaChunk,
-                      text: fenced,
-                      ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-                      final: false,
-                      timestamp: Date.now(),
-                    });
-                  },
+                deps.host.appendLiveMessage?.(synthesisSessionId, {
+                  role: 'assistant',
+                  text: finalFencedText,
+                  titleHint: cleanTitle || cleanGoal.slice(0, 64),
                 });
-
-                if (cleanedUp || synthAbort.signal.aborted) return;
-
-                const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
-                let parsedDoc = null;
-                if (jsonBody) {
-                  try {
-                    const normalized = normalizeHi0UiDocument(JSON.parse(jsonBody));
-                    parsedDoc = normalized ? stripVoiceChatbotButtons(normalized) : null;
-                  } catch {
-                    parsedDoc = null;
-                  }
-                }
-                if (parsedDoc) {
-                  finalFencedText = redactSecretText(
-                    `\`\`\`hi0-ui\n${JSON.stringify(parsedDoc, null, 2)}\n\`\`\``,
-                  );
-                }
               } catch {
-                // Fallback to grounded structured hi0-ui document below if not aborted
+                // Non-fatal persistence safeguard
               }
-            }
 
-            if (
-              cleanedUp ||
-              synthAbort.signal.aborted ||
-              clientWs.readyState !== WebSocket.OPEN
-            ) {
-              return;
-            }
-
-            if (!finalFencedText) {
-              const fallbackDoc = buildGroundedFallbackHi0UiDocument(synthReq);
-              finalFencedText = redactSecretText(
-                `\`\`\`hi0-ui\n${JSON.stringify(fallbackDoc, null, 2)}\n\`\`\``,
-              );
-            }
-
-            let savedPath: string | undefined;
-            const shouldAutoSave = saveToOutputs !== false;
-            if (shouldAutoSave && deps.saveLiveOutput) {
-              const saved = await deps
-                .saveLiveOutput({
-                  title: cleanTitle || cleanGoal.slice(0, 72),
-                  content: finalFencedText,
-                  sessionId: synthesisSessionId,
-                })
-                .catch(() => null);
-              if (saved?.path) {
-                savedPath = saved.path;
-              }
-            }
-
-            try {
-              deps.host.appendLiveMessage?.(synthesisSessionId, {
-                role: 'assistant',
-                text: finalFencedText,
-                titleHint: cleanTitle || cleanGoal.slice(0, 64),
+              streamedOutputState = { id: outputId, emittedText: finalFencedText };
+              rememberCompletedCanvasArtifact({
+                outputId,
+                kind: 'hi0-ui',
+                title: displayLabel,
+                content: finalFencedText,
               });
-            } catch {
-              // Non-fatal persistence safeguard
-            }
+              activeUiSyntheses.delete(outputId);
+              if (activeUiSyntheses.size === 0) {
+                emitLiveActivity('idle');
+              }
 
-            streamedOutputState = { id: outputId, emittedText: finalFencedText };
-            rememberCompletedCanvasArtifact({
-              outputId,
-              kind: 'hi0-ui',
-              title: displayLabel,
-              content: finalFencedText,
-            });
-            activeUiSyntheses.delete(outputId);
-            if (activeUiSyntheses.size === 0) {
-              emitLiveActivity('idle');
-            }
+              sendSafeJson(clientWs, {
+                type: 'live.output',
+                sessionId: synthesisSessionId,
+                outputId,
+                kind: 'hi0-ui',
+                ...(cleanTitle ? { title: cleanTitle } : {}),
+                status: 'completed',
+                delta: finalFencedText.startsWith(lastFencedText)
+                  ? finalFencedText.slice(lastFencedText.length)
+                  : finalFencedText,
+                text: finalFencedText,
+                ...(cardSources.length > 0 ? { sources: cardSources } : {}),
+                final: true,
+                ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                timestamp: Date.now(),
+              });
 
-            sendSafeJson(clientWs, {
-              type: 'live.output',
-              sessionId: synthesisSessionId,
-              outputId,
-              kind: 'hi0-ui',
-              ...(cleanTitle ? { title: cleanTitle } : {}),
-              status: 'completed',
-              delta: finalFencedText.startsWith(lastFencedText)
-                ? finalFencedText.slice(lastFencedText.length)
-                : finalFencedText,
-              text: finalFencedText,
-              ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-              final: true,
-              ...(savedPath ? { savedOutputPath: savedPath } : {}),
-              timestamp: Date.now(),
-            });
-
-            transport.notifySystemEvent(
-              preferZhNotice
-                ? `[系统事件] 交互视图「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成。请用一句简短自然的中文告诉用户已经准备好了。`
-                : `[System event] Interactive view "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} on screen. Briefly tell the user in one short sentence that it is ready.`,
-            );
+              transport.notifySystemEvent(
+                preferZhNotice
+                  ? `[系统事件] 交互视图「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成。请用一句简短自然的中文告诉用户已经准备好了。`
+                  : `[System event] Interactive view "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} on screen. Briefly tell the user in one short sentence that it is ready.`,
+              );
             } catch (err) {
               console.warn(
                 '[hi0-live] background synthesize_intelligent_ui failed:',
@@ -1897,9 +1899,7 @@ export function createManagedLiveWebSocketController(
           if (shouldSteer) {
             const targetSessionId = activeSessionId;
             void deps.host.steerSession(targetSessionId, cleanInstruction).catch((err) => {
-              const safeErr = redactSecretText(
-                err instanceof Error ? err.message : String(err),
-              );
+              const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
               transport.pushWorkerMilestone({
                 kind: 'turn.failed',
                 sessionId: targetSessionId,
@@ -1945,9 +1945,7 @@ export function createManagedLiveWebSocketController(
                   return;
                 }
               }
-              const safeErr = redactSecretText(
-                err instanceof Error ? err.message : String(err),
-              );
+              const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
               transport.pushWorkerMilestone({
                 kind: 'turn.failed',
                 sessionId: dispatchSessionId,
@@ -2114,10 +2112,7 @@ export function createManagedLiveWebSocketController(
       rollingMicChunks.length = 0;
       rollingMicBytes = 0;
       await transport.detach().catch(() => undefined);
-      if (
-        clientWs.readyState === WebSocket.OPEN ||
-        clientWs.readyState === WebSocket.CONNECTING
-      ) {
+      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
         try {
           clientWs.close(1000, 'Session closed');
         } catch {
@@ -2227,7 +2222,9 @@ export function createManagedLiveWebSocketController(
                 ? deps.executeSystemControl(instantMatch.patch, prevVoiceBeforeReflex)
                 : Promise.resolve<Record<string, unknown>>({
                     ok: true,
-                    ...(instantMatch.patch.subtitles ? { subtitles: instantMatch.patch.subtitles } : {}),
+                    ...(instantMatch.patch.subtitles
+                      ? { subtitles: instantMatch.patch.subtitles }
+                      : {}),
                     ...(instantMatch.patch.voice ? { voice: instantMatch.patch.voice } : {}),
                   });
               // Record provisional dedupe slot immediately so a tool call arriving mid-flight never double-applies
@@ -2614,7 +2611,9 @@ export function createManagedLiveWebSocketController(
           } catch (err) {
             if (cleanedUp || !webrtcActiveMode) return;
             const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
-            console.log(`[hi0-live] webrtc_signaling_error session=${activeSessionId} err=${safeErr}`);
+            console.log(
+              `[hi0-live] webrtc_signaling_error session=${activeSessionId} err=${safeErr}`,
+            );
             sendSafeJson(clientWs, {
               type: 'webrtc.error',
               sessionId: activeSessionId,
@@ -2748,7 +2747,8 @@ export function createManagedLiveWebSocketController(
       } else if (msgType === 'voice.switch' && typeof parsed.voice === 'string') {
         const prevVoice = transport.currentVoiceName ?? voiceName;
         const resolved =
-          normalizeExactHi0VoiceId(parsed.voice) ?? resolveHi0VoiceSelection(parsed.voice, prevVoice);
+          normalizeExactHi0VoiceId(parsed.voice) ??
+          resolveHi0VoiceSelection(parsed.voice, prevVoice);
         if (resolved) {
           if (deps.executeSystemControl && resolved !== prevVoice) {
             void deps.executeSystemControl({ voice: resolved }, prevVoice).catch(() => undefined);
@@ -2772,12 +2772,14 @@ export function createManagedLiveWebSocketController(
       } else if (msgType === 'app.context') {
         const active = Boolean(parsed.active);
         if (Array.isArray(parsed.cards)) {
-          const parsedCards: Array<{ outputId: string; title: string; kind: 'html' | 'hi0-ui' }> = [];
+          const parsedCards: Array<{ outputId: string; title: string; kind: 'html' | 'hi0-ui' }> =
+            [];
           for (const rawCard of parsed.cards.slice(0, 8)) {
             if (!rawCard || typeof rawCard !== 'object') continue;
             const rec = rawCard as Record<string, unknown>;
             const cid = typeof rec.outputId === 'string' ? rec.outputId.trim() : '';
-            const ctitle = typeof rec.title === 'string' ? redactSecretText(rec.title).trim().slice(0, 80) : '';
+            const ctitle =
+              typeof rec.title === 'string' ? redactSecretText(rec.title).trim().slice(0, 80) : '';
             const ckind: 'html' | 'hi0-ui' = rec.kind === 'html' ? 'html' : 'hi0-ui';
             if (cid && ctitle) {
               parsedCards.push({ outputId: cid, title: ctitle, kind: ckind });
@@ -2792,10 +2794,12 @@ export function createManagedLiveWebSocketController(
           }
         } else {
           const outId = typeof parsed.outputId === 'string' ? parsed.outputId.trim() : '';
-          const titleText = typeof parsed.title === 'string' ? redactSecretText(parsed.title).trim() : '';
+          const titleText =
+            typeof parsed.title === 'string' ? redactSecretText(parsed.title).trim() : '';
           const appKind: 'html' | 'hi0-ui' = parsed.kind === 'html' ? 'html' : 'hi0-ui';
           if (outId && titleText) {
-            const prevSame = activeCanvasApp && activeCanvasApp.outputId === outId ? activeCanvasApp : null;
+            const prevSame =
+              activeCanvasApp && activeCanvasApp.outputId === outId ? activeCanvasApp : null;
             activeCanvasApp = {
               outputId: outId,
               title: titleText.slice(0, 80),
@@ -2870,12 +2874,15 @@ export function createManagedLiveWebSocketController(
         }
       } else if (msgType === 'client.audio_diag') {
         const stage = typeof parsed.stage === 'string' ? parsed.stage.slice(0, 32) : 'unknown';
-        const ctxState = typeof parsed.ctxState === 'string' ? parsed.ctxState.slice(0, 24) : 'none';
-        const sampleRate = typeof parsed.sampleRate === 'number' ? Math.round(parsed.sampleRate) : 0;
+        const ctxState =
+          typeof parsed.ctxState === 'string' ? parsed.ctxState.slice(0, 24) : 'none';
+        const sampleRate =
+          typeof parsed.sampleRate === 'number' ? Math.round(parsed.sampleRate) : 0;
         const t = typeof parsed.currentTime === 'number' ? parsed.currentTime.toFixed(3) : '-1';
         const enq = typeof parsed.enqueuedChunks === 'number' ? parsed.enqueuedChunks : 0;
         const sched = typeof parsed.scheduledSources === 'number' ? parsed.scheduledSources : 0;
-        const gain = typeof parsed.playbackGain === 'number' ? parsed.playbackGain.toFixed(2) : '-1';
+        const gain =
+          typeof parsed.playbackGain === 'number' ? parsed.playbackGain.toFixed(2) : '-1';
         const spkRms = typeof parsed.speakerRms === 'number' ? parsed.speakerRms.toFixed(4) : '0';
         const micRms = typeof parsed.micRms === 'number' ? parsed.micRms.toFixed(4) : '0';
         const amb = typeof parsed.ambientFloor === 'number' ? parsed.ambientFloor.toFixed(4) : '0';
@@ -2897,13 +2904,14 @@ export function createManagedLiveWebSocketController(
     if (!isExplicitPrivacyTakeoverActive(deps.arbiter)) {
       const shadow = deps.getShadow?.();
       const shadowAlreadyConnected =
-        Boolean(shadow) &&
-        typeof shadow?.isConnected === 'function' &&
-        shadow.isConnected();
+        Boolean(shadow) && typeof shadow?.isConnected === 'function' && shadow.isConnected();
       if (shadow && !shadowAlreadyConnected && typeof shadow.ensureConnected === 'function') {
         void (async () => {
           const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
-          if (!cleanedUp && (vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady))) {
+          if (
+            !cleanedUp &&
+            (vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady))
+          ) {
             await shadow.ensureConnected(450).catch(() => null);
           }
         })();
@@ -2977,10 +2985,7 @@ export function createManagedLiveWebSocketController(
       });
       return true;
     },
-    async switchActiveVoice(
-      nextVoice: string,
-      options?: { announce?: boolean },
-    ): Promise<number> {
+    async switchActiveVoice(nextVoice: string, options?: { announce?: boolean }): Promise<number> {
       if (closed || activeVoiceSwitchers.size === 0) return 0;
       const results = await Promise.allSettled(
         Array.from(activeVoiceSwitchers).map((fn) => fn(nextVoice, options)),

@@ -2,12 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatAppTitle } from '../src/app-catalog';
 import { t } from '../src/i18n';
-import {
-  classifyWorkspaceFile,
-  isImageFile,
-  isLogFile,
-  isMediaFile,
-} from '../src/lib/file-types';
+import { classifyWorkspaceFile, isImageFile, isLogFile, isMediaFile } from '../src/lib/file-types';
 import {
   clearSnippetCacheForTest,
   fetchOutputSnippetsConcurrently,
@@ -94,7 +89,10 @@ test('outputs-model SNIPPET_CACHE keys by rel:mtimeMs with bounded LRU eviction 
   assert.equal(getSnippetCacheSizeForTest(), SNIPPET_CACHE_MAX_ENTRIES);
   assert.equal(getCachedSnippet('out/a.md', 1000), undefined, 'oldest entries must be LRU-evicted');
   assert.equal(
-    getCachedSnippet(`out/file-${SNIPPET_CACHE_MAX_ENTRIES + 9}.txt`, SNIPPET_CACHE_MAX_ENTRIES + 9),
+    getCachedSnippet(
+      `out/file-${SNIPPET_CACHE_MAX_ENTRIES + 9}.txt`,
+      SNIPPET_CACHE_MAX_ENTRIES + 9,
+    ),
     `body-${SNIPPET_CACHE_MAX_ENTRIES + 9}`,
   );
 
@@ -108,7 +106,9 @@ test('outputs-model SNIPPET_CACHE keys by rel:mtimeMs with bounded LRU eviction 
     maxConcurrent = Math.max(maxConcurrent, active);
     await new Promise((r) => setTimeout(r, 8));
     active -= 1;
-    return new Response(JSON.stringify({ ok: true, content: `snippet:${String(input)}` }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, content: `snippet:${String(input)}` }), {
+      status: 200,
+    });
   }) as typeof fetch;
 
   try {
@@ -133,7 +133,14 @@ test('outputs-model SNIPPET_CACHE keys by rel:mtimeMs with bounded LRU eviction 
   const now = Date.now();
   const { groups, orderedFlat } = groupAndSortOutputs(
     [
-      { path: 'out/a.png', name: 'a.png', area: 'out', size: 100, mtimeMs: now - 60_000, isDirectory: false },
+      {
+        path: 'out/a.png',
+        name: 'a.png',
+        area: 'out',
+        size: 100,
+        mtimeMs: now - 60_000,
+        isDirectory: false,
+      },
       { path: 'out/b.md', name: 'b.md', area: 'out', size: 200, mtimeMs: now, isDirectory: false },
     ],
     'modified',

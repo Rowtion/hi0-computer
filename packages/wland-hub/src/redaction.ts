@@ -43,10 +43,7 @@ export function isSensitiveFieldMeta(meta: SensitiveFieldMeta): boolean {
     return true;
   }
 
-  const acTokens = (meta.autocomplete ?? '')
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
+  const acTokens = (meta.autocomplete ?? '').toLowerCase().split(/\s+/).filter(Boolean);
   if (acTokens.some((tok) => SENSITIVE_AUTOCOMPLETE.has(tok))) {
     return true;
   }
@@ -101,7 +98,8 @@ function buildSecretPatterns(
     { pattern: PRIVATE_KEY_BLOCK_RE, replace: privateKeyPlaceholder },
     // 2. HTTP Authorization headers (Bearer, Basic, Token) & standalone Bearer tokens
     {
-      pattern: /(\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+)(?!\[redacted\]|\[REDACTED\])([^\s'"`]+)/gi,
+      pattern:
+        /(\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+)(?!\[redacted\]|\[REDACTED\])([^\s'"`]+)/gi,
       replace: `$1${placeholder}`,
     },
     {
@@ -304,7 +302,12 @@ export function redactPngRegions(
   const pad = Math.max(0, Math.round(options.pad ?? 2));
   const clampedRects: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
   for (const r of regions) {
-    if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.width) || !Number.isFinite(r.height)) {
+    if (
+      !Number.isFinite(r.x) ||
+      !Number.isFinite(r.y) ||
+      !Number.isFinite(r.width) ||
+      !Number.isFinite(r.height)
+    ) {
       continue;
     }
     if (r.width <= 0 || r.height <= 0) continue;

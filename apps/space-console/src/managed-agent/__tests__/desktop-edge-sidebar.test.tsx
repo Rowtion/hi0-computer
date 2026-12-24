@@ -85,9 +85,7 @@ function baseSidebarProps() {
 
 test('Apps tab renders a pure deduplicated app list with zero duplicate Terminal, zero Wallpapers, zero Launchpad, running pill, >6 search filter, and bottom-only widget reset bar', async () => {
   const { setLocale } = await import('../../i18n');
-  const { DesktopEdgeSidebar, deduplicateSidebarApps } = await import(
-    '../DesktopEdgeSidebar'
-  );
+  const { DesktopEdgeSidebar, deduplicateSidebarApps } = await import('../DesktopEdgeSidebar');
 
   await setLocale('en', { persist: false, syncStorage: false });
 
@@ -274,10 +272,42 @@ test('Apps tab renders a pure deduplicated app list with zero duplicate Terminal
   // With > 6 apps and widgetCount > 0, search filter renders at top and widget reset bar sits strictly at the bottom of Apps
   const sevenApps: GuestAppInfo[] = [
     ...deduped,
-    { id: 'inkscape', title: 'Inkscape', kind: 'desktop', installed: true, preinstalled: true, running: false, pid: null },
-    { id: 'blender', title: 'Blender', kind: 'desktop', installed: true, preinstalled: true, running: false, pid: null },
-    { id: 'obsidian', title: 'Obsidian', kind: 'desktop', installed: true, preinstalled: true, running: false, pid: null },
-    { id: 'libreoffice-calc', title: 'LibreOffice Calc', kind: 'desktop', installed: true, preinstalled: true, running: false, pid: null },
+    {
+      id: 'inkscape',
+      title: 'Inkscape',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'blender',
+      title: 'Blender',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'obsidian',
+      title: 'Obsidian',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'libreoffice-calc',
+      title: 'LibreOffice Calc',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
   ];
 
   const appsHtmlWithWidgets = renderToStaticMarkup(
@@ -292,7 +322,10 @@ test('Apps tab renders a pure deduplicated app list with zero duplicate Terminal
   assert.match(appsHtmlWithWidgets, /3 desktop widgets active/);
   const listIdx = appsHtmlWithWidgets.indexOf('hi0-dsidebar__app-list');
   const resetIdx = appsHtmlWithWidgets.indexOf('data-action="widget-reset-bar"');
-  assert.ok(listIdx > 0 && resetIdx > listIdx, 'Widget reset bar must appear at the bottom of Apps after the app list');
+  assert.ok(
+    listIdx > 0 && resetIdx > listIdx,
+    'Widget reset bar must appear at the bottom of Apps after the app list',
+  );
 
   // Verify widget reset bar NEVER appears on Outputs or Sessions tabs even when widgetCount > 0
   const outputsHtmlWithWidgets = renderToStaticMarkup(
@@ -307,12 +340,8 @@ test('Apps tab renders a pure deduplicated app list with zero duplicate Terminal
 
 test('Outputs tab renders Mini Whiteboard Gallery cards (lazy image thumbs, web/data/doc cards, kind badges, sizes, relative timestamps) and EmptyState when empty', async () => {
   const { setLocale } = await import('../../i18n');
-  const { clearSnippetCacheForTest, setCachedSnippet } = await import(
-    '../../lib/outputs-model'
-  );
-  const { DesktopEdgeSidebar, formatOutputCardTitle } = await import(
-    '../DesktopEdgeSidebar'
-  );
+  const { clearSnippetCacheForTest, setCachedSnippet } = await import('../../lib/outputs-model');
+  const { DesktopEdgeSidebar, formatOutputCardTitle } = await import('../DesktopEdgeSidebar');
 
   await setLocale('en', { persist: false, syncStorage: false });
   clearSnippetCacheForTest();
@@ -493,7 +522,10 @@ test('Sessions tab groups Active vs Recent sessions, exposes search > 3, and sup
     'idle, error, and cancelled belong in Recent sorted by updatedAt desc',
   );
   const searched = groupSidebarSessions(sampleSessions, 'staging');
-  assert.deepEqual(searched.active.map((s) => s.id), ['s_wait']);
+  assert.deepEqual(
+    searched.active.map((s) => s.id),
+    ['s_wait'],
+  );
   assert.equal(searched.recent.length, 0);
 
   // 2. Render workbench in English (> 3 sessions shows Search input + Active/Recent sections + hover actions)
@@ -510,7 +542,10 @@ test('Sessions tab groups Active vs Recent sessions, exposes search > 3, and sup
   assert.match(sessionsEnHtml, /data-action="new-session"/);
   assert.match(sessionsEnHtml, /data-session-group="active"/);
   assert.match(sessionsEnHtml, /data-session-group="recent"/);
-  assert.match(sessionsEnHtml, /data-session-id="s_run"[^>]*data-status="running"[^>]*data-selected="true"/);
+  assert.match(
+    sessionsEnHtml,
+    /data-session-id="s_run"[^>]*data-status="running"[^>]*data-selected="true"/,
+  );
   assert.match(sessionsEnHtml, />Needs you</);
   assert.match(sessionsEnHtml, />Error</);
   assert.match(sessionsEnHtml, /Release notes saved to CHANGELOG\.md/);
@@ -668,7 +703,11 @@ test('renameManagedSession (PATCH) and deleteManagedSession (DELETE) attach view
     const created = await createManagedSession('Draft title', mockFetch);
     assert.equal(created?.id, 'sess_edit_1');
 
-    const renamed = await renameManagedSession('sess_edit_1', '  Polished Session Title  ', mockFetch);
+    const renamed = await renameManagedSession(
+      'sess_edit_1',
+      '  Polished Session Title  ',
+      mockFetch,
+    );
     assert.equal(renamed?.title, 'Polished Session Title');
     assert.equal(
       getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_edit_1')?.title,
@@ -739,11 +778,51 @@ test('Caelestia-inspired Top-Edge Morphing Notch & Centered Bento Workspace Dash
     React.createElement(DesktopEdgeSidebar, {
       ...baseSidebarProps(),
       apps: [
-        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, preinstalled: true, running: true, pid: 11 },
-        { id: 'foot', title: 'Terminal', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
-        { id: 'terminal', title: 'Terminal Dup', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
-        { id: 'launchpad', title: 'Launchpad', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
-        { id: 'wallpapers', title: 'Wallpapers', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+        {
+          id: 'chromium',
+          title: 'Chromium',
+          kind: 'builtin',
+          installed: true,
+          preinstalled: true,
+          running: true,
+          pid: 11,
+        },
+        {
+          id: 'foot',
+          title: 'Terminal',
+          kind: 'builtin',
+          installed: true,
+          preinstalled: true,
+          running: false,
+          pid: null,
+        },
+        {
+          id: 'terminal',
+          title: 'Terminal Dup',
+          kind: 'builtin',
+          installed: true,
+          preinstalled: true,
+          running: false,
+          pid: null,
+        },
+        {
+          id: 'launchpad',
+          title: 'Launchpad',
+          kind: 'builtin',
+          installed: true,
+          preinstalled: true,
+          running: false,
+          pid: null,
+        },
+        {
+          id: 'wallpapers',
+          title: 'Wallpapers',
+          kind: 'builtin',
+          installed: true,
+          preinstalled: true,
+          running: false,
+          pid: null,
+        },
       ],
       desktopWidgets: [
         {
@@ -871,10 +950,16 @@ test('Caelestia-inspired Top-Edge Morphing Notch & Centered Bento Workspace Dash
   assert.match(recededWidgetsHtml, /hi0-dwidget-layer" data-receded="true"/);
 
   // Guard CSS cascade order: 2-column Bento grid rule must come after .hi0-dsidebar__out-list flex base
-  const sidebarCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/desktop-sidebar.css'), 'utf8');
+  const sidebarCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/desktop-sidebar.css'),
+    'utf8',
+  );
   const outListIdx = sidebarCss.indexOf('.hi0-dsidebar__out-list {');
   const bentoGridIdx = sidebarCss.indexOf('.hi0-dsidebar__out-list.hi0-bento-out-grid {');
-  assert.ok(outListIdx >= 0 && bentoGridIdx > outListIdx, '2-column Bento grid rule must appear after .hi0-dsidebar__out-list');
+  assert.ok(
+    outListIdx >= 0 && bentoGridIdx > outListIdx,
+    '2-column Bento grid rule must appear after .hi0-dsidebar__out-list',
+  );
   assert.match(
     sidebarCss.slice(bentoGridIdx, bentoGridIdx + 240),
     /display:\s*grid;[\s\S]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/,
@@ -929,9 +1014,7 @@ test('DesktopEdgeSidebar, Hi0BrowserWindow, and SpiritOrbDock obey React Rules o
     let found = false;
     const walk = (n: import('typescript').Node) => {
       if (found) return;
-      if (
-        ts.isFunctionLike(n)
-      ) {
+      if (ts.isFunctionLike(n)) {
         return;
       }
       if (ts.isReturnStatement(n)) {
@@ -959,7 +1042,13 @@ test('DesktopEdgeSidebar, Hi0BrowserWindow, and SpiritOrbDock obey React Rules o
   for (const { file, fnName } of componentFiles) {
     const absPath = resolve(consoleRoot, file);
     const sourceText = readFileSync(absPath, 'utf8');
-    const sf = ts.createSourceFile(absPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const sf = ts.createSourceFile(
+      absPath,
+      sourceText,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX,
+    );
     let targetBody: import('typescript').Block | null = null;
     for (const stmt of sf.statements) {
       if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === fnName && stmt.body) {

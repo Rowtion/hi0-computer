@@ -73,7 +73,10 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
     void loadPreferences();
   }, [active, loadPreferences]);
 
-  const saveNetworkPolicy = async (next: { mode?: NetworkEgressMode; allowedDomains?: string[] }) => {
+  const saveNetworkPolicy = async (next: {
+    mode?: NetworkEgressMode;
+    allowedDomains?: string[];
+  }) => {
     if (savingNetwork) return;
     const targetMode = next.mode ?? egressMode;
     const targetDomains = next.allowedDomains ?? allowedDomains;
@@ -145,13 +148,7 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
         <span>{t('settings.network.section')}</span>
         <Badge
           size="sm"
-          tone={
-            egressMode === 'none'
-              ? 'warning'
-              : egressMode === 'allowlist'
-                ? 'info'
-                : 'success'
-          }
+          tone={egressMode === 'none' ? 'warning' : egressMode === 'allowlist' ? 'info' : 'success'}
         >
           {egressMode === 'none'
             ? t('settings.network.badgeOffline')

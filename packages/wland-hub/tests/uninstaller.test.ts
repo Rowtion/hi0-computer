@@ -74,7 +74,9 @@ test('resolveRemovableMacAppBundle validates bundle identifier and rejects build
     const validBundle = join(home, 'Applications', 'Hi0.app');
     createFakeAppBundle(validBundle, EXPECTED_BUNDLE_IDENTIFIER);
     assert.equal(
-      resolveRemovableMacAppBundle(validBundle, home, 'darwin', { searchSystemApplications: false }),
+      resolveRemovableMacAppBundle(validBundle, home, 'darwin', {
+        searchSystemApplications: false,
+      }),
       validBundle,
     );
     assert.equal(
@@ -89,7 +91,9 @@ test('resolveRemovableMacAppBundle validates bundle identifier and rejects build
     const wrongIdBundle = join(home, 'Applications', 'Other.app');
     createFakeAppBundle(wrongIdBundle, 'com.example.other');
     assert.equal(
-      resolveRemovableMacAppBundle(wrongIdBundle, home, 'darwin', { searchSystemApplications: false }),
+      resolveRemovableMacAppBundle(wrongIdBundle, home, 'darwin', {
+        searchSystemApplications: false,
+      }),
       null,
     );
 
@@ -121,7 +125,11 @@ test('inspectUninstallPlan and executeUninstall cleanly remove macOS runtime, MC
     mkdirSync(skillDir, { recursive: true });
     createFakeAppBundle(bundlePath, EXPECTED_BUNDLE_IDENTIFIER);
 
-    writeFileSync(join(baseDataDir, 'space.json'), JSON.stringify({ spaceDir: workspaceDir }), 'utf8');
+    writeFileSync(
+      join(baseDataDir, 'space.json'),
+      JSON.stringify({ spaceDir: workspaceDir }),
+      'utf8',
+    );
     writeFileSync(join(logsDir, 'hi0-hub.log'), 'hello log\n', 'utf8');
     writeFileSync(join(cacheDir, 'cache.bin'), '12345', 'utf8');
     writeFileSync(join(workspaceDir, 'report.md'), '# Important User Output\n', 'utf8');
@@ -144,7 +152,11 @@ test('inspectUninstallPlan and executeUninstall cleanly remove macOS runtime, MC
         return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
       }
       if (file === 'container' && args[0] === 'list') {
-        return { ok: true, stdout: 'ID IMAGE STATE\nhi0-computer hi0-runtime:v1 running\n', stderr: '' };
+        return {
+          ok: true,
+          stdout: 'ID IMAGE STATE\nhi0-computer hi0-runtime:v1 running\n',
+          stderr: '',
+        };
       }
       if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
         return { ok: true, stdout: 'NAME TAG DIGEST\nhi0-runtime v1 sha256:abc\n', stderr: '' };
@@ -195,8 +207,11 @@ test('inspectUninstallPlan and executeUninstall cleanly remove macOS runtime, MC
 
     // Execute real uninstall (keeping workspace safe by default, scheduling app bundle trash)
     calls.length = 0;
-    let detachedArgs: { shellPid: number | null; appBundlePath: string | null; baseDataDir: string | null } | null =
-      null;
+    let detachedArgs: {
+      shellPid: number | null;
+      appBundlePath: string | null;
+      baseDataDir: string | null;
+    } | null = null;
     const realRes = await executeUninstall(
       {
         removeRuntime: true,
@@ -222,9 +237,17 @@ test('inspectUninstallPlan and executeUninstall cleanly remove macOS runtime, MC
 
     assert.equal(realRes.ok, true);
     assert.equal(realRes.willQuit, true);
-    assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'stop hi0-computer'));
-    assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'delete hi0-computer'));
-    assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'image delete hi0-runtime:v1'));
+    assert.ok(
+      calls.some((c) => c.file === 'container' && c.args.join(' ') === 'stop hi0-computer'),
+    );
+    assert.ok(
+      calls.some((c) => c.file === 'container' && c.args.join(' ') === 'delete hi0-computer'),
+    );
+    assert.ok(
+      calls.some(
+        (c) => c.file === 'container' && c.args.join(' ') === 'image delete hi0-runtime:v1',
+      ),
+    );
     assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'system stop'));
 
     // MCP entry, skill, logs & caches are gone; workspace is untouched; baseDataDir deferred to detached helper
@@ -257,7 +280,8 @@ test('executeUninstall supports WSL 2 on Windows and Docker on Linux', async () 
         baseDataDir: join(home, 'AppData', 'Local', 'Hi0'),
         execFn: async (file, args) => {
           winCalls.push(`${file} ${args.join(' ')}`);
-          if (args[0] === '-l') return { ok: true, stdout: 'Ubuntu\r\nHi0Computer\r\n', stderr: '' };
+          if (args[0] === '-l')
+            return { ok: true, stdout: 'Ubuntu\r\nHi0Computer\r\n', stderr: '' };
           return { ok: true, stdout: '', stderr: '' };
         },
       },
@@ -276,7 +300,8 @@ test('executeUninstall supports WSL 2 on Windows and Docker on Linux', async () 
         baseDataDir: join(home, '.local', 'share', 'hi0'),
         execFn: async (file, args) => {
           linuxCalls.push(`${file} ${args.join(' ')}`);
-          if (args[0] === 'ps') return { ok: true, stdout: 'hi0-computer\thi0-runtime:v1\n', stderr: '' };
+          if (args[0] === 'ps')
+            return { ok: true, stdout: 'hi0-computer\thi0-runtime:v1\n', stderr: '' };
           if (args[0] === 'images') return { ok: true, stdout: 'hi0-runtime:v1\n', stderr: '' };
           return { ok: true, stdout: '', stderr: '' };
         },
@@ -394,7 +419,11 @@ test('Windows clean uninstall preserves live WebView2 profile and skips locked E
     writeFileSync(wslDisk, 'vhdx-bytes', 'utf8');
     writeFileSync(lockedLogFile, 'active log\n', 'utf8');
     writeFileSync(unlockedLogFile, 'stale log\n', 'utf8');
-    writeFileSync(spaceConfigFile, '{"initialized":true,"spaceDir":"C:\\\\Users\\\\tester\\\\Hi0"}\n', 'utf8');
+    writeFileSync(
+      spaceConfigFile,
+      '{"initialized":true,"spaceDir":"C:\\\\Users\\\\tester\\\\Hi0"}\n',
+      'utf8',
+    );
 
     const beforePlan = await inspectUninstallPlan({
       platform: 'win32',
@@ -417,7 +446,11 @@ test('Windows clean uninstall preserves live WebView2 profile and skips locked E
 
     const ebusyRm: typeof rmSync = (p, opts) => {
       const target = String(p);
-      if (target === crashpadFile || target === lockedLogFile || target === join(baseDataDir, 'logs')) {
+      if (
+        target === crashpadFile ||
+        target === lockedLogFile ||
+        target === join(baseDataDir, 'logs')
+      ) {
         const err = Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${target}'`), {
           code: 'EBUSY',
         });

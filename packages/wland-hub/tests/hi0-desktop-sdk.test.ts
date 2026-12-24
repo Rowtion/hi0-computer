@@ -213,7 +213,10 @@ return { beforeCount: before.widgetCount, afterCount: cleared.widgetCount };
     const jsData = jsRes.data as { result?: Record<string, unknown> };
     assert.deepEqual(jsData.result, { beforeCount: 1, afterCount: 0 });
     assert.equal(desktopStore.getState().widgets.length, 0);
-    assert.ok(notifications.length >= 4, 'SSE store subscribers must be notified on every desktop mutation');
+    assert.ok(
+      notifications.length >= 4,
+      'SSE store subscribers must be notified on every desktop mutation',
+    );
 
     unsub();
   } finally {

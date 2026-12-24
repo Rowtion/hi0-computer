@@ -3,11 +3,7 @@ import { z } from 'zod';
 export const DEFAULT_HI0_HUB_PORT = 1108;
 export const DEFAULT_HI0_HUB_URL = `http://127.0.0.1:${DEFAULT_HI0_HUB_PORT}`;
 
-export type ControlState =
-  | 'AGENT_CONTROL'
-  | 'HUMAN_TAKEOVER'
-  | 'AWAITING_HUMAN'
-  | 'PAUSED';
+export type ControlState = 'AGENT_CONTROL' | 'HUMAN_TAKEOVER' | 'AWAITING_HUMAN' | 'PAUSED';
 
 export type ActionTier = 'T0' | 'T1' | 'T2' | 'T2.5' | 'T3';
 
@@ -30,14 +26,7 @@ export type ErrorCode =
   | 'SCRIPT_ERROR'
   | 'INTERNAL_ERROR';
 
-export const TakeoverKindSchema = z.enum([
-  'login',
-  '2fa',
-  'captcha',
-  'payment',
-  'review',
-  'other',
-]);
+export const TakeoverKindSchema = z.enum(['login', '2fa', 'captcha', 'payment', 'review', 'other']);
 export type TakeoverKind = z.infer<typeof TakeoverKindSchema>;
 
 export type ChannelKind = 'cdp' | 'atspi' | 'compositor';

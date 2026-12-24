@@ -787,7 +787,9 @@ export class HostConnectorVault {
     return this.metadata.github.processedMentionIds.includes(key);
   }
 
-  recordProcessedGitHubMention(mentionIds: string | readonly string[]): GitHubConnectorPublicStatus {
+  recordProcessedGitHubMention(
+    mentionIds: string | readonly string[],
+  ): GitHubConnectorPublicStatus {
     const list = typeof mentionIds === 'string' ? [mentionIds] : Array.from(mentionIds);
     const merged = normalizeProcessedMentionIds(
       [...this.metadata.github.processedMentionIds, ...list],
@@ -838,8 +840,7 @@ export class HostConnectorVault {
       connected: true,
       actorType: 'agent',
       identityLabel,
-      botUserId:
-        input.botUserId !== undefined ? input.botUserId : this.metadata.slack.botUserId,
+      botUserId: input.botUserId !== undefined ? input.botUserId : this.metadata.slack.botUserId,
       teamName: input.teamName !== undefined ? input.teamName : this.metadata.slack.teamName,
       socketConnected: this.runtimeSlackSocketConnected,
       allowedChannels:

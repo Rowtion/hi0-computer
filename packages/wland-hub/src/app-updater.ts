@@ -41,12 +41,7 @@ function escapeRegExp(value: string): string {
 }
 
 export type AppUpdatePhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'ready_to_restart'
-  | 'applying'
-  | 'error';
+  'idle' | 'downloading' | 'verifying' | 'ready_to_restart' | 'applying' | 'error';
 
 export interface AppUpdateSnapshot {
   phase: AppUpdatePhase;
@@ -186,7 +181,7 @@ export function buildWindowsApplyUpdateScript(params: {
     '}',
     'if (Test-Path $stagedExe) {',
     "  $cleanTargetDir = $targetDir.TrimEnd('\\', '/')",
-    '  $argList = @(\'/VERYSILENT\', \'/SUPPRESSMSGBOXES\', \'/NORESTART\', \'/SP-\', (\'/DIR="\' + $cleanTargetDir + \'"\'), \'/RELAUNCH\')',
+    "  $argList = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR=\"' + $cleanTargetDir + '\"'), '/RELAUNCH')",
     '  try {',
     '    Start-Process -FilePath $stagedExe -ArgumentList $argList -Verb RunAs -Wait -ErrorAction Stop',
     '  } catch {',
@@ -284,7 +279,10 @@ async function defaultExecFile(
   return { stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
 }
 
-function defaultSpawnDetached(scriptPath: string, platform: NodeJS.Platform = process.platform): void {
+function defaultSpawnDetached(
+  scriptPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
   if (platform === 'win32') {
     const child = spawn(
       'powershell.exe',
@@ -362,11 +360,11 @@ export class MacAppUpdater {
     this.expectedWindowsSignerSubject =
       options.expectedWindowsSignerSubject !== undefined
         ? options.expectedWindowsSignerSubject
-        : (process.env.HI0_WINDOWS_SIGNER_SUBJECT?.trim() || null);
+        : process.env.HI0_WINDOWS_SIGNER_SUBJECT?.trim() || null;
     this.expectedWindowsSignerThumbprint =
       options.expectedWindowsSignerThumbprint !== undefined
-        ? (options.expectedWindowsSignerThumbprint?.trim().toUpperCase() || null)
-        : (process.env.HI0_WINDOWS_SIGNER_THUMBPRINT?.trim().toUpperCase() || null);
+        ? options.expectedWindowsSignerThumbprint?.trim().toUpperCase() || null
+        : process.env.HI0_WINDOWS_SIGNER_THUMBPRINT?.trim().toUpperCase() || null;
     this.windowsUpdateHandoffFile =
       options.windowsUpdateHandoffFile !== undefined
         ? options.windowsUpdateHandoffFile?.trim() || null
@@ -468,7 +466,9 @@ export class MacAppUpdater {
       onProgress: ({ downloadedBytes, totalBytes, speedBps }) => {
         const effectiveTotal = totalBytes > 0 ? totalBytes : expectedSize;
         const percent =
-          effectiveTotal > 0 ? Math.min(99, Math.floor((downloadedBytes / effectiveTotal) * 100)) : 0;
+          effectiveTotal > 0
+            ? Math.min(99, Math.floor((downloadedBytes / effectiveTotal) * 100))
+            : 0;
         this.update({
           phase: 'downloading',
           downloadedBytes,
@@ -715,7 +715,9 @@ export class MacAppUpdater {
     }
   }
 
-  private async runWindowsDownloadAndVerify(opts: StartAppUpdateOptions): Promise<AppUpdateSnapshot> {
+  private async runWindowsDownloadAndVerify(
+    opts: StartAppUpdateOptions,
+  ): Promise<AppUpdateSnapshot> {
     const expectedSha = opts.sha256?.trim().toLowerCase() ?? '';
     if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
       this.update({
@@ -775,7 +777,10 @@ export class MacAppUpdater {
       }
 
       verifyWindowsInstallerPe(cachedExePath);
-      if (this.verifyWindowsAuthenticode && (process.platform === 'win32' || this.hasCustomExecFileFn)) {
+      if (
+        this.verifyWindowsAuthenticode &&
+        (process.platform === 'win32' || this.hasCustomExecFileFn)
+      ) {
         await this.verifyWindowsInstallerSignature(cachedExePath);
       }
 

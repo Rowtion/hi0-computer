@@ -23,7 +23,10 @@ export function detectClientHostOs(): ClientHostOs {
 }
 
 export function isWindowsDesktopShell(): boolean {
-  if (typeof document !== 'undefined' && document.documentElement?.dataset?.hi0Shell === 'windows') {
+  if (
+    typeof document !== 'undefined' &&
+    document.documentElement?.dataset?.hi0Shell === 'windows'
+  ) {
     return true;
   }
   if (typeof window !== 'undefined' && window.hi0Native?.platform === 'windows') {

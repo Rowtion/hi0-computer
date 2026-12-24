@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdirSync,
-  renameSync,
-  rmSync,
-  statSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   computeFileSha256,
@@ -22,13 +16,7 @@ export const WSL2_MODERN_MSI_VERSION = '2.7.14.0';
 export const WSL2_MODERN_MSI_FILENAME = `wsl-${WSL2_MODERN_MSI_VERSION}-x64.msi`;
 
 export type WslInstallPhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'installing'
-  | 'done'
-  | 'needs_reboot'
-  | 'error';
+  'idle' | 'downloading' | 'verifying' | 'installing' | 'done' | 'needs_reboot' | 'error';
 
 export interface WslInstallSnapshot {
   phase: WslInstallPhase;
@@ -200,7 +188,9 @@ export class WslRuntimeInstaller {
             onProgress: ({ downloadedBytes, totalBytes, speedBps }) => {
               const effectiveTotal = totalBytes > 0 ? totalBytes : this.expectedSizeBytes;
               const percent =
-                effectiveTotal > 0 ? Math.min(99, Math.floor((downloadedBytes / effectiveTotal) * 100)) : 0;
+                effectiveTotal > 0
+                  ? Math.min(99, Math.floor((downloadedBytes / effectiveTotal) * 100))
+                  : 0;
               this.update({
                 phase: 'downloading',
                 downloadedBytes,
@@ -244,7 +234,9 @@ export class WslRuntimeInstaller {
           });
           const actual = await computeFileSha256(partPath);
           if (actual !== this.expectedSha256) {
-            throw new Error(`SHA-256 mismatch (${actual.slice(0, 12)} != ${this.expectedSha256.slice(0, 12)})`);
+            throw new Error(
+              `SHA-256 mismatch (${actual.slice(0, 12)} != ${this.expectedSha256.slice(0, 12)})`,
+            );
           }
 
           rmSync(msiPath, { force: true });

@@ -224,11 +224,7 @@ function shallowEqualLaunchIssues(
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (
-      a[i].code !== b[i].code ||
-      a[i].app !== b[i].app ||
-      a[i].detectedAt !== b[i].detectedAt
-    ) {
+    if (a[i].code !== b[i].code || a[i].app !== b[i].app || a[i].detectedAt !== b[i].detectedAt) {
       return false;
     }
   }
@@ -310,7 +306,9 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
         : null
       : snapshot.bootstrapPhase;
   const nextWorkspaceDir =
-    typeof vm?.workspaceDir === 'string' && vm.workspaceDir ? vm.workspaceDir : snapshot.workspaceDir;
+    typeof vm?.workspaceDir === 'string' && vm.workspaceDir
+      ? vm.workspaceDir
+      : snapshot.workspaceDir;
   const nextFirewallActive =
     vm?.firewallActive !== undefined ? Boolean(vm.firewallActive) : snapshot.firewallActive;
   const rawBlocked = Array.isArray(vm?.blockedCidrs) ? vm.blockedCidrs : snapshot.blockedCidrs;
@@ -322,12 +320,12 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
     snapshot.egressMode,
   );
 
-  const rawResources = vm?.resources === undefined ? snapshot.resources : vm.resources ?? null;
+  const rawResources = vm?.resources === undefined ? snapshot.resources : (vm.resources ?? null);
   const nextResources = shallowEqualResources(snapshot.resources, rawResources)
     ? snapshot.resources
     : rawResources;
 
-  const rawGpu = vm?.gpu === undefined ? snapshot.gpu : vm.gpu ?? null;
+  const rawGpu = vm?.gpu === undefined ? snapshot.gpu : (vm.gpu ?? null);
   const nextGpu = shallowEqualGpu(snapshot.gpu, rawGpu) ? snapshot.gpu : rawGpu;
 
   let candidateApps = snapshot.apps;

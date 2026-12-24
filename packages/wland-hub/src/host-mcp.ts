@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
@@ -84,15 +91,15 @@ function parseTomlTableHeaderSegments(rawHeader: string): string[] {
   const segments: string[] = [];
   let cur = '';
   let quote: '"' | "'" | null = null;
-  let escape = false;
+  let escaped = false;
   for (let i = 0; i < rawHeader.length; i += 1) {
     const ch = rawHeader[i];
     if (quote) {
-      if (escape) {
+      if (escaped) {
         cur += ch;
-        escape = false;
+        escaped = false;
       } else if (quote === '"' && ch === '\\') {
-        escape = true;
+        escaped = true;
       } else if (ch === quote) {
         quote = null;
       } else {
@@ -136,7 +143,12 @@ export function removeTomlMcpServer(content: string, serverNames: readonly strin
       out.push(line);
     }
   }
-  return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + (out.length > 0 ? '\n' : '');
+  return (
+    out
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trimEnd() + (out.length > 0 ? '\n' : '')
+  );
 }
 
 function parseTomlStringValue(rawValue: string): string | undefined {
@@ -145,19 +157,19 @@ function parseTomlStringValue(rawValue: string): string | undefined {
   const quote = trimmed[0];
   if (quote === '"') {
     let out = '';
-    let escape = false;
+    let escaped = false;
     for (let i = 1; i < trimmed.length; i += 1) {
       const ch = trimmed[i];
-      if (escape) {
+      if (escaped) {
         if (ch === 'n') out += '\n';
         else if (ch === 'r') out += '\r';
         else if (ch === 't') out += '\t';
         else out += ch;
-        escape = false;
+        escaped = false;
         continue;
       }
       if (ch === '\\') {
-        escape = true;
+        escaped = true;
         continue;
       }
       if (ch === '"') {
@@ -240,7 +252,10 @@ export function inspectTomlMcpServer(
     if (!trimmed || trimmed.startsWith('#')) continue;
     const eqIdx = trimmed.indexOf('=');
     if (eqIdx <= 0) continue;
-    const rawKey = trimmed.slice(0, eqIdx).trim().replace(/^['"]|['"]$/g, '');
+    const rawKey = trimmed
+      .slice(0, eqIdx)
+      .trim()
+      .replace(/^['"]|['"]$/g, '');
     const keyLower = rawKey.toLowerCase();
     const rawRhs = trimmed.slice(eqIdx + 1);
     const val = parseTomlStringValue(rawRhs);
@@ -342,16 +357,16 @@ function writeFileAtomic(filePath: string, content: string): void {
 function stripJsonComments(input: string): string {
   let out = '';
   let inString = false;
-  let escape = false;
+  let escaped = false;
   for (let i = 0; i < input.length; i += 1) {
     const ch = input[i];
     const next = input[i + 1];
     if (inString) {
       out += ch;
-      if (escape) {
-        escape = false;
+      if (escaped) {
+        escaped = false;
       } else if (ch === '\\') {
-        escape = true;
+        escaped = true;
       } else if (ch === '"') {
         inString = false;
       }
@@ -440,7 +455,8 @@ function inspectJsonMcpServerAt(
           Array.isArray(entry.args) && typeof entry.args[0] === 'string' && entry.args[0].trim()
             ? entry.args[0].trim()
             : undefined;
-        const url = typeof entry.url === 'string' && entry.url.trim() ? entry.url.trim() : undefined;
+        const url =
+          typeof entry.url === 'string' && entry.url.trim() ? entry.url.trim() : undefined;
         const hasUrl = Boolean(url);
         const envObj =
           entry.env && typeof entry.env === 'object' && !Array.isArray(entry.env)
@@ -648,7 +664,10 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
       join(home, '.gemini', 'config', 'mcp_config.json'),
       '/Applications/Antigravity.app',
       '/Applications/Antigravity IDE.app',
-      ...winProgramPaths(home, ['Antigravity\\Antigravity.exe', 'Antigravity IDE\\Antigravity.exe']),
+      ...winProgramPaths(home, [
+        'Antigravity\\Antigravity.exe',
+        'Antigravity IDE\\Antigravity.exe',
+      ]),
     ],
     buildJsonEntry: (ctx) => stdioEntry(ctx),
     buildManualCommand: (ctx) =>
@@ -928,7 +947,9 @@ export class HostMcpRegistry {
         const rawConfigured = inspected.hubUrl ?? inspected.url;
         const configuredOrigin = parseNormalizedHubOrigin(rawConfigured);
         const urlMatches = inspected.hubUrl
-          ? Boolean(configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key)
+          ? Boolean(
+              configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key,
+            )
           : !inspected.hasUrl && (!expectedOrigin || expectedOrigin.port === DEFAULT_HI0_HUB_PORT);
         const commandBroken = Boolean(
           inspected.command &&
@@ -969,7 +990,10 @@ export class HostMcpRegistry {
       // HTTP transport: entry must specify a URL whose origin/port matches this Hub and valid token
       const configuredOrigin = parseNormalizedHubOrigin(inspected.url);
       const urlMatches = Boolean(
-        inspected.hasUrl && configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key,
+        inspected.hasUrl &&
+          configuredOrigin &&
+          expectedOrigin &&
+          configuredOrigin.key === expectedOrigin.key,
       );
       if (urlMatches && tokenMatches) {
         return {
@@ -995,7 +1019,9 @@ export class HostMcpRegistry {
         present: true,
         connected: false,
         needsUpgrade: true,
-        ...(fallbackStale.configuredHubUrl ? { configuredHubUrl: fallbackStale.configuredHubUrl } : {}),
+        ...(fallbackStale.configuredHubUrl
+          ? { configuredHubUrl: fallbackStale.configuredHubUrl }
+          : {}),
         ...(fallbackStale.token ? { token: fallbackStale.token } : {}),
         isLoopbackUrl: fallbackStale.isLoopbackUrl,
       };
@@ -1080,8 +1106,7 @@ export class HostMcpRegistry {
       if (entry.needsUpgrade) {
         if (!entry.isLoopbackUrl) continue;
         try {
-          const token =
-            options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
+          const token = options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
           this.install(id, { token });
           upgraded.push(id);
         } catch (err) {
@@ -1143,8 +1168,7 @@ export class HostMcpRegistry {
       const entry = this.inspectClientEntry(id);
       if (!entry.needsUpgrade || !entry.isLoopbackUrl) continue;
       try {
-        const token =
-          options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
+        const token = options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
         this.install(id, { token });
         migrated.push(id);
       } catch (err) {
@@ -1179,8 +1203,7 @@ export class HostMcpRegistry {
       const obj = readJsonObject(cfg);
       const keyPath = def.jsonKeyPath ?? ['mcpServers'];
       const rawEntry = def.buildJsonEntry ? def.buildJsonEntry(ctx) : { url: ctx.endpoint };
-      const entry =
-        def.transport === 'http' ? withHttpBearerHeader(rawEntry, ctx.token) : rawEntry;
+      const entry = def.transport === 'http' ? withHttpBearerHeader(rawEntry, ctx.token) : rawEntry;
       setNestedServerEntry(obj, keyPath, entry);
       writeFileAtomic(cfg, `${JSON.stringify(obj, null, 2)}\n`);
 

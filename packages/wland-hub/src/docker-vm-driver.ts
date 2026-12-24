@@ -3,11 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { getDefaultGuestArch } from './platform.js';
-import {
-  BaseHttpGuestVmDriver,
-  type GuestExecSpec,
-  type VmDriverOptions,
-} from './vm-driver.js';
+import { BaseHttpGuestVmDriver, type GuestExecSpec, type VmDriverOptions } from './vm-driver.js';
 import { buildGuestCapLockedUserExecArgs } from './vm-exec-security.js';
 
 const execFileAsync = promisify(execFile);
@@ -81,7 +77,10 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
     if (typeof process.getgid === 'function') {
       args.push('-e', `HI0_HOST_GID=${process.getgid()}`);
     }
-    args.push('-e', `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || 'auto').trim() || 'auto'}`);
+    args.push(
+      '-e',
+      `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || 'auto').trim() || 'auto'}`,
+    );
     if (this.launcherToken) {
       args.push('-e', `HI0_LAUNCHER_TOKEN=${this.launcherToken}`);
     }

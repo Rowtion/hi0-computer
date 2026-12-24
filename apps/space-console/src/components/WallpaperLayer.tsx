@@ -18,6 +18,7 @@ export function WallpaperLayer({ theme }: WallpaperLayerProps) {
   const [layers, setLayers] = useState<Array<{ id: number; item: ShownWallpaper }>>([]);
   const seqRef = useRef(0);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     startWallpaperEngine(theme);
   }, []);
@@ -49,7 +50,9 @@ export function WallpaperLayer({ theme }: WallpaperLayerProps) {
               draggable={false}
               style={item.css ? { background: item.css } : undefined}
               className={
-                incoming ? 'hi0-wallpaper__layer hi0-wallpaper__img hi0-wallpaper__layer--in' : 'hi0-wallpaper__layer hi0-wallpaper__img'
+                incoming
+                  ? 'hi0-wallpaper__layer hi0-wallpaper__img hi0-wallpaper__layer--in'
+                  : 'hi0-wallpaper__layer hi0-wallpaper__img'
               }
             />
           );

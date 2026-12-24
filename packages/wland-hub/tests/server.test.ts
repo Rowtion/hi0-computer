@@ -58,7 +58,11 @@ test('hub persists, serves, and deletes custom wallpapers', async () => {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const emptyRes = await fetch(`${hub.url}/api/wallpaper`, { headers: authHeaders });
     assert.equal(emptyRes.status, 200);
-    const emptyBody = (await emptyRes.json()) as { ok: boolean; hasCustom: boolean; url: string | null };
+    const emptyBody = (await emptyRes.json()) as {
+      ok: boolean;
+      hasCustom: boolean;
+      url: string | null;
+    };
     assert.equal(emptyBody.ok, true);
     assert.equal(emptyBody.hasCustom, false);
     assert.equal(emptyBody.url, null);
@@ -84,11 +88,17 @@ test('hub persists, serves, and deletes custom wallpapers', async () => {
     assert.equal(imgRes.status, 200);
     assert.equal(imgRes.headers.get('content-type'), 'image/png');
     assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
-    assert.match(imgRes.headers.get('content-security-policy') ?? '', /default-src 'none'; sandbox/);
+    assert.match(
+      imgRes.headers.get('content-security-policy') ?? '',
+      /default-src 'none'; sandbox/,
+    );
     const fetched = Buffer.from(await imgRes.arrayBuffer());
     assert.deepEqual(fetched, pngBytes);
 
-    const delRes = await fetch(`${hub.url}/api/wallpaper`, { method: 'DELETE', headers: authHeaders });
+    const delRes = await fetch(`${hub.url}/api/wallpaper`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
     assert.equal(delRes.status, 200);
     const delBody = (await delRes.json()) as { hasCustom: boolean; url: string | null };
     assert.equal(delBody.hasCustom, false);
@@ -117,7 +127,11 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const toolsRes = await fetch(`${hub.url}/api/mcp/tools`, { headers: authHeaders });
     assert.equal(toolsRes.status, 200);
-    const toolsBody = (await toolsRes.json()) as { ok: boolean; mode?: string; tools: Array<{ name: string }> };
+    const toolsBody = (await toolsRes.json()) as {
+      ok: boolean;
+      mode?: string;
+      tools: Array<{ name: string }>;
+    };
     assert.equal(toolsBody.mode, 'code');
     assert.deepEqual(
       toolsBody.tools.map((t) => t.name),
@@ -210,7 +224,11 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
     },
     async execShell(
       command: string,
-      opts?: { cwd?: string; timeoutMs?: number; onChunk?: (s: 'stdout' | 'stderr', c: string) => void },
+      opts?: {
+        cwd?: string;
+        timeoutMs?: number;
+        onChunk?: (s: 'stdout' | 'stderr', c: string) => void;
+      },
     ) {
       opts?.onChunk?.('stdout', 'step 1 running\n');
       await new Promise((r) => setTimeout(r, 130));
@@ -252,7 +270,12 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
   try {
     const infoRes = await fetch(`${hub.url}/api/mcp/connect-info`, { headers: authHeaders });
     assert.equal(infoRes.status, 200);
-    const infoBody = (await infoRes.json()) as { ok: boolean; httpUrl: string; toolCount: number; mcpToolMode?: string };
+    const infoBody = (await infoRes.json()) as {
+      ok: boolean;
+      httpUrl: string;
+      toolCount: number;
+      mcpToolMode?: string;
+    };
     assert.equal(infoBody.ok, true);
     assert.equal(infoBody.httpUrl, `${hub.url}/mcp`);
     assert.equal(infoBody.mcpToolMode, 'code');
@@ -346,8 +369,14 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
 
     await new Promise((r) => setTimeout(r, 80));
 
-    assert.ok(activityEvents.some((e) => e.type === 'activity.blocked' && e.client === 'claude-code'));
-    assert.ok(activityEvents.some((e) => e.type === 'activity.chunk' && String(e.chunk).includes('step 1 running')));
+    assert.ok(
+      activityEvents.some((e) => e.type === 'activity.blocked' && e.client === 'claude-code'),
+    );
+    assert.ok(
+      activityEvents.some(
+        (e) => e.type === 'activity.chunk' && String(e.chunk).includes('step 1 running'),
+      ),
+    );
     const doneEv = activityEvents.find(
       (e) =>
         e.type === 'activity.done' &&
@@ -398,9 +427,42 @@ test('computeCenteredStripLayout centers active window and flanks neighbors symm
 
 test('ShadowCompositor preserves manual move/resize geometry across arrangeStrip until restore', async () => {
   const shadow = new ShadowCompositor({ upstreamWsUrl: 'ws://127.0.0.1:1/ws' });
-  const winA = { key: 'c1s1', appId: 'chromium', title: 'Dash', x: 128, y: 36, width: 1024, height: 680, focused: true, minimized: false, maximized: false, hidden: false, conn: 1, surface: 1, z: 1 };
-  const winB = { key: 'c2s1', appId: 'foot', title: 'Code', x: 218, y: 36, width: 844, height: 680, focused: false, minimized: false, maximized: false, hidden: false, conn: 2, surface: 1, z: 2 };
-  const byKey = new Map([[winA.key, winA], [winB.key, winB]]);
+  const winA = {
+    key: 'c1s1',
+    appId: 'chromium',
+    title: 'Dash',
+    x: 128,
+    y: 36,
+    width: 1024,
+    height: 680,
+    focused: true,
+    minimized: false,
+    maximized: false,
+    hidden: false,
+    conn: 1,
+    surface: 1,
+    z: 1,
+  };
+  const winB = {
+    key: 'c2s1',
+    appId: 'foot',
+    title: 'Code',
+    x: 218,
+    y: 36,
+    width: 844,
+    height: 680,
+    focused: false,
+    minimized: false,
+    maximized: false,
+    hidden: false,
+    conn: 2,
+    surface: 1,
+    z: 2,
+  };
+  const byKey = new Map([
+    [winA.key, winA],
+    [winB.key, winB],
+  ]);
   const fakeHl = {
     windows: () => [winA, winB],
     window: (k: string) => byKey.get(k),
@@ -408,11 +470,17 @@ test('ShadowCompositor preserves manual move/resize geometry across arrangeStrip
     raise: () => {},
     move: (k: string, x: number, y: number) => {
       const w = byKey.get(k);
-      if (w) { w.x = x; w.y = y; }
+      if (w) {
+        w.x = x;
+        w.y = y;
+      }
     },
     resize: (k: string, width: number, height: number) => {
       const w = byKey.get(k);
-      if (w) { w.width = width; w.height = height; }
+      if (w) {
+        w.width = width;
+        w.height = height;
+      }
     },
     setMaximized: () => {},
     minimize: () => {},
@@ -449,16 +517,36 @@ test('ShadowCompositor preserves manual move/resize geometry across arrangeStrip
 
 test('describeMcpToolCall emits structured i18n keys and English fallbacks with zero hardcoded Chinese', () => {
   const cases = [
-    { tool: 'app_list' as const, input: {}, key: 'activity.tool.appList', summary: 'Check status & windows' },
-    { tool: 'app_launch' as const, input: { app: 'chromium' }, key: 'activity.tool.appLaunch', summary: 'Open chromium' },
+    {
+      tool: 'app_list' as const,
+      input: {},
+      key: 'activity.tool.appList',
+      summary: 'Check status & windows',
+    },
+    {
+      tool: 'app_launch' as const,
+      input: { app: 'chromium' },
+      key: 'activity.tool.appLaunch',
+      summary: 'Open chromium',
+    },
     {
       tool: 'app_launch' as const,
       input: { app: 'chromium', args: ['file:///workspace/out/realtime_metrics_dashboard.html'] },
       key: 'activity.tool.appLaunchWithArg',
       summary: 'Open chromium realtime_metrics_dashboard.html',
     },
-    { tool: 'ui_observe' as const, input: {}, key: 'activity.tool.observePage', summary: 'Inspect UI tree · page' },
-    { tool: 'ui_observe' as const, input: { app: 'gimp' }, key: 'activity.tool.observeTarget', summary: 'Inspect UI tree · gimp' },
+    {
+      tool: 'ui_observe' as const,
+      input: {},
+      key: 'activity.tool.observePage',
+      summary: 'Inspect UI tree · page',
+    },
+    {
+      tool: 'ui_observe' as const,
+      input: { app: 'gimp' },
+      key: 'activity.tool.observeTarget',
+      summary: 'Inspect UI tree · gimp',
+    },
     {
       tool: 'ui_pointer' as const,
       input: { action: 'stroke', strokes: [[{ x: 1, y: 2 }], [{ x: 3, y: 4 }]] },
@@ -471,7 +559,12 @@ test('describeMcpToolCall emits structured i18n keys and English fallbacks with 
       key: 'activity.tool.screenshotSave',
       summary: 'Screenshot (window) → /workspace/out/a.png',
     },
-    { tool: 'ui_wait' as const, input: { settled: true }, key: 'activity.tool.waitSettled', summary: 'Wait for UI to settle' },
+    {
+      tool: 'ui_wait' as const,
+      input: { settled: true },
+      key: 'activity.tool.waitSettled',
+      summary: 'Wait for UI to settle',
+    },
     {
       tool: 'workspace_files' as const,
       input: { action: 'write', path: '/workspace/out/notes.md' },
@@ -484,7 +577,12 @@ test('describeMcpToolCall emits structured i18n keys and English fallbacks with 
       key: 'activity.tool.bgJobWithId',
       summary: 'Background job status · job-1',
     },
-    { tool: 'human_takeover' as const, input: { reason: 'CAPTCHA' }, key: 'activity.tool.takeoverReason', summary: 'Request takeover · CAPTCHA' },
+    {
+      tool: 'human_takeover' as const,
+      input: { reason: 'CAPTCHA' },
+      key: 'activity.tool.takeoverReason',
+      summary: 'Request takeover · CAPTCHA',
+    },
   ];
 
   for (const c of cases) {
@@ -633,7 +731,10 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     }).then((r) => r.json() as Promise<{ ok: boolean; data?: Record<string, unknown> }>);
 
     // Wait briefly until hub transitions to AWAITING_HUMAN with waitingExternalTakeover = true
-    let statusBody: { control?: { state: string; epoch: number }; waitingExternalTakeover?: boolean } = {};
+    let statusBody: {
+      control?: { state: string; epoch: number };
+      waitingExternalTakeover?: boolean;
+    } = {};
     for (let i = 0; i < 30; i += 1) {
       const stRes = await fetch(`${hub.url}/api/status`);
       statusBody = (await stRes.json()) as typeof statusBody;
@@ -680,7 +781,10 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
         input: { kind: '2fa', reason: 'Enter 2FA code', timeoutSeconds: 0.08 },
       }),
     });
-    const timeoutBody = (await timeoutRes.json()) as { ok: boolean; data?: Record<string, unknown> };
+    const timeoutBody = (await timeoutRes.json()) as {
+      ok: boolean;
+      data?: Record<string, unknown>;
+    };
     assert.equal(timeoutBody.ok, true);
     assert.equal(timeoutBody.data?.status, 'still_waiting');
     assert.equal(timeoutBody.data?.state, 'AWAITING_HUMAN');
@@ -717,7 +821,11 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
 
 test('PUT /api/wallpaper/state persists shared wallpaper across standalone and plugin windows and broadcasts wallpaper.changed', async () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'hi0-wp-sync-'));
-  const hub = await createHubServer({ port: 0, baseDataDir: baseDir, wallpaperDir: join(baseDir, 'wp') });
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: baseDir,
+    wallpaperDir: join(baseDir, 'wp'),
+  });
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const ws = new WebSocket(
@@ -729,7 +837,10 @@ test('PUT /api/wallpaper/state persists shared wallpaper across standalone and p
     });
 
     const receivedEvent = new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Timed out waiting for wallpaper.changed')), 3000);
+      const timer = setTimeout(
+        () => reject(new Error('Timed out waiting for wallpaper.changed')),
+        3000,
+      );
       ws.on('message', (raw) => {
         const msg = JSON.parse(String(raw)) as Record<string, unknown>;
         if (msg.type === 'wallpaper.changed') {

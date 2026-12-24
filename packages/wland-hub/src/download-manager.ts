@@ -209,11 +209,7 @@ export async function downloadSingleStream(
   const rangeTotal = parseContentRangeTotal(res.headers.get('content-range'));
   const totalBytes =
     rangeTotal ??
-    (contentLength > 0
-      ? writeStartOffset + contentLength
-      : expectedSize > 0
-        ? expectedSize
-        : 0);
+    (contentLength > 0 ? writeStartOffset + contentLength : expectedSize > 0 ? expectedSize : 0);
 
   const fileStream = createWriteStream(options.destPath, {
     flags: isPartial ? 'a' : 'w',

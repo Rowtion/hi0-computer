@@ -1,12 +1,5 @@
 import assert from 'node:assert/strict';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -48,7 +41,11 @@ test('bundled skills/hi0-computer/SKILL.md exists with valid frontmatter and SDK
   for (const manifestPath of manifestPaths) {
     assert.equal(existsSync(manifestPath), true, `Missing plugin manifest: ${manifestPath}`);
     const raw = readFileSync(manifestPath, 'utf8');
-    assert.doesNotMatch(raw, /\/Users\//, `Plugin manifest must not contain personal paths: ${manifestPath}`);
+    assert.doesNotMatch(
+      raw,
+      /\/Users\//,
+      `Plugin manifest must not contain personal paths: ${manifestPath}`,
+    );
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     assert.equal(typeof parsed, 'object');
   }
@@ -85,7 +82,9 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
 
     assert.equal(existsSync(join(home, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), true);
     assert.equal(
-      existsSync(join(home, '.agents', 'skills', 'hi0-computer', 'references', 'sdk-and-recipes.md')),
+      existsSync(
+        join(home, '.agents', 'skills', 'hi0-computer', 'references', 'sdk-and-recipes.md'),
+      ),
       true,
     );
     assert.equal(existsSync(join(home, '.claude', 'skills', 'hi0-computer', 'SKILL.md')), true);
@@ -95,7 +94,9 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
     const second = runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
     assert.equal(second.ok, true);
     assert.ok(second.clients.some((c) => c.id === 'codex' && c.status === 'already_connected'));
-    assert.ok(second.clients.some((c) => c.id === 'claude-code' && c.status === 'already_connected'));
+    assert.ok(
+      second.clients.some((c) => c.id === 'claude-code' && c.status === 'already_connected'),
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -132,7 +133,10 @@ test('installHi0Skill refuses writing through existing or dangling symlinks', ()
   const home = makeTempHome();
   try {
     mkdirSync(join(home, '.agents', 'skills'), { recursive: true });
-    symlinkSync(join(home, 'nonexistent-escape-target'), join(home, '.agents', 'skills', 'hi0-computer'));
+    symlinkSync(
+      join(home, 'nonexistent-escape-target'),
+      join(home, '.agents', 'skills', 'hi0-computer'),
+    );
 
     const res = installHi0Skill({
       sourceDir: resolveBundledSkillSourceDir(),
@@ -306,7 +310,11 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
         return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
       }
       if (file === 'container' && args[0] === 'list') {
-        return { ok: true, stdout: 'ID IMAGE STATE\nhi0-computer hi0-runtime:v1 stopped\n', stderr: '' };
+        return {
+          ok: true,
+          stdout: 'ID IMAGE STATE\nhi0-computer hi0-runtime:v1 stopped\n',
+          stderr: '',
+        };
       }
       if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
         return { ok: true, stdout: 'NAME TAG DIGEST\nhi0-runtime v1 sha256:123\n', stderr: '' };
@@ -349,7 +357,10 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
     assert.equal(execJson.dryRun, false);
     assert.equal(existsSync(join(home, '.agents', 'skills', 'hi0-computer')), false);
     assert.equal(existsSync(baseDataDir), false);
-    assert.equal(readFileSync(join(home, '.codex', 'config.toml'), 'utf8').includes('[mcp_servers.hi0]'), false);
+    assert.equal(
+      readFileSync(join(home, '.codex', 'config.toml'), 'utf8').includes('[mcp_servers.hi0]'),
+      false,
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

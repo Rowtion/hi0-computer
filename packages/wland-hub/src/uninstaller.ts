@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
+  type Dirent,
   existsSync,
   lstatSync,
   readdirSync,
@@ -128,7 +129,13 @@ export interface UninstallerDeps {
 
 const DEFAULT_VM_NAME = 'hi0-computer';
 const DEFAULT_IMAGE_NAME = 'hi0-runtime:v1';
-const REPO_SENTINEL_FILES = ['.git', 'package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod'] as const;
+const REPO_SENTINEL_FILES = [
+  '.git',
+  'package.json',
+  'Cargo.toml',
+  'pyproject.toml',
+  'go.mod',
+] as const;
 const WIN_ACTIVE_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
 
 function resolveWslExecutableForWin(env: NodeJS.ProcessEnv): string {
@@ -146,11 +153,17 @@ function makeDefaultExecFn(
   env: NodeJS.ProcessEnv,
 ): (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult> {
   const toolEnv =
-    platform === 'win32' ? { ...buildHostToolEnv(env, platform), WSL_UTF8: '1' } : buildHostToolEnv(env, platform);
+    platform === 'win32'
+      ? { ...buildHostToolEnv(env, platform), WSL_UTF8: '1' }
+      : buildHostToolEnv(env, platform);
   return (file, args, timeoutMs = 15_000) => {
     const resolvedFile =
       platform === 'win32' && file === 'wsl.exe' ? resolveWslExecutableForWin(env) : file;
-    return execFileAsync(resolvedFile, args, { timeout: timeoutMs, env: toolEnv, windowsHide: true })
+    return execFileAsync(resolvedFile, args, {
+      timeout: timeoutMs,
+      env: toolEnv,
+      windowsHide: true,
+    })
       .then(({ stdout, stderr }) => ({
         ok: true,
         stdout: String(stdout ?? '').trim(),
@@ -187,7 +200,7 @@ function computeDirBytesBounded(targetPath: string, maxEntries = 4000): number {
   const stack = [targetPath];
   while (stack.length > 0 && seen < maxEntries) {
     const dir = stack.pop()!;
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -229,7 +242,7 @@ function inspectAppDataEntry(
     return { path: targetPath, exists: false, bytes: 0 };
   }
   if (options.platform === 'win32' && options.isPrimaryBaseDataDir && st.isDirectory()) {
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(targetPath, { withFileTypes: true });
     } catch {
@@ -290,7 +303,7 @@ export function removeAppDataTree(
       if (!est.isDirectory()) {
         return; // Active file handle held by running Windows process (skip cleanly)
       }
-      let children;
+      let children: Dirent[];
       try {
         children = readdirSync(entryPath, { withFileTypes: true });
       } catch {
@@ -315,7 +328,7 @@ export function removeAppDataTree(
     return;
   }
 
-  let children;
+  let children: Dirent[];
   try {
     children = readdirSync(targetPath, { withFileTypes: true });
   } catch (err) {
@@ -459,7 +472,14 @@ export function resolveHostAppDataPaths(options: {
     push(join(homeDir, 'Library', 'WebKit', EXPECTED_BUNDLE_IDENTIFIER));
     push(join(homeDir, 'Library', 'HTTPStorages', EXPECTED_BUNDLE_IDENTIFIER));
     push(join(homeDir, 'Library', 'Preferences', `${EXPECTED_BUNDLE_IDENTIFIER}.plist`));
-    push(join(homeDir, 'Library', 'Saved Application State', `${EXPECTED_BUNDLE_IDENTIFIER}.savedState`));
+    push(
+      join(
+        homeDir,
+        'Library',
+        'Saved Application State',
+        `${EXPECTED_BUNDLE_IDENTIFIER}.savedState`,
+      ),
+    );
   } else if (platform === 'linux') {
     const xdgCache = options.env?.XDG_CACHE_HOME || join(homeDir, '.cache');
     push(join(xdgCache, 'hi0'));
@@ -519,11 +539,7 @@ function parseDockerContainerIds(stdout: string, vmName: string): string[] {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const [name, image] = trimmed.split('\t');
-    if (
-      name === vmName ||
-      name === 'hi0-computer' ||
-      (image && /hi0-runtime/i.test(image))
-    ) {
+    if (name === vmName || name === 'hi0-computer' || (image && /hi0-runtime/i.test(image))) {
       ids.add(name);
     }
   }
@@ -598,9 +614,7 @@ export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<
   const vmName = deps.vmName ?? env.HI0_VM_NAME ?? DEFAULT_VM_NAME;
   const imageName = deps.imageName ?? env.HI0_VM_IMAGE ?? DEFAULT_IMAGE_NAME;
   const baseDataDir =
-    deps.baseDataDir ??
-    env.HI0_DATA_DIR ??
-    getDefaultBaseDataDir({ platform, homeDir });
+    deps.baseDataDir ?? env.HI0_DATA_DIR ?? getDefaultBaseDataDir({ platform, homeDir });
   const hubUrl = (deps.hubUrl ?? env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL).replace(/\/+$/, '');
   const execFn = deps.execFn ?? makeDefaultExecFn(platform, env);
 
@@ -690,12 +704,9 @@ export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<
 
   const explicitBundleCandidate =
     deps.appBundlePath !== undefined ? deps.appBundlePath : env.HI0_APP_BUNDLE_PATH;
-  const appBundlePath = resolveRemovableMacAppBundle(
-    explicitBundleCandidate,
-    homeDir,
-    platform,
-    { searchSystemApplications: deps.homeDir === undefined },
-  );
+  const appBundlePath = resolveRemovableMacAppBundle(explicitBundleCandidate, homeDir, platform, {
+    searchSystemApplications: deps.homeDir === undefined,
+  });
 
   return {
     platform,
@@ -744,7 +755,11 @@ export async function executeUninstall(
   if (removeRuntime) {
     if (plan.runtimeKind === 'apple-container') {
       if (plan.containers.length === 0) {
-        steps.push({ id: 'runtime-containers', status: 'skipped', detail: 'No Hi0 containers found' });
+        steps.push({
+          id: 'runtime-containers',
+          status: 'skipped',
+          detail: 'No Hi0 containers found',
+        });
       } else if (dryRun) {
         steps.push({
           id: 'runtime-containers',
@@ -772,7 +787,11 @@ export async function executeUninstall(
       }
 
       if (plan.images.length === 0) {
-        steps.push({ id: 'runtime-images', status: 'skipped', detail: 'No hi0-runtime images found' });
+        steps.push({
+          id: 'runtime-images',
+          status: 'skipped',
+          detail: 'No hi0-runtime images found',
+        });
       } else if (dryRun) {
         steps.push({
           id: 'runtime-images',
@@ -830,7 +849,11 @@ export async function executeUninstall(
     } else {
       const bin = plan.runtimeKind === 'podman' ? 'podman' : 'docker';
       if (plan.containers.length === 0 && plan.images.length === 0) {
-        steps.push({ id: 'runtime-oci', status: 'skipped', detail: `No Hi0 ${bin} containers or images found` });
+        steps.push({
+          id: 'runtime-oci',
+          status: 'skipped',
+          detail: `No Hi0 ${bin} containers or images found`,
+        });
       } else if (dryRun) {
         steps.push({
           id: 'runtime-oci',
@@ -861,7 +884,11 @@ export async function executeUninstall(
   }
 
   // 1b. Optional: stop Apple container background engine
-  if (stopContainerEngine && plan.runtimeKind === 'apple-container' && plan.appleContainerInstalled) {
+  if (
+    stopContainerEngine &&
+    plan.runtimeKind === 'apple-container' &&
+    plan.appleContainerInstalled
+  ) {
     if (dryRun) {
       steps.push({
         id: 'container-engine',
@@ -907,7 +934,11 @@ export async function executeUninstall(
       }
     }
     if (plan.connectedMcpClients.length === 0) {
-      steps.push({ id: 'mcp-configs', status: 'skipped', detail: 'No connected MCP client entries found' });
+      steps.push({
+        id: 'mcp-configs',
+        status: 'skipped',
+        detail: 'No connected MCP client entries found',
+      });
     } else if (dryRun) {
       steps.push({
         id: 'mcp-configs',
@@ -941,7 +972,11 @@ export async function executeUninstall(
     }
 
     if (plan.installedSkillDirs.length === 0) {
-      steps.push({ id: 'agent-skills', status: 'skipped', detail: 'No installed hi0-computer skills found' });
+      steps.push({
+        id: 'agent-skills',
+        status: 'skipped',
+        detail: 'No installed hi0-computer skills found',
+      });
     } else if (dryRun) {
       steps.push({
         id: 'agent-skills',
@@ -1004,13 +1039,19 @@ export async function executeUninstall(
   }
 
   // 4. App data, caches & WebKit state
-  const existingDataPaths = plan.appDataPaths.filter((item) => item.exists).map((item) => item.path);
+  const existingDataPaths = plan.appDataPaths
+    .filter((item) => item.exists)
+    .map((item) => item.path);
   const deferBaseDataDir = removeAppBundle && Boolean(plan.appBundlePath);
   const primaryDataDir = plan.appDataPaths[0]?.path ?? null;
 
   if (removeAppData) {
     if (existingDataPaths.length === 0) {
-      steps.push({ id: 'app-data', status: 'skipped', detail: 'No Hi0 app data or cache directories found' });
+      steps.push({
+        id: 'app-data',
+        status: 'skipped',
+        detail: 'No Hi0 app data or cache directories found',
+      });
     } else if (dryRun) {
       steps.push({
         id: 'app-data',

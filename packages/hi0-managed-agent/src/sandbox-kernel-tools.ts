@@ -234,9 +234,11 @@ async function enforceControlGate(backend: SandboxExecutionBackend): Promise<voi
   }
 }
 
-async function loadAllowedSandboxRoots(
-  backend: SandboxExecutionBackend,
-): Promise<{ workspace: AllowedSandboxRoot; projects: Map<string, AllowedSandboxRoot>; all: AllowedSandboxRoot[] }> {
+async function loadAllowedSandboxRoots(backend: SandboxExecutionBackend): Promise<{
+  workspace: AllowedSandboxRoot;
+  projects: Map<string, AllowedSandboxRoot>;
+  all: AllowedSandboxRoot[];
+}> {
   const rawWs = await backend.getWorkspaceRoot();
   const trimmedWs = typeof rawWs === 'string' ? rawWs.trim() : '';
   if (!trimmedWs) {
@@ -270,7 +272,12 @@ async function loadAllowedSandboxRoots(
   for (const item of linkedList) {
     if (!item || typeof item.mountName !== 'string' || typeof item.hostPath !== 'string') continue;
     const mountName = item.mountName.trim();
-    if (!mountName || mountName === '.' || mountName === '..' || !/^[A-Za-z0-9._-]+$/.test(mountName)) {
+    if (
+      !mountName ||
+      mountName === '.' ||
+      mountName === '..' ||
+      !/^[A-Za-z0-9._-]+$/.test(mountName)
+    ) {
       continue;
     }
     const hostAbs = resolve(item.hostPath);
@@ -327,7 +334,12 @@ async function resolveSandboxedPath(
   if (raw.includes('\0')) {
     throw new SandboxJailError('SANDBOX_PATH_ESCAPED', 'Null byte in path is forbidden.');
   }
-  if (/^[A-Za-z]:[\\/]/.test(raw) || /^[A-Za-z]:$/.test(raw) || raw.startsWith('\\\\') || raw.startsWith('//')) {
+  if (
+    /^[A-Za-z]:[\\/]/.test(raw) ||
+    /^[A-Za-z]:$/.test(raw) ||
+    raw.startsWith('\\\\') ||
+    raw.startsWith('//')
+  ) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
       `Host OS path "${raw}" is forbidden; paths must stay within /workspace or linked /projects/<name>.`,
@@ -364,10 +376,7 @@ async function resolveSandboxedPath(
       const slashIdx = afterProjects.indexOf('/');
       const mountName = slashIdx === -1 ? afterProjects : afterProjects.slice(0, slashIdx);
       if (!mountName || mountName === '.' || mountName === '..') {
-        throw new SandboxJailError(
-          'SANDBOX_PATH_ESCAPED',
-          `Path "${raw}" escapes sandbox roots.`,
-        );
+        throw new SandboxJailError('SANDBOX_PATH_ESCAPED', `Path "${raw}" escapes sandbox roots.`);
       }
       const linked = projects.get(mountName);
       if (!linked) {
@@ -588,7 +597,12 @@ function detectImageMimeType(filePath: string, headerBuf: Buffer): string | null
   ) {
     return 'image/png';
   }
-  if (headerBuf.length >= 3 && headerBuf[0] === 0xff && headerBuf[1] === 0xd8 && headerBuf[2] === 0xff) {
+  if (
+    headerBuf.length >= 3 &&
+    headerBuf[0] === 0xff &&
+    headerBuf[1] === 0xd8 &&
+    headerBuf[2] === 0xff
+  ) {
     return 'image/jpeg';
   }
   if (
@@ -654,7 +668,10 @@ function readRegularFileBytes(
   try {
     const fst = fstatSync(fd);
     if (!fst.isFile()) {
-      throw new SandboxJailError('INVALID_INPUT', 'Target changed during open and is not a regular file.');
+      throw new SandboxJailError(
+        'INVALID_INPUT',
+        'Target changed during open and is not a regular file.',
+      );
     }
     if (options?.failIfLargerThan !== undefined && fst.size > options.failIfLargerThan) {
       throw new SandboxJailError(
@@ -663,7 +680,9 @@ function readRegularFileBytes(
       );
     }
     const toRead =
-      options?.maxBytes !== undefined ? Math.min(fst.size, Math.max(0, options.maxBytes)) : fst.size;
+      options?.maxBytes !== undefined
+        ? Math.min(fst.size, Math.max(0, options.maxBytes))
+        : fst.size;
     const buf = Buffer.allocUnsafe(toRead);
     let offset = 0;
     while (offset < toRead) {
@@ -774,10 +793,7 @@ function atomicWriteSandboxFile(
     `.${leafName}.hi0tmp.${process.pid}.${randomBytes(6).toString('hex')}`,
   );
   const openFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    fsConstants.O_EXCL |
-    (fsConstants.O_NOFOLLOW ?? 0);
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
 
   const fd = openSync(tmpPath, openFlags, mode);
   let closed = false;
@@ -874,7 +890,10 @@ export function trimUtf8TailBuffer(buf: Buffer, maxBytes: number): string {
 /**
  * Head + tail UTF-8 byte-budget formatter guaranteeing `Buffer.byteLength(output, 'utf8') <= maxBytes`.
  */
-export function truncateHeadTailUtf8(text: string, maxBytes: number): {
+export function truncateHeadTailUtf8(
+  text: string,
+  maxBytes: number,
+): {
   text: string;
   truncated: boolean;
   originalBytes: number;
@@ -971,7 +990,10 @@ class HeadTailByteRing {
       return;
     }
     const keepOld = this.tailCap - buf.length;
-    this.tailBuf = Buffer.concat([this.tailBuf.subarray(this.tailBuf.length - keepOld), buf], this.tailCap);
+    this.tailBuf = Buffer.concat(
+      [this.tailBuf.subarray(this.tailBuf.length - keepOld), buf],
+      this.tailCap,
+    );
   }
 
   getTotalBytes(): number {
@@ -1215,10 +1237,7 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
-function emitActivity(
-  backend: SandboxExecutionBackend,
-  event: SandboxToolActivityEvent,
-): void {
+function emitActivity(backend: SandboxExecutionBackend, event: SandboxToolActivityEvent): void {
   try {
     backend.onActivity?.(event);
   } catch {
@@ -1259,7 +1278,10 @@ function formatBoundedShellOutput(
   }
 
   const labelOverhead = 48;
-  const remaining = Math.max(256, maxTotalBytes - Buffer.byteLength(header, 'utf8') - labelOverhead);
+  const remaining = Math.max(
+    256,
+    maxTotalBytes - Buffer.byteLength(header, 'utf8') - labelOverhead,
+  );
 
   let stdoutBudget = remaining;
   let stderrBudget = 0;
@@ -1401,7 +1423,8 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
       properties: {
         path: {
           type: 'string',
-          description: 'File path relative to /workspace (or /workspace/... or /projects/<name>/...).',
+          description:
+            'File path relative to /workspace (or /workspace/... or /projects/<name>/...).',
         },
         start_line: {
           type: 'integer',
@@ -1570,12 +1593,14 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         },
         path: {
           type: 'string',
-          description: 'Optional directory inside /workspace or /projects/<name> (defaults to /workspace).',
+          description:
+            'Optional directory inside /workspace or /projects/<name> (defaults to /workspace).',
         },
         mode: {
           type: 'string',
           enum: ['matches', 'count'],
-          description: 'Return listed file paths ("matches", default, max 200) or total match count ("count").',
+          description:
+            'Return listed file paths ("matches", default, max 200) or total match count ("count").',
         },
       },
       required: ['pattern'],
@@ -1677,7 +1702,8 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         },
         path: {
           type: 'string',
-          description: 'Optional directory or single file path inside /workspace or /projects/<name>.',
+          description:
+            'Optional directory or single file path inside /workspace or /projects/<name>.',
         },
         include: {
           type: 'string',
@@ -1715,7 +1741,8 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
     },
     execute: wrapTool(
       'grep_files',
-      (input) => `grep_files "${typeof input.pattern === 'string' ? input.pattern.slice(0, 48) : ''}"`,
+      (input) =>
+        `grep_files "${typeof input.pattern === 'string' ? input.pattern.slice(0, 48) : ''}"`,
       async (input, context) => {
         if (typeof input.pattern !== 'string' || input.pattern.length === 0) {
           throw new SandboxJailError(
@@ -1778,7 +1805,12 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const needle = caseInsensitive ? input.pattern.toLowerCase() : input.pattern;
         const mode =
           input.mode === 'files_with_matches' || input.mode === 'count' ? input.mode : 'matches';
-        const headLimit = clampInt(input.head_limit, DEFAULT_GREP_HEAD_LIMIT, 1, MAX_GREP_HEAD_LIMIT);
+        const headLimit = clampInt(
+          input.head_limit,
+          DEFAULT_GREP_HEAD_LIMIT,
+          1,
+          MAX_GREP_HEAD_LIMIT,
+        );
         const offset = clampInt(input.offset, 0, 0, 1_000_000);
         const contextLines = clampInt(input.context_lines, 0, 0, MAX_GREP_CONTEXT_LINES);
 
@@ -1848,7 +1880,9 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
                 for (let c = startCtx; c <= endCtx; c += 1) {
                   const sepChar = hitSet.has(c) ? ':' : '-';
                   const textLine = (lines[c] ?? '').slice(0, 500);
-                  blockLines.push(`${candidate.virtualPath}${sepChar}${c + 1}${sepChar} ${textLine}`);
+                  blockLines.push(
+                    `${candidate.virtualPath}${sepChar}${c + 1}${sepChar} ${textLine}`,
+                  );
                 }
                 matchBlocks.push(blockLines.join('\n'));
               }
@@ -1902,7 +1936,8 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         },
         old_string: {
           type: 'string',
-          description: 'Exact existing text to replace (must be non-empty and match uniquely unless replace_all is true).',
+          description:
+            'Exact existing text to replace (must be non-empty and match uniquely unless replace_all is true).',
         },
         new_string: {
           type: 'string',
@@ -1930,7 +1965,10 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           );
         }
         if (typeof input.new_string !== 'string') {
-          throw new SandboxJailError('INVALID_INPUT', '`new_string` must be a string for edit_file.');
+          throw new SandboxJailError(
+            'INVALID_INPUT',
+            '`new_string` must be a string for edit_file.',
+          );
         }
         if (input.old_string === input.new_string) {
           throw new SandboxJailError(
@@ -2039,7 +2077,10 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           throw new SandboxJailError('INVALID_INPUT', '`path` is required for write_file.');
         }
         if (typeof input.content !== 'string') {
-          throw new SandboxJailError('INVALID_INPUT', '`content` string is required for write_file.');
+          throw new SandboxJailError(
+            'INVALID_INPUT',
+            '`content` string is required for write_file.',
+          );
         }
 
         const resolved = await resolveSandboxedPath(backend, input.path, {
@@ -2089,10 +2130,14 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
     },
     execute: wrapTool(
       'shell',
-      (input) => `shell ${typeof input.command === 'string' ? input.command.slice(0, 64) : ''}`.trim(),
+      (input) =>
+        `shell ${typeof input.command === 'string' ? input.command.slice(0, 64) : ''}`.trim(),
       async (input, context) => {
         if (typeof input.command !== 'string' || !input.command.trim()) {
-          throw new SandboxJailError('INVALID_INPUT', '`command` must be a non-empty string for shell.');
+          throw new SandboxJailError(
+            'INVALID_INPUT',
+            '`command` must be a non-empty string for shell.',
+          );
         }
         if (context.signal?.aborted) {
           throw new SandboxJailError('CANCELLED', 'Shell command cancelled before execution.');
@@ -2230,12 +2275,5 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
     ),
   };
 
-  return [
-    readFileTool,
-    globFilesTool,
-    grepFilesTool,
-    editFileTool,
-    writeFileTool,
-    shellTool,
-  ];
+  return [readFileTool, globFilesTool, grepFilesTool, editFileTool, writeFileTool, shellTool];
 }

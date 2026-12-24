@@ -15,7 +15,11 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
-import { CODE_MODE_READY_PREFIX, CODE_MODE_RPC_PREFIX, CODE_MODE_EXIT_PREFIX } from '../src/code-mode-sdk.js';
+import {
+  CODE_MODE_READY_PREFIX,
+  CODE_MODE_RPC_PREFIX,
+  CODE_MODE_EXIT_PREFIX,
+} from '../src/code-mode-sdk.js';
 import { DisplayMux, FRAME_CALL, FRAME_EVENT } from '../src/display-mux.js';
 import { resolveStdioScriptPath } from '../src/hi0-cli.js';
 import { deflateSync } from 'node:zlib';
@@ -64,10 +68,7 @@ function makeSolidPng(width: number, height: number, r: number, g: number, b: nu
   ]);
 }
 import { InputArbiter } from '../src/index.js';
-import {
-  MCP_APP_EXTENSION_ID,
-  MCP_APP_MIME_TYPE,
-} from '../src/mcp-app.js';
+import { MCP_APP_EXTENSION_ID, MCP_APP_MIME_TYPE } from '../src/mcp-app.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
 import { SpaceConfigManager } from '../src/space-config.js';
@@ -130,7 +131,11 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp block retired hidden polling tools &
     const roRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ id: 'ro-viewer', displayName: 'Readonly Bot', trustLevel: 'readonly' }),
+      body: JSON.stringify({
+        id: 'ro-viewer',
+        displayName: 'Readonly Bot',
+        trustLevel: 'readonly',
+      }),
     });
     assert.equal(roRes.status, 200);
     const roJson = (await roRes.json()) as { token: string };
@@ -149,7 +154,13 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp block retired hidden polling tools &
     assert.equal(existsSync(join(wsDir, 'out', 'pwn.txt')), false);
 
     // 2. Unauthenticated / revoked-token callers MUST be blocked on retired hidden tools & V1 primitives
-    for (const hiddenTool of ['hi0_app_frame', 'hi0_app_control', 'hi0_app_input', 'hi0_present_rpc', 'shell_exec']) {
+    for (const hiddenTool of [
+      'hi0_app_frame',
+      'hi0_app_control',
+      'hi0_app_input',
+      'hi0_present_rpc',
+      'shell_exec',
+    ]) {
       const badTokRes = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
         headers: {
@@ -183,7 +194,13 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp block retired hidden polling tools &
     });
     const collabSid = collabInit.headers.get('mcp-session-id')!;
 
-    for (const blockedName of ['hi0_app_frame', 'hi0_app_control', 'hi0_app_input', 'shell_exec', 'workspace_files']) {
+    for (const blockedName of [
+      'hi0_app_frame',
+      'hi0_app_control',
+      'hi0_app_input',
+      'shell_exec',
+      'workspace_files',
+    ]) {
       const blockedRes = await fetch(`${hub.url}/mcp`, {
         method: 'POST',
         headers: {
@@ -321,8 +338,16 @@ test('P0-6 & P0-8: VmDriver boot HI0_EGRESS_* env vars and UTF-8 safe 4MiB execS
     assert.equal(execRes.exitCode, 0);
     assert.equal((execRes as { stdoutTruncated?: boolean }).stdoutTruncated, true);
     assert.ok(Buffer.byteLength(execRes.stdout, 'utf8') <= 4 * 1024 * 1024);
-    assert.equal(execRes.stdout.includes('\uFFFD'), false, 'Must not contain UTF-8 replacement character');
-    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(execRes.stdout), false, 'Must not contain lone UTF-16 surrogates');
+    assert.equal(
+      execRes.stdout.includes('\uFFFD'),
+      false,
+      'Must not contain UTF-8 replacement character',
+    );
+    assert.equal(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(execRes.stdout),
+      false,
+      'Must not contain lone UTF-16 surrogates',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -347,7 +372,11 @@ os.write(1, payload[4096:])
       onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
     });
     assert.equal(splitUtf8Res.ok, true, splitUtf8Res.stderrTail);
-    assert.equal(splitUtf8Res.stdoutTail.includes('\uFFFD'), false, 'Incremental decoder must not corrupt split UTF-8');
+    assert.equal(
+      splitUtf8Res.stdoutTail.includes('\uFFFD'),
+      false,
+      'Incremental decoder must not corrupt split UTF-8',
+    );
     assert.match(splitUtf8Res.stdoutTail, /中🚀ok/);
 
     // 2. >3.8MiB RPC payload fails fast with PAYLOAD_TOO_LARGE instead of deadlocking
@@ -439,7 +468,7 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
   let cdpEvaluatedForMask = false;
   const fakeShadow = {
     isConnected: () => true,
-    ensureConnected: async () => ({} as never),
+    ensureConnected: async () => ({}) as never,
     getCommitSeq: () => 1,
     getViewport: () => ({ width: 1280, height: 800 }),
     windows: () => [
@@ -508,7 +537,13 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
       launchApp: async () => ({ ok: true }),
       execShell: async (_cmd, opts) => {
         opts?.onChunk?.('stdout', 'bg log line\n');
-        return { exitCode: 0, stdout: 'bg log line\n', stderr: '', cwd: '/workspace', user: 'shelluser' };
+        return {
+          exitCode: 0,
+          stdout: 'bg log line\n',
+          stderr: '',
+          cwd: '/workspace',
+          user: 'shelluser',
+        };
       },
       cdpTargets: async () => [
         { targetId: 't-login', type: 'page', title: 'Sign In', url: 'https://example.com/login' },
@@ -676,11 +711,15 @@ test('P1-1, P1-2, P2-2 & P2-5: HTTP 206 Range on /api/space/file, retired same-o
     });
     assert.equal(badRangeRes.status, 416);
 
-    const retiredPreview = await fetch(`${hub.url}/api/space/preview/out/clip.mp4`, { headers: authHeaders });
+    const retiredPreview = await fetch(`${hub.url}/api/space/preview/out/clip.mp4`, {
+      headers: authHeaders,
+    });
     assert.equal(retiredPreview.status, 410);
 
     // Live GET /api/space/text still works
-    const liveText = await fetch(`${hub.url}/api/space/text?path=out/note.txt`, { headers: authHeaders });
+    const liveText = await fetch(`${hub.url}/api/space/text?path=out/note.txt`, {
+      headers: authHeaders,
+    });
     assert.equal(liveText.status, 200);
 
     // All retired dead routes return 404
@@ -723,7 +762,11 @@ test('P1-1, P1-2, P2-2 & P2-5: HTTP 206 Range on /api/space/file, retired same-o
             : { 'Content-Type': 'application/json', ...authHeaders },
         body: method === 'GET' || method === 'DELETE' ? undefined : '{}',
       });
-      assert.equal(r.status, 404, `Expected retired route ${method} ${path} to return 404, got ${r.status}`);
+      assert.equal(
+        r.status,
+        404,
+        `Expected retired route ${method} ${path} to return 404, got ${r.status}`,
+      );
     }
   } finally {
     await hub.close();
@@ -849,7 +892,9 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
           releaseClipboardWipe = r;
         });
       },
-      cdpTargets: async () => [{ targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.org' }],
+      cdpTargets: async () => [
+        { targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.org' },
+      ],
       cdpCommand: async () => ({ ok: true, targetId: 'T1', result: {} }),
     },
   });
@@ -888,28 +933,28 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     assert.equal(hub.arbiter.getSnapshot().locked, false);
     assert.equal(Boolean(hub.arbiter.getSnapshot().idleYielded), false);
 
-    const blockedObs = (await hub.runMcpTool(
-      'ui_observe',
-      {},
-      { trustedInternalAdmin: true },
-    )) as { ok: boolean; error?: { code?: string } };
+    const blockedObs = (await hub.runMcpTool('ui_observe', {}, { trustedInternalAdmin: true })) as {
+      ok: boolean;
+      error?: { code?: string };
+    };
     assert.equal(blockedObs.ok, false);
     assert.equal(blockedObs.error?.code, 'HUMAN_IN_CONTROL');
     assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
 
     // Non-visual background tool still works during casual takeover
-    const bgRes = (await hub.runMcpTool(
-      'app_list',
-      {},
-      { trustedInternalAdmin: true },
-    )) as { ok: boolean };
+    const bgRes = (await hub.runMcpTool('app_list', {}, { trustedInternalAdmin: true })) as {
+      ok: boolean;
+    };
     assert.equal(bgRes.ok, true);
     assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
 
     // 3. P0-6b: Async handback lock race: clicking locked Take Over mid-clipboard-wipe MUST abort handback!
     clipboardWipeStarted = false;
     releaseClipboardWipe = null;
-    const handbackPromise = fetch(`${hub.url}/api/control/handback`, { method: 'POST', headers: authHeaders });
+    const handbackPromise = fetch(`${hub.url}/api/control/handback`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     await new Promise<void>((resolveWait) => {
       const check = () => (clipboardWipeStarted ? resolveWait() : setTimeout(check, 5));
       check();
@@ -978,7 +1023,10 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     }
     assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
 
-    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST', headers: authHeaders });
+    const pauseRes = await fetch(`${hub.url}/api/control/pause`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(pauseRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
 
@@ -1023,7 +1071,13 @@ test('P1-1: Hub canForwardResize blocks mcp-console side-pane resizes during AGE
       return { width, height, dpr };
     },
     closeAll: async () => ({ ok: true, tabs: [], activeTargetId: null }),
-    captureScreenshot: async () => ({ ok: true, dataBase64: '', mimeType: 'image/png', width: 1280, height: 800 }),
+    captureScreenshot: async () => ({
+      ok: true,
+      dataBase64: '',
+      mimeType: 'image/png',
+      width: 1280,
+      height: 800,
+    }),
     subscribeFrames: () => () => {},
     subscribeState: () => () => {},
     dispatchInput: async () => ({ ok: true }),
@@ -1182,7 +1236,11 @@ test('Takeover cancellation (REST disconnect + /mcp notifications/cancelled) and
       await new Promise((r) => setTimeout(r, 15));
     }
     const afterAbort = hub.arbiter.getSnapshot();
-    assert.equal(afterAbort.state, 'HUMAN_TAKEOVER', 'Aborting human_takeover HTTP call must exit AWAITING_HUMAN immediately');
+    assert.equal(
+      afterAbort.state,
+      'HUMAN_TAKEOVER',
+      'Aborting human_takeover HTTP call must exit AWAITING_HUMAN immediately',
+    );
     assert.equal(afterAbort.locked, false);
     assert.equal(afterAbort.idleYielded, true);
     assert.ok(afterAbort.epoch > epochBeforeAbort);
@@ -1250,14 +1308,24 @@ test('Takeover cancellation (REST disconnect + /mcp notifications/cancelled) and
     assert.equal(cancelledHttpRes.status, 202);
 
     // 3. PAUSED -> /api/control/resume under autoYieldOnAgentTask settles to unlocked Idle (not ghost AGENT_CONTROL)
-    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST', headers: authHeaders });
+    const pauseRes = await fetch(`${hub.url}/api/control/pause`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(pauseRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
 
-    const resumeRes = await fetch(`${hub.url}/api/control/resume`, { method: 'POST', headers: authHeaders });
+    const resumeRes = await fetch(`${hub.url}/api/control/resume`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(resumeRes.status, 200);
     const afterResume = hub.arbiter.getSnapshot();
-    assert.equal(afterResume.state, 'HUMAN_TAKEOVER', 'Resuming PAUSED with no active external agent must settle to unlocked Idle');
+    assert.equal(
+      afterResume.state,
+      'HUMAN_TAKEOVER',
+      'Resuming PAUSED with no active external agent must settle to unlocked Idle',
+    );
     assert.equal(afterResume.locked, false);
     assert.equal(afterResume.idleYielded, true);
 

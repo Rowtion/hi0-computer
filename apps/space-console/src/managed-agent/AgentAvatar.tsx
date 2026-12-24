@@ -57,7 +57,7 @@ export function AgentAvatar({
               offset="100%"
               stopColor={style.silhouette === 'nebula' ? 'rgb(96 185 255)' : 'rgb(139 92 246)'}
               stopOpacity={String(
-                Math.min(0.32, style.mistSoftness * (style.silhouette === 'nebula' ? 0.36 : 0.20)),
+                Math.min(0.32, style.mistSoftness * (style.silhouette === 'nebula' ? 0.36 : 0.2)),
               )}
             />
           </linearGradient>

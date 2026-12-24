@@ -67,8 +67,7 @@ export function formatActivitySummary(
   if (spec && typeof spec.key === 'string' && spec.key.trim()) {
     let params = spec.params;
     if (
-      (spec.key === 'activity.tool.pointerCoords' ||
-        spec.key === 'activity.tool.pointerAction') &&
+      (spec.key === 'activity.tool.pointerCoords' || spec.key === 'activity.tool.pointerAction') &&
       params &&
       typeof params.action === 'string' &&
       KNOWN_POINTER_VERBS.has(params.action)

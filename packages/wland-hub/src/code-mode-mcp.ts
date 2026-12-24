@@ -61,7 +61,7 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   {
     name: 'hi0_execute',
     description:
-      'PRIMARY EXECUTION ENGINE (Hi0 Code Mode). Run a Python script (default, always preinstalled with `uv`) inside the isolated pure-Wayland Hi0 Linux container (passwordless cap-locked `sudo`, `foot` terminal, Host GPU Browser) with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.desktop.*`, `hi0.phase(title)`, `hi0.deliver(path, title)`, `hi0.result(val)`). Keep continuous multi-step GUI/browser workflows inside ONE Python script (checking `hi0.ui.observe` or `hi0.ui.screenshot()[\'dataBase64\']` inside Python rather than splitting into many small LLM roundtrips), and set includeScreenshot=true on completion for visual verification. Publish ONLY final user-facing deliverables via `hi0.deliver(path, title)` in the user language.',
+      "PRIMARY EXECUTION ENGINE (Hi0 Code Mode). Run a Python script (default, always preinstalled with `uv`) inside the isolated pure-Wayland Hi0 Linux container (passwordless cap-locked `sudo`, `foot` terminal, Host GPU Browser) with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.desktop.*`, `hi0.phase(title)`, `hi0.deliver(path, title)`, `hi0.result(val)`). Keep continuous multi-step GUI/browser workflows inside ONE Python script (checking `hi0.ui.observe` or `hi0.ui.screenshot()['dataBase64']` inside Python rather than splitting into many small LLM roundtrips), and set includeScreenshot=true on completion for visual verification. Publish ONLY final user-facing deliverables via `hi0.deliver(path, title)` in the user language.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -78,11 +78,13 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
         },
         title: {
           type: 'string',
-          description: 'Short human-readable milestone title matching the user conversation language.',
+          description:
+            'Short human-readable milestone title matching the user conversation language.',
         },
         cwd: {
           type: 'string',
-          description: 'Optional working directory inside container (/workspace or /projects/<name>).',
+          description:
+            'Optional working directory inside container (/workspace or /projects/<name>).',
         },
         workspacePath: {
           type: 'string',

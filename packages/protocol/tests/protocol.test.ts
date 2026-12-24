@@ -22,28 +22,29 @@ import {
 
 test('MCP_TOOL_NAMES, CODE_MODE_TOOL_NAMES, and ALL_MCP_TOOL_NAMES satisfy set and ordering invariants', () => {
   assert.equal(MCP_TOOL_NAMES.length, 12);
-  assert.deepEqual([...MCP_TOOL_NAMES], [
-    'app_list',
-    'app_launch',
-    'app_window',
-    'ui_observe',
-    'ui_act',
-    'ui_pointer',
-    'ui_type',
-    'ui_screenshot',
-    'ui_wait',
-    'shell_exec',
-    'workspace_files',
-    'human_takeover',
-  ]);
+  assert.deepEqual(
+    [...MCP_TOOL_NAMES],
+    [
+      'app_list',
+      'app_launch',
+      'app_window',
+      'ui_observe',
+      'ui_act',
+      'ui_pointer',
+      'ui_type',
+      'ui_screenshot',
+      'ui_wait',
+      'shell_exec',
+      'workspace_files',
+      'human_takeover',
+    ],
+  );
 
   assert.equal(CODE_MODE_TOOL_NAMES.length, 4);
-  assert.deepEqual([...CODE_MODE_TOOL_NAMES], [
-    'hi0_search',
-    'hi0_execute',
-    'hi0_screenshot',
-    'human_takeover',
-  ]);
+  assert.deepEqual(
+    [...CODE_MODE_TOOL_NAMES],
+    ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+  );
 
   assert.equal(new Set(MCP_TOOL_NAMES).size, MCP_TOOL_NAMES.length);
   assert.equal(new Set(CODE_MODE_TOOL_NAMES).size, CODE_MODE_TOOL_NAMES.length);
@@ -116,7 +117,10 @@ test('HubClientCommandSchema validates all 6 discriminated variants and rejects 
   const invalidCommands: ReadonlyArray<{ label: string; payload: unknown }> = [
     { label: 'unknown command type', payload: { type: 'control.force_unlock', clientId: 'c1' } },
     { label: 'empty clientId on takeover', payload: { type: 'control.takeover', clientId: '' } },
-    { label: 'non-boolean locked', payload: { type: 'control.takeover', clientId: 'c1', locked: 'yes' } },
+    {
+      label: 'non-boolean locked',
+      payload: { type: 'control.takeover', clientId: 'c1', locked: 'yes' },
+    },
     { label: 'empty clientId on handback', payload: { type: 'control.handback', clientId: '' } },
     { label: 'empty clientId on pause', payload: { type: 'control.pause', clientId: '' } },
     { label: 'empty clientId on resume', payload: { type: 'control.resume', clientId: '' } },
@@ -127,7 +131,14 @@ test('HubClientCommandSchema validates all 6 discriminated variants and rejects 
     },
     {
       label: 'non-integer z on window.geometry_update',
-      payload: { type: 'window.geometry_update', clientId: 'c1', windowId: 'w1', x: 0, y: 0, z: 2.5 },
+      payload: {
+        type: 'window.geometry_update',
+        clientId: 'c1',
+        windowId: 'w1',
+        x: 0,
+        y: 0,
+        z: 2.5,
+      },
     },
   ];
 
@@ -178,38 +189,36 @@ test('package self-reference resolves live TypeScript source under hi0-source ex
 });
 
 test('Managed Agent protocol enums and event discriminated union cover all canonical variants', () => {
-  assert.deepEqual([...MANAGED_PROVIDER_IDS], [
-    'anthropic',
-    'openai',
-    'gemini',
-    'gateway',
-    'openrouter',
-    'deepseek',
-    'zai',
-    'moonshot',
-    'qwen',
-    'custom',
-    'ollama',
-    'lmstudio',
-    'codex',
-    'grok',
-  ]);
+  assert.deepEqual(
+    [...MANAGED_PROVIDER_IDS],
+    [
+      'anthropic',
+      'openai',
+      'gemini',
+      'gateway',
+      'openrouter',
+      'deepseek',
+      'zai',
+      'moonshot',
+      'qwen',
+      'custom',
+      'ollama',
+      'lmstudio',
+      'codex',
+      'grok',
+    ],
+  );
   assert.deepEqual([...MANAGED_AUTH_KINDS], ['api_key', 'oauth', 'optional_key']);
   assert.deepEqual([...MANAGED_EFFORT_MODES], ['auto_fast', 'low', 'medium', 'high']);
-  assert.deepEqual([...MANAGED_SESSION_STATUSES], [
-    'idle',
-    'running',
-    'waiting_human',
-    'waiting_question',
-    'cancelled',
-    'error',
-  ]);
+  assert.deepEqual(
+    [...MANAGED_SESSION_STATUSES],
+    ['idle', 'running', 'waiting_human', 'waiting_question', 'cancelled', 'error'],
+  );
   assert.deepEqual([...MANAGED_INPUT_MODES], ['auto', 'prompt', 'steer', 'followup', 'ask']);
-  assert.deepEqual([...MANAGED_TURN_HEARTBEAT_PHASES], [
-    'thinking',
-    'generating_tool',
-    'executing_tool',
-  ]);
+  assert.deepEqual(
+    [...MANAGED_TURN_HEARTBEAT_PHASES],
+    ['thinking', 'generating_tool', 'executing_tool'],
+  );
 
   for (const id of MANAGED_PROVIDER_IDS) {
     assert.equal(ManagedProviderIdSchema.parse(id), id);
@@ -233,7 +242,14 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
         updatedAt: 1000,
       },
     },
-    { type: 'turn.started', seq: 2, sessionId: 'sess_1', timestamp: 1001, turnId: 't1', mode: 'prompt' },
+    {
+      type: 'turn.started',
+      seq: 2,
+      sessionId: 'sess_1',
+      timestamp: 1001,
+      turnId: 't1',
+      mode: 'prompt',
+    },
     { type: 'text.delta', seq: 3, sessionId: 'sess_1', timestamp: 1002, delta: 'Hello' },
     { type: 'thought.delta', seq: 4, sessionId: 'sess_1', timestamp: 1003, delta: 'Thinking...' },
     {
@@ -248,7 +264,13 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
       seq: 6,
       sessionId: 'sess_1',
       timestamp: 1005,
-      tool: { callId: 'c1', toolName: 'read_file', status: 'completed', startedAt: 1004, endedAt: 1005 },
+      tool: {
+        callId: 'c1',
+        toolName: 'read_file',
+        status: 'completed',
+        startedAt: 1004,
+        endedAt: 1005,
+      },
     },
     {
       type: 'question.asked',
@@ -271,9 +293,28 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
       action: 'answered',
       answers: { q1: '3000' },
     },
-    { type: 'steer.accepted', seq: 9, sessionId: 'sess_1', timestamp: 1008, text: 'Use TypeScript' },
-    { type: 'turn.completed', seq: 10, sessionId: 'sess_1', timestamp: 1009, stopReason: 'end_turn' },
-    { type: 'turn.failed', seq: 11, sessionId: 'sess_1', timestamp: 1010, error: 'Cancelled', cancelled: true },
+    {
+      type: 'steer.accepted',
+      seq: 9,
+      sessionId: 'sess_1',
+      timestamp: 1008,
+      text: 'Use TypeScript',
+    },
+    {
+      type: 'turn.completed',
+      seq: 10,
+      sessionId: 'sess_1',
+      timestamp: 1009,
+      stopReason: 'end_turn',
+    },
+    {
+      type: 'turn.failed',
+      seq: 11,
+      sessionId: 'sess_1',
+      timestamp: 1010,
+      error: 'Cancelled',
+      cancelled: true,
+    },
     {
       type: 'turn.heartbeat',
       seq: 12,

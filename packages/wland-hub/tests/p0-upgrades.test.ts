@@ -59,14 +59,35 @@ test('P0-4: hi0 skills list and get print version-matched discovery stub and ful
 
 test('P0-2: compact window and observe snapshots drastically cut size and resolve @w refs', () => {
   const windows = [
-    { windowId: 'c1:s1', appId: 'chromium', title: 'Example Domain', x: 0, y: 0, width: 1280, height: 800, focused: true },
-    { windowId: 'c2:s2', appId: 'vscode', title: 'hi0-computer', x: 0, y: 0, width: 640, height: 800, focused: false },
+    {
+      windowId: 'c1:s1',
+      appId: 'chromium',
+      title: 'Example Domain',
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 800,
+      focused: true,
+    },
+    {
+      windowId: 'c2:s2',
+      appId: 'vscode',
+      title: 'hi0-computer',
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 800,
+      focused: false,
+    },
   ];
   const winFormatted = formatCompactWindows(windows);
   assert.equal(winFormatted.refs.length, 2);
   assert.equal(winFormatted.refs[0]?.ref, '@w1');
   assert.equal(winFormatted.refs[1]?.ref, '@w2');
-  assert.match(winFormatted.text, /^window @w1 \[chromium\] "Example Domain" focused=true 1280x800@0,0/m);
+  assert.match(
+    winFormatted.text,
+    /^window @w1 \[chromium\] "Example Domain" focused=true 1280x800@0,0/m,
+  );
   assert.match(winFormatted.text, /^window @w2 \[vscode\] "hi0-computer" 640x800@0,0/m);
 
   assert.equal(parseCompactWindowRef('@w1'), 0);
@@ -152,7 +173,10 @@ test('P0-3: network egress sanitization rejects injection, localhost, and privat
   );
   assert.deepEqual(normalized, ['github.com', 'pypi.org', '*.npmjs.org']);
 
-  const policy = normalizeNetworkEgressPolicy({ mode: 'allowlist', allowedDomains: ['example.com'] });
+  const policy = normalizeNetworkEgressPolicy({
+    mode: 'allowlist',
+    allowedDomains: ['example.com'],
+  });
   assert.deepEqual(policy, { mode: 'allowlist', allowedDomains: ['example.com'] });
 });
 
@@ -166,7 +190,13 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress and persists 
       return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081 };
     },
     async status() {
-      return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081, apps: [] };
+      return {
+        running: true,
+        vmName: 'test-vm',
+        displayPort: 48080,
+        launcherPort: 48081,
+        apps: [],
+      };
     },
     async reset() {
       return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081 };
@@ -225,7 +255,10 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress and persists 
     assert.deepEqual(putJson.preferences.network.allowedDomains, ['api.github.com', 'pypi.org']);
     assert.equal(putJson.egressStatus.firewallActive, true);
     assert.equal(appliedPolicies.length, 1);
-    assert.deepEqual(appliedPolicies[0], { mode: 'allowlist', allowedDomains: ['api.github.com', 'pypi.org'] });
+    assert.deepEqual(appliedPolicies[0], {
+      mode: 'allowlist',
+      allowedDomains: ['api.github.com', 'pypi.org'],
+    });
 
     // Switch to offline (`none`)
     const offRes = await fetch(`${baseUrl}/api/system/preferences`, {
@@ -278,9 +311,19 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
     };
     writeFileSync(manifestPath, JSON.stringify(baseManifest, null, 2), 'utf8');
 
-    const signedCli = await runCli(['update', 'sign', manifestPath, '--private-key', keyPath, '--json']);
+    const signedCli = await runCli([
+      'update',
+      'sign',
+      manifestPath,
+      '--private-key',
+      keyPath,
+      '--json',
+    ]);
     assert.equal(signedCli.exitCode, 0);
-    const signedManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    const signedManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
 
     // Canonicalization is key-order independent
     const reordered = {
@@ -292,7 +335,10 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
       releaseUrl: baseManifest.releaseUrl,
       releaseName: baseManifest.releaseName,
     };
-    assert.equal(canonicalizeReleaseManifest(signedManifest), canonicalizeReleaseManifest(reordered));
+    assert.equal(
+      canonicalizeReleaseManifest(signedManifest),
+      canonicalizeReleaseManifest(reordered),
+    );
     assert.equal(verifyReleaseManifestSignature(reordered, keyInfo.publicKeyBase64).valid, true);
 
     // Valid signed manifest succeeds with signatureVerified=true
@@ -346,7 +392,11 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
     assert.equal(tamperedRes.updateAvailable, false);
     assert.equal(tamperedRes.signatureVerified, false);
     assert.match(tamperedRes.error ?? '', /signature rejected/i);
-    assert.equal(fetchCalls, 1, 'Tampered manifest must fail closed without falling back to unsigned API');
+    assert.equal(
+      fetchCalls,
+      1,
+      'Tampered manifest must fail closed without falling back to unsigned API',
+    );
 
     // Unsigned manifest rejected when requireSignature=true
     const unsignedRes = await checkForHi0Update({
@@ -438,9 +488,10 @@ test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin
       hostGatewayIp: '192.168.64.1',
       port: 54321,
     });
-    const status = await driver.applyNetworkEgressPolicy(
-      { mode: 'allowlist', allowedDomains: ['api.github.com', 'pypi.org'] },
-    );
+    const status = await driver.applyNetworkEgressPolicy({
+      mode: 'allowlist',
+      allowedDomains: ['api.github.com', 'pypi.org'],
+    });
 
     assert.equal(status.ok, true);
     assert.equal(status.firewallActive, true);
@@ -448,7 +499,10 @@ test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin
     assert.equal(observedSpecs.length, 1);
     const call = observedSpecs[0]!;
     assert.deepEqual(call.args.slice(0, 3), ['/bin/sh', '-s', '--']);
-    assert.ok(call.args.every((arg) => arg.length < 4096), 'argv must never carry the full firewall script');
+    assert.ok(
+      call.args.every((arg) => arg.length < 4096),
+      'argv must never carry the full firewall script',
+    );
     assert.equal(call.stdin, loadFirewallScript());
   } finally {
     rmSync(baseDir, { recursive: true, force: true });

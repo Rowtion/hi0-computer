@@ -1,26 +1,19 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
+  type BigIntStats,
   closeSync,
   constants as fsConstants,
   fstatSync,
   lstatSync,
   openSync,
   readSync,
+  type Stats,
   statSync,
 } from 'node:fs';
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
-import {
-  isPathEqualOrInside,
-  normalizeComparablePath,
-  realpathCanonical,
-} from './platform.js';
+import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
 
 export const SPACE_PREVIEW_ROUTE_PREFIX = '/preview/';
 export const LEGACY_SPACE_PREVIEW_ROUTE_PREFIX = '/api/space-preview/';
@@ -86,7 +79,7 @@ const BLOCKED_SENSITIVE_BASENAMES = new Set([
   'service-account.json',
 ]);
 
-// eslint-disable-next-line no-control-regex
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally detect ASCII control characters in raw URL pathnames
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const FORBIDDEN_RAW_SEGMENT_RE = /%00|%2e|%2f|%5c|\\/i;
 
@@ -164,14 +157,22 @@ export function validatePreviewRelSegments(
 
   const ext = extname(leafLower);
   if (!ext || ext === leafLower) {
-    return { ok: false, status: 403, error: 'Extensionless files are not permitted in Space preview' };
+    return {
+      ok: false,
+      status: 403,
+      error: 'Extensionless files are not permitted in Space preview',
+    };
   }
   if (options?.requireHtml && !SPACE_PREVIEW_HTML_EXTENSIONS.has(ext)) {
     return { ok: false, status: 403, error: 'Space preview entry point must be an HTML file' };
   }
   const mimeType = SPACE_PREVIEW_MIME_TYPES[ext];
   if (!mimeType) {
-    return { ok: false, status: 403, error: `File type (${ext}) is not permitted in Space preview` };
+    return {
+      ok: false,
+      status: 403,
+      error: `File type (${ext}) is not permitted in Space preview`,
+    };
   }
 
   return { ok: true, segments: decodedSegments, mimeType, ext };
@@ -293,7 +294,7 @@ export function resolveSafeWorkspacePreviewFile(
   let cur = rootReal;
   for (let i = 0; i < segCheck.segments.length - 1; i += 1) {
     cur = join(cur, segCheck.segments[i]!);
-    let st;
+    let st: Stats;
     try {
       st = lstatSync(cur);
     } catch (err) {
@@ -313,7 +314,7 @@ export function resolveSafeWorkspacePreviewFile(
   }
 
   cur = join(cur, segCheck.segments[segCheck.segments.length - 1]!);
-  let lst;
+  let lst: BigIntStats;
   try {
     lst = lstatSync(cur, { bigint: true });
   } catch (err) {
@@ -590,7 +591,10 @@ export function createWorkspacePreviewController(
   const getPort = (): number | null => {
     if (boundPort !== null) return boundPort;
     const provided = options.getPreviewPort?.() ?? null;
-    return typeof provided === 'number' && Number.isInteger(provided) && provided >= 1 && provided <= 65535
+    return typeof provided === 'number' &&
+      Number.isInteger(provided) &&
+      provided >= 1 &&
+      provided <= 65535
       ? provided
       : null;
   };
@@ -797,10 +801,7 @@ export function createWorkspacePreviewController(
     return `http://127.0.0.1:${previewPort}${SPACE_PREVIEW_ROUTE_PREFIX}${scopedToken}/${encodedRel}${extracted.search}${extracted.hash}`;
   };
 
-  const issueFilePreviewUrl = (
-    spaceDirOrRelPath: string,
-    maybeRelPath?: string,
-  ): string | null => {
+  const issueFilePreviewUrl = (spaceDirOrRelPath: string, maybeRelPath?: string): string | null => {
     const activeKey = getActiveWorkspaceKey();
     if (!activeKey) return null;
     const previewPort = getPort();
@@ -881,10 +882,7 @@ export function createWorkspacePreviewController(
       return true;
     }
 
-    if (
-      url.pathname === SPACE_PREVIEW_NEW_TAB_PATH &&
-      rawPathname === SPACE_PREVIEW_NEW_TAB_PATH
-    ) {
+    if (url.pathname === SPACE_PREVIEW_NEW_TAB_PATH && rawPathname === SPACE_PREVIEW_NEW_TAB_PATH) {
       if (method !== 'GET' && method !== 'HEAD') {
         sendPreviewError(req, res, 405, 'Method not allowed', { Allow: 'GET, HEAD' });
         return true;
@@ -896,9 +894,7 @@ export function createWorkspacePreviewController(
       const theme: 'light' | 'dark' | undefined =
         qTheme === 'light' || qTheme === 'dark' ? qTheme : undefined;
       const locale: 'zh-Hans' | 'en' =
-        qLocale === 'zh-Hans' || qLocale === 'en'
-          ? qLocale
-          : options.getLocale?.() ?? 'en';
+        qLocale === 'zh-Hans' || qLocale === 'en' ? qLocale : (options.getLocale?.() ?? 'en');
       const html = renderBrowserNewTabHtml({ theme, locale });
       const buf = Buffer.from(html, 'utf8');
       res.writeHead(200, {
@@ -975,7 +971,12 @@ export function createWorkspacePreviewController(
     const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-    const frameAncestorsList = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
+    const frameAncestorsList = [
+      "'self'",
+      'http://127.0.0.1:*',
+      'http://localhost:*',
+      ...extraAncestors,
+    ].join(' ');
     const isHtmlResponse = resolved.mimeType.startsWith('text/html');
     const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
     // Security Gate (P1-S5): Confine HTML previews strictly to the isolated preview origin
@@ -1027,7 +1028,9 @@ export function createWorkspacePreviewController(
       return { port: boundPort, origin: `http://127.0.0.1:${boundPort}` };
     }
     const srv = createServer((req, res) => {
-      const hostHeader = String(req.headers.host ?? '').trim().toLowerCase();
+      const hostHeader = String(req.headers.host ?? '')
+        .trim()
+        .toLowerCase();
       const expectedHost = boundPort !== null ? `127.0.0.1:${boundPort}` : '';
       if (!expectedHost || hostHeader !== expectedHost) {
         sendPreviewError(req, res, 403, 'Forbidden host');

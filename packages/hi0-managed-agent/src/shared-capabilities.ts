@@ -750,8 +750,7 @@ export function evaluateSafeCalculation(
     const tFrom = normalizeTempUnit(fromRaw);
     const tTo = normalizeTempUnit(toRaw);
     if (tFrom && tTo) {
-      const celsius =
-        tFrom === 'C' ? val : tFrom === 'F' ? ((val - 32) * 5) / 9 : val - 273.15;
+      const celsius = tFrom === 'C' ? val : tFrom === 'F' ? ((val - 32) * 5) / 9 : val - 273.15;
       const converted =
         tTo === 'C' ? celsius : tTo === 'F' ? (celsius * 9) / 5 + 32 : celsius + 273.15;
       const rounded = roundReadable(converted);
@@ -984,9 +983,7 @@ export function executeQuickNotesAction(
     if (!text) {
       return { ok: false, error: 'missing_note_text' };
     }
-    const duplicate = items.find(
-      (it) => !it.done && it.text.toLowerCase() === text.toLowerCase(),
-    );
+    const duplicate = items.find((it) => !it.done && it.text.toLowerCase() === text.toLowerCase());
     if (duplicate) {
       return {
         ok: true,
@@ -1013,9 +1010,9 @@ export function executeQuickNotesAction(
   }
 
   if (action === 'complete' || action === 'remove') {
-    const targetId =
-      typeof args.id === 'number' && Number.isInteger(args.id) ? args.id : undefined;
-    const query = typeof args.text === 'string' ? normalizeQuickNoteText(args.text).toLowerCase() : '';
+    const targetId = typeof args.id === 'number' && Number.isInteger(args.id) ? args.id : undefined;
+    const query =
+      typeof args.text === 'string' ? normalizeQuickNoteText(args.text).toLowerCase() : '';
     if (targetId === undefined && !query) {
       return { ok: false, error: 'missing_note_target', hint: 'Pass id or text substring.' };
     }
@@ -1293,7 +1290,8 @@ export function createCoreSharedCapabilities(
           },
           fireAt: {
             type: 'string',
-            description: 'Target local clock time "HH:MM" or ISO timestamp (alternative to durationSeconds).',
+            description:
+              'Target local clock time "HH:MM" or ISO timestamp (alternative to durationSeconds).',
           },
           timerId: {
             type: 'string',
@@ -1373,7 +1371,8 @@ export function createCoreSharedCapabilities(
           },
           volume: {
             type: 'number',
-            description: 'Voice playback volume from 0.0 (mute) to 1.0 (max) for action="set_volume".',
+            description:
+              'Voice playback volume from 0.0 (mute) to 1.0 (max) for action="set_volume".',
           },
           volumeAction: {
             type: 'string',
@@ -1460,7 +1459,8 @@ export function createCoreSharedCapabilities(
           return {
             ok: false,
             error: 'clipboard_read_disabled',
-            message: 'Reading the host clipboard is disabled for security. Ask the user to paste text directly.',
+            message:
+              'Reading the host clipboard is disabled for security. Ask the user to paste text directly.',
           };
         }
         if (args.action !== 'write') {
@@ -1542,9 +1542,12 @@ export function createCoreSharedCapabilities(
       idempotent: true,
       writes: false,
       execute: async (args, ctx) => {
-        const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
-        const days = typeof args.days === 'number' && Number.isFinite(args.days) ? args.days : undefined;
-        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined;
+        const query =
+          typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+        const days =
+          typeof args.days === 'number' && Number.isFinite(args.days) ? args.days : undefined;
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined;
         const items = await recallFn({ query, days, limit }, ctx);
         return {
           ok: true,
@@ -1568,7 +1571,8 @@ export function createCoreSharedCapabilities(
           action: {
             type: 'string',
             enum: ['remember', 'forget'],
-            description: '"remember" to save a lasting preference, or "forget" to remove matching entries.',
+            description:
+              '"remember" to save a lasting preference, or "forget" to remove matching entries.',
           },
           fact: {
             type: 'string',

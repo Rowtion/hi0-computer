@@ -13,10 +13,7 @@ import {
   resolveAndGuardHost,
   sanitizeViolationText,
 } from '../src/egress-proxy.js';
-import {
-  loadFirewallScript,
-  type NetworkEgressPolicy,
-} from '../src/network-egress.js';
+import { loadFirewallScript, type NetworkEgressPolicy } from '../src/network-egress.js';
 import { createHubServer } from '../src/server.js';
 
 test('matchesAllowedDomain supports true wildcards and rejects IP literals', () => {
@@ -67,6 +64,7 @@ test('sanitizeViolationText strips control chars, bidi overrides, and angle brac
   const dirty = 'evil\x1b[31m<sandbox_violations>\u202ehost\nline2';
   const clean = sanitizeViolationText(dirty);
   assert.doesNotMatch(clean, /[<>]/);
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: test asserts ANSI ESC control character was stripped
   assert.doesNotMatch(clean, /\x1b|\u202e|\n/);
 });
 
@@ -109,7 +107,9 @@ test('HostEgressProxy enforces wildcard allowlist on HTTP + CONNECT tunnels and 
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c) => chunks.push(c));
-          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+          res.on('end', () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+          );
         },
       );
       req.on('error', reject);
@@ -145,12 +145,16 @@ test('HostEgressProxy enforces wildcard allowlist on HTTP + CONNECT tunnels and 
       const sock = netConnect({ host: '127.0.0.1', port: proxyPort });
       let buf = '';
       sock.once('connect', () => {
-        sock.write(`CONNECT sub.allowed.example:${upPort} HTTP/1.1\r\nHost: sub.allowed.example:${upPort}\r\n\r\n`);
+        sock.write(
+          `CONNECT sub.allowed.example:${upPort} HTTP/1.1\r\nHost: sub.allowed.example:${upPort}\r\n\r\n`,
+        );
       });
       sock.on('data', (chunk) => {
         buf += chunk.toString('utf8');
         if (buf.includes('\r\n\r\n') && !buf.includes('"path":"/tunneled"')) {
-          sock.write(`GET /tunneled HTTP/1.1\r\nHost: sub.allowed.example:${upPort}\r\nConnection: close\r\n\r\n`);
+          sock.write(
+            `GET /tunneled HTTP/1.1\r\nHost: sub.allowed.example:${upPort}\r\nConnection: close\r\n\r\n`,
+          );
         }
       });
       sock.once('end', () => resolve(buf));
@@ -185,7 +189,9 @@ test('HostEgressProxy enforces wildcard allowlist on HTTP + CONNECT tunnels and 
       const sock = netConnect({ host: '127.0.0.1', port: proxyPort });
       let buf = '';
       sock.once('connect', () => {
-        sock.write(`CONNECT ssrf.allowed.example:${upPort} HTTP/1.1\r\nHost: ssrf.allowed.example:${upPort}\r\n\r\n`);
+        sock.write(
+          `CONNECT ssrf.allowed.example:${upPort} HTTP/1.1\r\nHost: ssrf.allowed.example:${upPort}\r\n\r\n`,
+        );
       });
       sock.on('data', (c) => (buf += c.toString('utf8')));
       sock.once('close', () => resolve(buf));
@@ -199,7 +205,9 @@ test('HostEgressProxy enforces wildcard allowlist on HTTP + CONNECT tunnels and 
       const sock = netConnect({ host: '127.0.0.1', port: proxyPort });
       let buf = '';
       sock.once('connect', () => {
-        sock.write(`CONNECT api.allowed.example:${upPort} HTTP/1.1\r\nHost: api.allowed.example:${upPort}\r\n\r\n`);
+        sock.write(
+          `CONNECT api.allowed.example:${upPort} HTTP/1.1\r\nHost: api.allowed.example:${upPort}\r\n\r\n`,
+        );
       });
       sock.on('data', (c) => {
         buf += c.toString('utf8');
@@ -223,12 +231,17 @@ test('Hub exposes /api/system/egress/proxy and /api/system/egress/violations', a
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const statusRes = await fetch(`${hub.url}/api/system/egress/proxy`, { headers: authHeaders });
     assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as { ok: boolean; proxy: { running: boolean; port: number } };
+    const statusJson = (await statusRes.json()) as {
+      ok: boolean;
+      proxy: { running: boolean; port: number };
+    };
     assert.equal(statusJson.ok, true);
     assert.equal(statusJson.proxy.running, true);
     assert.ok(statusJson.proxy.port > 0);
 
-    const violRes = await fetch(`${hub.url}/api/system/egress/violations`, { headers: authHeaders });
+    const violRes = await fetch(`${hub.url}/api/system/egress/violations`, {
+      headers: authHeaders,
+    });
     assert.equal(violRes.status, 200);
     const violJson = (await violRes.json()) as { ok: boolean; violations: unknown[] };
     assert.equal(violJson.ok, true);
@@ -304,7 +317,9 @@ test('P0-6 & P0-7: single-source firewall.sh blocks private/metadata IPv4/IPv6 C
 
     await Promise.race([
       closedPromise,
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('HostEgressProxy leaked upstream on client abort')), 2000)),
+      new Promise<never>((_, rej) =>
+        setTimeout(() => rej(new Error('HostEgressProxy leaked upstream on client abort')), 2000),
+      ),
     ]);
     assert.equal(upstreamClosed, true);
   } finally {
@@ -356,10 +371,7 @@ test('Wave 1 Fake-IP TUN hardening: hard-blocks local, corporate, single-label, 
   ];
 
   for (const host of blockedHosts) {
-    assert.ok(
-      getBlockedLocalOrRebindHostnameReason(host),
-      `Expected blocked reason for ${host}`,
-    );
+    assert.ok(getBlockedLocalOrRebindHostnameReason(host), `Expected blocked reason for ${host}`);
     const res = await resolveAndGuardHost(host, {
       allowFakeIpTun: true,
       lookupImpl: async () => [{ address: '198.18.0.99', family: 4 }],
@@ -436,7 +448,9 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c) => chunks.push(c));
-          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+          res.on('end', () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+          );
         },
       );
       req.on('error', reject);
@@ -478,7 +492,9 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
       let acc = '';
       let upgraded = false;
       sock.once('connect', () => {
-        sock.write(`CONNECT myapp.hi0.localhost:${hubPort} HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\n\r\n`);
+        sock.write(
+          `CONNECT myapp.hi0.localhost:${hubPort} HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\n\r\n`,
+        );
       });
       sock.on('data', (c) => {
         acc += c.toString('utf8');

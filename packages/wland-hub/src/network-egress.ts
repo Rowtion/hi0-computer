@@ -95,7 +95,11 @@ export function sanitizeAllowedDomain(raw: string): string | null {
   }
   candidate = candidate.replace(/\.+$/, '');
   if (!candidate || candidate.length > 253) return null;
-  if (candidate === 'localhost' || candidate.endsWith('.localhost') || candidate.endsWith('.local')) {
+  if (
+    candidate === 'localhost' ||
+    candidate.endsWith('.localhost') ||
+    candidate.endsWith('.local')
+  ) {
     return null;
   }
   if (/^\d+(?:\.\d+){1,3}$/.test(candidate)) return null;
@@ -168,7 +172,9 @@ export function resolveFirewallScriptPath(): string {
       return candidate;
     }
   }
-  throw new Error(`Unable to locate single-source firewall.sh (searched: ${candidates.join(', ')})`);
+  throw new Error(
+    `Unable to locate single-source firewall.sh (searched: ${candidates.join(', ')})`,
+  );
 }
 
 /**

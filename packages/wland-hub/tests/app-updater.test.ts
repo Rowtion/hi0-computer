@@ -42,16 +42,22 @@ function createFakeAppBundle(dir: string, name = 'Hi0.app'): string {
 test('isAllowedUpdateDownloadUrl permits only official Hi0 release HTTPS hosts (redirect hosts only on redirects)', () => {
   assert.equal(isAllowedUpdateDownloadUrl('https://dl.hi0.app/Hi0-0.1.3.dmg'), true);
   assert.equal(
-    isAllowedUpdateDownloadUrl('https://github.com/Rowtion/hi0-computer/releases/download/v0.1.3/Hi0-0.1.3.dmg'),
+    isAllowedUpdateDownloadUrl(
+      'https://github.com/Rowtion/hi0-computer/releases/download/v0.1.3/Hi0-0.1.3.dmg',
+    ),
     true,
   );
   // Keep legacy Rowtion/hi0 release URL compatibility across repository rename
   assert.equal(
-    isAllowedUpdateDownloadUrl('https://github.com/Rowtion/hi0/releases/download/v0.1.3/Hi0-0.1.3.dmg'),
+    isAllowedUpdateDownloadUrl(
+      'https://github.com/Rowtion/hi0/releases/download/v0.1.3/Hi0-0.1.3.dmg',
+    ),
     true,
   );
   assert.equal(
-    isAllowedUpdateDownloadUrl('https://github.com/Rowtion/hi0-evil/releases/download/v0.1.3/Hi0-0.1.3.dmg'),
+    isAllowedUpdateDownloadUrl(
+      'https://github.com/Rowtion/hi0-evil/releases/download/v0.1.3/Hi0-0.1.3.dmg',
+    ),
     false,
   );
   // Arbitrary GitHub release CDN assets are NOT allowed as initial URLs (prevents arbitrary repo downloads)
@@ -68,7 +74,10 @@ test('isAllowedUpdateDownloadUrl permits only official Hi0 release HTTPS hosts (
   );
   assert.equal(isAllowedUpdateDownloadUrl('http://dl.hi0.app/Hi0-0.1.3.dmg'), false);
   assert.equal(isAllowedUpdateDownloadUrl('https://evil.example.com/Hi0-0.1.3.dmg'), false);
-  assert.equal(isAllowedUpdateDownloadUrl('https://github.com/evil/hi0/releases/download/v1/x.dmg'), false);
+  assert.equal(
+    isAllowedUpdateDownloadUrl('https://github.com/evil/hi0/releases/download/v1/x.dmg'),
+    false,
+  );
 });
 
 test('isValidSelfUpdateTargetApp rejects DMG mounts, AppTranslocation, and non-macOS', () => {
@@ -144,7 +153,8 @@ test('checkForHi0Update reads R2 latest.json manifest with sha256 and falls back
           assets: [
             {
               name: 'Hi0-0.1.4.dmg',
-              browser_download_url: 'https://github.com/Rowtion/hi0/releases/download/v0.1.4/Hi0-0.1.4.dmg',
+              browser_download_url:
+                'https://github.com/Rowtion/hi0/releases/download/v0.1.4/Hi0-0.1.4.dmg',
             },
           ],
         },
@@ -341,7 +351,11 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const statusRes = await fetch(`${base}/api/system/update-status`, { headers: authHeaders });
     assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as { ok: boolean; canSelfUpdate: boolean; updater: { phase: string } };
+    const statusJson = (await statusRes.json()) as {
+      ok: boolean;
+      canSelfUpdate: boolean;
+      updater: { phase: string };
+    };
     assert.equal(statusJson.ok, true);
     assert.equal(statusJson.canSelfUpdate, true);
     assert.equal(statusJson.updater.phase, 'idle');

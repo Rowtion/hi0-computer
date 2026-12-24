@@ -2,13 +2,7 @@ import type { WindowEntry } from 'wland/client';
 import { t, tDynamic, type LocaleId, type MessageKey } from './i18n';
 
 export type GuestAppKind =
-  | 'builtin'
-  | 'desktop'
-  | 'cli'
-  | 'apt'
-  | 'deb-url'
-  | 'tarball'
-  | 'local-service';
+  'builtin' | 'desktop' | 'cli' | 'apt' | 'deb-url' | 'tarball' | 'local-service';
 
 export interface GuestAppInfo {
   id: string;
@@ -52,7 +46,12 @@ export function getLocalizedCategoryLabel(
   category: UnifiedAppCategory,
   localeOverride?: LocaleId,
 ): string {
-  return tDynamic(`catalog.category.${category}`, UNIFIED_CATEGORY_LABELS[category], undefined, localeOverride);
+  return tDynamic(
+    `catalog.category.${category}`,
+    UNIFIED_CATEGORY_LABELS[category],
+    undefined,
+    localeOverride,
+  );
 }
 
 const CATEGORY_ALIAS_MAP: Record<string, UnifiedAppCategory> = {
@@ -151,7 +150,10 @@ export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
 
 export function isDesktopGuiApp(app: Pick<GuestAppInfo, 'id' | 'kind'>): boolean {
   if (app.kind === 'cli' || (app.kind as string | undefined) === 'webapp') return false;
-  const cleanId = app.id.trim().toLowerCase().replace(/\.desktop$/, '');
+  const cleanId = app.id
+    .trim()
+    .toLowerCase()
+    .replace(/\.desktop$/, '');
   if (
     HIDDEN_DESKTOP_IDS.has(cleanId) ||
     cleanId.endsWith('.footclient') ||
@@ -169,7 +171,8 @@ export function formatAppTitle(
   localeOverride?: LocaleId,
 ): string {
   if (app.id === 'files') return t('catalog.app.files', undefined, localeOverride);
-  if (app.id === 'foot' || app.id === 'terminal') return t('catalog.app.terminal', undefined, localeOverride);
+  if (app.id === 'foot' || app.id === 'terminal')
+    return t('catalog.app.terminal', undefined, localeOverride);
   if (app.id === 'activity' || app.id === '__hi0_activity__') {
     return t('catalog.app.activity', undefined, localeOverride);
   }
@@ -208,7 +211,10 @@ function isBuiltInChromiumWindowAppId(winAppId: string): boolean {
 }
 
 function normalizeChromeAppId(winAppId: string): string {
-  return winAppId.trim().toLowerCase().replace(/^chrome-www\./, 'chrome-');
+  return winAppId
+    .trim()
+    .toLowerCase()
+    .replace(/^chrome-www\./, 'chrome-');
 }
 
 export function findMatchingWindows(
@@ -362,7 +368,10 @@ export interface WindowAppBadge {
   url?: string;
 }
 
-const KNOWN_WINDOW_APP_LABELS: Record<string, { id: string; label?: string; labelKey?: MessageKey }> = {
+const KNOWN_WINDOW_APP_LABELS: Record<
+  string,
+  { id: string; label?: string; labelKey?: MessageKey }
+> = {
   chromium: { id: 'chromium', label: 'Chromium' },
   'chromium-browser': { id: 'chromium', label: 'Chromium' },
   foot: { id: 'foot', labelKey: 'catalog.app.terminal' },
@@ -410,7 +419,8 @@ function humanizeAppId(raw: string): string {
     if (parts.length >= 2 && HOSTNAME_TLD_SEGMENTS.has(parts[parts.length - 1].toLowerCase())) {
       const withoutTld = parts.slice(0, -1);
       const meaningful = withoutTld.filter((p) => p.toLowerCase() !== 'www');
-      targetSegment = meaningful[meaningful.length - 1] ?? withoutTld[withoutTld.length - 1] ?? clean;
+      targetSegment =
+        meaningful[meaningful.length - 1] ?? withoutTld[withoutTld.length - 1] ?? clean;
     } else {
       targetSegment = parts[parts.length - 1] ?? clean;
     }
@@ -438,7 +448,10 @@ export function resolveWindowAppBadge(
   if (lower === 'soffice.bin' || lower === 'soffice') {
     const tLower = (winTitle || '').toLowerCase();
     const targetId =
-      tLower.includes('calc') || tLower.includes('.xlsx') || tLower.includes('.ods') || tLower.includes('.csv')
+      tLower.includes('calc') ||
+      tLower.includes('.xlsx') ||
+      tLower.includes('.ods') ||
+      tLower.includes('.csv')
         ? 'libreoffice-calc'
         : tLower.includes('writer') || tLower.includes('.docx') || tLower.includes('.odt')
           ? 'libreoffice-writer'
@@ -453,7 +466,8 @@ export function resolveWindowAppBadge(
         iconUrl: `/api/apps/${encodeURIComponent(matchedLo.id)}/icon`,
       };
     }
-    const knownLo = KNOWN_WINDOW_APP_LABELS[targetId] ?? KNOWN_WINDOW_APP_LABELS['libreoffice-startcenter'];
+    const knownLo =
+      KNOWN_WINDOW_APP_LABELS[targetId] ?? KNOWN_WINDOW_APP_LABELS['libreoffice-startcenter'];
     return {
       id: knownLo.id,
       label: resolveKnownWindowLabel(knownLo, localeOverride),
@@ -467,7 +481,10 @@ export function resolveWindowAppBadge(
     const exactWmMatch = guiApps.find((a) =>
       (a.wmAppIds ?? []).some((wm) => {
         const cleanWm = wm.trim().toLowerCase();
-        return cleanWm === lower || (lower.startsWith('chrome-') && normalizeChromeAppId(cleanWm) === normLower);
+        return (
+          cleanWm === lower ||
+          (lower.startsWith('chrome-') && normalizeChromeAppId(cleanWm) === normLower)
+        );
       }),
     );
     if (exactWmMatch) {
@@ -552,5 +569,9 @@ export function resolveWindowAppBadge(
       : fallbackTitle;
     return { id: 'window', label: suffix.slice(0, 28), iconUrl: null };
   }
-  return { id: 'window', label: t('catalog.app.generic', undefined, localeOverride), iconUrl: null };
+  return {
+    id: 'window',
+    label: t('catalog.app.generic', undefined, localeOverride),
+    iconUrl: null,
+  };
 }

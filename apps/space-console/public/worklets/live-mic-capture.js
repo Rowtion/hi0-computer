@@ -30,9 +30,8 @@ class Hi0LiveMicCaptureProcessor extends AudioWorkletProcessor {
         this._inAccum = 0;
         this._inCount = 0;
         const clamped = Math.max(-1, Math.min(1, avg));
-        this._outQueue[this._outIndex] = clamped < 0
-          ? Math.round(clamped * 32768)
-          : Math.round(clamped * 32767);
+        this._outQueue[this._outIndex] =
+          clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
         this._outIndex += 1;
         if (this._outIndex >= this._frameSamples) {
           const chunk = this._outQueue.slice(0);

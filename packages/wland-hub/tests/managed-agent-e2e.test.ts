@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -513,7 +518,9 @@ describe('Full-stack Managed Agent live libfx@0.0.20 + SqliteDurableWorld E2E & 
       {
         method: 'POST',
         headers: headers1,
-        body: JSON.stringify({ text: 'Steer: make sure format question is asked before finishing' }),
+        body: JSON.stringify({
+          text: 'Steer: make sure format question is asked before finishing',
+        }),
       },
     );
     assert.equal(steerRes.status, 200);

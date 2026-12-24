@@ -60,8 +60,7 @@ const LOCALE_NAMESPACES = ['core', 'desktop', 'settings', 'apps'];
 export function runDesignSystemChecks(opts = {}) {
   const pkgRoot = opts.pkgRoot ?? defaultPkgRoot;
   const repoRoot = opts.repoRoot ?? defaultRepoRoot;
-  const tokens =
-    opts.tokens ?? JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+  const tokens = opts.tokens ?? JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
   const expectedTargets = opts.expectedTargets ?? compileTokensTargets();
 
   const failures = [];
@@ -93,13 +92,20 @@ export function runDesignSystemChecks(opts = {}) {
       ['signal.warning on surface.card', t.signal.warning, t.surface.card, 4.5],
       ['signal.danger on surface.card', t.signal.danger, t.surface.card, 4.5],
       ['signal.success on surface.card', t.signal.success, t.surface.card, 4.5],
-      ['terminal.foreground on terminal.background', t.terminal.foreground, t.terminal.background, 7.0],
+      [
+        'terminal.foreground on terminal.background',
+        t.terminal.foreground,
+        t.terminal.background,
+        7.0,
+      ],
     ];
 
     for (const [label, fg, bg, min] of checks) {
       const ratio = contrastRatio(fg, bg);
       if (ratio < min) {
-        failures.push(`[WCAG ${mode}] ${label} (${fg} on ${bg}) = ${ratio.toFixed(2)}:1 < ${min}:1`);
+        failures.push(
+          `[WCAG ${mode}] ${label} (${fg} on ${bg}) = ${ratio.toFixed(2)}:1 < ${min}:1`,
+        );
       }
     }
   }
@@ -125,7 +131,9 @@ export function runDesignSystemChecks(opts = {}) {
   if (existsSync(appIconPath)) {
     const src = readFileSync(appIconPath, 'utf8');
     if (src.includes('Hi0IconPlate')) {
-      failures.push('[ICONS] apps/space-console/src/AppIcon.tsx must not wrap system icons in Hi0IconPlate');
+      failures.push(
+        '[ICONS] apps/space-console/src/AppIcon.tsx must not wrap system icons in Hi0IconPlate',
+      );
     }
   }
 
@@ -184,19 +192,25 @@ export function runDesignSystemChecks(opts = {}) {
       for (const sym of requiredOfficialExports) {
         const exportRe = new RegExp(`export\\s+(?:(?:function|const)\\s+|\\{[^}]*)\\b${sym}\\b`);
         if (!exportRe.test(entrySrc)) {
-          failures.push(`[UI ENTRY] apps/space-console/src/ui/index.tsx missing official export: ${sym}`);
+          failures.push(
+            `[UI ENTRY] apps/space-console/src/ui/index.tsx missing official export: ${sym}`,
+          );
         }
       }
     }
 
     if (!existsSync(resolve(consoleSrcRoot, 'vendor/arc/LICENSE'))) {
-      failures.push('[LICENSE] apps/space-console/src/vendor/arc/LICENSE must be preserved for THIRD_PARTY_NOTICES.md');
+      failures.push(
+        '[LICENSE] apps/space-console/src/vendor/arc/LICENSE must be preserved for THIRD_PARTY_NOTICES.md',
+      );
     }
   }
 
   const consoleTsFiles = walkFiles(consoleSrcRoot, ['.ts', '.tsx']);
-  const internalImportRe = /(?:import|export)[\s\S]*?from\s+['"]([^'"]*(?:components\/arc|vendor\/arc)[^'"]*)['"]/g;
-  const businessCouplingRe = /from\s+['"][^'"]*(?:\/settings\/|\/security\/|\/space\/|\/native-apps\/|\/onboarding\/|\/i18n\b|\/App\b)[^'"]*['"]/;
+  const internalImportRe =
+    /(?:import|export)[\s\S]*?from\s+['"]([^'"]*(?:components\/arc|vendor\/arc)[^'"]*)['"]/g;
+  const businessCouplingRe =
+    /from\s+['"][^'"]*(?:\/settings\/|\/security\/|\/space\/|\/native-apps\/|\/onboarding\/|\/i18n\b|\/App\b)[^'"]*['"]/;
 
   for (const full of consoleTsFiles) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
@@ -244,7 +258,9 @@ export function runDesignSystemChecks(opts = {}) {
     }
     const src = readFileSync(full, 'utf8');
     if (backdropBlurRe.test(src)) {
-      failures.push(`[MATTE SURFACE] ${relPath} uses forbidden backdrop-filter: blur(...) (glassBlur: 0px)`);
+      failures.push(
+        `[MATTE SURFACE] ${relPath} uses forbidden backdrop-filter: blur(...) (glassBlur: 0px)`,
+      );
     }
     if (src.includes('\u2728')) {
       failures.push(`[ANTI-SLOP] ${relPath} contains forbidden AI sparkle character (✨)`);
@@ -299,20 +315,29 @@ export function runDesignSystemChecks(opts = {}) {
       const enKeys = Object.keys(enDict);
       for (const k of zhKeys) {
         if (!(k in enDict)) {
-          failures.push(`[I18N PARITY] en/${ns}.json missing key "${k}" present in zh-Hans/${ns}.json`);
+          failures.push(
+            `[I18N PARITY] en/${ns}.json missing key "${k}" present in zh-Hans/${ns}.json`,
+          );
         }
       }
       for (const k of enKeys) {
         if (k in zhDict) continue;
         const base = k.replace(PLURAL_SUFFIX_RE, '');
         if (!(base in zhDict || `${base}_other` in zhDict)) {
-          failures.push(`[I18N PARITY] zh-Hans/${ns}.json missing key "${k}" present in en/${ns}.json`);
+          failures.push(
+            `[I18N PARITY] zh-Hans/${ns}.json missing key "${k}" present in en/${ns}.json`,
+          );
         }
       }
     }
   }
 
-  return { failures, warnings, expectedOutputsCount: expectedOutputs.length, version: tokens.meta.version };
+  return {
+    failures,
+    warnings,
+    expectedOutputsCount: expectedOutputs.length,
+    version: tokens.meta.version,
+  };
 }
 
 const isCliEntry =

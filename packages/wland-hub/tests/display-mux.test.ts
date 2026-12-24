@@ -319,7 +319,8 @@ test('DisplayMux isolates per-viewer bounds and replays active viewer bounds bef
       });
       v1!.on('message', (d) => {
         const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
-        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) resolve();
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13))
+          resolve();
       });
     });
 
@@ -338,7 +339,8 @@ test('DisplayMux isolates per-viewer bounds and replays active viewer bounds bef
       });
       v2!.on('message', (d) => {
         const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
-        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) resolve();
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13))
+          resolve();
       });
     });
 
@@ -402,7 +404,9 @@ test('DisplayMux promotes interactive human viewer over passive shadow viewer wi
   const mux = new DisplayMux({
     upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
     canForwardInput: (clientId) =>
-      clientId === '__hi0_shadow__' ? controlMode === 'AGENT_CONTROL' : controlMode === 'HUMAN_TAKEOVER',
+      clientId === '__hi0_shadow__'
+        ? controlMode === 'AGENT_CONTROL'
+        : controlMode === 'HUMAN_TAKEOVER',
   });
 
   const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -426,13 +430,17 @@ test('DisplayMux promotes interactive human viewer over passive shadow viewer wi
     shadowWs = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=__hi0_shadow__`);
     await new Promise<void>((resolve) => {
       shadowWs!.on('open', () => {
-        shadowWs!.send(Buffer.concat([encodeCall(1, Buffer.alloc(12)), encodeDesktopSize(1280, 800)]), {
-          binary: true,
-        });
+        shadowWs!.send(
+          Buffer.concat([encodeCall(1, Buffer.alloc(12)), encodeDesktopSize(1280, 800)]),
+          {
+            binary: true,
+          },
+        );
       });
       shadowWs!.on('message', (d) => {
         const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
-        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) resolve();
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13))
+          resolve();
       });
     });
 
@@ -444,19 +452,27 @@ test('DisplayMux promotes interactive human viewer over passive shadow viewer wi
     humanWs = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=local-console`);
     await new Promise<void>((resolve) => {
       humanWs!.on('open', () => {
-        humanWs!.send(Buffer.concat([encodeCall(1, Buffer.alloc(12)), encodeDesktopSize(1440, 900)]), {
-          binary: true,
-        });
+        humanWs!.send(
+          Buffer.concat([encodeCall(1, Buffer.alloc(12)), encodeDesktopSize(1440, 900)]),
+          {
+            binary: true,
+          },
+        );
       });
       humanWs!.on('message', (d) => {
         const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
-        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) resolve();
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13))
+          resolve();
       });
     });
 
     await waitForCondition(() => upstreamDesktopWidths.includes(1440));
 
-    assert.equal(upstreamConnections, 1, 'Shadow and human viewer must share exactly one upstream connection');
+    assert.equal(
+      upstreamConnections,
+      1,
+      'Shadow and human viewer must share exactly one upstream connection',
+    );
     assert.equal(shadowClosed, false, 'Shadow must stay connected without 4000 takeover');
     assert.equal(
       upstreamDesktopWidths[upstreamDesktopWidths.length - 1],
@@ -491,7 +507,12 @@ test('DisplayMux paces FRAME_ACK off real UI viewers so shadow viewer cannot flo
       for (const f of splitStreamV2Frames(buf)) {
         if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
           ws.send(
-            Buffer.concat([encodeFeature(4), encodeConnOpen(7), encodeSurface(7, 1), encodeEvent(13)]),
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(7),
+              encodeSurface(7, 1),
+              encodeEvent(13),
+            ]),
             { binary: true },
           );
         } else if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 33) {
@@ -536,9 +557,15 @@ test('DisplayMux paces FRAME_ACK off real UI viewers so shadow viewer cannot flo
     shadowWs = await connectAndSync('__hi0_shadow__');
 
     // Shadow ACK followed by sentinel CALL 33 proves mux processed the shadow message without forwarding ACK
-    shadowWs.send(Buffer.concat([encodeAck(7, 100), encodeCall(33, Buffer.alloc(4))]), { binary: true });
+    shadowWs.send(Buffer.concat([encodeAck(7, 100), encodeCall(33, Buffer.alloc(4))]), {
+      binary: true,
+    });
     await waitForCondition(() => sentinelCalls === 1);
-    assert.equal(upstreamAcks.length, 0, 'Shadow ACK must be deferred while a real UI viewer is attached');
+    assert.equal(
+      upstreamAcks.length,
+      0,
+      'Shadow ACK must be deferred while a real UI viewer is attached',
+    );
 
     // Real viewer ACK forwards immediately (once)
     humanWs.send(encodeAck(7, 100), { binary: true });
@@ -546,7 +573,9 @@ test('DisplayMux paces FRAME_ACK off real UI viewers so shadow viewer cannot flo
     assert.deepEqual(upstreamAcks, [{ conn: 7, serial: 100 }]);
 
     // Deferred shadow ACK for next serial flushes cleanly when the real viewer disconnects
-    shadowWs.send(Buffer.concat([encodeAck(7, 101), encodeCall(33, Buffer.alloc(4))]), { binary: true });
+    shadowWs.send(Buffer.concat([encodeAck(7, 101), encodeCall(33, Buffer.alloc(4))]), {
+      binary: true,
+    });
     await waitForCondition(() => sentinelCalls === 2);
     assert.equal(upstreamAcks.length, 1);
 
@@ -611,15 +640,25 @@ test('DisplayMux allows wland CALL 41 (set_keymap) in read-only mode while strip
     const click = encodeCall(11, Buffer.alloc(16));
     const sentinel = encodeCall(33, Buffer.alloc(4));
 
-    viewer.send(Buffer.concat([dragBegin, touchDown, click, setKeymap, sentinel]), { binary: true });
+    viewer.send(Buffer.concat([dragBegin, touchDown, click, setKeymap, sentinel]), {
+      binary: true,
+    });
     await waitForCondition(() => receivedOps.includes(33));
-    assert.deepEqual(receivedOps, [1, 41, 33], 'Read-only mode must forward CALL 41 while stripping 39, 35, 11');
+    assert.deepEqual(
+      receivedOps,
+      [1, 41, 33],
+      'Read-only mode must forward CALL 41 while stripping 39, 35, 11',
+    );
 
     allowInput = true;
     receivedOps.length = 0;
     viewer.send(Buffer.concat([setKeymap, dragBegin, touchDown]), { binary: true });
     await waitForCondition(() => receivedOps.length === 3);
-    assert.deepEqual(receivedOps, [41, 39, 35], 'Interactive mode must forward all viewer CALL opcodes');
+    assert.deepEqual(
+      receivedOps,
+      [41, 39, 35],
+      'Interactive mode must forward all viewer CALL opcodes',
+    );
   } finally {
     viewer.close();
     mux.close();
@@ -693,13 +732,20 @@ test('DisplayMux releases deferred shadow FRAME_ACK immediately when a real view
     const t0 = Date.now();
     shadowWs.send(encodeAck(7, 200), { binary: true });
     await waitForCondition(() => upstreamAcks.some((a) => a.serial === 200), 500);
-    assert.ok(Date.now() - t0 >= 20, 'Watchdog should allow foreground window a brief pacing window before flushing');
+    assert.ok(
+      Date.now() - t0 >= 20,
+      'Watchdog should allow foreground window a brief pacing window before flushing',
+    );
 
     // 2. Hidden/suspended real viewer (op=5 suspend=1): shadow ACK flushes immediately & upstream is NOT suspended
     humanWs.send(encodeSuspend(1), { binary: true });
     shadowWs.send(encodeAck(7, 201), { binary: true });
     await waitForCondition(() => upstreamAcks.some((a) => a.serial === 201), 500);
-    assert.deepEqual(upstreamSuspendOps, [], 'Background tab suspend must never suspend shared upstream');
+    assert.deepEqual(
+      upstreamSuspendOps,
+      [],
+      'Background tab suspend must never suspend shared upstream',
+    );
 
     // Subsequent shadow ACKs pass through immediately while real viewer stays suspended
     shadowWs.send(encodeAck(7, 202), { binary: true });

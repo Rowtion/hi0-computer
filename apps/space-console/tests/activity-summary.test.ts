@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setLocale } from '../src/i18n';
-import { formatActivitySummary, type LocalizableActivitySummary } from '../src/lib/activity-summary';
+import {
+  formatActivitySummary,
+  type LocalizableActivitySummary,
+} from '../src/lib/activity-summary';
 
 test('formatActivitySummary localizes structured MCP tool summaries across EN and zh-Hans', async () => {
   const entries: Array<LocalizableActivitySummary & { en: string; zh: string }> = [

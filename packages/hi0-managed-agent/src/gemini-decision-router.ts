@@ -269,8 +269,7 @@ function formatRouterDecisionInput(params: {
     params.promptText.length > MAX_CURRENT_PROMPT_CHARS
       ? `${params.promptText.slice(0, MAX_CURRENT_PROMPT_CHARS)}…`
       : params.promptText;
-  const attachmentPrefix =
-    params.imageCount > 0 ? `[Attached images: ${params.imageCount}]\n` : '';
+  const attachmentPrefix = params.imageCount > 0 ? `[Attached images: ${params.imageCount}]\n` : '';
 
   if (!params.ledger || params.ledger.recentTurns.length === 0) {
     return `${attachmentPrefix}${truncatedPrompt}`;
@@ -327,7 +326,8 @@ export function evaluateHeuristicGoogleRouting(
     trimmed.length >= 480 ||
     imageCount >= 2;
 
-  const deepEffort = explicitDeep || (hasCodeFenceOrTrace && HEURISTIC_COMPLEX_TASK_RE.test(trimmed));
+  const deepEffort =
+    explicitDeep || (hasCodeFenceOrTrace && HEURISTIC_COMPLEX_TASK_RE.test(trimmed));
 
   return {
     needsFrontierModel: {
@@ -518,10 +518,7 @@ export class GeminiDecisionRouter {
    * Steps up one tier along `gemini-helium -> gemini-4-neon -> gemini-4-carbon`
    * during cascading retries, respecting the rolling fair-use budget on `gemini-4-carbon`.
    */
-  tryEscalateToModel(
-    current: string,
-    fairUseBucket = 'default',
-  ): GoogleRoutedWorkerModel | null {
+  tryEscalateToModel(current: string, fairUseBucket = 'default'): GoogleRoutedWorkerModel | null {
     const clean = current.trim();
     if (clean === GOOGLE_ROUTED_FAST_MODEL) {
       return GOOGLE_ROUTED_FRONTIER_MODEL;
@@ -598,8 +595,7 @@ export class GeminiDecisionRouter {
       }
 
       const rawIn = json.usage?.total_input_tokens ?? json.usage?.total_tokens;
-      const inputTokens =
-        typeof rawIn === 'number' && Number.isFinite(rawIn) ? rawIn : undefined;
+      const inputTokens = typeof rawIn === 'number' && Number.isFinite(rawIn) ? rawIn : undefined;
       return {
         ok: true,
         answers: json.answers,
@@ -736,8 +732,7 @@ export class GeminiDecisionRouter {
     //    (b) User correction / pushback escalation (GPT-5 Router user-correction signal):
     //        - If previous turn was on `gemini-helium` -> step up to `gemini-4-neon`.
     //        - If previous turn was already on `gemini-4-neon` (or `carbon`) and task is non-trivial -> step up to `gemini-4-carbon`.
-    const isUserCorrection =
-      Boolean(ledger) && signals.userCorrectionOrRetrySignal.noul >= 0.68;
+    const isUserCorrection = Boolean(ledger) && signals.userCorrectionOrRetrySignal.noul >= 0.68;
     if (isUserCorrection && ledger && targetModel !== GOOGLE_ROUTED_DEEP_MODEL) {
       if (ledger.lastModel === GOOGLE_ROUTED_FAST_MODEL) {
         targetModel = GOOGLE_ROUTED_FRONTIER_MODEL;

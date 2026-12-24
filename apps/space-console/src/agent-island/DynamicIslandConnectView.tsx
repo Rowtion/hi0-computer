@@ -141,6 +141,7 @@ export function DynamicIslandConnectView({
       .catch(() => null);
   }
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     return () => {
       cleanupUnusedEphemeralSlot();
@@ -164,7 +165,13 @@ export function DynamicIslandConnectView({
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
-        user?: { id: string; displayName: string; color: string; enabled: boolean; lastSeenAt?: number | null };
+        user?: {
+          id: string;
+          displayName: string;
+          color: string;
+          enabled: boolean;
+          lastSeenAt?: number | null;
+        };
         token?: string;
         users?: McpOsUser[];
         error?: string;
@@ -192,10 +199,9 @@ export function DynamicIslandConnectView({
     setCreatingCustom(true);
     setCustomError(null);
     try {
-      const rotateRes = await hubFetch(
-        `/api/users/${encodeURIComponent(userId)}/rotate-token`,
-        { method: 'POST' },
-      );
+      const rotateRes = await hubFetch(`/api/users/${encodeURIComponent(userId)}/rotate-token`, {
+        method: 'POST',
+      });
       const rotateData = (await rotateRes.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
         token?: string;
@@ -250,7 +256,7 @@ export function DynamicIslandConnectView({
 
   if (subView === 'custom') {
     const activeCustomUser = activeCustomUserId
-      ? localCustomUsers.find((u) => u.id === activeCustomUserId) ?? null
+      ? (localCustomUsers.find((u) => u.id === activeCustomUserId) ?? null)
       : null;
     const customHandshakeConnected = Boolean(activeCustomUser?.connected);
     const customHeading =
@@ -299,10 +305,7 @@ export function DynamicIslandConnectView({
         {customSnippet ? (
           <div className="hi0-di-custom__code">
             <div className="hi0-di-custom__code-head">
-              <span
-                className="hi0-di-custom__status"
-                data-connected={customHandshakeConnected}
-              >
+              <span className="hi0-di-custom__status" data-connected={customHandshakeConnected}>
                 {customHandshakeConnected ? (
                   <>
                     <span className="hi0-di-status-dot" data-tone="ready" aria-hidden="true" />
@@ -317,17 +320,15 @@ export function DynamicIslandConnectView({
               </span>
               {!customHandshakeConnected ? (
                 customToken ? (
-                  <button
-                    type="button"
-                    className="hi0-di-custom__copy"
-                    onClick={handleCopySnippet}
-                  >
+                  <button type="button" className="hi0-di-custom__copy" onClick={handleCopySnippet}>
                     {copiedJson ? (
                       <Check size={11} aria-hidden="true" />
                     ) : (
                       <Copy size={11} aria-hidden="true" />
                     )}
-                    <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
+                    <span>
+                      {copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}
+                    </span>
                   </button>
                 ) : activeCustomUserId ? (
                   <button
@@ -421,7 +422,11 @@ export function DynamicIslandConnectView({
         <div className="hi0-di-bridge-tile hi0-di-bridge-tile--brand">
           <Hi0ComputerMark style={{ height: 24, width: 24 }} />
         </div>
-        <span className="hi0-di-bridge-line" data-connected={connectedCount > 0} aria-hidden="true" />
+        <span
+          className="hi0-di-bridge-line"
+          data-connected={connectedCount > 0}
+          aria-hidden="true"
+        />
         {activePreviewMeta ? (
           <div className={`hi0-di-bridge-tile ${resolveOrbToneClass(activePreviewMeta.avClass)}`}>
             <img

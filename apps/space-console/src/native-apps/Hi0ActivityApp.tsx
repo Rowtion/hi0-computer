@@ -1,14 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
-import {
-  Activity,
-  ArrowUpRight,
-  ChevronRight,
-  PlugZap,
-  Plus,
-  Search,
-  X,
-} from 'lucide-react';
+import { Activity, ArrowUpRight, ChevronRight, PlugZap, Plus, Search, X } from 'lucide-react';
 import { Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
@@ -334,9 +326,7 @@ export function Hi0ActivityApp({
       if (sess.title.toLowerCase().includes(q)) return true;
       if (sess.lastMessagePreview?.toLowerCase().includes(q)) return true;
       return linkedOutputs.some(
-        (o) =>
-          o.name.toLowerCase().includes(q) ||
-          (o.title?.toLowerCase().includes(q) ?? false),
+        (o) => o.name.toLowerCase().includes(q) || (o.title?.toLowerCase().includes(q) ?? false),
       );
     });
   }, [enrichedSessions, searchQuery, taskFilter, substantiveCount]);
@@ -465,10 +455,13 @@ export function Hi0ActivityApp({
         h.traceTitle?.trim() ||
         h.turnTitle?.trim() ||
         activePhase?.title ||
-        (matchedSteps[0] ? formatActivitySummary(matchedSteps[0], locale) : t('activity.defaultRunTitle'));
+        (matchedSteps[0]
+          ? formatActivitySummary(matchedSteps[0], locale)
+          : t('activity.defaultRunTitle'));
 
       const agentMeta = agentById.get(uid);
-      const agentName = h.userDisplayName || agentMeta?.name || h.client || t('activity.defaultAgentName');
+      const agentName =
+        h.userDisplayName || agentMeta?.name || h.client || t('activity.defaultAgentName');
       const status: RunStory['status'] = isRunning ? 'running' : 'ok';
 
       stories.push({
@@ -508,7 +501,8 @@ export function Hi0ActivityApp({
       const last = sorted[sorted.length - 1];
       const uid = first.userId || first.client || 'agent';
       const agentMeta = agentById.get(uid);
-      const agentName = first.userDisplayName || agentMeta?.name || first.client || t('activity.defaultAgentName');
+      const agentName =
+        first.userDisplayName || agentMeta?.name || first.client || t('activity.defaultAgentName');
       const status: RunStory['status'] = isRunning ? 'running' : 'ok';
       const totalElapsed =
         last.finishedAt && first.startedAt
@@ -723,9 +717,7 @@ export function Hi0ActivityApp({
           type="button"
           className="hi0-act-history-item__bar"
           aria-expanded={open}
-          onClick={() =>
-            setExpandedHistoryRuns((prev) => ({ ...prev, [story.traceId]: !open }))
-          }
+          onClick={() => setExpandedHistoryRuns((prev) => ({ ...prev, [story.traceId]: !open }))}
         >
           {isRunning ? (
             <PhaseStatusCircle status="running" size={18} reducedMotion={reducedMotion} />
@@ -915,9 +907,7 @@ export function Hi0ActivityApp({
                 >
                   <span>{t('activity.historyPanel.filterTasks')}</span>
                   {substantiveCount > 0 ? (
-                    <span className="hi0-act-rail__seg-count tabular-nums">
-                      {substantiveCount}
-                    </span>
+                    <span className="hi0-act-rail__seg-count tabular-nums">{substantiveCount}</span>
                   ) : null}
                 </button>
                 <button

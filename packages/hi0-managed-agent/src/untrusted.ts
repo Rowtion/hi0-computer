@@ -153,10 +153,7 @@ export function formatLiveContextBlock(
   );
 
   if (snapshot.focusedWindow) {
-    const title = cleanSnippet(
-      snapshot.focusedWindow.title || snapshot.focusedWindow.appId,
-      68,
-    );
+    const title = cleanSnippet(snapshot.focusedWindow.title || snapshot.focusedWindow.appId, 68);
     const appId = cleanSnippet(snapshot.focusedWindow.appId, 36);
     lines.push(`- Focused window: ${title} (${appId})`);
   }

@@ -59,8 +59,11 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
   const frameSubs = new Set<(frame: HostBrowserFrameEvent) => void>();
   const stateSubs = new Set<(state: HostBrowserStateEvent) => void>();
   const dispatchedInputs: HostBrowserInputEvent[] = [];
-  const cdpCommands: Array<{ method: string; params?: Record<string, unknown>; targetId?: string }> =
-    [];
+  const cdpCommands: Array<{
+    method: string;
+    params?: Record<string, unknown>;
+    targetId?: string;
+  }> = [];
   const cdpBatches: Array<{ commands: readonly CdpBatchCommand[]; targetId?: string }> = [];
 
   const emitState = () => {
@@ -498,7 +501,13 @@ function makeStubVm(overrides?: Partial<VmController> & Record<string, unknown>)
       workspaceDir: '/tmp/hi0-test',
       apps: [
         { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, running: false },
-        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, running: false },
+        {
+          id: 'libreoffice',
+          title: 'LibreOffice',
+          kind: 'builtin',
+          installed: true,
+          running: false,
+        },
       ],
     }),
     ensureRunning: async () => ({
@@ -677,7 +686,12 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     assert.equal(proxyRes.status, 200);
     const proxyJson = (await proxyRes.json()) as {
       ok: boolean;
-      proxy: { running: boolean; port: number | null; browserRunning: boolean; browserPort: number | null };
+      proxy: {
+        running: boolean;
+        port: number | null;
+        browserRunning: boolean;
+        browserPort: number | null;
+      };
     };
     assert.equal(proxyJson.ok, true);
     assert.equal(proxyJson.proxy.running, true);
@@ -687,9 +701,9 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     assert.notEqual(proxyJson.proxy.port, proxyJson.proxy.browserPort);
 
     // 2. Lazy-start invariant: status & tabs read do NOT start browser
-    const statusIdle = (
-      await (await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })).json()
-    ) as {
+    const statusIdle = (await (
+      await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })
+    ).json()) as {
       ok: boolean;
       backend: string;
       available: boolean;
@@ -705,9 +719,9 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     assert.equal(statusIdle.tabCount, 0);
     assert.equal(mock.startedCount(), 0);
 
-    const tabsIdle = (
-      await (await fetch(`${hub.url}/api/browser/tabs`, { headers: authHeaders })).json()
-    ) as {
+    const tabsIdle = (await (
+      await fetch(`${hub.url}/api/browser/tabs`, { headers: authHeaders })
+    ).json()) as {
       ok: boolean;
       backend: string;
       tabs: HostBrowserTabItem[];
@@ -724,7 +738,13 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
         headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ url: 'example.com/start' }),
       })
-    ).json()) as { ok: boolean; backend: string; tab?: HostBrowserTabItem; activeTabId: string; tabs: HostBrowserTabItem[] };
+    ).json()) as {
+      ok: boolean;
+      backend: string;
+      tab?: HostBrowserTabItem;
+      activeTabId: string;
+      tabs: HostBrowserTabItem[];
+    };
     assert.equal(tab1Res.ok, true);
     assert.equal(tab1Res.backend, 'host-cdp');
     assert.equal(tab1Res.tab?.url, 'https://example.com/start');
@@ -861,9 +881,9 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
   });
   try {
     const fbAuth = { 'X-Hi0-Session-Token': fallbackHub.sessionToken };
-    const st = (
-      await (await fetch(`${fallbackHub.url}/api/browser/status`, { headers: fbAuth })).json()
-    ) as {
+    const st = (await (
+      await fetch(`${fallbackHub.url}/api/browser/status`, { headers: fbAuth })
+    ).json()) as {
       ok: boolean;
       backend: string;
       available: boolean;
@@ -904,7 +924,9 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     const sessionQs = `sessionToken=${encodeURIComponent(hub.sessionToken)}`;
 
     // 1. Auth checks: reject cross-origin, wrong localhost port, null origin, bad host, and spoofed shadow clientId
-    const evilOrigin = await expectWsUpgradeRejected(`${wsBase}?${sessionQs}`, { Origin: 'https://evil.example' });
+    const evilOrigin = await expectWsUpgradeRejected(`${wsBase}?${sessionQs}`, {
+      Origin: 'https://evil.example',
+    });
     assert.equal(evilOrigin.rejected, true);
     assert.equal(evilOrigin.statusCode, 403);
 
@@ -980,33 +1002,84 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
 
     // 5. AGENT_CONTROL gating: mouse, wheel, key MUST be blocked; narrow (<1024px) resizes from read-only viewers
     //    MUST be rejected while aspect-matched desktop resizes (>=1024px, height clamped [640, 1800]) succeed!
-    ws1.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 100, y: 120, button: 'left', clickCount: 1 }));
+    ws1.send(
+      JSON.stringify({
+        type: 'mouse',
+        eventType: 'mousePressed',
+        x: 100,
+        y: 120,
+        button: 'left',
+        clickCount: 1,
+      }),
+    );
     ws1.send(JSON.stringify({ type: 'wheel', x: 100, y: 120, deltaX: 0, deltaY: 120 }));
-    ws1.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'a', code: 'KeyA', text: 'a' }));
+    ws1.send(
+      JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'a', code: 'KeyA', text: 'a' }),
+    );
     ws1.send(JSON.stringify({ type: 'resize', width: 50, height: 50, dpr: 1 }));
     ws1.send(JSON.stringify({ type: 'resize', width: 900, height: 600, dpr: 2 }));
     await new Promise((r) => setTimeout(r, 80));
-    assert.equal(mock.dispatchedInputs.length, 0, 'All human input must be blocked during AGENT_CONTROL');
-    assert.equal(mock.browser.getStatus().viewport.width, 1280, 'Narrow (<1024px) resize must be rejected during AGENT_CONTROL');
+    assert.equal(
+      mock.dispatchedInputs.length,
+      0,
+      'All human input must be blocked during AGENT_CONTROL',
+    );
+    assert.equal(
+      mock.browser.getStatus().viewport.width,
+      1280,
+      'Narrow (<1024px) resize must be rejected during AGENT_CONTROL',
+    );
 
     ws1.send(JSON.stringify({ type: 'resize', width: 1024, height: 1071, dpr: 2 }));
     await new Promise((r) => setTimeout(r, 80));
-    assert.equal(mock.browser.getStatus().viewport.width, 1024, 'Desktop-width (>=1024px) resize must succeed during AGENT_CONTROL');
+    assert.equal(
+      mock.browser.getStatus().viewport.width,
+      1024,
+      'Desktop-width (>=1024px) resize must succeed during AGENT_CONTROL',
+    );
     assert.equal(mock.browser.getStatus().viewport.height, 1071);
     assert.equal(mock.browser.getStatus().viewport.dpr, 2);
 
     // 6. HUMAN_TAKEOVER by console-1: console-1 input + resize flow, console-2 input AND resize remain blocked!
     hub.arbiter.takeover('console-1', { locked: true });
 
-    ws2.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 10, y: 10, button: 'left' }));
+    ws2.send(
+      JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 10, y: 10, button: 'left' }),
+    );
     ws2.send(JSON.stringify({ type: 'resize', width: 640, height: 480, dpr: 1 }));
     await new Promise((r) => setTimeout(r, 50));
-    assert.equal(mock.dispatchedInputs.length, 0, 'Non-controller client input must remain blocked during exclusive takeover');
-    assert.equal(mock.browser.getStatus().viewport.width, 1024, 'Non-controller client resize must remain blocked during exclusive takeover');
+    assert.equal(
+      mock.dispatchedInputs.length,
+      0,
+      'Non-controller client input must remain blocked during exclusive takeover',
+    );
+    assert.equal(
+      mock.browser.getStatus().viewport.width,
+      1024,
+      'Non-controller client resize must remain blocked during exclusive takeover',
+    );
 
-    ws1.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 240, y: 180, button: 'left', clickCount: 1, modifiers: 8 }));
+    ws1.send(
+      JSON.stringify({
+        type: 'mouse',
+        eventType: 'mousePressed',
+        x: 240,
+        y: 180,
+        button: 'left',
+        clickCount: 1,
+        modifiers: 8,
+      }),
+    );
     ws1.send(JSON.stringify({ type: 'wheel', x: 240, y: 180, deltaX: 0, deltaY: 240 }));
-    ws1.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }));
+    ws1.send(
+      JSON.stringify({
+        type: 'key',
+        eventType: 'keyDown',
+        key: 'Enter',
+        code: 'Enter',
+        windowsVirtualKeyCode: 13,
+      }),
+    );
     ws1.send(JSON.stringify({ type: 'resize', width: 880, height: 640, dpr: 2 }));
     await new Promise((r) => setTimeout(r, 80));
 
@@ -1019,9 +1092,15 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
 
     // 7. Handback back to AGENT_CONTROL: input immediately blocked again while resize still works, and Agent CDP click broadcasts cursor!
     hub.arbiter.handback('console-1');
-    ws1.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 50, y: 50, button: 'left' }));
+    ws1.send(
+      JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 50, y: 50, button: 'left' }),
+    );
     await new Promise((r) => setTimeout(r, 60));
-    assert.equal(mock.dispatchedInputs.length, 3, 'Input must be blocked again after handback to AGENT_CONTROL');
+    assert.equal(
+      mock.dispatchedInputs.length,
+      3,
+      'Input must be blocked again after handback to AGENT_CONTROL',
+    );
 
     // Trigger Agent ui_observe + ui_act click via internal Code Mode RPC runner and verify cursor broadcast over /ws/host-browser
     const obsRes = (await hub.runMcpTool(
@@ -1084,7 +1163,13 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
       workspaceDir: '/tmp/hi0-test',
       apps: [
         { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, running: false },
-        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, running: false },
+        {
+          id: 'libreoffice',
+          title: 'LibreOffice',
+          kind: 'builtin',
+          installed: true,
+          running: false,
+        },
       ],
     }),
     ensureRunning: async () => {
@@ -1097,17 +1182,32 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
     cdpTargets: async (cdpPort?: number) => {
       containerCdpCalls.push({ op: 'targets', cdpPort });
       if (cdpPort === 9223) {
-        return [{ targetId: 'vscode-1', type: 'page', title: 'VS Code', url: 'vscode://workspace' }];
+        return [
+          { targetId: 'vscode-1', type: 'page', title: 'VS Code', url: 'vscode://workspace' },
+        ];
       }
       return [];
     },
-    cdpCommand: async <T = unknown>(method: string, _params?: Record<string, unknown>, targetId?: string, cdpPort?: number) => {
+    cdpCommand: async <T = unknown>(
+      method: string,
+      _params?: Record<string, unknown>,
+      targetId?: string,
+      cdpPort?: number,
+    ) => {
       containerCdpCalls.push({ op: 'command', method, cdpPort });
       if (method === 'Page.getFrameTree') {
-        return { ok: true, targetId: targetId ?? 'vscode-1', result: { frameTree: { frame: { id: 'f-vc' } } } as T };
+        return {
+          ok: true,
+          targetId: targetId ?? 'vscode-1',
+          result: { frameTree: { frame: { id: 'f-vc' } } } as T,
+        };
       }
       if (method === 'Page.createIsolatedWorld') {
-        return { ok: true, targetId: targetId ?? 'vscode-1', result: { executionContextId: 99 } as T };
+        return {
+          ok: true,
+          targetId: targetId ?? 'vscode-1',
+          result: { executionContextId: 99 } as T,
+        };
       }
       if (method === 'Runtime.evaluate') {
         return {
@@ -1150,7 +1250,12 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
     },
     screenshotImage: async () => {
       shadowShotCalls += 1;
-      return { data: Buffer.from('SHADOW_JPEG'), mimeType: 'image/jpeg' as const, width: 1280, height: 800 };
+      return {
+        data: Buffer.from('SHADOW_JPEG'),
+        mimeType: 'image/jpeg' as const,
+        width: 1280,
+        height: 800,
+      };
     },
     getViewport: () => ({ width: 1280, height: 800 }),
     disconnect: () => undefined,
@@ -1195,7 +1300,11 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
     const obsElectron = await runtime.executeTool('ui_observe', { cdpPort: 9223 });
     assert.equal(obsElectron.ok, true);
     assert.equal((obsElectron.data as { title?: string })?.title, 'VS Code');
-    assert.equal(mock.cdpCommands.length, beforeHostCmds, 'Explicit cdpPort must NOT hit HostBrowser');
+    assert.equal(
+      mock.cdpCommands.length,
+      beforeHostCmds,
+      'Explicit cdpPort must NOT hit HostBrowser',
+    );
     assert.ok(containerCdpCalls.some((c) => c.op === 'command' && c.cdpPort === 9223));
 
     const listElectron = await runtime.executeTool('app_window', { action: 'list', cdpPort: 9223 });
@@ -1216,23 +1325,31 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
 
     const bridge = routes.getRuntimeBridge();
     assert.equal((await bridge.cdpCommand('Page.navigate', { url: 'chrome://version' })).ok, false);
-    assert.equal((await bridge.cdpCommand('Target.createTarget', { url: 'chrome://version' })).ok, false);
+    assert.equal(
+      (await bridge.cdpCommand('Target.createTarget', { url: 'chrome://version' })).ok,
+      false,
+    );
     assert.equal((await bridge.cdpCommand('Fetch.disable', {})).ok, false);
     assert.equal(
-      (await bridge.cdpCommand('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/evil' })).ok,
+      (
+        await bridge.cdpCommand('Browser.setDownloadBehavior', {
+          behavior: 'allow',
+          downloadPath: '/tmp/evil',
+        })
+      ).ok,
       false,
     );
-    assert.equal(
-      (await bridge.cdpBatch([{ method: 'Fetch.disable' }])).ok,
-      false,
-    );
+    assert.equal((await bridge.cdpBatch([{ method: 'Fetch.disable' }])).ok, false);
 
     // 5. ui_screenshot(scope='desktop') and ui_screenshot(scope='window', app='chromium') capture HostBrowser while browsing!
     const desktopShotHost = await runtime.executeTool('ui_screenshot', { scope: 'desktop' });
     assert.equal(desktopShotHost.ok, true);
     assert.equal((desktopShotHost.data as { scope?: string })?.scope, 'cdp');
     assert.equal(
-      Buffer.from(String((desktopShotHost.data as { dataBase64?: string })?.dataBase64), 'base64').toString('utf8'),
+      Buffer.from(
+        String((desktopShotHost.data as { dataBase64?: string })?.dataBase64),
+        'base64',
+      ).toString('utf8'),
       'HOST_BROWSER_SHOT_BYTES',
     );
     assert.equal(shadowShotCalls, 0);
@@ -1298,9 +1415,9 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // 1. Idle status reports host-cdp available but NOT running (0 MB idle)
-    const statusBefore = (
-      await (await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })).json()
-    ) as {
+    const statusBefore = (await (
+      await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })
+    ).json()) as {
       ok: boolean;
       backend: string;
       available: boolean;
@@ -1369,9 +1486,9 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     assert.equal(closeAllRes.ok, true);
     assert.equal(closeAllRes.tabs.length, 0);
 
-    const statusAfter = (
-      await (await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })).json()
-    ) as {
+    const statusAfter = (await (
+      await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })
+    ).json()) as {
       running: boolean;
       tabCount: number;
     };
@@ -1512,7 +1629,11 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
       body: JSON.stringify({ url: `http://downloads.example.test:${dlPort}/first` }),
     });
     const space2File = join(space2, 'downloads', 'first-space.txt');
-    assert.equal(await waitForFile(space2File), true, 'Expected download to land in space2/downloads');
+    assert.equal(
+      await waitForFile(space2File),
+      true,
+      'Expected download to land in space2/downloads',
+    );
     assert.equal(readFileSync(space2File, 'utf8'), 'payload:first-space.txt');
     assert.equal(existsSync(join(space1, 'downloads', 'first-space.txt')), false);
 
@@ -1535,7 +1656,11 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
       body: JSON.stringify({ url: `http://downloads.example.test:${dlPort}/second` }),
     });
     const space3File = join(space3, 'downloads', 'second-space.txt');
-    assert.equal(await waitForFile(space3File), true, 'Expected download after restart to land in space3/downloads');
+    assert.equal(
+      await waitForFile(space3File),
+      true,
+      'Expected download after restart to land in space3/downloads',
+    );
     assert.equal(readFileSync(space3File, 'utf8'), 'payload:second-space.txt');
     assert.equal(existsSync(join(space1, 'downloads', 'second-space.txt')), false);
     assert.equal(existsSync(join(space2, 'downloads', 'second-space.txt')), false);
@@ -1596,11 +1721,23 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
     const wsFramesZero = new WebSocket(`${wsBase}?clientId=console-f0&frames=0&${sessionQs}`, {
       headers: { Origin: `http://127.0.0.1:${hub.port}` },
     });
-    const initState1 = waitForWsMessage(wsStateOnly, (m) => !m.isBinary && m.json?.type === 'state');
-    const initState2 = waitForWsMessage(wsFramesZero, (m) => !m.isBinary && m.json?.type === 'state');
+    const initState1 = waitForWsMessage(
+      wsStateOnly,
+      (m) => !m.isBinary && m.json?.type === 'state',
+    );
+    const initState2 = waitForWsMessage(
+      wsFramesZero,
+      (m) => !m.isBinary && m.json?.type === 'state',
+    );
     await Promise.all([
-      new Promise<void>((r, j) => { wsStateOnly.once('open', r); wsStateOnly.once('error', j); }),
-      new Promise<void>((r, j) => { wsFramesZero.once('open', r); wsFramesZero.once('error', j); }),
+      new Promise<void>((r, j) => {
+        wsStateOnly.once('open', r);
+        wsStateOnly.once('error', j);
+      }),
+      new Promise<void>((r, j) => {
+        wsFramesZero.once('open', r);
+        wsFramesZero.once('error', j);
+      }),
     ]);
     await Promise.all([initState1, initState2]);
 
@@ -1631,7 +1768,10 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
       headers: { Origin: `http://127.0.0.1:${hub.port}` },
     });
     const fullInit = waitForWsMessage(wsFull, (m) => !m.isBinary && m.json?.type === 'state');
-    await new Promise<void>((r, j) => { wsFull.once('open', r); wsFull.once('error', j); });
+    await new Promise<void>((r, j) => {
+      wsFull.once('open', r);
+      wsFull.once('error', j);
+    });
     await fullInit;
     assert.equal(mock.frameSubscriberCount(), 1);
 
@@ -1639,7 +1779,11 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
     mock.emitFrame(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), 1280, 800);
     await fullFrameP;
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(binaryCountOnStateOnly, 0, 'stateOnly WS client must never receive binary JPEG frames');
+    assert.equal(
+      binaryCountOnStateOnly,
+      0,
+      'stateOnly WS client must never receive binary JPEG frames',
+    );
 
     // Closing the full client immediately stops screencast (frameSubscriberCount -> 0) while stateOnly stays alive
     wsFull.close();
@@ -1665,7 +1809,10 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
     await bridge.cdpCommand('Runtime.evaluate', { expression: 'document.title' });
     await bridge.cdpCommand('Page.captureScreenshot', { format: 'png' });
     await bridge.cdpCommand('DOM.getDocument', {});
-    await bridge.cdpBatch([{ method: 'Page.getFrameTree' }, { method: 'Runtime.evaluate', params: { expression: '1+1' } }]);
+    await bridge.cdpBatch([
+      { method: 'Page.getFrameTree' },
+      { method: 'Runtime.evaluate', params: { expression: '1+1' } },
+    ]);
     assert.equal(
       bridge.getActiveSurface(),
       'wayland',
@@ -1678,7 +1825,9 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
 
     bridge.markWaylandActive();
     assert.equal(bridge.getActiveSurface(), 'wayland');
-    await bridge.cdpBatch([{ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 10, y: 10 } }]);
+    await bridge.cdpBatch([
+      { method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 10, y: 10 } },
+    ]);
     assert.equal(bridge.getActiveSurface(), 'host-browser');
 
     wsStateOnly.close();
@@ -1698,7 +1847,10 @@ test('POST /api/browser/tabs/{history(stop),context} work end-to-end', async () 
   });
 
   try {
-    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken, 'Content-Type': 'application/json' };
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
     const created = (await (
       await fetch(`${hub.url}/api/browser/tabs/new`, {
         method: 'POST',
@@ -1743,7 +1895,10 @@ test('/ws/host-browser delivers a fallback seed JPEG frame on static pages when 
   });
 
   try {
-    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken, 'Content-Type': 'application/json' };
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
     await fetch(`${hub.url}/api/browser/tabs/new`, {
       method: 'POST',
       headers: authHeaders,
@@ -2047,8 +2202,16 @@ hi0.result(reused)
     assert.equal(reusePayload.data?.result?.mode, 'reuse_tab');
     assert.equal(reusePayload.data?.result?.sources[0]?.mode, 'reuse_tab');
     const tabsAfterReuse = await mock.browser.listTabs();
-    assert.equal(tabsAfterReuse.tabs.length, 2, 'Must reuse existing tab without spawning duplicate');
-    assert.equal(tabsAfterReuse.activeTabId, tabsAfterReuse.tabs[1]?.id, 'Must activate reused tab-2');
+    assert.equal(
+      tabsAfterReuse.tabs.length,
+      2,
+      'Must reuse existing tab without spawning duplicate',
+    );
+    assert.equal(
+      tabsAfterReuse.activeTabId,
+      tabsAfterReuse.tabs[1]?.id,
+      'Must activate reused tab-2',
+    );
 
     // 4. Search discovery via hi0.app.open_sources(queries=[...]) opens parallel search columns cleanly
     const searchExec = await callExecute(`

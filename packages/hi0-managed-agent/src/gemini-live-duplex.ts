@@ -8,14 +8,8 @@ import {
   type ManagedPcmAudioFrame,
   type ManagedStageFrame,
 } from './duplex-sidecar.js';
-import {
-  normalizeLiveVisualOutputInput,
-  type LiveVisualOutputPayload,
-} from './live-output.js';
-import {
-  normalizeSubtitleStylePatch,
-  type LiveSubtitleStylePatch,
-} from './subtitle-style.js';
+import { normalizeLiveVisualOutputInput, type LiveVisualOutputPayload } from './live-output.js';
+import { normalizeSubtitleStylePatch, type LiveSubtitleStylePatch } from './subtitle-style.js';
 import {
   HI0_LIVE_VOICE_CATALOG,
   normalizeHi0SystemControlPatch,
@@ -46,9 +40,8 @@ export const GEMINI_LIVE_SILENCE_20MS_BASE64 = Buffer.alloc(
 export const GEMINI_LIVE_VAD_PRIME_MS = 320;
 const VAD_PRIME_CHUNK_BYTES = 1_280;
 const VAD_PRIME_CHUNK_COUNT = 8;
-export const GEMINI_LIVE_VAD_PRIME_40MS_BASE64 = Buffer.alloc(
-  VAD_PRIME_CHUNK_BYTES,
-).toString('base64');
+export const GEMINI_LIVE_VAD_PRIME_40MS_BASE64 =
+  Buffer.alloc(VAD_PRIME_CHUNK_BYTES).toString('base64');
 /** Strict upper bound (< 44 KiB raw JPEG) for 1 FPS live video data-channel frames. */
 export const GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES = 44 * 1024;
 
@@ -125,12 +118,7 @@ export interface GeminiLiveToolCallTelemetry {
 }
 
 export type GeminiLiveBrowserActionKind =
-  | 'read_page'
-  | 'scroll'
-  | 'click_text'
-  | 'back'
-  | 'forward'
-  | 'reload';
+  'read_page' | 'scroll' | 'click_text' | 'back' | 'forward' | 'reload';
 
 export type GeminiLiveDesktopInputActionKind = 'key' | 'click' | 'type';
 
@@ -456,7 +444,8 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         confirm: {
           type: 'boolean',
-          description: 'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
+          description:
+            'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
         },
       },
       required: ['action'],
@@ -492,7 +481,8 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         confirm: {
           type: 'boolean',
-          description: 'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
+          description:
+            'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
         },
       },
       required: ['action'],
@@ -559,7 +549,8 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         networkMode: {
           type: 'string',
           enum: ['all', 'allowlist', 'none'],
-          description: 'Outbound network access mode ("all" = open internet, "allowlist", "none" = offline).',
+          description:
+            'Outbound network access mode ("all" = open internet, "allowlist", "none" = offline).',
         },
         allowedDomains: {
           type: 'array',
@@ -584,11 +575,13 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         orbAccentColor: {
           type: 'string',
-          description: 'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
+          description:
+            'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
         },
         orbEyeColor: {
           type: 'string',
-          description: 'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
+          description:
+            'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
         },
         orbSilhouette: {
           type: 'string',
@@ -617,7 +610,8 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
       properties: {
         goal: {
           type: 'string',
-          description: 'What the interactive app or card should build or how to refine the target card, in the user’s language.',
+          description:
+            'What the interactive app or card should build or how to refine the target card, in the user’s language.',
         },
         kind: {
           type: 'string',
@@ -680,8 +674,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
       properties: {
         instruction: {
           type: 'string',
-          description:
-            'Task instruction written VERBATIM in the user’s exact spoken language.',
+          description: 'Task instruction written VERBATIM in the user’s exact spoken language.',
         },
         mode: {
           type: 'string',
@@ -750,7 +743,8 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         action: {
           type: 'string',
           enum: ['remember', 'forget'],
-          description: '"remember" to save a lasting preference, or "forget" to remove matching entries.',
+          description:
+            '"remember" to save a lasting preference, or "forget" to remove matching entries.',
         },
         fact: {
           type: 'string',
@@ -766,8 +760,7 @@ function toWsOriginAndBasePath(rawBaseUrl?: string): { wsOrigin: string; basePat
   const trimmed = (rawBaseUrl || DEFAULT_GEMINI_BASE_URL).trim().replace(/\/+$/, '');
   try {
     const parsed = new URL(trimmed);
-    const wsProto =
-      parsed.protocol === 'ws:' || parsed.protocol === 'http:' ? 'ws:' : 'wss:';
+    const wsProto = parsed.protocol === 'ws:' || parsed.protocol === 'http:' ? 'ws:' : 'wss:';
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
     return {
       wsOrigin: `${wsProto}//${parsed.host}`,
@@ -802,7 +795,10 @@ export function buildGeminiInteractionsRestBaseUrl(rawBaseUrl?: string): string 
   }
 }
 
-export function buildGeminiInteractionsLiveWsUrl(rawBaseUrl: string | undefined, apiKey: string): string {
+export function buildGeminiInteractionsLiveWsUrl(
+  rawBaseUrl: string | undefined,
+  apiKey: string,
+): string {
   const { wsOrigin, basePath } = toWsOriginAndBasePath(rawBaseUrl);
   const versionPrefix =
     basePath && /\/v1(?:alpha|beta)?$/i.test(basePath)
@@ -1033,8 +1029,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.createWs =
       options.createWebSocket ??
       ((url: string) => {
-        const GlobalWs = (globalThis as unknown as { WebSocket?: new (u: string) => LiveWebSocketLike })
-          .WebSocket;
+        const GlobalWs = (
+          globalThis as unknown as { WebSocket?: new (u: string) => LiveWebSocketLike }
+        ).WebSocket;
         if (!GlobalWs) {
           throw new Error('Global WebSocket client is unavailable in this Node runtime.');
         }
@@ -1116,7 +1113,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (initialSnapshot || initialExtras?.openWindows !== undefined) {
       const workerRunning = Boolean(initialSnapshot?.isRunning);
       runtimeLines.push(`worker_running: ${workerRunning ? 'true' : 'false'}`);
-      const activeTool = workerRunning ? initialSnapshot?.activeTurn?.activeTool?.toolName : undefined;
+      const activeTool = workerRunning
+        ? initialSnapshot?.activeTurn?.activeTool?.toolName
+        : undefined;
       if (activeTool) {
         runtimeLines.push(`active_tool: ${activeTool}`);
       }
@@ -1347,9 +1346,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         typeof errObj?.message === 'string' && errObj.message.trim()
           ? errObj.message.trim()
           : `HTTP ${res.status}`;
-      throw new Error(
-        scrubSecretText(`Live WebRTC SDP signaling rejected (${errMsg})`, apiKey),
-      );
+      throw new Error(scrubSecretText(`Live WebRTC SDP signaling rejected (${errMsg})`, apiKey));
     }
 
     this.interactionId = targetId;
@@ -1582,10 +1579,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         });
         return;
       } catch (err) {
-        const safeMsg = scrubSecretText(
-          err instanceof Error ? err.message : String(err),
-          apiKey,
-        );
+        const safeMsg = scrubSecretText(err instanceof Error ? err.message : String(err), apiKey);
         errors.push(`${candidate.mode}(${candidate.model}): ${safeMsg}`);
       }
     }
@@ -1627,7 +1621,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.activeModel = model;
     this.interactionId = null;
 
-    const timeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
+    const timeoutMs = Math.max(
+      500,
+      this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    );
     const sysInstruction = this.composeSystemInstruction(initialSnapshot, initialExtras);
 
     await new Promise<void>((resolveHandshake, rejectHandshake) => {
@@ -2083,9 +2080,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (!this.connected) {
       return false;
     }
-    const cleanBase64 = (frame.data || '')
-      .replace(/^data:[^;,]+;base64,/i, '')
-      .replace(/\s+/g, '');
+    const cleanBase64 = (frame.data || '').replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
     if (!cleanBase64) return false;
 
     const maxBytes = this.options.maxVideoFrameBytes ?? GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES;
@@ -2311,14 +2306,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.transcript.delta') {
-      const transcriptId =
-        typeof msg.transcript_id === 'string' ? msg.transcript_id : 'tr_default';
+      const transcriptId = typeof msg.transcript_id === 'string' ? msg.transcript_id : 'tr_default';
       const rawDelta =
-        typeof msg.text === 'string'
-          ? msg.text
-          : typeof msg.delta === 'string'
-            ? msg.delta
-            : '';
+        typeof msg.text === 'string' ? msg.text : typeof msg.delta === 'string' ? msg.delta : '';
       const delta = sanitizeLiveTranscriptText(rawDelta);
       if (!delta) return;
 
@@ -2495,10 +2485,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
-  private handleBidiServerContent(
-    sessionId: string,
-    serverContent: Record<string, unknown>,
-  ): void {
+  private handleBidiServerContent(sessionId: string, serverContent: Record<string, unknown>): void {
     if (serverContent.interrupted === true) {
       this.bidiModelTranscriptBuf = '';
       this.bidiModelQueryId = '';
@@ -2537,7 +2524,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.emit({
         type: 'audio.transcript.input',
         sessionId,
-        text: isUserFinal ? this.bidiUserTranscriptBuf.trim() : this.bidiUserTranscriptBuf.trimStart(),
+        text: isUserFinal
+          ? this.bidiUserTranscriptBuf.trim()
+          : this.bidiUserTranscriptBuf.trimStart(),
         final: isUserFinal,
         timestamp: Date.now(),
       });
@@ -2576,8 +2565,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         if (!part || typeof part !== 'object') continue;
         const p = part as Record<string, unknown>;
         const inlineData =
-          (p.inlineData as { mimeType?: unknown; mime_type?: unknown; data?: unknown } | undefined) ??
-          (p.inline_data as { mimeType?: unknown; mime_type?: unknown; data?: unknown } | undefined);
+          (p.inlineData as
+            | { mimeType?: unknown; mime_type?: unknown; data?: unknown }
+            | undefined) ??
+          (p.inline_data as
+            | { mimeType?: unknown; mime_type?: unknown; data?: unknown }
+            | undefined);
         if (inlineData && typeof inlineData.data === 'string' && inlineData.data) {
           const mime = inlineData.mimeType ?? inlineData.mime_type;
           if (typeof mime !== 'string' || mime.startsWith('audio/pcm')) {
@@ -2593,12 +2586,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
               },
             });
           }
-        } else if (
-          !outputTrans &&
-          typeof p.text === 'string' &&
-          p.text &&
-          p.thought !== true
-        ) {
+        } else if (!outputTrans && typeof p.text === 'string' && p.text && p.thought !== true) {
           if (!this.bidiModelQueryId) {
             this.bidiModelQueryId = `bidi_tr_${randomUUID().slice(0, 8)}`;
           }
@@ -2954,7 +2942,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           error: 'invalid_system_control_patch',
         };
       }
-      if (patch.subtitles && !this.options.workerBridge?.configureSystem && this.options.workerBridge?.configureSubtitles) {
+      if (
+        patch.subtitles &&
+        !this.options.workerBridge?.configureSystem &&
+        this.options.workerBridge?.configureSubtitles
+      ) {
         const subRes = await this.options.workerBridge.configureSubtitles({
           sessionId,
           patch: patch.subtitles,
@@ -3026,8 +3018,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           error: 'invalid_live_output_payload',
         };
       }
-      const hasRichHi0Ui =
-        Boolean(normalized.ui) || /```hi0[-_]ui\b/i.test(normalized.markdown);
+      const hasRichHi0Ui = Boolean(normalized.ui) || /```hi0[-_]ui\b/i.test(normalized.markdown);
       // Guardrail against plain-markdown shortcut: if called without any `hi0-ui` tree and not appending
       // onto an existing `hi0-ui` deliverable, route through the Dual-Engine `hi0-ui` synthesizer!
       if (

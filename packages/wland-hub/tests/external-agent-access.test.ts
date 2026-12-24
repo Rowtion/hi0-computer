@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -67,7 +75,9 @@ test('HostMcpRegistry.provisionDetectedClients provisions only detected clients,
     // Undetected clients must never have config files created
     assert.equal(existsSync(join(tmp, '.gemini', 'config', 'mcp_config.json')), false);
     assert.equal(
-      existsSync(join(tmp, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')),
+      existsSync(
+        join(tmp, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
+      ),
       false,
     );
 
@@ -192,8 +202,14 @@ test('External Agent Access API defaults ON, provisions skills, gates /mcp with 
       const provRes = hub.syncExternalAgentAccess();
       assert.equal(provRes.enabled, true);
       assert.ok(provRes.provisionedClients.includes('claude-code'));
-      assert.equal(existsSync(join(hostHomeDir, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), true);
-      assert.equal(existsSync(join(hostHomeDir, '.claude', 'skills', 'hi0-computer', 'SKILL.md')), true);
+      assert.equal(
+        existsSync(join(hostHomeDir, '.agents', 'skills', 'hi0-computer', 'SKILL.md')),
+        true,
+      );
+      assert.equal(
+        existsSync(join(hostHomeDir, '.claude', 'skills', 'hi0-computer', 'SKILL.md')),
+        true,
+      );
 
       // Extract Claude Code Bearer token and verify /mcp initialize succeeds while ON
       const ccDisk = JSON.parse(readFileSync(join(hostHomeDir, '.claude.json'), 'utf8'));

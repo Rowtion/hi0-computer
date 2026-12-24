@@ -60,10 +60,14 @@ describe('SharedCapabilityRegistry (Single Source of Truth for Voice + Text)', (
       ['shared_echo', 'worker_only_task'],
     );
 
-    const liveRes = await reg.execute('shared_echo', { msg: 'hello' }, {
-      surface: 'live_voice',
-      sessionId: 'sess_voice_1',
-    });
+    const liveRes = await reg.execute(
+      'shared_echo',
+      { msg: 'hello' },
+      {
+        surface: 'live_voice',
+        sessionId: 'sess_voice_1',
+      },
+    );
     assert.deepEqual(liveRes, { ok: true, surface: 'live_voice', msg: 'hello' });
 
     const fxEcho = fxTools.find((t) => t.name === 'shared_echo')!;
@@ -200,8 +204,14 @@ describe('SharedCapabilityRegistry (Single Source of Truth for Voice + Text)', (
         rememberPreference: ({ action, fact }) => ({ ok: true, action, fact }),
       });
 
-      const voiceNames = reg.toLiveFunctionSpecs().map((t) => t.name).sort();
-      const textNames = reg.toFxHostTools().map((t) => t.name).sort();
+      const voiceNames = reg
+        .toLiveFunctionSpecs()
+        .map((t) => t.name)
+        .sort();
+      const textNames = reg
+        .toFxHostTools()
+        .map((t) => t.name)
+        .sort();
       assert.deepEqual(voiceNames, textNames);
       assert.deepEqual(voiceNames, [
         'calculate',

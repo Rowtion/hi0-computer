@@ -329,14 +329,13 @@ export function LiveVoiceAmbientOverlay({
   const reducedMotionRef = useRef(reducedMotion);
   reducedMotionRef.current = reducedMotion;
 
-  const wakeStartPerfRef = useRef<number>(typeof performance !== 'undefined' ? performance.now() : 0);
+  const wakeStartPerfRef = useRef<number>(
+    typeof performance !== 'undefined' ? performance.now() : 0,
+  );
   const prevWakePulseRef = useRef<number>(wakePulseSeq);
   const prevActiveForWakeRef = useRef<boolean>(active);
 
-  if (
-    wakePulseSeq !== prevWakePulseRef.current ||
-    (active && !prevActiveForWakeRef.current)
-  ) {
+  if (wakePulseSeq !== prevWakePulseRef.current || (active && !prevActiveForWakeRef.current)) {
     if (active || wakePulseSeq > prevWakePulseRef.current) {
       wakeStartPerfRef.current = typeof performance !== 'undefined' ? performance.now() : 0;
     }
@@ -497,6 +496,7 @@ export function LiveVoiceAmbientOverlay({
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
       // Pass 1: Edge Horizon + Living Aurora Mist
+      // biome-ignore lint/correctness/useHookAtTopLevel: WebGL gl.useProgram is not a React hook
       gl.useProgram(horizonProg);
       gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
       gl.enableVertexAttribArray(hPosLoc);
@@ -520,6 +520,7 @@ export function LiveVoiceAmbientOverlay({
       // Pass 2: Additive rising delicate micro-sparks (disabled cleanly under reduced motion)
       if (sparkProg && sparkBuf && sU && sSeedLoc >= 0 && !isReduced && presence > 0.04) {
         gl.blendFunc(gl.ONE, gl.ONE);
+        // biome-ignore lint/correctness/useHookAtTopLevel: WebGL gl.useProgram is not a React hook
         gl.useProgram(sparkProg);
         gl.bindBuffer(gl.ARRAY_BUFFER, sparkBuf);
         gl.enableVertexAttribArray(sSeedLoc);

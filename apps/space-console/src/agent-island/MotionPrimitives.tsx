@@ -73,10 +73,18 @@ function samplePixelIntensity(
     default: {
       // Smooth 5x5 perimeter orbit chase
       const perimeter: ReadonlyArray<readonly [number, number]> = [
-        [1, 0], [2, 0], [3, 0],
-        [4, 1], [4, 2], [4, 3],
-        [3, 4], [2, 4], [1, 4],
-        [0, 3], [0, 2], [0, 1],
+        [1, 0],
+        [2, 0],
+        [3, 0],
+        [4, 1],
+        [4, 2],
+        [4, 3],
+        [3, 4],
+        [2, 4],
+        [1, 4],
+        [0, 3],
+        [0, 2],
+        [0, 1],
       ];
       const idx = perimeter.findIndex(([px, py]) => px === x && py === y);
       if (idx === -1) {
@@ -141,7 +149,11 @@ export function PixelStatusMatrix({
     let cachedFillColor = resolveFillColor();
 
     let themeObserver: MutationObserver | null = null;
-    if (color.startsWith('var(') && typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+    if (
+      color.startsWith('var(') &&
+      typeof MutationObserver !== 'undefined' &&
+      typeof document !== 'undefined'
+    ) {
       themeObserver = new MutationObserver(() => {
         cachedFillColor = resolveFillColor();
       });
@@ -241,10 +253,7 @@ export function RollingNumber({ value, className }: RollingNumberProps) {
   const chars = Array.from(text);
 
   return (
-    <span
-      className={className ? `hi0-roll-num ${className}` : 'hi0-roll-num'}
-      aria-label={text}
-    >
+    <span className={className ? `hi0-roll-num ${className}` : 'hi0-roll-num'} aria-label={text}>
       {chars.map((ch, idx) => {
         const digit = ch >= '0' && ch <= '9' ? Number(ch) : -1;
         // Anchor key from right for numeric stability when digit count changes (e.g. 9 -> 10)
@@ -323,4 +332,3 @@ export function MorphingLabel({ text, className, title, multiline = false }: Mor
     </span>
   );
 }
-

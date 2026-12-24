@@ -335,10 +335,7 @@ export function createConnectorSubsystem(
 
     // Track active turn routing metadata by sessionId for instant stateless reply routing on `turn.completed`
     const slackSessionRouting = new Map<string, { channel: string; threadTs: string }>();
-    const telegramSessionRouting = new Map<
-      string,
-      { chatId: string; replyToMessageId?: number }
-    >();
+    const telegramSessionRouting = new Map<string, { chatId: string; replyToMessageId?: number }>();
 
     telegram.setActiveReplyChatPredicate((sessionId, chatId) => {
       if (!sessionId) return false;
@@ -444,9 +441,7 @@ export function createConnectorSubsystem(
         }
 
         const tag = buildSlackThreadRoutingTag(task.channel, task.threadTs);
-        const existing = host
-          .listSessions(50)
-          .sessions.find((s) => s.title.includes(tag));
+        const existing = host.listSessions(50).sessions.find((s) => s.title.includes(tag));
 
         const sessionId = existing
           ? existing.id
@@ -478,9 +473,7 @@ export function createConnectorSubsystem(
         }
 
         const tag = buildTelegramChatRoutingTag(task.chatId);
-        const existing = host
-          .listSessions(50)
-          .sessions.find((s) => s.title.includes(tag));
+        const existing = host.listSessions(50).sessions.find((s) => s.title.includes(tag));
 
         const senderLabel = task.username
           ? `@${task.username}`

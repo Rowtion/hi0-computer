@@ -14,11 +14,7 @@ import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
-import {
-  findMatchingWindows,
-  resolveWindowAppBadge,
-  type GuestAppInfo,
-} from './app-catalog';
+import { findMatchingWindows, resolveWindowAppBadge, type GuestAppInfo } from './app-catalog';
 import {
   computeAgentStageWindowFits,
   computeSnapRect,
@@ -60,11 +56,7 @@ import {
   type HostBrowserContextRequest,
 } from './components/HostBrowserViewport';
 import { t, useI18n } from './i18n';
-import {
-  appendViewerTokenToUrl,
-  hubFetch,
-  requestMcpViewerTokenRefresh,
-} from './lib/hub-auth';
+import { appendViewerTokenToUrl, hubFetch, requestMcpViewerTokenRefresh } from './lib/hub-auth';
 import {
   dismissSpatialDeliverable,
   useSpatialDeliverables,
@@ -176,7 +168,10 @@ function scheduleShadowViewportSync(width: number, decoratedWorkH: number): void
   // Never let narrow preview/side-pane tabs crush the Agent's shared desktop viewport
   if (width < 1024) return;
   const shadowW = Math.max(1024, Math.min(3840, Math.round(width)));
-  const shadowH = Math.max(640, Math.min(2160, Math.round(decoratedWorkH + SHADOW_STRIP_VERTICAL_CHROME)));
+  const shadowH = Math.max(
+    640,
+    Math.min(2160, Math.round(decoratedWorkH + SHADOW_STRIP_VERTICAL_CHROME)),
+  );
   const sig = `${shadowW}x${shadowH}`;
   if (sig === lastReportedShadowViewport) return;
   if (shadowViewportSyncTimer !== undefined) {
@@ -354,7 +349,9 @@ function attachWindowDecorations(
 
   if (!hasChrome) {
     bar?.remove();
-    el.querySelectorAll(':scope > .hi0-win-resize').forEach((n) => n.remove());
+    el.querySelectorAll(':scope > .hi0-win-resize').forEach((n) => {
+      n.remove();
+    });
     return;
   }
 
@@ -459,8 +456,13 @@ function attachWindowDecorations(
         if (mv.pointerId !== pointerId) return;
         const minContentTop = MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT;
         const maxLeft = host ? Math.max(0, host.clientWidth - 80) : startLeft + mv.clientX - startX;
-        const maxTop = host ? Math.max(minContentTop, host.clientHeight - 40) : startTop + mv.clientY - startY;
-        const nextLeft = Math.min(Math.max(startLeft + mv.clientX - startX, 80 - el.offsetWidth), maxLeft);
+        const maxTop = host
+          ? Math.max(minContentTop, host.clientHeight - 40)
+          : startTop + mv.clientY - startY;
+        const nextLeft = Math.min(
+          Math.max(startLeft + mv.clientX - startX, 80 - el.offsetWidth),
+          maxLeft,
+        );
         const nextTop = Math.min(Math.max(startTop + mv.clientY - startY, minContentTop), maxTop);
         el.style.left = `${nextLeft}px`;
         el.style.top = `${nextTop}px`;
@@ -683,7 +685,10 @@ function syncAllWindows(
       zCoord.windowZMap.delete(key);
     }
   }
-  if (lastFocusedRef.current && (!activeKeys.has(lastFocusedRef.current) || hiddenKeys.has(lastFocusedRef.current))) {
+  if (
+    lastFocusedRef.current &&
+    (!activeKeys.has(lastFocusedRef.current) || hiddenKeys.has(lastFocusedRef.current))
+  ) {
     lastFocusedRef.current = null;
   }
 
@@ -719,7 +724,7 @@ function syncAllWindows(
       const maxWorkW = Math.max(320, vp.width - MAXIMIZE_SIDE_INSET * 2);
       const maxWorkH = Math.max(200, vp.height - minContentTop - DOCK_CLEARANCE);
       const comfortMaxW = Math.min(maxWorkW, Math.max(540, Math.round(vp.width * 0.74)), 1040);
-      const comfortMaxH = Math.min(maxWorkH, Math.max(360, Math.round(maxWorkH * 0.80)), 640);
+      const comfortMaxH = Math.min(maxWorkH, Math.max(360, Math.round(maxWorkH * 0.8)), 640);
       for (let i = 0; i < newlyAppeared.length; i++) {
         const entry = newlyAppeared[i];
         const vw = viewByKey.get(entry.key);
@@ -734,14 +739,20 @@ function syncAllWindows(
         if (existingVisible.length > 0) {
           const step = (existingVisible.length + i) % 6;
           const baseX = Math.max(MAXIMIZE_SIDE_INSET, Math.round((vp.width - winW) / 2) - 42);
-          const baseY = Math.max(minContentTop + 8, Math.round(minContentTop + (maxWorkH - winH) / 2) - 16);
+          const baseY = Math.max(
+            minContentTop + 8,
+            Math.round(minContentTop + (maxWorkH - winH) / 2) - 16,
+          );
           const nextX = Math.min(maxX, baseX + step * 28);
           const nextY = Math.min(maxY, baseY + step * 26);
           vw.element.style.left = `${nextX}px`;
           vw.element.style.top = `${nextY}px`;
           wl.engine.setWindowPosition(vw.conn, vw.surface, nextX, nextY);
         } else {
-          const nextX = Math.max(MAXIMIZE_SIDE_INSET, Math.min(maxX, Math.round((vp.width - winW) / 2)));
+          const nextX = Math.max(
+            MAXIMIZE_SIDE_INSET,
+            Math.min(maxX, Math.round((vp.width - winW) / 2)),
+          );
           const nextY = Math.max(
             minContentTop + 8,
             Math.min(maxY, Math.round(minContentTop + (maxWorkH - winH) / 2)),
@@ -805,7 +816,12 @@ function syncAllWindows(
 
   const isAgentReadOnly = controlState === 'AGENT_CONTROL';
   const stageVp = hostEl ? getStageViewport(hostEl) : null;
-  const standaloneWindows: Array<{ vw: ViewWindow; isHidden: boolean; isFocused: boolean; effectiveZ: number }> = [];
+  const standaloneWindows: Array<{
+    vw: ViewWindow;
+    isHidden: boolean;
+    isFocused: boolean;
+    effectiveZ: number;
+  }> = [];
 
   for (const vw of wl.view.windows()) {
     const raw = entries.find((e) => e.key === vw.key);
@@ -1033,16 +1049,13 @@ export function WlandStage({
 
   const allocZ = (): number => {
     if (allocateWindowZRef.current) return allocateWindowZRef.current();
-    localZFallbackRef.current = localZFallbackRef.current >= 3090 ? 101 : localZFallbackRef.current + 1;
+    localZFallbackRef.current =
+      localZFallbackRef.current >= 3090 ? 101 : localZFallbackRef.current + 1;
     return localZFallbackRef.current;
   };
   const topZ = (): number => getTopWindowZRef.current?.() ?? localZFallbackRef.current;
 
-  const raiseWindowKey = (
-    key: string,
-    el?: HTMLElement | null,
-    notifyFocus = true,
-  ): number => {
+  const raiseWindowKey = (key: string, el?: HTMLElement | null, notifyFocus = true): number => {
     const existing = windowZMapRef.current.get(key);
     let nextZ = existing;
     if (nextZ === undefined || nextZ !== topZ() || nativeFocusedRef.current) {
@@ -1117,7 +1130,9 @@ export function WlandStage({
   const [apiBrowserTabs, setApiBrowserTabs] = useState<BrowserTabItem[]>([]);
   const [browserActiveTabId, setBrowserActiveTabId] = useState<string | null>(null);
   const [browserNavError, setBrowserNavError] = useState<string | null>(null);
-  const [browserContextMenu, setBrowserContextMenu] = useState<BrowserContextMenuState | null>(null);
+  const [browserContextMenu, setBrowserContextMenu] = useState<BrowserContextMenuState | null>(
+    null,
+  );
   const browserContextReqSeqRef = useRef(0);
   const closedBrowserUrlsRef = useRef<string[]>([]);
   const [showBrowserInstallGuide, setShowBrowserInstallGuide] = useState(false);
@@ -1185,11 +1200,7 @@ export function WlandStage({
       : multiTabOverview
         ? Math.min(1760, Math.max(680, Math.min(availW, Math.round(safeW * 0.96))))
         : Math.min(1320, Math.max(680, Math.min(availW, Math.round(safeW * 0.91))));
-    const h = isMcpPane
-      ? availH
-      : multiTabOverview
-        ? Math.min(960, availH)
-        : Math.min(740, availH);
+    const h = isMcpPane ? availH : multiTabOverview ? Math.min(960, availH) : Math.min(740, availH);
     return {
       x: Math.max(pad, Math.round((safeW - w) / 2)),
       y: top,
@@ -1275,11 +1286,7 @@ export function WlandStage({
       if (currentSurface === 'wayland' || currentSurface === 'host-browser') {
         applyHostBrowserHandoffRef.current(currentSurface, { changed: true });
       } else {
-        const nextZ = raiseWindowKey(
-          HOST_BROWSER_WINDOW_KEY,
-          null,
-          !nativeFocusedRef.current,
-        );
+        const nextZ = raiseWindowKey(HOST_BROWSER_WINDOW_KEY, null, !nativeFocusedRef.current);
         setBrowserZIndex(nextZ);
         browserZIndexRef.current = nextZ;
         if (!nativeFocusedRef.current) {
@@ -1322,9 +1329,7 @@ export function WlandStage({
         (w) => !w.minimized && !hiddenKeysRef.current.has(w.key),
       );
       visibleWaylandCount = visibleStandalone.length;
-      waylandWindowZIndices = visibleStandalone.map((w) =>
-        windowZMapRef.current.get(w.key) ?? 100,
-      );
+      waylandWindowZIndices = visibleStandalone.map((w) => windowZMapRef.current.get(w.key) ?? 100);
     }
 
     // Allow delayed cold-launch Wayland handoff once the first Wayland window finishes mapping
@@ -1413,19 +1418,14 @@ export function WlandStage({
         }
         changedAny = true;
       }
-      const maxWaylandZ =
-        waylandWindowZIndices.length > 0 ? Math.max(...waylandWindowZIndices) : 0;
+      const maxWaylandZ = waylandWindowZIndices.length > 0 ? Math.max(...waylandWindowZIndices) : 0;
       const currentAssignedZ = windowZMapRef.current.get(HOST_BROWSER_WINDOW_KEY);
       const needsRaise =
         currentAssignedZ === undefined ||
         browserZIndexRef.current <= maxWaylandZ ||
         currentAssignedZ !== topZ();
       if (needsRaise) {
-        const nextZ = raiseWindowKey(
-          HOST_BROWSER_WINDOW_KEY,
-          null,
-          !nativeFocusedRef.current,
-        );
+        const nextZ = raiseWindowKey(HOST_BROWSER_WINDOW_KEY, null, !nativeFocusedRef.current);
         browserZIndexRef.current = nextZ;
         setBrowserZIndex(nextZ);
         changedAny = true;
@@ -1476,7 +1476,11 @@ export function WlandStage({
           userPickedBrowserTabRef.current,
         );
         lastServerActiveTabIdRef.current = reconciled.nextLastServerActiveTabId;
-        applyHostBrowserTabs(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
+        applyHostBrowserTabs(
+          reconciled.tabs,
+          reconciled.activeTabId,
+          !hadTabs && reconciled.tabs.length > 0,
+        );
       }
     } catch {
       // Ignore transient poll errors
@@ -1553,7 +1557,10 @@ export function WlandStage({
         focusedWaylandKeyRef.current = targetCard.key;
         setBrowserPreferredLayout('single');
         const wlNow = wlandRef.current;
-        wlNow?.windows().find((w) => w.key === targetCard.key)?.raise();
+        wlNow
+          ?.windows()
+          .find((w) => w.key === targetCard.key)
+          ?.raise();
         requestAnimationFrame(() => publishCurrent());
       }
       return;
@@ -1801,8 +1808,10 @@ export function WlandStage({
   };
 
   const withHostBrowserWindowEntry = (entries: WindowEntry[]): WindowEntry[] => {
-    const hasTabs = hostBrowser.isHostBrowserModeRef.current && apiBrowserTabsRef.current.length > 0;
-    const hasGuide = showBrowserInstallGuideRef.current && !hostBrowser.isHostBrowserModeRef.current;
+    const hasTabs =
+      hostBrowser.isHostBrowserModeRef.current && apiBrowserTabsRef.current.length > 0;
+    const hasGuide =
+      showBrowserInstallGuideRef.current && !hostBrowser.isHostBrowserModeRef.current;
     if (!hasTabs && !hasGuide) {
       return entries;
     }
@@ -2038,13 +2047,13 @@ export function WlandStage({
     reportWindowsToHub(list);
   };
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: publishCurrent reads refs and should only fire when nativeFocused changes
   useEffect(() => {
     nativeFocusedRef.current = nativeFocused;
     if (nativeFocused) {
       setBrowserFocused(false);
     }
     publishCurrent();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nativeFocused]);
 
   useEffect(() => {
@@ -2053,6 +2062,7 @@ export function WlandStage({
     }
   }, [waylandReady]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: republish window list when apps, controlState, or locale changes
   useEffect(() => {
     publishCurrent();
   }, [apps, controlState, locale]);
@@ -2088,6 +2098,7 @@ export function WlandStage({
 
   // Keep Unified Spatial Spotlight card (or MCP browser window) comfortably centered inside
   // the unobstructed stage work area (clearing Top Dynamic Island & Spirit Orb).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: computeDefaultBrowserRect is a pure render helper; re-run only on viewport/stage layout changes
   useEffect(() => {
     const vw = stageViewport.width;
     const vh = stageViewport.height;
@@ -2137,7 +2148,10 @@ export function WlandStage({
         apiBrowserTabs.length >= 2,
       );
       setBrowserRect((prev) =>
-        prev.x === next.x && prev.y === next.y && prev.width === next.width && prev.height === next.height
+        prev.x === next.x &&
+        prev.y === next.y &&
+        prev.width === next.width &&
+        prev.height === next.height
           ? prev
           : next,
       );
@@ -2151,12 +2165,7 @@ export function WlandStage({
       const nextH = Math.min(prev.height, maxH);
       const nextX = Math.max(pad, Math.min(vw - nextW - pad, prev.x));
       const nextY = Math.max(MAXIMIZE_TOP_OFFSET, Math.min(vh - nextH - 84, prev.y));
-      if (
-        nextW === prev.width &&
-        nextH === prev.height &&
-        nextX === prev.x &&
-        nextY === prev.y
-      ) {
+      if (nextW === prev.width && nextH === prev.height && nextX === prev.x && nextY === prev.y) {
         return prev;
       }
       return { x: nextX, y: nextY, width: nextW, height: nextH };
@@ -2174,6 +2183,7 @@ export function WlandStage({
   // Continuous 120 FPS /ws/display across AGENT_CONTROL <-> AWAITING_HUMAN <-> HUMAN_TAKEOVER
   // Keep the Agent Stage layout undisturbed during in-place AWAITING_HUMAN takeover; only run
   // classic desktop window reclamping when actually leaving Agent Stage.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: publishCurrent and hostBrowser refs are intentionally read without re-triggering on render
   useEffect(() => {
     const wl = wlandRef.current;
     const el = containerRef.current;
@@ -2218,9 +2228,7 @@ export function WlandStage({
           const clampedW = Math.min(winW, maxW);
           const clampedH = Math.min(winH, maxH);
           const offscreen =
-            !Number.isFinite(rawLeft) ||
-            rawLeft < 8 ||
-            rawLeft + clampedW > vp.width - 8;
+            !Number.isFinite(rawLeft) || rawLeft < 8 || rawLeft + clampedW > vp.width - 8;
           const safeTop = Number.isFinite(rawTop)
             ? Math.max(minContentTop, Math.min(vp.height - 180, rawTop))
             : minContentTop + cascadeIdx * 24;
@@ -2244,13 +2252,22 @@ export function WlandStage({
   }, [isAgentControl, isAgentStage]);
 
   // Re-fit read-only scaled Wayland surfaces whenever viewport or browser frame changes during AGENT_CONTROL
+  // biome-ignore lint/correctness/useExhaustiveDependencies: trigger refit on viewport, browser frame, and surface count changes
   useEffect(() => {
     if (!isAgentControl) return;
     const raf = requestAnimationFrame(() => publishCurrent());
     return () => cancelAnimationFrame(raf);
-  }, [isAgentControl, stageViewport.width, stageViewport.height, browserRect, browserMaximized, liveSurfaceCount]);
+  }, [
+    isAgentControl,
+    stageViewport.width,
+    stageViewport.height,
+    browserRect,
+    browserMaximized,
+    liveSurfaceCount,
+  ]);
 
   // On-demand single lightweight JSON geometry lookup (zero polling, zero PNGs) for exact Agent pointer coordinates
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fetch geometry only when actionHighlight.actionId or control mode changes
   useEffect(() => {
     if (!isAgentControl || !actionHighlight) return;
     const targetKey = actionHighlight.windowKey || '__active__';
@@ -2275,6 +2292,7 @@ export function WlandStage({
     };
   }, [isAgentControl, actionHighlight?.windowKey, actionHighlight?.actionId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: keyboard listener lifecycle is gated by control mode and readiness
   useEffect(() => {
     if (unifiedSpatialStage || isAgentControl || !hasEverBeenReady) return;
 
@@ -2311,7 +2329,8 @@ export function WlandStage({
         return;
       }
       const onCanvas =
-        (active instanceof HTMLElement && (host.contains(active) || stageRef.current?.contains(active))) ||
+        (active instanceof HTMLElement &&
+          (host.contains(active) || stageRef.current?.contains(active))) ||
         active === document.body ||
         active === document.documentElement ||
         active === null;
@@ -2321,7 +2340,9 @@ export function WlandStage({
       const visible = entries.filter((e) => !e.minimized && !hiddenKeysRef.current.has(e.key));
       const target =
         visible.find((e) => e.focused) ??
-        (lastFocusedRef.current ? visible.find((e) => e.key === lastFocusedRef.current) : undefined);
+        (lastFocusedRef.current
+          ? visible.find((e) => e.key === lastFocusedRef.current)
+          : undefined);
       if (!target) return;
 
       ev.preventDefault();
@@ -2377,6 +2398,7 @@ export function WlandStage({
     };
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Wayland client session lifecycle is intentionally keyed to readiness, sleep, and reconnectTick
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !hasEverBeenReady || displaySleeping) return;
@@ -2412,10 +2434,7 @@ export function WlandStage({
     };
     const pendingAgentLayouts = new Map<string, HubManualWindowLayout>();
 
-    const resolveHydratedRect = (
-      item: HubManualWindowLayout,
-      vp: ViewportSize,
-    ): WindowRect => {
+    const resolveHydratedRect = (item: HubManualWindowLayout, vp: ViewportSize): WindowRect => {
       if (item.layout === 'left' || item.layout === 'right' || item.layout === 'center') {
         // computeSnapRect already reserves LAYOUT_INSETS.top (60 + 34px titlebar) & bottom Dock clearance
         return computeSnapRect(item.layout, vp);
@@ -2501,11 +2520,7 @@ export function WlandStage({
                   : undefined);
               if (targetVw) {
                 setBrowserFocused(false);
-                raiseWindowKey(
-                  targetVw.key,
-                  targetVw.element,
-                  true,
-                );
+                raiseWindowKey(targetVw.key, targetVw.element, true);
                 const liveWin = wl.windows().find((w) => w.key === targetVw.key);
                 if (liveWin) {
                   if (liveWin.minimized) liveWin.restore();
@@ -2660,7 +2675,12 @@ export function WlandStage({
           .then(async ({ detectLayout, layoutKeymap }) => {
             if (cancelled) return;
             const detected = await detectLayout();
-            if (!cancelled && detected && detected !== 'us' && typeof wl.engine.setKeymap === 'function') {
+            if (
+              !cancelled &&
+              detected &&
+              detected !== 'us' &&
+              typeof wl.engine.setKeymap === 'function'
+            ) {
               wl.engine.setKeymap(layoutKeymap(detected));
             }
           })
@@ -2790,9 +2810,9 @@ export function WlandStage({
     (hostBrowser.isHostBrowserMode && apiBrowserTabs.length > 0) ||
     (showBrowserInstallGuide && !hostBrowser.isHostBrowserMode);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: republish merged window list whenever host browser or Wayland focus state changes
   useEffect(() => {
     publishCurrent();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     hostBrowser.isHostBrowserMode,
     apiBrowserTabs,
@@ -2860,6 +2880,7 @@ export function WlandStage({
     spatialDeliverables.length +
     (hasTaskWindow ? 1 : 0);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: restoreHostBrowser and switchToWaylandDesktop read latest refs; sync summary only on state changes
   useEffect(() => {
     const tabCount = hostBrowser.isHostBrowserMode ? apiBrowserTabs.length : 0;
     const titles = apiBrowserTabs
@@ -2876,7 +2897,6 @@ export function WlandStage({
       waylandTitles: waylandWindowSummary.titles,
       switchToWaylandDesktop: () => switchToWaylandDesktop(),
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     hostBrowser.isHostBrowserMode,
     apiBrowserTabs,
@@ -3077,7 +3097,8 @@ export function WlandStage({
       .then((data: { ok?: boolean; activeTabId?: string | null; tabs?: BrowserTabItem[] }) => {
         if (data.ok !== false && !browserClosingAllRef.current) {
           if (Array.isArray(data.tabs)) {
-            if (!data.tabs.some((item) => item.id === tabId)) browserClosingIdsRef.current.delete(tabId);
+            if (!data.tabs.some((item) => item.id === tabId))
+              browserClosingIdsRef.current.delete(tabId);
             const nextTabs = data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id));
             setApiBrowserTabs(nextTabs);
             apiBrowserTabsRef.current = nextTabs;
@@ -3323,23 +3344,23 @@ export function WlandStage({
 
   const hostBrowserViewportSlot =
     hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized ? (
-    <HostBrowserViewport
-      interactive={!isAgentControl}
-      clientId={clientId}
-      remoteViewport={hostBrowser.viewport}
-      reconnectWakeKey={controlState}
-      preserveDesktopLayout={!unifiedSpatialStage && effectiveBrowserLayout !== 'single'}
-      onStateChange={hostBrowser.handleStateChange}
-      onAgentCursor={hostBrowser.handleAgentCursor}
-      onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
-      onInteract={() => {
-        setBrowserContextMenu(null);
-        focusActiveBrowserSurface();
-        requestAnimationFrame(() => publishCurrent());
-      }}
-      onContextMenuRequest={handleBrowserContextMenuRequest}
-    />
-  ) : undefined;
+      <HostBrowserViewport
+        interactive={!isAgentControl}
+        clientId={clientId}
+        remoteViewport={hostBrowser.viewport}
+        reconnectWakeKey={controlState}
+        preserveDesktopLayout={!unifiedSpatialStage && effectiveBrowserLayout !== 'single'}
+        onStateChange={hostBrowser.handleStateChange}
+        onAgentCursor={hostBrowser.handleAgentCursor}
+        onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
+        onInteract={() => {
+          setBrowserContextMenu(null);
+          focusActiveBrowserSurface();
+          requestAnimationFrame(() => publishCurrent());
+        }}
+        onContextMenuRequest={handleBrowserContextMenuRequest}
+      />
+    ) : undefined;
 
   const hasOpenWaylandSurfaces =
     (wlandRef.current?.windows() ?? []).length > 0 ||
@@ -3398,16 +3419,16 @@ export function WlandStage({
         </div>
       ) : null}
 
-      {shouldRenderBrowserWindow &&
-      containerReady &&
-      containerRef.current
+      {shouldRenderBrowserWindow && containerReady && containerRef.current
         ? createPortal(
             <Hi0BrowserWindow
               tabs={hasBrowserWindow && !browserMinimized ? apiBrowserTabs : []}
               activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
               rect={browserRect}
               maximized={browserMaximized}
-              focused={browserFocused || ((hasSpatialDeliverable || hasTaskWindow) && !nativeFocused)}
+              focused={
+                browserFocused || ((hasSpatialDeliverable || hasTaskWindow) && !nativeFocused)
+              }
               agentControlActive={isAgentControl}
               zIndex={browserZIndex}
               lastDownload={hostBrowser.lastDownload}
@@ -3481,7 +3502,10 @@ export function WlandStage({
               }}
               onCloseWaylandCard={(key) => {
                 const wlNow = wlandRef.current;
-                wlNow?.windows().find((w) => w.key === key)?.close();
+                wlNow
+                  ?.windows()
+                  .find((w) => w.key === key)
+                  ?.close();
               }}
               onExitWaylandFocusToOverview={() => {
                 focusedWaylandKeyRef.current = null;
@@ -3510,7 +3534,8 @@ export function WlandStage({
           )
         : null}
 
-      {bootstrapIssue && (!hasEverBeenReady || !isAgentControl) ? (() => {
+      {bootstrapIssue && (!hasEverBeenReady || !isAgentControl) ? (
+        (() => {
           const isMissingCli = bootstrapIssue.phase === 'need_container_cli';
           const isSpaceConflict = Boolean(
             bootstrapIssue.error?.includes('SPACE_DIR_NOT_EMPTY') ||
@@ -3537,47 +3562,53 @@ export function WlandStage({
                   {t('stage.status.chooseFolder')}
                 </button>
               ) : null}
-              {isMissingCli && bootstrapIssue.runtimeEngine === 'apple-container' ? (() => {
-                const busy =
-                  stageAppleInst?.phase === 'downloading' || stageAppleInst?.phase === 'verifying';
-                const label =
-                  stageAppleInst?.phase === 'downloading'
-                    ? t('stage.status.downloadingEngine', { percent: stageAppleInst.percent })
-                    : stageAppleInst?.phase === 'verifying'
-                      ? t('stage.status.verifyingEngine')
-                      : stageAppleInst?.phase === 'opened'
-                        ? t('stage.status.installerOpened')
-                        : t('stage.status.downloadContainer');
-                return (
-                  <button
-                    type="button"
-                    className="hi0-pill-retry hi0-pill-retry--primary"
-                    disabled={busy}
-                    onClick={() => {
-                      void hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' })
-                        .then((r) =>
-                          r.json() as Promise<{
-                            ok?: boolean;
-                            installer?: {
-                              phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
-                              percent: number;
-                            };
-                          }>,
-                        )
-                        .then((data) => {
-                          if (data.ok && data.installer) setStageAppleInst(data.installer);
+              {isMissingCli && bootstrapIssue.runtimeEngine === 'apple-container' ? (
+                (() => {
+                  const busy =
+                    stageAppleInst?.phase === 'downloading' ||
+                    stageAppleInst?.phase === 'verifying';
+                  const label =
+                    stageAppleInst?.phase === 'downloading'
+                      ? t('stage.status.downloadingEngine', { percent: stageAppleInst.percent })
+                      : stageAppleInst?.phase === 'verifying'
+                        ? t('stage.status.verifyingEngine')
+                        : stageAppleInst?.phase === 'opened'
+                          ? t('stage.status.installerOpened')
+                          : t('stage.status.downloadContainer');
+                  return (
+                    <button
+                      type="button"
+                      className="hi0-pill-retry hi0-pill-retry--primary"
+                      disabled={busy}
+                      onClick={() => {
+                        void hubFetch('/api/system/bootstrap/install-apple-container', {
+                          method: 'POST',
                         })
-                        .catch(() => {
-                          if (bootstrapIssue.containerDownloadUrl && onOpenExternalUrl) {
-                            onOpenExternalUrl(bootstrapIssue.containerDownloadUrl);
-                          }
-                        });
-                    }}
-                  >
-                    {label}
-                  </button>
-                );
-              })() : isMissingCli && bootstrapIssue.containerDownloadUrl && onOpenExternalUrl ? (
+                          .then(
+                            (r) =>
+                              r.json() as Promise<{
+                                ok?: boolean;
+                                installer?: {
+                                  phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
+                                  percent: number;
+                                };
+                              }>,
+                          )
+                          .then((data) => {
+                            if (data.ok && data.installer) setStageAppleInst(data.installer);
+                          })
+                          .catch(() => {
+                            if (bootstrapIssue.containerDownloadUrl && onOpenExternalUrl) {
+                              onOpenExternalUrl(bootstrapIssue.containerDownloadUrl);
+                            }
+                          });
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })()
+              ) : isMissingCli && bootstrapIssue.containerDownloadUrl && onOpenExternalUrl ? (
                 <button
                   type="button"
                   className="hi0-pill-retry hi0-pill-retry--primary"
@@ -3598,11 +3629,15 @@ export function WlandStage({
               ) : null}
             </div>
           );
-        })() : systemWaking && !hasEverBeenReady && !hideWaylandDisplayPill && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
-          <div className="hi0-stage-pill" role="status">
-            <span className="hi0-pill-dot" />
-            <span>{t('stage.status.waking')}</span>
-          </div>
+        })()
+      ) : systemWaking &&
+        !hasEverBeenReady &&
+        !hideWaylandDisplayPill &&
+        !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
+        <div className="hi0-stage-pill" role="status">
+          <span className="hi0-pill-dot" />
+          <span>{t('stage.status.waking')}</span>
+        </div>
       ) : linkStatus === 'error' && !hideWaylandDisplayPill ? (
         <div className="hi0-stage-pill hi0-stage-pill--action" role="status">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>

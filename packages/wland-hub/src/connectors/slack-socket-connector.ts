@@ -232,7 +232,7 @@ export class SlackSocketConnector {
     const userLabel =
       typeof data.user === 'string' && data.user.trim()
         ? `@${data.user.trim().replace(/^@+/, '')}`
-        : this.vault.getPublicSnapshot().slack.identityLabel ?? '@Hi0';
+        : (this.vault.getPublicSnapshot().slack.identityLabel ?? '@Hi0');
 
     this.vault.updateSlackMetadata({
       botUserId,
@@ -252,7 +252,11 @@ export class SlackSocketConnector {
   /**
    * Opens outbound zero-public-IP Slack Socket Mode WebSocket via `POST apps.connections.open`.
    */
-  async connectSocketMode(): Promise<{ ok: true; url: string; status: SlackConnectorPublicStatus }> {
+  async connectSocketMode(): Promise<{
+    ok: true;
+    url: string;
+    status: SlackConnectorPublicStatus;
+  }> {
     const { xappToken } = this.requireSecrets();
     this.closing = false;
     await this.disconnectSocket();
@@ -545,7 +549,7 @@ export class SlackSocketConnector {
     return {
       ok: true,
       channel: typeof data.channel === 'string' ? data.channel : channel,
-      ts: typeof data.ts === 'string' ? data.ts : input.threadTs ?? '',
+      ts: typeof data.ts === 'string' ? data.ts : (input.threadTs ?? ''),
     };
   }
 
@@ -665,8 +669,7 @@ export class SlackSocketConnector {
         name: 'slack_read_thread',
         connector: 'slack',
         title: 'Read Slack Thread Replies',
-        description:
-          'Read recent replies in a Slack thread where @Hi0 was invited or mentioned.',
+        description: 'Read recent replies in a Slack thread where @Hi0 was invited or mentioned.',
         keywords: ['slack', 'thread', 'read', 'history', 'messages', 'conversation'],
         writes: false,
         idempotent: true,
@@ -674,7 +677,10 @@ export class SlackSocketConnector {
           type: 'object',
           properties: {
             channel: { type: 'string', description: 'Slack channel ID (e.g. "C01234567").' },
-            threadTs: { type: 'string', description: 'Thread root timestamp (e.g. "1734567890.000100").' },
+            threadTs: {
+              type: 'string',
+              description: 'Thread root timestamp (e.g. "1734567890.000100").',
+            },
             limit: { type: 'number', description: 'Max messages to fetch (1-100, default 20).' },
           },
           required: ['channel', 'threadTs'],
@@ -711,7 +717,10 @@ export class SlackSocketConnector {
           properties: {
             channel: { type: 'string', description: 'Slack channel or DM ID.' },
             text: { type: 'string', description: 'Message text posted as @Hi0.' },
-            threadTs: { type: 'string', description: 'Optional thread timestamp for in-thread reply.' },
+            threadTs: {
+              type: 'string',
+              description: 'Optional thread timestamp for in-thread reply.',
+            },
           },
           required: ['channel', 'text'],
           additionalProperties: false,

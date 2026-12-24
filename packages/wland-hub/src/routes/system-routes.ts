@@ -101,7 +101,12 @@ export function detectWallpaperImageMime(buf: Buffer): string | null {
     const boxSize = Math.min(buf.length, Math.max(12, buf.readUInt32BE(0)));
     const brands = new Set<string>([majorBrand]);
     for (let off = 16; off + 4 <= boxSize && off < 64; off += 4) {
-      brands.add(buf.subarray(off, off + 4).toString('ascii').toLowerCase());
+      brands.add(
+        buf
+          .subarray(off, off + 4)
+          .toString('ascii')
+          .toLowerCase(),
+      );
     }
     if (brands.has('avif') || brands.has('avis')) {
       return 'image/avif';
@@ -209,8 +214,10 @@ function normalizeSharedWallpaperPhoto(raw: unknown): SharedWallpaperPhoto | nul
   const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 64) : '';
   const author = typeof obj.author === 'string' ? obj.author.trim().slice(0, 120) : '';
   const src = typeof obj.src === 'string' ? obj.src.trim().slice(0, 120) : '';
-  const w = typeof obj.w === 'number' && Number.isFinite(obj.w) && obj.w > 0 ? Math.round(obj.w) : 0;
-  const h = typeof obj.h === 'number' && Number.isFinite(obj.h) && obj.h > 0 ? Math.round(obj.h) : 0;
+  const w =
+    typeof obj.w === 'number' && Number.isFinite(obj.w) && obj.w > 0 ? Math.round(obj.w) : 0;
+  const h =
+    typeof obj.h === 'number' && Number.isFinite(obj.h) && obj.h > 0 ? Math.round(obj.h) : 0;
   if (!id || !author || !src || w <= 0 || h <= 0) return null;
   return { id, author, src, w, h };
 }
@@ -227,7 +234,11 @@ export function normalizeSharedWallpaperState(raw: unknown): SharedWallpaperStat
     selection = { kind: 'random' };
   } else if (kind === 'custom') {
     selection = { kind: 'custom' };
-  } else if (kind === 'preset' && typeof selObj.id === 'string' && VALID_BUILTIN_WALLPAPER_IDS.has(selObj.id)) {
+  } else if (
+    kind === 'preset' &&
+    typeof selObj.id === 'string' &&
+    VALID_BUILTIN_WALLPAPER_IDS.has(selObj.id)
+  ) {
     selection = { kind: 'preset', id: selObj.id };
   } else if (kind === 'photo') {
     const photo = normalizeSharedWallpaperPhoto(selObj.photo);
@@ -236,7 +247,8 @@ export function normalizeSharedWallpaperState(raw: unknown): SharedWallpaperStat
   if (!selection) return null;
   const activePhoto = normalizeSharedWallpaperPhoto(obj.activePhoto);
   const fallbackPresetId =
-    typeof obj.fallbackPresetId === 'string' && VALID_BUILTIN_WALLPAPER_IDS.has(obj.fallbackPresetId)
+    typeof obj.fallbackPresetId === 'string' &&
+    VALID_BUILTIN_WALLPAPER_IDS.has(obj.fallbackPresetId)
       ? obj.fallbackPresetId
       : null;
   const updatedAt =
@@ -310,7 +322,9 @@ export async function saveCustomWallpaperFromBuffer(
   }
   const detectedMime = detectWallpaperImageMime(body);
   if (!detectedMime) {
-    throw new Error('Invalid image payload: file signature does not match a supported image format');
+    throw new Error(
+      'Invalid image payload: file signature does not match a supported image format',
+    );
   }
   const safeExt = WALLPAPER_EXT_BY_MIME[detectedMime] ?? '.png';
   mkdirSync(wallpaperDir, { recursive: true });
@@ -323,7 +337,19 @@ export async function saveCustomWallpaperFromBuffer(
     try {
       await execFileAsync(
         'sips',
-        ['-s', 'format', 'jpeg', '-s', 'formatOptions', '90', '-Z', '3200', finalDest, '--out', jpgDest],
+        [
+          '-s',
+          'format',
+          'jpeg',
+          '-s',
+          'formatOptions',
+          '90',
+          '-Z',
+          '3200',
+          finalDest,
+          '--out',
+          jpgDest,
+        ],
         { timeout: 15_000 },
       );
       if (existsSync(jpgDest)) {
@@ -536,7 +562,19 @@ export function createSystemRouteHandler(deps: {
           try {
             await execFileAsync(
               'sips',
-              ['-s', 'format', 'jpeg', '-s', 'formatOptions', '90', '-Z', '3200', finalDest, '--out', jpgDest],
+              [
+                '-s',
+                'format',
+                'jpeg',
+                '-s',
+                'formatOptions',
+                '90',
+                '-Z',
+                '3200',
+                finalDest,
+                '--out',
+                jpgDest,
+              ],
               { timeout: 15_000 },
             );
             if (existsSync(jpgDest)) {
@@ -668,7 +706,8 @@ export function createSystemRouteHandler(deps: {
         body.preference === 'light' || body.preference === 'dark' || body.preference === 'system'
           ? body.preference
           : theme;
-      const source = typeof body.source === 'string' && body.source.trim() ? body.source.trim() : 'console';
+      const source =
+        typeof body.source === 'string' && body.source.trim() ? body.source.trim() : 'console';
       const curPrefs = deps.getSystemPreferences();
       if (curPrefs.theme !== theme || curPrefs.themePreference !== preference) {
         deps.saveSystemPreferences({
@@ -905,7 +944,10 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'GET' && url.pathname === '/api/system/external-agent-access') {
       if (!deps.getExternalAgentAccessStatus) {
-        deps.sendJson(res, 501, { ok: false, error: 'External Agent Access management not configured' });
+        deps.sendJson(res, 501, {
+          ok: false,
+          error: 'External Agent Access management not configured',
+        });
         return true;
       }
       deps.sendJson(res, 200, {
@@ -917,7 +959,10 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'PUT' && url.pathname === '/api/system/external-agent-access') {
       if (!deps.setExternalAgentAccess) {
-        deps.sendJson(res, 501, { ok: false, error: 'External Agent Access management not configured' });
+        deps.sendJson(res, 501, {
+          ok: false,
+          error: 'External Agent Access management not configured',
+        });
         return true;
       }
       const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
@@ -955,17 +1000,16 @@ export function createSystemRouteHandler(deps: {
       const currentPrefs = deps.getSystemPreferences();
       const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const nextLang = deps.normalizeLanguage(body.language, currentPrefs.language);
-      const hasExplicitQuota =
-        Boolean(
-          body.resourceQuota &&
-            typeof body.resourceQuota === 'object' &&
-            !Array.isArray(body.resourceQuota) &&
-            (typeof (body.resourceQuota as Record<string, unknown>).cpuCores === 'number' ||
-              typeof (body.resourceQuota as Record<string, unknown>).memoryGb === 'number'),
-        );
-      const quotaIn = (body.resourceQuota && typeof body.resourceQuota === 'object'
-        ? body.resourceQuota
-        : {}) as Record<string, unknown>;
+      const hasExplicitQuota = Boolean(
+        body.resourceQuota &&
+          typeof body.resourceQuota === 'object' &&
+          !Array.isArray(body.resourceQuota) &&
+          (typeof (body.resourceQuota as Record<string, unknown>).cpuCores === 'number' ||
+            typeof (body.resourceQuota as Record<string, unknown>).memoryGb === 'number'),
+      );
+      const quotaIn = (
+        body.resourceQuota && typeof body.resourceQuota === 'object' ? body.resourceQuota : {}
+      ) as Record<string, unknown>;
       const maxMem = Math.max(4, Math.floor(deps.hostMemoryGb * 0.75));
       const nextCpu =
         typeof quotaIn.cpuCores === 'number' && Number.isFinite(quotaIn.cpuCores)
@@ -996,9 +1040,10 @@ export function createSystemRouteHandler(deps: {
       const hasExternalAccessBody = typeof body.externalAgentAccess === 'boolean';
       const nextExternalAccess = hasExternalAccessBody
         ? (body.externalAgentAccess as boolean)
-        : (currentPrefs.externalAgentAccess !== false);
+        : currentPrefs.externalAgentAccess !== false;
       const externalAccessChanged =
-        hasExternalAccessBody && nextExternalAccess !== (currentPrefs.externalAgentAccess !== false);
+        hasExternalAccessBody &&
+        nextExternalAccess !== (currentPrefs.externalAgentAccess !== false);
 
       deps.saveSystemPreferences({
         ...currentPrefs,

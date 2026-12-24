@@ -6,14 +6,8 @@ import {
   countCommonPrefixTokens,
   tokenizeStreamingSubtitle,
 } from './live-duplex-timeline';
-import {
-  resolveSubtitleDisplayPalette,
-  type LiveSubtitleStyle,
-} from './live-subtitle-style';
-import {
-  resolveVisibleDualTrackCaptions,
-  type LiveVoiceCaption,
-} from './useLiveDuplexVoice';
+import { resolveSubtitleDisplayPalette, type LiveSubtitleStyle } from './live-subtitle-style';
+import { resolveVisibleDualTrackCaptions, type LiveVoiceCaption } from './useLiveDuplexVoice';
 
 export interface LiveSubtitleOverlayProps {
   active: boolean;
@@ -197,6 +191,7 @@ export function LiveSubtitleOverlay({
 
   // Smoothly roll the 3-line subtitle viewport upward line-by-line as long utterances wrap,
   // like macOS Live Captions / Chrome Live Caption — never abruptly deleting earlier sentences.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;

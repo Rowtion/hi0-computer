@@ -15,10 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
-import {
-  IntelligentUiRenderer,
-  type Hi0UiHostActionHandlers,
-} from './IntelligentUiRenderer';
+import { IntelligentUiRenderer, type Hi0UiHostActionHandlers } from './IntelligentUiRenderer';
 import { normalizeHi0UiDocument } from './intelligent-ui-compiler';
 import {
   patchDesktopCustomization,
@@ -200,14 +197,7 @@ export function DesktopWidgetLayer({
       onOpenSettings,
       onOpenUrl,
     }),
-    [
-      onOpenOutputs,
-      onOpenSettings,
-      onOpenUrl,
-      onOpenWallpapers,
-      onSendPrompt,
-      triggerQuickAction,
-    ],
+    [onOpenOutputs, onOpenSettings, onOpenUrl, onOpenWallpapers, onSendPrompt, triggerQuickAction],
   );
 
   const handleSelectSlot = useCallback(
@@ -244,7 +234,10 @@ export function DesktopWidgetLayer({
       return { icon: <Globe size={14} aria-hidden="true" />, label: t('managed.widgets.browser') };
     }
     if (key === 'foot' || key === 'terminal' || key === 'term' || key === 'shell') {
-      return { icon: <Terminal size={14} aria-hidden="true" />, label: t('managed.widgets.terminal') };
+      return {
+        icon: <Terminal size={14} aria-hidden="true" />,
+        label: t('managed.widgets.terminal'),
+      };
     }
     if (key === 'outputs' || key === 'files' || key === 'out') {
       return {
@@ -295,13 +288,8 @@ export function DesktopWidgetLayer({
           <div className="hi0-dwidget__stats">
             <div className="hi0-dwidget__stat-head">
               <Cpu size={14} aria-hidden="true" />
-              <span className="hi0-dwidget__stat-os">
-                {w.title || 'Hi0 Linux · Wayland'}
-              </span>
-              <span
-                className="hi0-dwidget__stat-pill"
-                data-online={waylandReady}
-              >
+              <span className="hi0-dwidget__stat-os">{w.title || 'Hi0 Linux · Wayland'}</span>
+              <span className="hi0-dwidget__stat-pill" data-online={waylandReady}>
                 {waylandReady ? '120 FPS' : 'Standby'}
               </span>
             </div>
@@ -478,9 +466,7 @@ export function DesktopWidgetLayer({
                       className="hi0-dwidget__slot-btn"
                       data-action="move-widget-slot"
                       data-open={slotPickerOpen || undefined}
-                      onClick={() =>
-                        setSlotPickerWidgetId((prev) => (prev === w.id ? null : w.id))
-                      }
+                      onClick={() => setSlotPickerWidgetId((prev) => (prev === w.id ? null : w.id))}
                       aria-label={t('managed.widgets.moveSlotAria')}
                       aria-expanded={slotPickerOpen}
                       title={t('managed.widgets.moveSlotAria')}
@@ -521,10 +507,7 @@ export function DesktopWidgetLayer({
                     </div>
                   ) : null}
 
-                  <SurfaceErrorBoundary
-                    surfaceName={w.title || w.kind}
-                    resetKey={w.updatedAt}
-                  >
+                  <SurfaceErrorBoundary surfaceName={w.title || w.kind} resetKey={w.updatedAt}>
                     {renderWidgetBody(w)}
                   </SurfaceErrorBoundary>
                 </section>

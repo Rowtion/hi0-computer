@@ -1,9 +1,9 @@
-"use client";
+'use client';
 
-import { forwardRef, useId } from "react";
-import type { SelectHTMLAttributes } from "react";
-import { ChevronDown } from "lucide-react";
-import styles from "./select.module.css";
+import { forwardRef, useId } from 'react';
+import type { SelectHTMLAttributes } from 'react';
+import { ChevronDown } from 'lucide-react';
+import styles from './select.module.css';
 
 export interface SelectOption {
   value: string;
@@ -12,13 +12,13 @@ export interface SelectOption {
 }
 
 export interface SelectProps
-  extends Omit<SelectHTMLAttributes<HTMLSelectElement>, "size" | "onChange"> {
+  extends Omit<SelectHTMLAttributes<HTMLSelectElement>, 'size' | 'onChange'> {
   label: string;
   hideLabel?: boolean;
   options: readonly SelectOption[];
   value: string;
   onValueChange: (value: string) => void;
-  size?: "sm" | "md" | "lg";
+  size?: 'sm' | 'md' | 'lg';
   description?: string;
   error?: string;
 }
@@ -30,7 +30,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
     options,
     value,
     onValueChange,
-    size = "md",
+    size = 'md',
     description,
     error,
     id,
@@ -45,7 +45,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
   const hintId = description ? `${controlId}-description` : undefined;
   const errorId = error ? `${controlId}-error` : undefined;
   const describedBy =
-    [props["aria-describedby"], hintId, errorId].filter(Boolean).join(" ") || undefined;
+    [props['aria-describedby'], hintId, errorId].filter(Boolean).join(' ') || undefined;
 
   return (
     <div className={styles.field}>
@@ -59,8 +59,8 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
           ref={ref}
           value={value}
           onChange={(ev) => onValueChange(ev.target.value)}
-          className={[styles.select, styles[size], className].filter(Boolean).join(" ")}
-          aria-invalid={error ? true : props["aria-invalid"]}
+          className={[styles.select, styles[size], className].filter(Boolean).join(' ')}
+          aria-invalid={error ? true : props['aria-invalid']}
           aria-describedby={describedBy}
         >
           {options.map((opt) => (
@@ -87,4 +87,4 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
   );
 });
 
-Select.displayName = "Select";
+Select.displayName = 'Select';

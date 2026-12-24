@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -210,7 +219,11 @@ test('detectHostBrowser supports HI0_HOST_BROWSER=0 disable, HI0_HOST_BROWSER_BI
   );
 
   // Linux priority: chromium -> google-chrome -> microsoft-edge
-  const linuxPaths = new Set(['/usr/bin/chromium', '/usr/bin/google-chrome', '/usr/bin/microsoft-edge']);
+  const linuxPaths = new Set([
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/microsoft-edge',
+  ]);
   const linuxEnv = { PATH: '/usr/bin:/bin' };
   assert.equal(
     detectHostBrowser({
@@ -347,9 +360,15 @@ test('validateHostBrowserCdpCommand, blocked fetch patterns, and forbidden targe
   assert.ok(patterns.includes('devtools://*'));
   assert.ok(patterns.includes('view-source:*'));
 
-  assert.equal(validateHostBrowserCdpCommand('Page.navigate', { url: 'https://example.com' }).ok, true);
+  assert.equal(
+    validateHostBrowserCdpCommand('Page.navigate', { url: 'https://example.com' }).ok,
+    true,
+  );
   assert.equal(validateHostBrowserCdpCommand('Page.navigate', { url: 'about:blank' }).ok, true);
-  assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: 'https://example.com' }).ok, true);
+  assert.equal(
+    validateHostBrowserCdpCommand('Target.createTarget', { url: 'https://example.com' }).ok,
+    true,
+  );
   assert.equal(validateHostBrowserCdpCommand('Runtime.evaluate', { expression: '1+1' }).ok, true);
 
   for (const [method, params] of [
@@ -385,7 +404,9 @@ test('validateHostBrowserCdpCommand, blocked fetch patterns, and forbidden targe
 // ---------------------------------------------------------------------------
 
 test('encodeHostBrowserFrame and decodeHostBrowserFrame conform to 10-byte wire header spec', () => {
-  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const fakeJpeg = Buffer.from([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9,
+  ]);
   const seq = 0x8000002a; // > 2^31 to validate unsigned uint32BE encoding
   const packet = encodeHostBrowserFrame(1280, 800, seq, fakeJpeg);
 
@@ -466,7 +487,11 @@ test('HostEgressProxy browserPort tags source="browser", shares single policy/st
       const httpRes = await httpViaProxy(browserPort, `http://${noiseHost}/probe`, noiseHost);
       assert.equal(httpRes.status, 403, `Expected HTTP 403 for ${noiseHost}`);
     }
-    assert.equal(proxy.getViolations().length, 0, 'Housekeeping probes must not pollute violationStore');
+    assert.equal(
+      proxy.getViolations().length,
+      0,
+      'Housekeeping probes must not pollute violationStore',
+    );
     assert.equal(recordedCallbacks.length, 0, 'Housekeeping probes must not fire onViolation');
 
     // 3. Same housekeeping host on primary containerPort STILL records source="container"
@@ -497,7 +522,11 @@ test('HostEgressProxy browserPort tags source="browser", shares single policy/st
       assert.match(res, /^HTTP\/1\.1 403 Forbidden/, `Expected ${label} blocked on browserPort`);
       const ev = proxy.getViolations().at(-1);
       assert.equal(ev?.source, 'browser', `Expected source=browser for ${label}`);
-      assert.equal(ev?.reason, 'resolved_address_denied', `Expected resolved_address_denied for ${label}`);
+      assert.equal(
+        ev?.reason,
+        'resolved_address_denied',
+        `Expected resolved_address_denied for ${label}`,
+      );
     }
 
     // Also verify HTTP forward on [::1] and demo.hi0.localhost
@@ -534,144 +563,141 @@ test('HostEgressProxy browserPort tags source="browser", shares single policy/st
 
 const DETECTED_HOST_BROWSER = detectHostBrowser();
 
-test(
-  'Real HostBrowserManager integration: zero SSRF hits, file:// ERR_BLOCKED_BY_CLIENT, trusted input, JPEG screencast, clean teardown',
-  {
-    skip: DETECTED_HOST_BROWSER
-      ? false
-      : 'No supported Chromium-family host browser binary installed on this machine',
-    timeout: 45_000,
-  },
-  async () => {
-    const tempRoot = mkdtempSync(join(tmpdir(), 'hi0-host-browser-int-'));
-    const profileDir = join(tempRoot, 'profile');
-    const downloadsDir = join(tempRoot, 'downloads');
+test('Real HostBrowserManager integration: zero SSRF hits, file:// ERR_BLOCKED_BY_CLIENT, trusted input, JPEG screencast, clean teardown', {
+  skip: DETECTED_HOST_BROWSER
+    ? false
+    : 'No supported Chromium-family host browser binary installed on this machine',
+  timeout: 45_000,
+}, async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'hi0-host-browser-int-'));
+  const profileDir = join(tempRoot, 'profile');
+  const downloadsDir = join(tempRoot, 'downloads');
 
-    // Ephemeral local secret servers (IPv4 + optional IPv6) that MUST receive 0 hits
-    let secretHits = 0;
-    const secretHitPaths: string[] = [];
-    const secretServerV4 = createServer((req, res) => {
+  // Ephemeral local secret servers (IPv4 + optional IPv6) that MUST receive 0 hits
+  let secretHits = 0;
+  const secretHitPaths: string[] = [];
+  const secretServerV4 = createServer((req, res) => {
+    secretHits += 1;
+    secretHitPaths.push(`v4:${req.url ?? ''}`);
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('TOP_SECRET_HOST_TOKEN');
+  });
+  secretServerV4.on('upgrade', (req, socket) => {
+    secretHits += 1;
+    secretHitPaths.push(`v4-ws:${req.url ?? ''}`);
+    socket.destroy();
+  });
+  await new Promise<void>((r) => secretServerV4.listen(0, '127.0.0.1', r));
+  const secretPortV4 = (secretServerV4.address() as { port: number }).port;
+
+  let secretServerV6: ReturnType<typeof createServer> | null = null;
+  let secretPortV6 = secretPortV4;
+  try {
+    const srv6 = createServer((req, res) => {
       secretHits += 1;
-      secretHitPaths.push(`v4:${req.url ?? ''}`);
+      secretHitPaths.push(`v6:${req.url ?? ''}`);
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end('TOP_SECRET_HOST_TOKEN');
+      res.end('TOP_SECRET_HOST_TOKEN_V6');
     });
-    secretServerV4.on('upgrade', (req, socket) => {
+    srv6.on('upgrade', (req, socket) => {
       secretHits += 1;
-      secretHitPaths.push(`v4-ws:${req.url ?? ''}`);
+      secretHitPaths.push(`v6-ws:${req.url ?? ''}`);
       socket.destroy();
     });
-    await new Promise<void>((r) => secretServerV4.listen(0, '127.0.0.1', r));
-    const secretPortV4 = (secretServerV4.address() as { port: number }).port;
+    await new Promise<void>((resolve, reject) => {
+      srv6.once('error', reject);
+      srv6.listen(0, '::1', () => {
+        srv6.off('error', reject);
+        resolve();
+      });
+    });
+    secretServerV6 = srv6;
+    secretPortV6 = (srv6.address() as { port: number }).port;
+  } catch {
+    // IPv6 loopback disabled on host; still probe [::1]:secretPortV4 through proxy
+  }
 
-    let secretServerV6: ReturnType<typeof createServer> | null = null;
-    let secretPortV6 = secretPortV4;
-    try {
-      const srv6 = createServer((req, res) => {
-        secretHits += 1;
-        secretHitPaths.push(`v6:${req.url ?? ''}`);
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end('TOP_SECRET_HOST_TOKEN_V6');
-      });
-      srv6.on('upgrade', (req, socket) => {
-        secretHits += 1;
-        secretHitPaths.push(`v6-ws:${req.url ?? ''}`);
-        socket.destroy();
-      });
-      await new Promise<void>((resolve, reject) => {
-        srv6.once('error', reject);
-        srv6.listen(0, '::1', () => {
-          srv6.off('error', reject);
-          resolve();
-        });
-      });
-      secretServerV6 = srv6;
-      secretPortV6 = (srv6.address() as { port: number }).port;
-    } catch {
-      // IPv6 loopback disabled on host; still probe [::1]:secretPortV4 through proxy
+  // Production-hardened HostEgressProxy (allowLoopbackForTest is strictly FALSE)
+  const egressProxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+  });
+  await egressProxy.startBrowserListener(0);
+
+  const manager = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    egressProxy,
+    viewport: { width: 1280, height: 800, dpr: 1 },
+  });
+
+  let launchedPid: number | null = null;
+
+  try {
+    // A. Lazy-start invariant: 0 MB when idle (getStatus / listTabs / cdpTargets do NOT spawn Chrome)
+    const idleStatus = manager.getStatus();
+    assert.equal(idleStatus.available, true);
+    assert.equal(idleStatus.running, false);
+    assert.equal(idleStatus.pid, null);
+    assert.equal(idleStatus.tabCount, 0);
+    assert.equal((await manager.listTabs()).tabs.length, 0);
+    assert.equal((await manager.cdpTargets()).length, 0);
+    assert.equal(manager.isRunning(), false);
+
+    // B. First use lazy-starts Chrome with 1 clean tab
+    const opened = await manager.newTab();
+    assert.equal(opened.ok, true);
+    assert.equal(opened.backend, 'host-cdp');
+    assert.equal(opened.tabs.length, 1);
+    const tabId = opened.activeTabId!;
+    assert.ok(tabId);
+    const runningStatus = manager.getStatus();
+    assert.equal(runningStatus.running, true);
+    assert.ok(typeof runningStatus.pid === 'number' && runningStatus.pid > 0);
+    launchedPid = runningStatus.pid;
+
+    // C. Strict URL scheme guard rejects non-http(s)/about:blank on navigate & newTab
+    for (const badUrl of [
+      'file:///etc/hosts',
+      'chrome://settings',
+      'javascript:alert(1)',
+      'data:text/html,<h1>nope</h1>',
+    ]) {
+      const navBad = await manager.navigate(tabId, badUrl);
+      assert.equal(navBad.ok, false, `Expected navigate(${badUrl}) rejected`);
+      const newBad = await manager.newTab(badUrl);
+      assert.equal(newBad.ok, false, `Expected newTab(${badUrl}) rejected`);
     }
 
-    // Production-hardened HostEgressProxy (allowLoopbackForTest is strictly FALSE)
-    const egressProxy = new HostEgressProxy({
-      getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
-    });
-    await egressProxy.startBrowserListener(0);
-
-    const manager = new HostBrowserManager({
-      profileDir,
-      downloadsDir,
-      egressProxy,
-      viewport: { width: 1280, height: 800, dpr: 1 },
-    });
-
-    let launchedPid: number | null = null;
-
-    try {
-      // A. Lazy-start invariant: 0 MB when idle (getStatus / listTabs / cdpTargets do NOT spawn Chrome)
-      const idleStatus = manager.getStatus();
-      assert.equal(idleStatus.available, true);
-      assert.equal(idleStatus.running, false);
-      assert.equal(idleStatus.pid, null);
-      assert.equal(idleStatus.tabCount, 0);
-      assert.equal((await manager.listTabs()).tabs.length, 0);
-      assert.equal((await manager.cdpTargets()).length, 0);
-      assert.equal(manager.isRunning(), false);
-
-      // B. First use lazy-starts Chrome with 1 clean tab
-      const opened = await manager.newTab();
-      assert.equal(opened.ok, true);
-      assert.equal(opened.backend, 'host-cdp');
-      assert.equal(opened.tabs.length, 1);
-      const tabId = opened.activeTabId!;
-      assert.ok(tabId);
-      const runningStatus = manager.getStatus();
-      assert.equal(runningStatus.running, true);
-      assert.ok(typeof runningStatus.pid === 'number' && runningStatus.pid > 0);
-      launchedPid = runningStatus.pid;
-
-      // C. Strict URL scheme guard rejects non-http(s)/about:blank on navigate & newTab
-      for (const badUrl of [
-        'file:///etc/hosts',
-        'chrome://settings',
-        'javascript:alert(1)',
-        'data:text/html,<h1>nope</h1>',
-      ]) {
-        const navBad = await manager.navigate(tabId, badUrl);
-        assert.equal(navBad.ok, false, `Expected navigate(${badUrl}) rejected`);
-        const newBad = await manager.newTab(badUrl);
-        assert.equal(newBad.ok, false, `Expected newTab(${badUrl}) rejected`);
-      }
-
-      // D. Central CDP security guard blocks chrome://, file://, Target.createTarget, Fetch.disable,
-      //    and external Browser.setDownloadBehavior BEFORE dispatching to Chrome
-      for (const [method, params] of [
-        ['Page.navigate', { url: 'file:///etc/hosts' }],
-        ['Page.navigate', { url: 'chrome://version' }],
-        ['Page.navigate', { url: 'chrome://settings' }],
-        ['Page.navigate', { url: 'chrome-untrusted://media-app' }],
-        ['Target.createTarget', { url: 'chrome://version' }],
-        ['Fetch.disable', {}],
-        ['Fetch.enable', { patterns: [] }],
-        ['Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/escape' }],
-      ] as Array<[string, Record<string, unknown>]>) {
-        const blocked = await manager.cdpCommand(method, params, tabId);
-        assert.equal(
-          blocked.ok,
-          false,
-          `Expected cdpCommand(${method}, ${JSON.stringify(params)}) rejected`,
-        );
-      }
-      const blockedBatch = await manager.cdpBatch(
-        [{ method: 'Page.navigate', params: { url: 'chrome://version' } }],
-        tabId,
+    // D. Central CDP security guard blocks chrome://, file://, Target.createTarget, Fetch.disable,
+    //    and external Browser.setDownloadBehavior BEFORE dispatching to Chrome
+    for (const [method, params] of [
+      ['Page.navigate', { url: 'file:///etc/hosts' }],
+      ['Page.navigate', { url: 'chrome://version' }],
+      ['Page.navigate', { url: 'chrome://settings' }],
+      ['Page.navigate', { url: 'chrome-untrusted://media-app' }],
+      ['Target.createTarget', { url: 'chrome://version' }],
+      ['Fetch.disable', {}],
+      ['Fetch.enable', { patterns: [] }],
+      ['Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/escape' }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const blocked = await manager.cdpCommand(method, params, tabId);
+      assert.equal(
+        blocked.ok,
+        false,
+        `Expected cdpCommand(${method}, ${JSON.stringify(params)}) rejected`,
       );
-      assert.equal(blockedBatch.ok, false, 'Expected cdpBatch with chrome://version rejected');
+    }
+    const blockedBatch = await manager.cdpBatch(
+      [{ method: 'Page.navigate', params: { url: 'chrome://version' } }],
+      tabId,
+    );
+    assert.equal(blockedBatch.ok, false, 'Expected cdpBatch with chrome://version rejected');
 
-      // Also verify the live in-page Fetch.enable fence blocks file:///etc/hosts reads on tab 1
-      const tab1FileFetch = await manager.cdpCommand<{ result?: { value?: string } }>(
-        'Runtime.evaluate',
-        {
-          expression: `(async () => {
+    // Also verify the live in-page Fetch.enable fence blocks file:///etc/hosts reads on tab 1
+    const tab1FileFetch = await manager.cdpCommand<{ result?: { value?: string } }>(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
             try {
               const r = await fetch('file:///etc/hosts');
               return 'UNEXPECTED:' + r.status;
@@ -679,34 +705,34 @@ test(
               return 'BLOCKED:' + String(e && e.message || e);
             }
           })()`,
-          returnByValue: true,
-          awaitPromise: true,
-        },
-        tabId,
-      );
-      assert.equal(tab1FileFetch.ok, true);
-      assert.ok(
-        String(tab1FileFetch.result?.result?.value ?? '').startsWith('BLOCKED:'),
-        `Expected in-page file:///etc/hosts fetch blocked on tab 1, got ${JSON.stringify(tab1FileFetch.result)}`,
-      );
+        returnByValue: true,
+        awaitPromise: true,
+      },
+      tabId,
+    );
+    assert.equal(tab1FileFetch.ok, true);
+    assert.ok(
+      String(tab1FileFetch.result?.result?.value ?? '').startsWith('BLOCKED:'),
+      `Expected in-page file:///etc/hosts fetch blocked on tab 1, got ${JSON.stringify(tab1FileFetch.result)}`,
+    );
 
-      // Verify current URL never escaped to chrome://
-      const urlCheck = await manager.cdpCommand<{ result?: { value?: string } }>(
-        'Runtime.evaluate',
-        { expression: 'window.location.href', returnByValue: true },
-        tabId,
-      );
-      assert.equal(urlCheck.ok, true);
-      assert.equal(urlCheck.result?.result?.value, 'about:blank');
+    // Verify current URL never escaped to chrome://
+    const urlCheck = await manager.cdpCommand<{ result?: { value?: string } }>(
+      'Runtime.evaluate',
+      { expression: 'window.location.href', returnByValue: true },
+      tabId,
+    );
+    assert.equal(urlCheck.ok, true);
+    assert.equal(urlCheck.result?.result?.value, 'about:blank');
 
-      // Return to clean about:blank for DOM probes
-      const blankRes = await manager.navigate(tabId, 'about:blank');
-      assert.equal(blankRes.ok, true);
-      await new Promise((r) => setTimeout(r, 150));
+    // Return to clean about:blank for DOM probes
+    const blankRes = await manager.navigate(tabId, 'about:blank');
+    assert.equal(blankRes.ok, true);
+    await new Promise((r) => setTimeout(r, 150));
 
-      // E. Anti-SSRF proof: 0 hits to local ephemeral secret server across
-      //    127.0.0.1 / localhost / demo.hi0.localhost / [::1] / WebSocket / <img>
-      const ssrfProbeExpr = `(async () => {
+    // E. Anti-SSRF proof: 0 hits to local ephemeral secret server across
+    //    127.0.0.1 / localhost / demo.hi0.localhost / [::1] / WebSocket / <img>
+    const ssrfProbeExpr = `(async () => {
         const results = {};
         const probeFetch = async (name, url) => {
           try {
@@ -772,39 +798,39 @@ test(
         return results;
       })()`;
 
-      const probeEval = await manager.cdpCommand<{ result?: { value?: Record<string, string> } }>(
-        'Runtime.evaluate',
-        { expression: ssrfProbeExpr, awaitPromise: true, returnByValue: true },
-        tabId,
-      );
-      assert.equal(probeEval.ok, true, `SSRF probe eval failed: ${probeEval.error}`);
-      const probeResults = probeEval.result?.result?.value ?? {};
-      for (const [vec, status] of Object.entries(probeResults)) {
-        assert.match(status, /^BLOCKED:/, `SSRF vector ${vec} was NOT blocked: ${status}`);
-      }
-      assert.equal(
-        secretHits,
-        0,
-        `Local ephemeral secret server received ${secretHits} direct hit(s): ${secretHitPaths.join(', ')}`,
-      );
+    const probeEval = await manager.cdpCommand<{ result?: { value?: Record<string, string> } }>(
+      'Runtime.evaluate',
+      { expression: ssrfProbeExpr, awaitPromise: true, returnByValue: true },
+      tabId,
+    );
+    assert.equal(probeEval.ok, true, `SSRF probe eval failed: ${probeEval.error}`);
+    const probeResults = probeEval.result?.result?.value ?? {};
+    for (const [vec, status] of Object.entries(probeResults)) {
+      assert.match(status, /^BLOCKED:/, `SSRF vector ${vec} was NOT blocked: ${status}`);
+    }
+    assert.equal(
+      secretHits,
+      0,
+      `Local ephemeral secret server received ${secretHits} direct hit(s): ${secretHitPaths.join(', ')}`,
+    );
 
-      // Confirm egressProxy recorded browser-sourced SSRF violations
-      const violations = egressProxy.getViolations();
-      assert.ok(
-        violations.length >= 4,
-        `Expected >=4 browser egress violations, got ${violations.length}; probes=${JSON.stringify(probeResults)}`,
-      );
-      assert.ok(
-        violations.every((v) => v.source === 'browser'),
-        'Every recorded violation must carry source="browser"',
-      );
-      assert.ok(
-        violations.every((v) => !isChromeHousekeepingHost(v.host)),
-        'No Chrome housekeeping host should appear in EgressViolationStore',
-      );
+    // Confirm egressProxy recorded browser-sourced SSRF violations
+    const violations = egressProxy.getViolations();
+    assert.ok(
+      violations.length >= 4,
+      `Expected >=4 browser egress violations, got ${violations.length}; probes=${JSON.stringify(probeResults)}`,
+    );
+    assert.ok(
+      violations.every((v) => v.source === 'browser'),
+      'Every recorded violation must carry source="browser"',
+    );
+    assert.ok(
+      violations.every((v) => !isChromeHousekeepingHost(v.host)),
+      'No Chrome housekeeping host should appear in EgressViolationStore',
+    );
 
-      // F. Trusted input test (isTrusted === true) for mouse click, wheel, and keyboard
-      const setupDomExpr = `(() => {
+    // F. Trusted input test (isTrusted === true) for mouse click, wheel, and keyboard
+    const setupDomExpr = `(() => {
         document.body.innerHTML = '';
         document.body.style.margin = '0';
         document.body.style.background = '#1e293b';
@@ -834,217 +860,255 @@ test(
         return true;
       })()`;
 
-      const domRes = await manager.cdpCommand(
-        'Runtime.evaluate',
-        { expression: setupDomExpr, returnByValue: true },
-        tabId,
-      );
-      assert.equal(domRes.ok, true);
+    const domRes = await manager.cdpCommand(
+      'Runtime.evaluate',
+      { expression: setupDomExpr, returnByValue: true },
+      tabId,
+    );
+    assert.equal(domRes.ok, true);
 
-      // Click button at (120, 64)
-      assert.equal((await manager.dispatchInput({ type: 'mouseMoved', x: 120, y: 64 })).ok, true);
-      assert.equal(
-        (await manager.dispatchInput({ type: 'mousePressed', x: 120, y: 64, button: 'left', clickCount: 1 })).ok,
-        true,
-      );
-      assert.equal(
-        (await manager.dispatchInput({ type: 'mouseReleased', x: 120, y: 64, button: 'left', clickCount: 1 })).ok,
-        true,
-      );
+    // Click button at (120, 64)
+    assert.equal((await manager.dispatchInput({ type: 'mouseMoved', x: 120, y: 64 })).ok, true);
+    assert.equal(
+      (
+        await manager.dispatchInput({
+          type: 'mousePressed',
+          x: 120,
+          y: 64,
+          button: 'left',
+          clickCount: 1,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await manager.dispatchInput({
+          type: 'mouseReleased',
+          x: 120,
+          y: 64,
+          button: 'left',
+          clickCount: 1,
+        })
+      ).ok,
+      true,
+    );
 
-      // Wheel scroll at (200, 200)
-      assert.equal(
-        (await manager.dispatchInput({ type: 'mouseWheel', x: 200, y: 200, deltaX: 0, deltaY: 120 })).ok,
-        true,
-      );
+    // Wheel scroll at (200, 200)
+    assert.equal(
+      (await manager.dispatchInput({ type: 'mouseWheel', x: 200, y: 200, deltaX: 0, deltaY: 120 }))
+        .ok,
+      true,
+    );
 
-      // Focus input at (120, 138) via wire-style mouse envelope and type "hi0"
-      assert.equal(
-        (await manager.dispatchInput({ type: 'mouse', eventType: 'mousePressed', x: 120, y: 138, button: 'left', clickCount: 1 })).ok,
-        true,
-      );
-      assert.equal(
-        (await manager.dispatchInput({ type: 'mouse', eventType: 'mouseReleased', x: 120, y: 138, button: 'left', clickCount: 1 })).ok,
-        true,
-      );
-      for (const ch of ['h', 'i', '0']) {
-        assert.equal((await manager.dispatchInput({ type: 'keyDown', key: ch })).ok, true);
-        assert.equal((await manager.dispatchInput({ type: 'keyUp', key: ch })).ok, true);
-      }
+    // Focus input at (120, 138) via wire-style mouse envelope and type "hi0"
+    assert.equal(
+      (
+        await manager.dispatchInput({
+          type: 'mouse',
+          eventType: 'mousePressed',
+          x: 120,
+          y: 138,
+          button: 'left',
+          clickCount: 1,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await manager.dispatchInput({
+          type: 'mouse',
+          eventType: 'mouseReleased',
+          x: 120,
+          y: 138,
+          button: 'left',
+          clickCount: 1,
+        })
+      ).ok,
+      true,
+    );
+    for (const ch of ['h', 'i', '0']) {
+      assert.equal((await manager.dispatchInput({ type: 'keyDown', key: ch })).ok, true);
+      assert.equal((await manager.dispatchInput({ type: 'keyUp', key: ch })).ok, true);
+    }
 
-      const eventsEval = await manager.cdpCommand<{
-        result?: {
-          value?: {
-            clicks: Array<{ isTrusted: boolean; x: number; y: number }>;
-            wheels: Array<{ isTrusted: boolean; deltaY: number }>;
-            keys: Array<{ key: string; isTrusted: boolean }>;
-            inputValue: string;
-          };
+    const eventsEval = await manager.cdpCommand<{
+      result?: {
+        value?: {
+          clicks: Array<{ isTrusted: boolean; x: number; y: number }>;
+          wheels: Array<{ isTrusted: boolean; deltaY: number }>;
+          keys: Array<{ key: string; isTrusted: boolean }>;
+          inputValue: string;
         };
-      }>(
-        'Runtime.evaluate',
-        {
-          expression: `({ ...window.__hi0Events, inputValue: document.getElementById('test-input').value })`,
-          returnByValue: true,
-        },
-        tabId,
-      );
-      assert.equal(eventsEval.ok, true);
-      const evVal = eventsEval.result?.result?.value;
-      assert.ok(evVal);
-      assert.ok(evVal.clicks.length >= 1, 'Expected trusted click event');
-      assert.equal(evVal.clicks[0]?.isTrusted, true, 'Click event MUST have isTrusted === true');
-      assert.ok(evVal.wheels.length >= 1, 'Expected trusted wheel event');
-      assert.equal(evVal.wheels[0]?.isTrusted, true, 'Wheel event MUST have isTrusted === true');
-      assert.equal(evVal.inputValue, 'hi0', 'Expected typed text "hi0" inside focused input');
-      assert.ok(evVal.keys.length >= 3, 'Expected >=3 keydown events');
-      assert.ok(
-        evVal.keys.every((k) => k.isTrusted === true),
-        'All keyboard events MUST have isTrusted === true',
-      );
+      };
+    }>(
+      'Runtime.evaluate',
+      {
+        expression: `({ ...window.__hi0Events, inputValue: document.getElementById('test-input').value })`,
+        returnByValue: true,
+      },
+      tabId,
+    );
+    assert.equal(eventsEval.ok, true);
+    const evVal = eventsEval.result?.result?.value;
+    assert.ok(evVal);
+    assert.ok(evVal.clicks.length >= 1, 'Expected trusted click event');
+    assert.equal(evVal.clicks[0]?.isTrusted, true, 'Click event MUST have isTrusted === true');
+    assert.ok(evVal.wheels.length >= 1, 'Expected trusted wheel event');
+    assert.equal(evVal.wheels[0]?.isTrusted, true, 'Wheel event MUST have isTrusted === true');
+    assert.equal(evVal.inputValue, 'hi0', 'Expected typed text "hi0" inside focused input');
+    assert.ok(evVal.keys.length >= 3, 'Expected >=3 keydown events');
+    assert.ok(
+      evVal.keys.every((k) => k.isTrusted === true),
+      'All keyboard events MUST have isTrusted === true',
+    );
 
-      // Verify cdpBatch executes sequentially on the active target
-      const batchRes = await manager.cdpBatch(
-        [
-          { method: 'Runtime.evaluate', params: { expression: '1 + 1', returnByValue: true } },
-          { method: 'Runtime.evaluate', params: { expression: '"hi0-batch"', returnByValue: true } },
-        ],
-        tabId,
-      );
-      assert.equal(batchRes.ok, true);
-      assert.equal(batchRes.results?.length, 2);
-      assert.equal((batchRes.results?.[0] as { result?: { value?: unknown } })?.result?.value, 2);
-      assert.equal(
-        (batchRes.results?.[1] as { result?: { value?: unknown } })?.result?.value,
-        'hi0-batch',
-      );
+    // Verify cdpBatch executes sequentially on the active target
+    const batchRes = await manager.cdpBatch(
+      [
+        { method: 'Runtime.evaluate', params: { expression: '1 + 1', returnByValue: true } },
+        { method: 'Runtime.evaluate', params: { expression: '"hi0-batch"', returnByValue: true } },
+      ],
+      tabId,
+    );
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchRes.results?.length, 2);
+    assert.equal((batchRes.results?.[0] as { result?: { value?: unknown } })?.result?.value, 2);
+    assert.equal(
+      (batchRes.results?.[1] as { result?: { value?: unknown } })?.result?.value,
+      'hi0-batch',
+    );
 
-      // Verify history API (reload + back/forward)
-      const reloadRes = await manager.history(tabId, 'reload');
-      assert.equal(reloadRes.ok, true, `reload failed: ${reloadRes.error}`);
-      const backRes = await manager.history(tabId, 'back');
-      assert.equal(backRes.ok, true, `back failed: ${backRes.error}`);
+    // Verify history API (reload + back/forward)
+    const reloadRes = await manager.history(tabId, 'reload');
+    assert.equal(reloadRes.ok, true, `reload failed: ${reloadRes.error}`);
+    const backRes = await manager.history(tabId, 'back');
+    assert.equal(backRes.ok, true, `back failed: ${backRes.error}`);
 
-      // G. Screencast delivers valid JPEG frames with binary header codec, auto-switches on tab change, plus screenshot & resize
-      const frames: HostBrowserFrameEvent[] = [];
-      let resolveEnoughFrames!: () => void;
-      const gotFramesPromise = new Promise<void>((r) => {
-        resolveEnoughFrames = r;
-      });
+    // G. Screencast delivers valid JPEG frames with binary header codec, auto-switches on tab change, plus screenshot & resize
+    const frames: HostBrowserFrameEvent[] = [];
+    let resolveEnoughFrames!: () => void;
+    const gotFramesPromise = new Promise<void>((r) => {
+      resolveEnoughFrames = r;
+    });
 
-      const unsub = manager.subscribeFrames((frame) => {
-        frames.push(frame);
-        if (frames.length >= 2) {
-          resolveEnoughFrames();
-        }
-      });
-
-      // Trigger visual repaints so Chromium compositor emits frames promptly
-      const repaintTimer = setInterval(() => {
-        void manager
-          .cdpCommand(
-            'Runtime.evaluate',
-            {
-              expression: `document.body.style.background = document.body.style.background === 'rgb(30, 41, 59)' ? '#334155' : '#1e293b'`,
-            },
-            tabId,
-          )
-          .catch(() => undefined);
-      }, 100);
-
-      let screencastTimeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          gotFramesPromise,
-          new Promise<never>((_, rej) => {
-            screencastTimeout = setTimeout(
-              () => rej(new Error(`Screencast timed out (got ${frames.length} frames)`)),
-              8_000,
-            );
-          }),
-        ]);
-      } finally {
-        if (screencastTimeout) clearTimeout(screencastTimeout);
-        clearInterval(repaintTimer);
+    const unsub = manager.subscribeFrames((frame) => {
+      frames.push(frame);
+      if (frames.length >= 2) {
+        resolveEnoughFrames();
       }
+    });
 
-      assert.ok(frames.length >= 2, `Expected >=2 screencast frames, got ${frames.length}`);
-      for (const f of frames) {
-        assert.equal(f.targetId, tabId);
-        assert.ok(f.jpeg.length > 100, 'Expected non-empty JPEG payload');
-        assert.equal(f.jpeg[0], 0xff, 'JPEG SOI byte 0 must be 0xFF');
-        assert.equal(f.jpeg[1], 0xd8, 'JPEG SOI byte 1 must be 0xD8');
-        const decoded = decodeHostBrowserFrame(f.packet);
-        assert.ok(decoded, 'Encoded binary wire packet must decode cleanly');
-        assert.equal(decoded.width, f.width);
-        assert.equal(decoded.height, f.height);
-        assert.equal(decoded.seq, f.seq);
-        assert.deepEqual(decoded.jpeg, f.jpeg);
+    // Trigger visual repaints so Chromium compositor emits frames promptly
+    const repaintTimer = setInterval(() => {
+      void manager
+        .cdpCommand(
+          'Runtime.evaluate',
+          {
+            expression: `document.body.style.background = document.body.style.background === 'rgb(30, 41, 59)' ? '#334155' : '#1e293b'`,
+          },
+          tabId,
+        )
+        .catch(() => undefined);
+    }, 100);
+
+    let screencastTimeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        gotFramesPromise,
+        new Promise<never>((_, rej) => {
+          screencastTimeout = setTimeout(
+            () => rej(new Error(`Screencast timed out (got ${frames.length} frames)`)),
+            8_000,
+          );
+        }),
+      ]);
+    } finally {
+      if (screencastTimeout) clearTimeout(screencastTimeout);
+      clearInterval(repaintTimer);
+    }
+
+    assert.ok(frames.length >= 2, `Expected >=2 screencast frames, got ${frames.length}`);
+    for (const f of frames) {
+      assert.equal(f.targetId, tabId);
+      assert.ok(f.jpeg.length > 100, 'Expected non-empty JPEG payload');
+      assert.equal(f.jpeg[0], 0xff, 'JPEG SOI byte 0 must be 0xFF');
+      assert.equal(f.jpeg[1], 0xd8, 'JPEG SOI byte 1 must be 0xD8');
+      const decoded = decodeHostBrowserFrame(f.packet);
+      assert.ok(decoded, 'Encoded binary wire packet must decode cleanly');
+      assert.equal(decoded.width, f.width);
+      assert.equal(decoded.height, f.height);
+      assert.equal(decoded.seq, f.seq);
+      assert.deepEqual(decoded.jpeg, f.jpeg);
+    }
+
+    // Multi-tab lifecycle + auto-attach fence + screencast auto-switch to newly activated tab
+    const secondTab = await manager.newTab('about:blank');
+    assert.equal(secondTab.ok, true);
+    assert.equal(secondTab.tabs.length, 2);
+    const tab2Id = secondTab.tab!.targetId;
+    assert.equal(secondTab.activeTabId, tab2Id);
+
+    // Verify screencast auto-switched to tab2Id
+    const tab2Frames: HostBrowserFrameEvent[] = [];
+    let resolveTab2Frame!: () => void;
+    const gotTab2FramePromise = new Promise<void>((r) => {
+      resolveTab2Frame = r;
+    });
+    const unsubTab2 = manager.subscribeFrames((frame) => {
+      if (frame.targetId === tab2Id) {
+        tab2Frames.push(frame);
+        resolveTab2Frame();
       }
+    });
+    const repaintTab2 = setInterval(() => {
+      void manager
+        .cdpCommand(
+          'Runtime.evaluate',
+          {
+            expression: `document.body.style.background = document.body.style.background === 'rgb(15, 23, 42)' ? '#0f766e' : '#0f172a'`,
+          },
+          tab2Id,
+        )
+        .catch(() => undefined);
+    }, 100);
+    let tab2Timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        gotTab2FramePromise,
+        new Promise<never>((_, rej) => {
+          tab2Timeout = setTimeout(
+            () => rej(new Error('Screencast did not auto-switch to tab 2')),
+            5_000,
+          );
+        }),
+      ]);
+    } finally {
+      if (tab2Timeout) clearTimeout(tab2Timeout);
+      clearInterval(repaintTab2);
+      unsubTab2();
+      unsub();
+    }
+    assert.ok(tab2Frames.length >= 1, 'Expected screencast frame from newly active tab 2');
 
-      // Multi-tab lifecycle + auto-attach fence + screencast auto-switch to newly activated tab
-      const secondTab = await manager.newTab('about:blank');
-      assert.equal(secondTab.ok, true);
-      assert.equal(secondTab.tabs.length, 2);
-      const tab2Id = secondTab.tab!.targetId;
-      assert.equal(secondTab.activeTabId, tab2Id);
-
-      // Verify screencast auto-switched to tab2Id
-      const tab2Frames: HostBrowserFrameEvent[] = [];
-      let resolveTab2Frame!: () => void;
-      const gotTab2FramePromise = new Promise<void>((r) => {
-        resolveTab2Frame = r;
-      });
-      const unsubTab2 = manager.subscribeFrames((frame) => {
-        if (frame.targetId === tab2Id) {
-          tab2Frames.push(frame);
-          resolveTab2Frame();
-        }
-      });
-      const repaintTab2 = setInterval(() => {
-        void manager
-          .cdpCommand(
-            'Runtime.evaluate',
-            {
-              expression: `document.body.style.background = document.body.style.background === 'rgb(15, 23, 42)' ? '#0f766e' : '#0f172a'`,
-            },
-            tab2Id,
-          )
-          .catch(() => undefined);
-      }, 100);
-      let tab2Timeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          gotTab2FramePromise,
-          new Promise<never>((_, rej) => {
-            tab2Timeout = setTimeout(() => rej(new Error('Screencast did not auto-switch to tab 2')), 5_000);
-          }),
-        ]);
-      } finally {
-        if (tab2Timeout) clearTimeout(tab2Timeout);
-        clearInterval(repaintTab2);
-        unsubTab2();
-        unsub();
-      }
-      assert.ok(tab2Frames.length >= 1, 'Expected screencast frame from newly active tab 2');
-
-      // Verify auto-attached tab 2 also enforces central CDP security guard & in-page file:// block
-      const tab2FileNav = await manager.cdpCommand(
-        'Page.navigate',
-        { url: 'file:///etc/hosts' },
-        tab2Id,
-      );
-      assert.equal(tab2FileNav.ok, false);
-      const tab2ChromeNav = await manager.cdpCommand(
-        'Page.navigate',
-        { url: 'chrome://version' },
-        tab2Id,
-      );
-      assert.equal(tab2ChromeNav.ok, false);
-      const tab2FileFetch = await manager.cdpCommand<{ result?: { value?: string } }>(
-        'Runtime.evaluate',
-        {
-          expression: `(async () => {
+    // Verify auto-attached tab 2 also enforces central CDP security guard & in-page file:// block
+    const tab2FileNav = await manager.cdpCommand(
+      'Page.navigate',
+      { url: 'file:///etc/hosts' },
+      tab2Id,
+    );
+    assert.equal(tab2FileNav.ok, false);
+    const tab2ChromeNav = await manager.cdpCommand(
+      'Page.navigate',
+      { url: 'chrome://version' },
+      tab2Id,
+    );
+    assert.equal(tab2ChromeNav.ok, false);
+    const tab2FileFetch = await manager.cdpCommand<{ result?: { value?: string } }>(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
             try {
               const r = await fetch('file:///etc/hosts');
               return 'UNEXPECTED:' + r.status;
@@ -1052,71 +1116,74 @@ test(
               return 'BLOCKED:' + String(e && e.message || e);
             }
           })()`,
-          returnByValue: true,
-          awaitPromise: true,
-        },
-        tab2Id,
-      );
-      assert.equal(tab2FileFetch.ok, true);
-      assert.ok(String(tab2FileFetch.result?.result?.value ?? '').startsWith('BLOCKED:'));
+        returnByValue: true,
+        awaitPromise: true,
+      },
+      tab2Id,
+    );
+    assert.equal(tab2FileFetch.ok, true);
+    assert.ok(String(tab2FileFetch.result?.result?.value ?? '').startsWith('BLOCKED:'));
 
-      // Verify setDownloadsDir updates cleanly while running and persists across closeAll()
-      const altDownloadsDir = join(tempRoot, 'downloads-space-2');
-      await manager.setDownloadsDir(altDownloadsDir);
-      assert.equal(manager.getDownloadsDir(), altDownloadsDir);
+    // Verify setDownloadsDir updates cleanly while running and persists across closeAll()
+    const altDownloadsDir = join(tempRoot, 'downloads-space-2');
+    await manager.setDownloadsDir(altDownloadsDir);
+    assert.equal(manager.getDownloadsDir(), altDownloadsDir);
 
-      // Switch back to tab 1 and close tab 2
-      const backToTab1 = await manager.activateTab(tabId);
-      assert.equal(backToTab1.ok, true);
-      assert.equal(backToTab1.activeTabId, tabId);
+    // Switch back to tab 1 and close tab 2
+    const backToTab1 = await manager.activateTab(tabId);
+    assert.equal(backToTab1.ok, true);
+    assert.equal(backToTab1.activeTabId, tabId);
 
-      // Viewport resize + captureScreenshot (PNG magic bytes)
-      const resized = await manager.resizeViewport(960, 600, 1);
-      assert.deepEqual(resized, { width: 960, height: 600, dpr: 1 });
-      const shot = await manager.captureScreenshot(tabId);
-      assert.equal(shot.ok, true);
-      assert.ok(shot.buffer && shot.buffer.length > 100);
-      assert.deepEqual(shot.buffer.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    // Viewport resize + captureScreenshot (PNG magic bytes)
+    const resized = await manager.resizeViewport(960, 600, 1);
+    assert.deepEqual(resized, { width: 960, height: 600, dpr: 1 });
+    const shot = await manager.captureScreenshot(tabId);
+    assert.equal(shot.ok, true);
+    assert.ok(shot.buffer && shot.buffer.length > 100);
+    assert.deepEqual(shot.buffer.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
-      const afterCloseTab2 = await manager.closeTab(tab2Id);
-      assert.equal(afterCloseTab2.ok, true);
-      assert.equal(afterCloseTab2.tabs.length, 1);
+    const afterCloseTab2 = await manager.closeTab(tab2Id);
+    assert.equal(afterCloseTab2.ok, true);
+    assert.equal(afterCloseTab2.tabs.length, 1);
 
-      // H. Clean teardown: closeAll() terminates process group cleanly with zero orphan PID
-      const closedAll = await manager.closeAll();
-      assert.equal(closedAll.ok, true);
-      assert.equal(closedAll.tabs.length, 0);
-      assert.equal(manager.isRunning(), false);
-      assert.equal(manager.getStatus().running, false);
-      assert.equal(manager.getStatus().pid, null);
+    // H. Clean teardown: closeAll() terminates process group cleanly with zero orphan PID
+    const closedAll = await manager.closeAll();
+    assert.equal(closedAll.ok, true);
+    assert.equal(closedAll.tabs.length, 0);
+    assert.equal(manager.isRunning(), false);
+    assert.equal(manager.getStatus().running, false);
+    assert.equal(manager.getStatus().pid, null);
 
-      if (launchedPid !== null) {
-        let alive = true;
-        const deadline = Date.now() + 2_000;
-        while (Date.now() < deadline) {
-          try {
-            process.kill(launchedPid, 0);
-            await new Promise((r) => setTimeout(r, 50));
-          } catch {
-            alive = false;
-            break;
-          }
+    if (launchedPid !== null) {
+      let alive = true;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(launchedPid, 0);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch {
+          alive = false;
+          break;
         }
-        assert.equal(alive, false, `Host browser process PID ${launchedPid} must be dead after stop()`);
       }
-    } finally {
-      await manager.stop().catch(() => undefined);
-      await egressProxy.stop().catch(() => undefined);
-      secretServerV4.closeAllConnections?.();
-      await new Promise<void>((r) => secretServerV4.close(() => r()));
-      if (secretServerV6) {
-        secretServerV6.closeAllConnections?.();
-        await new Promise<void>((r) => secretServerV6!.close(() => r()));
-      }
-      rmSync(tempRoot, { recursive: true, force: true });
+      assert.equal(
+        alive,
+        false,
+        `Host browser process PID ${launchedPid} must be dead after stop()`,
+      );
     }
-  },
-);
+  } finally {
+    await manager.stop().catch(() => undefined);
+    await egressProxy.stop().catch(() => undefined);
+    secretServerV4.closeAllConnections?.();
+    await new Promise<void>((r) => secretServerV4.close(() => r()));
+    if (secretServerV6) {
+      secretServerV6.closeAllConnections?.();
+      await new Promise<void>((r) => secretServerV6!.close(() => r()));
+    }
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 6. P0-3, P1-7, P1-8 security & lifecycle hardening unit tests
@@ -1151,7 +1218,11 @@ test('P1-8: buildHostBrowserLaunchArgs adds OS keychain isolation flags and mana
     'brave://settings',
     'arc://library',
   ]) {
-    assert.equal(isForbiddenHostBrowserTargetUrl(url), true, `Expected forbidden target URL: ${url}`);
+    assert.equal(
+      isForbiddenHostBrowserTargetUrl(url),
+      true,
+      `Expected forbidden target URL: ${url}`,
+    );
     assert.equal(validateHostBrowserCdpCommand('Page.navigate', { url }).ok, false);
     assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url }).ok, false);
   }
@@ -1160,7 +1231,10 @@ test('P1-8: buildHostBrowserLaunchArgs adds OS keychain isolation flags and mana
   assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: '' }).ok, false);
   assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: '   ' }).ok, false);
   assert.equal(validateHostBrowserCdpCommand('Target.createTarget', {}).ok, false);
-  assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: 'about:blank' }).ok, true);
+  assert.equal(
+    validateHostBrowserCdpCommand('Target.createTarget', { url: 'about:blank' }).ok,
+    true,
+  );
 });
 
 test('P0-3: resolveSafeHostBrowserDownloadsDir rejects symlinks/escapes and HostBrowserManager fails closed with behavior=deny', async () => {
@@ -1208,7 +1282,11 @@ test('P0-3: resolveSafeHostBrowserDownloadsDir rejects symlinks/escapes and Host
 
     wss.on('connection', (sock) => {
       sock.on('message', (raw) => {
-        const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+        const msg = JSON.parse(String(raw)) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
         if (msg.method === 'Browser.setDownloadBehavior') {
           recordedDownloadBehaviors.push(msg.params ?? {});
         }
@@ -1291,7 +1369,13 @@ test('P1-7: PID file persistence (mode 0600), orphan browser reaping (POSIX + Wi
     writeFileSync(join(profileDir, 'DevToolsActivePort'), '9222\n/devtools/browser/x\n', 'utf8');
 
     const removed = clearStaleBrowserSingletonLocks(profileDir);
-    for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile', 'DevToolsActivePort']) {
+    for (const name of [
+      'SingletonLock',
+      'SingletonSocket',
+      'SingletonCookie',
+      'lockfile',
+      'DevToolsActivePort',
+    ]) {
       assert.ok(removed.includes(name), `Expected ${name} to be removed`);
       assert.throws(() => lstatSync(join(profileDir, name)), /ENOENT/);
     }
@@ -1305,7 +1389,8 @@ test('P1-7: PID file persistence (mode 0600), orphan browser reaping (POSIX + Wi
       platform: 'darwin',
       graceMs: 80,
       isPidAlive: () => fakeAlive,
-      readProcessCommandLine: async () => `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --user-data-dir=${profileDir}`,
+      readProcessCommandLine: async () =>
+        `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --user-data-dir=${profileDir}`,
       signalProcessGroup: (pid, sig) => {
         sentSignals.push({ pid, signal: sig });
         if (sig === 'SIGKILL') fakeAlive = false;
@@ -1333,7 +1418,11 @@ test('P1-7: PID file persistence (mode 0600), orphan browser reaping (POSIX + Wi
     });
     assert.equal(safeSkipRes.foundPidFile, true);
     assert.equal(safeSkipRes.reapedPid, null);
-    assert.equal(accidentalSignals.length, 0, 'Must NEVER signal an unrelated process with recycled PID');
+    assert.equal(
+      accidentalSignals.length,
+      0,
+      'Must NEVER signal an unrelated process with recycled PID',
+    );
     assert.equal(readHostBrowserPidFile(profileDir), null, 'Stale PID file must still be removed');
 
     // 5. Windows reap uses taskkill (/T graceful -> /T /F force)
@@ -1344,7 +1433,8 @@ test('P1-7: PID file persistence (mode 0600), orphan browser reaping (POSIX + Wi
       platform: 'win32',
       graceMs: 80,
       isPidAlive: () => winAlive,
-      readProcessCommandLine: async () => `"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --user-data-dir=${profileDir}`,
+      readProcessCommandLine: async () =>
+        `"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --user-data-dir=${profileDir}`,
       runTaskkill: async (pid, force) => {
         taskkillCalls.push({ pid, force });
         if (force) winAlive = false;
@@ -1489,11 +1579,15 @@ test('Wave 1 launcher & URL hardening: excludes /snap/bin/chromium, adds --disab
     true,
   );
   assert.equal(
-    validateHostBrowserNavigationUrl('http://myapp.hi0.localhost:1108/dashboard', allowDevOrPreview).ok,
+    validateHostBrowserNavigationUrl('http://myapp.hi0.localhost:1108/dashboard', allowDevOrPreview)
+      .ok,
     true,
   );
   assert.equal(
-    validateHostBrowserNavigationUrl('http://127.0.0.1:18889/preview/tok/out/index.html', allowDevOrPreview).ok,
+    validateHostBrowserNavigationUrl(
+      'http://127.0.0.1:18889/preview/tok/out/index.html',
+      allowDevOrPreview,
+    ).ok,
     true,
   );
 });
@@ -1510,7 +1604,8 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   mkdirSync(downloadsB, { recursive: true });
 
   // Fake CDP WebSocket server to verify exact CDP payloads deterministically
-  const cdpSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const cdpSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> =
+    [];
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise<void>((r) => wss.once('listening', r));
   const cdpPort = (wss.address() as { port: number }).port;
@@ -1546,7 +1641,12 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
             method: 'Target.attachedToTarget',
             params: {
               sessionId: sid,
-              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url: String(msg.params?.url ?? 'about:blank') },
+              targetInfo: {
+                targetId: tid,
+                type: 'page',
+                title: `Tab ${targetCounter}`,
+                url: String(msg.params?.url ?? 'about:blank'),
+              },
               waitingForDebugger: false,
             },
           }),
@@ -1560,7 +1660,12 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
         return;
       }
       if (msg.method === 'Page.getNavigationHistory') {
-        ws.send(JSON.stringify({ id: msg.id, result: { currentIndex: 0, entries: [{ id: 1, url: 'about:blank', title: '' }] } }));
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex: 0, entries: [{ id: 1, url: 'about:blank', title: '' }] },
+          }),
+        );
         return;
       }
       ws.send(JSON.stringify({ id: msg.id, result: {} }));
@@ -1570,7 +1675,9 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   const launchedProfiles: string[] = [];
   let stopCalls = 0;
   let fakeAlive = false;
-  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (opts) => {
+  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (
+    opts,
+  ) => {
     launchedProfiles.push(opts.profileDir);
     targetCounter = 1;
     fakeAlive = true;
@@ -1622,9 +1729,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
     assert.equal(cdpSent[createIdx]!.params?.url, 'about:blank');
     const secondNavIdx = cdpSent.findIndex(
       (c, idx) =>
-        idx > createIdx &&
-        c.method === 'Page.navigate' &&
-        c.params?.url === 'https://example.org/',
+        idx > createIdx && c.method === 'Page.navigate' && c.params?.url === 'https://example.org/',
     );
     const secondFenceIdx = cdpSent.findIndex(
       (c, idx) => idx > createIdx && c.method === 'Fetch.enable' && c.sessionId === 'S2',
@@ -1634,17 +1739,20 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
     // Subscribe with backpressure probe initially false
     let backpressured = false;
     const receivedFrames: HostBrowserFrameEvent[] = [];
-    const unsub = mgr.subscribeFrames(
-      (f) => receivedFrames.push(f),
-      { isBackpressured: () => backpressured },
-    );
+    const unsub = mgr.subscribeFrames((f) => receivedFrames.push(f), {
+      isBackpressured: () => backpressured,
+    });
     await new Promise((r) => setTimeout(r, 40));
 
     const startSc = cdpSent.find((c) => c.method === 'Page.startScreencast');
     assert.ok(startSc, 'Expected Page.startScreencast to be sent');
     assert.equal(startSc.params?.quality, 82);
     assert.equal(startSc.params?.maxWidth, 1200);
-    assert.equal(startSc.params?.maxHeight, 3200, 'Tall narrow sidebar @2x must NOT be truncated to 2560');
+    assert.equal(
+      startSc.params?.maxHeight,
+      3200,
+      'Tall narrow sidebar @2x must NOT be truncated to 2560',
+    );
 
     // Backpressure: while backpressured=true, incoming frame is NOT decoded/delivered and ACK is deferred!
     const acksBefore = cdpSent.filter((c) => c.method === 'Page.screencastFrameAck').length;
@@ -1655,7 +1763,11 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
       JSON.stringify({
         method: 'Page.screencastFrame',
         sessionId: activeSid,
-        params: { sessionId: 41, data: tinyJpegB64, metadata: { deviceWidth: 600, deviceHeight: 1600 } },
+        params: {
+          sessionId: 41,
+          data: tinyJpegB64,
+          metadata: { deviceWidth: 600, deviceHeight: 1600 },
+        },
       }),
     );
     await new Promise((r) => setTimeout(r, 20));
@@ -1678,27 +1790,46 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
       JSON.stringify({
         method: 'Page.screencastFrame',
         sessionId: activeSid,
-        params: { sessionId: 42, data: tinyJpegB64, metadata: { deviceWidth: 600, deviceHeight: 1600 } },
+        params: {
+          sessionId: 42,
+          data: tinyJpegB64,
+          metadata: { deviceWidth: 600, deviceHeight: 1600 },
+        },
       }),
     );
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(receivedFrames.length, 1);
 
     // 2. All-tab viewport sync: resizeViewport updates BOTH active tab AND background tab
-    const metricsBefore = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length;
+    const metricsBefore = cdpSent.filter(
+      (c) => c.method === 'Emulation.setDeviceMetricsOverride',
+    ).length;
     await mgr.resizeViewport(1024, 900, 2);
-    const metricsAfter = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').slice(metricsBefore);
+    const metricsAfter = cdpSent
+      .filter((c) => c.method === 'Emulation.setDeviceMetricsOverride')
+      .slice(metricsBefore);
     const updatedSessions = new Set(metricsAfter.map((c) => c.sessionId));
-    assert.ok(updatedSessions.size >= 2, `Expected both active and background tabs resized, got sessions: ${[...updatedSessions].join(',')}`);
+    assert.ok(
+      updatedSessions.size >= 2,
+      `Expected both active and background tabs resized, got sessions: ${[...updatedSessions].join(',')}`,
+    );
 
     // 3. Idle shutdown timer: while frame subscriber is attached, browser stays alive past idleShutdownMs;
     //    once unsubscribed, browser automatically shuts down after idleShutdownMs!
     await new Promise((r) => setTimeout(r, 190));
-    assert.equal(mgr.isRunning(), true, 'Must NOT idle-shutdown while screencast subscriber is attached');
+    assert.equal(
+      mgr.isRunning(),
+      true,
+      'Must NOT idle-shutdown while screencast subscriber is attached',
+    );
 
     unsub();
     await new Promise((r) => setTimeout(r, 220));
-    assert.equal(mgr.isRunning(), false, 'Must idle-shutdown cleanly once screencast unsubscribes and idle timer elapses');
+    assert.equal(
+      mgr.isRunning(),
+      false,
+      'Must idle-shutdown cleanly once screencast unsubscribes and idle timer elapses',
+    );
 
     // 4. switchProfileDir: relaunch in profileA, switch to profileB -> cleanly stops old instance and launches in profileB
     await mgr.newTab('https://example.com');
@@ -1731,7 +1862,8 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
   const profileDir = join(root, 'profile');
   const downloadsDir = join(root, 'downloads');
 
-  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> =
+    [];
   let activeCdpSocket: import('ws').WebSocket | null = null;
   let attachCount = 0;
   let staleInputRejectedOnce = false;
@@ -1757,7 +1889,12 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
             id: msg.id,
             result: {
               targetInfos: [
-                { targetId: 'T1', type: 'page', title: 'Google Sign-In', url: 'https://accounts.google.com/' },
+                {
+                  targetId: 'T1',
+                  type: 'page',
+                  title: 'Google Sign-In',
+                  url: 'https://accounts.google.com/',
+                },
               ],
             },
           }),
@@ -1771,7 +1908,12 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
             method: 'Target.attachedToTarget',
             params: {
               sessionId: 'S1',
-              targetInfo: { targetId: 'T1', type: 'page', title: 'Google Sign-In', url: 'https://accounts.google.com/' },
+              targetInfo: {
+                targetId: 'T1',
+                type: 'page',
+                title: 'Google Sign-In',
+                url: 'https://accounts.google.com/',
+              },
               waitingForDebugger: false,
             },
           }),
@@ -1783,7 +1925,11 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
         ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-reattach-${attachCount}` } }));
         return;
       }
-      if (msg.method === 'Input.dispatchMouseEvent' && msg.sessionId === 'S-swapped' && !staleInputRejectedOnce) {
+      if (
+        msg.method === 'Input.dispatchMouseEvent' &&
+        msg.sessionId === 'S-swapped' &&
+        !staleInputRejectedOnce
+      ) {
         staleInputRejectedOnce = true;
         ws.send(
           JSON.stringify({
@@ -1797,7 +1943,10 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
         ws.send(
           JSON.stringify({
             id: msg.id,
-            result: { currentIndex: 0, entries: [{ id: 1, url: 'https://accounts.google.com/', title: 'Sign in' }] },
+            result: {
+              currentIndex: 0,
+              entries: [{ id: 1, url: 'https://accounts.google.com/', title: 'Sign in' }],
+            },
           }),
         );
         return;
@@ -1807,7 +1956,9 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
   });
 
   let fakeAlive = false;
-  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (opts) => {
+  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (
+    opts,
+  ) => {
     fakeAlive = true;
     const exitCbs = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
     return {
@@ -1858,7 +2009,12 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
         method: 'Target.attachedToTarget',
         params: {
           sessionId: 'S-swapped',
-          targetInfo: { targetId: 'T1', type: 'page', title: 'Google Docs', url: 'https://docs.google.com/' },
+          targetInfo: {
+            targetId: 'T1',
+            type: 'page',
+            title: 'Google Docs',
+            url: 'https://docs.google.com/',
+          },
           waitingForDebugger: false,
         },
       }),
@@ -1882,7 +2038,11 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
       button: 'left',
       clickCount: 1,
     });
-    assert.equal(inputRes.ok, true, `Expected stale-session input retry to succeed, got: ${inputRes.error}`);
+    assert.equal(
+      inputRes.ok,
+      true,
+      `Expected stale-session input retry to succeed, got: ${inputRes.error}`,
+    );
     assert.equal(staleInputRejectedOnce, true);
 
     unsub();
@@ -1922,7 +2082,11 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
 
   wss.on('connection', (ws) => {
     ws.on('message', (raw) => {
-      const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+      };
       if (msg.method === 'Target.createTarget') {
         ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T_EDIT' } }));
         return;
@@ -1936,7 +2100,14 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
           JSON.stringify({
             id: msg.id,
             result: {
-              targetInfos: [{ targetId: 'T_EDIT', type: 'page', title: 'Excalidraw', url: 'https://excalidraw.com/' }],
+              targetInfos: [
+                {
+                  targetId: 'T_EDIT',
+                  type: 'page',
+                  title: 'Excalidraw',
+                  url: 'https://excalidraw.com/',
+                },
+              ],
             },
           }),
         );
@@ -1970,8 +2141,20 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
 
   try {
     await mgr.newTab('https://excalidraw.com/');
-    await mgr.dispatchInput({ type: 'key', eventType: 'keyDown', key: 'v', code: 'KeyV', modifiers: 4 });
-    await mgr.dispatchInput({ type: 'key', eventType: 'keyUp', key: 'v', code: 'KeyV', modifiers: 4 });
+    await mgr.dispatchInput({
+      type: 'key',
+      eventType: 'keyDown',
+      key: 'v',
+      code: 'KeyV',
+      modifiers: 4,
+    });
+    await mgr.dispatchInput({
+      type: 'key',
+      eventType: 'keyUp',
+      key: 'v',
+      code: 'KeyV',
+      modifiers: 4,
+    });
 
     assert.equal(keyEvents.length, 2);
     assert.deepEqual(keyEvents[0]?.commands, ['Paste']);
@@ -2019,7 +2202,8 @@ test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-h
   mkdirSync(profileDir, { recursive: true });
   mkdirSync(downloadsDir, { recursive: true });
 
-  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> =
+    [];
   let activeSocket: import('ws').WebSocket | null = null;
   const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
   await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
@@ -2060,7 +2244,9 @@ test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-h
     });
   });
 
-  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (opts) => {
+  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (
+    opts,
+  ) => {
     let fakeAlive = true;
     const exitCbs = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
     return {
@@ -2097,7 +2283,9 @@ test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-h
     const unsub = mgr.subscribeFrames((f) => frames.push(f));
     await new Promise((r) => setTimeout(r, 40));
 
-    const metricsBefore = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length;
+    const metricsBefore = cdpSent.filter(
+      (c) => c.method === 'Emulation.setDeviceMetricsOverride',
+    ).length;
     const scBefore = cdpSent.filter((c) => c.method === 'Page.startScreencast').length;
 
     // Emit a DPR=2 screencast frame whose JPEG dimensions (2560x2080, 1.23:1) diverge >3% from viewport (1280x800, 1.60:1)
@@ -2119,9 +2307,14 @@ test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-h
     assert.equal(frames[0]!.width, 1280);
     assert.equal(frames[0]!.height, 1040, 'Frame header must report unstretched JPEG dimensions');
 
-    const metricsAfter = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length;
+    const metricsAfter = cdpSent.filter(
+      (c) => c.method === 'Emulation.setDeviceMetricsOverride',
+    ).length;
     const scAfter = cdpSent.filter((c) => c.method === 'Page.startScreencast').length;
-    assert.ok(metricsAfter > metricsBefore, 'Aspect drift must re-apply Emulation.setDeviceMetricsOverride');
+    assert.ok(
+      metricsAfter > metricsBefore,
+      'Aspect drift must re-apply Emulation.setDeviceMetricsOverride',
+    );
     assert.ok(scAfter > scBefore, 'Aspect drift must restart Page.startScreencast');
 
     unsub();
@@ -2161,7 +2354,11 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
 
   wss.on('connection', (ws) => {
     ws.on('message', (raw) => {
-      const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+      };
       if (msg.method === 'Target.createTarget') {
         ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T_EDIT' } }));
         return;
@@ -2175,7 +2372,14 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
           JSON.stringify({
             id: msg.id,
             result: {
-              targetInfos: [{ targetId: 'T_EDIT', type: 'page', title: 'Excalidraw', url: 'https://excalidraw.com/' }],
+              targetInfos: [
+                {
+                  targetId: 'T_EDIT',
+                  type: 'page',
+                  title: 'Excalidraw',
+                  url: 'https://excalidraw.com/',
+                },
+              ],
             },
           }),
         );
@@ -2209,8 +2413,20 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
 
   try {
     await mgr.newTab('https://excalidraw.com/');
-    await mgr.dispatchInput({ type: 'key', eventType: 'keyDown', key: 'v', code: 'KeyV', modifiers: 4 });
-    await mgr.dispatchInput({ type: 'key', eventType: 'keyUp', key: 'v', code: 'KeyV', modifiers: 4 });
+    await mgr.dispatchInput({
+      type: 'key',
+      eventType: 'keyDown',
+      key: 'v',
+      code: 'KeyV',
+      modifiers: 4,
+    });
+    await mgr.dispatchInput({
+      type: 'key',
+      eventType: 'keyUp',
+      key: 'v',
+      code: 'KeyV',
+      modifiers: 4,
+    });
 
     assert.equal(keyEvents.length, 2);
     assert.deepEqual(keyEvents[0]?.commands, ['Paste']);

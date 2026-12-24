@@ -34,7 +34,14 @@ function makeChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([len, t, data, crc]);
 }
 
-function makeSolidRgbaPng(width: number, height: number, r: number, g: number, b: number, a = 255): Buffer {
+function makeSolidRgbaPng(
+  width: number,
+  height: number,
+  r: number,
+  g: number,
+  b: number,
+  a = 255,
+): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -61,7 +68,12 @@ function makeSolidRgbaPng(width: number, height: number, r: number, g: number, b
   ]);
 }
 
-function decodeRgbaPngPixel(png: Buffer, width: number, x: number, y: number): [number, number, number, number] {
+function decodeRgbaPngPixel(
+  png: Buffer,
+  width: number,
+  x: number,
+  y: number,
+): [number, number, number, number] {
   const idats: Buffer[] = [];
   let offset = 8;
   while (offset + 12 <= png.length) {
@@ -79,16 +91,34 @@ function decodeRgbaPngPixel(png: Buffer, width: number, x: number, y: number): [
 
 test('isSensitiveFieldMeta identifies password/token inputs while avoiding button false positives', () => {
   assert.equal(isSensitiveFieldMeta({ tag: 'input', inputType: 'password' }), true);
-  assert.equal(isSensitiveFieldMeta({ tag: 'input', inputType: 'text', autocomplete: 'one-time-code' }), true);
+  assert.equal(
+    isSensitiveFieldMeta({ tag: 'input', inputType: 'text', autocomplete: 'one-time-code' }),
+    true,
+  );
   assert.equal(isSensitiveFieldMeta({ role: 'password text', name: 'Master Password' }), true);
-  assert.equal(isSensitiveFieldMeta({ tag: 'input', inputType: 'text', attrName: 'api_key' }), true);
-  assert.equal(isSensitiveFieldMeta({ tag: 'input', inputType: 'text', name: 'Client Secret' }), true);
+  assert.equal(
+    isSensitiveFieldMeta({ tag: 'input', inputType: 'text', attrName: 'api_key' }),
+    true,
+  );
+  assert.equal(
+    isSensitiveFieldMeta({ tag: 'input', inputType: 'text', name: 'Client Secret' }),
+    true,
+  );
 
   // Non-sensitive buttons/links or normal search inputs must not be flagged
   assert.equal(isSensitiveFieldMeta({ tag: 'a', role: 'link', name: 'Forgot password?' }), false);
-  assert.equal(isSensitiveFieldMeta({ tag: 'button', role: 'button', name: 'Show API Key' }), false);
-  assert.equal(isSensitiveFieldMeta({ tag: 'input', inputType: 'search', name: 'Search repositories' }), false);
-  assert.equal(isSensitiveFieldMeta({ tag: 'input', inputType: 'email', attrName: 'email' }), false);
+  assert.equal(
+    isSensitiveFieldMeta({ tag: 'button', role: 'button', name: 'Show API Key' }),
+    false,
+  );
+  assert.equal(
+    isSensitiveFieldMeta({ tag: 'input', inputType: 'search', name: 'Search repositories' }),
+    false,
+  );
+  assert.equal(
+    isSensitiveFieldMeta({ tag: 'input', inputType: 'email', attrName: 'email' }),
+    false,
+  );
 });
 
 test('redactSecretText scrubs high-confidence tokens and private keys without mangling normal logs', () => {
@@ -355,7 +385,12 @@ test('ui_screenshot with CDP viewport region crops locally without passing clip 
     // Center pixel inside cropped region must match the orange patch (242, 177, 121, 255)
     const centerIdx = (10 * 30 + 15) * 4;
     assert.deepEqual(
-      [cropped.data[centerIdx], cropped.data[centerIdx + 1], cropped.data[centerIdx + 2], cropped.data[centerIdx + 3]],
+      [
+        cropped.data[centerIdx],
+        cropped.data[centerIdx + 1],
+        cropped.data[centerIdx + 2],
+        cropped.data[centerIdx + 3],
+      ],
       [242, 177, 121, 255],
     );
   } finally {

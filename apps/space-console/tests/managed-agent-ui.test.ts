@@ -47,7 +47,9 @@ export async function load(url, context, nextLoad) {
   return nextLoad(url, context);
 }
 `;
-register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
+register(
+  `data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`,
+);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
@@ -364,7 +366,8 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
   resetManagedAgentStoreForTest();
   setMcpViewerTokenForTest('mcp_viewer_tok_42');
 
-  const calls: Array<{ url: string; method: string; viewerHeader: string | null; body: unknown }> = [];
+  const calls: Array<{ url: string; method: string; viewerHeader: string | null; body: unknown }> =
+    [];
   let activeProviderState = 'anthropic';
   let activeModelState = 'claude-sonnet-5-5';
 
@@ -617,12 +620,9 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
     const steered = await steerManagedSession('Use matte Cloud palette', { fetchImpl: mockFetch });
     assert.equal(steered, true);
 
-    const answered = await answerManagedQuestion(
-      'rq_9',
-      { theme: 'Cloud' },
-      'answered',
-      { fetchImpl: mockFetch },
-    );
+    const answered = await answerManagedQuestion('rq_9', { theme: 'Cloud' }, 'answered', {
+      fetchImpl: mockFetch,
+    });
     assert.equal(answered, true);
     assert.equal(
       getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_101')?.pendingQuestion,
@@ -632,7 +632,10 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
     const cancelled = await cancelManagedSession({ fetchImpl: mockFetch });
     assert.equal(cancelled, true);
 
-    const detail = await selectManagedSession('sess_101', { openOnStage: true, fetchImpl: mockFetch });
+    const detail = await selectManagedSession('sess_101', {
+      openOnStage: true,
+      fetchImpl: mockFetch,
+    });
     assert.equal(detail?.messages.length, 2);
 
     dismissManagedStageCapsule();
@@ -648,7 +651,11 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
     // Every single Hub API request carried X-Hi0-Viewer-Token
     assert.ok(calls.length >= 11);
     for (const c of calls) {
-      assert.equal(c.viewerHeader, 'mcp_viewer_tok_42', `Missing viewer token on ${c.method} ${c.url}`);
+      assert.equal(
+        c.viewerHeader,
+        'mcp_viewer_tok_42',
+        `Missing viewer token on ${c.method} ${c.url}`,
+      );
     }
   } finally {
     setMcpViewerTokenForTest(null);
@@ -660,14 +667,15 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   const { setLocale } = await import('../src/i18n');
   const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
-  const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
+  const { ManagedSessionDetailView } = await import(
+    '../src/managed-agent/ManagedSessionDetailView'
+  );
   const { StageModelPopover } = await import('../src/managed-agent/StageModelPopover');
   const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');
   const { ModelPickerCombobox } = await import('../src/settings/ModelPickerCombobox');
-  const {
-    refreshManagedStatus,
-    resetManagedAgentStoreForTest,
-  } = await import('../src/managed-agent/useManagedAgent');
+  const { refreshManagedStatus, resetManagedAgentStoreForTest } = await import(
+    '../src/managed-agent/useManagedAgent'
+  );
 
   resetManagedAgentStoreForTest();
   await setLocale('en', { persist: false, syncStorage: false });
@@ -920,11 +928,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       active: false,
     }),
   );
-  for (const label of [
-    'Hi0 Account &amp; Built-in Agent',
-    'Inactive',
-    'Set Up',
-  ]) {
+  for (const label of ['Hi0 Account &amp; Built-in Agent', 'Inactive', 'Set Up']) {
     assert.ok(settingsUnconfHtml.includes(label), `AgentModelsSettingsSection missing "${label}"`);
   }
   assert.match(settingsUnconfHtml, /data-action="open-onboarding-login"/);
@@ -1016,10 +1020,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     'Live Duplex Voice',
     'Finish &amp; Enter Desktop',
   ]) {
-    assert.ok(
-      obModelSysHtml.includes(label),
-      `Hi0Onboarding model-system step missing "${label}"`,
-    );
+    assert.ok(obModelSysHtml.includes(label), `Hi0Onboarding model-system step missing "${label}"`);
   }
 
   const obVoiceHtml = renderToStaticMarkup(
@@ -1038,17 +1039,18 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(obVoiceHtml, /Skip, text only/);
 
   // 8. AgentModelsSettingsSection (multi-provider BYOK configured) renders clean Brain + Voice rows + Saved Credentials
-  await refreshManagedStatus(async () =>
-    new Response(
-      JSON.stringify({
-        ok: true,
-        configured: true,
-        config: multiProviderConfig,
-        activeSession: null,
-        recentSessions: [],
-      }),
-      { status: 200 },
-    ),
+  await refreshManagedStatus(
+    async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          configured: true,
+          config: multiProviderConfig,
+          activeSession: null,
+          recentSessions: [],
+        }),
+        { status: 200 },
+      ),
   );
   const settingsCardsHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
@@ -1139,16 +1141,17 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   ]) {
     const css = readFileSync(resolve(consoleRoot, relCss), 'utf8');
     assert.doesNotMatch(css, /backdrop-filter\s*:\s*[^;]*blur\(/i, `${relCss} must be 100% matte`);
-    assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, `${relCss} must use CSS tokens without hardcoded hex colors`);
+    assert.doesNotMatch(
+      css,
+      /#[0-9a-fA-F]{3,8}\b/,
+      `${relCss} must use CSS tokens without hardcoded hex colors`,
+    );
   }
 });
 
 test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages and @hi0/protocol { tool } payloads', async () => {
-  const {
-    applyManagedEventToSnapshot,
-    getManagedAgentSnapshot,
-    resetManagedAgentStoreForTest,
-  } = await import('../src/managed-agent/useManagedAgent');
+  const { applyManagedEventToSnapshot, getManagedAgentSnapshot, resetManagedAgentStoreForTest } =
+    await import('../src/managed-agent/useManagedAgent');
 
   resetManagedAgentStoreForTest();
   let snap = getManagedAgentSnapshot();
@@ -1230,15 +1233,11 @@ test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages an
 });
 
 test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt avoids chopped 60-char titles', async () => {
-  const {
-    formatSessionTitlePreview,
-    resetManagedAgentStoreForTest,
-    sendManagedPrompt,
-  } = await import('../src/managed-agent/useManagedAgent');
+  const { formatSessionTitlePreview, resetManagedAgentStoreForTest, sendManagedPrompt } =
+    await import('../src/managed-agent/useManagedAgent');
 
   resetManagedAgentStoreForTest();
-  const longPrompt =
-    'Draft release-v0.4.md in /workspace/out and summarize the highlights cleanly';
+  const longPrompt = 'Draft release-v0.4.md in /workspace/out and summarize the highlights cleanly';
   const formatted = formatSessionTitlePreview(longPrompt);
   assert.equal(formatted.length, 56);
   assert.ok(formatted.endsWith('…'));
@@ -1378,7 +1377,10 @@ test('ManagedMarkdown renders full nested GFM without raw ** or 3-line clamp and
   assert.match(html, /<ul><li><span><strong>Anthropic 焦点<\/strong>：<\/span><ul><li>/);
   assert.match(html, /<code class="hi0-mmd__inline-code">anthropic\.com<\/code>/);
 
-  const stageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
   assert.doesNotMatch(stageCss, /-webkit-line-clamp:\s*3/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
@@ -1465,7 +1467,16 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
       visible: true,
       open: false,
       onOpenChange: () => undefined,
-      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
+      outputs: [
+        {
+          path: 'out/report.md',
+          name: 'report.md',
+          area: 'out',
+          size: 128,
+          mtimeMs: 1000,
+          isDirectory: false,
+        },
+      ],
       unseenOutputsCount: 2,
       apps: [],
       sessions: [],
@@ -1493,7 +1504,16 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
       visible: true,
       open: true,
       onOpenChange: () => undefined,
-      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
+      outputs: [
+        {
+          path: 'out/report.md',
+          name: 'report.md',
+          area: 'out',
+          size: 128,
+          mtimeMs: 1000,
+          isDirectory: false,
+        },
+      ],
       unseenOutputsCount: 1,
       apps: [],
       sessions: [],
@@ -1515,18 +1535,58 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
   );
   assert.match(openSidebarHtml, /data-open="true"/);
   assert.match(openSidebarHtml, /report\.md/);
-  assert.doesNotMatch(openSidebarHtml, /hi0-dsidebar__out-web/, 'Sidebar must never render fake wireframe web placeholders');
+  assert.doesNotMatch(
+    openSidebarHtml,
+    /hi0-dsidebar__out-web/,
+    'Sidebar must never render fake wireframe web placeholders',
+  );
 
   // 4. Floating matte rail deduplicates repeated deliverables, classifies HTML apps properly, and keeps greeting Sessions off Home
   const { collapseSidebarOutputs } = await import('../src/managed-agent/DesktopEdgeSidebar');
   const repeatedOutputs = [
-    { path: 'out/iui_1.html', name: 'iui_1.html', title: '中国象棋', area: 'out' as const, size: 800, mtimeMs: 3000, isDirectory: false },
-    { path: 'out/iui_2.html', name: 'iui_2.html', title: '中国象棋', area: 'out' as const, size: 790, mtimeMs: 2000, isDirectory: false },
-    { path: 'out/iui_3.html', name: 'iui_3.html', title: '中国象棋', area: 'out' as const, size: 780, mtimeMs: 1000, isDirectory: false },
-    { path: 'out/2026-12-22-nvda.md', name: '2026-12-22-nvda.md', title: '英伟达财报', area: 'out' as const, size: 512, mtimeMs: 4000, isDirectory: false },
+    {
+      path: 'out/iui_1.html',
+      name: 'iui_1.html',
+      title: '中国象棋',
+      area: 'out' as const,
+      size: 800,
+      mtimeMs: 3000,
+      isDirectory: false,
+    },
+    {
+      path: 'out/iui_2.html',
+      name: 'iui_2.html',
+      title: '中国象棋',
+      area: 'out' as const,
+      size: 790,
+      mtimeMs: 2000,
+      isDirectory: false,
+    },
+    {
+      path: 'out/iui_3.html',
+      name: 'iui_3.html',
+      title: '中国象棋',
+      area: 'out' as const,
+      size: 780,
+      mtimeMs: 1000,
+      isDirectory: false,
+    },
+    {
+      path: 'out/2026-12-22-nvda.md',
+      name: '2026-12-22-nvda.md',
+      title: '英伟达财报',
+      area: 'out' as const,
+      size: 512,
+      mtimeMs: 4000,
+      isDirectory: false,
+    },
   ];
   const collapsed = collapseSidebarOutputs(repeatedOutputs);
-  assert.equal(collapsed.length, 2, 'Identical title + kind deliverables should fold into a single clean row');
+  assert.equal(
+    collapsed.length,
+    2,
+    'Identical title + kind deliverables should fold into a single clean row',
+  );
   assert.equal(collapsed[0]?.kind, 'app');
   assert.equal(collapsed[0]?.duplicateCount, 3);
   assert.equal(collapsed[1]?.kind, 'doc');
@@ -1575,23 +1635,43 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
     }),
   );
   assert.match(homeRailHtml, /×3/, 'Folded duplicate outputs must show compact ×3 badge');
-  assert.match(homeRailHtml, /data-output-kind="app"/, 'HTML apps must be classified as app, not Web Pages');
-  assert.match(homeRailHtml, /data-app-id="foot"/, 'Apps micro-pills must be directly accessible on Home');
-  assert.doesNotMatch(homeRailHtml, /哈喽哈喽。/, 'Home rail must not dump noisy greeting Sessions on the main surface');
-  assert.doesNotMatch(homeRailHtml, /data-action="drill-sessions"/, 'Home rail omits unnecessary History entry');
-  assert.doesNotMatch(homeRailHtml, /data-action="new-session"/, 'Home rail omits unnecessary New Chat button');
-  assert.doesNotMatch(homeRailHtml, />Board</, 'Home rail omits redundant Board button next to clickable Outputs header');
+  assert.match(
+    homeRailHtml,
+    /data-output-kind="app"/,
+    'HTML apps must be classified as app, not Web Pages',
+  );
+  assert.match(
+    homeRailHtml,
+    /data-app-id="foot"/,
+    'Apps micro-pills must be directly accessible on Home',
+  );
+  assert.doesNotMatch(
+    homeRailHtml,
+    /哈喽哈喽。/,
+    'Home rail must not dump noisy greeting Sessions on the main surface',
+  );
+  assert.doesNotMatch(
+    homeRailHtml,
+    /data-action="drill-sessions"/,
+    'Home rail omits unnecessary History entry',
+  );
+  assert.doesNotMatch(
+    homeRailHtml,
+    /data-action="new-session"/,
+    'Home rail omits unnecessary New Chat button',
+  );
+  assert.doesNotMatch(
+    homeRailHtml,
+    />Board</,
+    'Home rail omits redundant Board button next to clickable Outputs header',
+  );
 });
 
 test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D floating capsule eyes, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
-  const {
-    DEFAULT_ORB_STYLE,
-    normalizeClientOrbStyle,
-    resolveThemeAwareOrbStyle,
-  } = await import('../src/managed-agent/orb-style');
-  const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
-    '../src/managed-agent/ZeroSpiritOrb'
+  const { DEFAULT_ORB_STYLE, normalizeClientOrbStyle, resolveThemeAwareOrbStyle } = await import(
+    '../src/managed-agent/orb-style'
   );
+  const { ZeroSpiritOrb, resolveZeroOrbState } = await import('../src/managed-agent/ZeroSpiritOrb');
   const { OrbAppearanceSettingsSection } = await import(
     '../src/settings/OrbAppearanceSettingsSection'
   );
@@ -1602,11 +1682,9 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     resolveSafeRailPoint,
     snapPointToSafeEdgeRail,
   } = await import('../src/managed-agent/SpiritOrbDock');
-  const {
-    AgentActivityDrawer,
-    countNeedsYouDecisions,
-    isTrustedPhysicalEvent,
-  } = await import('../src/agent-island');
+  const { AgentActivityDrawer, countNeedsYouDecisions, isTrustedPhysicalEvent } = await import(
+    '../src/agent-island'
+  );
 
   // 1. Default silhouette is 1:1 'sphere' (E-v13), legacy 'spirit' normalizes to 'sphere', and 'nebula' (Archetype 4) is supported
   assert.equal(DEFAULT_ORB_STYLE.silhouette, 'sphere');
@@ -1623,10 +1701,7 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
   assert.equal(resolveZeroOrbState({ isComposing: true }), 'composing');
   assert.equal(resolveZeroOrbState({ liveVoiceActive: true }), 'composing');
   assert.equal(resolveZeroOrbState({ isRunning: true }), 'thinking');
-  assert.equal(
-    resolveZeroOrbState({ isRunning: true, transientError: true }),
-    'error',
-  );
+  assert.equal(resolveZeroOrbState({ isRunning: true, transientError: true }), 'error');
   assert.equal(
     resolveZeroOrbState({ isRunning: true, activeToolName: 'hi0_screenshot' }),
     'scanning',
@@ -1759,7 +1834,10 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
 
   // 5. Top Dynamic Island single-source Managed Agent running capsule + NeedsYouTray physical-click gate
   assert.equal(isTrustedPhysicalEvent({ isTrusted: false }), false);
-  assert.equal(isTrustedPhysicalEvent({ nativeEvent: { isTrusted: false }, isTrusted: true }), false);
+  assert.equal(
+    isTrustedPhysicalEvent({ nativeEvent: { isTrusted: false }, isTrusted: true }),
+    false,
+  );
   assert.equal(isTrustedPhysicalEvent({ nativeEvent: { isTrusted: true } }), true);
   assert.equal(
     countNeedsYouDecisions({
@@ -1952,7 +2030,8 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
   // Verify live store `sendManagedPrompt(..., 'ask')` -> `POST /api/managed/sessions/:id/ask`
   const askCalls: string[] = [];
   const mockAskFetch: typeof fetch = async (input) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     askCalls.push(url);
     if (url === '/api/managed/sessions') {
       return new Response(
@@ -2009,13 +2088,10 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
 });
 
 test('Shell convergence: ambient top Dynamic Island hides during idle & built-in Agent runs, surfaces on Needs You/intervention, and Spirit Orb preserves E-v13 matte sphere + capsule eyes + 6-anchor magnetic snapping + top-right inward avoidance', async () => {
-  const {
-    AgentActivityDrawer,
-    shouldShowAmbientDynamicIsland,
-  } = await import('../src/agent-island/AgentActivityDrawer');
-  const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
-    '../src/managed-agent/ZeroSpiritOrb'
+  const { AgentActivityDrawer, shouldShowAmbientDynamicIsland } = await import(
+    '../src/agent-island/AgentActivityDrawer'
   );
+  const { ZeroSpiritOrb, resolveZeroOrbState } = await import('../src/managed-agent/ZeroSpiritOrb');
   const {
     ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
     SPIRIT_ORB_MAGNETIC_ANCHORS,
@@ -2115,10 +2191,7 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
     'speaking state must not switch to path crescent eyes',
   );
 
-  const orbSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'),
-    'utf8',
-  );
+  const orbSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
   assert.doesNotMatch(
     orbSrc,
     /\bhappyCrescentPath\b|\bcelebrate\b|\bspecCrown\b|\bsilkSheen\b/,
@@ -2205,8 +2278,20 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
         createdAt: 100,
         updatedAt: 200,
         messages: [
-          { id: 'm1', sessionId: 'sess_min_cap', role: 'user', text: 'Old question', createdAt: 110 },
-          { id: 'm2', sessionId: 'sess_min_cap', role: 'assistant', text: 'Old answer', createdAt: 120 },
+          {
+            id: 'm1',
+            sessionId: 'sess_min_cap',
+            role: 'user',
+            text: 'Old question',
+            createdAt: 110,
+          },
+          {
+            id: 'm2',
+            sessionId: 'sess_min_cap',
+            role: 'assistant',
+            text: 'Old answer',
+            createdAt: 120,
+          },
         ],
       },
       streaming: null,
@@ -2340,9 +2425,18 @@ test('SpiritOrbDock guards against accidental voice click-through and background
   );
 
   // 6. Remote turns are ONLY observed for ephemeral replies in visible + focused windows (never idle side-pane tabs)
-  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'hidden', hasFocus: false }), false);
-  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: false }), false);
-  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: true }), true);
+  assert.equal(
+    shouldObserveRemoteTurnInWindow({ visibilityState: 'hidden', hasFocus: false }),
+    false,
+  );
+  assert.equal(
+    shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: false }),
+    false,
+  );
+  assert.equal(
+    shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: true }),
+    true,
+  );
 
   // 7. `turn.completed` synthesizes sessionDetail immediately even if detail was not pre-hydrated,
   //    and `fetchManagedSessionDetail` clears stale streaming state when a completed turn syncs via polling fallback.
@@ -2381,7 +2475,13 @@ test('SpiritOrbDock guards against accidental voice click-through and background
           updatedAt: 2500,
           messages: [
             { id: 'u1', sessionId: 'sess_poll_1', role: 'user', text: '你好', createdAt: 1000 },
-            { id: 'a1', sessionId: 'sess_poll_1', role: 'assistant', text: '我在的！', createdAt: 2500 },
+            {
+              id: 'a1',
+              sessionId: 'sess_poll_1',
+              role: 'assistant',
+              text: '我在的！',
+              createdAt: 2500,
+            },
           ],
         },
       }),
@@ -2414,8 +2514,14 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     'stop chime must descend in pitch',
   );
   for (const step of LIVE_VOICE_CHIME_PRESETS.start) {
-    assert.ok(step.peakGain > 0 && step.peakGain <= 0.04, 'whisper-light start tap avoids CoreAudio AEC suppression');
-    assert.ok(step.delaySec + step.durationSec <= 0.07, 'ultra-brief start tap finishes before opening speech');
+    assert.ok(
+      step.peakGain > 0 && step.peakGain <= 0.04,
+      'whisper-light start tap avoids CoreAudio AEC suppression',
+    );
+    assert.ok(
+      step.delaySec + step.durationSec <= 0.07,
+      'ultra-brief start tap finishes before opening speech',
+    );
   }
   for (const step of LIVE_VOICE_CHIME_PRESETS.stop) {
     assert.ok(step.peakGain > 0 && step.peakGain <= 0.12, 'gentle gain prevents audio harshness');
@@ -2467,7 +2573,11 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     },
   };
   assert.equal(playLiveVoiceChime('start', { audioCtx: mockCtx }), true);
-  assert.equal(startedFreqs.length, 6, '2 crisp micro-tap steps x (2 detuned sines + 1 soft shimmer)');
+  assert.equal(
+    startedFreqs.length,
+    6,
+    '2 crisp micro-tap steps x (2 detuned sines + 1 soft shimmer)',
+  );
   assert.ok(startedFreqs[0]! < startedFreqs[3]!, 'ascending tactile micro-tap');
 
   // 3. Full-viewport WebGL LiveVoiceAmbientOverlay renders zero DOM when inactive, and mounts WebGL canvas when active
@@ -2572,8 +2682,16 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   });
   assert.equal(getSpatialDeliverable()?.synthesizing, true);
   assert.equal(abortUnfinishedSpatialDeliverable(), true);
-  assert.equal(getSpatialDeliverable(), null, 'unfinished skeleton must vanish when voice/synthesis cancels');
-  assert.equal(getStashedDeliverableSnapshot().item, null, 'unfinished skeleton must not be stashed as garbage');
+  assert.equal(
+    getSpatialDeliverable(),
+    null,
+    'unfinished skeleton must vanish when voice/synthesis cancels',
+  );
+  assert.equal(
+    getStashedDeliverableSnapshot().item,
+    null,
+    'unfinished skeleton must not be stashed as garbage',
+  );
 
   upsertSpatialDeliverableFromLiveOutput({
     outputId: 'iui_chess_done',
@@ -2582,16 +2700,17 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     html: '<!doctype html><html><body>ready</body></html>',
     final: true,
   });
-  assert.equal(abortUnfinishedSpatialDeliverable(), false, 'completed playable app must remain untouched on voice stop');
+  assert.equal(
+    abortUnfinishedSpatialDeliverable(),
+    false,
+    'completed playable app must remain untouched on voice stop',
+  );
   assert.equal(getSpatialDeliverable()?.outputId, 'iui_chess_done');
   resetSpatialDeliverableForTest();
 
   // 7. Humanized text-channel activity labels & pre-send long-paste collapsing helpers
-  const {
-    formatCompactElapsedClock,
-    formatManagedActivityLabel,
-    shouldCollapsePastedTextToChip,
-  } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const { formatCompactElapsedClock, formatManagedActivityLabel, shouldCollapsePastedTextToChip } =
+    await import('../src/managed-agent/SpiritOrbDock.js');
   const mockT = (key: string) => key;
   assert.equal(formatManagedActivityLabel('quick_web_search', mockT), 'managed.activity.searching');
   assert.equal(
@@ -2600,7 +2719,10 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   );
   assert.equal(formatManagedActivityLabel('open_url_or_app', mockT), 'managed.activity.browsing');
   assert.equal(formatManagedActivityLabel('shell_exec', mockT), 'managed.activity.runningCommand');
-  assert.equal(formatManagedActivityLabel('unknown_internal_tool', mockT), 'managed.activity.working');
+  assert.equal(
+    formatManagedActivityLabel('unknown_internal_tool', mockT),
+    'managed.activity.working',
+  );
   assert.equal(formatManagedActivityLabel(null, mockT), 'managed.stage.thinking');
 
   assert.equal(shouldCollapsePastedTextToChip('https://example.com/brief'), false);
@@ -2686,10 +2808,7 @@ test('2-stage BYOK auth -> model system flow filters non-chat models, fixes pass
 
   // 4. Password fields use system UI font fallback so WKWebView never renders JetBrains Mono U+25CF tofu boxes
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
-  const onboardingCss = readFileSync(
-    resolve(consoleRoot, 'src/onboarding/onboarding.css'),
-    'utf8',
-  );
+  const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
   assert.match(consoleCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
   assert.match(onboardingCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
 });

@@ -63,18 +63,21 @@ const MAX_ACTIVE_TIMERS = 32;
 
 function sendMacOsNotification(title: string, message: string): void {
   if (process.platform !== 'darwin') return;
-  const safeTitle = title.replace(/[\r\n]+/g, ' ').trim().slice(0, 80) || 'Hi0 Reminder';
-  const safeMessage = message.replace(/[\r\n]+/g, ' ').trim().slice(0, 220) || 'Timer finished';
+  const safeTitle =
+    title
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 80) || 'Hi0 Reminder';
+  const safeMessage =
+    message
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 220) || 'Timer finished';
   const script =
     'on run argv\n  display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"\nend run';
-  execFile(
-    'osascript',
-    ['-e', script, '--', safeTitle, safeMessage],
-    { timeout: 3_000 },
-    () => {
-      // Best-effort OS notification; never block or crash Hub
-    },
-  );
+  execFile('osascript', ['-e', script, '--', safeTitle, safeMessage], { timeout: 3_000 }, () => {
+    // Best-effort OS notification; never block or crash Hub
+  });
 }
 
 export class Hi0TimerManager {
@@ -224,7 +227,9 @@ export class Hi0TimerManager {
       const nowMs = this.now();
       const parsed = parseTimerScheduleInput(
         {
-          ...(input.durationSeconds !== undefined ? { durationSeconds: input.durationSeconds } : {}),
+          ...(input.durationSeconds !== undefined
+            ? { durationSeconds: input.durationSeconds }
+            : {}),
           ...(input.fireAt !== undefined ? { fireAt: input.fireAt } : {}),
         },
         nowMs,
@@ -233,7 +238,10 @@ export class Hi0TimerManager {
         return { ok: false, error: parsed.error };
       }
       const cleanLabel =
-        (input.label ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120) ||
+        (input.label ?? '')
+          .replace(/[\r\n]+/g, ' ')
+          .trim()
+          .slice(0, 120) ||
         (parsed.durationSeconds >= 60
           ? `${Math.round(parsed.durationSeconds / 60)}m timer`
           : `${parsed.durationSeconds}s timer`);
@@ -270,7 +278,13 @@ export class Hi0TimerManager {
         this.handles.clear();
         this.timers.clear();
         this.persist();
-        return { ok: true, action: 'cancel', cancelledCount: cancelled.length, cancelled, activeCount: 0 };
+        return {
+          ok: true,
+          action: 'cancel',
+          cancelledCount: cancelled.length,
+          cancelled,
+          activeCount: 0,
+        };
       }
 
       if (!key && this.timers.size === 1) {
@@ -342,7 +356,8 @@ export interface CachedWebSearchRecord {
   readonly timestamp: number;
 }
 
-const GROUNDING_REDIRECT_HOST_RE = /(?:^|\.)(?:vertexaisearch\.cloud\.google\.com|grounding\.googleapis\.com)$/i;
+const GROUNDING_REDIRECT_HOST_RE =
+  /(?:^|\.)(?:vertexaisearch\.cloud\.google\.com|grounding\.googleapis\.com)$/i;
 
 /**
  * Resolves a human-readable source domain/publisher name from a URL and optional title,
@@ -355,7 +370,10 @@ export function resolveCleanSearchSourceDomain(rawUrl: string, title?: string): 
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
     if (GROUNDING_REDIRECT_HOST_RE.test(host) && cleanTitle) {
-      const stripped = cleanTitle.replace(/^https?:\/\//i, '').replace(/^www\./i, '').trim();
+      const stripped = cleanTitle
+        .replace(/^https?:\/\//i, '')
+        .replace(/^www\./i, '')
+        .trim();
       return stripped.slice(0, 48);
     }
     return host || cleanTitle.slice(0, 48) || rawUrl;
@@ -390,8 +408,7 @@ export function createVerifiedLocationResolver(
   options: { fetchImpl?: typeof fetch; hostOffsetMinutes?: () => number } = {},
 ): VerifiedApproximateLocationResolver {
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
-  const getHostOffsetMinutes =
-    options.hostOffsetMinutes ?? (() => -new Date().getTimezoneOffset());
+  const getHostOffsetMinutes = options.hostOffsetMinutes ?? (() => -new Date().getTimezoneOffset());
 
   let cachedLocation: string | null = null;
   let cachedAtMs = 0;
@@ -522,7 +539,7 @@ async function tryGeminiGoogleSearch(
     return null;
   }
   const cachedCandidate = cachedGeminiSearchModel
-    ? GEMINI_SEARCH_CANDIDATES.find((c) => c.model === cachedGeminiSearchModel) ?? null
+    ? (GEMINI_SEARCH_CANDIDATES.find((c) => c.model === cachedGeminiSearchModel) ?? null)
     : null;
   const orderedCandidates = cachedCandidate
     ? [
@@ -671,8 +688,7 @@ async function tryDuckDuckGoSilentSearch(
   }
 
   if (htmlOutcome) {
-    const linkRe =
-      /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
     const snippetRe =
       /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/gi;
     const snippets: string[] = [];
@@ -806,7 +822,8 @@ export async function executeHostClipboard(
       ok: false,
       action: input.action,
       error: 'clipboard_read_disabled',
-      message: 'Reading the host clipboard is disabled for security. Ask the user to paste text directly.',
+      message:
+        'Reading the host clipboard is disabled for security. Ask the user to paste text directly.',
     };
   }
 
@@ -1047,8 +1064,9 @@ export async function executeStageControl(
   if (input.action === 'close_window') {
     const titleLow = (input.title ?? '').trim().toLowerCase();
     const wantsDeliverableOnly =
-      /棋盘|看板|卡片|交互|应用|canvas|deliverable|card|dashboard|chess|xiangqi|game/.test(titleLow) &&
-      !items.some((it) => it.title.toLowerCase().includes(titleLow));
+      /棋盘|看板|卡片|交互|应用|canvas|deliverable|card|dashboard|chess|xiangqi|game/.test(
+        titleLow,
+      ) && !items.some((it) => it.title.toLowerCase().includes(titleLow));
 
     if (wantsDeliverableOnly || items.length === 0) {
       deps.broadcastStageControl?.({ action: 'dismiss_deliverable', source });
@@ -1063,7 +1081,12 @@ export async function executeStageControl(
     const target = matchStageWindow(items, input);
     if (!target) {
       deps.broadcastStageControl?.({ action: 'dismiss_deliverable', source });
-      return { ok: true, action: 'close_window', closedKind: 'spatial_deliverable', remainingWindows: 0 };
+      return {
+        ok: true,
+        action: 'close_window',
+        closedKind: 'spatial_deliverable',
+        remainingWindows: 0,
+      };
     }
 
     if (target.kind === 'browser_tab' && hb?.closeTab) {
@@ -1090,7 +1113,12 @@ export async function executeStageControl(
   if (input.action === 'focus_window') {
     const target = matchStageWindow(items, input);
     if (!target) {
-      return { ok: false, action: 'focus_window', error: 'window_not_found', openCount: items.length };
+      return {
+        ok: false,
+        action: 'focus_window',
+        error: 'window_not_found',
+        openCount: items.length,
+      };
     }
     if (target.kind === 'browser_tab' && hb?.activateTab) {
       await hb.activateTab(target.id);
@@ -1098,11 +1126,13 @@ export async function executeStageControl(
     }
     if (target.kind === 'wayland_window' && shadow) {
       hb?.markWaylandActive?.();
-      await shadow.windowAction(
-        { windowId: target.id },
-        input.fullscreen ? 'maximize' : 'focus',
-      );
-      return { ok: true, action: 'focus_window', focused: target, fullscreen: Boolean(input.fullscreen) };
+      await shadow.windowAction({ windowId: target.id }, input.fullscreen ? 'maximize' : 'focus');
+      return {
+        ok: true,
+        action: 'focus_window',
+        focused: target,
+        fullscreen: Boolean(input.fullscreen),
+      };
     }
     return { ok: false, action: 'focus_window', error: 'focus_not_supported_for_target' };
   }
@@ -1212,10 +1242,7 @@ export interface HubSharedCapabilitiesBundle {
   readonly canvasArtifacts: SharedCanvasArtifactStore;
   readonly cancelCanvasSynthesis: (outputId?: string) => boolean;
   readonly getVerifiedLocation: () => string | null;
-  readonly getRecentWebSearches: (
-    sessionId: string,
-    maxAgeMs?: number,
-  ) => CachedWebSearchRecord[];
+  readonly getRecentWebSearches: (sessionId: string, maxAgeMs?: number) => CachedWebSearchRecord[];
   readonly runWebSearch: (
     query: string,
     sessionId: string,
@@ -1278,9 +1305,10 @@ export function createHubSharedCapabilities(
   const recentSearchesBySession = new Map<string, CachedWebSearchRecord[]>();
 
   const recordSearchResult = (sessionId: string, record: CachedWebSearchRecord): void => {
-    const buckets = sessionId && sessionId !== LATEST_SEARCH_BUCKET
-      ? [sessionId, LATEST_SEARCH_BUCKET]
-      : [LATEST_SEARCH_BUCKET];
+    const buckets =
+      sessionId && sessionId !== LATEST_SEARCH_BUCKET
+        ? [sessionId, LATEST_SEARCH_BUCKET]
+        : [LATEST_SEARCH_BUCKET];
     for (const key of buckets) {
       const prev = recentSearchesBySession.get(key) ?? [];
       const deduped = prev.filter(
@@ -1472,12 +1500,9 @@ export function createHubSharedCapabilities(
           (typeof rawArgs.title === 'string' && rawArgs.title.trim()
             ? redactSecretText(rawArgs.title).trim()
             : undefined) ?? previousArtifact?.title;
-        const rawKind =
-          typeof rawArgs.kind === 'string' ? rawArgs.kind.trim().toLowerCase() : '';
+        const rawKind = typeof rawArgs.kind === 'string' ? rawArgs.kind.trim().toLowerCase() : '';
         const explicitKind: 'auto' | 'app' | 'dashboard' | undefined =
-          rawKind === 'app' || rawKind === 'dashboard' || rawKind === 'auto'
-            ? rawKind
-            : undefined;
+          rawKind === 'app' || rawKind === 'dashboard' || rawKind === 'auto' ? rawKind : undefined;
         const effectiveKind: 'auto' | 'app' | 'dashboard' | undefined =
           explicitKind && explicitKind !== 'auto'
             ? explicitKind

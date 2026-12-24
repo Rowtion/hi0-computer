@@ -137,9 +137,7 @@ export function publishSpatialAppEvent(event: Omit<SpatialAppEvent, 'timestamp'>
   }
 }
 
-export function subscribeSpatialAppEvents(
-  listener: (ev: SpatialAppEvent) => void,
-): () => void {
+export function subscribeSpatialAppEvents(listener: (ev: SpatialAppEvent) => void): () => void {
   appEventListeners.add(listener);
   return () => {
     appEventListeners.delete(listener);
@@ -273,9 +271,7 @@ export function getSpatialDeliverable(): SpatialDeliverableItem | null {
     : null;
 }
 
-export function updateSpatialDeliverableSources(
-  sources: readonly LiveVoiceStageSource[],
-): void {
+export function updateSpatialDeliverableSources(sources: readonly LiveVoiceStageSource[]): void {
   cachedStageSources = sources;
   if (activeDeliverables.length === 0) return;
   let changed = false;
@@ -394,8 +390,7 @@ function buildUpdatedDeliverable(
     const resolvedHtml = trimmedHtml || prevForId?.html || '';
     const resolvedPreviewUrl = trimmedPreviewUrl || prevForId?.previewUrl || '';
     const hasReadyHtml = Boolean(resolvedHtml || resolvedPreviewUrl);
-    const isSynthesizingHtml =
-      input.status === 'synthesizing' || (!input.final && !hasReadyHtml);
+    const isSynthesizingHtml = input.status === 'synthesizing' || (!input.final && !hasReadyHtml);
     if (!isSynthesizingHtml && !hasReadyHtml) {
       return null;
     }
@@ -453,10 +448,7 @@ function buildUpdatedDeliverable(
     }
   }
 
-  const resolvedTitle =
-    input.title?.trim() ||
-    compiledDoc?.title?.trim() ||
-    prevForId?.title;
+  const resolvedTitle = input.title?.trim() || compiledDoc?.title?.trim() || prevForId?.title;
 
   const scopeKey = compiledDoc
     ? resolveInlineHi0UiScopeKey(compiledDoc, `spatial:${outputId}`)
@@ -469,8 +461,7 @@ function buildUpdatedDeliverable(
         ? prevForId.sources
         : cachedStageSources;
 
-  const resolvedSavedPath =
-    input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+  const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
 
   return {
     outputId,

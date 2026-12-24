@@ -18,10 +18,7 @@ interface ExternalAgentAccessResponse {
 
 const DEFAULT_LOCAL_MCP_ENDPOINT = 'http://127.0.0.1:1108/mcp';
 
-export function ExternalAgentAccessRow({
-  active,
-  onChanged,
-}: ExternalAgentAccessRowProps) {
+export function ExternalAgentAccessRow({ active, onChanged }: ExternalAgentAccessRowProps) {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState(true);
   const [endpoint, setEndpoint] = useState(DEFAULT_LOCAL_MCP_ENDPOINT);
@@ -94,11 +91,7 @@ export function ExternalAgentAccessRow({
   };
 
   return (
-    <div
-      className="hi0-macset__row"
-      data-setting="external-agent-access"
-      data-enabled={enabled}
-    >
+    <div className="hi0-macset__row" data-setting="external-agent-access" data-enabled={enabled}>
       <div className="hi0-macset__row-text">
         <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
         <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>

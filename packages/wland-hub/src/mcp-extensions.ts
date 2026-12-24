@@ -109,10 +109,7 @@ export function listMcpResources(_apps: readonly GuestAppInfo[] = []): McpResour
   ];
 }
 
-export function readMcpResource(
-  uri: string,
-  ctx: McpSpaceContext,
-): McpResourceReadResult | null {
+export function readMcpResource(uri: string, ctx: McpSpaceContext): McpResourceReadResult | null {
   const cleanUri = uri.trim();
 
   if (cleanUri === 'hi0://space/overview') {
@@ -128,8 +125,7 @@ export function readMcpResource(
     const locked = Boolean(ctx.controlLocked);
     const canDriveGui = ctx.controlState === 'AGENT_CONTROL';
     const canRunBackground =
-      ctx.controlState === 'AGENT_CONTROL' ||
-      (ctx.controlState === 'HUMAN_TAKEOVER' && !locked);
+      ctx.controlState === 'AGENT_CONTROL' || (ctx.controlState === 'HUMAN_TAKEOVER' && !locked);
     const controlNote =
       ctx.controlState === 'HUMAN_TAKEOVER' && !locked
         ? 'Human is casually interacting with the desktop; background code and file operations in hi0_execute remain active while GUI input waits.'

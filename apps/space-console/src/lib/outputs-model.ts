@@ -30,25 +30,21 @@ export function toWorkspaceDisplayPath(rawPath: string): string {
   return `/workspace/${clean}`;
 }
 
-export function isImageOutputItem(item: Pick<LiveWorkspaceOutput, 'isDirectory' | 'name' | 'path' | 'previewPath'>): boolean {
+export function isImageOutputItem(
+  item: Pick<LiveWorkspaceOutput, 'isDirectory' | 'name' | 'path' | 'previewPath'>,
+): boolean {
   if (item.isDirectory) return false;
   return isImageFile(item.previewPath || item.name);
 }
 
-export function buildOutputThumbUrl(
-  rawPath: string,
-  mtimeMs?: number,
-  width = 520,
-): string {
+export function buildOutputThumbUrl(rawPath: string, mtimeMs?: number, width = 520): string {
   const rel = normalizeWorkspaceRel(rawPath);
   const ext = extractFileExtension(rel);
   const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
   if (ext === '.svg') {
     return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(rel)}${qs}`);
   }
-  return appendViewerTokenToUrl(
-    `/api/space/thumb?path=${encodeURIComponent(rel)}&w=${width}${qs}`,
-  );
+  return appendViewerTokenToUrl(`/api/space/thumb?path=${encodeURIComponent(rel)}&w=${width}${qs}`);
 }
 
 export function deliverableBoardKind(name: string): Exclude<DeliverableKind, 'code'> {
@@ -233,7 +229,11 @@ function collectHi0UiPreviewLines(rawNode: unknown, out: string[], maxLines = 8)
     if (labels.length > 0) out.push(labels.join(' · '));
     for (const tab of node.tabs) {
       if (out.length >= maxLines) break;
-      if (tab && typeof tab === 'object' && Array.isArray((tab as Record<string, unknown>).children)) {
+      if (
+        tab &&
+        typeof tab === 'object' &&
+        Array.isArray((tab as Record<string, unknown>).children)
+      ) {
         for (const child of (tab as Record<string, unknown>).children as unknown[]) {
           collectHi0UiPreviewLines(child, out, maxLines);
         }
@@ -243,8 +243,7 @@ function collectHi0UiPreviewLines(rawNode: unknown, out: string[], maxLines = 8)
   }
 
   if (type === 'metric' && typeof node.label === 'string' && node.label.trim()) {
-    const val =
-      node.value !== undefined && node.value !== null ? String(node.value).trim() : '';
+    const val = node.value !== undefined && node.value !== null ? String(node.value).trim() : '';
     const unit = typeof node.unit === 'string' ? node.unit.trim() : '';
     out.push(val ? `${node.label.trim()}: ${val}${unit ? ` ${unit}` : ''}` : node.label.trim());
   } else if (
@@ -269,7 +268,11 @@ function collectHi0UiPreviewLines(rawNode: unknown, out: string[], maxLines = 8)
   } else if (type === 'checklist' && Array.isArray(node.items)) {
     for (const item of node.items) {
       if (out.length >= maxLines) break;
-      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).label === 'string') {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as Record<string, unknown>).label === 'string'
+      ) {
         const lbl = ((item as Record<string, unknown>).label as string).trim();
         if (lbl) out.push(`• ${lbl}`);
       }
@@ -315,7 +318,9 @@ export function formatOutputPreviewSnippet(rawContent: string, maxChars = 360): 
       collectHi0UiPreviewLines(parsed, lines, 8);
     }
   } catch {
-    for (const m of jsonText.matchAll(/"(?:title|label|subtitle|content)"\s*:\s*"([^"\r\n]{2,120})"/g)) {
+    for (const m of jsonText.matchAll(
+      /"(?:title|label|subtitle|content)"\s*:\s*"([^"\r\n]{2,120})"/g,
+    )) {
       if (m[1]) lines.push(m[1].trim());
       if (lines.length >= 6) break;
     }
@@ -343,7 +348,10 @@ export async function fetchOutputSnippetsConcurrently(
       try {
         const res = await hubFetch(`/api/space/text?path=${encodeURIComponent(rel)}`);
         if (!res.ok || signal?.cancelled) continue;
-        const body = (await res.json().catch(() => null)) as { ok?: boolean; content?: string } | null;
+        const body = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          content?: string;
+        } | null;
         const text =
           body?.ok && typeof body.content === 'string'
             ? formatOutputPreviewSnippet(body.content, 360)

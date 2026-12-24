@@ -48,7 +48,10 @@ class BoundedAsyncLogWriter {
     const slice =
       buf.length <= remaining
         ? buf
-        : Buffer.concat([buf.subarray(0, remaining), Buffer.from('\n... [log file capped at 8 MiB]\n', 'utf8')]);
+        : Buffer.concat([
+            buf.subarray(0, remaining),
+            Buffer.from('\n... [log file capped at 8 MiB]\n', 'utf8'),
+          ]);
     this.bytesWritten += slice.length;
     if (this.bytesWritten >= MAX_BG_LOG_FILE_BYTES) {
       this.capped = true;
@@ -159,7 +162,10 @@ export function createGuestShellJobManager(deps: {
       const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : '';
       const job = jobId ? backgroundJobs.get(jobId) : undefined;
       if (!job) {
-        return makeFail('ACTION_BLOCKED', `Background job not found: ${jobId || '(missing jobId)'}`);
+        return makeFail(
+          'ACTION_BLOCKED',
+          `Background job not found: ${jobId || '(missing jobId)'}`,
+        );
       }
       if (jobAction === 'cancel') {
         if (job.status === 'running') {
@@ -234,7 +240,11 @@ export function createGuestShellJobManager(deps: {
       let logWriter: BoundedAsyncLogWriter | null = null;
       try {
         const wsRoot = await deps.resolveWorkspaceRoot();
-        const opened = openWorkspaceSubpathForWriteNoSymlink(wsRoot, ['out', 'logs', `${jobId}.log`]);
+        const opened = openWorkspaceSubpathForWriteNoSymlink(wsRoot, [
+          'out',
+          'logs',
+          `${jobId}.log`,
+        ]);
         logWriter = new BoundedAsyncLogWriter(opened.fd);
         activeLogWriters.set(jobId, logWriter);
         logWriter.append(`$ ${command}\n`);
@@ -291,8 +301,10 @@ export function createGuestShellJobManager(deps: {
       })
         .then((res) => {
           closeJobLogWriter();
-          if (!job.stdout && res.stdout) job.stdout = appendRing(job.stdout, res.stdout, MAX_JOB_RING_BYTES);
-          if (!job.stderr && res.stderr) job.stderr = appendRing(job.stderr, res.stderr, MAX_JOB_RING_BYTES);
+          if (!job.stdout && res.stdout)
+            job.stdout = appendRing(job.stdout, res.stdout, MAX_JOB_RING_BYTES);
+          if (!job.stderr && res.stderr)
+            job.stderr = appendRing(job.stderr, res.stderr, MAX_JOB_RING_BYTES);
           job.exitCode = res.exitCode;
           job.finishedAt = Date.now();
           const wasCancelled = job.status === 'cancelled' || controller.signal.aborted;

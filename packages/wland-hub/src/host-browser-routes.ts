@@ -158,7 +158,10 @@ export interface HostBrowserRuntimeBridge {
   getActiveTabId?(): string | null;
   listTabs?(): Promise<HostBrowserTabsResponse | null>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
-  openTab?(url: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse | null>;
+  openTab?(
+    url: string,
+    options?: { background?: boolean },
+  ): Promise<HostBrowserTabsResponse | null>;
   activateTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
   closeTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
   navigateTab?(targetId: string, url: string): Promise<HostBrowserNavigateResult | null>;
@@ -240,7 +243,11 @@ export function parseLocalDevServerUrl(raw: string): { port: number; suffix: str
 }
 
 function isLocalOrContainerHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const host = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -292,6 +299,7 @@ export function normalizeHostBrowserUserUrl(
   if (!trimmed) {
     return { ok: false, code: 'INVALID_URL', error: 'URL must not be empty' };
   }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally reject ASCII control characters in navigation URLs
   if (/[\x00-\x1f\x7f]/.test(trimmed)) {
     return { ok: false, code: 'BLOCKED_URL', error: 'URL contains forbidden control characters' };
   }
@@ -306,14 +314,13 @@ export function normalizeHostBrowserUserUrl(
     const previewUrl = options.resolveSpacePreviewUrl(trimmed);
     if (previewUrl) {
       const checked = validateHostBrowserNavigationUrl(previewUrl, options);
-      return checked.ok
-        ? checked
-        : { ok: false, code: 'BLOCKED_URL', error: checked.error };
+      return checked.ok ? checked : { ok: false, code: 'BLOCKED_URL', error: checked.error };
     }
     return {
       ok: false,
       code: 'PREVIEW_NOT_FOUND',
-      error: 'Workspace preview target must be an existing, symlink-free HTML file inside the active Space',
+      error:
+        'Workspace preview target must be an existing, symlink-free HTML file inside the active Space',
     };
   }
   // Reject raw local filesystem paths instead of turning them into web searches
@@ -336,9 +343,7 @@ export function normalizeHostBrowserUserUrl(
       const devUrl = options.resolveDevPortUrl(localDev.port, localDev.suffix);
       if (devUrl) {
         const checked = validateHostBrowserNavigationUrl(devUrl, options);
-        return checked.ok
-          ? checked
-          : { ok: false, code: 'BLOCKED_URL', error: checked.error };
+        return checked.ok ? checked : { ok: false, code: 'BLOCKED_URL', error: checked.error };
       }
     }
     return {
@@ -351,23 +356,17 @@ export function normalizeHostBrowserUserUrl(
   // Checked BEFORE explicit-scheme detection because dots in hostname otherwise match RFC3986 scheme regex.
   if (/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:[/?#].*)?$/i.test(trimmed)) {
     const checked = validateHostBrowserNavigationUrl(`http://${trimmed}`, options);
-    return checked.ok
-      ? checked
-      : { ok: false, code: 'BLOCKED_URL', error: checked.error };
+    return checked.ok ? checked : { ok: false, code: 'BLOCKED_URL', error: checked.error };
   }
   // Explicit scheme (http:, https:, or forbidden schemes like javascript:, data:, chrome:, file:, devtools:)
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
     const checked = validateHostBrowserNavigationUrl(trimmed, options);
-    return checked.ok
-      ? checked
-      : { ok: false, code: 'BLOCKED_URL', error: checked.error };
+    return checked.ok ? checked : { ok: false, code: 'BLOCKED_URL', error: checked.error };
   }
   // Bare domain / host input without whitespace (e.g. "example.com/docs")
   if (!trimmed.startsWith('.') && !/\s/.test(trimmed) && trimmed.includes('.')) {
     const checked = validateHostBrowserNavigationUrl(`https://${trimmed}`, options);
-    return checked.ok
-      ? checked
-      : { ok: false, code: 'BLOCKED_URL', error: checked.error };
+    return checked.ok ? checked : { ok: false, code: 'BLOCKED_URL', error: checked.error };
   }
   // Natural-language search query -> convert to search URL
   return {
@@ -536,7 +535,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   const hasDesktopFrameClients = (): boolean => {
     for (const [client, meta] of wsClients.entries()) {
       if (!isDesktopFrameClient(meta)) continue;
-      if (client.readyState === WebSocket.CLOSING || client.readyState === WebSocket.CLOSED) continue;
+      if (client.readyState === WebSocket.CLOSING || client.readyState === WebSocket.CLOSED)
+        continue;
       return true;
     }
     return false;
@@ -556,8 +556,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       openFrameClients += 1;
       const buffered = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0;
       const backedUp =
-        buffered > MAX_WS_BACKPRESSURE_BYTES ||
-        meta.framesInFlight >= MAX_CLIENT_FRAMES_IN_FLIGHT;
+        buffered > MAX_WS_BACKPRESSURE_BYTES || meta.framesInFlight >= MAX_CLIENT_FRAMES_IN_FLIGHT;
       if (!backedUp) {
         return false;
       }
@@ -667,17 +666,19 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     if (opts?.tabs) {
       updateCachedTabs(opts.tabs);
     }
-    if (!(changed || opts?.forceBroadcast) || wsClients.size === 0 || !isEnabled() || !hostBrowser) {
+    if (
+      !(changed || opts?.forceBroadcast) ||
+      wsClients.size === 0 ||
+      !isEnabled() ||
+      !hostBrowser
+    ) {
       return;
     }
 
     const st = hostBrowser.getStatus();
     const effectiveRunning = opts?.running ?? st.running;
     const needsTabsHydration =
-      !opts?.tabs &&
-      effectiveRunning &&
-      st.tabCount > 0 &&
-      cachedTabs.length === 0;
+      !opts?.tabs && effectiveRunning && st.tabCount > 0 && cachedTabs.length === 0;
 
     if (!needsTabsHydration) {
       const snapshot = buildStateSnapshot({
@@ -733,7 +734,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       });
   };
 
-  const broadcastCursor = (cursor: { x: number; y: number; action?: string; ts?: number }): void => {
+  const broadcastCursor = (cursor: {
+    x: number;
+    y: number;
+    action?: string;
+    ts?: number;
+  }): void => {
     if (!hasFrameClients()) return;
     if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return;
     const payload = JSON.stringify({
@@ -940,9 +946,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!allowed) return;
 
       const isSidePaneOrReadOnly =
-        !canForwardInput(clientId) ||
-        clientId === 'mcp-console' ||
-        clientId.startsWith('mcp-app:');
+        !canForwardInput(clientId) || clientId === 'mcp-console' || clientId.startsWith('mcp-app:');
       const minWidth =
         typeof decision === 'object' && decision.minWidth !== undefined
           ? decision.minWidth
@@ -973,8 +977,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         targetHeight = Math.min(maxHeight, targetHeight);
       }
 
-      const dpr =
-        typeof msg.dpr === 'number' && Number.isFinite(msg.dpr) ? msg.dpr : undefined;
+      const dpr = typeof msg.dpr === 'number' && Number.isFinite(msg.dpr) ? msg.dpr : undefined;
       await hostBrowser.resizeViewport(width, targetHeight, dpr).catch(() => undefined);
       return;
     }
@@ -1021,7 +1024,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       const y = Number(msg.y);
       const deltaX = Number(msg.deltaX ?? 0);
       const deltaY = Number(msg.deltaY ?? 0);
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(deltaX) || !Number.isFinite(deltaY)) {
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        !Number.isFinite(deltaX) ||
+        !Number.isFinite(deltaY)
+      ) {
         return;
       }
       await hostBrowser
@@ -1051,7 +1059,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ...(typeof msg.key === 'string' ? { key: msg.key } : {}),
           ...(typeof msg.code === 'string' ? { code: msg.code } : {}),
           ...(typeof msg.text === 'string' ? { text: msg.text } : {}),
-          ...(typeof msg.windowsVirtualKeyCode === 'number' && Number.isFinite(msg.windowsVirtualKeyCode)
+          ...(typeof msg.windowsVirtualKeyCode === 'number' &&
+          Number.isFinite(msg.windowsVirtualKeyCode)
             ? { windowsVirtualKeyCode: msg.windowsVirtualKeyCode }
             : {}),
           ...(typeof msg.modifiers === 'number' && Number.isFinite(msg.modifiers)
@@ -1062,11 +1071,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
   };
 
-  const attachWebSocket = (
-    ws: WebSocket,
-    reqUrl: URL,
-    options?: { readOnly?: boolean },
-  ): void => {
+  const attachWebSocket = (ws: WebSocket, reqUrl: URL, options?: { readOnly?: boolean }): void => {
     const readOnly = options?.readOnly === true;
     ws.on('error', () => {
       // Handled gracefully by close cleanup
@@ -1111,10 +1116,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const rawStateOnly = reqUrl.searchParams.get('stateOnly')?.trim().toLowerCase();
     const rawFrames = reqUrl.searchParams.get('frames')?.trim().toLowerCase();
     const stateOnly =
-      rawStateOnly === '1' ||
-      rawStateOnly === 'true' ||
-      rawFrames === '0' ||
-      rawFrames === 'false';
+      rawStateOnly === '1' || rawStateOnly === 'true' || rawFrames === '0' || rawFrames === 'false';
 
     const hadDesktopBefore = hasDesktopFrameClients();
     wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
@@ -1160,7 +1162,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     if (route.url) {
       // Reuse an existing blank/new-tab page on first launch so we don't leave a dead blank tab,
       // then open any subsequent URLs as new Niri columns to the right (background for 2nd+ args).
-      const before = hostBrowser.isRunning() ? await hostBrowser.listTabs().catch(() => null) : null;
+      const before = hostBrowser.isRunning()
+        ? await hostBrowser.listTabs().catch(() => null)
+        : null;
       const blankFirst =
         before && before.tabs.length === 1
           ? before.tabs.find(
@@ -1224,9 +1228,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       activeTabId: tabRes.activeTabId,
     });
     const activeTab =
-      tabRes.tab ??
-      tabRes.tabs.find((t) => t.id === tabRes.activeTabId) ??
-      tabRes.tabs[0];
+      tabRes.tab ?? tabRes.tabs.find((t) => t.id === tabRes.activeTabId) ?? tabRes.tabs[0];
 
     return {
       ok: true,
@@ -1421,14 +1423,19 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         backend: 'host-cdp',
         code: 'HOST_BROWSER_UNAVAILABLE',
         unavailableReason: getUnavailableReason() ?? 'no_host_browser',
-        error: 'Host GPU browser is unavailable. Install Chrome, Edge, or Brave on the host to use Hi0 Browser.',
+        error:
+          'Host GPU browser is unavailable. Install Chrome, Edge, or Brave on the host to use Hi0 Browser.',
         tabs: [],
       });
       return true;
     }
 
     if (req.method === 'GET' && normalizedPath === '/api/browser/tabs/snapshot') {
-      const targetId = (url.searchParams.get('id') ?? url.searchParams.get('targetId') ?? '').trim();
+      const targetId = (
+        url.searchParams.get('id') ??
+        url.searchParams.get('targetId') ??
+        ''
+      ).trim();
       if (!targetId) {
         sendJson(res, 400, { ok: false, error: 'id query parameter is required' });
         return true;
@@ -1638,10 +1645,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             });
             return true;
           }
-          const result = await hostBrowser.history(
-            tabId,
-            action as HostBrowserHistoryAction,
-          );
+          const result = await hostBrowser.history(tabId, action as HostBrowserHistoryAction);
           if (result.ok) {
             const list = await hostBrowser.listTabs().catch(() => null);
             if (list?.ok) {
@@ -1689,7 +1693,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       backend: 'host-cdp',
       code: 'HOST_BROWSER_UNAVAILABLE',
       unavailableReason: getUnavailableReason() ?? 'no_host_browser',
-      error: 'Host GPU browser is unavailable. Install Chrome, Edge, or Brave on the host to use Hi0 Browser.',
+      error:
+        'Host GPU browser is unavailable. Install Chrome, Edge, or Brave on the host to use Hi0 Browser.',
       tabs: [],
     });
     return true;
@@ -1786,9 +1791,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     markWaylandActive: () => {
       setActiveSurface('wayland', { forceBroadcast: true });
     },
-    ...(deps.resolveSpacePreviewUrl
-      ? { resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl }
-      : {}),
+    ...(deps.resolveSpacePreviewUrl ? { resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl } : {}),
     shouldPreferForDesktopScreenshot: (visibleWaylandWindowCount: number) => {
       if (!isEnabled() || !hostBrowser) return false;
       const st = hostBrowser.getStatus();
@@ -1841,7 +1844,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         }
         const cur = extractCdpMouseCursor(cmd.method, cmd.params);
         if (cur) {
-          if (!bestCursor || cur.action === 'click' || cur.action === 'scroll' || bestCursor.action === 'move') {
+          if (
+            !bestCursor ||
+            cur.action === 'click' ||
+            cur.action === 'scroll' ||
+            bestCursor.action === 'move'
+          ) {
             bestCursor = cur;
           }
         }

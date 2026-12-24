@@ -20,7 +20,9 @@ export type OnboardingServerDecision = 'skip' | 'open' | 'retry';
  * or from an external browser) belongs to an already-configured user who should skip
  * first-run onboarding without any visual flash.
  */
-export function resolveOnboardingFromServer(probe: OnboardingServerProbe): OnboardingServerDecision {
+export function resolveOnboardingFromServer(
+  probe: OnboardingServerProbe,
+): OnboardingServerDecision {
   const { space, status } = probe;
   if (!space?.ok) {
     return 'retry';

@@ -270,12 +270,16 @@ export class DevPortProxyManager {
     }
   }
 
-  setAlias(rawName: string, port: number): { ok: boolean; alias?: string; port?: number; error?: string } {
+  setAlias(
+    rawName: string,
+    port: number,
+  ): { ok: boolean; alias?: string; port?: number; error?: string } {
     const name = rawName.trim().toLowerCase();
     if (!VALID_ALIAS_RE.test(name) || /^\d+$/.test(name)) {
       return {
         ok: false,
-        error: 'Alias must be 1-32 lowercase alphanumeric/hyphen characters and not purely numeric.',
+        error:
+          'Alias must be 1-32 lowercase alphanumeric/hyphen characters and not purely numeric.',
       };
     }
     if (!isValidDevPort(port)) {
@@ -433,7 +437,10 @@ export class DevPortProxyManager {
     });
   }
 
-  private isAllowedPortlessOrigin(originHeader: string | undefined, expectedHost: string | undefined): boolean {
+  private isAllowedPortlessOrigin(
+    originHeader: string | undefined,
+    expectedHost: string | undefined,
+  ): boolean {
     if (!originHeader) return true;
     if (originHeader === 'null') return false;
     try {
@@ -453,7 +460,11 @@ export class DevPortProxyManager {
         const expectedHostname = expectedHost.split(':')[0].toLowerCase();
         if (originHost === expectedHostname) return true;
       }
-      return originHost.endsWith('.hi0.localhost') || originHost === 'localhost' || originHost === '127.0.0.1';
+      return (
+        originHost.endsWith('.hi0.localhost') ||
+        originHost === 'localhost' ||
+        originHost === '127.0.0.1'
+      );
     } catch {
       return false;
     }
@@ -493,7 +504,12 @@ export class DevPortProxyManager {
     if (!launcherPort) {
       throw new Error('Hi0 guest runtime is not running');
     }
-    return await openGuestTcpTunnel(launcherPort, guestPort, 5_000, this.getLauncherAuthHeaders?.());
+    return await openGuestTcpTunnel(
+      launcherPort,
+      guestPort,
+      5_000,
+      this.getLauncherAuthHeaders?.(),
+    );
   }
 
   /**
@@ -575,7 +591,12 @@ export class DevPortProxyManager {
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue;
       const low = k.toLowerCase();
-      if (low === 'host' || low === 'connection' || low === 'keep-alive' || low === 'proxy-connection') {
+      if (
+        low === 'host' ||
+        low === 'connection' ||
+        low === 'keep-alive' ||
+        low === 'proxy-connection'
+      ) {
         continue;
       }
       fwdHeaders[k] = v;
@@ -851,15 +872,13 @@ export class DevPortProxyManager {
     const entries = Array.from(this.forwards.values());
     this.forwards.clear();
     await Promise.all(
-      entries.map(
-        (entry) => {
-          for (const sock of entry.sockets) {
-            sock.destroy();
-          }
-          entry.sockets.clear();
-          return new Promise<void>((resolve) => entry.server.close(() => resolve()));
-        },
-      ),
+      entries.map((entry) => {
+        for (const sock of entry.sockets) {
+          sock.destroy();
+        }
+        entry.sockets.clear();
+        return new Promise<void>((resolve) => entry.server.close(() => resolve()));
+      }),
     );
   }
 }

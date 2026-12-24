@@ -20,7 +20,8 @@ const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
 
 function makeOpenAiSseResponse(chunks: Array<Record<string, unknown>>): Response {
-  const lines = chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n';
+  const lines =
+    chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n';
   return new Response(lines, {
     status: 200,
     headers: { 'content-type': 'text/event-stream' },
@@ -115,7 +116,9 @@ test('SqliteDurableWorld events, in-band writer fence, UTF-8 & binary streams, a
     assert.equal(started.event.eventId, `evnt_${'2'.padStart(26, '0')}`);
 
     // In-band writer fence starts at seqInBand = 1 after run_created
-    const stepPayload = encoder.encode(JSON.stringify({ k: 'lease', a: null, holder: 'wkr_1', epoch: 1 }));
+    const stepPayload = encoder.encode(
+      JSON.stringify({ k: 'lease', a: null, holder: 'wkr_1', epoch: 1 }),
+    );
     const step1 = (await world.events.create(
       runId,
       {

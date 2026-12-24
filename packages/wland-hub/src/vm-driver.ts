@@ -210,7 +210,15 @@ function runProcessWithStdin(
 export interface GuestAppInfo {
   id: string;
   title?: string;
-  kind?: 'builtin' | 'catalog' | 'desktop' | 'cli' | 'apt' | 'deb-url' | 'tarball' | 'local-service';
+  kind?:
+    | 'builtin'
+    | 'catalog'
+    | 'desktop'
+    | 'cli'
+    | 'apt'
+    | 'deb-url'
+    | 'tarball'
+    | 'local-service';
   category?: string;
   description?: string;
   url?: string;
@@ -353,8 +361,7 @@ export function computeDynamicResourceQuota(
 ): { cpuCores: number; memoryGb: number } {
   const safeHostCpus =
     Number.isFinite(hostCpuCores) && hostCpuCores >= 1 ? Math.round(hostCpuCores) : 4;
-  const cpuCores =
-    safeHostCpus <= 4 ? safeHostCpus : Math.min(32, Math.max(4, safeHostCpus - 2));
+  const cpuCores = safeHostCpus <= 4 ? safeHostCpus : Math.min(32, Math.max(4, safeHostCpus - 2));
 
   const safeHostMemGb =
     Number.isFinite(hostMemoryGb) && hostMemoryGb >= 2 ? Math.round(hostMemoryGb) : 8;
@@ -768,7 +775,10 @@ export abstract class BaseHttpGuestVmDriver {
   abstract hasImage(imageRef?: string): Promise<boolean>;
   abstract loadImageArchive(tarPath: string): Promise<void>;
   abstract isVmRunning(): Promise<boolean>;
-  abstract inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null>;
+  abstract inspectRunningMappedPorts(): Promise<{
+    displayPort: number;
+    launcherPort: number;
+  } | null>;
   protected abstract ensureGuestStartedUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
   protected abstract removeStoppedGuestUnlocked(): Promise<void>;
@@ -909,7 +919,12 @@ export abstract class BaseHttpGuestVmDriver {
           timeout: timeoutMs,
           maxBuffer: maxBufferBytes,
         });
-        return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? ''),
+        };
       }
       const pythonArgs =
         argv[0] === 'python3'
@@ -937,7 +952,12 @@ export abstract class BaseHttpGuestVmDriver {
       });
       return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
     } catch (err) {
-      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const e = err as {
+        code?: number | string;
+        stdout?: string;
+        stderr?: string;
+        message?: string;
+      };
       return {
         ok: false,
         exitCode: typeof e.code === 'number' ? e.code : 1,
@@ -1127,7 +1147,9 @@ export abstract class BaseHttpGuestVmDriver {
           workspaceDir: this.workspaceDir,
           linkedFolders: this.linkedFolders,
           apps: health.apps,
-          ...(health.recentLaunchIssues?.length ? { recentLaunchIssues: health.recentLaunchIssues } : {}),
+          ...(health.recentLaunchIssues?.length
+            ? { recentLaunchIssues: health.recentLaunchIssues }
+            : {}),
         };
       }
 
@@ -1169,7 +1191,9 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: false,
       });
-      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(() => undefined);
+      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(
+        () => undefined,
+      );
     } catch {
       // Non-fatal
     }
@@ -1250,7 +1274,12 @@ export abstract class BaseHttpGuestVmDriver {
 
   private validateOptionalCdpPort(cdpPort?: number): number | undefined {
     if (cdpPort === undefined) return undefined;
-    if (typeof cdpPort !== 'number' || !Number.isInteger(cdpPort) || cdpPort < 1024 || cdpPort > 65535) {
+    if (
+      typeof cdpPort !== 'number' ||
+      !Number.isInteger(cdpPort) ||
+      cdpPort < 1024 ||
+      cdpPort > 65535
+    ) {
       throw new Error(`Invalid cdpPort: ${String(cdpPort)} (must be integer 1024..65535)`);
     }
     return cdpPort;
@@ -1324,7 +1353,9 @@ export abstract class BaseHttpGuestVmDriver {
     const resolvedCwd = resolveAllowedShellCwd(options.cwd);
     const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? 60_000, 3_600_000));
     const maxBytes =
-      typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      typeof options.maxBytes === 'number' &&
+      Number.isFinite(options.maxBytes) &&
+      options.maxBytes > 0
         ? Math.min(64 * 1024 * 1024, Math.floor(options.maxBytes))
         : 4 * 1024 * 1024;
     const hasStdin = options.stdin !== undefined;
@@ -1356,12 +1387,16 @@ export abstract class BaseHttpGuestVmDriver {
             delete localEnv.HI0_LAUNCHER_TOKEN;
             const setprivBin = resolveLocalSetprivBin();
             if (setprivBin) {
-              return spawn(setprivBin, [...GUEST_SETPRIV_ARGS.slice(1), '/bin/bash', '-lc', command], {
-                cwd: safeCwd,
-                env: localEnv,
-                stdio: stdioMode,
-                detached: usePosixProcessGroup,
-              });
+              return spawn(
+                setprivBin,
+                [...GUEST_SETPRIV_ARGS.slice(1), '/bin/bash', '-lc', command],
+                {
+                  cwd: safeCwd,
+                  env: localEnv,
+                  stdio: stdioMode,
+                  detached: usePosixProcessGroup,
+                },
+              );
             }
             if (runuserBin) {
               return spawn(runuserBin, ['-u', GUEST_USER_NAME, '--', '/bin/bash', '-lc', command], {
@@ -1565,14 +1600,16 @@ export abstract class BaseHttpGuestVmDriver {
     return Array.isArray(body.apps) ? body.apps : [];
   }
 
-  async atspiObserve(params: {
-    app?: string;
-    windowTitle?: string;
-    maxNodes?: number;
-    pid?: number;
-    query?: string;
-    includeOffscreen?: boolean;
-  } = {}): Promise<AtspiObserveResult> {
+  async atspiObserve(
+    params: {
+      app?: string;
+      windowTitle?: string;
+      maxNodes?: number;
+      pid?: number;
+      query?: string;
+      includeOffscreen?: boolean;
+    } = {},
+  ): Promise<AtspiObserveResult> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/atspi/observe`, {
       method: 'POST',
       headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
@@ -1673,7 +1710,11 @@ export abstract class BaseHttpGuestVmDriver {
     if (typeof quota.cpus === 'number' && Number.isFinite(quota.cpus) && quota.cpus >= 1) {
       this.cpus = Math.max(1, Math.min(32, Math.round(quota.cpus)));
     }
-    if (typeof quota.memoryGb === 'number' && Number.isFinite(quota.memoryGb) && quota.memoryGb >= 1) {
+    if (
+      typeof quota.memoryGb === 'number' &&
+      Number.isFinite(quota.memoryGb) &&
+      quota.memoryGb >= 1
+    ) {
       const clampedGb = Math.max(2, Math.min(64, Math.round(quota.memoryGb)));
       this.memory = `${clampedGb}G`;
     }
@@ -1748,7 +1789,9 @@ export abstract class BaseHttpGuestVmDriver {
           firewallActive: false,
           mode: normalized.mode,
           allowedDomains: normalized.allowedDomains,
-          error: (execResult.stderr || execResult.stdout).trim() || `Firewall push exited with code ${execResult.exitCode}`,
+          error:
+            (execResult.stderr || execResult.stdout).trim() ||
+            `Firewall push exited with code ${execResult.exitCode}`,
           appliedAt: Date.now(),
         };
       }
@@ -1760,7 +1803,9 @@ export abstract class BaseHttpGuestVmDriver {
         .pop();
       const parsed = lastLine ? (JSON.parse(lastLine) as Record<string, unknown>) : {};
       const applyMethod =
-        parsed.applyMethod === 'restore' || parsed.applyMethod === 'staging' || parsed.applyMethod === 'unchanged'
+        parsed.applyMethod === 'restore' ||
+        parsed.applyMethod === 'staging' ||
+        parsed.applyMethod === 'unchanged'
           ? parsed.applyMethod
           : undefined;
       return {
@@ -1775,7 +1820,9 @@ export abstract class BaseHttpGuestVmDriver {
           ? { egressProxyPort: parsed.egressProxyPort as number | null }
           : {}),
         ...(typeof parsed.ipv6Active === 'boolean' ? { ipv6Active: parsed.ipv6Active } : {}),
-        ...(typeof parsed.ipv6Error === 'string' && parsed.ipv6Error ? { ipv6Error: parsed.ipv6Error } : {}),
+        ...(typeof parsed.ipv6Error === 'string' && parsed.ipv6Error
+          ? { ipv6Error: parsed.ipv6Error }
+          : {}),
         ...(Array.isArray(parsed.blockedCidrs)
           ? { blockedCidrs: parsed.blockedCidrs.filter((c): c is string => typeof c === 'string') }
           : {}),
@@ -1787,7 +1834,9 @@ export abstract class BaseHttpGuestVmDriver {
         ...(typeof parsed.wslCgroupPath === 'string' && parsed.wslCgroupPath
           ? { wslCgroupPath: parsed.wslCgroupPath }
           : {}),
-        ...(typeof parsed.warning === 'string' && parsed.warning ? { warning: parsed.warning } : {}),
+        ...(typeof parsed.warning === 'string' && parsed.warning
+          ? { warning: parsed.warning }
+          : {}),
         ...(typeof parsed.error === 'string' && parsed.error ? { error: parsed.error } : {}),
         appliedAt: Date.now(),
       };
@@ -2021,8 +2070,12 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       if (!entry) return null;
       const ports = entry.configuration?.publishedPorts;
       if (!Array.isArray(ports)) return null;
-      const displayEntry = ports.find((p) => p.containerPort === 48080 && typeof p.hostPort === 'number' && p.hostPort > 0);
-      const launcherEntry = ports.find((p) => p.containerPort === 48081 && typeof p.hostPort === 'number' && p.hostPort > 0);
+      const displayEntry = ports.find(
+        (p) => p.containerPort === 48080 && typeof p.hostPort === 'number' && p.hostPort > 0,
+      );
+      const launcherEntry = ports.find(
+        (p) => p.containerPort === 48081 && typeof p.hostPort === 'number' && p.hostPort > 0,
+      );
       if (!displayEntry?.hostPort || !launcherEntry?.hostPort) return null;
       return {
         displayPort: displayEntry.hostPort,
@@ -2052,7 +2105,10 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
         try {
           const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
           const guestId = (
-            await this.runContainer(['exec', this.vmName, 'cat', '/opt/hi0-apps/.hi0-mount-id'], 8_000)
+            await this.runContainer(
+              ['exec', this.vmName, 'cat', '/opt/hi0-apps/.hi0-mount-id'],
+              8_000,
+            )
           ).trim();
           if (expectedId && guestId !== expectedId) {
             already = false;

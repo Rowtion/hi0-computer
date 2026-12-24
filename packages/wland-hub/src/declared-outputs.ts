@@ -1,5 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { OutputOwnerInfo, WorkspaceOutputItem } from './activity.js';
 import { resolveSafeSpacePath, type LinkedHostFolder } from './space-config.js';
@@ -72,9 +81,7 @@ export function normalizeDeclaredOutputPath(rawPath: string): {
   }
 
   const canonicalPath =
-    rel.startsWith('host/') || rel.startsWith('projects/')
-      ? `/${rel}`
-      : `/workspace/${rel}`;
+    rel.startsWith('host/') || rel.startsWith('projects/') ? `/${rel}` : `/workspace/${rel}`;
 
   const area: 'out' | 'downloads' | 'user' = rel.startsWith('downloads/')
     ? 'downloads'
@@ -134,17 +141,24 @@ export class DeclaredOutputsStore {
         if (!item || typeof item.relPath !== 'string' || !item.relPath.trim()) continue;
         const norm = normalizeDeclaredOutputPath(item.relPath);
         if (!norm) continue;
-        const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : basename(norm.relPath);
+        const name =
+          typeof item.name === 'string' && item.name.trim()
+            ? item.name.trim()
+            : basename(norm.relPath);
         const title =
           typeof item.title === 'string' && item.title.trim()
             ? item.title.trim().slice(0, 96)
             : deriveFallbackTitle(name);
         const createdAtMs =
-          typeof item.createdAtMs === 'number' && Number.isFinite(item.createdAtMs) && item.createdAtMs > 0
+          typeof item.createdAtMs === 'number' &&
+          Number.isFinite(item.createdAtMs) &&
+          item.createdAtMs > 0
             ? item.createdAtMs
             : Date.now();
         const updatedAtMs =
-          typeof item.updatedAtMs === 'number' && Number.isFinite(item.updatedAtMs) && item.updatedAtMs > 0
+          typeof item.updatedAtMs === 'number' &&
+          Number.isFinite(item.updatedAtMs) &&
+          item.updatedAtMs > 0
             ? item.updatedAtMs
             : createdAtMs;
         this.records.set(norm.relPath, {
@@ -155,7 +169,9 @@ export class DeclaredOutputsStore {
           createdAtMs,
           updatedAtMs,
           ...(typeof item.ownerUserId === 'string' ? { ownerUserId: item.ownerUserId } : {}),
-          ...(typeof item.ownerDisplayName === 'string' ? { ownerDisplayName: item.ownerDisplayName } : {}),
+          ...(typeof item.ownerDisplayName === 'string'
+            ? { ownerDisplayName: item.ownerDisplayName }
+            : {}),
           ...(typeof item.ownerColor === 'string' ? { ownerColor: item.ownerColor } : {}),
           ...(typeof item.sessionId === 'string' ? { sessionId: item.sessionId } : {}),
           ...(typeof item.turnId === 'string' ? { turnId: item.turnId } : {}),
@@ -183,7 +199,10 @@ export class DeclaredOutputsStore {
       };
       // Atomic temp-file + rename never follows a symlink planted at outputs.json
       tmpPath = `${target}.${randomBytes(6).toString('hex')}.tmp`;
-      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: 'utf8',
+        flag: 'wx',
+      });
       renameSync(tmpPath, target);
       tmpPath = null;
     } catch {
@@ -270,8 +289,16 @@ export class DeclaredOutputsStore {
                 ownerColor: existing.ownerColor,
               }
             : {}),
-        ...(meta.sessionId ? { sessionId: meta.sessionId } : existing?.sessionId ? { sessionId: existing.sessionId } : {}),
-        ...(meta.turnId ? { turnId: meta.turnId } : existing?.turnId ? { turnId: existing.turnId } : {}),
+        ...(meta.sessionId
+          ? { sessionId: meta.sessionId }
+          : existing?.sessionId
+            ? { sessionId: existing.sessionId }
+            : {}),
+        ...(meta.turnId
+          ? { turnId: meta.turnId }
+          : existing?.turnId
+            ? { turnId: existing.turnId }
+            : {}),
       };
 
       // Suppress unused local lint warning for diskSize while keeping stat check intact
@@ -283,7 +310,9 @@ export class DeclaredOutputsStore {
     if (recorded.length > 0) {
       // Cap total stored records
       if (this.records.size > MAX_DECLARED_OUTPUTS) {
-        const sorted = Array.from(this.records.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        const sorted = Array.from(this.records.values()).sort(
+          (a, b) => b.updatedAtMs - a.updatedAtMs,
+        );
         this.records.clear();
         for (const rec of sorted.slice(0, MAX_DECLARED_OUTPUTS)) {
           this.records.set(rec.relPath, rec);
@@ -351,7 +380,8 @@ export class DeclaredOutputsStore {
 
       const norm = normalizeDeclaredOutputPath(rec.relPath);
       const area = norm?.area ?? 'out';
-      const freshOwner = rec.ownerUserId && resolveUserById ? resolveUserById(rec.ownerUserId) : null;
+      const freshOwner =
+        rec.ownerUserId && resolveUserById ? resolveUserById(rec.ownerUserId) : null;
 
       items.push({
         path: rec.path,

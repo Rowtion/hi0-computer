@@ -211,7 +211,11 @@ describe('Hub shared runtime capabilities', () => {
     assert.deepEqual(closedTabs, ['tab_2']);
 
     // Lower volume
-    const volRes = await executeStageControl({ action: 'set_volume', volumeAction: 'down' }, ctx, deps);
+    const volRes = await executeStageControl(
+      { action: 'set_volume', volumeAction: 'down' },
+      ctx,
+      deps,
+    );
     assert.equal(volRes.ok, true);
     assert.equal(volRes.volume, 0.8);
     assert.equal(volume, 0.8);
@@ -278,8 +282,14 @@ describe('Hub shared runtime capabilities', () => {
       enableOsNotification: false,
     });
     try {
-      const liveNames = bundle.registry.toLiveFunctionSpecs().map((t) => t.name).sort();
-      const fxNames = bundle.registry.toFxHostTools().map((t) => t.name).sort();
+      const liveNames = bundle.registry
+        .toLiveFunctionSpecs()
+        .map((t) => t.name)
+        .sort();
+      const fxNames = bundle.registry
+        .toFxHostTools()
+        .map((t) => t.name)
+        .sort();
       assert.deepEqual(liveNames, fxNames);
       assert.equal(liveNames.length, 9);
     } finally {
@@ -297,7 +307,10 @@ describe('Hub shared runtime capabilities', () => {
       'nvidianews.nvidia.com',
     );
     assert.equal(
-      resolveCleanSearchSourceDomain('https://www.sec.gov/Archives/edgar/data/1045810/10k.htm', 'SEC 10-K'),
+      resolveCleanSearchSourceDomain(
+        'https://www.sec.gov/Archives/edgar/data/1045810/10k.htm',
+        'SEC 10-K',
+      ),
       'sec.gov',
     );
 
@@ -316,7 +329,9 @@ describe('Hub shared runtime capabilities', () => {
           JSON.stringify({
             candidates: [
               {
-                content: { parts: [{ text: 'NVIDIA FY2026 revenue reached $215.94B (+65% YoY).' }] },
+                content: {
+                  parts: [{ text: 'NVIDIA FY2026 revenue reached $215.94B (+65% YoY).' }],
+                },
                 groundingMetadata: {
                   groundingChunks: [
                     {
@@ -423,7 +438,9 @@ describe('Hub shared runtime capabilities', () => {
     try {
       const fxToolNames = bundle.registry.toFxHostTools().map((t) => t.name);
       assert.ok(fxToolNames.includes('synthesize_intelligent_ui'));
-      assert.ok(!bundle.registry.toLiveFunctionSpecs().some((t) => t.name === 'synthesize_intelligent_ui'));
+      assert.ok(
+        !bundle.registry.toLiveFunctionSpecs().some((t) => t.name === 'synthesize_intelligent_ui'),
+      );
 
       // 1. Text worker creates Apple Editorial weather card on Spatial Canvas
       const firstRes = await bundle.registry.execute(
@@ -437,7 +454,10 @@ describe('Hub shared runtime capabilities', () => {
       assert.equal(firstRes.mode, 'dashboard');
       const cardId = String(firstRes.outputId);
       assert.ok(cardId.startsWith('iui_'));
-      assert.ok(bundle.canvasArtifacts.getArtifact(cardId), 'Artifact must be cached in shared cross-modal store');
+      assert.ok(
+        bundle.canvasArtifacts.getArtifact(cardId),
+        'Artifact must be cached in shared cross-modal store',
+      );
       assert.equal(broadcasts[0]?.status, 'synthesizing');
       assert.equal(broadcasts[broadcasts.length - 1]?.status, 'completed');
       assert.match(String(broadcasts[broadcasts.length - 1]?.text ?? ''), /"unit": "°C"/);

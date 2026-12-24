@@ -94,14 +94,26 @@ function expectUpgradeRejection(url: string, headers: Record<string, string>): P
 
 describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
   it('enforces strict Origin validation (127.0.0.1 / localhost / app:// allowed; cross-port & external blocked)', () => {
-    assert.equal(isAllowedLiveWebSocketOrigin('http://127.0.0.1:17788', 17788, [], '127.0.0.1'), true);
-    assert.equal(isAllowedLiveWebSocketOrigin('http://localhost:17788', 17788, [], '127.0.0.1'), true);
+    assert.equal(
+      isAllowedLiveWebSocketOrigin('http://127.0.0.1:17788', 17788, [], '127.0.0.1'),
+      true,
+    );
+    assert.equal(
+      isAllowedLiveWebSocketOrigin('http://localhost:17788', 17788, [], '127.0.0.1'),
+      true,
+    );
     assert.equal(isAllowedLiveWebSocketOrigin('app://hi0.space', 17788, [], '127.0.0.1'), true);
     assert.equal(isAllowedLiveWebSocketOrigin(undefined, 17788, [], '127.0.0.1'), true);
 
     assert.equal(isAllowedLiveWebSocketOrigin('null', 17788, [], '127.0.0.1'), false);
-    assert.equal(isAllowedLiveWebSocketOrigin('http://127.0.0.1:3000', 17788, [], '127.0.0.1'), false);
-    assert.equal(isAllowedLiveWebSocketOrigin('https://evil.example', 17788, [], '127.0.0.1'), false);
+    assert.equal(
+      isAllowedLiveWebSocketOrigin('http://127.0.0.1:3000', 17788, [], '127.0.0.1'),
+      false,
+    );
+    assert.equal(
+      isAllowedLiveWebSocketOrigin('https://evil.example', 17788, [], '127.0.0.1'),
+      false,
+    );
     assert.equal(isAllowedLiveWebSocketOrigin(undefined, 17788, [], '203.0.113.9'), false);
   });
 
@@ -199,13 +211,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         Cookie: `hi0_session=${hub.sessionToken}`,
       },
     });
-    closers.push(
-      async () => {
-        if (clientWs.readyState === WebSocket.OPEN) {
-          clientWs.close();
-        }
-      },
-    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.close();
+      }
+    });
 
     clientWs.on('message', (data) => {
       const str = data.toString('utf8');
@@ -242,8 +252,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         upstreamMessages.some(
-          (m) =>
-            m.event_type === 'input.audio.append' && m.data === micPcm.toString('base64'),
+          (m) => m.event_type === 'input.audio.append' && m.data === micPcm.toString('base64'),
         ),
       2_000,
       'binary 16kHz PCM forwarded to upstream',
@@ -734,9 +743,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const getFnResult = async (callId: string): Promise<Record<string, unknown>> => {
       await waitForCondition(
         () =>
-          upstreamMessages.some(
-            (m) => m.event_type === 'function_result' && m.call_id === callId,
-          ),
+          upstreamMessages.some((m) => m.event_type === 'function_result' && m.call_id === callId),
         1_500,
         `function_result for ${callId}`,
       );
@@ -889,9 +896,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                             buttons: ['Start New Game', 'Cancel'],
                           }
                         : null,
-                      visibleButtons: modalOpen
-                        ? ['Start New Game', 'Cancel']
-                        : ['New Game'],
+                      visibleButtons: modalOpen ? ['Start New Game', 'Cancel'] : ['New Game'],
                       liveStateSummary: `score=64 | board=[2,4,.,.]`,
                       stateSig: `${boardSig}:${modalOpen ? 'modal' : 'clean'}`,
                     },
@@ -943,7 +948,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(clickNew.ok, true);
     assert.equal(clickNew.actionSeq, 1);
     assert.equal(clickNew.uiChanged, true);
-    assert.equal(frameFlushedCount, 1, 'onAfterVisualMutation must complete BEFORE tool result returns');
+    assert.equal(
+      frameFlushedCount,
+      1,
+      'onAfterVisualMutation must complete BEFORE tool result returns',
+    );
     assert.deepEqual((clickNew.activeDialog as { buttons: string[] }).buttons, [
       'Start New Game',
       'Cancel',
@@ -1114,7 +1123,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(second.ok, true);
     assert.equal(second.mode, 'new_tab');
     assert.equal(tabs.length, 2);
-    assert.equal(tabs[0]?.url, 'https://arxiv.org/list/cs.AI/recent', 'Column 1 must remain intact');
+    assert.equal(
+      tabs[0]?.url,
+      'https://arxiv.org/list/cs.AI/recent',
+      'Column 1 must remain intact',
+    );
     assert.equal(tabs[1]?.url, 'https://huggingface.co/papers', 'Column 2 grows to the right');
     assert.equal(activeTabId, 'tab-2');
 
@@ -1143,12 +1156,22 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(multi.mode, 'multi_source_parallel');
     assert.equal(tabs.length, 4);
     assert.equal(openTabCalls[openTabCalls.length - 1]?.background, true);
-    assert.equal(activeTabId, 'tab-3', 'First source in parallel batch becomes active while 2nd+ open in background');
+    assert.equal(
+      activeTabId,
+      'tab-3',
+      'First source in parallel batch becomes active while 2nd+ open in background',
+    );
     assert.equal(multi.url, 'https://techcrunch.com/category/artificial-intelligence/');
-    assert.match(String(multi.topHeadlinesOrTextPreview ?? ''), /Headline for https:\/\/techcrunch\.com/);
+    assert.match(
+      String(multi.topHeadlinesOrTextPreview ?? ''),
+      /Headline for https:\/\/techcrunch\.com/,
+    );
     const multiSources = multi.sources as Array<Record<string, unknown>>;
     assert.equal(multiSources.length, 2);
-    assert.match(String(multiSources[1]?.topHeadlinesOrTextPreview ?? ''), /Headline for https:\/\/simonwillison\.net\//);
+    assert.match(
+      String(multiSources[1]?.topHeadlinesOrTextPreview ?? ''),
+      /Headline for https:\/\/simonwillison\.net\//,
+    );
 
     // 5. Follow-up browserAction & desktopInput MUST target activeTabId (`tab-3`), NEVER hardcoded pages[0] (`tab-1`)!
     const readActive = await reflex.browserAction({
@@ -1192,7 +1215,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(replaced.ok, true);
     assert.equal(replaced.mode, 'fast_navigate');
     assert.equal(tabs.length, 4);
-    assert.equal(tabs[0]?.url, 'https://arxiv.org/list/cs.AI/recent', 'Column 1 must NOT be overwritten by replaceActive on tab-3');
+    assert.equal(
+      tabs[0]?.url,
+      'https://arxiv.org/list/cs.AI/recent',
+      'Column 1 must NOT be overwritten by replaceActive on tab-3',
+    );
     assert.equal(tabs[2]?.url, 'https://openai.com/news/', 'Active Column 3 updated in-place');
 
     // 7. Disallowed schemes fail closed cleanly
@@ -1279,7 +1306,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                     url: found.url,
                     title: found.title,
                     headings: [isSerp ? 'Search Results' : `Article ${found.url}`],
-                    topItems: [isSerp ? 'Wayland Color Management — Official protocol update' : `Key takeaway from ${found.url}`],
+                    topItems: [
+                      isSerp
+                        ? 'Wayland Color Management — Official protocol update'
+                        : `Key takeaway from ${found.url}`,
+                    ],
                     organicLinks: isSerp
                       ? [
                           'http://127.0.0.1:17700/ssrf-attempt',
@@ -1393,7 +1424,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                     organicLinks: isFirstSerp
                       ? ['https://huggingface.co/blog/smollm', 'https://arxiv.org/abs/2601.00001']
                       : isSecondSerp
-                        ? ['https://web.dev/articles/webgpu-inference', 'https://blog.chromium.org/webgpu']
+                        ? [
+                            'https://web.dev/articles/webgpu-inference',
+                            'https://blog.chromium.org/webgpu',
+                          ]
                         : [],
                   },
                 },
@@ -1636,11 +1670,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       }),
       launchApp: async (app: string) => ({ ok: true, app, pid: 2222 }),
       cdpTargets: async () => mockTabs,
-      cdpCommand: async (
-        method: string,
-        params?: Record<string, unknown>,
-        targetId?: string,
-      ) => {
+      cdpCommand: async (method: string, params?: Record<string, unknown>, targetId?: string) => {
         if (method === 'Target.createTarget') {
           const nextUrl = String(params?.url ?? 'about:blank');
           const id = `t-${mockTabs.length + 1}`;
@@ -1652,8 +1682,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
           });
           return { ok: true, result: { targetId: id } };
         }
-        const matchedTab =
-          mockTabs.find((t) => t.targetId === targetId) ?? mockTabs[0]!;
+        const matchedTab = mockTabs.find((t) => t.targetId === targetId) ?? mockTabs[0]!;
         return {
           ok: true,
           result: {
@@ -1731,7 +1760,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'live.sources frame pushed to browser',
     );
     const sourcesFrame = browserMsgs.find((m) => m.type === 'live.sources')!;
-    const sourcesList = sourcesFrame.sources as Array<{ url: string; domain: string; label: string }>;
+    const sourcesList = sourcesFrame.sources as Array<{
+      url: string;
+      domain: string;
+      label: string;
+    }>;
     assert.ok(sourcesList.length >= 2);
     assert.ok(sourcesList.some((s) => s.domain === 'arxiv.org'));
 
@@ -2216,7 +2249,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'immediate non-blocking synthesize_intelligent_ui function_result',
     );
     const fnAckMs = Date.now() - synthStart;
-    assert.ok(fnAckMs < 150, `Expected non-blocking synthesize_intelligent_ui ack, took ${fnAckMs}ms`);
+    assert.ok(
+      fnAckMs < 150,
+      `Expected non-blocking synthesize_intelligent_ui ack, took ${fnAckMs}ms`,
+    );
     const synthAck = JSON.parse(
       String(
         upstreamWsMessages.find(
@@ -2259,7 +2295,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     // Confirm saved deliverable in `/workspace/out/` contains valid `hi0-ui` spec
     const savedPath = String(finalSynthFrame.savedOutputPath ?? '');
     assert.ok(savedPath.startsWith('/workspace/out/'));
-    const diskText = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
+    const diskText = readFileSync(
+      join(workspaceDir, savedPath.replace(/^\/workspace\//, '')),
+      'utf8',
+    );
     assert.match(diskText, /```hi0-ui/);
     assert.match(diskText, /Compositor & CDP Frame Budget Explorer/);
 
@@ -2449,7 +2488,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         browserMsgs.some(
-          (m) => m.type === 'live.output' && m.status === 'streaming' && String(m.text ?? '').includes('aborted-v1'),
+          (m) =>
+            m.type === 'live.output' &&
+            m.status === 'streaming' &&
+            String(m.text ?? '').includes('aborted-v1'),
         ),
       2_000,
       'Synthesis #1 first streaming delta',
@@ -2491,7 +2533,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     // Now send targeted ui.cancel for ONLY Synthesis #1
     clientWs.send(JSON.stringify({ type: 'ui.cancel', outputId: firstOutputId }));
-    await waitForCondition(() => firstReqClosedByAbort, 1_500, 'Targeted ui.cancel aborts Synthesis #1');
+    await waitForCondition(
+      () => firstReqClosedByAbort,
+      1_500,
+      'Targeted ui.cancel aborts Synthesis #1',
+    );
 
     const firstFinalFrames = browserMsgs.filter(
       (m) => m.type === 'live.output' && m.outputId === firstOutputId && m.final === true,
@@ -2504,21 +2550,22 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     const finalSecond = browserMsgs.find(
       (m) =>
-        m.type === 'live.output' &&
-        m.final === true &&
-        m.title === 'Updated Cloud Cost Estimator',
+        m.type === 'live.output' && m.final === true && m.title === 'Updated Cloud Cost Estimator',
     )!;
     assert.notEqual(finalSecond.outputId, firstOutputId);
     assert.match(String(finalSecond.text ?? ''), /"stateKey": "nodes"/);
     assert.ok(
-      typeof finalSecond.savedOutputPath === 'string' && finalSecond.savedOutputPath.startsWith('/workspace/out/'),
+      typeof finalSecond.savedOutputPath === 'string' &&
+        finalSecond.savedOutputPath.startsWith('/workspace/out/'),
       'Synthesized deliverables must auto-persist to /workspace/out/ by default so dismissing never loses work',
     );
     const readyMsg = browserMsgs.find((m) => m.type === 'live.ready')!;
     const persistedSession = hub.managedAgentHost.getSession(String(readyMsg.sessionId));
     assert.ok(
       persistedSession &&
-        persistedSession.messages.some((m) => m.role === 'assistant' && m.text.includes('```hi0-ui')),
+        persistedSession.messages.some(
+          (m) => m.role === 'assistant' && m.text.includes('```hi0-ui'),
+        ),
       'Synthesized live deliverable must auto-persist into the Managed Session history',
     );
     assert.ok(
@@ -2616,7 +2663,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     // Bilingual high-consequence classifier precision
     assert.equal(classifyIrreversibleControlCommitment('Place your order')?.kind, 'payment');
     assert.equal(classifyIrreversibleControlCommitment('确认支付 ¥199')?.kind, 'payment');
-    assert.equal(classifyIrreversibleControlCommitment('Permanently delete account')?.kind, 'delete');
+    assert.equal(
+      classifyIrreversibleControlCommitment('Permanently delete account')?.kind,
+      'delete',
+    );
     assert.equal(classifyIrreversibleControlCommitment('永久删除')?.kind, 'delete');
     assert.equal(classifyIrreversibleControlCommitment('发送邮件')?.kind, 'send');
     // Informational / navigation links must never false-trigger
@@ -2625,9 +2675,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(classifyIrreversibleControlCommitment('Order history'), null);
     assert.equal(classifyIrreversibleControlCommitment('Continue'), null);
 
-    assert.equal(isProtectedSecretControlNode({ role: 'password text', name: 'Password' }).protected, true);
+    assert.equal(
+      isProtectedSecretControlNode({ role: 'password text', name: 'Password' }).protected,
+      true,
+    );
     assert.equal(isProtectedSecretControlNode({ inputType: 'password' }).protected, true);
-    assert.equal(isProtectedSecretControlNode({ role: 'textbox', name: 'Search query' }).protected, false);
+    assert.equal(
+      isProtectedSecretControlNode({ role: 'textbox', name: 'Search query' }).protected,
+      false,
+    );
 
     let probeCallCount = 0;
     let typedTextCount = 0;
@@ -2643,7 +2699,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         shouldPreferForDesktopScreenshot: () => true,
         launchApp: async () => ({ ok: true }),
         cdpTargets: async () => [
-          { targetId: 'tab-1', type: 'page', title: 'Checkout', url: 'https://shop.example.com/cart' },
+          {
+            targetId: 'tab-1',
+            type: 'page',
+            title: 'Checkout',
+            url: 'https://shop.example.com/cart',
+          },
         ],
         cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
           if (method === 'Input.insertText') {
@@ -2792,9 +2853,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const { verifyDeliverableFileBeforePresent } = await import(
       '../src/deliverable-quality-gate.js'
     );
-    const { saveUploadedFileToWorkspaceInput } = await import(
-      '../src/workspace-output-writer.js'
-    );
+    const { saveUploadedFileToWorkspaceInput } = await import('../src/workspace-output-writer.js');
 
     const tmpWs = mkdtempSync(join(tmpdir(), 'hi0-gate-drop-'));
     try {
@@ -2815,7 +2874,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       assert.equal((await verifyDeliverableFileBeforePresent(brokenScriptHtml)).ok, false);
 
       const blankShellHtml = join(tmpWs, 'out', 'blank-shell.html');
-      writeFileSync(blankShellHtml, '<!doctype html><html><head><title>Blank</title></head><body>   </body></html>');
+      writeFileSync(
+        blankShellHtml,
+        '<!doctype html><html><head><title>Blank</title></head><body>   </body></html>',
+      );
       assert.equal((await verifyDeliverableFileBeforePresent(blankShellHtml)).ok, false);
 
       const validHtml = join(tmpWs, 'out', 'dashboard.html');
@@ -3080,10 +3142,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const inspectTool = createHi0SystemSettingsTool(sysDeps);
     const inspected = JSON.parse(
       String(
-        await inspectTool.execute(
-          { action: 'get' },
-          { executionId: 'exec_inspect', abortSignal: new AbortController().signal } as never,
-        ),
+        await inspectTool.execute({ action: 'get' }, {
+          executionId: 'exec_inspect',
+          abortSignal: new AbortController().signal,
+        } as never),
       ),
     ) as Record<string, unknown>;
     assert.equal(inspected.voice, 'Puck');
@@ -3327,9 +3389,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
     await new Promise<void>((resolve) => sidecarServer.listen(0, '127.0.0.1', () => resolve()));
     const sidecarPort = (sidecarServer.address() as AddressInfo).port;
-    closers.push(
-      () => new Promise<void>((resolve) => sidecarServer.close(() => resolve())),
-    );
+    closers.push(() => new Promise<void>((resolve) => sidecarServer.close(() => resolve())));
 
     const hub = await createHubServer({
       port: 0,
@@ -3487,14 +3547,21 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const renderedHtml = String(finalFrame.html ?? '');
     assert.match(renderedHtml, /Content-Security-Policy/);
     assert.match(renderedHtml, /connect-src 'none'/);
-    assert.match(renderedHtml, /<style data-hi0-tokens>/, 'Sandboxed HTML app must receive pre-injected Hi0 editorial CSS tokens');
+    assert.match(
+      renderedHtml,
+      /<style data-hi0-tokens>/,
+      'Sandboxed HTML app must receive pre-injected Hi0 editorial CSS tokens',
+    );
     assert.match(renderedHtml, /--hi0-font-display:/);
     assert.doesNotMatch(renderedHtml, /evil\.invalid/);
     assert.match(renderedHtml, /id="chess-board"/);
 
     const savedPath = String(finalFrame.savedOutputPath ?? '');
     assert.match(savedPath, /^\/workspace\/out\/.*\.html$/);
-    const savedOnDisk = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
+    const savedOnDisk = readFileSync(
+      join(workspaceDir, savedPath.replace(/^\/workspace\//, '')),
+      'utf8',
+    );
     assert.match(savedOnDisk, /id="chess-board"/);
 
     // Must return an isolated separate-origin previewUrl so inline <script> executes cleanly
@@ -3504,14 +3571,21 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.notEqual(new URL(previewUrl).port, String(hub.port));
     const previewRes = await fetch(previewUrl);
     assert.equal(previewRes.status, 200);
-    assert.doesNotMatch(previewRes.headers.get('content-security-policy') ?? '', /script-src\s+'self'/i);
+    assert.doesNotMatch(
+      previewRes.headers.get('content-security-policy') ?? '',
+      /script-src\s+'self'/i,
+    );
     assert.match(await previewRes.text(), /id="chess-board"/);
 
     const completionInput = upstreamWsMessages.find((m) => m.event_type === 'input');
     assert.ok(completionInput);
     const completionJson = JSON.stringify(completionInput);
     assert.match(completionJson, /国际象棋对弈/);
-    assert.match(completionJson, /\[系统事件\]/, 'Chinese requests must trigger Chinese completion notices so Live Voice stays in Chinese');
+    assert.match(
+      completionJson,
+      /\[系统事件\]/,
+      'Chinese requests must trigger Chinese completion notices so Live Voice stays in Chinese',
+    );
     assert.equal(capturedSidecarBodies.length, 1);
 
     // 3. Live app co-presence bridge: client posts `app.event` from sandboxed iframe -> Hub tracks active canvas app
@@ -3526,8 +3600,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       }),
     );
     await waitForCondition(
-      () =>
-        upstreamWsMessages.filter((m) => m.event_type === 'input').length >= 2,
+      () => upstreamWsMessages.filter((m) => m.event_type === 'input').length >= 2,
       1_500,
       'important app.event forwarded as Live Voice update',
     );
@@ -3615,7 +3688,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     closers.push(async () => rmSync(baseDir, { recursive: true, force: true }));
 
     let createInteractionSeq = 0;
-    const restCalls: Array<{ path: string; body: Record<string, unknown>; apiKey: string | null }> = [];
+    const restCalls: Array<{ path: string; body: Record<string, unknown>; apiKey: string | null }> =
+      [];
     const upstreamWsServer = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
@@ -3631,7 +3705,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         restCalls.push({
           path,
           body: parsed,
-          apiKey: typeof req.headers['x-goog-api-key'] === 'string' ? req.headers['x-goog-api-key'] : null,
+          apiKey:
+            typeof req.headers['x-goog-api-key'] === 'string'
+              ? req.headers['x-goog-api-key']
+              : null,
         });
 
         if (req.method === 'POST' && path === '/v1beta/interactions') {
@@ -3833,7 +3910,9 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const renegotiateMsg = webrtcMsgs.find((m) => m.type === 'webrtc.renegotiate')!;
     assert.equal(renegotiateMsg.interactionId, 'int_live_webrtc_2');
     assert.equal(renegotiateMsg.voice, 'Puck');
-    assert.ok(typeof renegotiateMsg.announcePrompt === 'string' && renegotiateMsg.announcePrompt.length > 0);
+    assert.ok(
+      typeof renegotiateMsg.announcePrompt === 'string' && renegotiateMsg.announcePrompt.length > 0,
+    );
     webrtcWs.close();
 
     // 2. Seamless WebSocket fallback on same WS when browser reports webrtc.fallback
@@ -3883,7 +3962,9 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
         upstreamMessages.push(msg);
         if (msg.event_type === 'interaction.create') {
-          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_idle_0' }));
+          ws.send(
+            JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_idle_0' }),
+          );
         }
       });
     });
@@ -3918,7 +3999,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         ({
           screenshotEncoded: async () => {
             shadowScreenshotCalls += 1;
-            return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), mimeType: 'image/jpeg', width: 640, height: 400 };
+            return {
+              data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+              mimeType: 'image/jpeg',
+              width: 640,
+              height: 400,
+            };
           },
           windows: () => [],
         }) as never,

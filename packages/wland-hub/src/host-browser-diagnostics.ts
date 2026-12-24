@@ -1,12 +1,6 @@
 import { redactSecretText } from './redaction.js';
 
-export type HostBrowserConsoleLevel =
-  | 'log'
-  | 'info'
-  | 'warning'
-  | 'error'
-  | 'debug'
-  | 'exception';
+export type HostBrowserConsoleLevel = 'log' | 'info' | 'warning' | 'error' | 'debug' | 'exception';
 
 export interface HostBrowserConsoleEntry {
   seq: number;
@@ -227,16 +221,25 @@ function formatStackTrace(stackTrace: unknown): {
   for (let i = 0; i < Math.min(frames.length, 6); i++) {
     const f = frames[i] as Record<string, unknown> | undefined;
     if (!f || typeof f !== 'object') continue;
-    const fn = typeof f.functionName === 'string' && f.functionName ? f.functionName : '<anonymous>';
+    const fn =
+      typeof f.functionName === 'string' && f.functionName ? f.functionName : '<anonymous>';
     const url = typeof f.url === 'string' && f.url ? sanitizeDiagnosticUrl(f.url) : '';
-    const line = typeof f.lineNumber === 'number' && Number.isFinite(f.lineNumber) ? f.lineNumber + 1 : undefined;
-    const col = typeof f.columnNumber === 'number' && Number.isFinite(f.columnNumber) ? f.columnNumber + 1 : undefined;
+    const line =
+      typeof f.lineNumber === 'number' && Number.isFinite(f.lineNumber)
+        ? f.lineNumber + 1
+        : undefined;
+    const col =
+      typeof f.columnNumber === 'number' && Number.isFinite(f.columnNumber)
+        ? f.columnNumber + 1
+        : undefined;
     if (i === 0) {
       if (url) topUrl = url;
       if (line !== undefined) topLine = line;
       if (col !== undefined) topCol = col;
     }
-    const loc = url ? `${url}${line !== undefined ? `:${line}${col !== undefined ? `:${col}` : ''}` : ''}` : '<inline>';
+    const loc = url
+      ? `${url}${line !== undefined ? `:${line}${col !== undefined ? `:${col}` : ''}` : ''}`
+      : '<inline>';
     lines.push(`at ${fn} (${loc})`);
   }
   return {
@@ -297,7 +300,10 @@ export class HostBrowserDiagnosticsStore {
     return this.getDialogPolicy();
   }
 
-  recordConsoleApiCalled(targetId: string, params: Record<string, unknown>): HostBrowserConsoleEntry | null {
+  recordConsoleApiCalled(
+    targetId: string,
+    params: Record<string, unknown>,
+  ): HostBrowserConsoleEntry | null {
     const level = normalizeConsoleLevel(params.type);
     const args = Array.isArray(params.args) ? params.args : [];
     const rawText = args.map(formatCdpRemoteObject).filter(Boolean).join(' ');
@@ -318,7 +324,10 @@ export class HostBrowserDiagnosticsStore {
     return entry;
   }
 
-  recordExceptionThrown(targetId: string, params: Record<string, unknown>): HostBrowserConsoleEntry | null {
+  recordExceptionThrown(
+    targetId: string,
+    params: Record<string, unknown>,
+  ): HostBrowserConsoleEntry | null {
     const details = (params.exceptionDetails ?? {}) as Record<string, unknown>;
     const exceptionObj = (details.exception ?? {}) as Record<string, unknown>;
     const summary = typeof details.text === 'string' ? details.text.trim() : '';
@@ -326,7 +335,10 @@ export class HostBrowserDiagnosticsStore {
       typeof exceptionObj.description === 'string'
         ? exceptionObj.description.trim()
         : formatCdpRemoteObject(exceptionObj);
-    const combined = desc && summary && !desc.includes(summary) ? `${summary}: ${desc}` : desc || summary || 'Uncaught exception';
+    const combined =
+      desc && summary && !desc.includes(summary)
+        ? `${summary}: ${desc}`
+        : desc || summary || 'Uncaught exception';
     const frameInfo = formatStackTrace(details.stackTrace);
     const url =
       typeof details.url === 'string' && details.url.trim()
@@ -379,7 +391,10 @@ export class HostBrowserDiagnosticsStore {
     });
   }
 
-  recordResponseReceived(targetId: string, params: Record<string, unknown>): HostBrowserNetworkEntry | null {
+  recordResponseReceived(
+    targetId: string,
+    params: Record<string, unknown>,
+  ): HostBrowserNetworkEntry | null {
     const requestId = typeof params.requestId === 'string' ? params.requestId : '';
     const response = (params.response ?? {}) as Record<string, unknown>;
     const rawUrl = typeof response.url === 'string' ? response.url : '';
@@ -420,7 +435,10 @@ export class HostBrowserDiagnosticsStore {
     return entry;
   }
 
-  recordLoadingFailed(targetId: string, params: Record<string, unknown>): HostBrowserNetworkEntry | null {
+  recordLoadingFailed(
+    targetId: string,
+    params: Record<string, unknown>,
+  ): HostBrowserNetworkEntry | null {
     const requestId = typeof params.requestId === 'string' ? params.requestId : '';
     const bucket = this.getOrCreate(targetId);
     const pending = requestId ? bucket.inFlightRequests.get(requestId) : undefined;
@@ -462,7 +480,10 @@ export class HostBrowserDiagnosticsStore {
     const policy = this.getDialogPolicy();
     const type = normalizeDialogType(params.type);
     const message = sanitizeText(typeof params.message === 'string' ? params.message : '', 600);
-    const url = typeof params.url === 'string' && params.url.trim() ? sanitizeDiagnosticUrl(params.url) : undefined;
+    const url =
+      typeof params.url === 'string' && params.url.trim()
+        ? sanitizeDiagnosticUrl(params.url)
+        : undefined;
     const defaultPrompt =
       typeof params.defaultPrompt === 'string' && params.defaultPrompt
         ? sanitizeText(params.defaultPrompt, 200)
@@ -510,7 +531,8 @@ export class HostBrowserDiagnosticsStore {
       typeof options?.sinceSeq === 'number' && Number.isFinite(options.sinceSeq)
         ? Math.max(0, Math.floor(options.sinceSeq))
         : 0;
-    const levelFilter = typeof options?.level === 'string' ? options.level.trim().toLowerCase() : '';
+    const levelFilter =
+      typeof options?.level === 'string' ? options.level.trim().toLowerCase() : '';
     const limit =
       typeof options?.limit === 'number' && Number.isFinite(options.limit)
         ? Math.max(1, Math.min(200, Math.floor(options.limit)))
@@ -565,7 +587,9 @@ export class HostBrowserDiagnosticsStore {
       filtered = filtered.filter((e) => e.failed);
     }
     if (statusMin !== undefined) {
-      filtered = filtered.filter((e) => (e.status !== undefined ? e.status >= statusMin : e.failed));
+      filtered = filtered.filter((e) =>
+        e.status !== undefined ? e.status >= statusMin : e.failed,
+      );
     }
     const entries = filtered.slice(-limit);
     const lastSeq = all.length > 0 ? all[all.length - 1]!.seq : 0;

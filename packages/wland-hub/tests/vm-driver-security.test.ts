@@ -39,9 +39,12 @@ test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, expo
     );
 
     // shelluser spawns scrub HI0_LAUNCHER_TOKEN so unprivileged shelluser never inherits it
-    const pyShellSpec = vm1.buildGuestPythonSpawnSpec(['-c', 'import os; print(os.environ.get("HI0_LAUNCHER_TOKEN"))'], {
-      user: 'shelluser',
-    });
+    const pyShellSpec = vm1.buildGuestPythonSpawnSpec(
+      ['-c', 'import os; print(os.environ.get("HI0_LAUNCHER_TOKEN"))'],
+      {
+        user: 'shelluser',
+      },
+    );
     const envIdx = pyShellSpec.args.indexOf('/usr/bin/env');
     assert.ok(envIdx >= 0, 'shelluser python spawn must invoke /usr/bin/env -u HI0_LAUNCHER_TOKEN');
     assert.equal(pyShellSpec.args[envIdx + 1], '-u');
@@ -73,7 +76,8 @@ test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, expo
 
 test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launcher calls and omits foot command-exec args', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-vm-http-'));
-  const received: Array<{ method: string; url: string; token: string | undefined; body: string }> = [];
+  const received: Array<{ method: string; url: string; token: string | undefined; body: string }> =
+    [];
   const expectedToken = 'a'.repeat(64);
 
   const srv = createServer((req, res) => {
@@ -91,7 +95,12 @@ test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launch
       });
       if (token !== expectedToken) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Forbidden: missing or invalid X-Hi0-Launcher-Token' }));
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'Forbidden: missing or invalid X-Hi0-Launcher-Token',
+          }),
+        );
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -133,7 +142,10 @@ test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launch
     await vm.setTheme('dark');
     await vm.getEnvironment();
 
-    assert.ok(received.length >= 14, `Expected at least 14 authenticated launcher requests, got ${received.length}`);
+    assert.ok(
+      received.length >= 14,
+      `Expected at least 14 authenticated launcher requests, got ${received.length}`,
+    );
     for (const item of received) {
       assert.equal(
         item.token,
@@ -186,7 +198,9 @@ test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN,
     assert.equal(dockerShellPy.args[dockerEnvIdx + 1], '-u');
     assert.equal(dockerShellPy.args[dockerEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
     assert.equal(
-      dockerVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' }).args.includes('/usr/bin/env'),
+      dockerVm
+        .buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' })
+        .args.includes('/usr/bin/env'),
       false,
     );
 
@@ -204,7 +218,9 @@ test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN,
     assert.equal(wslShellPy.args[wslEnvIdx + 1], '-u');
     assert.equal(wslShellPy.args[wslEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
     assert.equal(
-      wslVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' }).args.includes('/usr/bin/env'),
+      wslVm
+        .buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' })
+        .args.includes('/usr/bin/env'),
       false,
     );
 
@@ -362,7 +378,11 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
     const uIdx = spec.args.indexOf('-u');
     assert.ok(uIdx >= 0, `${label}: must pass -u root`);
     assert.equal(spec.args[uIdx + 1], 'root', `${label}: must enter as root before setpriv`);
-    assert.equal(spec.args.includes('--no-new-privs'), false, `${label}: must NOT pass --no-new-privs`);
+    assert.equal(
+      spec.args.includes('--no-new-privs'),
+      false,
+      `${label}: must NOT pass --no-new-privs`,
+    );
 
     if (expectWslCgroup) {
       assert.ok(
@@ -375,11 +395,22 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
     assert.ok(envIdx > uIdx, `${label}: must invoke /usr/bin/env after -u root`);
     assert.deepEqual(
       spec.args.slice(envIdx, envIdx + 6),
-      ['/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN', 'HOME=/home/guiuser', 'USER=guiuser', 'LOGNAME=guiuser'],
+      [
+        '/usr/bin/env',
+        '-u',
+        'HI0_LAUNCHER_TOKEN',
+        'HOME=/home/guiuser',
+        'USER=guiuser',
+        'LOGNAME=guiuser',
+      ],
       `${label}: must scrub HI0_LAUNCHER_TOKEN and set guiuser HOME/USER/LOGNAME before setpriv`,
     );
     const setprivIdx = spec.args.indexOf('setpriv');
-    assert.equal(setprivIdx, envIdx + 6, `${label}: setpriv must immediately follow /usr/bin/env vars`);
+    assert.equal(
+      setprivIdx,
+      envIdx + 6,
+      `${label}: setpriv must immediately follow /usr/bin/env vars`,
+    );
     assert.deepEqual(
       spec.args.slice(setprivIdx, setprivIdx + expectedSetpriv.length),
       expectedSetpriv,
@@ -395,32 +426,88 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
   const dir = mkdtempSync(join(tmpdir(), 'hi0-plan-a-'));
   try {
     const drivers = [
-      { name: 'apple', d: new InspectAppleDriver({ baseDataDir: dir, egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] } }) },
-      { name: 'docker', d: new InspectDockerDriver({ baseDataDir: dir, egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] } }) },
-      { name: 'wsl', d: new InspectWslDriver({ baseDataDir: dir, egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] } }) },
+      {
+        name: 'apple',
+        d: new InspectAppleDriver({
+          baseDataDir: dir,
+          egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] },
+        }),
+      },
+      {
+        name: 'docker',
+        d: new InspectDockerDriver({
+          baseDataDir: dir,
+          egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] },
+        }),
+      },
+      {
+        name: 'wsl',
+        d: new InspectWslDriver({
+          baseDataDir: dir,
+          egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] },
+        }),
+      },
     ] as const;
 
     for (const { name, d } of drivers) {
       const isWsl = name === 'wsl';
       const shSpec = d.exposeShellSpec('sudo apt-get update', '/workspace/sub');
-      assertCapLockedUserSpec(shSpec, `${name}:shell`, ['/bin/bash', '-lc', 'sudo apt-get update'], isWsl);
+      assertCapLockedUserSpec(
+        shSpec,
+        `${name}:shell`,
+        ['/bin/bash', '-lc', 'sudo apt-get update'],
+        isWsl,
+      );
       assert.ok(shSpec.args.includes('/workspace/sub'), `${name}:shell must preserve cwd`);
 
       const pyExecSpec = d.exposePythonExecSpec('print(1)', 'foot');
-      assertCapLockedUserSpec(pyExecSpec, `${name}:pyExec`, ['python3', '-c', 'print(1)', 'foot'], isWsl);
+      assertCapLockedUserSpec(
+        pyExecSpec,
+        `${name}:pyExec`,
+        ['python3', '-c', 'print(1)', 'foot'],
+        isWsl,
+      );
 
-      const pyGuiSpec = d.buildGuestPythonSpawnSpec(['-u', '-c', 'pass'], { cwd: '/workspace', user: 'guiuser' });
+      const pyGuiSpec = d.buildGuestPythonSpawnSpec(['-u', '-c', 'pass'], {
+        cwd: '/workspace',
+        user: 'guiuser',
+      });
       assertCapLockedUserSpec(pyGuiSpec, `${name}:pyGui`, ['python3', '-u', '-c', 'pass'], isWsl);
 
-      const pyLegacyShellSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass'], { cwd: '/workspace', user: 'shelluser' });
-      assertCapLockedUserSpec(pyLegacyShellSpec, `${name}:pyShelluser`, ['python3', '-c', 'pass'], isWsl);
+      const pyLegacyShellSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass'], {
+        cwd: '/workspace',
+        user: 'shelluser',
+      });
+      assertCapLockedUserSpec(
+        pyLegacyShellSpec,
+        `${name}:pyShelluser`,
+        ['python3', '-c', 'pass'],
+        isWsl,
+      );
 
       const codeModeSpec = d.buildCodeModeSpawnSpec('print("hi")', '/workspace');
-      assertCapLockedUserSpec(codeModeSpec, `${name}:codeMode`, ['python3', '-u', '-c', 'print("hi")'], isWsl);
+      assertCapLockedUserSpec(
+        codeModeSpec,
+        `${name}:codeMode`,
+        ['python3', '-u', '-c', 'print("hi")'],
+        isWsl,
+      );
 
-      const rootSpec = d.buildGuestPythonSpawnSpec(['-', '{}'], { cwd: '/workspace', user: 'root', interactive: true });
-      assert.equal(rootSpec.args.includes('setpriv'), false, `${name}:root spawn must NOT drop caps`);
-      assert.equal(rootSpec.args.includes('/usr/bin/env'), false, `${name}:root spawn must NOT scrub env`);
+      const rootSpec = d.buildGuestPythonSpawnSpec(['-', '{}'], {
+        cwd: '/workspace',
+        user: 'root',
+        interactive: true,
+      });
+      assert.equal(
+        rootSpec.args.includes('setpriv'),
+        false,
+        `${name}:root spawn must NOT drop caps`,
+      );
+      assert.equal(
+        rootSpec.args.includes('/usr/bin/env'),
+        false,
+        `${name}:root spawn must NOT scrub env`,
+      );
     }
 
     // DockerVmDriver also forwards egress policy env vars on container creation
@@ -452,7 +539,17 @@ test('Plan A security: ensureRunning pushes host-authoritative single-source fir
         waylandReady: true,
         firewallActive: true,
         blockedCidrs: ['10.0.0.0/8'],
-        apps: [{ id: 'foot', title: 'Terminal', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null }],
+        apps: [
+          {
+            id: 'foot',
+            title: 'Terminal',
+            kind: 'builtin',
+            installed: true,
+            preinstalled: true,
+            running: false,
+            pid: null,
+          },
+        ],
       }),
     );
   });

@@ -4,7 +4,13 @@ import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { world, type Durability, type World, type WorldLease, type WorldOptions } from 'libfx/durable-world';
+import {
+  world,
+  type Durability,
+  type World,
+  type WorldLease,
+  type WorldOptions,
+} from 'libfx/durable-world';
 
 const encoder = new TextEncoder();
 
@@ -1081,7 +1087,8 @@ export class SqliteDurableWorld implements World {
           queueName,
           messageId,
           attempt: attemptRaw,
-          deliveryCount: Number.isFinite(deliveryRaw) && deliveryRaw >= 1 ? deliveryRaw : attemptRaw,
+          deliveryCount:
+            Number.isFinite(deliveryRaw) && deliveryRaw >= 1 ? deliveryRaw : attemptRaw,
           ...(createdAtHeader ? { createdAt: new Date(createdAtHeader) } : {}),
         });
 
@@ -1235,7 +1242,11 @@ export class SqliteDurableWorld implements World {
       let timeoutSeconds: number | null = null;
       try {
         const body = (await response.json()) as { timeoutSeconds?: unknown };
-        if (typeof body?.timeoutSeconds === 'number' && Number.isFinite(body.timeoutSeconds) && body.timeoutSeconds >= 0) {
+        if (
+          typeof body?.timeoutSeconds === 'number' &&
+          Number.isFinite(body.timeoutSeconds) &&
+          body.timeoutSeconds >= 0
+        ) {
           timeoutSeconds = body.timeoutSeconds;
         }
       } catch {
@@ -1391,7 +1402,7 @@ export function createSqliteDurability(
       const leaseBootId =
         typeof lease.bootId === 'string' && lease.bootId.length > 0
           ? lease.bootId
-          : parsedHost?.bootId ?? null;
+          : (parsedHost?.bootId ?? null);
 
       if (parsedHost && parsedHost.hostName !== currentHost) {
         return null;

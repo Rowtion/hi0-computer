@@ -49,25 +49,22 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
 
   it('exposes all 14 December 2026 presets, custom:<slug> profile IDs, and 1M+ frontier metadata', () => {
     const ids = MANAGED_PROVIDER_PRESETS.map((p) => p.id);
-    assert.deepEqual(
-      [...ids].sort(),
-      [
-        'anthropic',
-        'codex',
-        'custom',
-        'deepseek',
-        'gateway',
-        'gemini',
-        'grok',
-        'lmstudio',
-        'moonshot',
-        'ollama',
-        'openai',
-        'openrouter',
-        'qwen',
-        'zai',
-      ],
-    );
+    assert.deepEqual([...ids].sort(), [
+      'anthropic',
+      'codex',
+      'custom',
+      'deepseek',
+      'gateway',
+      'gemini',
+      'grok',
+      'lmstudio',
+      'moonshot',
+      'ollama',
+      'openai',
+      'openrouter',
+      'qwen',
+      'zai',
+    ]);
 
     assert.equal(getManagedProviderPreset('anthropic').defaultModel, 'claude-sonnet-5-5');
     assert.equal(getManagedProviderPreset('openai').defaultModel, 'gpt-6.3-astra');
@@ -75,7 +72,10 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
     assert.equal(getManagedProviderPreset('codex').defaultModel, 'gpt-6.2-sol');
     assert.equal(getManagedProviderPreset('grok').defaultModel, 'grok-4.7');
     assert.equal(getManagedProviderPreset('gateway').defaultModel, 'anthropic/claude-sonnet-5.5');
-    assert.equal(getManagedProviderPreset('openrouter').defaultModel, 'anthropic/claude-sonnet-5.5');
+    assert.equal(
+      getManagedProviderPreset('openrouter').defaultModel,
+      'anthropic/claude-sonnet-5.5',
+    );
     assert.equal(getManagedProviderPreset('deepseek').defaultModel, 'deepseek-v4-pro');
     assert.equal(getManagedProviderPreset('zai').defaultModel, 'glm-5.4');
     assert.equal(getManagedProviderPreset('moonshot').defaultModel, 'kimi-k3.1-pro');
@@ -88,7 +88,11 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
       assert.equal(getManagedProviderPreset(id).id, id);
     }
 
-    const minted = mintCustomProfileId(undefined, 'Claude HK Relay', new Set(['custom:claude-hk-relay']));
+    const minted = mintCustomProfileId(
+      undefined,
+      'Claude HK Relay',
+      new Set(['custom:claude-hk-relay']),
+    );
     assert.equal(minted, 'custom:claude-hk-relay-2');
     assert.equal(isCustomProfileId(minted), true);
     assert.equal(isValidManagedProviderId(minted), true);

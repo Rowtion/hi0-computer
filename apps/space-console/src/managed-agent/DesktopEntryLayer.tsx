@@ -154,7 +154,10 @@ export interface DesktopRecentTaskCardItem {
 }
 
 function normalizeClusterAppId(app: GuestAppInfo): string {
-  const clean = app.id.trim().toLowerCase().replace(/\.desktop$/, '');
+  const clean = app.id
+    .trim()
+    .toLowerCase()
+    .replace(/\.desktop$/, '');
   if (
     clean === 'foot' ||
     clean === 'terminal' ||
@@ -177,13 +180,14 @@ function normalizeClusterAppId(app: GuestAppInfo): string {
   return clean;
 }
 
-export function selectDesktopClusterApps(
-  apps: readonly GuestAppInfo[],
-): GuestAppInfo[] {
+export function selectDesktopClusterApps(apps: readonly GuestAppInfo[]): GuestAppInfo[] {
   const byCanonical = new Map<string, GuestAppInfo>();
   for (const app of apps) {
     if (!app.installed || !isDesktopGuiApp(app)) continue;
-    const rawId = app.id.trim().toLowerCase().replace(/\.desktop$/, '');
+    const rawId = app.id
+      .trim()
+      .toLowerCase()
+      .replace(/\.desktop$/, '');
     if (
       !rawId ||
       EXCLUDED_CLUSTER_APP_IDS.has(rawId) ||
@@ -282,7 +286,7 @@ export function selectDesktopRecentTasks(
       if ((a.status === 'running') !== (b.status === 'running')) {
         return a.status === 'running' ? -1 : 1;
       }
-      if ((a.outputs.length > 0) !== (b.outputs.length > 0)) {
+      if (a.outputs.length > 0 !== b.outputs.length > 0) {
         return a.outputs.length > 0 ? -1 : 1;
       }
       return b.updatedAt - a.updatedAt;
@@ -424,11 +428,7 @@ function readPersistedLayout(): DesktopCardsLayout {
           { w: CARD_WIDTH, h: DEFAULT_CARD_HEIGHT.tasks },
           vp,
         ),
-        apps: clampDesktopCardPosition(
-          appsPt,
-          { w: CARD_WIDTH, h: DEFAULT_CARD_HEIGHT.apps },
-          vp,
-        ),
+        apps: clampDesktopCardPosition(appsPt, { w: CARD_WIDTH, h: DEFAULT_CARD_HEIGHT.apps }, vp),
       };
     }
   } catch {
@@ -513,6 +513,7 @@ export function DesktopEntryLayer({
   }, []);
 
   // Re-capture WebGL2 Liquid Glass backdrop whenever wallpaper or theme changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (!visible || typeof window === 'undefined') return;
     const raf = window.requestAnimationFrame(() => pingCardGlass());
@@ -751,7 +752,8 @@ export function DesktopEntryLayer({
   const hasMoreApps = allDesktopApps.length > 4;
   const visibleApps = hasMoreApps ? allDesktopApps.slice(0, 3) : allDesktopApps.slice(0, 4);
   const glassTint = 0.08;
-  const glassOptics = wallpaperTone === 'light' ? LIQUID_CARD_OPTICS_LIGHT : LIQUID_CARD_OPTICS_DARK;
+  const glassOptics =
+    wallpaperTone === 'light' ? LIQUID_CARD_OPTICS_LIGHT : LIQUID_CARD_OPTICS_DARK;
 
   const markThumbFailed = (relPath: string) => {
     setFailedThumbs((prev) => (prev[relPath] ? prev : { ...prev, [relPath]: true }));

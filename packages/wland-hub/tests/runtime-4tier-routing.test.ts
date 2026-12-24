@@ -89,7 +89,13 @@ test('resolveCdpRoute routes explicit cdpPorts, browser URLs, chrome-* windows, 
   assert.equal(marimoByWin.cdpPort, undefined);
 
   // Native non-CDP apps never misroute to Chromium even when a Chromium window is passed
-  for (const nativeApp of ['gimp', 'okular', 'gnome-calculator', 'aisleriot', 'libreoffice-writer']) {
+  for (const nativeApp of [
+    'gimp',
+    'okular',
+    'gnome-calculator',
+    'aisleriot',
+    'libreoffice-writer',
+  ]) {
     const r = resolveCdpRoute(nativeApp, { appId: 'chromium', title: 'Chromium' });
     assert.equal(r.useCdp, false, `Expected ${nativeApp} not to route to CDP`);
   }
@@ -200,7 +206,13 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
             targetId: targetId ?? 'DEFAULT',
             result: {
               result: {
-                value: { x: 42, y: 24, inViewport: true, hitMatches: true, viewport: { width: 1024, height: 680 } },
+                value: {
+                  x: 42,
+                  y: 24,
+                  inViewport: true,
+                  hitMatches: true,
+                  viewport: { width: 1024, height: 680 },
+                },
               },
             } as T,
           };
@@ -211,7 +223,12 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
             targetId: targetId ?? 'DEFAULT',
             result: {
               result: {
-                value: { url: 'vscode-file://vscode-app/workbench.html', title: 'VS Code', bodyText: 'Explorer Ready', hasSelector: true },
+                value: {
+                  url: 'vscode-file://vscode-app/workbench.html',
+                  title: 'VS Code',
+                  bodyText: 'Explorer Ready',
+                  hasSelector: true,
+                },
               },
             } as T,
           };
@@ -219,11 +236,16 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
         if (expr.includes('window.__hi0Refs')) {
           return {
             ok: true,
-            targetId: targetId ?? (cdpPort === 9230 ? 'VSCODE_MAIN' : cdpPort === 9231 ? 'OBSIDIAN_MAIN' : 'TAB_HOPP'),
+            targetId:
+              targetId ??
+              (cdpPort === 9230 ? 'VSCODE_MAIN' : cdpPort === 9231 ? 'OBSIDIAN_MAIN' : 'TAB_HOPP'),
             result: {
               result: {
                 value: {
-                  url: cdpPort === 9230 ? 'vscode-file://vscode-app/workbench.html' : 'https://hoppscotch.io/',
+                  url:
+                    cdpPort === 9230
+                      ? 'vscode-file://vscode-app/workbench.html'
+                      : 'https://hoppscotch.io/',
                   title: cdpPort === 9230 ? 'Visual Studio Code' : 'Hoppscotch',
                   viewport: { width: 1024, height: 680 },
                   nodes: [
@@ -247,7 +269,16 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
         return {
           ok: true,
           targetId: targetId ?? 'DEFAULT',
-          result: { result: { value: { url: 'https://hoppscotch.io/', title: 'Hoppscotch', width: 1024, height: 680 } } } as T,
+          result: {
+            result: {
+              value: {
+                url: 'https://hoppscotch.io/',
+                title: 'Hoppscotch',
+                width: 1024,
+                height: 680,
+              },
+            },
+          } as T,
         };
       }
       return { ok: true, targetId: targetId ?? 'DEFAULT', result: {} as T };
@@ -322,7 +353,11 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
 
   // 2. ui_act with VS Code ref routes click to port 9230 automatically
   cdpCalls.length = 0;
-  const actVs = await runtime.executeTool('ui_act', { action: 'click', ref: vsRef, returnDelta: false });
+  const actVs = await runtime.executeTool('ui_act', {
+    action: 'click',
+    ref: vsRef,
+    returnDelta: false,
+  });
   assert.equal(actVs.ok, true);
   assert.equal((actVs.data as { cdpPort?: number }).cdpPort, 9230);
   assert.ok(cdpCalls.length > 0 && cdpCalls.every((c) => c.cdpPort === 9230));
@@ -338,7 +373,11 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
 
   // 4. ui_type / ui_pointer / ui_wait route to explicit cdpPort=9230
   cdpCalls.length = 0;
-  const typeVs = await runtime.executeTool('ui_type', { app: 'vscode', cdpPort: 9230, text: 'const x = 1;' });
+  const typeVs = await runtime.executeTool('ui_type', {
+    app: 'vscode',
+    cdpPort: 9230,
+    text: 'const x = 1;',
+  });
   assert.equal(typeVs.ok, true);
   assert.equal((typeVs.data as { channel: string; cdpPort?: number }).channel, 'cdp');
   assert.equal((typeVs.data as { cdpPort?: number }).cdpPort, 9230);
@@ -407,7 +446,12 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
   assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.cdpPort === 9230));
 
   cdpCalls.length = 0;
-  const waitVs = await runtime.executeTool('ui_wait', { app: 'vscode', cdpPort: 9230, text: 'Explorer Ready', timeoutMs: 500 });
+  const waitVs = await runtime.executeTool('ui_wait', {
+    app: 'vscode',
+    cdpPort: 9230,
+    text: 'Explorer Ready',
+    timeoutMs: 500,
+  });
   assert.equal(waitVs.ok, true);
   assert.ok(cdpCalls.some((c) => c.method === 'Runtime.evaluate' && c.cdpPort === 9230));
   assert.ok(targetQueries.includes(9230));
@@ -427,11 +471,15 @@ test('AppleContainerVmDriver forwards optional cdpPort to /cdp/targets and /cdp/
         res.end(
           JSON.stringify({
             ok: true,
-            targets: [{ targetId: 'E1', type: 'page', title: 'VS Code', url: 'vscode-file://workbench' }],
+            targets: [
+              { targetId: 'E1', type: 'page', title: 'VS Code', url: 'vscode-file://workbench' },
+            ],
           }),
         );
       } else {
-        res.end(JSON.stringify({ ok: true, targetId: 'E1', sessionId: null, result: { value: 42 } }));
+        res.end(
+          JSON.stringify({ ok: true, targetId: 'E1', sessionId: null, result: { value: 42 } }),
+        );
       }
     });
   });
@@ -453,7 +501,10 @@ test('AppleContainerVmDriver forwards optional cdpPort to /cdp/targets and /cdp/
     assert.equal(seenRequests[1].body?.cdpPort, 9230);
 
     await assert.rejects(() => driver.cdpTargets(80), /Invalid cdpPort/);
-    await assert.rejects(() => driver.cdpCommand('Runtime.evaluate', {}, undefined, 70000), /Invalid cdpPort/);
+    await assert.rejects(
+      () => driver.cdpCommand('Runtime.evaluate', {}, undefined, 70000),
+      /Invalid cdpPort/,
+    );
   } finally {
     server.close();
   }
@@ -619,7 +670,13 @@ test('server autoYieldOnAgentTask reclaims AGENT_CONTROL on ui_observe so immedi
             targetId: 'T1',
             result: {
               result: {
-                value: { x: 50, y: 40, inViewport: true, hitMatches: true, viewport: { width: 1024, height: 680 } },
+                value: {
+                  x: 50,
+                  y: 40,
+                  inViewport: true,
+                  hitMatches: true,
+                  viewport: { width: 1024, height: 680 },
+                },
               },
             } as T,
           };
@@ -655,7 +712,11 @@ test('server autoYieldOnAgentTask reclaims AGENT_CONTROL on ui_observe so immedi
         return {
           ok: true,
           targetId: 'T1',
-          result: { result: { value: { url: 'https://example.org', title: 'Example', width: 1024, height: 680 } } } as T,
+          result: {
+            result: {
+              value: { url: 'https://example.org', title: 'Example', width: 1024, height: 680 },
+            },
+          } as T,
         };
       }
       return { ok: true, targetId: 'T1', result: {} as T };
@@ -675,7 +736,10 @@ test('server autoYieldOnAgentTask reclaims AGENT_CONTROL on ui_observe so immedi
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     void authHeaders;
-    const callTool = async (tool: Parameters<typeof hub.runMcpTool>[0], input: Record<string, unknown>) => {
+    const callTool = async (
+      tool: Parameters<typeof hub.runMcpTool>[0],
+      input: Record<string, unknown>,
+    ) => {
       return (await hub.runMcpTool(tool, input, { trustedInternalAdmin: true })) as {
         ok: boolean;
         epoch: number;
@@ -862,7 +926,13 @@ test('idle yield between ui_observe and ui_act preserves epoch, while real human
             targetId: 'T1',
             result: {
               result: {
-                value: { x: 240, y: 480, inViewport: true, hitMatches: true, viewport: { width: 1280, height: 800 } },
+                value: {
+                  x: 240,
+                  y: 480,
+                  inViewport: true,
+                  hitMatches: true,
+                  viewport: { width: 1280, height: 800 },
+                },
               },
             } as T,
           };
@@ -900,7 +970,16 @@ test('idle yield between ui_observe and ui_act preserves epoch, while real human
         return {
           ok: true,
           targetId: 'T1',
-          result: { result: { value: { url: 'http://127.0.0.1:15672/', title: 'RabbitMQ Management', width: 1280, height: 800 } } } as T,
+          result: {
+            result: {
+              value: {
+                url: 'http://127.0.0.1:15672/',
+                title: 'RabbitMQ Management',
+                width: 1280,
+                height: 800,
+              },
+            },
+          } as T,
         };
       }
       return { ok: true, targetId: 'T1', result: {} as T };
@@ -921,7 +1000,10 @@ test('idle yield between ui_observe and ui_act preserves epoch, while real human
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     void authHeaders;
-    const callTool = async (tool: Parameters<typeof hub.runMcpTool>[0], input: Record<string, unknown>) => {
+    const callTool = async (
+      tool: Parameters<typeof hub.runMcpTool>[0],
+      input: Record<string, unknown>,
+    ) => {
       return (await hub.runMcpTool(tool, input, { trustedInternalAdmin: true })) as {
         ok: boolean;
         epoch: number;
@@ -954,9 +1036,16 @@ test('idle yield between ui_observe and ui_act preserves epoch, while real human
 
     // 3. Agent resumes with ui_act(hover, ref) -> must NOT hit STALE_EPOCH, and dispatches multi-step hover!
     const hover = await callTool('ui_act', { action: 'hover', ref, returnDelta: false });
-    assert.equal(hover.ok, true, `Expected hover ok after idle yield, got: ${JSON.stringify(hover.error)}`);
+    assert.equal(
+      hover.ok,
+      true,
+      `Expected hover ok after idle yield, got: ${JSON.stringify(hover.error)}`,
+    );
     assert.equal(hover.epoch, obs.epoch);
-    assert.ok(mouseEvents.filter((m) => m.type === 'mouseMoved').length >= 3, 'Expected multi-step smooth hover');
+    assert.ok(
+      mouseEvents.filter((m) => m.type === 'mouseMoved').length >= 3,
+      'Expected multi-step smooth hover',
+    );
 
     // 4. Screenshot returns coordinateSpace + viewport metadata
     const shot = await callTool('ui_screenshot', { scope: 'cdp', targetId: 'T1' });
@@ -1052,7 +1141,8 @@ test('runtime matches chromium chrome-* tabs, prefers focused window, falls back
     },
     findWindow(q: { windowId?: string; app?: string }) {
       if (q.windowId) return mockWindows.find((w) => w.key === q.windowId);
-      if (q.app) return mockWindows.find((w) => w.appId.toLowerCase().includes(q.app!.toLowerCase()));
+      if (q.app)
+        return mockWindows.find((w) => w.appId.toLowerCase().includes(q.app!.toLowerCase()));
       return mockWindows.find((w) => w.focused) ?? mockWindows[0];
     },
     async windowAction(q: { windowId?: string }, _action: string) {
@@ -1092,14 +1182,24 @@ test('runtime matches chromium chrome-* tabs, prefers focused window, falls back
 
   const vm = makeBaseVm({
     async cdpTargets() {
-      return [{ targetId: 'T1', type: 'page', title: 'Sales Dashboard', url: 'http://127.0.0.1:8501' }];
+      return [
+        { targetId: 'T1', type: 'page', title: 'Sales Dashboard', url: 'http://127.0.0.1:8501' },
+      ];
     },
     async cdpCommand<T>(method: string) {
       if (method === 'Page.captureScreenshot') {
-        return { ok: true, targetId: 'T1', result: { data: Buffer.from('CDP_PNG').toString('base64') } as T };
+        return {
+          ok: true,
+          targetId: 'T1',
+          result: { data: Buffer.from('CDP_PNG').toString('base64') } as T,
+        };
       }
       if (method === 'Runtime.evaluate') {
-        return { ok: true, targetId: 'T1', result: { result: { value: { width: 1100, height: 720, dpr: 2 } } } as T };
+        return {
+          ok: true,
+          targetId: 'T1',
+          result: { result: { value: { width: 1100, height: 720, dpr: 2 } } } as T,
+        };
       }
       return { ok: true, targetId: 'T1', result: {} as T };
     },
@@ -1149,7 +1249,9 @@ test('runtime matches chromium chrome-* tabs, prefers focused window, falls back
   // 3. AT-SPI2 INT32_MIN sentinel bounds are sanitized: no -2147483519 coordinates, actionable node stays inViewport: true
   const obs = await runtime.executeTool('ui_observe', { app: 'inkscape' });
   assert.equal(obs.ok, true);
-  const obsNodes = (obs.data as { nodes: Array<{ name: string; x?: number; y?: number; inViewport: boolean }> }).nodes;
+  const obsNodes = (
+    obs.data as { nodes: Array<{ name: string; x?: number; y?: number; inViewport: boolean }> }
+  ).nodes;
   const traceBtn = obsNodes.find((n) => n.name === 'Trace Bitmap');
   const unmappedLbl = obsNodes.find((n) => n.name === 'Unmapped Label');
   assert.ok(traceBtn);
@@ -1166,7 +1268,9 @@ test('runtime matches chromium chrome-* tabs, prefers focused window, falls back
     channel: 'compositor',
   });
   assert.equal(pressRes.ok, true);
-  const delta = (pressRes.data as { windowDelta?: { opened?: Array<{ windowId: string; title: string }> } })?.windowDelta;
+  const delta = (
+    pressRes.data as { windowDelta?: { opened?: Array<{ windowId: string; title: string }> } }
+  )?.windowDelta;
   assert.equal(delta?.opened?.[0]?.windowId, 'c20s3');
   assert.equal(delta?.opened?.[0]?.title, 'Find/Replace');
 
@@ -1175,7 +1279,10 @@ test('runtime matches chromium chrome-* tabs, prefers focused window, falls back
   const fallbackShot = await runtime.executeTool('ui_screenshot', { app: 'chromium' });
   assert.equal(fallbackShot.ok, true);
   assert.equal((fallbackShot.data as { scope?: string; coordinateSpace?: string })?.scope, 'cdp');
-  assert.equal((fallbackShot.data as { coordinateSpace?: string })?.coordinateSpace, 'cdp_viewport');
+  assert.equal(
+    (fallbackShot.data as { coordinateSpace?: string })?.coordinateSpace,
+    'cdp_viewport',
+  );
 });
 
 test('ui_pointer emits rich drag, stroke, and click highlights with start/end trajectory', async () => {
@@ -1467,7 +1574,9 @@ test('ui_type(app="chromium") routes to Host Browser CDP even when no Wayland ch
       running: true,
       available: true,
       executablePath: '/mock/chrome',
-      tabs: [{ targetId: 'HB1', title: 'Excalidraw', url: 'https://excalidraw.com/', active: true }],
+      tabs: [
+        { targetId: 'HB1', title: 'Excalidraw', url: 'https://excalidraw.com/', active: true },
+      ],
       activeTargetId: 'HB1',
       viewport: { width: 1280, height: 800, dpr: 2 },
     }),
@@ -1493,7 +1602,11 @@ test('ui_type(app="chromium") routes to Host Browser CDP even when no Wayland ch
     text: '#1971c2',
     submit: true,
   });
-  assert.equal(res.ok, true, `Expected ui_type(app="chromium") to succeed via Host Browser CDP, got: ${JSON.stringify(res)}`);
+  assert.equal(
+    res.ok,
+    true,
+    `Expected ui_type(app="chromium") to succeed via Host Browser CDP, got: ${JSON.stringify(res)}`,
+  );
   assert.equal((res.data as { channel?: string } | undefined)?.channel, 'cdp');
   assert.ok(
     cdpCalls.some((c) => c.method === 'Input.insertText' && c.params?.text === '#1971c2'),
@@ -1517,7 +1630,9 @@ test('ui_pointer(app="chromium") implicitly routes to Host Browser CDP when no W
       running: true,
       available: true,
       executablePath: '/mock/chrome',
-      tabs: [{ targetId: 'HB1', title: 'Excalidraw', url: 'https://excalidraw.com/', active: true }],
+      tabs: [
+        { targetId: 'HB1', title: 'Excalidraw', url: 'https://excalidraw.com/', active: true },
+      ],
       activeTargetId: 'HB1',
       viewport: { width: 1280, height: 800, dpr: 2 },
     }),
@@ -1548,10 +1663,20 @@ test('ui_pointer(app="chromium") implicitly routes to Host Browser CDP when no W
     x: 420,
     y: 310,
   });
-  assert.equal(clickRes.ok, true, `Expected ui_pointer click to route to Host Browser CDP: ${JSON.stringify(clickRes)}`);
+  assert.equal(
+    clickRes.ok,
+    true,
+    `Expected ui_pointer click to route to Host Browser CDP: ${JSON.stringify(clickRes)}`,
+  );
   assert.equal((clickRes.data as { channel?: string } | undefined)?.channel, 'cdp');
   assert.ok(
-    cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mousePressed' && c.params?.x === 420 && c.params?.y === 310),
+    cdpCalls.some(
+      (c) =>
+        c.method === 'Input.dispatchMouseEvent' &&
+        c.params?.type === 'mousePressed' &&
+        c.params?.x === 420 &&
+        c.params?.y === 310,
+    ),
   );
 
   // 2. Meta+v key chord dispatches commands: ['Paste'] on keyDown and omits commands on keyUp

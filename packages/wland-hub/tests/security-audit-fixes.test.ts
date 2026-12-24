@@ -8,12 +8,13 @@ import { ActivitySessionTracker } from '../src/activity.js';
 import { MacAppUpdater } from '../src/app-updater.js';
 import { applyTargetedFileEdits } from '../src/file-edit.js';
 import { createHubServer } from '../src/server.js';
-import { isSensitiveHostRoot, resolveSafeSpacePath, SpaceConfigManager } from '../src/space-config.js';
-import { OsUserManager } from '../src/users.js';
 import {
-  RuntimeBootstrapManager,
-  type RuntimeBootstrapDriver,
-} from '../src/runtime-bootstrap.js';
+  isSensitiveHostRoot,
+  resolveSafeSpacePath,
+  SpaceConfigManager,
+} from '../src/space-config.js';
+import { OsUserManager } from '../src/users.js';
+import { RuntimeBootstrapManager, type RuntimeBootstrapDriver } from '../src/runtime-bootstrap.js';
 
 test('resolveSafeSpacePath rejects symlink parent escape even when target file does not exist yet', () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-sec-space-'));
@@ -21,7 +22,11 @@ test('resolveSafeSpacePath rejects symlink parent escape even when target file d
   try {
     const spaceDir = join(root, 'space');
     mkdirSync(spaceDir, { recursive: true });
-    symlinkSync(outside, join(spaceDir, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+    symlinkSync(
+      outside,
+      join(spaceDir, 'escape'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
 
     assert.throws(
       () => resolveSafeSpacePath(spaceDir, 'escape/new-file.txt'),
@@ -57,11 +62,17 @@ test('Hub rejects Origin: null with 403, catches malformed JSON without crashing
   const mockBootstrap = new RuntimeBootstrapManager({
     driver: {
       image: 'hi0-runtime:v1',
-      async checkContainerCli() { return true; },
+      async checkContainerCli() {
+        return true;
+      },
       async ensureSystemStarted() {},
-      async hasImage() { return true; },
+      async hasImage() {
+        return true;
+      },
       async loadImageArchive() {},
-      async ensureRunning() { return { vmRunning: true, waylandReady: true }; },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
     },
     cacheDir: join(dir, 'cache'),
   });
@@ -202,18 +213,31 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
   mkdirSync(join(spaceDir, 'out', 'Evil.app', 'Contents'), { recursive: true });
   writeFileSync(join(spaceDir, 'out', 'Evil.app', 'Contents', 'Info.plist'), '<plist/>', 'utf8');
   writeFileSync(join(spaceDir, 'out', 'poc.html'), '<script>alert(1)</script>', 'utf8');
-  writeFileSync(join(spaceDir, 'out', 'poc.xml'), '<x xmlns="http://www.w3.org/1999/xhtml"><script>1</script></x>', 'utf8');
-  writeFileSync(join(spaceDir, 'out', 'ok.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  writeFileSync(
+    join(spaceDir, 'out', 'poc.xml'),
+    '<x xmlns="http://www.w3.org/1999/xhtml"><script>1</script></x>',
+    'utf8',
+  );
+  writeFileSync(
+    join(spaceDir, 'out', 'ok.png'),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
 
   const finderCalls: string[][] = [];
   const mockBootstrap = new RuntimeBootstrapManager({
     driver: {
       image: 'hi0-runtime:v1',
-      async checkContainerCli() { return true; },
+      async checkContainerCli() {
+        return true;
+      },
       async ensureSystemStarted() {},
-      async hasImage() { return true; },
+      async hasImage() {
+        return true;
+      },
       async loadImageArchive() {},
-      async ensureRunning() { return { vmRunning: true, waylandReady: true }; },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
     },
     cacheDir: join(dir, 'cache'),
   });
@@ -260,7 +284,10 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
       headers: authHeaders,
     });
     assert.equal(xmlRes.status, 200);
-    assert.match(xmlRes.headers.get('content-security-policy') ?? '', /default-src 'none'; sandbox/i);
+    assert.match(
+      xmlRes.headers.get('content-security-policy') ?? '',
+      /default-src 'none'; sandbox/i,
+    );
 
     // P0-4: POST /api/users blocks admin and does not re-disclose token on duplicate POST
     const adminCreate = await fetch(`${hub.url}/api/users`, {
@@ -362,7 +389,10 @@ test('P0-5/P0-8/P1-4/P2: APFS case blacklist, codesign anchor, readonly RBAC, ed
     const macOpts = { platform: 'darwin' as const, homeDir: '/Users/alice' };
     assert.equal(isSensitiveHostRoot('/Users/alice/.SSH', macOpts), true);
     assert.equal(isSensitiveHostRoot('/Users/alice/Library/KEYCHAINS', macOpts), true);
-    assert.equal(isSensitiveHostRoot('/Users/alice/Library/Application Support/Hi0', macOpts), true);
+    assert.equal(
+      isSensitiveHostRoot('/Users/alice/Library/Application Support/Hi0', macOpts),
+      true,
+    );
     assert.equal(isSensitiveHostRoot('/etc/ssh', macOpts), true);
     assert.equal(isSensitiveHostRoot('/Users/alice/Projects/demo', macOpts), false);
 
@@ -374,7 +404,8 @@ test('P0-5/P0-8/P1-4/P2: APFS case blacklist, codesign anchor, readonly RBAC, ed
       cacheDir: join(dir, 'upd-cache'),
       targetAppPath: fakeApp,
       platform: 'darwin',
-      fetchFn: async () => new Response(Buffer.from('dmg'), { status: 200, headers: { 'content-length': '3' } }),
+      fetchFn: async () =>
+        new Response(Buffer.from('dmg'), { status: 200, headers: { 'content-length': '3' } }),
       execFileFn: async (file, args) => {
         if (file === 'hdiutil' && args[0] === 'attach') {
           const mp = args[args.indexOf('-mountpoint') + 1]!;

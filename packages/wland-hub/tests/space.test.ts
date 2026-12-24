@@ -14,7 +14,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createHubServer } from '../src/server.ts';
-import { defaultVisibleSpaceDir, ensureSpaceSubdirs, SpaceConfigManager } from '../src/space-config.ts';
+import {
+  defaultVisibleSpaceDir,
+  ensureSpaceSubdirs,
+  SpaceConfigManager,
+} from '../src/space-config.ts';
 import { AppleContainerVmDriver } from '../src/vm-driver.ts';
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
@@ -92,8 +96,14 @@ test(
     assert.ok(runArgs.includes(`HI0_HOST_UID=${uid}`));
     assert.ok(runArgs.includes(`HI0_HOST_GID=${gid}`));
     assert.ok(runArgs.includes(`type=virtiofs,source=${customSpace},target=/workspace`));
-    assert.equal(runArgs.some((a) => a.includes('/var/lib/hi0-browser-profile')), false);
-    assert.equal(runArgs.some((a) => a.includes('SYS_ADMIN')), false);
+    assert.equal(
+      runArgs.some((a) => a.includes('/var/lib/hi0-browser-profile')),
+      false,
+    );
+    assert.equal(
+      runArgs.some((a) => a.includes('SYS_ADMIN')),
+      false,
+    );
   }),
 );
 
@@ -183,7 +193,9 @@ test(
 
       // 3. GET /api/space/file serves safe Space files with Cache-Control: no-store and blocks traversal/symlinks
       writeFileSync(join(chosenSpace, 'out', 'note.txt'), 'space-hello', 'utf8');
-      const fileRes = await fetch(`${hub.url}/api/space/file?path=out/note.txt`, { headers: authHeaders });
+      const fileRes = await fetch(`${hub.url}/api/space/file?path=out/note.txt`, {
+        headers: authHeaders,
+      });
       assert.equal(fileRes.status, 200);
       assert.equal(fileRes.headers.get('cache-control'), 'no-store');
       assert.match(fileRes.headers.get('content-type') ?? '', /^text\/plain/);
@@ -208,11 +220,18 @@ test(
         '<html><body><h1>Digest</h1><a href="https://example.com/item">Ext</a><a href="detail.html">Local</a></body></html>',
         'utf8',
       );
-      writeFileSync(join(chosenSpace, 'out', 'digest', 'assets', 'app.css'), 'body{color:red}', 'utf8');
+      writeFileSync(
+        join(chosenSpace, 'out', 'digest', 'assets', 'app.css'),
+        'body{color:red}',
+        'utf8',
+      );
 
-      const retiredSameOriginRes = await fetch(`${hub.url}/api/space/preview/out/digest/index.html`, {
-        headers: authHeaders,
-      });
+      const retiredSameOriginRes = await fetch(
+        `${hub.url}/api/space/preview/out/digest/index.html`,
+        {
+          headers: authHeaders,
+        },
+      );
       assert.equal(retiredSameOriginRes.status, 410);
 
       const previewMintRes = await fetch(`${hub.url}/api/space/preview-url`, {
@@ -273,7 +292,9 @@ test(
       });
       assert.equal(openBadRes.status, 403);
       const realChosenSpace =
-        typeof realpathSync.native === 'function' ? realpathSync.native(chosenSpace) : realpathSync(chosenSpace);
+        typeof realpathSync.native === 'function'
+          ? realpathSync.native(chosenSpace)
+          : realpathSync(chosenSpace);
       assert.deepEqual(finderCalls, [
         [realChosenSpace],
         ['-R', join(realChosenSpace, 'out', 'note.txt')],
@@ -476,7 +497,11 @@ test(
         body: JSON.stringify({ spaceDir: suggestedDefault }),
       });
       assert.equal(selectRes.status, 200);
-      const body = (await selectRes.json()) as { ok: boolean; initialized: boolean; spaceDir: string };
+      const body = (await selectRes.json()) as {
+        ok: boolean;
+        initialized: boolean;
+        spaceDir: string;
+      };
       assert.equal(body.ok, true);
       assert.equal(body.initialized, true);
       assert.equal(body.spaceDir, suggestedDefault);
@@ -564,17 +589,17 @@ test(
       assert.ok(reqIdA, 'still_waiting must expose pendingApproval.requestId');
 
       // Pending request stays open on banner and no activity entry is left stuck in running
-      const linkedState = (
-        await (await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })).json()
-      ) as {
+      const linkedState = (await (
+        await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })
+      ).json()) as {
         pendingRequests: Array<{ id: string }>;
       };
       assert.equal(linkedState.pendingRequests.length, 1);
       assert.equal(linkedState.pendingRequests[0].id, reqIdA);
 
-      const actSnap = (
-        await (await fetch(`${hub.url}/api/activity`, { headers: authHeaders })).json()
-      ) as {
+      const actSnap = (await (
+        await fetch(`${hub.url}/api/activity`, { headers: authHeaders })
+      ).json()) as {
         entries: Array<{ status: string }>;
       };
       assert.equal(
@@ -595,9 +620,9 @@ test(
       const dupBody = (await dupRes.json()) as { ok: boolean; data?: { status?: string } };
       assert.equal(dupBody.ok, true);
       assert.equal(dupBody.data?.status, 'still_waiting');
-      const linkedAfterDup = (
-        await (await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })).json()
-      ) as {
+      const linkedAfterDup = (await (
+        await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })
+      ).json()) as {
         pendingRequests: Array<{ id: string }>;
       };
       assert.equal(linkedAfterDup.pendingRequests.length, 1);
@@ -680,9 +705,9 @@ test(
       assert.equal(fallbackSearch.controlState, 'AGENT_CONTROL');
       assert.equal(fallbackSearch.data?.defaultCwd, '/workspace');
 
-      const linkedAfterFallback = (
-        await (await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })).json()
-      ) as { pendingRequests: Array<{ id: string }> };
+      const linkedAfterFallback = (await (
+        await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })
+      ).json()) as { pendingRequests: Array<{ id: string }> };
       assert.equal(linkedAfterFallback.pendingRequests.length, 0);
     } finally {
       await hub.close();

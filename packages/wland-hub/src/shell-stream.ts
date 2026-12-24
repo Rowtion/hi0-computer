@@ -44,10 +44,12 @@ export class ShellRunRegistry {
   private readonly onEvent?: (event: ShellStreamEvent) => void;
   private readonly flushIntervalMs: number;
 
-  constructor(options: {
-    onEvent?: (event: ShellStreamEvent) => void;
-    flushIntervalMs?: number;
-  } = {}) {
+  constructor(
+    options: {
+      onEvent?: (event: ShellStreamEvent) => void;
+      flushIntervalMs?: number;
+    } = {},
+  ) {
     this.onEvent = options.onEvent;
     this.flushIntervalMs = options.flushIntervalMs ?? 80;
   }

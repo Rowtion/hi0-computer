@@ -48,7 +48,9 @@ export async function load(url, context, nextLoad) {
   return nextLoad(url, context);
 }
 `;
-register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
+register(
+  `data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`,
+);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
@@ -58,7 +60,10 @@ test('main.tsx stamps dataset.theme and dataset.hi0Theme synchronously before cr
   const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
   const stampIdx = mainSrc.indexOf('applyInitialTheme');
   const rootIdx = mainSrc.indexOf('createRoot(');
-  assert.ok(stampIdx !== -1 && stampIdx < rootIdx, 'main.tsx must stamp theme synchronously before createRoot');
+  assert.ok(
+    stampIdx !== -1 && stampIdx < rootIdx,
+    'main.tsx must stamp theme synchronously before createRoot',
+  );
 });
 
 test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progress exists', async () => {
@@ -75,7 +80,11 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
         confirmed: boolean,
       ) => number | null)
     | undefined;
-  assert.equal(typeof resolveDownloadPercent, 'function', 'Hi0Onboarding must export resolveDownloadPercent');
+  assert.equal(
+    typeof resolveDownloadPercent,
+    'function',
+    'Hi0Onboarding must export resolveDownloadPercent',
+  );
   assert.equal(resolveDownloadPercent!(null, true), null);
   for (const phase of [
     'idle',
@@ -113,10 +122,9 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
 });
 
 test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
-  const {
-    selectOnboardingClients,
-    computeDefaultSelectedClientIds,
-  } = await import('../src/onboarding/Hi0Onboarding');
+  const { selectOnboardingClients, computeDefaultSelectedClientIds } = await import(
+    '../src/onboarding/Hi0Onboarding'
+  );
   const { BUILTIN_AGENT_META, TIER1_AGENT_IDS, filterTier1Clients } = await import(
     '../src/onboarding/ai-agents'
   );
@@ -129,11 +137,7 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   ]);
   assert.equal(BUILTIN_AGENT_META.cursor.name, 'Grok Build');
 
-  const makeClient = (
-    id: string,
-    detected: boolean,
-    connected: boolean,
-  ) => ({
+  const makeClient = (id: string, detected: boolean, connected: boolean) => ({
     id,
     name: id,
     userId: id,
@@ -165,7 +169,9 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
 
   // Non-Tier-1 clients are filtered out cleanly
   assert.deepEqual(
-    selectOnboardingClients(filterTier1Clients([makeClient('windsurf', true, false), makeClient('kiro', true, false)])),
+    selectOnboardingClients(
+      filterTier1Clients([makeClient('windsurf', true, false), makeClient('kiro', true, false)]),
+    ),
     [],
   );
 
@@ -192,7 +198,11 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   assert.equal(
     resolveOnboardingFromServer({
       space: { ok: true, initialized: true },
-      status: { ok: true, vm: { waylandReady: false, vmRunning: false }, bootstrap: { phase: 'starting_vm', imagePresent: true } },
+      status: {
+        ok: true,
+        vm: { waylandReady: false, vmRunning: false },
+        bootstrap: { phase: 'starting_vm', imagePresent: true },
+      },
     }),
     'skip',
   );
@@ -334,16 +344,32 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
       onOpenOutput: () => undefined,
     }),
   );
-  assert.match(agentGapHtml, /data-state="working"/, 'AGENT_CONTROL tool gap must remain in working state');
-  assert.match(agentGapHtml, /data-action="stop-agent"/, 'AGENT_CONTROL tool gap must keep unified Stop action');
-  assert.doesNotMatch(agentGapHtml, /data-action="take-over"/, 'Separate Take Over button must be retired');
+  assert.match(
+    agentGapHtml,
+    /data-state="working"/,
+    'AGENT_CONTROL tool gap must remain in working state',
+  );
+  assert.match(
+    agentGapHtml,
+    /data-action="stop-agent"/,
+    'AGENT_CONTROL tool gap must keep unified Stop action',
+  );
+  assert.doesNotMatch(
+    agentGapHtml,
+    /data-action="take-over"/,
+    'Separate Take Over button must be retired',
+  );
 
   // Settled Activity glyphs never render pass/fail checkmarks or error crosses
   const { PhaseStatusCircle, RunCompletionRing } = await import('../src/agent-island/PhaseGlyphs');
   const settledPhaseHtml = renderToStaticMarkup(
     React.createElement(PhaseStatusCircle, { status: 'error', size: 18 }),
   );
-  assert.doesNotMatch(settledPhaseHtml, /--error|--ok|<svg/i, 'Settled phase indicator must stay neutral without pass/fail icons');
+  assert.doesNotMatch(
+    settledPhaseHtml,
+    /--error|--ok|<svg/i,
+    'Settled phase indicator must stay neutral without pass/fail icons',
+  );
   const settledRingHtml = renderToStaticMarkup(
     React.createElement(RunCompletionRing, { segments: ['done'], status: 'error', size: 22 }),
   );
@@ -378,8 +404,16 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
       onOpenOutput: () => undefined,
     }),
   );
-  assert.match(unlockedIdleHtml, /data-state="ready"/, 'Unlocked HUMAN_TAKEOVER is quiet idle ready state, never redundant Manual');
-  assert.doesNotMatch(unlockedIdleHtml, /data-action="hand-back"/, 'Unlocked idle must not nag with a Resume/Hand Back button');
+  assert.match(
+    unlockedIdleHtml,
+    /data-state="ready"/,
+    'Unlocked HUMAN_TAKEOVER is quiet idle ready state, never redundant Manual',
+  );
+  assert.doesNotMatch(
+    unlockedIdleHtml,
+    /data-action="hand-back"/,
+    'Unlocked idle must not nag with a Resume/Hand Back button',
+  );
 
   const emptyReadyHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
@@ -399,7 +433,11 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
       onOpenOutput: () => undefined,
     }),
   );
-  assert.match(emptyReadyHtml, /data-state="ready"/, 'Dynamic Island must remain persistently visible in Ready state even before any activity runs');
+  assert.match(
+    emptyReadyHtml,
+    /data-state="ready"/,
+    'Dynamic Island must remain persistently visible in Ready state even before any activity runs',
+  );
 
   const lockedHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
@@ -447,9 +485,7 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
 
 test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popover, and custom agent prompts omit raw bearer tokens by default', async () => {
   const { DockOutputsStack } = await import('../src/components/DockOutputsStack');
-  const { buildCustomAgentConnectPrompt } = await import(
-    '../src/onboarding/custom-agent-prompt'
-  );
+  const { buildCustomAgentConnectPrompt } = await import('../src/onboarding/custom-agent-prompt');
   const dockHtml = renderToStaticMarkup(
     React.createElement(DockOutputsStack, {
       windowOpen: true,
@@ -482,11 +518,17 @@ test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popov
     locale: 'en',
     includeToken: true,
   });
-  assert.ok(optedInPrompt.includes(secret), 'explicit includeToken opt-in must include bearer token');
+  assert.ok(
+    optedInPrompt.includes(secret),
+    'explicit includeToken opt-in must include bearer token',
+  );
 });
 
 test('MCP App live-desktop build complies with Cloud & Abyss WCAG AA contrast', () => {
-  const mcpBuildSrc = readFileSync(resolve(repoRoot, 'packages/wland-hub/scripts/build-mcp-app.mjs'), 'utf8');
+  const mcpBuildSrc = readFileSync(
+    resolve(repoRoot, 'packages/wland-hub/scripts/build-mcp-app.mjs'),
+    'utf8',
+  );
   assert.match(
     mcpBuildSrc,
     /\[data-theme="light"\]\s*\.btn-accent\s*\{\s*color:\s*#ffffff;\s*\}/,
@@ -498,14 +540,20 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
   const { allowBlockedEgressDomainViaApi } = await import('../src/agent-island');
 
   let putCalled = false;
-  const failedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (url, init) => {
+  const failedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (
+    url,
+    init,
+  ) => {
     if (init?.method === 'PUT') putCalled = true;
     return new Response('server error', { status: 500 });
   }) as typeof fetch);
   assert.equal(failedGetOk, false);
   assert.equal(putCalled, false, 'Failed GET must never overwrite allowedDomains via PUT');
 
-  const malformedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (_url, init) => {
+  const malformedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (
+    _url,
+    init,
+  ) => {
     if (init?.method === 'PUT') putCalled = true;
     return new Response(JSON.stringify({ ok: true, preferences: {} }), { status: 200 });
   }) as typeof fetch);
@@ -514,13 +562,18 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
 
   const savedPayloads: Array<{ network?: { allowedDomains?: string[] } }> = [];
   let deleteCalled = false;
-  const failedPutOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (url, init) => {
+  const failedPutOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (
+    url,
+    init,
+  ) => {
     if (String(url).includes('/egress/violations') && init?.method === 'DELETE') {
       deleteCalled = true;
       return new Response('{}', { status: 200 });
     }
     if (init?.method === 'PUT') {
-      savedPayloads.push(JSON.parse(String(init.body)) as { network?: { allowedDomains?: string[] } });
+      savedPayloads.push(
+        JSON.parse(String(init.body)) as { network?: { allowedDomains?: string[] } },
+      );
       return new Response(JSON.stringify({ ok: false }), { status: 502 });
     }
     return new Response(
@@ -532,13 +585,18 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
   assert.equal(deleteCalled, false, 'Failed PUT must not clear egress violations');
   assert.deepEqual(savedPayloads.at(-1)?.network?.allowedDomains, ['github.com', 'api.stripe.com']);
 
-  const successOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'zh-Hans', (async (url, init) => {
+  const successOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'zh-Hans', (async (
+    url,
+    init,
+  ) => {
     if (String(url).includes('/egress/violations') && init?.method === 'DELETE') {
       deleteCalled = true;
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
     if (init?.method === 'PUT') {
-      savedPayloads.push(JSON.parse(String(init.body)) as { network?: { allowedDomains?: string[] } });
+      savedPayloads.push(
+        JSON.parse(String(init.body)) as { network?: { allowedDomains?: string[] } },
+      );
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
     return new Response(
@@ -554,7 +612,11 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
 test('stale lazy chunks and changed Hub consoleBuildId trigger clean reload', async () => {
   const { isStaleChunkError, shouldReloadForBuildId } = await import('../src/lib/lazy-with-reload');
   assert.equal(
-    isStaleChunkError(new TypeError('Failed to fetch dynamically imported module: http://127.0.0.1:1108/assets/SettingsModal-old.js')),
+    isStaleChunkError(
+      new TypeError(
+        'Failed to fetch dynamically imported module: http://127.0.0.1:1108/assets/SettingsModal-old.js',
+      ),
+    ),
     true,
   );
   assert.equal(isStaleChunkError(new Error('Importing a module script failed.')), true);
@@ -567,8 +629,16 @@ test('stale lazy chunks and changed Hub consoleBuildId trigger clean reload', as
   assert.equal(shouldReloadForBuildId('index-abc.js', 'index-def.js'), true);
 
   const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
-  assert.match(mainSrc, /<AppErrorBoundary>/, 'main.tsx must wrap the root tree in AppErrorBoundary');
-  assert.match(mainSrc, /vite:preloadError/, 'main.tsx must recover cleanly from Vite preload errors');
+  assert.match(
+    mainSrc,
+    /<AppErrorBoundary>/,
+    'main.tsx must wrap the root tree in AppErrorBoundary',
+  );
+  assert.match(
+    mainSrc,
+    /vite:preloadError/,
+    'main.tsx must recover cleanly from Vite preload errors',
+  );
 });
 
 test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matches blocked state selector', async () => {
@@ -589,7 +659,10 @@ test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matc
 
   // Light-mode shell defines --hi0-accent-text: #1868c4 (>= 4.5:1 on white shell & #f5f6f8 card)
   const lightShellBlock = diCss.match(/:root\[data-theme='light'\]\s+\.hi0-di-shell\s*\{([^}]*)\}/);
-  assert.ok(lightShellBlock, 'Cloud Dynamic Island must define :root[data-theme="light"] .hi0-di-shell');
+  assert.ok(
+    lightShellBlock,
+    'Cloud Dynamic Island must define :root[data-theme="light"] .hi0-di-shell',
+  );
   assert.match(lightShellBlock[1], /--hi0-accent-text:\s*#1868c4\s*;/i);
   assert.ok(contrastRatio('#1868c4', '#ffffff') >= 4.5);
   assert.ok(contrastRatio('#1868c4', '#f5f6f8') >= 4.5);
@@ -614,9 +687,18 @@ test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matc
     ['pill-cta', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta\s*\{([^}]*)\}/],
     ['pill-cta:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta:hover\s*\{([^}]*)\}/],
     ['pill-cta--stop', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--stop\s*\{([^}]*)\}/],
-    ['pill-cta--stop:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--stop:hover\s*\{([^}]*)\}/],
-    ['pill-cta--handback', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback\s*\{([^}]*)\}/],
-    ['pill-cta--handback:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback:hover\s*\{([^}]*)\}/],
+    [
+      'pill-cta--stop:hover',
+      /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--stop:hover\s*\{([^}]*)\}/,
+    ],
+    [
+      'pill-cta--handback',
+      /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback\s*\{([^}]*)\}/,
+    ],
+    [
+      'pill-cta--handback:hover',
+      /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback:hover\s*\{([^}]*)\}/,
+    ],
   ] as const) {
     const { fg, bg } = extractPair(re);
     const ratio = contrastRatio(fg, bg);
@@ -821,8 +903,16 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   const offlineIdx = appSrc.indexOf('if (hubOffline)');
   assert.ok(offlineIdx > 0);
   const offlineBlock = appSrc.slice(offlineIdx, offlineIdx + 1600);
-  assert.match(offlineBlock, /<ShellWindowChrome\b/, 'Hub offline view must include ShellWindowChrome for frameless Windows controls');
-  assert.match(offlineBlock, /hub\.offline\.hint/, 'Hub offline screen must include localized launch hint');
+  assert.match(
+    offlineBlock,
+    /<ShellWindowChrome\b/,
+    'Hub offline view must include ShellWindowChrome for frameless Windows controls',
+  );
+  assert.match(
+    offlineBlock,
+    /hub\.offline\.hint/,
+    'Hub offline screen must include localized launch hint',
+  );
   assert.match(offlineBlock, /stage\.status\.retry/, 'Hub offline screen must include Retry CTA');
 
   // Real boolean statusReady derived from hubStatus store (no accidental window.status read)
@@ -833,8 +923,16 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     resolve(consoleRoot, 'src/components/AppErrorBoundary.tsx'),
     'utf8',
   );
-  assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
-  assert.match(errBoundarySrc, /getLocale\(\)/, 'AppErrorBoundary must read Hi0 locale via getLocale()');
+  assert.match(
+    errBoundarySrc,
+    /<ShellWindowChrome\b/,
+    'AppErrorBoundary must include ShellWindowChrome',
+  );
+  assert.match(
+    errBoundarySrc,
+    /getLocale\(\)/,
+    'AppErrorBoundary must read Hi0 locale via getLocale()',
+  );
 
   // P0-5: Settings <= 720px media query sets width: auto on nav-item and symmetric margin on main
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
@@ -858,17 +956,30 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.doesNotMatch(hubAuthSrc, /window\.fetch\s*=/);
   assert.match(hubAuthSrc, /export function hubFetch\(/);
 
-  const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
+  const qlSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
   assert.match(qlSrc, /\/api\/space\/preview-url/);
   assert.doesNotMatch(qlSrc, /\/api\/space\/preview\//);
   assert.doesNotMatch(qlSrc, /\/api\/space\/studios\/open|hi0:bridge:/);
 
-  const motionSrc = readFileSync(resolve(consoleRoot, 'src/agent-island/MotionPrimitives.tsx'), 'utf8');
+  const motionSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/MotionPrimitives.tsx'),
+    'utf8',
+  );
   const tickBody = motionSrc.slice(motionSrc.indexOf('const tick ='));
-  assert.doesNotMatch(tickBody, /getComputedStyle/, 'MotionPrimitives must not call getComputedStyle inside rAF loop');
+  assert.doesNotMatch(
+    tickBody,
+    /getComputedStyle/,
+    'MotionPrimitives must not call getComputedStyle inside rAF loop',
+  );
 
   const orbSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
-  const ambientSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/LiveVoiceAmbientOverlay.tsx'), 'utf8');
+  const ambientSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/LiveVoiceAmbientOverlay.tsx'),
+    'utf8',
+  );
   assert.doesNotMatch(
     orbSrc,
     /WEBGL_lose_context|loseContext\(/,
@@ -880,7 +991,10 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     'LiveVoiceAmbientOverlay must not call WEBGL_lose_context.loseContext() in useEffect cleanup (breaks React StrictMode remount)',
   );
 
-  const settingsModalSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  const settingsModalSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/SettingsModal.tsx'),
+    'utf8',
+  );
   assert.match(settingsModalSrc, /<ExternalAgentAccessRow\b/);
   assert.doesNotMatch(
     settingsModalSrc,
@@ -888,14 +1002,55 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     'Settings must replace per-brand external client switchboard with single-row External Agent Access toggle',
   );
   assert.match(settingsModalSrc, /<ResourcesSettingsSection\b/);
-  assert.doesNotMatch(settingsModalSrc, /settings\.cat\.resources/, 'Separate Compute & Network sidebar item is retired in favor of automatic dynamic VM ceiling');
-  const resourcesSectionSrc = readFileSync(resolve(consoleRoot, 'src/settings/ResourcesSettingsSection.tsx'), 'utf8');
-  assert.doesNotMatch(resourcesSectionSrc, /resourceQuota|workspaceDisk|memoryUsage|containerVcpu/, 'Manual CPU/RAM/disk quota UI is retired');
+  assert.doesNotMatch(
+    settingsModalSrc,
+    /settings\.cat\.resources/,
+    'Separate Compute & Network sidebar item is retired in favor of automatic dynamic VM ceiling',
+  );
+  const resourcesSectionSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/ResourcesSettingsSection.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    resourcesSectionSrc,
+    /resourceQuota|workspaceDisk|memoryUsage|containerVcpu/,
+    'Manual CPU/RAM/disk quota UI is retired',
+  );
 
   const { shallowEqualApps } = await import('../src/stores/hub-status-store');
-  const appA = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: false, pid: null }];
-  const appB = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: false, pid: null }];
-  const appC = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: true, pid: 42 }];
+  const appA = [
+    {
+      id: 'chromium',
+      title: 'Chromium',
+      kind: 'builtin' as const,
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+  ];
+  const appB = [
+    {
+      id: 'chromium',
+      title: 'Chromium',
+      kind: 'builtin' as const,
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+  ];
+  const appC = [
+    {
+      id: 'chromium',
+      title: 'Chromium',
+      kind: 'builtin' as const,
+      installed: true,
+      preinstalled: true,
+      running: true,
+      pid: 42,
+    },
+  ];
   assert.equal(shallowEqualApps(appA, appB), true);
   assert.equal(shallowEqualApps(appA, appC), false);
 
@@ -906,20 +1061,24 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
 
   // Cross-platform host OS adaptation (Windows & Linux)
   const { adaptTextForHostOs } = await import('../src/i18n');
-  assert.equal(adaptTextForHostOs('Undo (⌘Z) / Redo (⇧⌘Z)', 'en', 'windows'), 'Undo (Ctrl+Z) / Redo (Ctrl+Shift+Z)');
+  assert.equal(
+    adaptTextForHostOs('Undo (⌘Z) / Redo (⇧⌘Z)', 'en', 'windows'),
+    'Undo (Ctrl+Z) / Redo (Ctrl+Shift+Z)',
+  );
   assert.equal(adaptTextForHostOs('Reveal in Finder', 'en', 'windows'), 'Reveal in File Explorer');
   assert.equal(adaptTextForHostOs('在访达中显示', 'zh-Hans', 'windows'), '在文件资源管理器中显示');
   assert.equal(adaptTextForHostOs('macOS Keychain', 'en', 'windows'), 'Windows DPAPI');
   assert.equal(adaptTextForHostOs('Reveal in Finder', 'en', 'linux'), 'Reveal in Folder');
   assert.equal(adaptTextForHostOs('在访达中显示', 'zh-Hans', 'linux'), '在文件夹中显示');
-  assert.equal(adaptTextForHostOs('Undo (⌘Z) / Redo (⇧⌘Z)', 'en', 'macos'), 'Undo (⌘Z) / Redo (⇧⌘Z)');
+  assert.equal(
+    adaptTextForHostOs('Undo (⌘Z) / Redo (⇧⌘Z)', 'en', 'macos'),
+    'Undo (⌘Z) / Redo (⇧⌘Z)',
+  );
 
   // D2 Hub auth viewerToken helper
-  const {
-    appendViewerToken,
-    extractViewerTokenFromSearch,
-    isSameOriginApiRequest,
-  } = await import('../src/lib/hub-auth');
+  const { appendViewerToken, extractViewerTokenFromSearch, isSameOriginApiRequest } = await import(
+    '../src/lib/hub-auth'
+  );
   assert.equal(extractViewerTokenFromSearch('?embed=1&mcp=1&token=abc123'), 'abc123');
   assert.equal(extractViewerTokenFromSearch('?token=abc123'), null);
   assert.equal(
@@ -931,14 +1090,26 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     '/api/wallpaper/current?viewerToken=tok99',
   );
   assert.equal(isSameOriginApiRequest('/api/status', 'http://127.0.0.1:1108'), true);
-  assert.equal(isSameOriginApiRequest('http://127.0.0.1:1108/api/status', 'http://127.0.0.1:1108'), true);
-  assert.equal(isSameOriginApiRequest('https://evil.example/api/status', 'http://127.0.0.1:1108'), false);
+  assert.equal(
+    isSameOriginApiRequest('http://127.0.0.1:1108/api/status', 'http://127.0.0.1:1108'),
+    true,
+  );
+  assert.equal(
+    isSameOriginApiRequest('https://evil.example/api/status', 'http://127.0.0.1:1108'),
+    false,
+  );
 });
 
 test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) is globally removed', () => {
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
-  const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
-  const browserWinSrc = readFileSync(resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'), 'utf8');
+  const nativeMgrSrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'),
+    'utf8',
+  );
+  const browserWinSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'),
+    'utf8',
+  );
   const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
 
@@ -949,10 +1120,22 @@ test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) i
     ['hi0-browser.css', browserCss],
     ['console.css', consoleCss],
   ] as const) {
-    assert.doesNotMatch(src, /hi0-capsule-island|hi0-capsule-btn|hi0-win-pill|hi0-browser-brand-btn/, `${name} must not retain removed window capsule UI`);
+    assert.doesNotMatch(
+      src,
+      /hi0-capsule-island|hi0-capsule-btn|hi0-win-pill|hi0-browser-brand-btn/,
+      `${name} must not retain removed window capsule UI`,
+    );
   }
-  assert.doesNotMatch(browserWinSrc, /onOpenCapsule/, 'Hi0BrowserWindow must not expose clickable capsule trigger');
-  assert.match(nativeMgrSrc, /hi0-act-fullscreen/, 'Activity must open as a pure full-screen matte canvas');
+  assert.doesNotMatch(
+    browserWinSrc,
+    /onOpenCapsule/,
+    'Hi0BrowserWindow must not expose clickable capsule trigger',
+  );
+  assert.match(
+    nativeMgrSrc,
+    /hi0-act-fullscreen/,
+    'Activity must open as a pure full-screen matte canvas',
+  );
 });
 
 test('Connected custom agents hide onboarding connect prompt box in Dynamic Island and Settings uses single-row External Agent Access toggle', () => {
@@ -976,16 +1159,33 @@ test('Connected custom agents hide onboarding connect prompt box in Dynamic Isla
 
 test('Settings polish: no sidebar search, no duplicate firewall row, no brew uninstall hint, zero left icon boxes on preference rows, full workspace path, unified danger buttons, clean wallpaper/auto-theme preview', () => {
   const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
-  const agentModelsSrc = readFileSync(resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'), 'utf8');
-  const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
-  const wpSrc = readFileSync(resolve(consoleRoot, 'src/settings/WallpaperSettingsSection.tsx'), 'utf8');
+  const agentModelsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
+    'utf8',
+  );
+  const uninstallSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/UninstallSection.tsx'),
+    'utf8',
+  );
+  const wpSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/WallpaperSettingsSection.tsx'),
+    'utf8',
+  );
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
 
   assert.doesNotMatch(settingsSrc, /SEARCH_INDEX|hi0-macset__search/);
   assert.doesNotMatch(settingsSrc, /settings\.security\.outboundFirewall/);
   assert.doesNotMatch(settingsSrc, /maxWidth:\s*220/);
-  assert.doesNotMatch(settingsSrc, /hi0-macset__cat-icon/, 'Linear preference rows must omit redundant left icon boxes');
-  assert.doesNotMatch(agentModelsSrc, /hi0-macset__cat-icon/, 'Account & Models rows must omit redundant left icon boxes');
+  assert.doesNotMatch(
+    settingsSrc,
+    /hi0-macset__cat-icon/,
+    'Linear preference rows must omit redundant left icon boxes',
+  );
+  assert.doesNotMatch(
+    agentModelsSrc,
+    /hi0-macset__cat-icon/,
+    'Account & Models rows must omit redundant left icon boxes',
+  );
   assert.match(settingsSrc, /variant=\{browserClearStatus === 'done' \? 'secondary' : 'danger'\}/);
   assert.match(settingsSrc, /hi0-macset__theme-half--light/);
   assert.match(settingsSrc, /hi0-macset__theme-half--dark/);
@@ -993,25 +1193,40 @@ test('Settings polish: no sidebar search, no duplicate firewall row, no brew uni
   assert.doesNotMatch(uninstallSrc, /appleContainerUninstallCommand|uninstallEngineHint/);
   assert.match(wpSrc, /CURATED_PHOTOS/);
 
-  assert.doesNotMatch(settingsCss, /\.hi0-macset__wp-thumb::before|\.hi0-macset__theme-preview::before/);
+  assert.doesNotMatch(
+    settingsCss,
+    /\.hi0-macset__wp-thumb::before|\.hi0-macset__theme-preview::before/,
+  );
   assert.doesNotMatch(settingsCss, /\.hi0-macset__search\b/);
-  assert.match(settingsCss, /\.hi0-macset__theme-half--light[\s\S]*clip-path:\s*inset\(0 50% 0 0\)/);
+  assert.match(
+    settingsCss,
+    /\.hi0-macset__theme-half--light[\s\S]*clip-path:\s*inset\(0 50% 0 0\)/,
+  );
   assert.match(settingsCss, /\.hi0-macset__theme-half--dark[\s\S]*clip-path:\s*inset\(0 0 0 50%\)/);
 });
 
 test('Unified Task History panel, Quick Look metadata card, XLSX preview, and Launcher tile menu gating', async () => {
   // Unified Quick Look metadata card above standalone content + XLSX endpoint + zero embedded card headers
-  const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
+  const qlSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
   assert.match(qlSrc, /\/api\/space\/spreadsheet/);
   assert.match(qlSrc, /hi0-ql-meta-card/);
   assert.match(qlSrc, /hi0-ql-meta-ext/);
   assert.doesNotMatch(qlSrc, /hi0-ql-card__hdr/);
 
   // Unified full-screen Historical Tasks panel replaces the old Outputs Moodboard and links task outputs to Quick Look
-  const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
+  const nativeMgrSrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'),
+    'utf8',
+  );
   assert.match(nativeMgrSrc, /hi0-act-fullscreen__brand/);
   assert.doesNotMatch(nativeMgrSrc, /hi0-act-fullscreen__switcher/);
-  const detailSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'), 'utf8');
+  const detailSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
+    'utf8',
+  );
   assert.match(detailSrc, /hi0-msess__deliverables/);
   assert.match(detailSrc, /parseManagedToolTrace/);
 
@@ -1045,7 +1260,10 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   );
   assert.match(stageSrc, /if \(isAgentStage\) \{/);
   // 4) HostBrowserViewport cleans up window drag listeners on blur (iframe focus loss safety)
-  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  const vpSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
+    'utf8',
+  );
   assert.match(vpSrc, /window\.addEventListener\('blur', onWinBlur\)/);
   // 5) HandoffBanner clamps reason to 2 lines and sits cleanly at top: 12px above browser chrome
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
@@ -1184,11 +1402,17 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(consoleCss, /\.hi0-dock__item\s*\{[^}]*width:\s*36px;/s);
   const idleCss = readFileSync(resolve(consoleRoot, 'src/components/space-idle-home.css'), 'utf8');
   assert.doesNotMatch(idleCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
-  const streamCss = readFileSync(resolve(consoleRoot, 'src/components/stage-live-stream.css'), 'utf8');
+  const streamCss = readFileSync(
+    resolve(consoleRoot, 'src/components/stage-live-stream.css'),
+    'utf8',
+  );
   assert.doesNotMatch(streamCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
   assert.match(streamCss, /z-index:\s*4245;/);
 
-  const macShellSwift = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  const macShellSwift = readFileSync(
+    resolve(consoleRoot, '../mac-shell/Sources/main.swift'),
+    'utf8',
+  );
   assert.match(macShellSwift, /willUseFullScreenPresentationOptions/);
   assert.match(macShellSwift, /windowWillEnterFullScreen/);
   assert.match(macShellSwift, /windowDidExitFullScreen/);

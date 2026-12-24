@@ -1,4 +1,14 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -35,10 +45,7 @@ import {
   useLiveCanvasActivity,
   type SpatialDeliverableItem,
 } from '../managed-agent/spatial-deliverable-store';
-import {
-  resolveDeliverableCardDimensions,
-  SpatialDeliverableCard,
-} from './SpatialDeliverableCard';
+import { resolveDeliverableCardDimensions, SpatialDeliverableCard } from './SpatialDeliverableCard';
 import type { SpatialTaskWindowData } from './SpatialTaskWindowCard';
 
 const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
@@ -441,6 +448,7 @@ function TabFavicon({
   const [status, setStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
   const src = faviconUrlFor(url);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setStatus('loading');
   }, [src]);
@@ -557,6 +565,7 @@ function NiriColumnPreview({
   const { t } = useI18n();
   const seq = tab.snapshotSeq ?? 0;
   const [retrySeqZero, setRetrySeqZero] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setRetrySeqZero(0);
   }, [tab.id, tab.targetId, tab.url, seq]);
@@ -582,10 +591,7 @@ function NiriColumnPreview({
   }, [failedKey, isNewTabUrl, maskedSerpQuery, retrySeqZero, seq, snapshotKey]);
 
   const canAttemptSnapshot =
-    !isNewTabUrl &&
-    !maskedSerpQuery &&
-    failedKey !== snapshotKey &&
-    (seq > 0 || !tab.loading);
+    !isNewTabUrl && !maskedSerpQuery && failedKey !== snapshotKey && (seq > 0 || !tab.loading);
   const baseSrc = canAttemptSnapshot ? buildBrowserTabSnapshotUrl(tab) : null;
   const snapshotSrc = baseSrc && retrySeqZero > 0 ? `${baseSrc}&r=${retrySeqZero}` : baseSrc;
   const showImage = Boolean(snapshotSrc) && loadedKey === snapshotKey;
@@ -632,9 +638,7 @@ function NiriColumnPreview({
               <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={18} />
             )}
           </span>
-          <span className="hi0-browser-niri-placeholder__host">
-            {maskedSerpQuery || hostLabel}
-          </span>
+          <span className="hi0-browser-niri-placeholder__host">{maskedSerpQuery || hostLabel}</span>
           {(maskedSerpQuery || tab.loading ? t('browser.layout.loadingPreview') : tabLabel) !==
           (maskedSerpQuery || hostLabel) ? (
             <span className="hi0-browser-niri-placeholder__title">
@@ -736,9 +740,9 @@ export function Hi0BrowserWindow({
     () =>
       focusedWaylandKey
         ? (waylandCards.find((item) => item.key === focusedWaylandKey) ?? null)
-        : (tabs.length === 0 && !hasDeliverableCard && !hasTaskWindow && waylandCards.length === 1
-            ? (waylandCards[0] ?? null)
-            : null),
+        : tabs.length === 0 && !hasDeliverableCard && !hasTaskWindow && waylandCards.length === 1
+          ? (waylandCards[0] ?? null)
+          : null,
     [focusedWaylandKey, hasDeliverableCard, hasTaskWindow, tabs.length, waylandCards],
   );
   const totalCanvasCards =
@@ -809,10 +813,7 @@ export function Hi0BrowserWindow({
   const isNiriStripMode = isSpatialContinuousStage && effectiveLayout === 'single';
   const isActiveTabMaskedSerp =
     effectiveLayout === 'overview' && Boolean(extractAutomatedSerpQuery(activeTab?.url));
-  const isNewTab =
-    !showInstallGuide &&
-    Boolean(activeTab) &&
-    isNewTabBrowserUrl(activeTab?.url);
+  const isNewTab = !showInstallGuide && Boolean(activeTab) && isNewTabBrowserUrl(activeTab?.url);
   const showNewTabOverlay = isNewTab && !agentControlActive;
   const isLoading = !isWaylandSpotlight && Boolean(activeTab?.loading);
 
@@ -991,12 +992,7 @@ export function Hi0BrowserWindow({
       map.set(id, dims);
     }
     return map;
-  }, [
-    intrinsicDeliverableDims,
-    spatialStageMode,
-    stripReferenceLayout,
-    waylandCards,
-  ]);
+  }, [intrinsicDeliverableDims, spatialStageMode, stripReferenceLayout, waylandCards]);
 
   const spatialLayout = useMemo(() => {
     if (isNiriStripMode && stripReferenceLayout) {
@@ -1010,9 +1006,7 @@ export function Hi0BrowserWindow({
       : undefined;
     if (isSpotlightLayout && singleSpotlightDeliverable) {
       const heroId = makeSpatialDeliverableCardId(singleSpotlightDeliverable.outputId);
-      const orderedSourceTabIds = canvasCardIds.filter((id) =>
-        tabs.some((tab) => tab.id === id),
-      );
+      const orderedSourceTabIds = canvasCardIds.filter((id) => tabs.some((tab) => tab.id === id));
       return computeSpotlightCanvasLayout(
         orderedSourceTabIds,
         heroId,
@@ -1054,9 +1048,8 @@ export function Hi0BrowserWindow({
   }, [effectiveDeliverables, spatialLayout.cards]);
   const activeSpatialCard = useMemo(
     () =>
-      (activeTab
-        ? spatialLayout.cards.find((card) => card.tabId === activeTab.id)
-        : undefined) ?? null,
+      (activeTab ? spatialLayout.cards.find((card) => card.tabId === activeTab.id) : undefined) ??
+      null,
     [activeTab, spatialLayout.cards],
   );
   const effectiveHighlightedSourceUrl = localHoveredSourceUrl ?? highlightedSourceUrl;
@@ -1197,6 +1190,7 @@ export function Hi0BrowserWindow({
     setManualCamera(next);
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useEffect(() => {
     if (editingUrl) {
       setDraftUrl(display.editable);
@@ -1208,6 +1202,7 @@ export function Hi0BrowserWindow({
   }, [editingUrl]);
 
   // Reset per-tab ephemeral UI when switching active tab
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setEditingUrl(false);
     setNewTabQuery('');
@@ -1217,6 +1212,7 @@ export function Hi0BrowserWindow({
 
   // Auto-focus the New Tab large search input when opening or returning to a fresh tab in 1:1 Focus mode,
   // and blur it when zooming out to 2D Overview so inactive overview thumbnails never keep a blue focus ring.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (effectiveLayout !== 'single' || isWaylandSpotlight) {
       if (
@@ -1235,16 +1231,10 @@ export function Hi0BrowserWindow({
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [
-    showNewTabOverlay,
-    effectiveLayout,
-    isWaylandSpotlight,
-    focused,
-    editingUrl,
-    activeTab?.id,
-  ]);
+  }, [showNewTabOverlay, effectiveLayout, isWaylandSpotlight, focused, editingUrl, activeTab?.id]);
 
   // Show ephemeral download pill for newly completed downloads
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally keyed to specific property rather than full object identity
   useEffect(() => {
     if (!lastDownload || lastDownload.id === initialDownloadIdRef.current) return;
     initialDownloadIdRef.current = lastDownload.id;
@@ -1256,6 +1246,7 @@ export function Hi0BrowserWindow({
   }, [lastDownload?.id]);
 
   // Measure stage track size so Niri Strip & Spatial Overview Canvas camera adapts seamlessly to window resizes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useLayoutEffect(() => {
     const track = stageTrackRef.current;
     if (!track) return;
@@ -1263,7 +1254,9 @@ export function Hi0BrowserWindow({
       const w = Math.round(track.clientWidth);
       const h = Math.round(track.clientHeight);
       if (w >= 120 && h >= 100) {
-        setMeasuredStageSize((prev) => (prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+        setMeasuredStageSize((prev) =>
+          prev && prev.width === w && prev.height === h ? prev : { width: w, height: h },
+        );
       }
     };
     syncSize();
@@ -1298,7 +1291,13 @@ export function Hi0BrowserWindow({
         setPreferredLayout('overview');
       }
     }
-  }, [agentControlActive, resolvedPreferredLayout, setPreferredLayout, tabs.length, totalCanvasCards]);
+  }, [
+    agentControlActive,
+    resolvedPreferredLayout,
+    setPreferredLayout,
+    tabs.length,
+    totalCanvasCards,
+  ]);
 
   // Automatically re-frame when Deliverable enters Output Spotlight (document arrives)
   const prevSpotlightRef = useRef(isSpotlightLayout);
@@ -1393,7 +1392,11 @@ export function Hi0BrowserWindow({
   // - In Niri Strip Focus (`isNiriStripMode`): pinch-out zooms out to 2D Overview, and horizontal
   //   trackpad swipe on margins/headers/peeking cards steps smoothly along the strip!
   useEffect(() => {
-    if ((!isNiriStripMode && effectiveLayout !== 'overview') || showInstallGuide || focusedDeliverable) {
+    if (
+      (!isNiriStripMode && effectiveLayout !== 'overview') ||
+      showInstallGuide ||
+      focusedDeliverable
+    ) {
       return;
     }
     const track = stageTrackRef.current;
@@ -1886,6 +1889,7 @@ export function Hi0BrowserWindow({
   const onWaylandProjectionChangeRef = useRef(onWaylandProjectionChange);
   onWaylandProjectionChangeRef.current = onWaylandProjectionChange;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: omitted render-scope helpers/refs are intentionally excluded from hook dependencies
   useLayoutEffect(() => {
     const emit = onWaylandProjectionChangeRef.current;
     if (!emit) return;
@@ -1922,13 +1926,9 @@ export function Hi0BrowserWindow({
         const screenX = offsetX + activeCamera.translateX + card.x * activeCamera.scale;
         const screenY = offsetY + activeCamera.translateY + card.bodyY * activeCamera.scale;
         const interactive =
-          effectiveLayout === 'single' &&
-          !focusedDeliverable &&
-          focusedWaylandCard?.key === w.key;
+          effectiveLayout === 'single' && !focusedDeliverable && focusedWaylandCard?.key === w.key;
         const isNewlyMountedInMultiStrip =
-          !prevKeys.has(w.key) &&
-          prevCam !== null &&
-          totalCanvasCards >= 2;
+          !prevKeys.has(w.key) && prevCam !== null && totalCanvasCards >= 2;
         placements.set(w.key, {
           screenX,
           screenY,
@@ -2030,9 +2030,7 @@ export function Hi0BrowserWindow({
 
     if (effectiveLayout !== 'overview') return;
     const isMiddleDrag = ev.button === 1;
-    const isBackgroundDrag =
-      ev.button === 0 &&
-      !target?.closest('.hi0-browser-spatial-card');
+    const isBackgroundDrag = ev.button === 0 && !target?.closest('.hi0-browser-spatial-card');
     if (!isMiddleDrag && !isBackgroundDrag) return;
 
     ev.preventDefault();
@@ -2104,7 +2102,10 @@ export function Hi0BrowserWindow({
     const origY = rect.y;
 
     const onMove = (mv: PointerEvent) => {
-      const nextX = Math.max(80 - rect.width, Math.min(window.innerWidth - 120, origX + (mv.clientX - startX)));
+      const nextX = Math.max(
+        80 - rect.width,
+        Math.min(window.innerWidth - 120, origX + (mv.clientX - startX)),
+      );
       const nextY = Math.max(60, Math.min(window.innerHeight - 120, origY + (mv.clientY - startY)));
       onRectChange({ ...rect, x: nextX, y: nextY });
     };
@@ -2441,7 +2442,9 @@ export function Hi0BrowserWindow({
                   <span className="hi0-browser-url-host">
                     {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
                   </span>
-                  {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
+                  {display.path ? (
+                    <span className="hi0-browser-url-path">{display.path}</span>
+                  ) : null}
                 </button>
               )}
             </div>
@@ -2480,7 +2483,12 @@ export function Hi0BrowserWindow({
                   }}
                 >
                   <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                    <path d="M2.25 7h9.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                    <path
+                      d="M2.25 7h9.5"
+                      stroke="currentColor"
+                      strokeWidth="1.35"
+                      strokeLinecap="round"
+                    />
                   </svg>
                 </button>
               ) : null}
@@ -2504,11 +2512,27 @@ export function Hi0BrowserWindow({
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
-                    <rect x="2" y="4.25" width="7.25" height="7.25" rx="1.45" stroke="currentColor" strokeWidth="1.3" />
+                    <rect
+                      x="2"
+                      y="4.25"
+                      width="7.25"
+                      height="7.25"
+                      rx="1.45"
+                      stroke="currentColor"
+                      strokeWidth="1.3"
+                    />
                   </svg>
                 ) : (
                   <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                    <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
+                    <rect
+                      x="2.25"
+                      y="2.25"
+                      width="9.5"
+                      height="9.5"
+                      rx="1.75"
+                      stroke="currentColor"
+                      strokeWidth="1.35"
+                    />
                   </svg>
                 )}
               </button>
@@ -2554,7 +2578,12 @@ export function Hi0BrowserWindow({
                 }}
               >
                 <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                  <path d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                  <path
+                    d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinecap="round"
+                  />
                 </svg>
               </button>
             </div>
@@ -2629,9 +2658,7 @@ export function Hi0BrowserWindow({
               }}
             >
               <Copy size={13.5} strokeWidth={1.85} aria-hidden="true" />
-              <span className="hi0-browser-menu__item-label">
-                {t('browser.context.copyText')}
-              </span>
+              <span className="hi0-browser-menu__item-label">{t('browser.context.copyText')}</span>
             </button>
           ) : null}
 
@@ -2704,7 +2731,11 @@ export function Hi0BrowserWindow({
       {/* Direct edge-to-edge live browser surface or Niri scrollable horizontal strip / overview */}
       <div className="hi0-browser-viewport" data-layout={effectiveLayout}>
         {showInstallGuide ? (
-          <div className="hi0-browser-guide" role="region" aria-label={t('browser.installGuide.title')}>
+          <div
+            className="hi0-browser-guide"
+            role="region"
+            aria-label={t('browser.installGuide.title')}
+          >
             <div className="hi0-browser-guide__card">
               <div className="hi0-browser-guide__icon" aria-hidden="true">
                 <Globe size={24} strokeWidth={1.7} />
@@ -2738,7 +2769,11 @@ export function Hi0BrowserWindow({
                     Promise.resolve(onRetryAvailability()).finally(() => setRechecking(false));
                   }}
                 >
-                  <RefreshCw size={13} className={rechecking ? 'hi0-spin' : undefined} aria-hidden="true" />
+                  <RefreshCw
+                    size={13}
+                    className={rechecking ? 'hi0-spin' : undefined}
+                    aria-hidden="true"
+                  />
                   <span>{t('browser.installGuide.recheck')}</span>
                 </button>
               ) : null}
@@ -2757,7 +2792,9 @@ export function Hi0BrowserWindow({
               onDismiss={() => {
                 const dismissedId = focusedDeliverableItem.outputId;
                 const remaining = effectiveDeliverables.filter((d) => d.outputId !== dismissedId);
-                setFocusedDeliverableId(remaining.length > 0 ? (remaining[remaining.length - 1]?.outputId ?? null) : null);
+                setFocusedDeliverableId(
+                  remaining.length > 0 ? (remaining[remaining.length - 1]?.outputId ?? null) : null,
+                );
                 onDismissSpatialDeliverable?.(dismissedId);
               }}
               onHoverSourceUrl={setLocalHoveredSourceUrl}
@@ -2906,7 +2943,9 @@ export function Hi0BrowserWindow({
                           key={tab.id}
                           className="hi0-browser-spatial-card"
                           data-spatial-card-id={tab.id}
-                          data-active={String(isFocusedOnStrip || (effectiveLayout === 'overview' && isActive))}
+                          data-active={String(
+                            isFocusedOnStrip || (effectiveLayout === 'overview' && isActive),
+                          )}
                           data-strip-focused={isFocusedOnStrip ? 'true' : undefined}
                           data-strip-neighbor={isStripNeighbor ? 'true' : undefined}
                           data-single-enter={
@@ -2941,10 +2980,13 @@ export function Hi0BrowserWindow({
                                     : {}),
                                 }
                           }
-                          onPointerEnter={isReceded ? () => setHoveredRecededTabId(tab.id) : undefined}
+                          onPointerEnter={
+                            isReceded ? () => setHoveredRecededTabId(tab.id) : undefined
+                          }
                           onPointerLeave={
                             isReceded
-                              ? () => setHoveredRecededTabId((prev) => (prev === tab.id ? null : prev))
+                              ? () =>
+                                  setHoveredRecededTabId((prev) => (prev === tab.id ? null : prev))
                               : undefined
                           }
                         >
@@ -3624,8 +3666,7 @@ export function Hi0BrowserWindow({
                       const cardPlacement = deliverableCardsByOutputId.get(item.outputId);
                       if (!cardPlacement) return null;
                       const cardId = makeSpatialDeliverableCardId(item.outputId);
-                      const isStripFocusedCard =
-                        isNiriStripMode && focusedStripCardId === cardId;
+                      const isStripFocusedCard = isNiriStripMode && focusedStripCardId === cardId;
                       return (
                         <SpatialDeliverableCard
                           key={item.outputId}
@@ -3700,7 +3741,8 @@ export function Hi0BrowserWindow({
                       : undefined
                   }
                   data-spotlight-receded={
-                    effectiveLayout === 'overview' && activeSpatialCard?.spotlightRole === 'reference'
+                    effectiveLayout === 'overview' &&
+                    activeSpatialCard?.spotlightRole === 'reference'
                       ? 'true'
                       : undefined
                   }
@@ -3718,7 +3760,9 @@ export function Hi0BrowserWindow({
                     isSpatialContinuousStage
                       ? activeSpatialCard !== null &&
                           !(effectiveLayout === 'overview' && isActiveTabMaskedSerp)
-                      : (!isWaylandSpotlight && effectiveLayout === 'single' && Boolean(activeTab)) ||
+                      : (!isWaylandSpotlight &&
+                          effectiveLayout === 'single' &&
+                          Boolean(activeTab)) ||
                           (effectiveLayout === 'overview' &&
                             activeSpatialCard !== null &&
                             !isActiveTabMaskedSerp),
@@ -3738,7 +3782,9 @@ export function Hi0BrowserWindow({
                         : { display: 'none' }
                       : isWaylandSpotlight
                         ? { display: 'none' }
-                        : effectiveLayout === 'overview' && activeSpatialCard && !isActiveTabMaskedSerp
+                        : effectiveLayout === 'overview' &&
+                            activeSpatialCard &&
+                            !isActiveTabMaskedSerp
                           ? {
                               left: `${activeSpatialCard.x}px`,
                               top: `${activeSpatialCard.bodyY}px`,
@@ -3816,57 +3862,54 @@ export function Hi0BrowserWindow({
 
                   {/* Minimalist New Tab Start Surface: ONLY the large centered search/URL box */}
                   {showNewTabOverlay ? (
-                    <div
-                      className="hi0-browser-newtab"
-                      onPointerDown={() => onFocus()}
-                    >
-                    <form
-                      className="hi0-browser-newtab__form"
-                      onSubmit={handleSubmitNewTabSearch}
-                      onPointerDown={(ev) => ev.stopPropagation()}
-                    >
-                      <label htmlFor={newTabInputId} className="hi0-sr-only">
-                        {t('browser.urlPlaceholder')}
-                      </label>
-                      <span className="hi0-browser-newtab__icon" aria-hidden="true">
-                        <Search size={17} strokeWidth={1.9} />
-                      </span>
-                      <input
-                        id={newTabInputId}
-                        ref={newTabInputRef}
-                        type="text"
-                        className="hi0-browser-newtab__input"
-                        value={newTabQuery}
-                        placeholder={t('browser.urlPlaceholder')}
-                        autoComplete="off"
-                        spellCheck={false}
-                        onChange={(ev) => {
-                          setNewTabQuery(ev.target.value);
-                          if (navigationError) onDismissNavigationError?.();
-                        }}
-                        onKeyDown={(ev) => {
-                          ev.stopPropagation();
-                          if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
-                            ev.preventDefault();
-                          }
-                        }}
-                        onKeyUp={(ev) => ev.stopPropagation()}
-                      />
-                      <button
-                        type="submit"
-                        className="hi0-browser-newtab__submit"
-                        data-ready={String(newTabQuery.trim().length > 0)}
-                        aria-label={t('browser.go')}
-                        title={t('browser.go')}
+                    <div className="hi0-browser-newtab" onPointerDown={() => onFocus()}>
+                      <form
+                        className="hi0-browser-newtab__form"
+                        onSubmit={handleSubmitNewTabSearch}
+                        onPointerDown={(ev) => ev.stopPropagation()}
                       >
-                        <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
-                      </button>
-                    </form>
-                  </div>
-                ) : null}
+                        <label htmlFor={newTabInputId} className="hi0-sr-only">
+                          {t('browser.urlPlaceholder')}
+                        </label>
+                        <span className="hi0-browser-newtab__icon" aria-hidden="true">
+                          <Search size={17} strokeWidth={1.9} />
+                        </span>
+                        <input
+                          id={newTabInputId}
+                          ref={newTabInputRef}
+                          type="text"
+                          className="hi0-browser-newtab__input"
+                          value={newTabQuery}
+                          placeholder={t('browser.urlPlaceholder')}
+                          autoComplete="off"
+                          spellCheck={false}
+                          onChange={(ev) => {
+                            setNewTabQuery(ev.target.value);
+                            if (navigationError) onDismissNavigationError?.();
+                          }}
+                          onKeyDown={(ev) => {
+                            ev.stopPropagation();
+                            if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
+                              ev.preventDefault();
+                            }
+                          }}
+                          onKeyUp={(ev) => ev.stopPropagation()}
+                        />
+                        <button
+                          type="submit"
+                          className="hi0-browser-newtab__submit"
+                          data-ready={String(newTabQuery.trim().length > 0)}
+                          aria-label={t('browser.go')}
+                          title={t('browser.go')}
+                        >
+                          <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
+                        </button>
+                      </form>
+                    </div>
+                  ) : null}
 
-                {viewportOverlay}
-              </div>
+                  {viewportOverlay}
+                </div>
               </div>
             </div>
 
@@ -3903,11 +3946,26 @@ export function Hi0BrowserWindow({
 
       {!maximized && !isFullscreenOverview && !spatialStageMode && (
         <>
-          <div className="hi0-browser-resize hi0-browser-resize--e" onPointerDown={startResize('e')} />
-          <div className="hi0-browser-resize hi0-browser-resize--w" onPointerDown={startResize('w')} />
-          <div className="hi0-browser-resize hi0-browser-resize--s" onPointerDown={startResize('s')} />
-          <div className="hi0-browser-resize hi0-browser-resize--se" onPointerDown={startResize('se')} />
-          <div className="hi0-browser-resize hi0-browser-resize--sw" onPointerDown={startResize('sw')} />
+          <div
+            className="hi0-browser-resize hi0-browser-resize--e"
+            onPointerDown={startResize('e')}
+          />
+          <div
+            className="hi0-browser-resize hi0-browser-resize--w"
+            onPointerDown={startResize('w')}
+          />
+          <div
+            className="hi0-browser-resize hi0-browser-resize--s"
+            onPointerDown={startResize('s')}
+          />
+          <div
+            className="hi0-browser-resize hi0-browser-resize--se"
+            onPointerDown={startResize('se')}
+          />
+          <div
+            className="hi0-browser-resize hi0-browser-resize--sw"
+            onPointerDown={startResize('sw')}
+          />
         </>
       )}
     </div>

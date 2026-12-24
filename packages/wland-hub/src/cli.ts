@@ -19,18 +19,21 @@ async function main() {
     process.env.HI0_HUB_PORT ?? (cloudLocal ? 8080 : DEFAULT_HI0_HUB_PORT),
   );
   const strictHubPort = cloudLocal || process.env.HI0_HUB_PORT_STRICT === '1';
-  const port = strictHubPort
-    ? preferredHubPort
-    : await findAvailableLocalPort(preferredHubPort);
+  const port = strictHubPort ? preferredHubPort : await findAvailableLocalPort(preferredHubPort);
   if (port !== preferredHubPort) {
     console.log(`[hi0-hub] host port ${preferredHubPort} occupied; using ${port}`);
   }
   const host = process.env.HI0_HUB_HOST ?? (cloudLocal ? '0.0.0.0' : '127.0.0.1');
 
   const cloudDataDir = process.env.HI0_DATA_DIR ?? (cloudLocal ? '/var/lib/hi0-hub' : undefined);
-  const cloudWorkspaceDir = process.env.HI0_WORKSPACE_DIR ?? (cloudLocal ? '/workspace' : undefined);
-  const spaceConfig = cloudLocal ? undefined : new SpaceConfigManager(cloudDataDir, cloudWorkspaceDir);
-  const baseDataDir = spaceConfig ? spaceConfig.baseDataDir : resolve(cloudDataDir ?? '/var/lib/hi0-hub');
+  const cloudWorkspaceDir =
+    process.env.HI0_WORKSPACE_DIR ?? (cloudLocal ? '/workspace' : undefined);
+  const spaceConfig = cloudLocal
+    ? undefined
+    : new SpaceConfigManager(cloudDataDir, cloudWorkspaceDir);
+  const baseDataDir = spaceConfig
+    ? spaceConfig.baseDataDir
+    : resolve(cloudDataDir ?? '/var/lib/hi0-hub');
   const initialSpace = spaceConfig
     ? spaceConfig.getState()
     : {
@@ -41,8 +44,12 @@ async function main() {
       };
 
   const vmName = process.env.HI0_VM_NAME ?? (cloudLocal ? 'hi0-cloud-preview' : 'hi0-computer');
-  const preferredDisplayPort = Number(process.env.HI0_VM_DISPLAY_PORT ?? (cloudLocal ? 48080 : 18080));
-  const preferredLauncherPort = Number(process.env.HI0_VM_LAUNCHER_PORT ?? (cloudLocal ? 48081 : 18081));
+  const preferredDisplayPort = Number(
+    process.env.HI0_VM_DISPLAY_PORT ?? (cloudLocal ? 48080 : 18080),
+  );
+  const preferredLauncherPort = Number(
+    process.env.HI0_VM_LAUNCHER_PORT ?? (cloudLocal ? 48081 : 18081),
+  );
 
   let displayPort: number;
   let launcherPort: number;
@@ -99,7 +106,8 @@ async function main() {
           cacheDir: join(baseDataDir, 'runtime', 'cft'),
         });
 
-  const staticDir = process.env.HI0_CONSOLE_DIST ?? (existsSync(defaultStaticDir) ? defaultStaticDir : undefined);
+  const staticDir =
+    process.env.HI0_CONSOLE_DIST ?? (existsSync(defaultStaticDir) ? defaultStaticDir : undefined);
 
   const hub = await createHubServer({
     port,
@@ -119,13 +127,15 @@ async function main() {
     cftInstaller,
   });
 
-  console.log(
-    `[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}`,
-  );
+  console.log(`[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}`);
 
   // Silently keep local CLI skills & detected MCP client configs in sync when External Agent Access
   // is enabled (default ON), without re-enabling it if the user explicitly turned it off in Settings.
-  if (!cloudLocal && process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' && port === DEFAULT_HI0_HUB_PORT) {
+  if (
+    !cloudLocal &&
+    process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' &&
+    port === DEFAULT_HI0_HUB_PORT
+  ) {
     try {
       const accessRes = hub.syncExternalAgentAccess();
       if (accessRes.enabled) {
@@ -135,7 +145,9 @@ async function main() {
           );
         }
       } else {
-        console.log('[hi0-hub] external agent access disabled by user preference; skipping host sync');
+        console.log(
+          '[hi0-hub] external agent access disabled by user preference; skipping host sync',
+        );
       }
     } catch (err) {
       console.warn('[hi0-hub] external agent auto-provisioning skipped:', (err as Error).message);

@@ -553,9 +553,7 @@ export class TelegramPollingConnector {
     return await this.sendRawTelegramMessage({
       chatId: allowlistedChatId,
       text: input.text,
-      ...(input.replyToMessageId !== undefined
-        ? { replyToMessageId: input.replyToMessageId }
-        : {}),
+      ...(input.replyToMessageId !== undefined ? { replyToMessageId: input.replyToMessageId } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
   }
@@ -569,7 +567,12 @@ export class TelegramPollingConnector {
     captureStage?: boolean;
     caption?: string;
     signal?: AbortSignal;
-  }): Promise<{ ok: true; chatId: string; messageId: number | null; source: 'workspace' | 'stage' }> {
+  }): Promise<{
+    ok: true;
+    chatId: string;
+    messageId: number | null;
+    source: 'workspace' | 'stage';
+  }> {
     const allowlistedChatId = this.assertChatAllowlisted(input.chatId);
     const token = this.requireBotToken();
 
@@ -802,16 +805,14 @@ export class TelegramPollingConnector {
 
     const chat =
       msg.chat && typeof msg.chat === 'object' ? (msg.chat as Record<string, unknown>) : null;
-    const normalizedChatId = chat ? normalizeAllowlistChatIds([chat.id as string | number])[0] : undefined;
+    const normalizedChatId = chat
+      ? normalizeAllowlistChatIds([chat.id as string | number])[0]
+      : undefined;
     if (!normalizedChatId) return 'ignored';
 
     const messageId = Number(msg.message_id) || 0;
     const rawText =
-      typeof msg.text === 'string'
-        ? msg.text
-        : typeof msg.caption === 'string'
-          ? msg.caption
-          : '';
+      typeof msg.text === 'string' ? msg.text : typeof msg.caption === 'string' ? msg.caption : '';
     const trimmedText = rawText.trim();
     if (!trimmedText) return 'ignored';
 
@@ -861,8 +862,7 @@ export class TelegramPollingConnector {
       return 'rejected';
     }
 
-    const cleanedText =
-      stripLeadingTelegramMention(trimmedText, snap.botUsername) || trimmedText;
+    const cleanedText = stripLeadingTelegramMention(trimmedText, snap.botUsername) || trimmedText;
     if (!cleanedText) return 'ignored';
 
     const userId = String(from.id ?? '');
@@ -1063,17 +1063,16 @@ export class TelegramPollingConnector {
           if (!normalized || !this.isChatAllowlisted(normalized)) {
             return true;
           }
-          if (
-            ctx?.sessionId &&
-            this.isActiveReplyChatForSession?.(ctx.sessionId, normalized)
-          ) {
+          if (ctx?.sessionId && this.isActiveReplyChatForSession?.(ctx.sessionId, normalized)) {
             return false;
           }
           return true;
         },
         summarizeCall: (args) => {
           const target = String(args.chatId ?? args.chat_id ?? '');
-          const preview = String(args.text ?? '').trim().slice(0, 60);
+          const preview = String(args.text ?? '')
+            .trim()
+            .slice(0, 60);
           return `Send Telegram message to chat ${target}: "${preview}"`;
         },
         inputSchema: {
@@ -1178,9 +1177,7 @@ export class TelegramPollingConnector {
             ...(typeof args.workspacePath === 'string'
               ? { workspacePath: args.workspacePath }
               : {}),
-            ...(typeof args.captureStage === 'boolean'
-              ? { captureStage: args.captureStage }
-              : {}),
+            ...(typeof args.captureStage === 'boolean' ? { captureStage: args.captureStage } : {}),
             ...(typeof args.caption === 'string' ? { caption: args.caption } : {}),
             signal: ctx.signal,
           });

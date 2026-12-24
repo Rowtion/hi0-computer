@@ -1,14 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useReducedMotion } from 'motion/react';
 import type { ControlState } from '@hi0/protocol';
-import {
-  ArrowUpRight,
-  CheckCircle2,
-  Maximize2,
-  Minus,
-  Square,
-  X,
-} from 'lucide-react';
+import { ArrowUpRight, CheckCircle2, Maximize2, Minus, Square, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { classifyWorkspaceFile } from '../lib/file-types';
@@ -65,10 +58,7 @@ export interface SpatialTaskWindowData {
   ) => Promise<unknown> | void;
   takeoverReason?: string | null;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
-  onDecideApproval?: (
-    id: string,
-    decision: 'approve' | 'deny',
-  ) => Promise<unknown> | void;
+  onDecideApproval?: (id: string, decision: 'approve' | 'deny') => Promise<unknown> | void;
   blockedNotice?: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
   onAllowDomain?: (domain: string) => void;
@@ -98,7 +88,9 @@ function buildOutputThumbUrl(relPath: string, mtimeMs?: number, maxPx = 160): st
   );
 }
 
-function collectEntryFilePaths(step: LiveActivityEntry): Array<{ rawPath: string; title?: string }> {
+function collectEntryFilePaths(
+  step: LiveActivityEntry,
+): Array<{ rawPath: string; title?: string }> {
   const out: Array<{ rawPath: string; title?: string }> = [];
   if (step.deliveredOutputs) {
     for (const d of step.deliveredOutputs) {
@@ -305,7 +297,15 @@ export function SpatialTaskWindowCard({
       stepCount: Math.max(activeHierarchy?.stepCount ?? 0, matchedSteps.length),
       deliverables: deliverables.slice(0, 8),
     };
-  }, [t, task.entries, task.liveHierarchies, task.recentOutputs, task.runId, task.startedAt, task.title]);
+  }, [
+    t,
+    task.entries,
+    task.liveHierarchies,
+    task.recentOutputs,
+    task.runId,
+    task.startedAt,
+    task.title,
+  ]);
 
   const runningStep = useMemo(
     () => primaryRun.allSteps.find((s) => s.status === 'running') ?? null,
@@ -323,9 +323,7 @@ export function SpatialTaskWindowCard({
 
   const ringSegments = useMemo(
     () =>
-      computeRingSegments(
-        primaryRun.phases.length > 0 ? primaryRun.phases : primaryRun.allSteps,
-      ),
+      computeRingSegments(primaryRun.phases.length > 0 ? primaryRun.phases : primaryRun.allSteps),
     [primaryRun.allSteps, primaryRun.phases],
   );
 
@@ -402,9 +400,7 @@ export function SpatialTaskWindowCard({
           )}
         </span>
 
-        <span className="hi0-spatial-deliverable__bar-title">
-          {t('apps.activity')}
-        </span>
+        <span className="hi0-spatial-deliverable__bar-title">{t('apps.activity')}</span>
 
         <span className="hi0-browser-niri-col__spacer" />
 
@@ -501,10 +497,7 @@ export function SpatialTaskWindowCard({
 
         <MacScrollArea className="hi0-spatial-task-window__scroll">
           <div className="hi0-spatial-task-window__sheet">
-            <section
-              className="hi0-act-primary"
-              data-status={task.running ? 'running' : 'ok'}
-            >
+            <section className="hi0-act-primary" data-status={task.running ? 'running' : 'ok'}>
               <header className="hi0-act-primary__head">
                 <div className="hi0-act-primary__heading">
                   <h1 className="hi0-act-primary__title">{primaryRun.title}</h1>
@@ -576,9 +569,7 @@ export function SpatialTaskWindowCard({
                         </span>
                       )}
                       <span className="hi0-act-deliverable__info">
-                        <span className="hi0-act-deliverable__name">
-                          {item.title || item.name}
-                        </span>
+                        <span className="hi0-act-deliverable__name">{item.title || item.name}</span>
                         {item.size > 0 ? (
                           <span className="hi0-act-deliverable__size">
                             {formatByteSize(item.size)}
@@ -622,9 +613,7 @@ export function SpatialTaskWindowCard({
               )}
 
               {!task.running && task.finalSummary ? (
-                <div className="hi0-spatial-task-window__summary">
-                  {task.finalSummary}
-                </div>
+                <div className="hi0-spatial-task-window__summary">{task.finalSummary}</div>
               ) : null}
             </section>
           </div>

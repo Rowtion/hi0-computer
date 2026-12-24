@@ -23,7 +23,9 @@ export async function load(url, context, nextLoad) {
   return nextLoad(url, context);
 }
 `;
-register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
+register(
+  `data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`,
+);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(here, '..');
@@ -178,8 +180,13 @@ test('DesktopEntryLayer Scheme A renders Historical Tasks card with smart titles
       status: 'completed',
       startedAt: 1000,
       endedAt: 2400,
-      inputPreview: JSON.stringify({ command: 'python3 plot_volcano.py --out /workspace/out/fig1_volcano.png' }),
-      outputPreview: JSON.stringify({ stdout: 'Saved /workspace/out/fig1_volcano.png', exitCode: 0 }),
+      inputPreview: JSON.stringify({
+        command: 'python3 plot_volcano.py --out /workspace/out/fig1_volcano.png',
+      }),
+      outputPreview: JSON.stringify({
+        stdout: 'Saved /workspace/out/fig1_volcano.png',
+        exitCode: 0,
+      }),
     },
     outMap,
     'zh-Hans',
@@ -213,7 +220,11 @@ test('DesktopEntryLayer Scheme A renders Historical Tasks card with smart titles
     { w: 1440, h: 900 },
     'tasks',
   );
-  assert.deepEqual(resolved.apps, { x: 26, y: 374 }, 'Apps card must shift cleanly below taller Tasks card');
+  assert.deepEqual(
+    resolved.apps,
+    { x: 26, y: 374 },
+    'Apps card must shift cleanly below taller Tasks card',
+  );
 
   const html = renderToStaticMarkup(
     React.createElement(DesktopEntryLayer, {
@@ -258,10 +269,7 @@ test('DesktopEntryLayer Scheme A renders Historical Tasks card with smart titles
 });
 
 test('App.tsx cuts SpaceOutputsBoard, keeps Quick Look + Historical Tasks panel, and wires Spirit Orb Settings satellite dot', async () => {
-  const css = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/desktop-entries.css'),
-    'utf8',
-  );
+  const css = readFileSync(resolve(consoleRoot, 'src/managed-agent/desktop-entries.css'), 'utf8');
   assert.match(css, /hi0-dcard-slot/);
   assert.match(css, /hi0-dcard__tasks/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
@@ -269,7 +277,11 @@ test('App.tsx cuts SpaceOutputsBoard, keeps Quick Look + Historical Tasks panel,
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /<DesktopEntryLayer\b/);
-  assert.doesNotMatch(appSrc, /<DesktopEdgeSidebar\b/, 'Top-center Dynamic Island notch dropdown must be removed');
+  assert.doesNotMatch(
+    appSrc,
+    /<DesktopEdgeSidebar\b/,
+    'Top-center Dynamic Island notch dropdown must be removed',
+  );
   assert.doesNotMatch(appSrc, /<SpaceOutputsBoard\b/, 'Decorative Outputs Moodboard must be cut');
   assert.match(appSrc, /<SpaceQuickLookOverlay\b/, 'Native Quick Look preview must be preserved');
   assert.match(appSrc, /onOpenSystemSettings=\{\(\) => setSettingsOpen\(true\)\}/);
@@ -291,6 +303,12 @@ test('App.tsx cuts SpaceOutputsBoard, keeps Quick Look + Historical Tasks panel,
       onOpenSystemSettings: () => undefined,
     }),
   );
-  assert.match(orbHtml, /hi0-spirit-orb-kbd-trigger[^>]*data-satellite="keyboard"[^>]*data-side="right"/);
-  assert.match(orbHtml, /hi0-spirit-orb-settings-trigger[^>]*data-satellite="settings"[^>]*data-side="left"/);
+  assert.match(
+    orbHtml,
+    /hi0-spirit-orb-kbd-trigger[^>]*data-satellite="keyboard"[^>]*data-side="right"/,
+  );
+  assert.match(
+    orbHtml,
+    /hi0-spirit-orb-settings-trigger[^>]*data-satellite="settings"[^>]*data-side="left"/,
+  );
 });

@@ -70,6 +70,7 @@ export function NativeAppManager({
 }: NativeAppManagerProps) {
   const { t, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   const openHostLabel = useMemo(() => {
     const os = detectClientHostOs();
     if (os === 'macos') return t('outputs.host.openFinder');

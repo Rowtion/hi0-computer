@@ -6,7 +6,7 @@ import test from 'node:test';
 import type { ManagedSessionEvent } from '@hi0/protocol';
 import {
   ApprovalGateManager,
-   DEFAULT_AGENT_BLUEPRINT_ID,
+  DEFAULT_AGENT_BLUEPRINT_ID,
   ManagedSessionStore,
   SqliteDurableWorld,
   checkApprovalTargetDrift,
@@ -235,7 +235,11 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
 
     store.clearOAuthCredentials('codex');
     assert.equal(store.getPublicConfig().configuredProviders.codex?.oauthConnected, false);
-    store.updateProviderConfig({ activeProvider: 'anthropic', provider: 'anthropic', clearApiKey: true });
+    store.updateProviderConfig({
+      activeProvider: 'anthropic',
+      provider: 'anthropic',
+      clearApiKey: true,
+    });
     assert.equal(store.getPublicConfig().hasApiKey, false);
   } finally {
     store.close();
@@ -409,7 +413,10 @@ test('untrusted boundary defuses tag breakouts and redacts secrets while preserv
   // Approval classification & target drift checks
   assert.equal(classifyToolRisk('read_file', { path: '/workspace/a.ts' }), null);
   assert.equal(classifyToolRisk('shell', { command: 'rm -rf /workspace/build' })?.risk, 'delete');
-  assert.equal(classifyToolRisk('hi0_execute', { script: 'click checkout pay now' })?.risk, 'payment');
+  assert.equal(
+    classifyToolRisk('hi0_execute', { script: 'click checkout pay now' })?.risk,
+    'payment',
+  );
   assert.equal(requiresHumanApproval('delete', 'permissive'), true);
   assert.equal(requiresHumanApproval('install', 'permissive'), false);
   assert.equal(requiresHumanApproval('install', 'strict'), true);

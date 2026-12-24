@@ -58,7 +58,12 @@ function getToolMap(tools: readonly FxAgentHostTool[]): Record<string, FxAgentHo
 
 function asText(res: unknown): string {
   if (typeof res === 'string') return res;
-  if (res && typeof res === 'object' && 'text' in res && typeof (res as FxToolResult).text === 'string') {
+  if (
+    res &&
+    typeof res === 'object' &&
+    'text' in res &&
+    typeof (res as FxToolResult).text === 'string'
+  ) {
     return (res as FxToolResult).text;
   }
   return JSON.stringify(res);
@@ -145,10 +150,7 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
         { path: 'hello.txt', old_string: 'initial', new_string: 'mutated' },
         ctx,
       );
-      const r5 = await tools.write_file!.execute(
-        { path: 'created.txt', content: 'blocked' },
-        ctx,
-      );
+      const r5 = await tools.write_file!.execute({ path: 'created.txt', content: 'blocked' }, ctx);
       const r6 = await tools.shell!.execute({ command: 'echo hi' }, ctx);
 
       for (const res of [r1, r2, r3, r4, r5, r6]) {
@@ -214,7 +216,11 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     }
 
     // 2. Escaping file & directory symlinks
-    for (const symPath of ['escape_file.txt', 'escape_dir/secret.txt', '/workspace/escape_dir/secret.txt']) {
+    for (const symPath of [
+      'escape_file.txt',
+      'escape_dir/secret.txt',
+      '/workspace/escape_dir/secret.txt',
+    ]) {
       const readRes = await tools.read_file!.execute({ path: symPath }, ctx);
       assert.equal(isErrorResult(readRes), true);
       assert.match(asText(readRes), /SANDBOX_SYMLINK_ESCAPED/);
@@ -289,7 +295,9 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     const ctx = makeToolContext();
 
     // Read from read-only linked root succeeds
-    const roRead = asText(await tools.read_file!.execute({ path: '/projects/docs/readme.md' }, ctx));
+    const roRead = asText(
+      await tools.read_file!.execute({ path: '/projects/docs/readme.md' }, ctx),
+    );
     assert.match(roRead, /# Read Only Docs/);
 
     // Write & edit on read-only linked root fail closed
@@ -350,7 +358,10 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
 
     // Explicit start_line & line_count
     const slicePage = asText(
-      await tools.read_file!.execute({ path: '/workspace/sample.txt', start_line: 10, line_count: 3 }, ctx),
+      await tools.read_file!.execute(
+        { path: '/workspace/sample.txt', start_line: 10, line_count: 3 },
+        ctx,
+      ),
     );
     assert.match(slicePage, /10\| line-10\n11\| line-11\n12\| line-12/);
 
@@ -371,10 +382,7 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.equal(imgRes.images[0]?.type, 'image');
     assert.equal(imgRes.images[0]?.mimeType, 'image/png');
     assert.equal((imgRes.images[0] as { mediaType?: string })?.mediaType, 'image/png');
-    assert.equal(
-      (imgRes.images[0] as { data?: string })?.data,
-      TINY_PNG_BYTES.toString('base64'),
-    );
+    assert.equal((imgRes.images[0] as { data?: string })?.data, TINY_PNG_BYTES.toString('base64'));
 
     // Oversized image fails cleanly
     const hugeImgRes = await tools.read_file!.execute({ path: 'huge.png' }, ctx);
@@ -391,7 +399,10 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     writeFileSync(join(ws, 'node_modules', 'pkg', 'index.js'), 'module.exports = {};\n');
 
     for (let i = 0; i < 235; i += 1) {
-      writeFileSync(join(ws, 'src', `file_${String(i).padStart(3, '0')}.ts`), `export const n = ${i};\n`);
+      writeFileSync(
+        join(ws, 'src', `file_${String(i).padStart(3, '0')}.ts`),
+        `export const n = ${i};\n`,
+      );
     }
 
     const tools = getToolMap(
@@ -411,9 +422,7 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.match(allRes, /Showing 200 of 235 total matching files/);
 
     // Explicit pattern naming node_modules finds it
-    const nmRes = asText(
-      await tools.glob_files!.execute({ pattern: 'node_modules/**/*.js' }, ctx),
-    );
+    const nmRes = asText(await tools.glob_files!.execute({ pattern: 'node_modules/**/*.js' }, ctx));
     assert.match(nmRes, /\/workspace\/node_modules\/pkg\/index\.js/);
 
     // Count mode
@@ -453,13 +462,22 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
       ),
     );
     assert.match(literalRes, /\/workspace\/src\/alpha\.ts-1- const a = 1;/);
-    assert.match(literalRes, /\/workspace\/src\/alpha\.ts:2: const special = "a\+b\*\(c\)\?\[0\]";/);
+    assert.match(
+      literalRes,
+      /\/workspace\/src\/alpha\.ts:2: const special = "a\+b\*\(c\)\?\[0\]";/,
+    );
     assert.doesNotMatch(literalRes, /beta\.md/);
 
     // Case-insensitive + files_with_matches + pagination
     const filesRes = asText(
       await tools.grep_files!.execute(
-        { pattern: 'special', case_insensitive: true, mode: 'files_with_matches', head_limit: 1, offset: 1 },
+        {
+          pattern: 'special',
+          case_insensitive: true,
+          mode: 'files_with_matches',
+          head_limit: 1,
+          offset: 1,
+        },
         ctx,
       ),
     );
@@ -654,13 +672,19 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
                       index: 0,
                       id: 'call_read_txt',
                       type: 'function',
-                      function: { name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) },
+                      function: {
+                        name: 'read_file',
+                        arguments: JSON.stringify({ path: 'note.txt' }),
+                      },
                     },
                     {
                       index: 1,
                       id: 'call_read_png',
                       type: 'function',
-                      function: { name: 'read_file', arguments: JSON.stringify({ path: 'logo.png' }) },
+                      function: {
+                        name: 'read_file',
+                        arguments: JSON.stringify({ path: 'logo.png' }),
+                      },
                     },
                   ],
                 },
@@ -690,7 +714,13 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
         `data: ${JSON.stringify({
           id: 'chatcmpl-2',
           object: 'chat.completion.chunk',
-          choices: [{ index: 0, delta: { role: 'assistant', content: 'Verified both text and PNG!' }, finish_reason: null }],
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: 'Verified both text and PNG!' },
+              finish_reason: null,
+            },
+          ],
         })}\n\n`,
         `data: ${JSON.stringify({
           id: 'chatcmpl-2',

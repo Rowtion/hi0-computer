@@ -98,8 +98,7 @@ export function ModelPickerCombobox({
     const needle = trimmedQuery.toLowerCase();
     return models.filter(
       (m) =>
-        m.id.toLowerCase().includes(needle) ||
-        (m.name && m.name.toLowerCase().includes(needle)),
+        m.id.toLowerCase().includes(needle) || (m.name && m.name.toLowerCase().includes(needle)),
     );
   }, [models, trimmedQuery]);
 
@@ -163,6 +162,7 @@ export function ModelPickerCombobox({
     );
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     setHighlightIdx(0);
   }, [trimmedQuery, open]);
@@ -222,11 +222,10 @@ export function ModelPickerCombobox({
     };
   }, [open, updatePortalPosition]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (!open || !listRef.current) return;
-    const highlighted = listRef.current.querySelector<HTMLElement>(
-      '[data-highlighted="true"]',
-    );
+    const highlighted = listRef.current.querySelector<HTMLElement>('[data-highlighted="true"]');
     highlighted?.scrollIntoView({ block: 'nearest' });
   }, [highlightIdx, open]);
 
@@ -239,10 +238,7 @@ export function ModelPickerCombobox({
     triggerRef.current?.focus({ preventScroll: true });
   };
 
-  const liveCount = useMemo(
-    () => models.filter((m) => m.source === 'live').length,
-    [models],
-  );
+  const liveCount = useMemo(() => models.filter((m) => m.source === 'live').length, [models]);
 
   const canPortal = typeof document !== 'undefined';
 

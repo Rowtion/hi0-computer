@@ -138,7 +138,10 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       promptText: '给我讲个简短的冷笑话',
     });
     assert.equal(capturedCalls.length, 1);
-    assert.equal(capturedCalls[0].url, 'https://generativelanguage.googleapis.com/v1beta/decisions');
+    assert.equal(
+      capturedCalls[0].url,
+      'https://generativelanguage.googleapis.com/v1beta/decisions',
+    );
     assert.equal(capturedCalls[0].apiKey, 'test-google-key');
     assert.equal(capturedCalls[0].body.model, GEMINI_DECISION_PRIMARY_MODEL);
     const questions = capturedCalls[0].body.questions as Record<string, { type: string }>;
@@ -448,7 +451,10 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
         if (url.endsWith('/v1beta/decisions')) {
           const routerIn = String(body.input ?? '');
           decisionInputs.push(routerIn);
-          if (routerIn.includes('[Current User Message]\n不对，改完还是有死锁') || routerIn.endsWith('不对，改完还是有死锁')) {
+          if (
+            routerIn.includes('[Current User Message]\n不对，改完还是有死锁') ||
+            routerIn.endsWith('不对，改完还是有死锁')
+          ) {
             return makeDecisionsResponse({
               needs_frontier_model: [0.92, 0.93],
               needs_deep_thinking_effort: [0.88, 0.9],
@@ -515,11 +521,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
             e.type === 'turn.started',
         )
         .map((e) => e.model);
-      assert.deepEqual(startedModels, [
-        'gemini-helium',
-        'gemini-4-neon',
-        'gemini-4-carbon',
-      ]);
+      assert.deepEqual(startedModels, ['gemini-helium', 'gemini-4-neon', 'gemini-4-carbon']);
 
       // BYOK pinned model -> 0 calls to `/v1beta/decisions`
       activeConfig = {
@@ -581,17 +583,32 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     });
     assert.equal(probeRes.ok, true);
     assert.equal(probeRes.verifiedModel, 'auto');
-    assert.equal(probedUrls.some((u) => u.includes('/models/auto:')), false);
-    assert.equal(probedUrls.some((u) => u.includes('/models/gemini-helium:generateContent')), true);
+    assert.equal(
+      probedUrls.some((u) => u.includes('/models/auto:')),
+      false,
+    );
+    assert.equal(
+      probedUrls.some((u) => u.includes('/models/gemini-helium:generateContent')),
+      true,
+    );
     assert.equal(probeRes.models.includes('auto'), true);
 
     // Verify `/v1beta/models` payload filtering & priority ranking (excludes antigravity-preview, *-image, *-computer-use; ranks modern models ahead of legacy 2.5)
     const parsedModels = extractModelInfosFromPayload(
       {
         models: [
-          { name: 'models/antigravity-preview-05-2026', supportedGenerationMethods: ['generateContent'] },
-          { name: 'models/gemini-2.5-computer-use-preview', supportedGenerationMethods: ['generateContent'] },
-          { name: 'models/gemini-2.5-flash-image', supportedGenerationMethods: ['generateContent'] },
+          {
+            name: 'models/antigravity-preview-05-2026',
+            supportedGenerationMethods: ['generateContent'],
+          },
+          {
+            name: 'models/gemini-2.5-computer-use-preview',
+            supportedGenerationMethods: ['generateContent'],
+          },
+          {
+            name: 'models/gemini-2.5-flash-image',
+            supportedGenerationMethods: ['generateContent'],
+          },
           { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
           { name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] },
           { name: 'models/gemini-helium', supportedGenerationMethods: ['generateContent'] },

@@ -2,10 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import type { McpToolName } from '@hi0/protocol';
 import type { GuestExecSpec } from './vm-driver.js';
-import {
-  CODE_MODE_DEFAULT_TIMEOUT_MS,
-  CODE_MODE_MAX_TIMEOUT_MS,
-} from './code-mode-mcp.js';
+import { CODE_MODE_DEFAULT_TIMEOUT_MS, CODE_MODE_MAX_TIMEOUT_MS } from './code-mode-mcp.js';
 import {
   CODE_MODE_DISPATCHER_PY,
   CODE_MODE_EXIT_PREFIX,
@@ -300,8 +297,7 @@ export class CodeModeDispatcher {
       const runIdMatch = headSample.match(/"runId"\s*:\s*"([^"\\]+)"/);
       const reqId = idMatch?.[1];
       const runId =
-        runIdMatch?.[1] ??
-        (this.runs.size === 1 ? this.runs.keys().next().value : undefined);
+        runIdMatch?.[1] ?? (this.runs.size === 1 ? this.runs.keys().next().value : undefined);
       if (reqId && runId) {
         const run = this.runs.get(runId);
         if (run && !run.settled) {
@@ -327,8 +323,7 @@ export class CodeModeDispatcher {
     ) {
       const runIdMatch = headSample.match(/"runId"\s*:\s*"([^"\\]+)"/);
       const runId =
-        runIdMatch?.[1] ??
-        (this.runs.size === 1 ? this.runs.keys().next().value : undefined);
+        runIdMatch?.[1] ?? (this.runs.size === 1 ? this.runs.keys().next().value : undefined);
       const run = runId ? this.runs.get(runId) : undefined;
       if (run && !run.settled) {
         const note = '\n[output line exceeded 4 MiB frame cap and was truncated]\n';
@@ -516,7 +511,12 @@ export class CodeModeDispatcher {
       void run.options
         .onRpcCall({ id: req.id, method: req.method, params: req.params })
         .then((resp) => {
-          if (req.method === '__hi0_deliver__' && resp.ok && resp.data && typeof resp.data === 'object') {
+          if (
+            req.method === '__hi0_deliver__' &&
+            resp.ok &&
+            resp.data &&
+            typeof resp.data === 'object'
+          ) {
             const d = resp.data as { path?: string; title?: string };
             if (d.path && d.title) {
               run.deliveredOutputs.push({ path: d.path, title: d.title });
@@ -563,7 +563,12 @@ export class CodeModeDispatcher {
     if (this.closed) {
       throw new Error('Code Mode dispatcher is closed');
     }
-    if (this.child && this.child.exitCode === null && this.child.signalCode === null && this.readyPromise) {
+    if (
+      this.child &&
+      this.child.exitCode === null &&
+      this.child.signalCode === null &&
+      this.readyPromise
+    ) {
       return this.readyPromise;
     }
 
@@ -698,7 +703,10 @@ export class CodeModeDispatcher {
 
     const timeoutMs = Math.max(
       1_000,
-      Math.min(CODE_MODE_MAX_TIMEOUT_MS, Math.round(options.timeoutMs || CODE_MODE_DEFAULT_TIMEOUT_MS)),
+      Math.min(
+        CODE_MODE_MAX_TIMEOUT_MS,
+        Math.round(options.timeoutMs || CODE_MODE_DEFAULT_TIMEOUT_MS),
+      ),
     );
     const maxRpcCalls = Math.max(1, Math.min(5000, options.maxRpcCalls ?? DEFAULT_MAX_RPC_CALLS));
     const runId = `cm_${++this.nextRunSeq}`;
@@ -767,7 +775,8 @@ export class CodeModeDispatcher {
                         ? `hi0_execute timed out after ${Math.round(timeoutMs / 1000)}s`
                         : run.aborted
                           ? run.abortedReason || 'Execution aborted because human took control'
-                          : run.stderrTail.trim().slice(-400) || `Script exited with code ${exitCode}`,
+                          : run.stderrTail.trim().slice(-400) ||
+                            `Script exited with code ${exitCode}`,
                     },
                   }
                 : {}),
@@ -793,7 +802,9 @@ export class CodeModeDispatcher {
         language: options.language,
         code: options.code,
         cwd: options.cwd,
-        ...(options.extraEnv && Object.keys(options.extraEnv).length > 0 ? { extraEnv: options.extraEnv } : {}),
+        ...(options.extraEnv && Object.keys(options.extraEnv).length > 0
+          ? { extraEnv: options.extraEnv }
+          : {}),
       });
       if (!sent) {
         run.finish(null, { code: 'EXEC_FAILED', message: 'Failed to dispatch Code Mode run' });

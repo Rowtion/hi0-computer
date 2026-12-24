@@ -12,10 +12,7 @@ import {
   verifyWindowsInstallerPe,
 } from '../src/app-updater.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
-import {
-  findWinStorePackageFamilyName,
-  HostMcpRegistry,
-} from '../src/host-mcp.js';
+import { findWinStorePackageFamilyName, HostMcpRegistry } from '../src/host-mcp.js';
 import {
   buildHostBrowserLaunchArgs,
   HOST_BROWSER_DISABLED_FEATURES,
@@ -64,8 +61,14 @@ test('platform helpers handle Windows base paths, drive roots, and case-insensit
   assert.equal(isWindowsDriveRoot('d:'), true);
   assert.equal(isWindowsDriveRoot('C:\\Users\\Alice'), false);
 
-  assert.equal(isPathEqualOrInside('c:\\users\\alice\\hi0\\out\\a.txt', 'C:\\Users\\Alice\\Hi0', 'win32'), true);
-  assert.equal(isPathEqualOrInside('C:\\Users\\Alice\\Hi0-Other\\a.txt', 'C:\\Users\\Alice\\Hi0', 'win32'), false);
+  assert.equal(
+    isPathEqualOrInside('c:\\users\\alice\\hi0\\out\\a.txt', 'C:\\Users\\Alice\\Hi0', 'win32'),
+    true,
+  );
+  assert.equal(
+    isPathEqualOrInside('C:\\Users\\Alice\\Hi0-Other\\a.txt', 'C:\\Users\\Alice\\Hi0', 'win32'),
+    false,
+  );
 });
 
 test('isSensitiveHostRoot blocks Windows system, drive root, and credential directories case-insensitively', () => {
@@ -84,8 +87,14 @@ test('isSensitiveHostRoot blocks Windows system, drive root, and credential dire
   assert.equal(isSensitiveHostRoot('c:\\windows\\system32', opts), true);
   assert.equal(isSensitiveHostRoot('C:\\Program Files\\Hi0', opts), true);
   assert.equal(isSensitiveHostRoot('c:\\users\\alice', opts), true);
-  assert.equal(isSensitiveHostRoot('c:\\users\\alice\\appdata\\roaming\\microsoft\\protect', opts), true);
-  assert.equal(isSensitiveHostRoot('C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data', opts), true);
+  assert.equal(
+    isSensitiveHostRoot('c:\\users\\alice\\appdata\\roaming\\microsoft\\protect', opts),
+    true,
+  );
+  assert.equal(
+    isSensitiveHostRoot('C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data', opts),
+    true,
+  );
   assert.equal(isSensitiveHostRoot('C:\\Users\\Alice\\Hi0', opts), false);
   assert.equal(isSensitiveHostRoot('D:\\Projects\\Demo', opts), false);
 });
@@ -104,7 +113,10 @@ test('isDirectoryEmpty ignores Windows Explorer metadata files (desktop.ini, Thu
 });
 
 test('decodeWslOutput decodes UTF-16LE with BOM, UTF-16LE without BOM, and UTF-8 cleanly', () => {
-  const withBom = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Hi0Computer\r\nUbuntu\r\n', 'utf16le')]);
+  const withBom = Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('Hi0Computer\r\nUbuntu\r\n', 'utf16le'),
+  ]);
   assert.equal(decodeWslOutput(withBom), 'Hi0Computer\nUbuntu\n');
 
   const noBom = Buffer.from('Default Version: 2\r\n', 'utf16le');
@@ -271,7 +283,10 @@ test('WslVmDriver inspects distros, handles reboot diagnostics, imports rootfs, 
     assert.equal(diag.needsReboot, true);
 
     // Chinese/space workspace path is base64-encoded for GBK/CP936 immunity
-    assert.equal(normalizeWindowsDrivePath('C:\\Users\\张三\\My Hi0 Space'), 'C:\\Users\\张三\\My Hi0 Space');
+    assert.equal(
+      normalizeWindowsDrivePath('C:\\Users\\张三\\My Hi0 Space'),
+      'C:\\Users\\张三\\My Hi0 Space',
+    );
     const cjkSpaceDir = join(dir, '张三', 'My Hi0 Space');
     mkdirSync(cjkSpaceDir, { recursive: true });
     const cjkSpaceDriver = new WslVmDriver({
@@ -481,9 +496,18 @@ test('RuntimeBootstrapManager resolves multi-platform manifest entries for Windo
 
 test('selectReleaseDownloadAsset picks platform-specific installers cleanly', () => {
   const assets = [
-    { name: 'Hi0-0.2.0-arm64.dmg', browser_download_url: 'https://example.com/Hi0-0.2.0-arm64.dmg' },
-    { name: 'Hi0-0.2.0-win-x64-setup.exe', browser_download_url: 'https://example.com/Hi0-0.2.0-win-x64-setup.exe' },
-    { name: 'Hi0-0.2.0-win-arm64-setup.exe', browser_download_url: 'https://example.com/Hi0-0.2.0-win-arm64-setup.exe' },
+    {
+      name: 'Hi0-0.2.0-arm64.dmg',
+      browser_download_url: 'https://example.com/Hi0-0.2.0-arm64.dmg',
+    },
+    {
+      name: 'Hi0-0.2.0-win-x64-setup.exe',
+      browser_download_url: 'https://example.com/Hi0-0.2.0-win-x64-setup.exe',
+    },
+    {
+      name: 'Hi0-0.2.0-win-arm64-setup.exe',
+      browser_download_url: 'https://example.com/Hi0-0.2.0-win-arm64-setup.exe',
+    },
   ];
   assert.equal(
     selectReleaseDownloadAsset(assets, 'win32', 'x64')?.name,
@@ -493,10 +517,7 @@ test('selectReleaseDownloadAsset picks platform-specific installers cleanly', ()
     selectReleaseDownloadAsset(assets, 'win32', 'arm64')?.name,
     'Hi0-0.2.0-win-arm64-setup.exe',
   );
-  assert.equal(
-    selectReleaseDownloadAsset(assets, 'darwin', 'arm64')?.name,
-    'Hi0-0.2.0-arm64.dmg',
-  );
+  assert.equal(selectReleaseDownloadAsset(assets, 'darwin', 'arm64')?.name, 'Hi0-0.2.0-arm64.dmg');
 });
 
 test('HostMcpRegistry detects Windows npm shims, LocalAppData IDE binaries, and Microsoft Store MSIX ChatGPT packages', () => {
@@ -546,7 +567,8 @@ test('buildWslInstallPowerShellScript builds offline DISM + official WSL 2 MSI C
     resultPath: "C:\\Users\\O'Brien\\AppData\\Local\\Temp\\hi0-wsl-result.json",
     msiTempPath: "C:\\Users\\O'Brien\\AppData\\Local\\Temp\\hi0-wsl-update.msi",
     needsKernelUpdate: false,
-    preDownloadedMsiPath: "C:\\Users\\O'Brien\\AppData\\Local\\Hi0\\downloads\\wsl-2.7.14.0-x64.msi",
+    preDownloadedMsiPath:
+      "C:\\Users\\O'Brien\\AppData\\Local\\Hi0\\downloads\\wsl-2.7.14.0-x64.msi",
   });
   assert.match(script, /dism\.exe/);
   assert.match(script, /\/get-features/);
@@ -561,7 +583,7 @@ test('buildWslInstallPowerShellScript builds offline DISM + official WSL 2 MSI C
   assert.match(script, /--speed-limit/);
   assert.ok(script.includes(WSL2_KERNEL_UPDATE_MSI_URL));
   assert.ok(script.includes("O''Brien"));
-  assert.ok(script.includes("wsl-2.7.14.0-x64.msi"));
+  assert.ok(script.includes('wsl-2.7.14.0-x64.msi'));
 
   const parsed = parseWslInstallScriptResult(
     '\uFEFF{"ok":true,"needsReboot":true,"method":"microsoft-cdn-msi","exitCode":0,"output":"done"}',

@@ -94,10 +94,7 @@ export interface NeedsYouTrayProps {
   onDismissDomain?: (domain: string) => void;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
   decidingApprovalId?: string | null;
-  onDecideApproval?: (
-    id: string,
-    decision: 'approve' | 'deny',
-  ) => Promise<unknown> | void;
+  onDecideApproval?: (id: string, decision: 'approve' | 'deny') => Promise<unknown> | void;
   onCollapse?: () => void;
 }
 
@@ -177,7 +174,12 @@ export function NeedsYouTray({
     ev: React.MouseEvent | React.KeyboardEvent,
     action: 'answered' | 'declined',
   ) => {
-    if (!isTrustedPhysicalEvent(ev) || !pendingQuestion || !onAnswerQuestion || submittingQuestion) {
+    if (
+      !isTrustedPhysicalEvent(ev) ||
+      !pendingQuestion ||
+      !onAnswerQuestion ||
+      submittingQuestion
+    ) {
       return;
     }
     if (action === 'answered' && !canSubmitQuestion) return;
@@ -468,9 +470,7 @@ export function NeedsYouTray({
                   {connectorLabel}
                 </Badge>
                 <strong className="hi0-di-decision-card__tool">{toolLabel}</strong>
-                {hashTag ? (
-                  <span className="hi0-di-decision-card__hash">#{hashTag}</span>
-                ) : null}
+                {hashTag ? <span className="hi0-di-decision-card__hash">#{hashTag}</span> : null}
               </div>
               {preview ? <p className="hi0-di-decision-card__preview">{preview}</p> : null}
               <div className="hi0-di-decision-card__actions">

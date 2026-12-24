@@ -103,10 +103,7 @@ const SIZE_PRESET_MAP: Readonly<Record<string, number>> = {
 
 export function clampSubtitleFontSizePx(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_SUBTITLE_FONT_SIZE_PX;
-  return Math.max(
-    MIN_SUBTITLE_FONT_SIZE_PX,
-    Math.min(MAX_SUBTITLE_FONT_SIZE_PX, Math.round(raw)),
-  );
+  return Math.max(MIN_SUBTITLE_FONT_SIZE_PX, Math.min(MAX_SUBTITLE_FONT_SIZE_PX, Math.round(raw)));
 }
 
 export function normalizeSubtitleColor(raw: unknown): string | undefined {
@@ -226,7 +223,11 @@ export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStyl
   ) {
     patch.sizeAction = 'decrease';
     hasField = true;
-  } else if (rawAction === 'reset' || rawAction === 'default' || /重置|恢复默认|默认/.test(rawAction)) {
+  } else if (
+    rawAction === 'reset' ||
+    rawAction === 'default' ||
+    /重置|恢复默认|默认/.test(rawAction)
+  ) {
     patch.sizeAction = 'reset';
     hasField = true;
   } else if (rawAction === 'hide' || rawAction === 'off' || /隐藏|关闭|关掉/.test(rawAction)) {

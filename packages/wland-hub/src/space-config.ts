@@ -225,13 +225,9 @@ export function isSensitiveHostRoot(
     const localAppData = env.LOCALAPPDATA || `${home}\\AppData\\Local`;
 
     const forbiddenExact = new Set(
-      [
-        normHome,
-        `${systemDrive}\\Users`,
-        `${home}\\AppData`,
-        appData,
-        localAppData,
-      ].map((p) => normalizeComparablePath(p, 'win32')),
+      [normHome, `${systemDrive}\\Users`, `${home}\\AppData`, appData, localAppData].map((p) =>
+        normalizeComparablePath(p, 'win32'),
+      ),
     );
     if (forbiddenExact.has(normalized)) return true;
 
@@ -336,10 +332,12 @@ function assertSafeSharedAncestors(
     let cur = rootReal;
     for (const part of parts) {
       if (part === '..' || part === '.') {
-        throw Object.assign(new Error('Invalid relative segment in shared path'), { code: 'EACCES' });
+        throw Object.assign(new Error('Invalid relative segment in shared path'), {
+          code: 'EACCES',
+        });
       }
       cur = join(cur, part);
-      let lst;
+      let lst: Stats;
       try {
         lst = lstatSync(cur);
       } catch (err) {
@@ -351,7 +349,9 @@ function assertSafeSharedAncestors(
         }
       }
       if (lst.isSymbolicLink()) {
-        throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
+        throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), {
+          code: 'ELOOP',
+        });
       }
       if (!lst.isDirectory()) {
         throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
@@ -360,11 +360,16 @@ function assertSafeSharedAncestors(
   }
   const realParent = realpathCanonical(parentDir);
   if (!isPathEqualOrInside(realParent, rootReal)) {
-    throw Object.assign(new Error('Shared file parent resolves outside root directory'), { code: 'EACCES' });
+    throw Object.assign(new Error('Shared file parent resolves outside root directory'), {
+      code: 'EACCES',
+    });
   }
 }
 
-function resolveSharedTargetPath(rootDir: string, targetPath: string): { rootReal: string; full: string } {
+function resolveSharedTargetPath(
+  rootDir: string,
+  targetPath: string,
+): { rootReal: string; full: string } {
   const rootResolved = resolve(rootDir);
   const rootReal = realpathCanonical(rootResolved);
   const candidateAbs = resolve(rootResolved, targetPath);
@@ -395,14 +400,18 @@ export function safeReadSharedFile(
   assertSafeSharedAncestors(rootReal, dirname(full), false);
   const lst = lstatSync(full, { bigint: true });
   if (lst.isSymbolicLink()) {
-    throw Object.assign(new Error('Refusing to read symbolic link in shared directory'), { code: 'ELOOP' });
+    throw Object.assign(new Error('Refusing to read symbolic link in shared directory'), {
+      code: 'ELOOP',
+    });
   }
   if (!lst.isFile()) {
     throw Object.assign(new Error('Shared read target is not a regular file'), { code: 'EISDIR' });
   }
   const lstSize = Number(lst.size);
   if (options?.maxBytes !== undefined && lstSize > options.maxBytes) {
-    throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
+    throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), {
+      code: 'EFBIG',
+    });
   }
   const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
   const fd = openSync(full, openFlags);
@@ -412,14 +421,19 @@ export function safeReadSharedFile(
     // different `dev` values; compare 64-bit NTFS FileId (`ino`) and re-verify !isSymbolicLink().
     const sameIdentity =
       process.platform === 'win32'
-        ? (lst.ino === 0n || fst.ino === 0n || fst.ino === lst.ino) && !lstatSync(full).isSymbolicLink()
+        ? (lst.ino === 0n || fst.ino === 0n || fst.ino === lst.ino) &&
+          !lstatSync(full).isSymbolicLink()
         : fst.ino === lst.ino && fst.dev === lst.dev;
     if (!fst.isFile() || !sameIdentity) {
-      throw Object.assign(new Error('Shared file changed type/inode during open'), { code: 'EACCES' });
+      throw Object.assign(new Error('Shared file changed type/inode during open'), {
+        code: 'EACCES',
+      });
     }
     const fileSize = Number(fst.size);
     if (options?.maxBytes !== undefined && fileSize > options.maxBytes) {
-      throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
+      throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), {
+        code: 'EFBIG',
+      });
     }
     const buf = Buffer.allocUnsafe(fileSize);
     let offset = 0;
@@ -460,9 +474,12 @@ export function safeWriteSharedFile(
     try {
       const lst = lstatSync(full);
       if (lst.isSymbolicLink()) {
-        throw Object.assign(new Error('Refusing to write through symbolic link in shared directory'), {
-          code: 'ELOOP',
-        });
+        throw Object.assign(
+          new Error('Refusing to write through symbolic link in shared directory'),
+          {
+            code: 'ELOOP',
+          },
+        );
       }
       if (lst.isDirectory()) {
         throw Object.assign(new Error('Refusing to overwrite directory in shared directory'), {
@@ -478,16 +495,16 @@ export function safeWriteSharedFile(
 
   checkTargetNotSymlinkOrDir();
 
-  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const buf =
+    typeof data === 'string'
+      ? Buffer.from(data, 'utf8')
+      : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   const tmpPath = join(
     parentDir,
     `.${basename(full)}.hi0tmp.${process.pid}.${randomBytes(6).toString('hex')}`,
   );
   const createFlags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    constants.O_EXCL |
-    (constants.O_NOFOLLOW ?? 0);
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
   const fd = openSync(tmpPath, createFlags, options?.mode ?? 0o600);
   let closed = false;
   try {
@@ -539,7 +556,8 @@ export function safeOpenRegularFileNoFollow(
     const fstBig = fstatSync(fd, { bigint: true });
     const sameIdentity =
       process.platform === 'win32'
-        ? (lst.ino === 0n || fstBig.ino === 0n || fstBig.ino === lst.ino) && !lstatSync(filePath).isSymbolicLink()
+        ? (lst.ino === 0n || fstBig.ino === 0n || fstBig.ino === lst.ino) &&
+          !lstatSync(filePath).isSymbolicLink()
         : fstBig.ino === lst.ino && fstBig.dev === lst.dev;
     if (!fstBig.isFile() || !sameIdentity) {
       throw Object.assign(new Error('File changed type or inode during open'), { code: 'EACCES' });
@@ -637,7 +655,8 @@ export function safeWriteFileNoFollow(
  */
 export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void {
   const absDir = resolve(dirPath);
-  const rootReal = boundaryRoot && existsSync(boundaryRoot) ? realpathCanonical(boundaryRoot) : null;
+  const rootReal =
+    boundaryRoot && existsSync(boundaryRoot) ? realpathCanonical(boundaryRoot) : null;
   if (rootReal) {
     assertSafeSharedAncestors(rootReal, absDir, true);
     return;
@@ -651,7 +670,9 @@ export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void 
       if (lst.isSymbolicLink()) {
         const realCur = realpathCanonical(cur);
         if (!statSync(realCur).isDirectory()) {
-          throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
+          throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), {
+            code: 'ENOTDIR',
+          });
         }
         cur = realCur;
         break;
@@ -679,10 +700,14 @@ export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void 
     }
     const lst = lstatSync(cur);
     if (lst.isSymbolicLink()) {
-      throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
+      throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), {
+        code: 'ELOOP',
+      });
     }
     if (!lst.isDirectory()) {
-      throw Object.assign(new Error(`Path component is not a directory: ${cur}`), { code: 'ENOTDIR' });
+      throw Object.assign(new Error(`Path component is not a directory: ${cur}`), {
+        code: 'ENOTDIR',
+      });
     }
   }
 }
@@ -807,7 +832,9 @@ export function safeCopyNoFollow(
   const maxDepth = options?.maxDepth ?? 32;
   const copyRec = (src: string, dst: string, depth: number): void => {
     if (depth > maxDepth) {
-      throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), { code: 'ELOOP' });
+      throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
+        code: 'ELOOP',
+      });
     }
     const lst = lstatSync(src);
     if (lst.isSymbolicLink()) {
@@ -971,9 +998,7 @@ export function resolveSafeSpacePath(
   if (externalMatch) {
     const mountName = externalMatch[1];
     const subRel = (externalMatch[2] ?? '').replace(/^\/+/, '');
-    const linked = linkedFolders.find(
-      (f) => f.mountName === mountName || f.id === mountName,
-    );
+    const linked = linkedFolders.find((f) => f.mountName === mountName || f.id === mountName);
     if (!linked) {
       throw new Error(`Host folder not found: ${mountName}`);
     }
@@ -1059,7 +1084,9 @@ export function validateAndPrepareSpaceDir(
   }
   const resolved = resolve(expanded);
   if (isSensitiveHostRoot(resolved)) {
-    throw new Error('SPACE_DIR_FORBIDDEN: Cannot use a system or home root directory as a Hi0 workspace');
+    throw new Error(
+      'SPACE_DIR_FORBIDDEN: Cannot use a system or home root directory as a Hi0 workspace',
+    );
   }
   if (existsSync(resolved)) {
     const st = statSync(resolved);
@@ -1068,7 +1095,9 @@ export function validateAndPrepareSpaceDir(
     }
     const realPath = realpathCanonical(resolved);
     if (isSensitiveHostRoot(realPath)) {
-      throw new Error('SPACE_DIR_FORBIDDEN: Cannot use a system or home root directory as a Hi0 workspace');
+      throw new Error(
+        'SPACE_DIR_FORBIDDEN: Cannot use a system or home root directory as a Hi0 workspace',
+      );
     }
     const allowExisting = options?.allowExistingSpace !== false;
     if (!isDirectoryEmpty(resolved) && !(allowExisting && isExistingHi0SpaceDir(resolved))) {
@@ -1253,7 +1282,9 @@ export class SpaceConfigManager {
     }
 
     const existing = prev.linkedFolders.find((f) => {
-      const realExisting = existsSync(f.hostPath) ? realpathCanonical(f.hostPath) : resolve(f.hostPath);
+      const realExisting = existsSync(f.hostPath)
+        ? realpathCanonical(f.hostPath)
+        : resolve(f.hostPath);
       return realExisting === checked.hostPath;
     });
     if (existing) {

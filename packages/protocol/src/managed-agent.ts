@@ -33,10 +33,7 @@ export const ManagedProviderIdSchema = z.union([
 ]);
 export type ManagedProviderId = ManagedBuiltinProviderId | ManagedCustomProfileId;
 
-export const MANAGED_RELAY_PROTOCOLS = [
-  'openai-chat-completions',
-  'anthropic-messages',
-] as const;
+export const MANAGED_RELAY_PROTOCOLS = ['openai-chat-completions', 'anthropic-messages'] as const;
 export const ManagedRelayProtocolSchema = z.enum(MANAGED_RELAY_PROTOCOLS);
 export type ManagedRelayProtocol = z.infer<typeof ManagedRelayProtocolSchema>;
 

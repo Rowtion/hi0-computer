@@ -1,8 +1,21 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { cpus as osCpus, homedir as osHomedir, tmpdir as osTmpdir, totalmem as osTotalmem } from 'node:os';
+import {
+  cpus as osCpus,
+  homedir as osHomedir,
+  tmpdir as osTmpdir,
+  totalmem as osTotalmem,
+} from 'node:os';
 import { dirname, extname, join, normalize, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -114,7 +127,12 @@ import {
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
-import { createManagedAgentHost, type DefaultManagedBackendHooks, type ManagedAgentBackend, type ManagedAgentBackendFactoryContext } from './managed-agent-host.js';
+import {
+  createManagedAgentHost,
+  type DefaultManagedBackendHooks,
+  type ManagedAgentBackend,
+  type ManagedAgentBackendFactoryContext,
+} from './managed-agent-host.js';
 import {
   createConnectorSubsystem,
   type CreateConnectorSubsystemOptions,
@@ -155,11 +173,7 @@ import {
 } from './runtime-bootstrap.js';
 import { ShadowCompositor } from './shadow-compositor.js';
 import { ShellRunRegistry } from './shell-stream.js';
-import {
-  decideShellWindowWake,
-  emitShellWindowWake,
-  type ShellWakeTrigger,
-} from './shell-wake.js';
+import { decideShellWindowWake, emitShellWindowWake, type ShellWakeTrigger } from './shell-wake.js';
 import {
   ensureSubdirNoSymlink,
   resolveSafeSpacePath,
@@ -235,13 +249,19 @@ export function isAllowedViewerApiRoute(
   if (pathname.startsWith('/api/control/')) {
     return canControl;
   }
-  if (m === 'POST' && (pathname === '/api/stage/viewport' || pathname === '/api/agent/handoff/resume')) {
+  if (
+    m === 'POST' &&
+    (pathname === '/api/stage/viewport' || pathname === '/api/agent/handoff/resume')
+  ) {
     return canControl;
   }
   if (isRead && pathname === '/api/agent/stage') {
     return true;
   }
-  if (isRead && /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+)?)$/.test(pathname)) {
+  if (
+    isRead &&
+    /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+)?)$/.test(pathname)
+  ) {
     return true;
   }
   if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
@@ -342,8 +362,13 @@ export type VmController = McpVmController & {
     pythonArgs: readonly string[],
     options?: { cwd?: string; user?: 'root' | 'guiuser'; interactive?: boolean },
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
-  buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
-  installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
+  buildCodeModeSpawnSpec?: (
+    runnerPyCode: string,
+    cwd: string,
+  ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  installWslEngine?: (opts?: {
+    preDownloadedMsiPath?: string;
+  }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
 };
 
 export interface HubServerOptions {
@@ -397,14 +422,19 @@ export interface HubServerOptions {
   /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `true`). */
   requireMcpBearerToken?: boolean;
   /** Optional override for Code Mode runner spawn spec (used in isolated tests without a guest VM). */
-  codeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  codeModeSpawnSpec?: (
+    runnerPyCode: string,
+    cwd: string,
+  ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   /** Optional dependency overrides for clean uninstall inspection/execution (used in isolated tests). */
   uninstallerDeps?: Partial<UninstallerDeps>;
   /** Optional per-call wait chunk in ms before folder approval returns still_waiting (default 45_000). */
   folderApprovalWaitMs?: number;
   /** Optional idle TTL in ms for an unanswered pending folder approval banner (default 900_000). */
   folderApprovalTtlMs?: number;
-  managedAgentBackend?: ManagedAgentBackend | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
+  managedAgentBackend?:
+    | ManagedAgentBackend
+    | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   managedAgentHooks?: DefaultManagedBackendHooks;
   managedSseHeartbeatMs?: number;
   connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
@@ -456,17 +486,17 @@ function isAllowedOrigin(
     const url = new URL(origin);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
     const lowerHost = url.hostname.toLowerCase();
-    const effectivePort = url.port
-      ? Number(url.port)
-      : url.protocol === 'https:'
-        ? 443
-        : 80;
+    const effectivePort = url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80;
     // Localhost origins MUST match this Hub's exact bound port (prevents cross-port CSRF/WS hijacking
     // from untrusted dev servers running on other local ports, e.g. 127.0.0.1:3000).
     if (lowerHost === '127.0.0.1' || lowerHost === 'localhost' || lowerHost === 'hi0.localhost') {
       if (serverPort > 0 && effectivePort === serverPort) return true;
       const devConsolePort = Number(process.env.HI0_CONSOLE_PORT ?? '');
-      if (Number.isInteger(devConsolePort) && devConsolePort > 0 && effectivePort === devConsolePort) {
+      if (
+        Number.isInteger(devConsolePort) &&
+        devConsolePort > 0 &&
+        effectivePort === devConsolePort
+      ) {
         return true;
       }
       const hostWithPort = `${lowerHost}:${effectivePort}`;
@@ -522,13 +552,15 @@ function timingSafeTokenMatch(expected: string, candidate: string | null | undef
 }
 
 const MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
-const DISALLOWED_CSRF_CONTENT_TYPE_RE = /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)(?:\s*;|$)/i;
+const DISALLOWED_CSRF_CONTENT_TYPE_RE =
+  /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)(?:\s*;|$)/i;
 
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes = MAX_JSON_BODY_BYTES,
 ): Promise<Record<string, unknown>> {
-  const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim() : '';
+  const contentType =
+    typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim() : '';
   if (contentType && DISALLOWED_CSRF_CONTENT_TYPE_RE.test(contentType)) {
     const err = new Error('Content-Type must be application/json') as Error & {
       statusCode?: number;
@@ -590,7 +622,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ? req.headers['x-hi0-session-token'].trim()
         : '';
     if (timingSafeTokenMatch(sessionToken, hdrTok)) return true;
-    const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    const auth =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
     if (/^Bearer\s+/i.test(auth)) {
       const bearer = auth.replace(/^Bearer\s+/i, '').trim();
       if (timingSafeTokenMatch(sessionToken, bearer)) return true;
@@ -619,9 +652,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ...(options.allowedFrameAncestors ?? []).map((item) => item.trim()).filter(Boolean),
   ].filter(
     (token) =>
-      token === "'self'" ||
-      token === '*' ||
-      /^https?:\/\/[a-z0-9.*-]+(?::\d{1,5})?$/i.test(token),
+      token === "'self'" || token === '*' || /^https?:\/\/[a-z0-9.*-]+(?::\d{1,5})?$/i.test(token),
   );
   const frameAncestorsHeader =
     rawFrameAncestors.length > 0
@@ -637,7 +668,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         : undefined;
   // Ephemeral test servers (port: 0) must never default to the live container's 18080 display socket
   const upstreamDisplayWsUrl =
-    options.upstreamDisplayWsUrl ?? (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18080/ws');
+    options.upstreamDisplayWsUrl ??
+    (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18080/ws');
   const staticDir = options.staticDir ? resolve(options.staticDir) : null;
   const consoleBuildId = (() => {
     if (!staticDir) return null;
@@ -676,7 +708,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
   const spaceConfig =
     options.spaceConfig ??
-    (options.baseDataDir ? new SpaceConfigManager(options.baseDataDir, options.workspaceDir) : null);
+    (options.baseDataDir
+      ? new SpaceConfigManager(options.baseDataDir, options.workspaceDir)
+      : null);
 
   let currentSpaceState: SpaceState = spaceConfig
     ? spaceConfig.getState()
@@ -710,7 +744,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const resolveCodeModeSpawnSpec = () =>
     options.codeModeSpawnSpec ??
     (options.vm?.buildCodeModeSpawnSpec
-      ? (runnerPyCode: string, cwd: string) => options.vm!.buildCodeModeSpawnSpec!(runnerPyCode, cwd)
+      ? (runnerPyCode: string, cwd: string) =>
+          options.vm!.buildCodeModeSpawnSpec!(runnerPyCode, cwd)
       : null);
   let codeModeDispatcher: CodeModeDispatcher | null = null;
   const getOrCreateCodeModeDispatcher = (): CodeModeDispatcher | null => {
@@ -787,7 +822,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     initialControlLocked: options.initialControlLocked,
     autoYieldOnAgentTask,
     getShadow: () => shadowRef,
-    getActiveMcpAppViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getActiveMcpAppViewerCount: () =>
+      activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
     getSessionTracker: () => sessionTracker,
     setGuestClipboard: options.vm?.setGuestClipboard
       ? (text) => options.vm!.setGuestClipboard!(text)
@@ -845,17 +881,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
 
   function extractBearerToken(req: IncomingMessage, _url: URL): string | undefined {
-    const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    const auth =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
     if (/^Bearer\s+/i.test(auth)) {
       const tok = auth.replace(/^Bearer\s+/i, '').trim();
       if (tok) return tok;
     }
-    const hdrTok = typeof req.headers['x-hi0-token'] === 'string' ? req.headers['x-hi0-token'].trim() : '';
+    const hdrTok =
+      typeof req.headers['x-hi0-token'] === 'string' ? req.headers['x-hi0-token'].trim() : '';
     return hdrTok || undefined;
   }
 
   const hostCpuCores = Math.max(2, osCpus().length || 4);
-  const hostMemoryGb = Math.max(4, Math.floor(osTotalmem() / (1024 ** 3)) || 16);
+  const hostMemoryGb = Math.max(4, Math.floor(osTotalmem() / 1024 ** 3) || 16);
   const preferencesStorePath = options.baseDataDir
     ? join(resolve(options.baseDataDir), 'preferences.json')
     : null;
@@ -917,7 +955,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         raw.allowedDomains !== undefined
           ? normalizeAllowedDomains(raw.allowedDomains)
           : [...fallback.allowedDomains],
-      followHostProxy: typeof raw.followHostProxy === 'boolean' ? raw.followHostProxy : fallback.followHostProxy,
+      followHostProxy:
+        typeof raw.followHostProxy === 'boolean' ? raw.followHostProxy : fallback.followHostProxy,
       cnMirror: typeof raw.cnMirror === 'boolean' ? raw.cnMirror : fallback.cnMirror,
     };
   }
@@ -953,7 +992,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
     if (!preferencesStorePath || !existsSync(preferencesStorePath)) return fallback;
     try {
-      const raw = JSON.parse(readFileSync(preferencesStorePath, 'utf8')) as Partial<SystemPreferences>;
+      const raw = JSON.parse(
+        readFileSync(preferencesStorePath, 'utf8'),
+      ) as Partial<SystemPreferences>;
       const lang = normalizeLanguage(raw.language, fallback.language);
       const isManualQuota = raw.resourceQuotaMode === 'manual';
       const cpu =
@@ -1215,7 +1256,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
       } else {
         const u = osUsers.get(c.userId);
-        if (u && u.role === 'agent' && u.source === 'mcp-host' && !u.lastSeenAt && u.actionCount === 0) {
+        if (
+          u &&
+          u.role === 'agent' &&
+          u.source === 'mcp-host' &&
+          !u.lastSeenAt &&
+          u.actionCount === 0
+        ) {
           osUsers.remove(u.id);
         }
       }
@@ -1411,7 +1458,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return computeSpaceBrowserProfileDir(base, effectiveSpace);
   };
   const hostBrowserSpaceDir =
-    currentSpaceState.spaceDir || options.workspaceDir || ownedEphemeralHostBrowserBaseDir || osTmpdir();
+    currentSpaceState.spaceDir ||
+    options.workspaceDir ||
+    ownedEphemeralHostBrowserBaseDir ||
+    osTmpdir();
   const hostBrowserProfileDir = resolveSpaceBrowserProfileDir(hostBrowserSpaceDir);
   const hostBrowserDownloadsDir = join(hostBrowserSpaceDir, 'downloads');
   const hostBrowserInstance: HostBrowserLike | null =
@@ -1555,10 +1605,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
             spaceRelPath: `projects/${existing.mountName}`,
           };
         } else {
-          const base = (opts?.name?.trim() || checked.name)
-            .replace(/[^\p{L}\p{N}._-]+/gu, '-')
-            .replace(/^-+|-+$/g, '') || 'folder';
-          const used = new Set(currentSpaceState.linkedFolders.map((f) => f.mountName.toLowerCase()));
+          const base =
+            (opts?.name?.trim() || checked.name)
+              .replace(/[^\p{L}\p{N}._-]+/gu, '-')
+              .replace(/^-+|-+$/g, '') || 'folder';
+          const used = new Set(
+            currentSpaceState.linkedFolders.map((f) => f.mountName.toLowerCase()),
+          );
           let mountName = base;
           let idx = 2;
           while (used.has(mountName.toLowerCase())) {
@@ -1724,10 +1777,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     }
 
-    const ttlMs = Math.max(
-      200,
-      Math.round(options.folderApprovalTtlMs ?? 15 * 60_000),
-    );
+    const ttlMs = Math.max(200, Math.round(options.folderApprovalTtlMs ?? 15 * 60_000));
     const waitMs = Math.max(
       50,
       Math.min(110_000, Math.round(options.folderApprovalWaitMs ?? 45_000)),
@@ -1843,9 +1893,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
   }
 
-  function findLinkedFolderForHostPath(
-    rawInput: string,
-  ):
+  function findLinkedFolderForHostPath(rawInput: string):
     | {
         approved: true;
         hostPath: string;
@@ -2004,7 +2052,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ) {
         const cx = cursor.to
           ? cursor.to.x
-          : cursor.x + (typeof cursor.width === 'number' && cursor.width > 0 ? cursor.width / 2 : 0);
+          : cursor.x +
+            (typeof cursor.width === 'number' && cursor.width > 0 ? cursor.width / 2 : 0);
         const cy = cursor.to
           ? cursor.to.y
           : cursor.y +
@@ -2016,7 +2065,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         });
       }
     },
-    getLiveViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getLiveViewerCount: () =>
+      activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
     onRequestShellWindowWake: notifyShellWindowWake,
   });
 
@@ -2131,7 +2181,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     arbiter,
     bootstrap: options.bootstrap,
     vm: options.vm,
-    issueFilePreviewUrl: (spaceDir, relPath) => workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
+    issueFilePreviewUrl: (spaceDir, relPath) =>
+      workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
     pendingFolderLinkRequests,
     getCurrentSpaceState: () => currentSpaceState,
     setCurrentSpaceState: (next) => {
@@ -2542,8 +2593,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
 
   const managedAgentHost = createManagedAgentHost({
-    baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
-    arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
+    baseDataDir: options.baseDataDir,
+    workspaceDir: options.workspaceDir,
+    autoYieldOnAgentTask,
+    arbiter,
+    osUsers,
+    shellRuns,
+    declaredOutputs,
+    activityLog,
+    vm: options.vm,
     getShadow: () => shadow,
     getUiLanguage: () => systemPreferences.language,
     tryLaunchHostBrowser: (app, args) =>
@@ -2564,10 +2622,23 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return hostBrowserInstance.verifyOffscreenPageUrl(previewUrl, { timeoutMs: 950 });
     },
     getSessionTracker: () => sessionTracker,
-    getCurrentSpaceState: () => currentSpaceState, getEffectiveSpaceRoots, listOutputsWithOwners,
-    recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
-    nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
-    issueFilePreviewUrl: (spaceDir, relPath) => workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
+    getCurrentSpaceState: () => currentSpaceState,
+    getEffectiveSpaceRoots,
+    listOutputsWithOwners,
+    recordMcpClient,
+    getLastHumanClientId,
+    setLastHumanClientId,
+    settleExternalAgentIdle,
+    runMcpTool,
+    nextSeq: () => {
+      seq += 1;
+      return seq;
+    },
+    makeStateEvent,
+    broadcastControlEvent,
+    broadcastActivityEvent,
+    issueFilePreviewUrl: (spaceDir, relPath) =>
+      workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
     broadcastSpatialDeliverable: (payload) => {
       seq += 1;
       broadcastControlEvent({
@@ -2576,7 +2647,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ...payload,
       });
     },
-    backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
+    backend: options.managedAgentBackend,
+    defaultBackendHooks: options.managedAgentHooks,
     sharedCapabilities: hubSharedCapabilities.registry,
     extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });
@@ -2584,7 +2656,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
-    host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    sseHeartbeatMs: options.managedSseHeartbeatMs,
   });
   const connectorRoutes = createConnectorRouteController({
     connectors: connectorSubsystem,
@@ -2697,7 +2772,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
           'Cache-Control': 'no-store',
           'Referrer-Policy': 'no-referrer',
         });
-        res.end(JSON.stringify({ ok: false, code: 'INVALID_SESSION_TOKEN', error: 'Invalid session token' }));
+        res.end(
+          JSON.stringify({
+            ok: false,
+            code: 'INVALID_SESSION_TOKEN',
+            error: 'Invalid session token',
+          }),
+        );
         return;
       }
       const cleanUrl = new URL(url.toString());
@@ -2719,7 +2800,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const bodyToken = typeof body.token === 'string' ? body.token.trim() : '';
       const valid = hasValidHubSession(req) || timingSafeTokenMatch(sessionToken, bodyToken);
       if (!valid) {
-        sendJson(res, 401, { ok: false, code: 'INVALID_SESSION_TOKEN', error: 'Invalid session token' });
+        sendJson(res, 401, {
+          ok: false,
+          code: 'INVALID_SESSION_TOKEN',
+          error: 'Invalid session token',
+        });
         return;
       }
       const payload = JSON.stringify({ ok: true });
@@ -2746,7 +2831,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (req.method === 'GET' && url.pathname === '/api/status') {
       const hostPlatform = getHostPlatform();
       const defaultRuntime: VmRuntimeKind =
-        hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker';
+        hostPlatform === 'win32'
+          ? 'wsl2'
+          : hostPlatform === 'darwin'
+            ? 'apple-container'
+            : 'docker';
       const vm = options.vm
         ? await options.vm.status()
         : {
@@ -2887,7 +2976,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const body = await readJsonBody(req);
         const list = Array.isArray(body.windows) ? body.windows : [];
         liveWindows = list
-          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .filter((item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object'),
+          )
           .slice(0, 64)
           .map((item) => ({
             key: String(item.key ?? ''),
@@ -2925,7 +3016,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const runtimeEngine: VmRuntimeKind =
         vmStatus?.runtime ??
         options.vm?.runtime ??
-        (hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker');
+        (hostPlatform === 'win32'
+          ? 'wsl2'
+          : hostPlatform === 'darwin'
+            ? 'apple-container'
+            : 'docker');
       const fallback: RuntimeBootstrapSnapshot = {
         phase: vmStatus?.waylandReady ? 'ready' : vmStatus?.vmRunning ? 'starting_vm' : 'idle',
         image: vmStatus?.image ?? 'hi0-runtime:v1',
@@ -2960,7 +3055,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/system/bootstrap/install-wsl') {
-      if (process.platform !== 'win32' && !options.wslRuntimeInstaller && !options.vm?.installWslEngine) {
+      if (
+        process.platform !== 'win32' &&
+        !options.wslRuntimeInstaller &&
+        !options.vm?.installWslEngine
+      ) {
         sendJson(res, 400, { ok: false, error: 'WSL2 installation is only supported on Windows' });
         return;
       }
@@ -3037,7 +3136,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
             (mHost === 'github.com' &&
               /^\/rowtion\/hi0(?:-computer)?\/releases\//i.test(parsedManifest.pathname)));
         if (!isOfficialManifest) {
-          sendJson(res, 400, { ok: false, error: 'manifestUrl must point to an official Hi0 release host' });
+          sendJson(res, 400, {
+            ok: false,
+            error: 'manifestUrl must point to an official Hi0 release host',
+          });
           return;
         }
         safeManifestUrl = parsedManifest.toString();
@@ -3137,7 +3239,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-
     if (req.method === 'POST' && url.pathname === '/api/apps/uninstall') {
       if (!options.vm) {
         sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
@@ -3228,8 +3329,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
           getMcpAppExtraFrameOrigins(),
         );
         const caller =
-          typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : 'stdio';
-        console.log(`[hi0-mcp] resources/read uri=${uri} client=${caller || 'stdio'} ok=${Boolean(appRes)}`);
+          typeof req.headers['x-hi0-user'] === 'string'
+            ? req.headers['x-hi0-user'].trim()
+            : 'stdio';
+        console.log(
+          `[hi0-mcp] resources/read uri=${uri} client=${caller || 'stdio'} ok=${Boolean(appRes)}`,
+        );
         if (!appRes) {
           sendJson(res, 404, { ok: false, error: `MCP App bundle unavailable: ${uri}` });
           return;
@@ -3238,7 +3343,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       const userId =
-        typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : undefined;
+        typeof req.headers['x-hi0-user'] === 'string'
+          ? req.headers['x-hi0-user'].trim()
+          : undefined;
       const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
       const resolvedUser = userId ? osUsers.get(userId) : null;
       const snap = arbiter.getSnapshot();
@@ -3453,7 +3560,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           opened: openedApp,
-          ...(openedApp ? {} : { message: 'Please open the client application manually to reload MCP configuration' }),
+          ...(openedApp
+            ? {}
+            : {
+                message: 'Please open the client application manually to reload MCP configuration',
+              }),
         });
         return;
       }
@@ -3478,7 +3589,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           continue;
         }
         try {
-          await execFileAsync('open', bundlePath ? [bundlePath] : ['-a', appName], { timeout: 4000 });
+          await execFileAsync('open', bundlePath ? [bundlePath] : ['-a', appName], {
+            timeout: 4000,
+          });
           openedApp = appName;
           break;
         } catch {
@@ -3662,12 +3775,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
         const normalizedTarget = normalizeUserIdentity(id || displayName);
         if (normalizedTarget.id === 'admin') {
-          sendJson(res, 403, { ok: false, error: 'Cannot create or overwrite built-in admin user' });
+          sendJson(res, 403, {
+            ok: false,
+            error: 'Cannot create or overwrite built-in admin user',
+          });
           return;
         }
         const alreadyExisted = Boolean(osUsers.get(normalizedTarget.id));
         const perms =
-          body.permissions && typeof body.permissions === 'object' && !Array.isArray(body.permissions)
+          body.permissions &&
+          typeof body.permissions === 'object' &&
+          !Array.isArray(body.permissions)
             ? (body.permissions as Record<string, unknown>)
             : undefined;
         const trustLevel: OsUserTrustLevel | undefined =
@@ -3750,7 +3868,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const body = await readJsonBody(req);
         const perms =
-          body.permissions && typeof body.permissions === 'object' && !Array.isArray(body.permissions)
+          body.permissions &&
+          typeof body.permissions === 'object' &&
+          !Array.isArray(body.permissions)
             ? (body.permissions as Record<string, unknown>)
             : undefined;
         const trustLevel: OsUserTrustLevel | undefined =
@@ -4038,7 +4158,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-
     if (req.method === 'POST' && url.pathname === '/api/stage/viewport') {
       try {
         const body = await readJsonBody(req);
@@ -4054,7 +4173,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
         shadow?.setViewport(safeW, safeH);
         sendJson(res, 200, {
           ok: true,
-          viewport: shadow?.getViewport() ?? { width: Math.round(safeW), height: Math.round(safeH) },
+          viewport: shadow?.getViewport() ?? {
+            width: Math.round(safeW),
+            height: Math.round(safeH),
+          },
         });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: (err as Error).message });

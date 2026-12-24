@@ -23,7 +23,9 @@ export interface ChimeToneStep {
   readonly peakGain: number;
 }
 
-export const LIVE_VOICE_CHIME_PRESETS: Readonly<Record<LiveVoiceChimeKind, readonly ChimeToneStep[]>> = {
+export const LIVE_VOICE_CHIME_PRESETS: Readonly<
+  Record<LiveVoiceChimeKind, readonly ChimeToneStep[]>
+> = {
   // Ultra-brief tactile felt-glass micro-tap (A4 -> E5, finishes in ~60ms at whisper gain <= 0.030)
   // so macOS CoreAudio VoiceProcessingIO AEC NEVER enters sustained ducking over the user's opening words!
   start: [

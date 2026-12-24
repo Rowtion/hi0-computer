@@ -26,7 +26,11 @@ test('normalizeSpaceRelPath normalizes workspace prefixes, separators, and relat
 test('readSafeSpaceText rejects binary archives and oversized files while reading UTF-8 text cleanly', () => {
   const root = makeTempSpace();
   try {
-    writeFileSync(join(root, 'notes', 'readme.md'), '# 你好 Hi0\n\n```ts\nconst x = 1;\n```\n', 'utf8');
+    writeFileSync(
+      join(root, 'notes', 'readme.md'),
+      '# 你好 Hi0\n\n```ts\nconst x = 1;\n```\n',
+      'utf8',
+    );
     const ok = readSafeSpaceText(root, 'notes/readme.md');
     assert.equal(ok.ok, true);
     if (ok.ok) {
@@ -34,7 +38,10 @@ test('readSafeSpaceText rejects binary archives and oversized files while readin
     }
 
     // Gzip magic bytes (like a .tar.gz installer)
-    writeFileSync(join(root, 'downloads', 'app.tar.gz'), Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]));
+    writeFileSync(
+      join(root, 'downloads', 'app.tar.gz'),
+      Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]),
+    );
     const bin = readSafeSpaceText(root, 'downloads/app.tar.gz');
     assert.equal(bin.ok, false);
     if (!bin.ok) {
@@ -105,7 +112,10 @@ test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and 
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    writeFileSync(join(root, 'downloads', 'antigravity.tar.gz'), Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]));
+    writeFileSync(
+      join(root, 'downloads', 'antigravity.tar.gz'),
+      Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]),
+    );
 
     // Opening binary .tar.gz via /api/space/text returns 415 BINARY_FILE
     const textRes = await fetch(`${hub.url}/api/space/text?path=downloads/antigravity.tar.gz`, {
@@ -225,7 +235,13 @@ test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and 
     assert.equal((formatted.content[0] as { data?: string }).data, png1x1.toString('base64'));
     const metaText = JSON.parse((formatted.content[1] as { text?: string })?.text ?? '{}') as {
       controlState: string;
-      control?: { locked: boolean; canRunShell: boolean; canWriteFiles: boolean; canDriveGui: boolean; note?: string };
+      control?: {
+        locked: boolean;
+        canRunShell: boolean;
+        canWriteFiles: boolean;
+        canDriveGui: boolean;
+        note?: string;
+      };
     };
     assert.equal(metaText.controlState, 'HUMAN_TAKEOVER');
     assert.equal(metaText.control?.locked, false);

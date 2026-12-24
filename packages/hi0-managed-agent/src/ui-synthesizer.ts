@@ -46,7 +46,10 @@ const DASHBOARD_STRONG_INTENT_RE =
  *   simple tables/lists, timelines, calculators).
  */
 export function inferIntelligentUiSynthesisMode(
-  request: Pick<IntelligentUiSynthesisRequest, 'goal' | 'kind' | 'title' | 'contextNotes' | 'recentUserTranscript'>,
+  request: Pick<
+    IntelligentUiSynthesisRequest,
+    'goal' | 'kind' | 'title' | 'contextNotes' | 'recentUserTranscript'
+  >,
 ): IntelligentUiSynthesisMode {
   if (request.kind === 'app' || request.kind === 'dashboard') {
     return request.kind;
@@ -726,7 +729,12 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     if (/\bsrc\s*=/i.test(attrStr)) continue;
     const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrStr);
     const mime = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? '').trim().toLowerCase();
-    if (mime && mime !== 'text/javascript' && mime !== 'application/javascript' && mime !== 'module') {
+    if (
+      mime &&
+      mime !== 'text/javascript' &&
+      mime !== 'application/javascript' &&
+      mime !== 'module'
+    ) {
       continue;
     }
     const body = (m[2] ?? '').trim();
@@ -783,14 +791,19 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     }
     return { ok: false, error: rawMsg };
   } catch (err) {
-    const code = err && typeof err === 'object' ? (err as { code?: unknown; signal?: unknown }).code : undefined;
-    const signal = err && typeof err === 'object' ? (err as { signal?: unknown }).signal : undefined;
+    const code =
+      err && typeof err === 'object'
+        ? (err as { code?: unknown; signal?: unknown }).code
+        : undefined;
+    const signal =
+      err && typeof err === 'object' ? (err as { signal?: unknown }).signal : undefined;
     if (code === 'ETIMEDOUT' || signal === 'SIGKILL') {
       return { ok: false, error: 'TimeoutError: App startup script exceeded execution budget.' };
     }
     return {
       ok: false,
-      error: err instanceof Error ? err.message.slice(0, 320) : 'Isolated startup smoke test failed.',
+      error:
+        err instanceof Error ? err.message.slice(0, 320) : 'Isolated startup smoke test failed.',
     };
   }
 }
@@ -909,9 +922,7 @@ function clipClean(raw: string | undefined, maxChars: number): string {
   return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars)}…`;
 }
 
-export function buildIntelligentUiSynthesisPrompt(
-  request: IntelligentUiSynthesisRequest,
-): string {
+export function buildIntelligentUiSynthesisPrompt(request: IntelligentUiSynthesisRequest): string {
   const lines: string[] = [];
   lines.push('<ui_synthesis_goal>');
   lines.push(clipClean(request.goal, 800));
@@ -934,7 +945,9 @@ export function buildIntelligentUiSynthesisPrompt(
     lines.push('<stage_grounding_sources untrusted="true">');
     for (let i = 0; i < Math.min(8, sources.length); i += 1) {
       const src = sources[i]!;
-      lines.push(`<source index="${i + 1}" domain="${clipClean(src.domain, 80)}" url="${clipClean(src.url, 400)}">`);
+      lines.push(
+        `<source index="${i + 1}" domain="${clipClean(src.domain, 80)}" url="${clipClean(src.url, 400)}">`,
+      );
       if (src.title?.trim()) {
         lines.push(`  title: ${clipClean(src.title, 180)}`);
       }
@@ -965,9 +978,7 @@ export function buildIntelligentUiSynthesisPrompt(
   if (request.openWindows && request.openWindows.length > 0) {
     lines.push('<open_stage_windows>');
     for (const win of request.openWindows.slice(0, 8)) {
-      lines.push(
-        `- ${clipClean(win.appId || 'window', 40)}: ${clipClean(win.title || '', 140)}`,
-      );
+      lines.push(`- ${clipClean(win.appId || 'window', 40)}: ${clipClean(win.title || '', 140)}`);
     }
     lines.push('</open_stage_windows>');
   }
@@ -1037,10 +1048,7 @@ export function extractRawHi0UiJsonFromStream(rawStream: string): {
  * fence so both incremental `compileStreamingHi0Ui` and `/workspace/out/*.md` archival share
  * one unified format.
  */
-export function wrapCanonicalHi0UiMarkdownFence(
-  rawStream: string,
-  isFinal: boolean,
-): string {
+export function wrapCanonicalHi0UiMarkdownFence(rawStream: string, isFinal: boolean): string {
   const { jsonBody } = extractRawHi0UiJsonFromStream(rawStream);
   if (!jsonBody) return '';
   if (isFinal) {
@@ -1075,10 +1083,7 @@ export function buildGroundedFallbackHi0UiDocument(
 
   if (sources.length > 0) {
     const cards: Hi0UiCardNode[] = sources.slice(0, 6).map((src, idx) => {
-      const topLines = [
-        ...(src.topItems ?? []).slice(0, 3),
-        ...(src.headings ?? []).slice(0, 2),
-      ]
+      const topLines = [...(src.topItems ?? []).slice(0, 3), ...(src.headings ?? []).slice(0, 2)]
         .map((line) => clipClean(line, 140))
         .filter(Boolean)
         .slice(0, 3);

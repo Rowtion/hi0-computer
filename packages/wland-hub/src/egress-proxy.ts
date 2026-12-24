@@ -16,8 +16,9 @@ import type { VmRuntimeKind } from './platform.js';
  * Display-unsafe control, bidi, zero-width, and Unicode Tags characters
  * (adapted from anthropics/sandbox-runtime sandbox-violation-store.ts).
  */
-// eslint-disable-next-line no-control-regex
-const DISPLAY_UNSAFE_RE = /[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]+/gu;
+const DISPLAY_UNSAFE_RE =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip display-unsafe ASCII control and bidi characters
+  /[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]+/gu;
 
 export function sanitizeViolationText(text: string, maxLen = 240): string {
   const cleaned = text
@@ -212,7 +213,11 @@ export function hasActiveFakeIpTunInterface(): boolean {
       if (!entries) continue;
       if (!/^(?:utun|tun|meta|clash|surge|wintun|sing)/i.test(name)) continue;
       for (const item of entries) {
-        if (item.family === 'IPv4' && item.address && FAKE_IP_TUN_SUBNET.check(item.address, 'ipv4')) {
+        if (
+          item.family === 'IPv4' &&
+          item.address &&
+          FAKE_IP_TUN_SUBNET.check(item.address, 'ipv4')
+        ) {
           return true;
         }
       }
@@ -242,7 +247,12 @@ function collectLocalInterfaceIps(): Set<string> {
 }
 
 export function canonicalizeHostname(raw: string): string | null {
-  const trimmed = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0] ?? '';
+  const trimmed =
+    raw
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, '')
+      .split('%', 1)[0] ?? '';
   const noDot = trimmed.replace(/\.+$/, '');
   if (!noDot || noDot.length > 253) return null;
   if (noDot.includes('/') || noDot.includes('\\') || noDot.includes('@') || /\s/.test(noDot)) {
@@ -282,9 +292,18 @@ export function getBlockedLocalOrRebindHostnameReason(rawHost: string): string |
  */
 export function classifyResolvedAddress(
   rawIp: string,
-  options?: { allowLoopbackForTest?: boolean; allowFakeIpTun?: boolean; localIps?: ReadonlySet<string> },
+  options?: {
+    allowLoopbackForTest?: boolean;
+    allowFakeIpTun?: boolean;
+    localIps?: ReadonlySet<string>;
+  },
 ): { allowed: true; ip: string; family: 4 | 6 } | { allowed: false; reason: string } {
-  const ip = rawIp.trim().replace(/^\[|\]$/g, '').split('%', 1)[0]?.toLowerCase() ?? '';
+  const ip =
+    rawIp
+      .trim()
+      .replace(/^\[|\]$/g, '')
+      .split('%', 1)[0]
+      ?.toLowerCase() ?? '';
   const ver = isIP(ip);
   if (ver !== 4 && ver !== 6) {
     return { allowed: false, reason: 'invalid IP address' };
@@ -714,7 +733,9 @@ export class HostEgressProxy {
   ): Promise<ContainerEgressProxyEndpoint> {
     const cleanHost = hostIp.trim();
     if (!isPrivateOrLoopbackIpv4(cleanHost)) {
-      throw new Error(`Refusing to bind container egress proxy on non-private address: ${cleanHost}`);
+      throw new Error(
+        `Refusing to bind container egress proxy on non-private address: ${cleanHost}`,
+      );
     }
     if (cleanHost === this.bindHost) {
       const started = await this.start();
@@ -724,7 +745,11 @@ export class HostEgressProxy {
         url: `http://${this.bindHost}:${started.port}`,
       };
     }
-    if (this.gatewayServer && this.gatewayBindHost === cleanHost && this.gatewayBoundPort !== null) {
+    if (
+      this.gatewayServer &&
+      this.gatewayBindHost === cleanHost &&
+      this.gatewayBoundPort !== null
+    ) {
       return {
         hostGatewayIp: cleanHost,
         port: this.gatewayBoundPort,
@@ -870,7 +895,8 @@ export class HostEgressProxy {
         : {}),
       browserRunning: this.browserServer !== null && this.browserBoundPort !== null,
       browserPort: this.browserBoundPort,
-      browserUrl: this.browserBoundPort !== null ? `http://127.0.0.1:${this.browserBoundPort}` : null,
+      browserUrl:
+        this.browserBoundPort !== null ? `http://127.0.0.1:${this.browserBoundPort}` : null,
       fakeIpTunDetected: this.detectFakeIpTun(),
       violationCount: this.violations.list().length,
       totalViolations: this.violations.getTotalCount(),
@@ -885,7 +911,9 @@ export class HostEgressProxy {
     this.violations.clear();
   }
 
-  recordExternalViolation(input: Omit<EgressViolationEvent, 'id' | 'timestamp'>): EgressViolationEvent {
+  recordExternalViolation(
+    input: Omit<EgressViolationEvent, 'id' | 'timestamp'>,
+  ): EgressViolationEvent {
     const ev = this.violations.record(input);
     this.onViolation?.(ev);
     return ev;
@@ -1023,7 +1051,12 @@ export class HostEgressProxy {
       : await this.evaluateDestination('CONNECT', parsed.host, parsed.port, source);
     if (clientSocket.destroyed) return;
     if (!decision.ok) {
-      const phrase = decision.status === 502 ? 'Bad Gateway' : decision.status === 400 ? 'Bad Request' : 'Forbidden';
+      const phrase =
+        decision.status === 502
+          ? 'Bad Gateway'
+          : decision.status === 400
+            ? 'Bad Request'
+            : 'Forbidden';
       clientSocket.write(
         `HTTP/1.1 ${decision.status} ${phrase}\r\nX-Hi0-Proxy-Error: ${sanitizeViolationText(decision.message, 120)}\r\nConnection: close\r\n\r\n`,
       );
@@ -1086,7 +1119,9 @@ export class HostEgressProxy {
       return;
     }
 
-    const upgradeHdr = String(req.headers.upgrade ?? '').trim().toLowerCase();
+    const upgradeHdr = String(req.headers.upgrade ?? '')
+      .trim()
+      .toLowerCase();
     if (upgradeHdr !== 'websocket') {
       reject403();
       return;
@@ -1198,9 +1233,10 @@ export class HostEgressProxy {
     let targetUrl: URL;
     try {
       const rawUrl = req.url ?? '';
-      targetUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
-        ? new URL(rawUrl)
-        : new URL(rawUrl, `http://${req.headers.host ?? ''}`);
+      targetUrl =
+        rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+          ? new URL(rawUrl)
+          : new URL(rawUrl, `http://${req.headers.host ?? ''}`);
     } catch {
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Invalid proxy request URL');

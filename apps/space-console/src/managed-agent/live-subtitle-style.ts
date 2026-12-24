@@ -107,10 +107,7 @@ const SIZE_PRESET_MAP: Readonly<Record<string, number>> = {
 
 export function clampSubtitleFontSizePx(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_SUBTITLE_FONT_SIZE_PX;
-  return Math.max(
-    MIN_SUBTITLE_FONT_SIZE_PX,
-    Math.min(MAX_SUBTITLE_FONT_SIZE_PX, Math.round(raw)),
-  );
+  return Math.max(MIN_SUBTITLE_FONT_SIZE_PX, Math.min(MAX_SUBTITLE_FONT_SIZE_PX, Math.round(raw)));
 }
 
 export function normalizeSubtitleColor(raw: unknown): string | undefined {
@@ -229,7 +226,11 @@ export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStyl
   ) {
     patch.sizeAction = 'decrease';
     hasField = true;
-  } else if (rawAction === 'reset' || rawAction === 'default' || /重置|恢复默认|默认/.test(rawAction)) {
+  } else if (
+    rawAction === 'reset' ||
+    rawAction === 'default' ||
+    /重置|恢复默认|默认/.test(rawAction)
+  ) {
     patch.sizeAction = 'reset';
     hasField = true;
   } else if (rawAction === 'hide' || rawAction === 'off' || /隐藏|关闭|关掉/.test(rawAction)) {
@@ -363,15 +364,11 @@ export function resolveSubtitleDisplayPalette(
   context?: SubtitleDisplayContext,
 ): SubtitleDisplayPalette {
   const occluded = Boolean(context?.backdropOccluded);
-  const surfaceTone: 'light' | 'dark' = occluded
-    ? docTheme
-    : context?.wallpaperTone ?? docTheme;
+  const surfaceTone: 'light' | 'dark' = occluded ? docTheme : (context?.wallpaperTone ?? docTheme);
 
   // Refined cinema drop-shadow (Netflix / Apple TV+ style — crisp, whisper-thin, ZERO chunky stroke)
-  const cinemaDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.36), 0 2px 14px rgb(0 0 0 / 0.2)';
-  const occludedDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.44), 0 2px 12px rgb(0 0 0 / 0.24)';
+  const cinemaDarkShadow = '0 1px 3px rgb(0 0 0 / 0.36), 0 2px 14px rgb(0 0 0 / 0.2)';
+  const occludedDarkShadow = '0 1px 3px rgb(0 0 0 / 0.44), 0 2px 12px rgb(0 0 0 / 0.24)';
   const airLightLift = '0 1px 10px rgb(255 255 255 / 0.46)';
   const occludedLightLift = '0 1px 8px rgb(255 255 255 / 0.6)';
 
@@ -492,14 +489,7 @@ export function useLiveSubtitleStyle(): LiveSubtitleStyle {
 }
 
 export type Hi0ClientVoiceId =
-  | 'Zephyr'
-  | 'Aoede'
-  | 'Kore'
-  | 'Leda'
-  | 'Puck'
-  | 'Charon'
-  | 'Orus'
-  | 'Fenrir';
+  'Zephyr' | 'Aoede' | 'Kore' | 'Leda' | 'Puck' | 'Charon' | 'Orus' | 'Fenrir';
 
 export const DEFAULT_CLIENT_LIVE_VOICE: Hi0ClientVoiceId = 'Aoede';
 export const LIVE_VOICE_PERSONA_STORAGE_KEY = 'hi0.liveVoice.voice.v2';

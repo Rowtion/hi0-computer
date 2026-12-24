@@ -72,10 +72,7 @@ export function isProtectedSecretControlNode(node: {
     return { protected: true, kind: 'password' };
   }
   if (
-    (role === 'textbox' ||
-      role === 'entry' ||
-      role === 'text' ||
-      node.tag === 'input') &&
+    (role === 'textbox' || role === 'entry' || role === 'text' || node.tag === 'input') &&
     /\b(?:cvv|cvc|card\s*number)\b|支付密码|登录密码|安全码/i.test(name)
   ) {
     return {

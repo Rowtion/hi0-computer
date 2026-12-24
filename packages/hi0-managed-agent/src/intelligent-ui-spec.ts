@@ -12,12 +12,7 @@ export type Hi0UiTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 export type Hi0UiGap = 'xs' | 'sm' | 'md' | 'lg' | number;
 
 export type Hi0UiSlot =
-  | 'top-left'
-  | 'middle-left'
-  | 'bottom-left'
-  | 'top-right'
-  | 'middle-right'
-  | 'bottom-right';
+  'top-left' | 'middle-left' | 'bottom-left' | 'top-right' | 'middle-right' | 'bottom-right';
 
 export type Hi0UiSurfaceTone = 'auto' | 'dark' | 'light';
 
@@ -26,12 +21,7 @@ export type Hi0UiStateValue = number | boolean | string | readonly string[];
 export type Hi0UiStateMap = Record<string, Hi0UiStateValue>;
 
 export type Hi0UiActionIntent =
-  | 'send_prompt'
-  | 'launch_app'
-  | 'open_outputs'
-  | 'open_wallpapers'
-  | 'open_settings'
-  | 'open_url';
+  'send_prompt' | 'launch_app' | 'open_outputs' | 'open_wallpapers' | 'open_settings' | 'open_url';
 
 export const HI0_UI_ALLOWED_INTENTS: readonly Hi0UiActionIntent[] = [
   'send_prompt',
@@ -82,7 +72,10 @@ const ALLOWED_EDITORIAL_ICONS = new Set<Hi0UiEditorialIcon>([
 
 function cleanEditorialIcon(raw: unknown): Hi0UiEditorialIcon | undefined {
   if (typeof raw !== 'string') return undefined;
-  const k = raw.trim().toLowerCase().replace(/[_\s]+/g, '-');
+  const k = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s]+/g, '-');
   if (ALLOWED_EDITORIAL_ICONS.has(k as Hi0UiEditorialIcon)) {
     return k as Hi0UiEditorialIcon;
   }
@@ -550,8 +543,7 @@ export function isValidHi0UiActionUrl(raw: unknown): raw is string {
   try {
     const parsed = new URL(trimmed);
     return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      Boolean(parsed.hostname)
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
     );
   } catch {
     return false;
@@ -622,20 +614,29 @@ type ExprToken =
 const SAFE_MATH_FUNCTIONS = new Map<string, (...args: number[]) => number>([
   ['min', (...args) => (args.length > 0 ? Math.min(...args) : 0)],
   ['max', (...args) => (args.length > 0 ? Math.max(...args) : 0)],
-  ['round', (x = 0, decimals = 0) => {
-    const d = Math.max(0, Math.min(8, Math.trunc(decimals)));
-    const factor = 10 ** d;
-    return Math.round(x * factor) / factor;
-  }],
+  [
+    'round',
+    (x = 0, decimals = 0) => {
+      const d = Math.max(0, Math.min(8, Math.trunc(decimals)));
+      const factor = 10 ** d;
+      return Math.round(x * factor) / factor;
+    },
+  ],
   ['floor', (x = 0) => Math.floor(x)],
   ['ceil', (x = 0) => Math.ceil(x)],
   ['abs', (x = 0) => Math.abs(x)],
   ['sqrt', (x = 0) => (x < 0 ? 0 : Math.sqrt(x))],
-  ['pow', (base = 0, exp = 1) => {
-    const r = Math.pow(base, exp);
-    return Number.isFinite(r) ? r : 0;
-  }],
-  ['clamp', (val = 0, lo = 0, hi = 1) => Math.min(Math.max(val, Math.min(lo, hi)), Math.max(lo, hi))],
+  [
+    'pow',
+    (base = 0, exp = 1) => {
+      const r = Math.pow(base, exp);
+      return Number.isFinite(r) ? r : 0;
+    },
+  ],
+  [
+    'clamp',
+    (val = 0, lo = 0, hi = 1) => Math.min(Math.max(val, Math.min(lo, hi)), Math.max(lo, hi)),
+  ],
 ]);
 
 function tokenizeExpression(expr: string): ExprToken[] | null {
@@ -1046,7 +1047,9 @@ export function formatHi0UiNumber(
       : fmt === 'integer'
         ? 0
         : fmt === 'currency'
-          ? Math.abs(value) >= 100 ? 0 : 2
+          ? Math.abs(value) >= 100
+            ? 0
+            : 2
           : fmt === 'percent'
             ? 1
             : Number.isInteger(value)
@@ -1056,13 +1059,16 @@ export function formatHi0UiNumber(
                 : 2;
 
   const formatted = value.toLocaleString('en-US', {
-    minimumFractionDigits: fmt === 'number' && Number.isInteger(value) && options?.decimals === undefined ? 0 : decimals,
+    minimumFractionDigits:
+      fmt === 'number' && Number.isInteger(value) && options?.decimals === undefined ? 0 : decimals,
     maximumFractionDigits: decimals,
   });
 
   if (fmt === 'currency') {
     const pfx = options?.prefix ?? '$';
-    return value < 0 ? `-${pfx}${Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}` : `${pfx}${formatted}`;
+    return value < 0
+      ? `-${pfx}${Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`
+      : `${pfx}${formatted}`;
   }
   if (fmt === 'percent') {
     return `${options?.prefix ?? ''}${formatted}%`;
@@ -1598,7 +1604,11 @@ function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi
     }
 
     case 'key-value': {
-      const rawList = Array.isArray(obj.items) ? obj.items : Array.isArray(obj.entries) ? obj.entries : null;
+      const rawList = Array.isArray(obj.items)
+        ? obj.items
+        : Array.isArray(obj.entries)
+          ? obj.entries
+          : null;
       if (!rawList) return null;
       const items: Hi0UiKeyValueEntry[] = [];
       for (const rawEntry of rawList.slice(0, 32)) {
@@ -1756,8 +1766,7 @@ function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi
       const rawStep = cleanFiniteNum(obj.step);
       const step = rawStep !== undefined && rawStep > 0 ? rawStep : undefined;
       const rawDef = cleanFiniteNum(obj.defaultValue ?? obj.value);
-      const defaultValue =
-        rawDef !== undefined ? Math.min(max, Math.max(min, rawDef)) : undefined;
+      const defaultValue = rawDef !== undefined ? Math.min(max, Math.max(min, rawDef)) : undefined;
       const unit = cleanStr(obj.unit, 24);
       return {
         type: 'slider',
@@ -2007,7 +2016,11 @@ export function normalizeHi0UiDocument(
     rawSurfaceTone && ALLOWED_SURFACE_TONES.has(rawSurfaceTone) ? rawSurfaceTone : undefined;
 
   let initialState: Record<string, number | boolean | string | string[]> | undefined;
-  if (obj.initialState && typeof obj.initialState === 'object' && !Array.isArray(obj.initialState)) {
+  if (
+    obj.initialState &&
+    typeof obj.initialState === 'object' &&
+    !Array.isArray(obj.initialState)
+  ) {
     const rawState = obj.initialState as Record<string, unknown>;
     const cleaned: Record<string, number | boolean | string | string[]> = {};
     for (const k of Object.keys(rawState).slice(0, 64)) {
@@ -2188,10 +2201,7 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
       continue;
     }
 
-    if (
-      primitiveStartOutLen !== -1 &&
-      (ch === ',' || ch === '}' || ch === ']')
-    ) {
+    if (primitiveStartOutLen !== -1 && (ch === ',' || ch === '}' || ch === ']')) {
       if (!finishPrimitiveIfOpen()) break;
       const top = stack[stack.length - 1];
       if (top) top.phase = 'after_value';
@@ -2264,7 +2274,10 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
     if (ch === '"') {
       const top = stack[stack.length - 1];
       if (!top) break;
-      if (top.kind === 'object' && (top.phase === 'expect_key_or_end' || top.phase === 'after_comma')) {
+      if (
+        top.kind === 'object' &&
+        (top.phase === 'expect_key_or_end' || top.phase === 'after_comma')
+      ) {
         if (top.phase === 'expect_key_or_end') {
           top.beforeEntryLen = out.length;
         }
@@ -2312,10 +2325,7 @@ export function repairPartialHi0UiJson(rawInput: string): string | null {
     const top = stack[stack.length - 1];
     if (!top) break;
     if (primitiveStartOutLen === -1) {
-      if (
-        top.kind === 'object' &&
-        top.phase !== 'expect_value'
-      ) {
+      if (top.kind === 'object' && top.phase !== 'expect_value') {
         break;
       }
       if (

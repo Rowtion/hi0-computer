@@ -1,10 +1,5 @@
 import { startTransition, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AnimatePresence,
-  LayoutGroup,
-  motion,
-  useReducedMotion,
-} from 'motion/react';
+import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import type { ControlState } from '@hi0/protocol';
 import {
   ChevronDown,
@@ -41,10 +36,7 @@ import type {
 } from '../types/activity';
 import { Tooltip } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
-import {
-  DynamicIslandConnectView,
-  type IslandCustomAgentUser,
-} from './DynamicIslandConnectView';
+import { DynamicIslandConnectView, type IslandCustomAgentUser } from './DynamicIslandConnectView';
 import {
   MorphingLabel,
   PixelStatusMatrix,
@@ -96,10 +88,7 @@ export interface AgentActivityDrawerProps {
   ) => Promise<unknown> | void;
   takeoverReason?: string | null;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
-  onDecideApproval?: (
-    id: string,
-    decision: 'approve' | 'deny',
-  ) => Promise<unknown> | void;
+  onDecideApproval?: (id: string, decision: 'approve' | 'deny') => Promise<unknown> | void;
   onNeedsYouCountChange?: (count: number) => void;
   blockedNotice: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
@@ -135,9 +124,7 @@ export interface AmbientDynamicIslandVisibilityInput {
   toastCount: number;
 }
 
-export function shouldShowAmbientDynamicIsland(
-  opts: AmbientDynamicIslandVisibilityInput,
-): boolean {
+export function shouldShowAmbientDynamicIsland(opts: AmbientDynamicIslandVisibilityInput): boolean {
   if (!opts.ambientHidden) return true;
   return (
     opts.open ||
@@ -288,6 +275,7 @@ export function AgentActivityDrawer({
     }
   }, [requestedTab]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     if (open && activeTab === 'outputs') {
       setOutputsMounted(true);
@@ -329,7 +317,8 @@ export function AgentActivityDrawer({
         };
         if (cancelled || !data.ok || !Array.isArray(data.violations)) return;
         const candidate = data.violations.find(
-          (v) => v.reason === 'domain_not_allowlisted' && typeof v.host === 'string' && v.host.trim(),
+          (v) =>
+            v.reason === 'domain_not_allowlisted' && typeof v.host === 'string' && v.host.trim(),
         );
         setPolledBlockedDomain(candidate?.host?.trim() ?? null);
       } catch {
@@ -674,11 +663,7 @@ export function AgentActivityDrawer({
           : 'auto';
 
   const targetHeight: number | 'auto' =
-    morphMode === 'expanded' || morphMode === 'needs-you'
-      ? 'auto'
-      : isSereneIdle
-        ? 28
-        : 36;
+    morphMode === 'expanded' || morphMode === 'needs-you' ? 'auto' : isSereneIdle ? 28 : 36;
 
   const targetRadius =
     morphMode === 'expanded'
@@ -691,8 +676,7 @@ export function AgentActivityDrawer({
           ? 14
           : 18;
 
-  const latestPhaseTitle =
-    liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
+  const latestPhaseTitle = liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
 
   const rawCompactTitle =
     managedRunning && managedStatusSummary
@@ -716,16 +700,22 @@ export function AgentActivityDrawer({
                 ? latestPhaseTitle ||
                   liveHierarchies[0]?.traceTitle ||
                   entries[0]?.phaseTitle ||
-                  (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.agentManaging'))
+                  (entries[0]
+                    ? formatActivitySummary(entries[0], locale)
+                    : t('drawer.state.agentManaging'))
                 : liveHierarchies[0]?.traceTitle ||
                   entries[0]?.phaseTitle ||
-                  (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.hi0Ready'));
+                  (entries[0]
+                    ? formatActivitySummary(entries[0], locale)
+                    : t('drawer.state.hi0Ready'));
 
   // Throttle high-frequency nested tool label churn (e.g. 20Hz loops) so MorphingLabel never strobes,
   // while updating immediately on explicit phase milestones or mode transitions.
   const [compactTitle, setCompactTitle] = useState(rawCompactTitle);
   const lastTitleSwapAtRef = useRef(0);
-  const lastPhaseTitleRef = useRef<string | undefined>(runningCodeModeEntry?.phaseTitle ?? latestPhaseTitle);
+  const lastPhaseTitleRef = useRef<string | undefined>(
+    runningCodeModeEntry?.phaseTitle ?? latestPhaseTitle,
+  );
   useEffect(() => {
     const activePhase = runningCodeModeEntry?.phaseTitle ?? latestPhaseTitle;
     const phaseChanged = Boolean(activePhase && activePhase !== lastPhaseTitleRef.current);
@@ -744,7 +734,13 @@ export function AgentActivityDrawer({
       setCompactTitle(rawCompactTitle);
     }, minDwellMs - elapsed);
     return () => window.clearTimeout(timer);
-  }, [rawCompactTitle, compactTitle, isVisuallyWorking, runningCodeModeEntry?.phaseTitle, latestPhaseTitle]);
+  }, [
+    rawCompactTitle,
+    compactTitle,
+    isVisuallyWorking,
+    runningCodeModeEntry?.phaseTitle,
+    latestPhaseTitle,
+  ]);
 
   const compactBadge =
     managedStepBadge ??
@@ -756,8 +752,7 @@ export function AgentActivityDrawer({
           ? String(entries.length)
           : null);
 
-  const stopActionHandler =
-    managedRunning && onStopManaged ? onStopManaged : onPauseAgent;
+  const stopActionHandler = managedRunning && onStopManaged ? onStopManaged : onPauseAgent;
 
   const shouldRenderIsland = shouldShowAmbientDynamicIsland({
     ambientHidden,
@@ -886,7 +881,11 @@ export function AgentActivityDrawer({
                   initial={{ opacity: 0 }}
                   animate={{
                     opacity: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                    transition: {
+                      delay: reducedMotion ? 0 : 0.04,
+                      duration: 0.16,
+                      ease: [0.16, 1, 0.3, 1],
+                    },
                   }}
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
@@ -898,7 +897,10 @@ export function AgentActivityDrawer({
                   >
                     <span className="hi0-di-pill-left">
                       <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
-                      <MorphingLabel text={t('drawer.state.paused')} className="hi0-di-lock-pill__label" />
+                      <MorphingLabel
+                        text={t('drawer.state.paused')}
+                        className="hi0-di-lock-pill__label"
+                      />
                     </span>
                   </button>
                   {onResumeAgent ? (
@@ -928,7 +930,11 @@ export function AgentActivityDrawer({
                   initial={{ opacity: 0 }}
                   animate={{
                     opacity: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                    transition: {
+                      delay: reducedMotion ? 0 : 0.04,
+                      duration: 0.16,
+                      ease: [0.16, 1, 0.3, 1],
+                    },
                   }}
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                   onClick={() => onOpenChange(true)}
@@ -967,7 +973,11 @@ export function AgentActivityDrawer({
                       <RollingNumber value={compactBadge} />
                     </span>
                   ) : (
-                    <ChevronDown size={12} style={{ opacity: 0.55, flexShrink: 0 }} aria-hidden="true" />
+                    <ChevronDown
+                      size={12}
+                      style={{ opacity: 0.55, flexShrink: 0 }}
+                      aria-hidden="true"
+                    />
                   )}
                 </motion.button>
               ) : morphMode === 'compact' ? (
@@ -978,7 +988,11 @@ export function AgentActivityDrawer({
                   initial={{ opacity: 0 }}
                   animate={{
                     opacity: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                    transition: {
+                      delay: reducedMotion ? 0 : 0.04,
+                      duration: 0.16,
+                      ease: [0.16, 1, 0.3, 1],
+                    },
                   }}
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
@@ -996,7 +1010,11 @@ export function AgentActivityDrawer({
                           <AgentPillIcon userId={pillUser.id} color={pillUser.color} size={13} />
                         </span>
                       )}
-                      <MorphingLabel text={compactTitle} className="hi0-di-pill-title" title={compactTitle} />
+                      <MorphingLabel
+                        text={compactTitle}
+                        className="hi0-di-pill-title"
+                        title={compactTitle}
+                      />
                     </span>
                     <span className="hi0-di-pill-right">
                       {isVisuallyWorking ? (
@@ -1035,7 +1053,11 @@ export function AgentActivityDrawer({
                   animate={{
                     opacity: 1,
                     scale: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
+                    transition: {
+                      delay: reducedMotion ? 0 : 0.055,
+                      duration: 0.2,
+                      ease: [0.16, 1, 0.3, 1],
+                    },
                   }}
                   exit={{
                     opacity: 0,
@@ -1060,7 +1082,11 @@ export function AgentActivityDrawer({
                   animate={{
                     opacity: 1,
                     scale: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
+                    transition: {
+                      delay: reducedMotion ? 0 : 0.055,
+                      duration: 0.2,
+                      ease: [0.16, 1, 0.3, 1],
+                    },
                   }}
                   exit={{
                     opacity: 0,
@@ -1070,7 +1096,11 @@ export function AgentActivityDrawer({
                 >
                   <div className="hi0-di-expanded__bar">
                     <LayoutGroup id="hi0-di-tabs">
-                      <div className="hi0-di-tabs" role="tablist" aria-label={t('drawer.viewSwitchAria')}>
+                      <div
+                        className="hi0-di-tabs"
+                        role="tablist"
+                        aria-label={t('drawer.viewSwitchAria')}
+                      >
                         <button
                           type="button"
                           role="tab"
@@ -1209,7 +1239,9 @@ export function AgentActivityDrawer({
                             type="button"
                             className="hi0-di-micro-btn"
                             aria-label={t('drawer.action.expandTitle')}
-                            onClick={() => onExpandWindow(activeTab === 'outputs' ? 'gallery' : 'stream')}
+                            onClick={() =>
+                              onExpandWindow(activeTab === 'outputs' ? 'gallery' : 'stream')
+                            }
                           >
                             <Maximize2 size={11.5} aria-hidden="true" />
                           </button>
@@ -1244,7 +1276,11 @@ export function AgentActivityDrawer({
                         }
                       >
                         <div className="hi0-di-lock-banner" role="status">
-                          <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                          <span
+                            className="hi0-di-status-dot"
+                            data-tone="amber"
+                            aria-hidden="true"
+                          />
                           <span className="hi0-di-lock-banner__title">
                             {isPaused
                               ? t('drawer.state.pausedBanner')
@@ -1258,7 +1294,11 @@ export function AgentActivityDrawer({
                   </AnimatePresence>
 
                   {knownUsers.length > 1 ? (
-                    <div className="hi0-island__user-filters" role="group" aria-label={t('drawer.filterByUserAria')}>
+                    <div
+                      className="hi0-island__user-filters"
+                      role="group"
+                      aria-label={t('drawer.filterByUserAria')}
+                    >
                       <button
                         type="button"
                         className="hi0-runcard__chip"
@@ -1332,7 +1372,11 @@ export function AgentActivityDrawer({
                                 const isFresh = latestChangedPaths.includes(file.path);
                                 const relForFinder = normalizeWorkspaceRel(file.path);
                                 return (
-                                  <li key={file.path} className="hi0-activity-output" data-fresh={isFresh}>
+                                  <li
+                                    key={file.path}
+                                    className="hi0-activity-output"
+                                    data-fresh={isFresh}
+                                  >
                                     <button
                                       type="button"
                                       className="hi0-activity-output__open"
@@ -1342,15 +1386,24 @@ export function AgentActivityDrawer({
                                         onOpenOutput(file.path);
                                       }}
                                     >
-                                      <OutputFileIcon name={file.name} isDirectory={file.isDirectory} size={13} />
-                                      <span className="hi0-activity-output__name" title={file.title || file.name}>
+                                      <OutputFileIcon
+                                        name={file.name}
+                                        isDirectory={file.isDirectory}
+                                        size={13}
+                                      />
+                                      <span
+                                        className="hi0-activity-output__name"
+                                        title={file.title || file.name}
+                                      >
                                         {file.title || file.name}
                                       </span>
                                       {file.ownerDisplayName ? (
                                         <span className="hi0-user-pill hi0-user-pill--micro">
                                           <span
                                             className="hi0-user-pill__dot"
-                                            style={{ backgroundColor: file.ownerColor || '#64748b' }}
+                                            style={{
+                                              backgroundColor: file.ownerColor || '#64748b',
+                                            }}
                                             aria-hidden="true"
                                           />
                                           <span>{file.ownerDisplayName}</span>
@@ -1359,7 +1412,11 @@ export function AgentActivityDrawer({
                                       <span className="hi0-activity-output__size">
                                         {formatByteSize(file.size)}
                                       </span>
-                                      <ExternalLink size={12} className="hi0-activity-output__ext" aria-hidden="true" />
+                                      <ExternalLink
+                                        size={12}
+                                        className="hi0-activity-output__ext"
+                                        aria-hidden="true"
+                                      />
                                     </button>
                                     {relForFinder ? (
                                       <button
@@ -1380,9 +1437,18 @@ export function AgentActivityDrawer({
                             </ul>
 
                             {(() => {
-                              const shownCount = Math.min(userScopedOutputs.length, DRAWER_FILE_PREVIEW_LIMIT);
-                              const hiddenCount = Math.max(0, userScopedOutputs.length - shownCount);
-                              if (!onExpandWindow || (hiddenCount === 0 && userScopedOutputs.length < 3)) {
+                              const shownCount = Math.min(
+                                userScopedOutputs.length,
+                                DRAWER_FILE_PREVIEW_LIMIT,
+                              );
+                              const hiddenCount = Math.max(
+                                0,
+                                userScopedOutputs.length - shownCount,
+                              );
+                              if (
+                                !onExpandWindow ||
+                                (hiddenCount === 0 && userScopedOutputs.length < 3)
+                              ) {
                                 return null;
                               }
                               return (
@@ -1432,7 +1498,9 @@ export function AgentActivityDrawer({
                 type="button"
                 className="hi0-di-lock-orb"
                 data-action={isAwaitingHuman ? 'hand-back' : 'unlock-human'}
-                aria-label={isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
+                aria-label={
+                  isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')
+                }
                 title={isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
                 onClick={isAwaitingHuman ? onHandback : (onUnlockHuman ?? onHandback)}
                 initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.45, x: -20 }}
@@ -1459,7 +1527,11 @@ export function AgentActivityDrawer({
           </AnimatePresence>
         </div>
 
-        <div className="hi0-di-toast-tray" aria-live="polite" aria-label={t('desktop.notifications.aria')}>
+        <div
+          className="hi0-di-toast-tray"
+          aria-live="polite"
+          aria-label={t('desktop.notifications.aria')}
+        >
           <AnimatePresence initial={false}>
             {toasts.map((toast) => (
               <motion.div

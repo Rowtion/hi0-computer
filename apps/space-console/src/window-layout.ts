@@ -37,7 +37,11 @@ function computeWorkArea(viewport: ViewportSize): WorkArea {
   return { x, y, width, height };
 }
 
-function splitSpan(total: number, parts: number, gap: number): Array<{ offset: number; size: number }> {
+function splitSpan(
+  total: number,
+  parts: number,
+  gap: number,
+): Array<{ offset: number; size: number }> {
   if (parts <= 0) return [];
   if (parts === 1) return [{ offset: 0, size: Math.max(1, total) }];
 
@@ -77,8 +81,14 @@ export function computeSnapRect(side: SnapSide, viewport: ViewportSize): WindowR
     };
   }
 
-  const width = Math.min(work.width, Math.max(Math.min(work.width, 640), Math.round(work.width * 0.72)));
-  const height = Math.min(work.height, Math.max(Math.min(work.height, 440), Math.round(work.height * 0.86)));
+  const width = Math.min(
+    work.width,
+    Math.max(Math.min(work.width, 640), Math.round(work.width * 0.72)),
+  );
+  const height = Math.min(
+    work.height,
+    Math.max(Math.min(work.height, 440), Math.round(work.height * 0.86)),
+  );
   return {
     x: work.x + Math.floor((work.width - width) / 2),
     y: work.y + Math.floor((work.height - height) / 2),
@@ -106,8 +116,16 @@ export function computeAutoTileRects(count: number, viewport: ViewportSize): Win
   }
 
   if (n === 3) {
-    const [leftCol, rightCol] = splitSpan(work.width, 2, Math.min(gap, Math.max(0, work.width - 2)));
-    const [topRow, bottomRow] = splitSpan(work.height, 2, Math.min(gap, Math.max(0, work.height - 2)));
+    const [leftCol, rightCol] = splitSpan(
+      work.width,
+      2,
+      Math.min(gap, Math.max(0, work.width - 2)),
+    );
+    const [topRow, bottomRow] = splitSpan(
+      work.height,
+      2,
+      Math.min(gap, Math.max(0, work.height - 2)),
+    );
     return [
       {
         x: work.x + leftCol.offset,
@@ -132,7 +150,11 @@ export function computeAutoTileRects(count: number, viewport: ViewportSize): Win
 
   const cols = Math.ceil(Math.sqrt(n));
   const rows = Math.ceil(n / cols);
-  const rowSlices = splitSpan(work.height, rows, Math.min(gap, Math.max(0, Math.floor((work.height - rows) / Math.max(1, rows - 1)))));
+  const rowSlices = splitSpan(
+    work.height,
+    rows,
+    Math.min(gap, Math.max(0, Math.floor((work.height - rows) / Math.max(1, rows - 1)))),
+  );
 
   const rects: WindowRect[] = [];
   for (let r = 0; r < rows; r++) {
@@ -249,7 +271,9 @@ export function computeAgentStageWindowFits(
 
   for (const w of valid) {
     const tb =
-      typeof w.titlebarHeight === 'number' && Number.isFinite(w.titlebarHeight) && w.titlebarHeight > 0
+      typeof w.titlebarHeight === 'number' &&
+      Number.isFinite(w.titlebarHeight) &&
+      w.titlebarHeight > 0
         ? w.titlebarHeight
         : 0;
     const visLeft = w.x;
@@ -273,7 +297,9 @@ export function computeAgentStageWindowFits(
   if (alreadyFits) {
     for (const w of valid) {
       const tb =
-        typeof w.titlebarHeight === 'number' && Number.isFinite(w.titlebarHeight) && w.titlebarHeight > 0
+        typeof w.titlebarHeight === 'number' &&
+        Number.isFinite(w.titlebarHeight) &&
+        w.titlebarHeight > 0
           ? w.titlebarHeight
           : 0;
       result.set(w.key, {
@@ -300,7 +326,9 @@ export function computeAgentStageWindowFits(
 
   for (const w of valid) {
     const tb =
-      typeof w.titlebarHeight === 'number' && Number.isFinite(w.titlebarHeight) && w.titlebarHeight > 0
+      typeof w.titlebarHeight === 'number' &&
+      Number.isFinite(w.titlebarHeight) &&
+      w.titlebarHeight > 0
         ? w.titlebarHeight
         : 0;
     const rawTargetX = targetBoxLeft + (w.x - minX) * scale;

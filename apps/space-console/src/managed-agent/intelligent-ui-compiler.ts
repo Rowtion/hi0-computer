@@ -15,12 +15,7 @@ export type Hi0UiTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 export type Hi0UiGap = 'xs' | 'sm' | 'md' | 'lg' | number;
 
 export type Hi0UiSlot =
-  | 'top-left'
-  | 'middle-left'
-  | 'bottom-left'
-  | 'top-right'
-  | 'middle-right'
-  | 'bottom-right';
+  'top-left' | 'middle-left' | 'bottom-left' | 'top-right' | 'middle-right' | 'bottom-right';
 
 export type Hi0UiSurfaceTone = 'auto' | 'dark' | 'light';
 
@@ -29,12 +24,7 @@ export type Hi0UiStateValue = number | boolean | string | readonly string[];
 export type Hi0UiStateMap = Record<string, Hi0UiStateValue>;
 
 export type Hi0UiActionIntent =
-  | 'send_prompt'
-  | 'launch_app'
-  | 'open_outputs'
-  | 'open_wallpapers'
-  | 'open_settings'
-  | 'open_url';
+  'send_prompt' | 'launch_app' | 'open_outputs' | 'open_wallpapers' | 'open_settings' | 'open_url';
 
 export const HI0_UI_ALLOWED_INTENTS: readonly Hi0UiActionIntent[] = [
   'send_prompt',
@@ -85,7 +75,10 @@ const ALLOWED_EDITORIAL_ICONS = new Set<Hi0UiEditorialIcon>([
 
 function cleanEditorialIcon(raw: unknown): Hi0UiEditorialIcon | undefined {
   if (typeof raw !== 'string') return undefined;
-  const k = raw.trim().toLowerCase().replace(/[_\s]+/g, '-');
+  const k = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s]+/g, '-');
   if (ALLOWED_EDITORIAL_ICONS.has(k as Hi0UiEditorialIcon)) {
     return k as Hi0UiEditorialIcon;
   }
@@ -545,8 +538,7 @@ export function isValidHi0UiActionUrl(raw: unknown): raw is string {
   try {
     const parsed = new URL(trimmed);
     return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      Boolean(parsed.hostname)
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
     );
   } catch {
     return false;
@@ -617,20 +609,29 @@ type ExprToken =
 const SAFE_MATH_FUNCTIONS = new Map<string, (...args: number[]) => number>([
   ['min', (...args) => (args.length > 0 ? Math.min(...args) : 0)],
   ['max', (...args) => (args.length > 0 ? Math.max(...args) : 0)],
-  ['round', (x = 0, decimals = 0) => {
-    const d = Math.max(0, Math.min(8, Math.trunc(decimals)));
-    const factor = 10 ** d;
-    return Math.round(x * factor) / factor;
-  }],
+  [
+    'round',
+    (x = 0, decimals = 0) => {
+      const d = Math.max(0, Math.min(8, Math.trunc(decimals)));
+      const factor = 10 ** d;
+      return Math.round(x * factor) / factor;
+    },
+  ],
   ['floor', (x = 0) => Math.floor(x)],
   ['ceil', (x = 0) => Math.ceil(x)],
   ['abs', (x = 0) => Math.abs(x)],
   ['sqrt', (x = 0) => (x < 0 ? 0 : Math.sqrt(x))],
-  ['pow', (base = 0, exp = 1) => {
-    const r = Math.pow(base, exp);
-    return Number.isFinite(r) ? r : 0;
-  }],
-  ['clamp', (val = 0, lo = 0, hi = 1) => Math.min(Math.max(val, Math.min(lo, hi)), Math.max(lo, hi))],
+  [
+    'pow',
+    (base = 0, exp = 1) => {
+      const r = Math.pow(base, exp);
+      return Number.isFinite(r) ? r : 0;
+    },
+  ],
+  [
+    'clamp',
+    (val = 0, lo = 0, hi = 1) => Math.min(Math.max(val, Math.min(lo, hi)), Math.max(lo, hi)),
+  ],
 ]);
 
 function tokenizeExpression(expr: string): ExprToken[] | null {
@@ -700,7 +701,12 @@ function tokenizeExpression(expr: string): ExprToken[] | null {
       i += 1;
       while (i < n) {
         const c = expr[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_') {
+        if (
+          (c >= 'a' && c <= 'z') ||
+          (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') ||
+          c === '_'
+        ) {
           i += 1;
         } else {
           break;
@@ -1018,7 +1024,9 @@ export function formatHi0UiNumber(
       : fmt === 'integer'
         ? 0
         : fmt === 'currency'
-          ? Math.abs(value) >= 100 ? 0 : 2
+          ? Math.abs(value) >= 100
+            ? 0
+            : 2
           : fmt === 'percent'
             ? 1
             : Number.isInteger(value)
@@ -1988,7 +1996,11 @@ export function normalizeHi0UiDocument(
     rawSurfaceTone && ALLOWED_SURFACE_TONES.has(rawSurfaceTone) ? rawSurfaceTone : undefined;
 
   let initialState: Record<string, number | boolean | string | string[]> | undefined;
-  if (obj.initialState && typeof obj.initialState === 'object' && !Array.isArray(obj.initialState)) {
+  if (
+    obj.initialState &&
+    typeof obj.initialState === 'object' &&
+    !Array.isArray(obj.initialState)
+  ) {
     const rawState = obj.initialState as Record<string, unknown>;
     const cleaned: Record<string, number | boolean | string | string[]> = {};
     for (const k of Object.keys(rawState).slice(0, 64)) {
@@ -2450,7 +2462,9 @@ export function collectDefaultHi0UiState(document: Hi0UiDocument): Hi0UiStateMap
       case 'stack':
       case 'row':
       case 'grid':
-        node.children.forEach((c, idx) => walk(c, `${pathKey}.${idx}`));
+        node.children.forEach((c, idx) => {
+          walk(c, `${pathKey}.${idx}`);
+        });
         break;
       case 'tabs': {
         const key = node.stateKey ?? `__tabs_${node.id ?? pathKey}`;
@@ -2461,7 +2475,9 @@ export function collectDefaultHi0UiState(document: Hi0UiDocument): Hi0UiStateMap
               : (node.tabs[0]?.id ?? '');
         }
         node.tabs.forEach((tab, idx) => {
-          tab.children.forEach((c, cIdx) => walk(c, `${pathKey}.t${idx}.${cIdx}`));
+          tab.children.forEach((c, cIdx) => {
+            walk(c, `${pathKey}.t${idx}.${cIdx}`);
+          });
         });
         break;
       }
@@ -2560,10 +2576,7 @@ export function resolveInlineHi0UiScopeKey(
  * Merges newly streamed control defaults into `scopeKey` WITHOUT ever overwriting
  * keys that the user has interacted with (`touchedKeys`).
  */
-export function syncHi0UiScopeDefaults(
-  scopeKey: string,
-  document: Hi0UiDocument,
-): Hi0UiStateMap {
+export function syncHi0UiScopeDefaults(scopeKey: string, document: Hi0UiDocument): Hi0UiStateMap {
   const rec = getOrCreateScope(scopeKey);
   const incoming = collectDefaultHi0UiState(document);
   let changed = false;
@@ -2645,11 +2658,14 @@ export function interpolateHi0UiPrompt(
   state: Hi0UiStateMap,
   includeState = false,
 ): string {
-  const replaced = promptTemplate.replace(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}/g, (_m, key: string) => {
-    if (!Object.prototype.hasOwnProperty.call(state, key)) return '';
-    const v = state[key];
-    return Array.isArray(v) ? v.join(', ') : String(v);
-  });
+  const replaced = promptTemplate.replace(
+    /\{\{\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}/g,
+    (_m, key: string) => {
+      if (!Object.prototype.hasOwnProperty.call(state, key)) return '';
+      const v = state[key];
+      return Array.isArray(v) ? v.join(', ') : String(v);
+    },
+  );
 
   if (!includeState) return replaced;
 
@@ -2668,9 +2684,7 @@ export type Hi0UiCardSize = 'compact' | 'editorial' | 'wide';
  * widget or quick snapshot floats naturally at ~480px wide instead of stretching into a giant
  * 1280px empty billboard, while rich tables, tabbed briefs, and multi-column spreads expand wide.
  */
-export function classifyHi0UiDocumentSize(
-  doc: Hi0UiDocument | null | undefined,
-): Hi0UiCardSize {
+export function classifyHi0UiDocumentSize(doc: Hi0UiDocument | null | undefined): Hi0UiCardSize {
   if (!doc?.root) return 'editorial';
   let hasWidePrimitive = false;
   let hasWeightedSpread = false;

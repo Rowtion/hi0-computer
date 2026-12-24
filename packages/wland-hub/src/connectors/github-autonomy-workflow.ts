@@ -238,7 +238,10 @@ export class GitHubAutonomyWorkflow {
 
         // Security Gate (P1-S8): Fail closed on mentions from untrusted external GitHub authors
         // so public repo passersby cannot remotely prompt-inject the autonomous Managed Agent.
-        if (!triggerAssociation || !TRUSTED_AUTHOR_ASSOCIATIONS.has(triggerAssociation.toUpperCase())) {
+        if (
+          !triggerAssociation ||
+          !TRUSTED_AUTHOR_ASSOCIATIONS.has(triggerAssociation.toUpperCase())
+        ) {
           this.vault.recordProcessedGitHubMention([notifKey, mentionKey]);
           skippedCount += 1;
           continue;
@@ -259,9 +262,7 @@ export class GitHubAutonomyWorkflow {
           this.vault.recordProcessedGitHubMention([notifKey, mentionKey]);
 
           const tag = buildGitHubIssueRoutingTag(context.repo, context.number);
-          const existing = host
-            .listSessions(100)
-            .sessions.find((s) => s.title.includes(tag));
+          const existing = host.listSessions(100).sessions.find((s) => s.title.includes(tag));
 
           const sessionId = existing
             ? existing.id

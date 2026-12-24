@@ -84,7 +84,11 @@ const [a, b] = await Promise.all([
 const out = hi0.outPath('js-out/report.txt');
 return { a, b, out };
 `,
-      onRpcCall: async (req) => ({ id: req.id, ok: true, data: { m: req.method, q: req.params.query } }),
+      onRpcCall: async (req) => ({
+        id: req.id,
+        ok: true,
+        data: { m: req.method, q: req.params.query },
+      }),
     });
     assert.equal(r3.ok, true, `Run 3 failed: ${r3.stderrTail} ${r3.error?.message}`);
     assert.equal(r3.rpcCount, 2);
@@ -197,7 +201,13 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
     }),
     launchApp: async (app) => ({ ok: true, app, pid: 123 }),
     cdpTargets: async () => [
-      { targetId: 't1', type: 'page', title: 'Example', url: 'https://example.com', attached: true },
+      {
+        targetId: 't1',
+        type: 'page',
+        title: 'Example',
+        url: 'https://example.com',
+        attached: true,
+      },
     ],
     cdpCommand: async (method, params) => {
       if (method === 'Page.navigate') {
@@ -209,7 +219,11 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
         return {
           ok: true,
           targetId: 't1',
-          result: { result: { value: { url: 'https://example.com/next', title: 'Next', width: 1100, height: 720 } } },
+          result: {
+            result: {
+              value: { url: 'https://example.com/next', title: 'Next', width: 1100, height: 720 },
+            },
+          },
         };
       }
       return { ok: true, targetId: 't1', result: {} };
@@ -248,7 +262,10 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
     });
     const navElapsed = Date.now() - navStarted;
     assert.equal(navRes.ok, true);
-    assert.ok(navElapsed < 200, `Expected event-driven navigate settle (<200ms), got ${navElapsed}ms`);
+    assert.ok(
+      navElapsed < 200,
+      `Expected event-driven navigate settle (<200ms), got ${navElapsed}ms`,
+    );
     assert.ok(
       evalExpressions.some((e) => e.includes('requestAnimationFrame') && e.includes('readyState')),
       'Expected CDP_NAVIGATE_SETTLE_EXPRESSION to be evaluated',
@@ -265,9 +282,14 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
     });
     const clickElapsed = Date.now() - clickStarted;
     assert.equal(clickRes.ok, true);
-    assert.ok(clickElapsed < 120, `Expected event-driven click settle (<120ms), got ${clickElapsed}ms`);
     assert.ok(
-      evalExpressions.some((e) => e.includes('requestAnimationFrame') && e.includes('aria-controls')),
+      clickElapsed < 120,
+      `Expected event-driven click settle (<120ms), got ${clickElapsed}ms`,
+    );
+    assert.ok(
+      evalExpressions.some(
+        (e) => e.includes('requestAnimationFrame') && e.includes('aria-controls'),
+      ),
       'Expected CDP_POST_ACTION_SETTLE_EXPRESSION to be evaluated',
     );
   } finally {

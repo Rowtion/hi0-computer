@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { createVerify, generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -118,7 +126,9 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     });
 
     const sampleXapp = 'xapp-1-A0987654321-1760000000000-abcdef0123456789abcdef0123456789';
-    const sampleXoxb = ['xoxb', '123456789012', '987654321098', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('-');
+    const sampleXoxb = ['xoxb', '123456789012', '987654321098', 'AbCdEfGhIjKlMnOpQrStUvWx'].join(
+      '-',
+    );
     const sampleWebhookSecret = 'whsec_test_998877665544332211';
 
     const vault = new HostConnectorVault({ dataDir });
@@ -234,7 +244,13 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
         const claims = verifyRs256Jwt(jwt, publicKey);
         assert.equal(claims.iss, '424242');
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ id: 424242, slug: 'acme-hi0', html_url: 'https://github.com/apps/acme-hi0' }));
+        res.end(
+          JSON.stringify({
+            id: 424242,
+            slug: 'acme-hi0',
+            html_url: 'https://github.com/apps/acme-hi0',
+          }),
+        );
         return;
       }
 
@@ -332,7 +348,10 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
             {
               id: 'notif_101',
               reason: 'mention',
-              subject: { title: '@acme-hi0 please fix lint', url: 'https://api.github.com/repos/acme/webapp/issues/7' },
+              subject: {
+                title: '@acme-hi0 please fix lint',
+                url: 'https://api.github.com/repos/acme/webapp/issues/7',
+              },
               repository: { full_name: 'acme/webapp' },
               updated_at: '2026-12-19T12:00:00Z',
             },
@@ -342,7 +361,9 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
       }
 
       res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ message: `Unhandled mock GitHub route: ${req.method} ${url.pathname}` }));
+      res.end(
+        JSON.stringify({ message: `Unhandled mock GitHub route: ${req.method} ${url.pathname}` }),
+      );
     });
 
     // Verify least-privilege manifest properties directly
@@ -381,7 +402,10 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
         gitRemoteBase: mockGitHub.baseUrl,
         gitExecImpl: async ({ cwd, args, env }) => {
           const askPassPath = String(env.GIT_ASKPASS ?? '');
-          assert.ok(askPassPath && existsSync(askPassPath), 'Ephemeral GIT_ASKPASS script must exist during git push');
+          assert.ok(
+            askPassPath && existsSync(askPassPath),
+            'Ephemeral GIT_ASKPASS script must exist during git push',
+          );
           recordedGitPushes.push({
             cwd,
             args,
@@ -517,9 +541,7 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     assert.equal(listPrsData.ok, true);
     assert.equal(listPrsData.result.length, 1);
     assert.equal(listPrsData.result[0]?.number, 18);
-    assert.deepEqual(mintedTokenRequests, [
-      { installationId: '9001', repositories: ['webapp'] },
-    ]);
+    assert.deepEqual(mintedTokenRequests, [{ installationId: '9001', repositories: ['webapp'] }]);
 
     // Unallowlisted repo (`acme/secret-infra`) MUST fail closed with 403 REPO_NOT_ALLOWLISTED!
     const blockedRepoRes = await fetch(`${hub.url}/api/connectors/tools/call`, {
@@ -579,10 +601,18 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     };
     assert.equal(pushData.ok, true);
     assert.equal(pushData.result.gitAuthor.name, 'acme-hi0[bot]');
-    assert.equal(pushData.result.output.includes(expectedGhsToken), false, 'ghs_ token must be scrubbed from output');
+    assert.equal(
+      pushData.result.output.includes(expectedGhsToken),
+      false,
+      'ghs_ token must be scrubbed from output',
+    );
     assert.equal(recordedGitPushes.length, 1);
     assert.equal(recordedGitPushes[0]?.hadTokenInEnv, true);
-    assert.equal(existsSync(recordedGitPushes[0]!.askPassPath), false, 'Ephemeral askpass script must be deleted in finally');
+    assert.equal(
+      existsSync(recordedGitPushes[0]!.askPassPath),
+      false,
+      'Ephemeral askpass script must be deleted in finally',
+    );
     assert.equal(readFileSync(join(gitConfigDir, 'config'), 'utf8'), initialGitConfig);
 
     // Conditional ETag poller: 1st poll -> 200 (cost 1), 2nd poll -> 304 Not Modified (cost 0)
@@ -722,7 +752,9 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
 
     // Verify 1-click Slack Manifest URL generator
     const manifestBuilt = buildSlackManifestUrl({ botDisplayName: 'Hi0' });
-    assert.ok(manifestBuilt.manifestUrl.startsWith('https://api.slack.com/apps?new_app=1&manifest_yaml='));
+    assert.ok(
+      manifestBuilt.manifestUrl.startsWith('https://api.slack.com/apps?new_app=1&manifest_yaml='),
+    );
     assert.ok(manifestBuilt.manifestYaml.includes('socket_mode_enabled: true'));
     assert.ok(manifestBuilt.manifestYaml.includes('assistant_view:'));
     assert.ok(manifestBuilt.manifestYaml.includes('app_mentions:read'));
@@ -780,7 +812,10 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     });
     assert.equal(saveRes.status, 200);
     await clientConnectedPromise;
-    assert.ok(activeSlackClientSocket, 'Outbound Socket Mode WebSocket should connect to mock Slack WSS');
+    assert.ok(
+      activeSlackClientSocket,
+      'Outbound Socket Mode WebSocket should connect to mock Slack WSS',
+    );
 
     // Confirm zero raw Slack tokens leak in GET /api/connectors/status
     const statusRes = await fetch(`${hub.url}/api/connectors/status`, {
@@ -1117,7 +1152,9 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (req.method === 'POST' && url.pathname === '/auth.test') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, user: 'Hi0', user_id: 'U00HI0BOT', team: 'BridgeTeam' }));
+        res.end(
+          JSON.stringify({ ok: true, user: 'Hi0', user_id: 'U00HI0BOT', team: 'BridgeTeam' }),
+        );
         return;
       }
       if (req.method === 'POST' && url.pathname === '/apps.connections.open') {
@@ -1228,7 +1265,9 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
 
     let pendingResolved = false;
     const unsub = hub.connectors.broker.approvals.subscribe((items) => {
-      const pending = items.find((i) => i.status === 'pending' && i.tool === 'slack_post_uninvited_channel');
+      const pending = items.find(
+        (i) => i.status === 'pending' && i.tool === 'slack_post_uninvited_channel',
+      );
       if (pending && !pendingResolved) {
         pendingResolved = true;
         setTimeout(() => {

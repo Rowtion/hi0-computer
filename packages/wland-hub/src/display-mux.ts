@@ -29,7 +29,9 @@ const SETUP_CALL_OPS = new Set([1, 2, 3, 4, 5, 16, 30, 33, 41]);
 const VIEWPORT_CALL_OPS = new Set([3, 4, 30]);
 // Active user interaction CALL opcodes that promote a viewer to own the shared upstream viewport/bounds
 // (includes wl_touch CALL 35-38 and browser-to-Wayland HTML DnD CALL 39-40)
-const ACTIVE_VIEWER_OPS = new Set([6, 8, 11, 12, 13, 15, 19, 20, 21, 23, 29, 32, 34, 35, 36, 37, 38, 39, 40]);
+const ACTIVE_VIEWER_OPS = new Set([
+  6, 8, 11, 12, 13, 15, 19, 20, 21, 23, 29, 32, 34, 35, 36, 37, 38, 39, 40,
+]);
 
 export function streamV2FrameLen(buf: Buffer, off: number, total = buf.length): number {
   const room = total - off;
@@ -317,7 +319,10 @@ export class DisplayMux {
   private ackedSerials = new Set<string>();
   private deferredShadowAcks = new Map<string, Buffer>();
   private deferredShadowAckTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private pendingBackpressureAcks: Array<{ timer: ReturnType<typeof setTimeout>; viewerId: number }> = [];
+  private pendingBackpressureAcks: Array<{
+    timer: ReturnType<typeof setTimeout>;
+    viewerId: number;
+  }> = [];
   private nextViewerId = 1;
   private closing = false;
 
@@ -356,7 +361,9 @@ export class DisplayMux {
       receivesInitialStream: !this.upstreamFramesReceived && !this.ledger.isSynced(),
     };
     this.viewers.set(viewer.id, viewer);
-    this.log(`[hi0-mux] viewer[${viewer.id}] attached clientId=${clientId} total=${this.viewers.size}`);
+    this.log(
+      `[hi0-mux] viewer[${viewer.id}] attached clientId=${clientId} total=${this.viewers.size}`,
+    );
 
     // If upstream is currently suspended (e.g. a hidden tab sent set_suspended(1) before closing),
     // immediately resume upstream wlandr now that an active non-suspended viewer attached!
@@ -503,7 +510,12 @@ export class DisplayMux {
     this.pendingBackpressureAcks = keep;
   }
 
-  private scheduleBackpressuredAck(viewer: ViewerRecord, key: string, frame: Buffer, attempt = 0): void {
+  private scheduleBackpressuredAck(
+    viewer: ViewerRecord,
+    key: string,
+    frame: Buffer,
+    attempt = 0,
+  ): void {
     const entry: { timer: ReturnType<typeof setTimeout>; viewerId: number } = {
       viewerId: viewer.id,
       timer: setTimeout(() => {
@@ -564,10 +576,7 @@ export class DisplayMux {
   }
 
   private checkViewerBufferLimit(viewer: ViewerRecord): boolean {
-    if (
-      !this.isShadowViewer(viewer.clientId) &&
-      viewer.ws.bufferedAmount > 32 * 1024 * 1024
-    ) {
+    if (!this.isShadowViewer(viewer.clientId) && viewer.ws.bufferedAmount > 32 * 1024 * 1024) {
       this.removeViewer(viewer.id, 'stalled (>32MiB buffered)');
       try {
         viewer.ws.close(1008, 'Viewer bufferedAmount exceeded 32 MiB limit');

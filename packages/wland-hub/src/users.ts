@@ -66,11 +66,36 @@ const TIER1_AGENT_PROFILES: ReadonlyArray<{
   displayName: string;
   color: string;
 }> = [
-  { match: /^(antigravity|agy)([-_\s]?(ide|cli|agent))?$/i, id: 'antigravity', displayName: 'Antigravity', color: '#14b8a6' },
-  { match: /^(codex|chatgpt)([-_\s]?(cli|app|desktop))?$/i, id: 'codex', displayName: 'ChatGPT · Codex', color: '#10b981' },
-  { match: /^claude[-_\s]?desktop$/i, id: 'claude-desktop', displayName: 'Claude Desktop', color: '#d97757' },
-  { match: /^(cursor|grok[-_\s]?build)([-_\s]?(vscode|ide|agent))?$/i, id: 'cursor', displayName: 'Grok Build', color: '#3b82f6' },
-  { match: /^claude([-_\s]?code)?$/i, id: 'claude-code', displayName: 'Claude Code', color: '#f97316' },
+  {
+    match: /^(antigravity|agy)([-_\s]?(ide|cli|agent))?$/i,
+    id: 'antigravity',
+    displayName: 'Antigravity',
+    color: '#14b8a6',
+  },
+  {
+    match: /^(codex|chatgpt)([-_\s]?(cli|app|desktop))?$/i,
+    id: 'codex',
+    displayName: 'ChatGPT · Codex',
+    color: '#10b981',
+  },
+  {
+    match: /^claude[-_\s]?desktop$/i,
+    id: 'claude-desktop',
+    displayName: 'Claude Desktop',
+    color: '#d97757',
+  },
+  {
+    match: /^(cursor|grok[-_\s]?build)([-_\s]?(vscode|ide|agent))?$/i,
+    id: 'cursor',
+    displayName: 'Grok Build',
+    color: '#3b82f6',
+  },
+  {
+    match: /^claude([-_\s]?code)?$/i,
+    id: 'claude-code',
+    displayName: 'Claude Code',
+    color: '#f97316',
+  },
 ];
 
 const FALLBACK_USER_COLORS = [
@@ -99,7 +124,8 @@ export const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPe
   },
 };
 
-export const DEFAULT_AGENT_PERMISSIONS: Readonly<OsUserPermissions> = TRUST_LEVEL_PERMISSIONS.collaborator;
+export const DEFAULT_AGENT_PERMISSIONS: Readonly<OsUserPermissions> =
+  TRUST_LEVEL_PERMISSIONS.collaborator;
 
 export const ADMIN_PERMISSIONS: Readonly<OsUserPermissions> = {
   desktopControl: true,
@@ -133,10 +159,18 @@ export function inferTrustLevel(perms: OsUserPermissions, role: OsUserRole): OsU
   return !perms.desktopControl && !perms.shellExec ? 'readonly' : 'collaborator';
 }
 
-export function normalizeUserIdentity(raw: string): { id: string; displayName: string; color: string } {
+export function normalizeUserIdentity(raw: string): {
+  id: string;
+  displayName: string;
+  color: string;
+} {
   const trimmed = (raw || '').trim();
   if (!trimmed || /^mcp-(http|stdio)$/i.test(trimmed)) {
-    return { id: 'external-agent', displayName: 'External Agent', color: resolveUserColor('external-agent') };
+    return {
+      id: 'external-agent',
+      displayName: 'External Agent',
+      color: resolveUserColor('external-agent'),
+    };
   }
   if (/^(admin|hi0-admin|administrator)$/i.test(trimmed)) {
     return { id: 'admin', displayName: 'Hi0 Admin', color: '#64748b' };
@@ -152,7 +186,11 @@ export function normalizeUserIdentity(raw: string): { id: string; displayName: s
     .replace(/^-+|-+$/g, '')
     .slice(0, 40);
   if (!slug) {
-    return { id: 'external-agent', displayName: 'External Agent', color: resolveUserColor('external-agent') };
+    return {
+      id: 'external-agent',
+      displayName: 'External Agent',
+      color: resolveUserColor('external-agent'),
+    };
   }
   const displayName =
     trimmed.length <= 36 && /[A-Z\u4e00-\u9fa5]/.test(trimmed)
@@ -204,7 +242,9 @@ export class OsUserManager {
   constructor(options: { storePath?: string | null; touchFlushMs?: number } = {}) {
     this.storePath = options.storePath ?? null;
     this.touchFlushMs =
-      typeof options.touchFlushMs === 'number' && Number.isFinite(options.touchFlushMs) && options.touchFlushMs >= 0
+      typeof options.touchFlushMs === 'number' &&
+      Number.isFinite(options.touchFlushMs) &&
+      options.touchFlushMs >= 0
         ? options.touchFlushMs
         : DEFAULT_TOUCH_FLUSH_MS;
     this.load();
@@ -226,7 +266,8 @@ export class OsUserManager {
               ? false
               : item.readonly === true ||
                 item.trustLevel === 'readonly' ||
-                (item.permissions?.desktopControl === false && item.permissions?.shellExec === false);
+                (item.permissions?.desktopControl === false &&
+                  item.permissions?.shellExec === false);
             const perms: OsUserPermissions = isAdmin
               ? { ...ADMIN_PERMISSIONS }
               : isReadonly
@@ -320,7 +361,10 @@ export class OsUserManager {
         users: this.listInternal(),
       };
       const tmp = `${this.storePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-      writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
       if (process.platform !== 'win32') {
         try {
           chmodSync(tmp, 0o600);
@@ -476,9 +520,10 @@ export class OsUserManager {
       ...(input.permissions ?? {}),
       systemAdmin: false,
     };
-    const trustLevel = requestedReadonly !== undefined && !input.permissions
-      ? baseTrust
-      : inferTrustLevel(perms, 'agent');
+    const trustLevel =
+      requestedReadonly !== undefined && !input.permissions
+        ? baseTrust
+        : inferTrustLevel(perms, 'agent');
     const resolvedName = rawName || normalized.displayName;
     const token = generateUserToken();
     const user: OsUser = {
@@ -489,10 +534,7 @@ export class OsUserManager {
       source: input.source ?? 'manual',
       enabled: true,
       readonly: trustLevel === 'readonly',
-      color:
-        input.color && /^#[0-9a-fA-F]{6}$/.test(input.color)
-          ? input.color
-          : normalized.color,
+      color: input.color && /^#[0-9a-fA-F]{6}$/.test(input.color) ? input.color : normalized.color,
       trustLevel,
       permissions: perms,
       token,
@@ -549,6 +591,7 @@ export class OsUserManager {
       return null;
     }
     const cleaned = rawClientName
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from client names
       .replace(/[\u0000-\u001f\u007f]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
@@ -614,7 +657,8 @@ export class OsUserManager {
       existing.trustLevel = patch.readonly ? 'readonly' : 'collaborator';
       existing.permissions = { ...TRUST_LEVEL_PERMISSIONS[existing.trustLevel] };
     } else if (patch.trustLevel) {
-      const normalizedTrust: OsUserTrustLevel = patch.trustLevel === 'readonly' ? 'readonly' : 'collaborator';
+      const normalizedTrust: OsUserTrustLevel =
+        patch.trustLevel === 'readonly' ? 'readonly' : 'collaborator';
       existing.trustLevel = normalizedTrust;
       existing.readonly = normalizedTrust === 'readonly';
       existing.permissions = { ...TRUST_LEVEL_PERMISSIONS[normalizedTrust] };
@@ -646,7 +690,11 @@ export class OsUserManager {
     return { ok: true };
   }
 
-  checkToolAccess(user: OsUser, tool: string, input?: Record<string, unknown>): { allowed: boolean; reason?: string } {
+  checkToolAccess(
+    user: OsUser,
+    tool: string,
+    input?: Record<string, unknown>,
+  ): { allowed: boolean; reason?: string } {
     if (!user.enabled) {
       return { allowed: false, reason: `用户「${user.displayName}」已在 Hi0 Computer 中停用` };
     }
@@ -669,7 +717,9 @@ export class OsUserManager {
       tool === 'workspace_files' &&
       isReadonly &&
       typeof input?.action === 'string' &&
-      ['write', 'edit', 'mkdir', 'copy', 'delete', 'rename', 'link_host_folder'].includes(input.action)
+      ['write', 'edit', 'mkdir', 'copy', 'delete', 'rename', 'link_host_folder'].includes(
+        input.action,
+      )
     ) {
       return { allowed: false, reason: `只读用户「${user.displayName}」禁止写入或链接工作区文件` };
     }
@@ -687,7 +737,10 @@ export class OsUserManager {
         tool === 'hi0_screenshot') &&
       (isReadonly || !user.permissions.desktopControl)
     ) {
-      if (isReadonly && (tool === 'ui_observe' || tool === 'ui_screenshot' || tool === 'hi0_screenshot')) {
+      if (
+        isReadonly &&
+        (tool === 'ui_observe' || tool === 'ui_screenshot' || tool === 'hi0_screenshot')
+      ) {
         return { allowed: true };
       }
       return { allowed: false, reason: `用户「${user.displayName}」没有桌面操控权限` };

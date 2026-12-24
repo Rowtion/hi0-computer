@@ -321,7 +321,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         openUrlOrApp: async ({ url, app }) => ({
           ok: true,
           elapsedMs: 18,
-          ...(url ? { url, pageTitle: 'Hacker News', topHeadlinesOrTextPreview: ['Show HN: Hi0 Reflex'] } : {}),
+          ...(url
+            ? { url, pageTitle: 'Hacker News', topHeadlinesOrTextPreview: ['Show HN: Hi0 Reflex'] }
+            : {}),
           ...(app ? { app } : {}),
         }),
         browserAction: async ({ action, direction }) => ({
@@ -425,8 +427,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       `Expected concise system_instruction (<950 chars), got ${sysInst.length} chars`,
     );
     assert.ok(
-      sysInst.includes('resourcefully') &&
-        sysInst.includes('ground claims in tool results'),
+      sysInst.includes('resourcefully') && sysInst.includes('ground claims in tool results'),
       'system_instruction must stay minimal, resourceful, and grounded in tool results',
     );
     assert.ok(sysInst.includes('worker_running: false'));
@@ -452,7 +453,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'desktop_input'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'get_current_time'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'get_live_stage_status'));
-    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'dispatch_or_steer_worker'));
+    assert.ok(
+      wireTools.some((t) => t.type === 'function' && t.name === 'dispatch_or_steer_worker'),
+    );
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'stop_active_worker'));
     assert.match(
       sysInst,
@@ -509,17 +512,15 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     // 3. Verify 1 FPS Stage Vision (`input.video.append` < 44 KiB accepted, > 44 KiB rejected)
     const validJpegBase64 = Buffer.alloc(1_024, 0xff).toString('base64');
-    const oversizedJpegBase64 = Buffer.alloc(GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES + 512, 0xaa).toString(
-      'base64',
-    );
+    const oversizedJpegBase64 = Buffer.alloc(
+      GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES + 512,
+      0xaa,
+    ).toString('base64');
     assert.equal(
       transport.sendVideoFrame({ mimeType: 'image/jpeg', data: oversizedJpegBase64 }),
       false,
     );
-    assert.equal(
-      transport.sendVideoFrame({ mimeType: 'image/jpeg', data: validJpegBase64 }),
-      true,
-    );
+    assert.equal(transport.sendVideoFrame({ mimeType: 'image/jpeg', data: validJpegBase64 }), true);
     // Immediate back-to-back frame within throttle interval is skipped unless forced
     assert.equal(
       transport.sendVideoFrame({ mimeType: 'image/jpeg', data: validJpegBase64 }),
@@ -591,8 +592,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await waitForCondition(
       () =>
         receivedWireMessages.some(
-          (m) =>
-            m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_dispatch_01',
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_dispatch_01',
         ),
       1_500,
       'async dispatch_or_steer_worker function_result',
@@ -794,8 +794,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
     assert.ok(
       events.some(
-        (e) =>
-          e.type === 'audio.transcript.output' && e.delta.includes('rendering your Q4 chart'),
+        (e) => e.type === 'audio.transcript.output' && e.delta.includes('rendering your Q4 chart'),
       ),
     );
 
@@ -960,26 +959,24 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     }
   });
 
-  it(
-    'performs a non-destructive live handshake against Google AI Studio when GEMINI_API_KEY is set',
-    { skip: !process.env.GEMINI_API_KEY?.trim() },
-    async () => {
-      const apiKey = process.env.GEMINI_API_KEY!.trim();
-      const transport = new GeminiLiveDuplexTransport({
-        resolveCredentials: () => ({ apiKey }),
-      });
-      cleanups.push(() => transport.detach());
+  it('performs a non-destructive live handshake against Google AI Studio when GEMINI_API_KEY is set', {
+    skip: !process.env.GEMINI_API_KEY?.trim(),
+  }, async () => {
+    const apiKey = process.env.GEMINI_API_KEY!.trim();
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({ apiKey }),
+    });
+    cleanups.push(() => transport.detach());
 
-      await transport.attach({ sessionId: 'msess_live_ping' }, () => ({
-        sessionId: 'msess_live_ping',
-        isRunning: false,
-        recentMessages: [],
-      }));
-      assert.equal(transport.connected, true);
-      await transport.detach();
-      assert.equal(transport.connected, false);
-    },
-  );
+    await transport.attach({ sessionId: 'msess_live_ping' }, () => ({
+      sessionId: 'msess_live_ping',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.equal(transport.connected, true);
+    await transport.detach();
+    assert.equal(transport.connected, false);
+  });
 
   it('keeps system prompts and tool schemas concise with zero single-scenario website/game anchors and supports multi-URL open_url_or_app', async () => {
     const { composeManagedAgentInstructions } = await import('../src/prompts.js');
@@ -1073,7 +1070,10 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         `System instructions and tool schemas must contain zero single-scenario anchor ${anchor}`,
       );
     }
-    assert.ok(managedPrompt.length < 1_600, `managedPrompt must stay minimal (<1600 chars), got ${managedPrompt.length}`);
+    assert.ok(
+      managedPrompt.length < 1_600,
+      `managedPrompt must stay minimal (<1600 chars), got ${managedPrompt.length}`,
+    );
     assert.match(managedPrompt, /resourcefully/);
     assert.equal(capturedOpenInputs.length, 2);
     assert.deepEqual(capturedOpenInputs[0]?.urls, [
@@ -1100,7 +1100,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     // 2. General Markdown + general hi0-ui object document combines into clean single deliverable
     const combined = normalizeLiveVisualOutputInput({
       title: 'GPU Cluster Sizing & Cost Matrix',
-      markdown: '### Key Findings\n- Compare **FP8** throughput vs memory bandwidth across [Benchmarks](https://example.org/benchmarks).',
+      markdown:
+        '### Key Findings\n- Compare **FP8** throughput vs memory bandwidth across [Benchmarks](https://example.org/benchmarks).',
       ui: {
         type: 'card',
         title: 'Cluster Estimator',
@@ -1189,8 +1190,20 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
                 type: 'card',
                 title: 'Loan Parameters',
                 children: [
-                  { type: 'slider', id: 'rate', label: 'APR (%)', min: 1, max: 12, step: 0.25, defaultValue: 4.5 },
-                  { type: 'checklist', id: 'steps', items: [{ id: 's1', label: 'Verify escrow', checked: true }] },
+                  {
+                    type: 'slider',
+                    id: 'rate',
+                    label: 'APR (%)',
+                    min: 1,
+                    max: 12,
+                    step: 0.25,
+                    defaultValue: 4.5,
+                  },
+                  {
+                    type: 'checklist',
+                    id: 'steps',
+                    items: [{ id: 's1', label: 'Verify escrow', checked: true }],
+                  },
                 ],
               },
               saveToOutputs: true,
@@ -1278,7 +1291,10 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         if (this.readyState === 0) {
           this.readyState = 2;
           process.nextTick(() => {
-            this.emit('error', new Error('WebSocket was closed before the connection was established'));
+            this.emit(
+              'error',
+              new Error('WebSocket was closed before the connection was established'),
+            );
             this.readyState = 3;
             this.emit('close', 1006, '');
           });
@@ -1434,7 +1450,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     // Stream extractor handles both fenced ```hi0-ui and raw JSON streams
     assert.deepEqual(
-      extractRawHi0UiJsonFromStream('```hi0-ui\n{"version":1,"root":{"type":"text","content":"ok"}}'),
+      extractRawHi0UiJsonFromStream(
+        '```hi0-ui\n{"version":1,"root":{"type":"text","content":"ok"}}',
+      ),
       {
         closed: false,
         jsonBody: '{"version":1,"root":{"type":"text","content":"ok"}}',
@@ -1553,10 +1571,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       },
     });
     assert.ok(sidecarDeltas.length >= 2);
-    assert.equal(
-      compileStreamingHi0Ui(synthResult.rawText, { fenceClosed: true }).ok,
-      true,
-    );
+    assert.equal(compileStreamingHi0Ui(synthResult.rawText, { fenceClosed: true }).ok, true);
 
     // 4. Wire check: LIVE_STAGE_TOOLS exposes `configure_subtitles` & `synthesize_intelligent_ui`,
     //    omits `render_live_output` plain-markdown shortcut, and upgrades legacy plain-markdown calls
@@ -1610,7 +1625,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         },
         synthesizeIntelligentUi: async ({ goal }) => {
           synthGoals.push(goal);
-          return { ok: true, accepted: true, outputId: `ui_${synthGoals.length}`, status: 'synthesizing' };
+          return {
+            ok: true,
+            accepted: true,
+            outputId: `ui_${synthGoals.length}`,
+            status: 'synthesizing',
+          };
         },
         dispatchOrSteer: async ({ sessionId }) => ({
           accepted: true,
@@ -1665,7 +1685,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
 
     assert.deepEqual(receivedPatches, [{ sizeAction: 'increase', color: '#EF4444' }]);
-    assert.equal(synthGoals.length, 2, 'Plain-markdown render_live_output call must upgrade to synthesizeIntelligentUi');
+    assert.equal(
+      synthGoals.length,
+      2,
+      'Plain-markdown render_live_output call must upgrade to synthesizeIntelligentUi',
+    );
     assert.match(synthGoals[0]!, /Interactive frame budget/);
     assert.match(synthGoals[1]!, /Plain Markdown Shortcut Attempt/);
 
@@ -1987,7 +2011,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
     assert.ok(
       Array.isArray(inputPayloads[0]?.content) &&
-        String((inputPayloads[0]?.content as Array<{ text?: string }>)[0]?.text ?? '').includes('Puck'),
+        String(
+          (inputPayloads[0]?.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? '',
+        ).includes('Puck'),
       'New interactions_live socket must receive confirmation prompt naming the new voice',
     );
     await transport.detach();
@@ -2270,7 +2296,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         isRunning: false,
         recentMessages: [],
       }),
-      createAgent: () => fakeAgent as unknown as ReturnType<typeof import('libfx/node').createFxAgent>,
+      createAgent: () =>
+        fakeAgent as unknown as ReturnType<typeof import('libfx/node').createFxAgent>,
     });
 
     const synth = await sidecar.synthesizeIntelligentUi({
@@ -2283,7 +2310,10 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(promptsSeen.length, 2, 'Should trigger 1 repair turn after boot crash');
     assert.match(promptsSeen[1] ?? '', /<startup_error>/);
     assert.match(promptsSeen[1] ?? '', /TypeError/);
-    assert.equal(smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark')).ok, true);
+    assert.equal(
+      smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark')).ok,
+      true,
+    );
 
     // P0-1 Security Regression: isolated child-process smoke test must block VM constructor escape
     // and terminate infinite loops in DOMContentLoaded / rAF callbacks without hanging host.
@@ -2395,10 +2425,10 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           resolveSecondCreate = r;
         });
       }
-      return new Response(
-        JSON.stringify({ id: `int_voice_${createCalls}`, status: 'idle' }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
+      return new Response(JSON.stringify({ id: `int_voice_${createCalls}`, status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
     };
 
     const renegotiates: Array<{ interactionId: string; announcePrompt?: string }> = [];
@@ -2416,10 +2446,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     });
     transport.subscribe((ev) => events.push(ev));
 
-    await transport.prepareWebRtcInteraction(
-      { sessionId: 'msess_vs', voiceName: 'Aoede' },
-      () => ({ sessionId: 'msess_vs', isRunning: false, recentMessages: [] }),
-    );
+    await transport.prepareWebRtcInteraction({ sessionId: 'msess_vs', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_vs',
+      isRunning: false,
+      recentMessages: [],
+    }));
     transport.attachWebRtcDataChannelBridge((p) => {
       sentDcPayloads.push(p);
       return true;
