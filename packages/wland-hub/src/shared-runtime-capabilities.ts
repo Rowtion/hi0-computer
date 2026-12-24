@@ -2,7 +2,6 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import {
   buildGroundedFallbackHi0UiDocument,
   createCoreSharedCapabilities,
@@ -28,8 +27,6 @@ import {
 import type { LiveReflexHostBrowserLike } from './managed-live-reflex.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
-
-const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
 // 1. Timers & Reminders (`Hi0TimerManager`)
