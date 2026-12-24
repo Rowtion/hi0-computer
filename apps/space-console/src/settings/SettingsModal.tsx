@@ -3,6 +3,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Info,
   Link2,
   Moon,
@@ -31,6 +32,8 @@ import { useI18n, type LocaleId, type MessageKey } from '../i18n';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
+import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
+import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
@@ -51,6 +54,7 @@ export type SettingsCategoryId =
 export type SettingsRouteId =
   | 'general'
   | 'general/about'
+  | 'general/diagnostics'
   | 'general/licenses'
   | 'general/language'
   | 'appearance'
@@ -140,6 +144,7 @@ const NAV_CATEGORIES: readonly NavCategoryItem[] = [
 const ROUTE_TITLE_KEYS: Record<Exclude<SettingsRouteId, 'resources'>, MessageKey> = {
   general: 'settings.route.general',
   'general/about': 'settings.route.generalAbout',
+  'general/diagnostics': 'settings.route.generalDiagnostics',
   'general/licenses': 'settings.route.generalLicenses',
   'general/language': 'settings.route.generalLanguage',
   appearance: 'settings.route.appearance',
@@ -164,6 +169,8 @@ export interface SettingsModalProps {
   uploadingWallpaper: boolean;
   onUploadWallpaper: (file: File | undefined) => void;
   onRemoveCustomWallpaper: () => void;
+  restarting?: boolean;
+  onRestartVm?: () => void;
   resetting: boolean;
   onResetVm: () => void;
   workspaceDir?: string;
@@ -190,6 +197,8 @@ export function SettingsModal({
   uploadingWallpaper,
   onUploadWallpaper,
   onRemoveCustomWallpaper,
+  restarting = false,
+  onRestartVm,
   resetting,
   onResetVm,
   workspaceDir = '',
@@ -703,6 +712,24 @@ export function SettingsModal({
                       <button
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => setRoute('general/diagnostics')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.diagnostics')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.general.diagnosticsDesc')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
                         onClick={() => setRoute('general/licenses')}
                       >
                         <span className="hi0-macset__row-text">
@@ -721,7 +748,11 @@ export function SettingsModal({
                     </section>
 
                     {ENABLE_LEGACY_GUI_PREFS ? (
-                      <ResourcesSettingsSection active={open && currentRoute === 'general'} />
+                      <ResourcesSettingsSection
+                        active={open && currentRoute === 'general'}
+                        restarting={restarting}
+                        onRestartVm={onRestartVm}
+                      />
                     ) : null}
 
                     {/* 3. Maintenance & Reset */}
@@ -743,7 +774,7 @@ export function SettingsModal({
                           <Button
                             size="sm"
                             variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
-                            disabled={clearingBrowserData || resetting}
+                            disabled={clearingBrowserData || resetting || restarting}
                             onClick={() => {
                               setBrowserClearStatus('idle');
                               setClearBrowserConfirmOpen((prev) => !prev);
@@ -829,6 +860,37 @@ export function SettingsModal({
                         ) : null}
                       </AnimatePresence>
 
+                      {onRestartVm ? (
+                        <div className="hi0-macset__row">
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title">
+                              {t('settings.general.restartContainer')}
+                            </span>
+                            <span className="hi0-macset__row-sub">
+                              {t('settings.general.restartContainerDesc')}
+                            </span>
+                          </div>
+                          <div className="hi0-macset__row-right">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              loading={restarting}
+                              disabled={resetting || restarting}
+                              onClick={() => {
+                                setResetConfirmOpen(false);
+                                onRestartVm();
+                              }}
+                            >
+                              <span>
+                                {restarting
+                                  ? t('settings.general.restarting')
+                                  : t('settings.general.restartButton')}
+                              </span>
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
+
                       <div className="hi0-macset__row">
                         <div className="hi0-macset__row-text">
                           <span className="hi0-macset__row-title">
@@ -842,7 +904,7 @@ export function SettingsModal({
                           <Button
                             size="sm"
                             variant="danger"
-                            disabled={resetting}
+                            disabled={resetting || restarting}
                             onClick={() => setResetConfirmOpen((prev) => !prev)}
                           >
                             <span>
@@ -921,10 +983,17 @@ export function SettingsModal({
                         ) : null}
                       </AnimatePresence>
 
-                      <UninstallSection disabled={resetting} onUninstalled={onUninstalled} />
+                      <UninstallSection disabled={resetting || restarting} onUninstalled={onUninstalled} />
                       </div>
                     </section>
                   </>
+                ) : null}
+
+                {/* General -> Diagnostics & Support */}
+                {currentRoute === 'general/diagnostics' ? (
+                  <DiagnosticsSettingsSection
+                    active={open && currentRoute === 'general/diagnostics'}
+                  />
                 ) : null}
 
                 {/* General -> About */}
@@ -951,6 +1020,30 @@ export function SettingsModal({
                         </span>
                         <span className="hi0-macset__row-right">
                           <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
+                      >
+                        <span className="hi0-macset__row-title">
+                          {t('settings.support.documentation')}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ExternalLink size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => void openUpdateExternalUrl(HI0_ISSUES_URL)}
+                      >
+                        <span className="hi0-macset__row-title">
+                          {t('settings.support.reportIssue')}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ExternalLink size={14} aria-hidden="true" />
                         </span>
                       </button>
                     </div>

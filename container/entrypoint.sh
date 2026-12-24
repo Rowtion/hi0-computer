@@ -8,6 +8,15 @@ export HI0_LAUNCHER_PORT="$LAUNCHER_PORT"
 export HI0_GUEST_LAUNCHER_PORT="$LAUNCHER_PORT"
 export HI0_LAUNCHER_URL="http://127.0.0.1:${LAUNCHER_PORT}"
 
+# If WSL2 Hub passed the per-boot launcher token over stdin, read it once before
+# any other step touches stdin, then immediately detach stdin.
+_HI0_STDIN_LAUNCHER_TOKEN=""
+if [ "${HI0_LAUNCHER_TOKEN_STDIN:-0}" = "1" ]; then
+  IFS= read -r _HI0_STDIN_LAUNCHER_TOKEN || true
+  exec </dev/null
+fi
+unset HI0_LAUNCHER_TOKEN_STDIN
+
 # Symlink-safe helpers for root boot operations over guiuser-writable volumes
 # Returns 0 only if $1 and all of its existing parent components are non-symlinks.
 path_has_no_symlinks() {
@@ -381,6 +390,29 @@ link_persist_file() {
   fi
   chown -h guiuser:guiuser "$dst" 2>/dev/null || true
 }
+seed_and_link_persist_dir() {
+  src="$1"
+  dst="$2"
+  parent="$(dirname "$dst")"
+  if ! path_has_no_symlinks "$src" || ! path_has_no_symlinks "$parent"; then
+    return 0
+  fi
+  safe_mkdir "$src" "$parent"
+  if [ -L "$dst" ]; then
+    ln -sfn "$src" "$dst"
+  elif [ -d "$dst" ]; then
+    if path_has_no_symlinks "$dst"; then
+      if [ -z "$(ls -A "$src" 2>/dev/null || true)" ] && [ -n "$(ls -A "$dst" 2>/dev/null || true)" ]; then
+        cp -a -P "$dst/." "$src/" 2>/dev/null || true
+      fi
+      rm -rf "$dst" 2>/dev/null || true
+      ln -sfn "$src" "$dst"
+    fi
+  elif [ ! -e "$dst" ]; then
+    ln -s "$src" "$dst"
+  fi
+  chown -h guiuser:guiuser "$dst" 2>/dev/null || true
+}
 
 link_persist_dir /workspace/downloads /home/guiuser/Downloads
 link_persist_dir /opt/hi0-apps/user/applications /home/guiuser/.local/share/applications
@@ -413,6 +445,45 @@ if [ -d /home/guiuser/.config ] && [ ! -L /home/guiuser/.config ] && path_has_no
   fi
   chown -hRP guiuser:guiuser /home/guiuser/.config || true
 fi
+
+# Persistent host-backed user state (browser profiles & desktop configs) across soft restarts and quota changes
+if [ -L /var/lib/hi0-state ]; then
+  rm -f /var/lib/hi0-state
+fi
+safe_mkdir \
+  /var/lib/hi0-state \
+  /var/lib/hi0-state/browser-profile \
+  /var/lib/hi0-state/config \
+  /var/lib/hi0-state/config/chromium \
+  /var/lib/hi0-state/config/gtk-3.0 \
+  /var/lib/hi0-state/config/gtk-4.0 \
+  /var/lib/hi0-state/config/foot \
+  /var/lib/hi0-state/local-share
+safe_chown guiuser:guiuser \
+  /var/lib/hi0-state \
+  /var/lib/hi0-state/browser-profile \
+  /var/lib/hi0-state/config \
+  /var/lib/hi0-state/config/chromium \
+  /var/lib/hi0-state/config/gtk-3.0 \
+  /var/lib/hi0-state/config/gtk-4.0 \
+  /var/lib/hi0-state/config/foot \
+  /var/lib/hi0-state/local-share
+safe_chmod 0755 \
+  /var/lib/hi0-state \
+  /var/lib/hi0-state/config \
+  /var/lib/hi0-state/config/chromium \
+  /var/lib/hi0-state/config/gtk-3.0 \
+  /var/lib/hi0-state/config/gtk-4.0 \
+  /var/lib/hi0-state/config/foot \
+  /var/lib/hi0-state/local-share
+safe_chmod 0700 /var/lib/hi0-state/browser-profile
+
+seed_and_link_persist_dir /var/lib/hi0-state/browser-profile /var/lib/hi0-browser-profile
+seed_and_link_persist_dir /var/lib/hi0-state/config/chromium /home/guiuser/.config/chromium
+seed_and_link_persist_dir /var/lib/hi0-state/config/gtk-3.0 /home/guiuser/.config/gtk-3.0
+seed_and_link_persist_dir /var/lib/hi0-state/config/gtk-4.0 /home/guiuser/.config/gtk-4.0
+seed_and_link_persist_dir /var/lib/hi0-state/config/foot /home/guiuser/.config/foot
+seed_and_link_persist_dir /var/lib/hi0-state/local-share /home/guiuser/.local/share/hi0-desktop
 
 # Align supplementary group with optional HI0_HOST_GID and mounted directory GIDs (never gid 0).
 ensure_host_group() {
@@ -688,6 +759,70 @@ if [ -x /usr/local/bin/hi0-firewall.sh ]; then
   /usr/local/bin/hi0-firewall.sh || true
 fi
 
+# Isolate HI0_LAUNCHER_TOKEN under dedicated unprivileged user hi0launcher (UID 1001)
+# so UID 1000 (guiuser) processes cannot read it from /proc/1/environ, /proc/<pid>/environ,
+# /proc/<pid>/mem, or /run/hi0-launcher.token.
+if ! id -u hi0launcher >/dev/null 2>&1; then
+  groupadd --gid 1001 hi0launcher 2>/dev/null || true
+  useradd --uid 1001 --gid 1001 --no-create-home --shell /usr/sbin/nologin hi0launcher 2>/dev/null || true
+fi
+safe_mkdir /run/hi0-launcher
+safe_chown guiuser:hi0launcher /run/hi0-launcher
+safe_chmod 2750 /run/hi0-launcher
+
+_HI0_TOKEN_STDIN_VAL="$_HI0_STDIN_LAUNCHER_TOKEN" python3 - <<'PY'
+import os, stat
+
+def _read_regular_no_symlink(path: str) -> str:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read().strip()
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return ""
+    except OSError:
+        return ""
+
+token = (
+    _read_regular_no_symlink("/run/hi0-launcher-secrets/token")
+    or (os.environ.get("_HI0_TOKEN_STDIN_VAL") or "").strip()
+    or _read_regular_no_symlink("/run/hi0-launcher.token")
+    or (os.environ.get("HI0_LAUNCHER_TOKEN") or "").strip()
+)
+
+dest = "/run/hi0-launcher.token"
+if os.path.islink(dest):
+    try:
+        os.unlink(dest)
+    except OSError:
+        pass
+
+if token:
+    tmp = f"{dest}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, (token + "\n").encode("utf-8"))
+        os.fchmod(fd, 0o600)
+        if os.geteuid() == 0:
+            os.fchown(fd, 1001, 1001)
+    finally:
+        os.close(fd)
+    os.replace(tmp, dest)
+PY
+
+# Scrub HI0_LAUNCHER_TOKEN from root entrypoint environment BEFORE launching
+# the auth proxy, PID 1 tini, dbus-run-session, at-spi-bus-launcher, and wlandr.
+unset HI0_LAUNCHER_TOKEN _HI0_STDIN_LAUNCHER_TOKEN
+
 cat >/run/hi0-gui-session.sh <<'HI0_GUI_SESSION_EOF'
 set -eu
 umask 0022
@@ -753,7 +888,7 @@ exec dbus-run-session -- sh -c '
     i=$((i + 1))
   done
 
-  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py
+  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
 '
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
@@ -763,6 +898,12 @@ chmod 0755 /run/hi0-gui-session.sh
 if [ -n "$_WSL_CGROUP_DIR" ] && [ -w "${_WSL_CGROUP_DIR}/cgroup.procs" ]; then
   printf '%s\n' "$$" > "${_WSL_CGROUP_DIR}/cgroup.procs" 2>/dev/null || true
 fi
+
+# Start the capability-dropped hi0launcher (UID 1001) auth gatekeeper before dropping
+# PID 1 to UID 1000 (guiuser). The gatekeeper reads /run/hi0-launcher.token once, unlinks
+# it, validates X-Hi0-Launcher-Token, and forwards authenticated requests to the guiuser
+# Unix socket backend (which verifies SO_PEERCRED UID 1001).
+setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock python3 /usr/local/lib/hi0/guest_launcher.py --auth-proxy >/run/hi0-launcher-auth.log 2>&1 &
 
 # Plan A: Permanently drop CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF (uid/gid 1000)
 # WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process

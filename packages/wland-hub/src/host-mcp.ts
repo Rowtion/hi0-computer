@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
@@ -10,6 +19,7 @@ export const HOST_MCP_CLIENT_IDS = [
   'claude-desktop',
   'cursor',
   'claude-code',
+  'gemini-cli',
 ] as const;
 
 export type HostMcpClientId = (typeof HOST_MCP_CLIENT_IDS)[number];
@@ -332,11 +342,25 @@ export function upsertTomlStdioMcpServer(
 function writeFileAtomic(filePath: string, content: string): void {
   const dir = dirname(filePath);
   if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  const tmp = `${filePath}.hi0tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
-  writeFileSync(tmp, content, 'utf8');
+  const tmp = `${filePath}.hi0tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      // Non-fatal on restricted filesystems
+    }
+  }
   renameSync(tmp, filePath);
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // Non-fatal on restricted filesystems
+    }
+  }
 }
 
 function stripJsonComments(input: string): string {
@@ -715,11 +739,11 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
   },
   {
     id: 'cursor',
-    name: 'Grok Build',
+    name: 'Cursor',
     transport: 'http',
     format: 'json',
     jsonKeyPath: ['mcpServers'],
-    openApps: ['Grok Build', 'Cursor'],
+    openApps: ['Cursor', 'Grok Build'],
     winExecutables: (home) =>
       winProgramPaths(home, ['cursor\\Cursor.exe', 'Grok Build\\Grok Build.exe']),
     resolveConfigPath: (home) => join(home, '.cursor', 'mcp.json'),
@@ -760,6 +784,27 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
       withHttpBearerHeader({ type: 'http', url: endpoint }, token),
     buildManualCommand: ({ endpoint, token }) =>
       `claude mcp add --transport http --scope user --header "Authorization: Bearer ${token ?? '<YOUR_HI0_TOKEN>'}" ${SERVER_KEY} "${endpoint}"`,
+  },
+  {
+    id: 'gemini-cli',
+    name: 'Gemini CLI',
+    transport: 'stdio',
+    format: 'json',
+    jsonKeyPath: ['mcpServers'],
+    openApps: ['iTerm', 'Terminal'],
+    resolveConfigPath: (home) => join(home, '.gemini', 'settings.json'),
+    detectPaths: (home) => [
+      join(home, '.gemini', 'settings.json'),
+      '/opt/homebrew/bin/gemini',
+      '/usr/local/bin/gemini',
+      '/usr/bin/gemini',
+      join(home, '.local', 'bin', 'gemini'),
+      join(home, '.npm-global', 'bin', 'gemini'),
+      ...winCliPaths(home, 'gemini'),
+    ],
+    buildJsonEntry: (ctx) => stdioEntry(ctx),
+    buildManualCommand: (ctx) =>
+      `gemini mcp add --scope user -e HI0_HUB_URL="${ctx.hubUrl}" -e HI0_USER="${ctx.userId}" -e HI0_TOKEN="${ctx.token ?? '<YOUR_HI0_TOKEN>'}" ${SERVER_KEY} "${ctx.stdioCommand}" "${ctx.stdioScriptPath}"`,
   },
 ];
 

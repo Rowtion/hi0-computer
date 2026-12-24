@@ -759,6 +759,7 @@ export function App() {
     [],
   );
   const [resetting, setResetting] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
@@ -1341,6 +1342,7 @@ export function App() {
   }, [mcpEmbedMode, consoleClientId]);
 
   useEffect(() => {
+    if (mcpEmbedMode) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
@@ -1524,7 +1526,7 @@ export function App() {
       if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
       ws?.close();
     };
-  }, []);
+  }, [mcpEmbedMode]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -2058,6 +2060,45 @@ export function App() {
     await hubFetch('/api/wallpaper', { method: 'DELETE' });
     setCustomWallpaperUrl(null);
     syncCustomWallpaper(null);
+  }
+
+  async function handleRestartVm() {
+    setRestarting(true);
+    try {
+      const res = await hubFetch('/api/session/restart', { method: 'POST' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        pushDesktopToast({
+          id: `restart-err-${Date.now()}`,
+          title: t('settings.general.restartFailed'),
+          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+      setWindows([]);
+      await refreshStatus();
+      pushDesktopToast({
+        id: `restart-ok-${Date.now()}`,
+        title: t('settings.general.restartSuccess'),
+        tone: 'info',
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      pushDesktopToast({
+        id: `restart-net-err-${Date.now()}`,
+        title: t('settings.general.restartFailed'),
+        body: t('desktop.error.serviceUnavailable'),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
+    } finally {
+      setRestarting(false);
+    }
   }
 
   async function handleResetVm() {
@@ -3828,6 +3869,8 @@ export function App() {
             uploadingWallpaper={uploadingWallpaper}
             onUploadWallpaper={(file) => void handleWallpaperFile(file)}
             onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
+            restarting={restarting}
+            onRestartVm={() => void handleRestartVm()}
             resetting={resetting}
             onResetVm={() => void handleResetVm()}
             workspaceDir={workspaceDir}

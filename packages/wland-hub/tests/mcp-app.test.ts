@@ -12,6 +12,15 @@ import {
   McpViewerGrantStore,
 } from '../src/mcp-app.js';
 import { createHubServer } from '../src/server.js';
+import {
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  MCP_APP_PROTOCOL_VERSION,
+  McpAppClient,
+  type McpUiHostContext,
+  type MessageHostWindow,
+  type MessagePostTarget,
+} from '../mcp-app-ui/mcp-app-client.js';
 
 function waitWsFailure(url: string, headers?: Record<string, string>): Promise<number | string> {
   return new Promise((resolve, reject) => {
@@ -470,4 +479,270 @@ test('McpViewerGrantStore preserves predecessor during rotation grace window, re
   assert.match(liveDesktopSrc, /viewerToken:\s*embeddedToken/);
   assert.match(liveDesktopSrc, /hi0-mcp-token-expired/);
   assert.match(liveDesktopSrc, /window\.addEventListener\('focus'/);
+});
+
+function createMockPostMessageHarness() {
+  const listeners = new Set<(ev: MessageEvent) => void>();
+  const postedToParent: unknown[] = [];
+
+  const win: MessageHostWindow = {
+    addEventListener(_type, listener) {
+      listeners.add(listener);
+    },
+    removeEventListener(_type, listener) {
+      listeners.delete(listener);
+    },
+  };
+
+  const parentWindow: MessagePostTarget = {
+    postMessage(message: unknown) {
+      postedToParent.push(message);
+    },
+  };
+
+  const emitMessage = (data: unknown, source: unknown = parentWindow) => {
+    const ev = { data, source } as MessageEvent;
+    for (const listener of [...listeners]) {
+      listener(ev);
+    }
+  };
+
+  return { win, parentWindow, postedToParent, emitMessage, listeners };
+}
+
+test('McpAppClient performs SEP-1865 ui/initialize handshake, correlates JSON-RPC requests, replies to ping, and dispatches notifications', async () => {
+  const { win, parentWindow, postedToParent, emitMessage, listeners } = createMockPostMessageHarness();
+  const client = new McpAppClient(
+    { name: 'Hi0 Computer', version: '0.3.4' },
+    { availableDisplayModes: ['inline', 'fullscreen'] },
+    { autoResize: false, requestTimeoutMs: 500, win, parentWindow },
+  );
+
+  const toolResults: Array<Record<string, unknown>> = [];
+  const contextChanges: McpUiHostContext[] = [];
+  client.ontoolresult = (res) => toolResults.push(res);
+  client.onhostcontextchanged = (ctx) => contextChanges.push(ctx);
+
+  // 1. ui/initialize handshake
+  const connectPromise = client.connect();
+  assert.equal(postedToParent.length, 1);
+  const initReq = postedToParent[0] as {
+    jsonrpc: string;
+    id: number;
+    method: string;
+    params: {
+      protocolVersion: string;
+      appInfo: { name: string; version: string };
+      appCapabilities: { availableDisplayModes?: string[] };
+    };
+  };
+  assert.equal(initReq.jsonrpc, '2.0');
+  assert.equal(initReq.method, 'ui/initialize');
+  assert.equal(initReq.params.protocolVersion, MCP_APP_PROTOCOL_VERSION);
+  assert.equal(initReq.params.protocolVersion, '2026-01-26');
+  assert.deepEqual(initReq.params.appInfo, { name: 'Hi0 Computer', version: '0.3.4' });
+  assert.deepEqual(initReq.params.appCapabilities, {
+    availableDisplayModes: ['inline', 'fullscreen'],
+  });
+
+  emitMessage({
+    jsonrpc: '2.0',
+    id: initReq.id,
+    result: {
+      protocolVersion: '2026-01-26',
+      hostInfo: { name: 'antigravity-host', version: '1.0.0' },
+      hostCapabilities: { serverTools: { listChanged: true }, openLinks: {} },
+      hostContext: {
+        theme: 'dark',
+        locale: 'en-US',
+        styles: { variables: { '--color-background-primary': '#0b0e13' } },
+      },
+    },
+  });
+
+  await connectPromise;
+  assert.deepEqual(postedToParent[1], {
+    jsonrpc: '2.0',
+    method: 'ui/notifications/initialized',
+  });
+  assert.deepEqual(client.getHostCapabilities(), {
+    serverTools: { listChanged: true },
+    openLinks: {},
+  });
+  assert.equal(client.getHostContext()?.theme, 'dark');
+  assert.equal(client.getHostContext()?.locale, 'en-US');
+
+  // 2. Concurrent JSON-RPC request correlation (out-of-order responses) + error handling
+  const toolCallPromise = client.callServerTool({ name: 'hi0_execute', arguments: {} });
+  const openLinkPromise = client.openLink({ url: 'https://hi0.app' });
+  const errCallPromise = client.callServerTool({ name: 'missing_tool', arguments: {} });
+
+  const toolReq = postedToParent[2] as { id: number; method: string; params: unknown };
+  const linkReq = postedToParent[3] as { id: number; method: string; params: unknown };
+  const errReq = postedToParent[4] as { id: number; method: string; params: unknown };
+  assert.equal(toolReq.method, 'tools/call');
+  assert.deepEqual(toolReq.params, { name: 'hi0_execute', arguments: {} });
+  assert.equal(linkReq.method, 'ui/open-link');
+  assert.deepEqual(linkReq.params, { url: 'https://hi0.app' });
+
+  // Respond out of order: openLink first, then errCall, then toolCall
+  emitMessage({ jsonrpc: '2.0', id: linkReq.id, result: { isError: false } });
+  emitMessage({
+    jsonrpc: '2.0',
+    id: errReq.id,
+    error: { code: -32602, message: 'Unknown tool' },
+  });
+  emitMessage({
+    jsonrpc: '2.0',
+    id: toolReq.id,
+    result: { _meta: { 'hi0/viewer': { token: 'tok-123' } } },
+  });
+
+  assert.deepEqual(await openLinkPromise, { isError: false });
+  assert.deepEqual(await toolCallPromise, { _meta: { 'hi0/viewer': { token: 'tok-123' } } });
+  await assert.rejects(errCallPromise, (err: Error & { code?: number }) => {
+    assert.equal(err.message, 'Unknown tool');
+    assert.equal(err.code, -32602);
+    return true;
+  });
+
+  // 3. Incoming ping request replies with empty result
+  emitMessage({ jsonrpc: '2.0', id: 'host-ping-1', method: 'ping', params: {} });
+  assert.deepEqual(postedToParent[5], {
+    jsonrpc: '2.0',
+    id: 'host-ping-1',
+    result: {},
+  });
+
+  // 4. Incoming tool-result and partial host-context-changed notifications
+  emitMessage({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: { _meta: { 'hi0/viewer': { httpUrl: 'http://127.0.0.1:9999', token: 'abc' } } },
+  });
+  assert.equal(toolResults.length, 1);
+  assert.deepEqual(toolResults[0], {
+    _meta: { 'hi0/viewer': { httpUrl: 'http://127.0.0.1:9999', token: 'abc' } },
+  });
+
+  emitMessage({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/host-context-changed',
+    params: {
+      theme: 'light',
+      styles: { variables: { '--color-text-primary': '#111318' } },
+    },
+  });
+  assert.equal(contextChanges.length, 1);
+  assert.equal(contextChanges[0]?.theme, 'light');
+  // Merged hostContext preserves earlier locale and existing style variables
+  assert.equal(client.getHostContext()?.theme, 'light');
+  assert.equal(client.getHostContext()?.locale, 'en-US');
+  assert.deepEqual(client.getHostContext()?.styles?.variables, {
+    '--color-background-primary': '#0b0e13',
+    '--color-text-primary': '#111318',
+  });
+
+  // 5. Messages from non-parent sources (e.g. console-frame) or non-JSON-RPC payloads are ignored
+  const countBeforeNoise = postedToParent.length;
+  const foreignIframe = {};
+  emitMessage({ jsonrpc: '2.0', id: 'spoof-ping', method: 'ping' }, foreignIframe);
+  emitMessage(
+    { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { spoofed: true } },
+    foreignIframe,
+  );
+  emitMessage({ type: 'hi0-mcp-console-ready' }, parentWindow);
+  assert.equal(postedToParent.length, countBeforeNoise);
+  assert.equal(toolResults.length, 1);
+
+  client.close();
+  assert.equal(listeners.size, 0);
+});
+
+test('McpAppClient rejects pending JSON-RPC requests on timeout and on close()', async () => {
+  // Timeout test
+  const h1 = createMockPostMessageHarness();
+  const c1 = new McpAppClient(
+    { name: 'Hi0 Computer', version: '0.3.4' },
+    {},
+    { autoResize: false, requestTimeoutMs: 30, win: h1.win, parentWindow: h1.parentWindow },
+  );
+  await assert.rejects(c1.connect(), /timed out/);
+  assert.equal(h1.listeners.size, 0, 'Listener must be cleaned up when connect() fails');
+
+  // Close rejection test
+  const h2 = createMockPostMessageHarness();
+  const c2 = new McpAppClient(
+    { name: 'Hi0 Computer', version: '0.3.4' },
+    {},
+    { autoResize: false, requestTimeoutMs: 5_000, win: h2.win, parentWindow: h2.parentWindow },
+  );
+  const connectPromise = c2.connect();
+  const initReq = h2.postedToParent[0] as { id: number };
+  h2.emitMessage({
+    jsonrpc: '2.0',
+    id: initReq.id,
+    result: { hostCapabilities: { serverTools: {} }, hostContext: {} },
+  });
+  await connectPromise;
+
+  const pendingCall = c2.callServerTool({ name: 'hi0_execute', arguments: {} });
+  c2.close();
+  await assert.rejects(pendingCall, /McpAppClient closed/);
+});
+
+test('applyDocumentTheme and applyHostStyleVariables update documentElement attributes and CSS variables', () => {
+  const attrs = new Map<string, string>();
+  const props = new Map<string, string>();
+  const mockRoot = {
+    setAttribute(name: string, value: string) {
+      attrs.set(name, value);
+    },
+    style: {
+      colorScheme: '',
+      setProperty(key: string, value: string) {
+        props.set(key, value);
+      },
+    },
+  };
+
+  const prevDocument = globalThis.document;
+  Object.defineProperty(globalThis, 'document', {
+    value: { documentElement: mockRoot },
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    applyDocumentTheme('light');
+    assert.equal(attrs.get('data-theme'), 'light');
+    assert.equal(mockRoot.style.colorScheme, 'light');
+
+    applyHostStyleVariables({
+      '--color-background-primary': '#ffffff',
+      '--color-text-primary': '#111318',
+      '--color-border-primary': undefined,
+    });
+    assert.equal(props.get('--color-background-primary'), '#ffffff');
+    assert.equal(props.get('--color-text-primary'), '#111318');
+    assert.equal(props.has('--color-border-primary'), false);
+  } finally {
+    Object.defineProperty(globalThis, 'document', {
+      value: prevDocument,
+      configurable: true,
+      writable: true,
+    });
+  }
+});
+
+test('Bundled mcp-app-live.html stays under 30 KB without @modelcontextprotocol/ext-apps bloat', () => {
+  const htmlPath = new URL('../dist/mcp-app-live.html', import.meta.url);
+  const html = readFileSync(htmlPath, 'utf8');
+  const sizeBytes = Buffer.byteLength(html, 'utf8');
+  assert.ok(
+    sizeBytes < 30 * 1024,
+    `Expected dist/mcp-app-live.html to be under 30 KB, got ${(sizeBytes / 1024).toFixed(1)} KB (${sizeBytes} bytes)`,
+  );
+  assert.match(html, /ui\/initialize/);
+  assert.match(html, /2026-01-26/);
 });

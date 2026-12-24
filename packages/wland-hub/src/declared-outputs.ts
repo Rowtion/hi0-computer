@@ -1,8 +1,23 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  promises as fsPromises,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { OutputOwnerInfo, WorkspaceOutputItem } from './activity.js';
-import { resolveSafeSpacePath, type LinkedHostFolder } from './space-config.js';
+import {
+  resolveExistingSafeSpacePathAsync,
+  resolveExistingSafeSpacePathSync,
+  resolveSafeSpacePath,
+  type LinkedHostFolder,
+} from './space-config.js';
 
 export interface DeclaredOutputInput {
   /** Path to the final deliverable (e.g. `/workspace/out/solar/index.html`, `out/report.pdf`, `/host/repo/demo.html`) */
@@ -100,16 +115,21 @@ function deriveFallbackTitle(fileName: string): string {
  */
 export class DeclaredOutputsStore {
   private readonly records = new Map<string, DeclaredOutputRecord>();
-  private loadedFilePath: string | null = null;
+  private loadedSpaceDir: string | null | undefined = undefined;
   private readonly getSpaceDir: () => string | undefined;
 
   constructor(options: { getSpaceDir: () => string | undefined }) {
     this.getSpaceDir = options.getSpaceDir;
   }
 
-  private getStoreFilePath(): string | null {
+  private getNormalizedSpaceDir(): string | null {
     const dir = this.getSpaceDir();
-    if (!dir || !dir.trim()) return null;
+    return dir && dir.trim() ? dir : null;
+  }
+
+  private getStoreFilePath(): string | null {
+    const dir = this.getNormalizedSpaceDir();
+    if (!dir) return null;
     const hi0Dir = join(dir, '.hi0');
     const storeFile = join(hi0Dir, 'outputs.json');
     try {
@@ -121,15 +141,31 @@ export class DeclaredOutputsStore {
     return storeFile;
   }
 
-  private ensureLoaded(): void {
-    const target = this.getStoreFilePath();
-    if (target === this.loadedFilePath) return;
-    this.loadedFilePath = target;
-    this.records.clear();
-    if (!target || !existsSync(target)) return;
+  private async getStoreFilePathAsync(dir: string): Promise<string | null> {
+    const hi0Dir = join(dir, '.hi0');
+    const storeFile = join(hi0Dir, 'outputs.json');
     try {
-      const raw = JSON.parse(readFileSync(target, 'utf8')) as Partial<PersistedDeclaredOutputsFile>;
-      if (!Array.isArray(raw.items)) return;
+      const hi0Stat = await fsPromises.lstat(hi0Dir);
+      if (hi0Stat.isSymbolicLink()) return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+      return null;
+    }
+    try {
+      const fileStat = await fsPromises.lstat(storeFile);
+      if (fileStat.isSymbolicLink()) return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+      return null;
+    }
+    return storeFile;
+  }
+
+  private parsePersistedRecords(rawText: string): DeclaredOutputRecord[] {
+    const parsed: DeclaredOutputRecord[] = [];
+    try {
+      const raw = JSON.parse(rawText) as Partial<PersistedDeclaredOutputsFile>;
+      if (!Array.isArray(raw.items)) return parsed;
       for (const item of raw.items) {
         if (!item || typeof item.relPath !== 'string' || !item.relPath.trim()) continue;
         const norm = normalizeDeclaredOutputPath(item.relPath);
@@ -147,7 +183,7 @@ export class DeclaredOutputsStore {
           typeof item.updatedAtMs === 'number' && Number.isFinite(item.updatedAtMs) && item.updatedAtMs > 0
             ? item.updatedAtMs
             : createdAtMs;
-        this.records.set(norm.relPath, {
+        parsed.push({
           relPath: norm.relPath,
           path: norm.canonicalPath,
           name,
@@ -163,6 +199,60 @@ export class DeclaredOutputsStore {
       }
     } catch {
       // Ignore corrupt registry file; will rewrite cleanly on next declare
+    }
+    return parsed;
+  }
+
+  private ensureLoaded(): void {
+    const normalizedDir = this.getNormalizedSpaceDir();
+    if (normalizedDir === this.loadedSpaceDir) return;
+    this.loadedSpaceDir = normalizedDir;
+    this.records.clear();
+    if (!normalizedDir) return;
+    const target = this.getStoreFilePath();
+    if (!target || !existsSync(target)) return;
+    try {
+      const parsed = this.parsePersistedRecords(readFileSync(target, 'utf8'));
+      for (const rec of parsed) {
+        this.records.set(rec.relPath, rec);
+      }
+    } catch {
+      // Ignore unreadable registry file; will rewrite cleanly on next declare
+    }
+  }
+
+  private async ensureLoadedAsync(): Promise<void> {
+    const normalizedDir = this.getNormalizedSpaceDir();
+    if (normalizedDir === this.loadedSpaceDir) return;
+
+    let parsed: DeclaredOutputRecord[] = [];
+    if (normalizedDir) {
+      const target = await this.getStoreFilePathAsync(normalizedDir);
+      if (target) {
+        try {
+          const rawText = await fsPromises.readFile(target, 'utf8');
+          parsed = this.parsePersistedRecords(rawText);
+        } catch {
+          // Ignore unreadable registry file; will rewrite cleanly on next declare
+        }
+      }
+    }
+
+    const currentDir = this.getNormalizedSpaceDir();
+    if (currentDir !== normalizedDir) {
+      // Space directory changed while awaiting I/O; reload for the current directory
+      await this.ensureLoadedAsync();
+      return;
+    }
+    if (this.loadedSpaceDir === normalizedDir) {
+      // Another sync or async load already populated this space directory while we awaited I/O
+      return;
+    }
+
+    this.loadedSpaceDir = normalizedDir;
+    this.records.clear();
+    for (const rec of parsed) {
+      this.records.set(rec.relPath, rec);
     }
   }
 
@@ -319,6 +409,32 @@ export class DeclaredOutputsStore {
     this.persist();
   }
 
+  private buildOutputItem(
+    rec: DeclaredOutputRecord,
+    size: number,
+    mtimeMs: number,
+    resolveUserById?: (userId: string) => OutputOwnerInfo | null,
+  ): WorkspaceOutputItem {
+    const norm = normalizeDeclaredOutputPath(rec.relPath);
+    const area = norm?.area ?? 'out';
+    const freshOwner = rec.ownerUserId && resolveUserById ? resolveUserById(rec.ownerUserId) : null;
+
+    return {
+      path: rec.path,
+      name: rec.name,
+      title: rec.title,
+      area,
+      size,
+      createdAtMs: rec.createdAtMs,
+      mtimeMs,
+      isDirectory: false,
+      ownerUserId: freshOwner?.userId ?? rec.ownerUserId,
+      ownerDisplayName: freshOwner?.displayName ?? rec.ownerDisplayName,
+      ownerColor: freshOwner?.color ?? rec.ownerColor,
+      ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
+    };
+  }
+
   /**
    * List declared deliverables enriched with live disk size and modification timestamp.
    * Entries whose underlying file no longer exists on disk are omitted.
@@ -332,14 +448,23 @@ export class DeclaredOutputsStore {
     this.ensureLoaded();
     if (this.records.size === 0) return [];
 
+    const maxItems = Math.max(1, limit);
+    const ordered = Array.from(this.records.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
     const items: WorkspaceOutputItem[] = [];
-    for (const rec of this.records.values()) {
+    const canonicalRootCache = wsRoot ? new Map<string, string | null>() : undefined;
+
+    for (const rec of ordered) {
       let size = 0;
       let mtimeMs = rec.updatedAtMs;
       if (wsRoot) {
+        const abs = resolveExistingSafeSpacePathSync(
+          wsRoot,
+          rec.relPath,
+          extraRoots,
+          canonicalRootCache,
+        );
+        if (!abs) continue;
         try {
-          const abs = resolveSafeSpacePath(wsRoot, rec.relPath, extraRoots);
-          if (!existsSync(abs)) continue;
           const st = statSync(abs);
           if (st.isDirectory()) continue;
           size = st.size;
@@ -349,27 +474,81 @@ export class DeclaredOutputsStore {
         }
       }
 
-      const norm = normalizeDeclaredOutputPath(rec.relPath);
-      const area = norm?.area ?? 'out';
-      const freshOwner = rec.ownerUserId && resolveUserById ? resolveUserById(rec.ownerUserId) : null;
-
-      items.push({
-        path: rec.path,
-        name: rec.name,
-        title: rec.title,
-        area,
-        size,
-        createdAtMs: rec.createdAtMs,
-        mtimeMs,
-        isDirectory: false,
-        ownerUserId: freshOwner?.userId ?? rec.ownerUserId,
-        ownerDisplayName: freshOwner?.displayName ?? rec.ownerDisplayName,
-        ownerColor: freshOwner?.color ?? rec.ownerColor,
-        ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
-      });
+      items.push(this.buildOutputItem(rec, size, mtimeMs, resolveUserById));
+      if (items.length >= maxItems) break;
     }
 
-    items.sort((a, b) => (b.createdAtMs ?? b.mtimeMs) - (a.createdAtMs ?? a.mtimeMs));
-    return items.slice(0, Math.max(1, limit));
+    return items;
+  }
+
+  /**
+   * Asynchronously list declared deliverables enriched with live disk size and
+   * modification timestamp, validating in small bounded batches with early exit.
+   * Entries whose underlying file no longer exists on disk are omitted.
+   */
+  async listAsync(
+    wsRoot: string | undefined,
+    extraRoots: readonly LinkedHostFolder[] = [],
+    resolveUserById?: (userId: string) => OutputOwnerInfo | null,
+    limit = 120,
+  ): Promise<WorkspaceOutputItem[]> {
+    await this.ensureLoadedAsync();
+    if (this.records.size === 0) return [];
+
+    const maxItems = Math.max(1, limit);
+    const ordered = Array.from(this.records.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+    const items: WorkspaceOutputItem[] = [];
+
+    if (!wsRoot) {
+      for (const rec of ordered) {
+        items.push(this.buildOutputItem(rec, 0, rec.updatedAtMs, resolveUserById));
+        if (items.length >= maxItems) break;
+      }
+      return items;
+    }
+
+    const canonicalRootCache = new Map<string, Promise<string | null>>();
+    const MAX_BATCH_SIZE = 16;
+    let index = 0;
+
+    while (index < ordered.length && items.length < maxItems) {
+      const remaining = maxItems - items.length;
+      const batchSize = Math.min(MAX_BATCH_SIZE, remaining, ordered.length - index);
+      const batch = ordered.slice(index, index + batchSize);
+      index += batchSize;
+
+      const resolvedBatch = await Promise.all(
+        batch.map(async (rec): Promise<WorkspaceOutputItem | null> => {
+          const abs = await resolveExistingSafeSpacePathAsync(
+            wsRoot,
+            rec.relPath,
+            extraRoots,
+            canonicalRootCache,
+          );
+          if (!abs) return null;
+          try {
+            const st = await fsPromises.stat(abs);
+            if (st.isDirectory()) return null;
+            return this.buildOutputItem(
+              rec,
+              st.size,
+              Math.max(rec.updatedAtMs, st.mtimeMs),
+              resolveUserById,
+            );
+          } catch {
+            return null;
+          }
+        }),
+      );
+
+      for (const item of resolvedBatch) {
+        if (item) {
+          items.push(item);
+          if (items.length >= maxItems) break;
+        }
+      }
+    }
+
+    return items;
   }
 }

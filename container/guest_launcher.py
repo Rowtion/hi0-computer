@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Minimal guest app launcher & AT-SPI2 / dev-port bridge for Hi0 App Runtime."""
 
+import argparse
+import concurrent.futures
 from email.parser import HeaderParser
 import glob
 import hashlib
 import hmac
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.metadata
 import json
@@ -17,7 +20,9 @@ import re
 import shlex
 import shutil
 import socket
+import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -44,6 +49,17 @@ LOG_DIR = "/tmp"
 DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
 LOCAL_THEMES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
 FIREWALL_STATUS_PATH = "/run/hi0-firewall.json"
+DEFAULT_LAUNCHER_TOKEN_FILE = "/run/hi0-launcher.token"
+DEFAULT_LAUNCHER_BACKEND_SOCKET = "/run/hi0-launcher/backend.sock"
+_LAUNCHER_TOKEN_ENV_KEYS: tuple[str, ...] = (
+    "HI0_LAUNCHER_TOKEN",
+    "HI0_LAUNCHER_TOKEN_FILE",
+    "HI0_LAUNCHER_TOKEN_FD",
+    "HI0_LAUNCHER_TOKEN_UNLINK",
+    "HI0_LAUNCHER_BACKEND_SOCKET",
+)
+_LAUNCHER_TOKEN: str | None = None
+_LAUNCHER_TOKEN_LOCK = threading.Lock()
 DRI_GLOB_PATTERN = "/usr/lib/*/dri"
 DESKTOP_APP_DIRS = [
     "/usr/share/applications",
@@ -231,8 +247,9 @@ def _overlay_live_proxy_env(env: dict[str, str], proxy_env_path: str = "/run/hi0
 def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     """Build consistent Wayland, XDG theme, locale, and AT-SPI2 environment for GUI apps."""
     env = _overlay_live_proxy_env(os.environ.copy())
-    # Never leak the Hub<->launcher auth token into child GUI applications
-    env.pop("HI0_LAUNCHER_TOKEN", None)
+    # Never leak the Hub<->launcher auth token or token-loader metadata into child GUI applications
+    for _tok_key in _LAUNCHER_TOKEN_ENV_KEYS:
+        env.pop(_tok_key, None)
     user_paths = "/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/bun/bin:/home/guiuser/.local/bin:/usr/games"
     base_path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     env.update(
@@ -794,17 +811,13 @@ def _parse_dpkg_status_installed(status_path: str) -> frozenset[str]:
     return frozenset(installed)
 
 
-def _is_dpkg_installed(pkg: str) -> bool:
+def _get_dpkg_installed_set() -> frozenset[str]:
     global _DPKG_CACHE_KEY, _DPKG_INSTALLED_SET
-    if not pkg or not PKG_NAME_RE.match(pkg):
-        return False
-    if os.path.isfile(f"/opt/hi0-apps/.installed-{pkg}"):
-        return True
     status_path = DPKG_STATUS_PATH
     try:
         st = os.stat(status_path)
     except OSError:
-        return False
+        return frozenset()
     cache_key = (status_path, st.st_mtime_ns, st.st_size)
     with _DPKG_CACHE_LOCK:
         if _DPKG_CACHE_KEY != cache_key:
@@ -812,8 +825,16 @@ def _is_dpkg_installed(pkg: str) -> bool:
                 _DPKG_INSTALLED_SET = _parse_dpkg_status_installed(status_path)
                 _DPKG_CACHE_KEY = cache_key
             except OSError:
-                return False
-        return pkg in _DPKG_INSTALLED_SET
+                return frozenset()
+        return _DPKG_INSTALLED_SET
+
+
+def _is_dpkg_installed(pkg: str) -> bool:
+    if not pkg or not PKG_NAME_RE.match(pkg):
+        return False
+    if os.path.isfile(f"/opt/hi0-apps/.installed-{pkg}"):
+        return True
+    return pkg in _get_dpkg_installed_set()
 
 
 def is_entry_installed(meta: dict) -> bool:
@@ -1595,15 +1616,7 @@ CURATED_CLI_TOOLS = [
 ]
 
 
-from hi0_guest.theme_sync import (
-    _copy_theme_asset,
-    _discover_foot_ptys,
-    _parse_foot_osc_palette,
-    _resolve_theme_asset,
-    _sync_foot_ptys_osc,
-    _update_gtk_ini_dark,
-    apply_theme,
-)
+from hi0_guest.theme_sync import apply_theme
 
 MAX_VENV_METADATA_BYTES = 64 * 1024
 MAX_VENV_PACKAGES = 2000
@@ -1736,6 +1749,67 @@ def _collect_venv_packages(venv_path: str, source_label: str) -> list[dict]:
     return list(by_name.values())
 
 
+CLI_TOOLS_CACHE_TTL_SEC = 30.0
+_CLI_TOOLS_CACHE_LOCK = threading.Lock()
+_CLI_TOOLS_CACHE_KEY: tuple[str, tuple[tuple[str, tuple[str, ...]], ...]] | None = None
+_CLI_TOOLS_CACHE_TS: float = 0.0
+_CLI_TOOLS_CACHE_VALUE: list[dict] = []
+
+
+def _probe_cli_tool(tool_name: str, version_args: list[str]) -> dict:
+    resolved = shutil.which(tool_name)
+    ver = ""
+    if resolved:
+        try:
+            proc = subprocess.run(
+                [resolved, *version_args],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            first_line = (proc.stdout or proc.stderr or "").strip().splitlines()
+            if first_line:
+                ver = first_line[0].strip()[:80]
+        except Exception:
+            ver = ""
+    return {
+        "name": tool_name,
+        "installed": bool(resolved),
+        "path": resolved or "",
+        "version": ver,
+    }
+
+
+def _collect_cli_tools() -> list[dict]:
+    global _CLI_TOOLS_CACHE_KEY, _CLI_TOOLS_CACHE_TS, _CLI_TOOLS_CACHE_VALUE
+    tools = list(CURATED_CLI_TOOLS)
+    cache_key = (
+        os.environ.get("PATH", ""),
+        tuple((name, tuple(args)) for name, args in tools),
+    )
+    now = time.monotonic()
+    with _CLI_TOOLS_CACHE_LOCK:
+        if (
+            _CLI_TOOLS_CACHE_KEY == cache_key
+            and _CLI_TOOLS_CACHE_VALUE
+            and (now - _CLI_TOOLS_CACHE_TS) < CLI_TOOLS_CACHE_TTL_SEC
+        ):
+            return [dict(item) for item in _CLI_TOOLS_CACHE_VALUE]
+
+    if not tools:
+        cli_tools: list[dict] = []
+    else:
+        max_workers = min(8, len(tools))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            cli_tools = list(executor.map(lambda entry: _probe_cli_tool(entry[0], entry[1]), tools))
+
+    with _CLI_TOOLS_CACHE_LOCK:
+        _CLI_TOOLS_CACHE_KEY = cache_key
+        _CLI_TOOLS_CACHE_TS = time.monotonic()
+        _CLI_TOOLS_CACHE_VALUE = [dict(item) for item in cli_tools]
+    return cli_tools
+
+
 def inspect_environment() -> dict:
     """Return a rich live inventory of Python libraries, CLI tools, listening services, and system packages."""
     by_pkg: dict[str, dict] = {}
@@ -1763,67 +1837,35 @@ def inspect_environment() -> dict:
 
     python_packages = sorted(by_pkg.values(), key=lambda x: str(x.get("name", "")).lower())
 
-    cli_tools: list[dict] = []
-    for tool_name, version_args in CURATED_CLI_TOOLS:
-        resolved = shutil.which(tool_name)
-        ver = ""
-        if resolved:
-            try:
-                proc = subprocess.run(
-                    [resolved, *version_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                )
-                first_line = (proc.stdout or proc.stderr or "").strip().splitlines()
-                if first_line:
-                    ver = first_line[0].strip()[:80]
-            except Exception:
-                ver = ""
-        cli_tools.append(
-            {
-                "name": tool_name,
-                "installed": bool(resolved),
-                "path": resolved or "",
-                "version": ver,
-            }
-        )
+    cli_tools = _collect_cli_tools()
 
     services: list[dict] = []
-    if shutil.which("ss"):
-        try:
-            proc = subprocess.run(["ss", "-tlnp"], capture_output=True, text=True, timeout=2.0)
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines()[1:25]:
-                    parts = line.split(None, 5)
-                    if len(parts) >= 4:
-                        local_addr = parts[3]
-                        port = local_addr.rsplit(":", 1)[-1] if ":" in local_addr else ""
-                        proc_info = parts[5] if len(parts) >= 6 else ""
-                        m = re.search(r'"([^"]+)"', proc_info)
-                        services.append(
-                            {
-                                "address": local_addr,
-                                "port": port,
-                                "process": m.group(1) if m else proc_info[:40],
-                            }
-                        )
-        except Exception:
-            pass
-
-    apt_count = 0
-    if shutil.which("dpkg-query"):
-        try:
-            proc = subprocess.run(
-                ["dpkg-query", "-f", ".\n", "-W"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
+    try:
+        entries = _parse_proc_net_listen_inodes(include_all=True)[:24]
+        all_inodes: set[int] = set()
+        for entry in entries:
+            all_inodes.update(entry.get("inodes") or ())
+        proc_map = _map_inodes_to_processes(all_inodes) if all_inodes else {}
+        for entry in entries:
+            proc_info = None
+            for ino in entry.get("inodes") or ():
+                if ino in proc_map:
+                    proc_info = proc_map[ino]
+                    break
+            bind = str(entry.get("bind") or "")
+            port_str = str(entry["port"])
+            local_addr = f"[{bind}]:{port_str}" if ":" in bind else f"{bind}:{port_str}"
+            services.append(
+                {
+                    "address": local_addr,
+                    "port": port_str,
+                    "process": str((proc_info or {}).get("process") or "")[:40],
+                }
             )
-            if proc.returncode == 0:
-                apt_count = proc.stdout.count("\n")
-        except Exception:
-            pass
+    except Exception:
+        pass
+
+    apt_count = len(_get_dpkg_installed_set())
 
     return {
         "ok": True,
@@ -1912,27 +1954,12 @@ def set_clipboard(text: str) -> dict:
         return {"ok": False, "error": str(err)}
 
 
-from hi0_guest.atspi_bridge import (
-    AtspiBridge,
-    _ATSPI_ALIAS_GROUPS,
-    _ATSPI_REVERSE_DNS_TLDS,
-    _atspi_app_matches,
-    _atspi_candidate_tokens,
-    _atspi_title_matches,
-    _normalize_atspi_title,
-    _normalize_atspi_token,
-    _strip_atspi_suffixes,
-)
+from hi0_guest.atspi_bridge import AtspiBridge
 from hi0_guest.dev_ports import (
-    DEV_TUNNEL_IDLE_TIMEOUT_SEC,
-    PROC_NET_TCP_PATHS,
-    _DEV_PORT_RESERVED,
     _is_allowed_dev_port,
     _map_inodes_to_processes,
-    _parse_proc_net_bind_ip,
     _parse_proc_net_listen_inodes,
     _relay_bidirectional_sockets,
-    _slugify_dev_alias,
     discover_dev_ports,
 )
 
@@ -1953,9 +1980,130 @@ def _connect_guest_loopback(port_num: int, timeout: float = 3.0) -> socket.socke
     raise last_err
 
 
+def _read_token_file_no_symlink(path: str, *, unlink: bool = False) -> str:
+    """Read a launcher token from a regular non-symlink file, optionally unlinking it."""
+    if not path:
+        return ""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read().strip()
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return ""
+        finally:
+            if unlink:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    except OSError:
+        return ""
+
+
+def _read_token_fd(fd_num: int) -> str:
+    """Read and close a launcher token passed via an inherited file descriptor."""
+    try:
+        with os.fdopen(fd_num, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def init_launcher_token(
+    *,
+    token_file: str | None = None,
+    token_fd: int | None = None,
+    unlink: bool | None = None,
+) -> str:
+    """Load the expected launcher token once at startup from FD/file and scrub env vars."""
+    global _LAUNCHER_TOKEN
+    with _LAUNCHER_TOKEN_LOCK:
+        fd_raw = os.environ.pop("HI0_LAUNCHER_TOKEN_FD", None)
+        env_file = os.environ.pop("HI0_LAUNCHER_TOKEN_FILE", None)
+        env_unlink = os.environ.pop("HI0_LAUNCHER_TOKEN_UNLINK", None)
+        env_token = (os.environ.pop("HI0_LAUNCHER_TOKEN", "") or "").strip()
+
+        should_unlink = unlink if unlink is not None else ((env_unlink or "").strip() == "1")
+        token = ""
+
+        resolved_fd = token_fd
+        if resolved_fd is None and fd_raw is not None and fd_raw.strip().isdigit():
+            resolved_fd = int(fd_raw.strip())
+        if resolved_fd is not None and resolved_fd >= 0:
+            token = _read_token_fd(resolved_fd)
+
+        if not token:
+            resolved_file = (token_file if token_file is not None else (env_file or "")).strip()
+            if resolved_file:
+                token = _read_token_file_no_symlink(resolved_file, unlink=should_unlink)
+            elif os.path.exists(DEFAULT_LAUNCHER_TOKEN_FILE):
+                token = _read_token_file_no_symlink(DEFAULT_LAUNCHER_TOKEN_FILE, unlink=should_unlink)
+
+        if not token and env_token:
+            token = env_token
+
+        _LAUNCHER_TOKEN = token
+        return _LAUNCHER_TOKEN
+
+
+def reset_launcher_token_cache() -> None:
+    """Reset the in-memory launcher token cache (used by unit tests)."""
+    global _LAUNCHER_TOKEN
+    with _LAUNCHER_TOKEN_LOCK:
+        _LAUNCHER_TOKEN = None
+
+
+def _get_expected_launcher_token() -> str:
+    """Return the expected launcher token from startup cache, restricted file, or test env."""
+    if _LAUNCHER_TOKEN is not None:
+        return _LAUNCHER_TOKEN
+    env_file = (os.environ.get("HI0_LAUNCHER_TOKEN_FILE") or "").strip()
+    if env_file:
+        return _read_token_file_no_symlink(env_file, unlink=False)
+    return (os.environ.get("HI0_LAUNCHER_TOKEN") or "").strip()
+
+
+def _get_unix_peer_uid(sock: socket.socket) -> int | None:
+    """Return peer UID via Linux SO_PEERCRED (or macOS LOCAL_PEERCRED) for AF_UNIX sockets."""
+    if sock.family != getattr(socket, "AF_UNIX", -1):
+        return None
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is not None:
+        try:
+            creds = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", creds)
+            return int(uid)
+        except OSError:
+            return None
+    if sys.platform == "darwin":
+        try:
+            # macOS SOL_LOCAL (0) / LOCAL_PEERCRED (1) -> struct xucred { u_int cr_version; uid_t cr_uid; ... }
+            creds = sock.getsockopt(0, 1, 76)
+            version, uid = struct.unpack_from("II", creds, 0)
+            if version == 0:
+                return int(uid)
+        except (OSError, struct.error):
+            return None
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix-peer"
 
     def _reject_forbidden(self, message: str, *, is_connect: bool = False) -> None:
         if is_connect:
@@ -1965,7 +2113,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": message})
 
     def _authorize_request(self, *, is_connect: bool = False) -> bool:
-        expected_token = (os.environ.get("HI0_LAUNCHER_TOKEN") or "").strip()
+        allowed_peer_uid = getattr(self.server, "allowed_peer_uid", None)
+        if allowed_peer_uid is not None:
+            peer_uid = _get_unix_peer_uid(self.connection)
+            if peer_uid is None or peer_uid != allowed_peer_uid:
+                self._reject_forbidden("Forbidden: unauthorized Unix socket peer UID", is_connect=is_connect)
+                return False
+            return True
+
+        expected_token = _get_expected_launcher_token()
         if not expected_token:
             self._reject_forbidden("Forbidden: HI0_LAUNCHER_TOKEN is not configured", is_connect=is_connect)
             return False
@@ -2277,6 +2433,125 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": str(exc)})
 
 
+_HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 60.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+class AuthProxyHandler(Handler):
+    """Capability-dropped hi0launcher (UID 1001) HTTP/CONNECT auth gatekeeper.
+
+    Validates X-Hi0-Launcher-Token against the startup-loaded token, strips the token
+    header, and forwards authenticated HTTP requests over the internal Unix socket to
+    the guiuser (UID 1000) backend.
+    """
+
+    def _proxy_to_backend(self, method: str) -> None:
+        if not self._authorize_request():
+            return
+
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        body_bytes: bytes | None = None
+        if raw_len:
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+                return
+            if length < 0:
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+                return
+            if length > MAX_JSON_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(413, {"ok": False, "error": f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)"})
+                return
+            body_bytes = self.rfile.read(length) if length > 0 else b""
+
+        fwd_headers: dict[str, str] = {}
+        for k, v in self.headers.items():
+            lk = k.lower()
+            if lk == "x-hi0-launcher-token" or lk == "host" or lk in _HOP_BY_HOP_HEADERS:
+                continue
+            fwd_headers[k] = v
+
+        backend_socket = getattr(self.server, "backend_socket", DEFAULT_LAUNCHER_BACKEND_SOCKET)
+        conn = _UnixHTTPConnection(backend_socket, timeout=60.0)
+        try:
+            conn.request(method, self.path, body=body_bytes, headers=fwd_headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            self.send_response(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                lk = k.lower()
+                if lk in _HOP_BY_HOP_HEADERS or lk == "content-length":
+                    continue
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            if method != "HEAD" and resp_body:
+                self.wfile.write(resp_body)
+        except OSError as err:
+            self._send_json(503, {"ok": False, "error": f"Launcher backend unavailable: {err}"})
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def do_GET(self) -> None:
+        self._proxy_to_backend("GET")
+
+    def do_POST(self) -> None:
+        self._proxy_to_backend("POST")
+
+    def do_DELETE(self) -> None:
+        self._proxy_to_backend("DELETE")
+
+    def do_PUT(self) -> None:
+        self._proxy_to_backend("PUT")
+
+    def do_PATCH(self) -> None:
+        self._proxy_to_backend("PATCH")
+
+    def do_HEAD(self) -> None:
+        self._proxy_to_backend("HEAD")
+
+
+class ThreadingUnixStreamHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    allowed_peer_uid: int | None = None
+
+    def server_bind(self) -> None:
+        super().server_bind()
+        self.server_name = "localhost"
+        self.server_port = 0
+
+
 def _start_orphan_reaper_thread() -> None:
     def _loop() -> None:
         while True:
@@ -2290,10 +2565,68 @@ def _start_orphan_reaper_thread() -> None:
     t.start()
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Hi0 guest launcher")
+    parser.add_argument(
+        "--auth-proxy",
+        action="store_true",
+        help="Run as UID-isolated HTTP/CONNECT auth gatekeeper forwarding to --backend-socket",
+    )
+    parser.add_argument(
+        "--backend-socket",
+        default=os.environ.get("HI0_LAUNCHER_BACKEND_SOCKET", DEFAULT_LAUNCHER_BACKEND_SOCKET),
+        help="Backend Unix socket path when running in --auth-proxy mode",
+    )
+    parser.add_argument(
+        "--unix-socket",
+        default="",
+        help="Listen on an AF_UNIX socket instead of TCP (for guiuser backend behind --auth-proxy)",
+    )
+    parser.add_argument(
+        "--allowed-peer-uid",
+        type=int,
+        default=None,
+        help="Require SO_PEERCRED peer UID to match this UID on --unix-socket connections",
+    )
+    args = parser.parse_args(argv)
+
+    if args.auth_proxy:
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            libc.prctl(38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+        except Exception:
+            pass
+        init_launcher_token()
+        server = ThreadingHTTPServer(("0.0.0.0", LAUNCHER_PORT), AuthProxyHandler)
+        server.daemon_threads = True
+        setattr(server, "backend_socket", args.backend_socket)
+        server.serve_forever()
+        return
+
     _enable_child_subreaper()
     _start_orphan_reaper_thread()
     ensure_workspace_subdirs()
+
+    if args.unix_socket:
+        sock_path = args.unix_socket
+        os.makedirs(os.path.dirname(sock_path) or "/run/hi0-launcher", exist_ok=True)
+        if os.path.exists(sock_path) or os.path.islink(sock_path):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+        unix_server = ThreadingUnixStreamHTTPServer(sock_path, Handler)
+        unix_server.allowed_peer_uid = args.allowed_peer_uid
+        try:
+            os.chmod(sock_path, 0o660)
+        except OSError:
+            pass
+        unix_server.serve_forever()
+        return
+
+    init_launcher_token()
     server = ThreadingHTTPServer(("0.0.0.0", LAUNCHER_PORT), Handler)
     server.daemon_threads = True
     server.serve_forever()

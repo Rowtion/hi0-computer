@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
-import { SUPPORTED_LOCALES, useI18n } from '../i18n';
+import { SUPPORTED_LOCALES, useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
 import {
@@ -62,6 +62,7 @@ type RuntimeBootstrapPhase =
 interface RuntimeBootstrapSnapshot {
   phase: RuntimeBootstrapPhase;
   ready: boolean;
+  hostPlatform?: string;
   runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
   needsReboot?: boolean;
   containerCliInstalled?: boolean | null;
@@ -348,6 +349,71 @@ export function resolveDownloadPercent(
     return null;
   }
   return Math.max(0, Math.min(100, Math.round(snap.percent)));
+}
+
+export interface OnboardingEngineState {
+  runtimeEngine: 'apple-container' | 'wsl2' | 'docker' | 'podman' | null;
+  isAppleEngine: boolean;
+  isWslEngine: boolean;
+  isLinuxEngine: boolean;
+}
+
+export function resolveOnboardingEngineState(
+  bootstrap: Pick<RuntimeBootstrapSnapshot, 'runtimeEngine' | 'hostPlatform'> | null,
+): OnboardingEngineState {
+  const runtimeEngine =
+    bootstrap?.runtimeEngine ??
+    (bootstrap?.hostPlatform === 'win32'
+      ? 'wsl2'
+      : bootstrap?.hostPlatform === 'darwin'
+        ? 'apple-container'
+        : bootstrap?.hostPlatform
+          ? 'docker'
+          : null);
+  return {
+    runtimeEngine,
+    isAppleEngine: runtimeEngine === 'apple-container',
+    isWslEngine: runtimeEngine === 'wsl2',
+    isLinuxEngine: runtimeEngine === 'docker' || runtimeEngine === 'podman',
+  };
+}
+
+export function resolveEngineDescKey(
+  engineState: OnboardingEngineState,
+  opts: {
+    wslNeedsReboot?: boolean;
+    appleInstallerPhase?: AppleContainerInstallSnapshot['phase'];
+  } = {},
+): MessageKey {
+  if (engineState.isWslEngine) {
+    return opts.wslNeedsReboot ? 'onboarding.os.wslReboot' : 'onboarding.os.wslDesc';
+  }
+  if (engineState.isLinuxEngine) {
+    return engineState.runtimeEngine === 'podman'
+      ? 'onboarding.os.linuxPodmanDesc'
+      : 'onboarding.os.linuxDockerDesc';
+  }
+  if (engineState.isAppleEngine) {
+    return opts.appleInstallerPhase === 'opened'
+      ? 'onboarding.os.appleOpened'
+      : 'onboarding.os.appleDesc';
+  }
+  return 'onboarding.os.linuxDockerDesc';
+}
+
+export function shouldShowEngineRecheckAction(
+  engineState: OnboardingEngineState,
+  opts: {
+    wslNeedsReboot?: boolean;
+    appleInstallerPhase?: AppleContainerInstallSnapshot['phase'];
+  } = {},
+): boolean {
+  return (
+    engineState.isLinuxEngine ||
+    (!engineState.isAppleEngine && !engineState.isWslEngine) ||
+    opts.appleInstallerPhase === 'opened' ||
+    Boolean(opts.wslNeedsReboot)
+  );
 }
 
 function resolveWaveStepRatio(snap: RuntimeBootstrapSnapshot | null, confirmed: boolean): number {
@@ -796,7 +862,8 @@ export function Hi0Onboarding({
   }, [open, initialStep, stepSeq, reconfigureMode]);
 
   const isNeedEngine = !reconfigureMode && confirmed && bootstrap?.phase === 'need_container_cli';
-  const isWslEngine = bootstrap?.runtimeEngine === 'wsl2';
+  const engineState = resolveOnboardingEngineState(bootstrap);
+  const { isAppleEngine, isWslEngine } = engineState;
   const isReady =
     reconfigureMode || (confirmed && Boolean(bootstrap?.ready || bootstrap?.phase === 'ready'));
   const isError = !reconfigureMode && confirmed && bootstrap?.phase === 'error';
@@ -1012,7 +1079,7 @@ export function Hi0Onboarding({
 
   // Poll Apple Container .pkg installer status & auto-recheck when user returns from macOS Installer
   useEffect(() => {
-    if (!open || !isNeedEngine || isWslEngine) return;
+    if (!open || !isNeedEngine || !isAppleEngine) return;
     let cancelled = false;
     const pollInstaller = async () => {
       try {
@@ -1061,7 +1128,7 @@ export function Hi0Onboarding({
       window.clearInterval(recheckTimer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [open, isNeedEngine, isWslEngine, appleInstaller?.phase]);
+  }, [open, isNeedEngine, isAppleEngine, appleInstaller?.phase]);
 
   const handleChangeWorkspace = useCallback(async () => {
     setWsError(null);
@@ -1212,7 +1279,7 @@ export function Hi0Onboarding({
           setEngineError(data.error || data.output || t('onboarding.os.sError'));
           setEngineBusy(false);
         }
-      } else {
+      } else if (isAppleEngine) {
         const res = await hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' });
         const data = (await res.json().catch(() => ({ ok: false }))) as {
           ok?: boolean;
@@ -1228,12 +1295,15 @@ export function Hi0Onboarding({
           setEngineError(data.error || t('onboarding.os.sError'));
           setEngineBusy(false);
         }
+      } else {
+        setEngineBusy(false);
+        await triggerBootstrapStart();
       }
     } catch {
       setEngineError(t('onboarding.os.sError'));
       setEngineBusy(false);
     }
-  }, [isWslEngine, t, triggerBootstrapStart]);
+  }, [isAppleEngine, isWslEngine, t, triggerBootstrapStart]);
 
   const downloadPct = useMemo(
     () => resolveDownloadPercent(bootstrap, confirmed),
@@ -1296,7 +1366,7 @@ export function Hi0Onboarding({
       ? 'error'
       : 'active';
 
-  const activeEngineSnap = isWslEngine ? wslInstaller : appleInstaller;
+  const activeEngineSnap = isWslEngine ? wslInstaller : isAppleEngine ? appleInstaller : null;
   const activeEngineSpeed = formatSpeed(activeEngineSnap?.speedBps ?? 0);
   const row0Sub =
     row0State === 'warn'
@@ -1405,13 +1475,12 @@ export function Hi0Onboarding({
           ? t('onboarding.os.wslInstalling')
           : t('onboarding.os.wslBtn');
 
-  const engineDescText = isWslEngine
-    ? wslNeedsReboot
-      ? t('onboarding.os.wslReboot')
-      : t('onboarding.os.wslDesc')
-    : appleInstaller?.phase === 'opened'
-      ? t('onboarding.os.appleOpened')
-      : t('onboarding.os.appleDesc');
+  const engineDescText = t(
+    resolveEngineDescKey(engineState, {
+      wslNeedsReboot,
+      appleInstallerPhase: appleInstaller?.phase,
+    }),
+  );
 
   useEffect(() => {
     if (!open) {
@@ -1768,7 +1837,10 @@ export function Hi0Onboarding({
                                 {engineError ? engineError : engineDescText}
                               </p>
                               <div className="hi0-os-ob__inline-actions">
-                                {appleInstaller?.phase === 'opened' || wslNeedsReboot ? (
+                                {shouldShowEngineRecheckAction(engineState, {
+                                  appleInstallerPhase: appleInstaller?.phase,
+                                  wslNeedsReboot,
+                                }) ? (
                                   <button
                                     type="button"
                                     className="hi0-os-ob__sm-btn"
