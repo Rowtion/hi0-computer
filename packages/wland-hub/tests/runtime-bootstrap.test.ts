@@ -5,11 +5,14 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
+import { downloadParallelRanges } from '../src/download-manager.js';
 import {
   RuntimeBootstrapManager,
   type RuntimeBootstrapDriver,
 } from '../src/runtime-bootstrap.js';
 import { createHubServer } from '../src/server.js';
+import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
 async function startFixtureServer(payload: Buffer, opts?: { overrideSha256?: string }): Promise<{
   server: Server;
@@ -332,6 +335,241 @@ test('RuntimeBootstrapManager defaults to docker on Linux when driver.runtime is
     const retried = await bootstrap.start({ forceRetry: true });
     assert.equal(retried.phase, 'ready');
     assert.equal(retried.ready, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager reuses verified cached archive with zero archive fetches on retry after IMPORT_FAILED (fresh install and upgrade)', async () => {
+  for (const mode of ['fresh', 'upgrade'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `hi0-bs-retry-${mode}-`));
+    try {
+      const payload = gzipSync(Buffer.from(`hi0-wsl-rootfs-${mode}-`.repeat(2048), 'utf8'));
+      const sha256 = createHash('sha256').update(payload).digest('hex');
+      const archiveUrl = `https://dl.hi0.app/runtime/v1/hi0-runtime-${mode}.tar.gz`;
+      const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+
+      let archiveFetchCount = 0;
+      const fakeFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url === manifestUrl) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'amd64',
+              format: 'wsl-rootfs',
+              version: '1.2.0',
+              url: archiveUrl,
+              sizeBytes: payload.byteLength,
+              sha256,
+              compression: 'gzip',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === archiveUrl) {
+          archiveFetchCount += 1;
+          return new Response(payload, {
+            status: 200,
+            headers: { 'Content-Length': String(payload.byteLength) },
+          });
+        }
+        return new Response(null, { status: 404 });
+      };
+
+      let importAttempts = 0;
+      const driver: RuntimeBootstrapDriver = {
+        image: 'hi0-runtime:v1',
+        runtime: 'wsl2',
+        guestArch: 'amd64',
+        imageFormat: 'wsl-rootfs',
+        supportsGzipArchive: true,
+        async checkContainerCli() {
+          return true;
+        },
+        async ensureSystemStarted() {},
+        async hasImage() {
+          return mode === 'upgrade';
+        },
+        async loadImageArchive() {
+          importAttempts += 1;
+          if (importAttempts === 1) {
+            throw new Error('transient WSL2 import failure');
+          }
+        },
+        async ensureRunning() {
+          return { vmRunning: true, waylandReady: true };
+        },
+        async reset() {
+          return { vmRunning: true, waylandReady: true };
+        },
+      };
+
+      const mgr = new RuntimeBootstrapManager({
+        driver,
+        cacheDir: dir,
+        manifestUrl,
+        fetchFn: fakeFetch,
+      });
+
+      const partPath = join(dir, 'hi0-runtime_v1-amd64.tar.gz.part');
+      const chunksMetaPath = `${partPath}.chunks.json`;
+
+      // Attempt 1: downloads archive, verifies SHA-256, then fails during import -> partPath must stay on disk
+      const snap1 = await mgr.start();
+      assert.equal(snap1.phase, 'error');
+      assert.equal(snap1.errorCode, 'IMPORT_FAILED');
+      assert.equal(archiveFetchCount, 1);
+      assert.equal(existsSync(partPath), true, `partPath must be preserved after IMPORT_FAILED (${mode})`);
+
+      // Simulate parallel chunk metadata file left on disk alongside verified partPath
+      writeFileSync(
+        chunksMetaPath,
+        JSON.stringify({ url: archiveUrl, totalBytes: payload.byteLength, chunkSize: 1024, done: [0], completed: true }),
+        'utf8',
+      );
+
+      // Attempt 2: retry detects verified partPath -> ZERO archive fetches, imports immediately, then deletes partPath + chunks.json
+      const snap2 = await mgr.start({ forceRetry: true });
+      assert.equal(snap2.phase, 'ready');
+      assert.equal(snap2.ready, true);
+      assert.equal(archiveFetchCount, 1, `retry after IMPORT_FAILED must make zero archive fetches (${mode})`);
+      assert.equal(importAttempts, 2);
+      assert.equal(existsSync(partPath), false, `partPath should be cleaned after import succeeds (${mode})`);
+      assert.equal(existsSync(chunksMetaPath), false, `.chunks.json should be cleaned after import succeeds (${mode})`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('RuntimeBootstrapManager passes .tar.gz directly to WslVmDriver.loadImageArchive without creating tarPath on disk', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-direct-gz-'));
+  try {
+    const rawTar = Buffer.from('fake-wsl-rootfs-tar-content-'.repeat(1024), 'utf8');
+    const gzPayload = gzipSync(rawTar);
+    const sha256 = createHash('sha256').update(gzPayload).digest('hex');
+    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-amd64.tar.gz';
+
+    const tarPath = join(dir, 'hi0-runtime_v1-amd64.tar');
+    let importedArchivePath = '';
+    let tarExistedDuringImport = true;
+
+    const wslDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data'),
+      guestArch: 'amd64',
+      execWsl: async (args) => {
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
+        if (args[0] === '--import') {
+          importedArchivePath = args[3]!;
+          tarExistedDuringImport = existsSync(tarPath);
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    // Stub ensureRunning to avoid spawning real wsl.exe on Linux CI
+    wslDriver.ensureRunning = async () => ({ vmRunning: true, waylandReady: true });
+
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === manifestUrl) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'amd64',
+              format: 'wsl-rootfs',
+              version: '1.2.0',
+              url: archiveUrl,
+              sizeBytes: gzPayload.byteLength,
+              sha256,
+              compression: 'gzip',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(gzPayload, {
+          status: 200,
+          headers: { 'Content-Length': String(gzPayload.byteLength) },
+        });
+      },
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.match(importedArchivePath, /\.tar\.gz\.part$/);
+    assert.equal(tarExistedDuringImport, false, 'uncompressed .tar must never be created for WslVmDriver');
+    assert.equal(existsSync(tarPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadParallelRanges preserves completed .chunks.json so retries do not truncate or re-fetch destPath', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dl-parallel-retry-'));
+  try {
+    const payload = Buffer.alloc(4096, 0x42);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = i & 0xff;
+    const destPath = join(dir, 'runtime.tar.gz.part');
+    let rangeGets = 0;
+
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { 'accept-ranges': 'bytes', 'content-length': String(payload.length) },
+        });
+      }
+      rangeGets += 1;
+      const range = (init?.headers as Record<string, string>)?.Range ?? '';
+      const m = range.match(/^bytes=(\d+)-(\d+)$/);
+      assert.ok(m);
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      const slice = payload.subarray(start, end + 1);
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          'content-length': String(slice.length),
+          'content-range': `bytes ${start}-${end}/${payload.length}`,
+        },
+      });
+    };
+
+    const ok1 = await downloadParallelRanges({
+      url: 'https://dl.hi0.app/runtime.tar.gz',
+      destPath,
+      fetchFn: fakeFetch,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      concurrency: 2,
+    });
+    assert.equal(ok1, true);
+    assert.equal(rangeGets, 4);
+    assert.equal(existsSync(`${destPath}.chunks.json`), true, '.chunks.json must be preserved with completed marker');
+    assert.equal(Buffer.compare(readFileSync(destPath), payload), 0);
+
+    // Retry should see completed metadata and perform 0 Range GETs without truncating destPath
+    const ok2 = await downloadParallelRanges({
+      url: 'https://dl.hi0.app/runtime.tar.gz',
+      destPath,
+      fetchFn: fakeFetch,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      concurrency: 2,
+    });
+    assert.equal(ok2, true);
+    assert.equal(rangeGets, 4, 'retry must not re-fetch or truncate completed parallel download');
+    assert.equal(Buffer.compare(readFileSync(destPath), payload), 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

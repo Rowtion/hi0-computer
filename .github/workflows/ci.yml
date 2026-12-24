@@ -12,12 +12,13 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
     name: Build, Typecheck & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -44,26 +45,34 @@ jobs:
       - name: Typecheck workspace
         run: pnpm typecheck
 
-      - name: Typecheck macOS native shell (Swift)
+      - name: Verify offline release contract
+        run: pnpm verify:release --offline
+
+      - name: Build macOS native shell (Hi0.app)
         if: runner.os == 'macOS'
-        run: swiftc -typecheck -target arm64-apple-macosx15.0 -framework Cocoa -framework WebKit -framework AVFoundation apps/mac-shell/Sources/main.swift
+        env:
+          HI0_BUNDLE_RUNTIME: '0'
+        run: pnpm mac:build
+
+      - name: Verify macOS app bundle signature & version
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --deep --strict dist/Hi0.app
+          expected_version="$(node -p "require('./package.json').version")"
+          plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Hi0.app/Contents/Info.plist)"
+          if [[ "$plist_version" != "$expected_version" ]]; then
+            echo "Info.plist CFBundleShortVersionString ($plist_version) does not match package.json version ($expected_version)" >&2
+            exit 1
+          fi
 
       - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Run unit tests
-        if: runner.os != 'Linux'
-        run: pnpm test
-
-      - name: Run unit tests (Linux headless Chrome concurrency-capped)
-        if: runner.os == 'Linux'
-        run: |
-          pnpm --filter @hi0/protocol build
-          pnpm --filter @hi0/managed-agent build
-          pnpm --filter @hi0/wland-hub build
-          pnpm -r --filter '!@hi0/wland-hub' test
-          pnpm --filter @hi0/wland-hub exec node --import tsx --test --test-concurrency=2 tests/*.test.ts
+        env:
+          HI0_WLAND_TEST_CONCURRENCY: ${{ runner.os == 'Linux' && '2' || '' }}
+        run: pnpm -r test
 
       - name: Verify design system tokens
         run: pnpm design:check

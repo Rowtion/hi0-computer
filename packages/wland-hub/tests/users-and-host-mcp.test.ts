@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -846,6 +847,61 @@ test('HostMcpRegistry detects token drift & broken stdio paths as needsUpgrade, 
       await hub.close();
     }
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('HostMcpRegistry writes 0600 host MCP config files and 0700 parent directories on POSIX across install and token rotation', async () => {
+  if (process.platform === 'win32') return;
+
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-host-mcp-perms-'));
+  const fakeHome = join(tmp, 'home');
+  mkdirSync(fakeHome, { recursive: true });
+
+  const claudeCfg = join(fakeHome, '.claude.json');
+  writeFileSync(claudeCfg, JSON.stringify({ mcpServers: {} }), { encoding: 'utf8', mode: 0o600 });
+  chmodSync(claudeCfg, 0o600);
+  assert.equal(statSync(claudeCfg).mode & 0o777, 0o600);
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    hostHomeDir: fakeHome,
+    userStorePath: join(tmp, 'users.json'),
+    spaceStorePath: join(tmp, 'spaces.json'),
+    hostBrowser: null,
+  });
+  try {
+    const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+    // Install JSON client (claude-code) over pre-existing 0600 .claude.json
+    const claudeInstall = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
+      method: 'POST',
+      headers: auth,
+    });
+    assert.equal(claudeInstall.status, 200);
+    assert.equal(statSync(claudeCfg).mode & 0o777, 0o600);
+
+    // Install TOML client (codex) creating new .codex parent directory
+    const codexInstall = await fetch(`${hub.url}/api/mcp/clients/codex/install`, {
+      method: 'POST',
+      headers: auth,
+    });
+    assert.equal(codexInstall.status, 200);
+    const codexDir = join(fakeHome, '.codex');
+    const codexCfg = join(codexDir, 'config.toml');
+    assert.equal(statSync(codexDir).mode & 0o777, 0o700);
+    assert.equal(statSync(codexCfg).mode & 0o777, 0o600);
+
+    // Rotate claude-code token and verify .claude.json remains 0600
+    const rotRes = await fetch(`${hub.url}/api/users/claude-code/rotate-token`, {
+      method: 'POST',
+      headers: auth,
+    });
+    assert.equal(rotRes.status, 200);
+    assert.equal(statSync(claudeCfg).mode & 0o777, 0o600);
+  } finally {
+    await hub.close();
     rmSync(tmp, { recursive: true, force: true });
   }
 });
