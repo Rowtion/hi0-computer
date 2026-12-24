@@ -1125,6 +1125,45 @@ interface ActiveTranscriptTrack {
   text: string;
 }
 
+interface WebRtcSignalingGuardOptions {
+  signal?: AbortSignal;
+  handshakeEpoch?: number;
+  isEpochCurrent?: () => boolean;
+}
+
+function createLinkedTimeoutAbort(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): { controller: AbortController; signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(externalSignal?.reason);
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort(new Error('timeout'));
+    }
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    controller,
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 interface LiveCandidateSpec {
   mode: GeminiLiveWireProtocolMode;
   model: string;
@@ -1189,6 +1228,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private lastModelOutputAt = 0;
   private lastBargeInEmitAt = 0;
   private webrtcInteractionConnected = false;
+  private webrtcHandshakeEpoch = 0;
   private pendingWebRtcAnnouncePrompt: string | null = null;
   private pendingAnnounceFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private currentOutputSampleRateHz = GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
@@ -1367,25 +1407,43 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    * via `exchangeWebRtcOffer(...)` without ever exposing credentials to the renderer.
    */
   async prepareWebRtcInteraction(
-    options: ManagedDuplexAudioAttachOptions,
+    options: ManagedDuplexAudioAttachOptions & {
+      handshakeEpoch?: number;
+      isEpochCurrent?: () => boolean;
+    },
     getSnapshot: (
       options?: { includeStageFrame?: boolean },
     ) => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
   ): Promise<{ interactionId: string; model: string; voice: string }> {
-    if (options.signal?.aborted || this.isTearingDown()) {
+    const myTransportEpoch = this.webrtcHandshakeEpoch;
+    const isStaleOrAborted = (): boolean =>
+      Boolean(
+        options.signal?.aborted ||
+          this.isTearingDown() ||
+          this.webrtcHandshakeEpoch !== myTransportEpoch ||
+          (options.isEpochCurrent && !options.isEpochCurrent()),
+      );
+
+    if (isStaleOrAborted()) {
       throw new Error('Live WebRTC interaction setup aborted.');
     }
     if (this.lifecycleState === 'idle') {
       this.lifecycleState = 'connecting';
       this.closedEventEmitted = false;
     }
-    this.attachedOptions = options;
+    const {
+      signal: attemptSignal,
+      handshakeEpoch: _attemptEpoch,
+      isEpochCurrent: _attemptEpochCheck,
+      ...baseAttachOptions
+    } = options;
+    this.attachedOptions = baseAttachOptions;
     this.snapshotGetter = getSnapshot;
     this.currentOutputSampleRateHz =
       options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
 
     const creds = await this.options.resolveCredentials(options.sessionId);
-    if (options.signal?.aborted || this.isTearingDown()) {
+    if (isStaleOrAborted()) {
       throw new Error('Live WebRTC interaction setup aborted.');
     }
     const apiKey = creds.apiKey?.trim() ?? '';
@@ -1402,7 +1460,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
         .catch(() => null),
     ]);
-    if (options.signal?.aborted || this.isTearingDown()) {
+    if (isStaleOrAborted()) {
       throw new Error('Live WebRTC interaction setup aborted.');
     }
 
@@ -1414,13 +1472,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
     const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
 
-    const controller = new AbortController();
-    this.activeWebRtcAbortController = controller;
-    const onExternalAbort = () => controller.abort();
-    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
     const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref?.();
+    const linkedAbort = createLinkedTimeoutAbort(timeoutMs, attemptSignal);
+    this.activeWebRtcAbortController = linkedAbort.controller;
     let res: Response;
     try {
       res = await fetchFn(`${restBase}/interactions`, {
@@ -1445,10 +1499,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             parameters: tool.parameters,
           })),
         }),
-        signal: controller.signal,
+        signal: linkedAbort.signal,
       });
     } catch (err) {
-      if (this.isTearingDown() || options.signal?.aborted) {
+      if (isStaleOrAborted()) {
         throw new Error('Live WebRTC interaction setup aborted.');
       }
       throw new Error(
@@ -1458,14 +1512,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         ),
       );
     } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onExternalAbort);
-      if (this.activeWebRtcAbortController === controller) {
+      linkedAbort.cleanup();
+      if (this.activeWebRtcAbortController === linkedAbort.controller) {
         this.activeWebRtcAbortController = null;
       }
     }
 
-    if (options.signal?.aborted || this.isTearingDown()) {
+    if (isStaleOrAborted()) {
       throw new Error('Live WebRTC interaction setup aborted.');
     }
 
@@ -1476,7 +1529,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       // Non-JSON error body handled below
     }
 
-    if (options.signal?.aborted || this.isTearingDown()) {
+    if (isStaleOrAborted()) {
       throw new Error('Live WebRTC interaction setup aborted.');
     }
 
@@ -1491,6 +1544,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       );
     }
 
+    if (isStaleOrAborted()) {
+      throw new Error('Live WebRTC interaction setup aborted.');
+    }
     this.interactionId = payload.id.trim();
     this.activeModel = model;
     this.activeMode = 'interactions_live';
@@ -1508,7 +1564,21 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   async exchangeWebRtcOffer(
     offerSdp: string,
     overrideInteractionId?: string,
+    guard?: WebRtcSignalingGuardOptions,
   ): Promise<{ interactionId: string; answerSdp: string; model: string; voice: string }> {
+    const myTransportEpoch = this.webrtcHandshakeEpoch;
+    const isStaleOrAborted = (): boolean =>
+      Boolean(
+        guard?.signal?.aborted ||
+          this.isTearingDown() ||
+          this.webrtcHandshakeEpoch !== myTransportEpoch ||
+          (guard?.isEpochCurrent && !guard.isEpochCurrent()),
+      );
+
+    if (isStaleOrAborted()) {
+      throw new Error('Live WebRTC SDP exchange aborted.');
+    }
+
     const targetId = overrideInteractionId?.trim() || this.interactionId;
     if (!targetId) {
       throw new Error('No prepared Live WebRTC interaction ID available for SDP exchange.');
@@ -1520,10 +1590,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const restBase = buildGeminiInteractionsRestBaseUrl(this.activeCreds?.baseUrl);
     const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
 
-    const controller = new AbortController();
     const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref?.();
+    const linkedAbort = createLinkedTimeoutAbort(timeoutMs, guard?.signal);
+    this.activeWebRtcAbortController = linkedAbort.controller;
     let res: Response;
     try {
       res = await fetchFn(`${restBase}/interactions/${encodeURIComponent(targetId)}:webrtc`, {
@@ -1533,7 +1602,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({ offer_sdp: offerSdp }),
-        signal: controller.signal,
+        signal: linkedAbort.signal,
       });
     } catch (err) {
       throw new Error(
@@ -1543,7 +1612,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         ),
       );
     } finally {
-      clearTimeout(timer);
+      linkedAbort.cleanup();
+      if (this.activeWebRtcAbortController === linkedAbort.controller) {
+        this.activeWebRtcAbortController = null;
+      }
     }
 
     let payload: Record<string, unknown> = {};
@@ -1551,6 +1623,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       payload = (await res.json()) as Record<string, unknown>;
     } catch {
       // Non-JSON error body handled below
+    }
+
+    if (isStaleOrAborted()) {
+      throw new Error('Live WebRTC SDP exchange aborted.');
     }
 
     const answerSdp = typeof payload.answer_sdp === 'string' ? payload.answer_sdp : '';
@@ -1565,6 +1641,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       );
     }
 
+    if (isStaleOrAborted()) {
+      throw new Error('Live WebRTC SDP exchange aborted.');
+    }
     this.interactionId = targetId;
     return {
       interactionId: targetId,
@@ -1613,6 +1692,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
   /** Resets WebRTC bridge state silently (e.g. before falling back to WebSocket transport). */
   resetWebRtcBridgeOnly(): void {
+    this.webrtcHandshakeEpoch += 1;
     this.externalEventSender = null;
     this.activeTransportKind = 'websocket';
     if (!this.isTearingDown()) {
@@ -1792,6 +1872,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     ) {
       await this.detach();
     }
+    this.webrtcHandshakeEpoch += 1;
     this.activeTransportKind = 'websocket';
     this.externalEventSender = null;
     if (options.signal?.aborted) {
@@ -4267,6 +4348,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   async detach(): Promise<void> {
+    this.webrtcHandshakeEpoch += 1;
     const prevState = this.lifecycleState;
     const prevSessionId = this.attachedOptions?.sessionId;
     this.lifecycleState = 'detaching';

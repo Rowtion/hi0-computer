@@ -869,7 +869,12 @@ export interface WebRtcPreRollAudioBridgeOptions {
    * the transcript is already ready at `0 ms` when `interaction.connected` arrives.
    */
   onEarlySpeechReady?: (payload: WebRtcPreRollEarlySpeechPayload) => void;
+  /** Optional bounded safety timeout (ms) to restore the raw mic track if preroll replay stalls. */
+  replaySafetyTimeoutMs?: number;
 }
+
+const PRE_ROLL_REPLAY_SAFETY_MARGIN_MS = 1_500;
+const PRE_ROLL_MAX_REPLAY_SAFETY_TIMEOUT_MS = 12_000;
 
 export interface WebRtcPreRollCommitResult {
   replayedSpeech: boolean;
@@ -983,6 +988,7 @@ export class WebRtcPreRollAudioBridge {
   private readonly ctx: AudioContext;
   private readonly rawMicStream: MediaStream;
   private readonly onEarlySpeechReady?: (payload: WebRtcPreRollEarlySpeechPayload) => void;
+  private readonly replaySafetyTimeoutMs?: number;
   private readonly micSource: MediaStreamAudioSourceNode;
   private readonly analyser: AnalyserNode;
   private readonly analyserBuf: Float32Array;
@@ -995,6 +1001,7 @@ export class WebRtcPreRollAudioBridge {
   private captureLegacy: ScriptProcessorNode | null = null;
   private captureMuteGain: GainNode | null = null;
   private replaySource: AudioBufferSourceNode | null = null;
+  private replaySafetyTimer: ReturnType<typeof setTimeout> | null = null;
   private earlyEmitCount = 0;
   private earlyLastVoicedSeq = -1;
   private frameSeq = 0;
@@ -1008,6 +1015,7 @@ export class WebRtcPreRollAudioBridge {
     this.ctx = options.audioCtx;
     this.rawMicStream = options.rawMicStream;
     this.onEarlySpeechReady = options.onEarlySpeechReady;
+    this.replaySafetyTimeoutMs = options.replaySafetyTimeoutMs;
 
     this.micSource = this.ctx.createMediaStreamSource(this.rawMicStream);
     this.analyser = this.ctx.createAnalyser();
@@ -1215,7 +1223,15 @@ export class WebRtcPreRollAudioBridge {
     }
   }
 
+  private clearReplaySafetyTimer(): void {
+    if (this.replaySafetyTimer !== null) {
+      clearTimeout(this.replaySafetyTimer);
+      this.replaySafetyTimer = null;
+    }
+  }
+
   private teardownTxPipeline(): void {
+    this.clearReplaySafetyTimer();
     if (this.replaySource) {
       try {
         this.replaySource.onended = null;
@@ -1314,8 +1330,11 @@ export class WebRtcPreRollAudioBridge {
 
     const captured = this.frames.splice(0, this.frames.length);
     const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
+    let swapped = false;
     const swapToRawMic = () => {
-      if (this.disposed) return;
+      if (swapped || this.disposed) return;
+      swapped = true;
+      this.clearReplaySafetyTimer();
       if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
         void sender.replaceTrack(rawMicTrack).catch(() => undefined);
       }
@@ -1371,6 +1390,19 @@ export class WebRtcPreRollAudioBridge {
         swapToRawMic();
       };
       src.start();
+      const expectedReplayMs = Math.round((totalSamples / PRE_ROLL_TARGET_RATE_HZ) * 1_000);
+      const safetyTimeoutMs =
+        typeof this.replaySafetyTimeoutMs === 'number' && Number.isFinite(this.replaySafetyTimeoutMs)
+          ? Math.max(50, Math.min(PRE_ROLL_MAX_REPLAY_SAFETY_TIMEOUT_MS, this.replaySafetyTimeoutMs))
+          : Math.min(
+              PRE_ROLL_MAX_REPLAY_SAFETY_TIMEOUT_MS,
+              expectedReplayMs + PRE_ROLL_REPLAY_SAFETY_MARGIN_MS,
+            );
+      this.clearReplaySafetyTimer();
+      this.replaySafetyTimer = setTimeout(() => {
+        this.replaySafetyTimer = null;
+        swapToRawMic();
+      }, safetyTimeoutMs);
       return { replayedSpeech: true, frames: selected.length, durationMs };
     } catch {
       swapToRawMic();

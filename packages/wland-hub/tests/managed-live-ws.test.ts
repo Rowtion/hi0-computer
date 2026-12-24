@@ -6136,4 +6136,325 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     errClientWs.close();
     clientWs.close();
   });
+
+  it('aborts in-flight WebRTC setup on webrtc.fallback, retries after rejected prep, enforces handshake epochs, and hands off preroll speech once without duplication', async () => {
+    const baseDir = makeTempDir('webrtc-epochs');
+    const workspaceDir = join(baseDir, 'workspace');
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const upstreamWsMessages: Array<Record<string, unknown>> = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamWsMessages.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: 'int_ws_fallback_epoch',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstreamWss.close(() => upstreamHttp.close(() => resolve()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyEpochTestKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // Scenario A: Transient setup failure on first offer -> retry starts fresh prepareWebRtcInteraction and succeeds,
+    // and stale epoch offers/fallbacks are dropped.
+    let createCallsA = 0;
+    const testHttpA = createServer();
+    await new Promise<void>((resolve) => testHttpA.listen(0, '127.0.0.1', resolve));
+    const portA = (testHttpA.address() as AddressInfo).port;
+    const ctrlA = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => portA,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      fetchImpl: (async (url) => {
+        const u = String(url);
+        if (u.endsWith('/interactions')) {
+          createCallsA += 1;
+          if (createCallsA === 1) {
+            return new Response(JSON.stringify({ error: { message: 'transient_503' } }), {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ id: `int_retry_${createCallsA}` }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes(':webrtc')) {
+          return new Response(
+            JSON.stringify({ answer_sdp: 'v=0\r\ns=retry-answer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    testHttpA.on('upgrade', (req, socket, head) => {
+      ctrlA.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${portA}`));
+    });
+    closers.push(async () => {
+      await ctrlA.close();
+      await new Promise<void>((resolve) => testHttpA.close(() => resolve()));
+    });
+
+    const msgsA: Array<Record<string, unknown>> = [];
+    const wsA = new WebSocket(
+      `ws://127.0.0.1:${portA}/api/managed/live?transport=webrtc&model=gemini-live-1`,
+      { headers: { Origin: `http://127.0.0.1:${portA}` } },
+    );
+    closers.push(async () => {
+      if (wsA.readyState === WebSocket.OPEN) wsA.close();
+    });
+    wsA.on('message', (d) => msgsA.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    await new Promise<void>((resolve) => wsA.once('open', resolve));
+
+    // Wait for t=0ms prep attempt #1 to reject and clear pendingWebRtcPrep
+    await waitForCondition(() => createCallsA >= 1, 2_000, 'initial prep attempt');
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Offer with epoch 2 must start a fresh prepareWebRtcInteraction (createCallsA === 2) and succeed
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 2,
+        offerSdp: 'v=0\r\ns=offer-epoch-2\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgsA.some((m) => m.type === 'webrtc.answer'),
+      2_000,
+      'webrtc.answer after retry',
+    );
+    const ansA = msgsA.find((m) => m.type === 'webrtc.answer')!;
+    assert.equal(ansA.handshakeEpoch, 2);
+    assert.equal(ansA.interactionId, 'int_retry_2');
+    assert.equal(createCallsA, 2);
+
+    // Stale offer and stale fallback with epoch 1 must be ignored
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 1,
+        offerSdp: 'v=0\r\ns=stale-offer\r\n',
+      }),
+    );
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.fallback',
+        handshakeEpoch: 1,
+        reason: 'stale_fallback',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(createCallsA, 2, 'stale epoch offer must not trigger a new setup');
+    assert.equal(
+      msgsA.filter((m) => m.type === 'live.ready').length,
+      0,
+      'stale epoch fallback must not trigger WebSocket fallback',
+    );
+    wsA.close();
+
+    // Scenario B: webrtc.fallback while prepareWebRtcInteraction is in flight aborts REST fetch,
+    // ignores late resolution, and hands off pending early preroll transcript ONCE to WebSocket.
+    let prepAborted = false;
+    let resolveDelayedPrep: ((res: Response) => void) | null = null;
+    const testHttpB = createServer();
+    await new Promise<void>((resolve) => testHttpB.listen(0, '127.0.0.1', resolve));
+    const portB = (testHttpB.address() as AddressInfo).port;
+    const ctrlB = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => portB,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      fetchImpl: (async (url, init) => {
+        const u = String(url);
+        if (u.endsWith('/interactions')) {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              prepAborted = true;
+            },
+            { once: true },
+          );
+          return new Promise<Response>((resolve) => {
+            resolveDelayedPrep = resolve;
+          });
+        }
+        if (u.includes('generateContent')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Hello before fallback' }] } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    testHttpB.on('upgrade', (req, socket, head) => {
+      ctrlB.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${portB}`));
+    });
+    closers.push(async () => {
+      await ctrlB.close();
+      await new Promise<void>((resolve) => testHttpB.close(() => resolve()));
+    });
+
+    const msgsB: Array<Record<string, unknown>> = [];
+    const wsB = new WebSocket(
+      `ws://127.0.0.1:${portB}/api/managed/live?transport=webrtc&model=gemini-live-1`,
+      { headers: { Origin: `http://127.0.0.1:${portB}` } },
+    );
+    closers.push(async () => {
+      if (wsB.readyState === WebSocket.OPEN) wsB.close();
+    });
+    wsB.on('message', (d) => msgsB.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    await new Promise<void>((resolve) => wsB.once('open', resolve));
+
+    await waitForCondition(() => resolveDelayedPrep !== null, 2_000, 'delayed prep in flight');
+
+    // Send early preroll audio before fallback
+    wsB.send(
+      JSON.stringify({
+        type: 'webrtc.preroll_audio',
+        audioBase64: Buffer.alloc(64, 1).toString('base64'),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Trigger fallback while prepareWebRtcInteraction is still in flight
+    wsB.send(
+      JSON.stringify({
+        type: 'webrtc.fallback',
+        handshakeEpoch: 1,
+        reason: 'signaling_timeout',
+      }),
+    );
+
+    await waitForCondition(() => prepAborted, 2_000, 'in-flight prep fetch aborted on fallback');
+    await waitForCondition(
+      () => msgsB.some((m) => m.type === 'live.ready' && m.transport === 'websocket'),
+      2_500,
+      'live.ready in websocket mode',
+    );
+
+    // Resolve the delayed prep late; it must not corrupt or emit an answer
+    resolveDelayedPrep!(
+      new Response(JSON.stringify({ id: 'int_late_ghost' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    // Preroll transcript must be delivered ONCE to the active WebSocket upstream
+    await waitForCondition(
+      () =>
+        upstreamWsMessages.some(
+          (m) =>
+            m.event_type === 'input' &&
+            Array.isArray(m.content) &&
+            (m.content[0] as { text?: string } | undefined)?.text === 'Hello before fallback',
+        ),
+      2_500,
+      'preroll transcript delivered to WebSocket upstream',
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const injectedInputs = upstreamWsMessages.filter(
+      (m) =>
+        m.event_type === 'input' &&
+        Array.isArray(m.content) &&
+        (m.content[0] as { text?: string } | undefined)?.text === 'Hello before fallback',
+    );
+    assert.equal(injectedInputs.length, 1, 'preroll speech must be delivered exactly once');
+    assert.equal(msgsB.filter((m) => m.type === 'webrtc.answer').length, 0);
+    wsB.close();
+
+    // Scenario C: webrtc.fallback with prerollHandoff='client_pcm' suppresses server-side early transcript
+    // injection so client-drained PCM chunks are forwarded once without duplicating speech.
+    const pcmFramesBeforeC = upstreamWsMessages.filter((m) => m.event_type === 'input.audio.append').length;
+    const msgsC: Array<Record<string, unknown>> = [];
+    const wsC = new WebSocket(
+      `ws://127.0.0.1:${portB}/api/managed/live?transport=webrtc&model=gemini-live-1`,
+      { headers: { Origin: `http://127.0.0.1:${portB}` } },
+    );
+    closers.push(async () => {
+      if (wsC.readyState === WebSocket.OPEN) wsC.close();
+    });
+    wsC.on('message', (d) => msgsC.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    await new Promise<void>((resolve) => wsC.once('open', resolve));
+
+    wsC.send(
+      JSON.stringify({
+        type: 'webrtc.preroll_audio',
+        audioBase64: Buffer.alloc(64, 2).toString('base64'),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    wsC.send(
+      JSON.stringify({
+        type: 'webrtc.fallback',
+        handshakeEpoch: 1,
+        reason: 'ice_timeout',
+        prerollHandoff: 'client_pcm',
+      }),
+    );
+    const clientPreRollPcm = Buffer.alloc(640, 0x22);
+    wsC.send(clientPreRollPcm, { binary: true });
+
+    await waitForCondition(
+      () => msgsC.some((m) => m.type === 'live.ready' && m.transport === 'websocket'),
+      2_500,
+      'live.ready in websocket mode for Scenario C',
+    );
+    await waitForCondition(
+      () =>
+        upstreamWsMessages.filter((m) => m.event_type === 'input.audio.append').length >
+        pcmFramesBeforeC,
+      2_000,
+      'client PCM preroll forwarded to WebSocket upstream',
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const injectedInputsAfterC = upstreamWsMessages.filter(
+      (m) =>
+        m.event_type === 'input' &&
+        Array.isArray(m.content) &&
+        (m.content[0] as { text?: string } | undefined)?.text === 'Hello before fallback',
+    );
+    assert.equal(
+      injectedInputsAfterC.length,
+      1,
+      'client_pcm handoff must NOT also inject server transcript (no duplicate speech)',
+    );
+    wsC.close();
+  });
 });
