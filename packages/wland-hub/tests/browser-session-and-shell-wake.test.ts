@@ -26,51 +26,82 @@ function makeClearableMockBrowser() {
     isAvailable: () => true,
     isRunning: () => running,
     getStatus: () => ({
+      ok: true,
+      backend: 'host-cdp',
       available: true,
       running,
-      binaryPath: '/mock/chromium',
-      binaryKind: 'chrome',
-      tabCount: running ? 1 : 0,
       activeTabId: running ? 'tab-1' : null,
-      activeUrl: running ? 'https://example.com' : '',
-      activeTitle: running ? 'Example' : '',
-      viewport: { width: 1280, height: 800, deviceScaleFactor: 2 },
+      tabCount: running ? 1 : 0,
+      viewport: { width: 1280, height: 800, dpr: 2 },
+      binary: { name: 'Chrome', kind: 'chrome', path: '/mock/chromium' },
+      pid: running ? 1234 : null,
+      debugPort: running ? 9222 : null,
     }),
     ensureStarted: async () => {
       running = true;
-      return browser.getStatus();
     },
     stop: async () => {
       running = false;
     },
+    setDownloadsDir: async () => {},
     clearBrowserData: async () => {
       clearCalls += 1;
       running = false;
       return { ok: true };
     },
-    getTabs: async () => ({ ok: true, tabs: [], activeTabId: null }),
-    newTab: async (url) => ({ ok: true, tabId: 'tab-1', url: url ?? 'about:blank', title: 'New' }),
-    navigate: async (url) => ({ ok: true, tabId: 'tab-1', url, title: 'Nav' }),
-    activateTab: async (tabId) => ({ ok: true, tabId, url: 'https://example.com', title: 'Ex' }),
-    closeTab: async () => ({ ok: true }),
-    goBack: async () => ({ ok: true }),
-    goForward: async () => ({ ok: true }),
-    reload: async () => ({ ok: true }),
-    setViewport: async () => ({ width: 1280, height: 800, deviceScaleFactor: 2 }),
-    setColorScheme: async () => {},
-    startScreencast: async () => {},
-    stopScreencast: async () => {},
-    dispatchInput: async () => ({ ok: true }),
-    cdpSend: async () => ({}),
-    screenshot: async () => ({
+    listTabs: async () => ({ ok: true, backend: 'host-cdp', tabs: [], activeTabId: null }),
+    newTab: async (url) => ({
       ok: true,
+      backend: 'host-cdp',
+      activeTabId: 'tab-1',
+      tabs: [
+        {
+          id: 'tab-1',
+          appId: 'chrome',
+          targetId: 'tab-1',
+          url: url ?? 'about:blank',
+          title: 'New',
+          canGoBack: false,
+          canGoForward: false,
+        },
+      ],
+    }),
+    navigate: async (targetId, url) => ({ ok: true, backend: 'host-cdp', tabId: targetId, url }),
+    activateTab: async (tabId) => ({
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: tabId,
+      tabs: [
+        {
+          id: tabId,
+          appId: 'chrome',
+          targetId: tabId,
+          url: 'https://example.com',
+          title: 'Ex',
+          canGoBack: false,
+          canGoForward: false,
+        },
+      ],
+    }),
+    closeTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    history: async (_targetId, action) => ({ ok: true, backend: 'host-cdp', action }),
+    resizeViewport: async () => ({ width: 1280, height: 800, dpr: 2 }),
+    closeAll: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    setColorScheme: async () => {},
+    dispatchInput: async () => ({ ok: true }),
+    cdpTargets: async () => [],
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: null, result: {} as T }),
+    cdpBatch: async () => ({ ok: true, targetId: null, results: [] }),
+    captureScreenshot: async () => ({
+      ok: true,
+      targetId: 'tab-1',
       format: 'png',
       data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
       width: 1280,
       height: 800,
     }),
-    onFrame: () => () => {},
-    onStateChange: () => () => {},
+    subscribeFrames: () => () => {},
+    subscribeState: () => () => {},
   };
   return { browser, getClearCalls: () => clearCalls };
 }

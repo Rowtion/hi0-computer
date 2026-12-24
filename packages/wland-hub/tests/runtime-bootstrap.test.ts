@@ -770,7 +770,15 @@ test('RuntimeBootstrapManager passes .tar.gz directly to WslVmDriver.loadImageAr
       },
     });
     // Stub ensureRunning to avoid spawning real wsl.exe on Linux CI
-    wslDriver.ensureRunning = async () => ({ vmRunning: true, waylandReady: true });
+    wslDriver.ensureRunning = async () => ({
+      runtime: 'wsl2',
+      vmName: wslDriver.vmName,
+      image: wslDriver.image,
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: wslDriver.workspaceDir,
+      apps: [],
+    });
 
     const mgr = new RuntimeBootstrapManager({
       driver: wslDriver,

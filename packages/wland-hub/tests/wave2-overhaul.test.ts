@@ -39,50 +39,88 @@ import { AppleContainerVmDriver } from '../src/vm-driver.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
 function makeSwitchableHostBrowser() {
-  const switches: Array<{ profileDir: string; downloadsDir: string; spaceDir?: string }> = [];
-  const tabs = [{ id: 'tab-1', url: 'https://example.com', title: 'Example', active: true }];
+  const switches: Array<{ profileDir: string; downloadsDir?: string; spaceDir?: string }> = [];
+  const tabs = [
+    {
+      id: 'tab-1',
+      appId: 'chrome',
+      targetId: 'tab-1',
+      url: 'https://example.com',
+      title: 'Example',
+      canGoBack: false,
+      canGoForward: false,
+    },
+  ];
   const browser: HostBrowserLike = {
     isAvailable: () => true,
     isRunning: () => true,
     getStatus: () => ({
+      ok: true,
+      backend: 'host-cdp',
       available: true,
       running: true,
-      binaryPath: '/mock/chromium',
-      binaryKind: 'chrome',
       tabCount: tabs.length,
       activeTabId: tabs[0]!.id,
-      activeUrl: tabs[0]!.url,
-      activeTitle: tabs[0]!.title,
-      viewport: { width: 1280, height: 800, deviceScaleFactor: 2 },
+      viewport: { width: 1280, height: 800, dpr: 2 },
+      binary: { name: 'Chrome', kind: 'chrome', path: '/mock/chromium' },
+      pid: 1234,
+      debugPort: 9222,
     }),
-    ensureStarted: async () => browser.getStatus(),
+    ensureStarted: async () => {},
     stop: async () => {},
+    setDownloadsDir: async () => {},
     switchProfileDir: async (profileDir, downloadsDir, spaceDir) => {
       switches.push({ profileDir, downloadsDir, spaceDir });
     },
-    getTabs: async () => ({ ok: true, tabs: [...tabs], activeTabId: tabs[0]!.id }),
-    newTab: async (url) => ({ ok: true, tabId: 'tab-2', url: url ?? 'about:blank', title: 'New' }),
-    navigate: async (url) => ({ ok: true, tabId: 'tab-1', url, title: 'Nav' }),
-    activateTab: async (tabId) => ({ ok: true, tabId, url: tabs[0]!.url, title: tabs[0]!.title }),
-    closeTab: async () => ({ ok: true }),
-    goBack: async () => ({ ok: true }),
-    goForward: async () => ({ ok: true }),
-    reload: async () => ({ ok: true }),
-    setViewport: async () => ({ width: 1280, height: 800, deviceScaleFactor: 2 }),
-    setColorScheme: async () => {},
-    startScreencast: async () => {},
-    stopScreencast: async () => {},
-    dispatchInput: async () => ({ ok: true }),
-    cdpSend: async () => ({}),
-    screenshot: async () => ({
+    listTabs: async () => ({
       ok: true,
+      backend: 'host-cdp',
+      tabs: [...tabs],
+      activeTabId: tabs[0]!.id,
+    }),
+    newTab: async (url) => ({
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: 'tab-2',
+      tabs: [
+        ...tabs,
+        {
+          id: 'tab-2',
+          appId: 'chrome',
+          targetId: 'tab-2',
+          url: url ?? 'about:blank',
+          title: 'New',
+          canGoBack: false,
+          canGoForward: false,
+        },
+      ],
+    }),
+    navigate: async (targetId, url) => ({ ok: true, backend: 'host-cdp', tabId: targetId, url }),
+    activateTab: async (tabId) => ({
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: tabId,
+      tabs: [...tabs],
+    }),
+    closeTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    history: async (_targetId, action) => ({ ok: true, backend: 'host-cdp', action }),
+    resizeViewport: async () => ({ width: 1280, height: 800, dpr: 2 }),
+    closeAll: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    setColorScheme: async () => {},
+    dispatchInput: async () => ({ ok: true }),
+    cdpTargets: async () => [],
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: null, result: {} as T }),
+    cdpBatch: async () => ({ ok: true, targetId: null, results: [] }),
+    captureScreenshot: async () => ({
+      ok: true,
+      targetId: 'tab-1',
       format: 'png',
       data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
       width: 1280,
       height: 800,
     }),
-    onFrame: () => () => {},
-    onStateChange: () => () => {},
+    subscribeFrames: () => () => {},
+    subscribeState: () => () => {},
   };
   return { browser, switches };
 }
@@ -174,7 +212,7 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
     host: '127.0.0.1',
     baseDataDir: join(tmpDir, 'data'),
     workspaceDir: wsDir,
-    userStorePath: join(tmpDir, 'users.json'),
+    usersStorePath: join(tmpDir, 'users.json'),
     hostBrowser: hb.browser,
   });
 
@@ -521,7 +559,7 @@ test('Wave 2: MCP / Code Mode contracts (human_takeover payment/other, ui_type s
     maximized: false,
   };
 
-  const arbiter = new InputArbiter('AGENT_CONTROL');
+  const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
   const fakeShadow = {
     ensureConnected: async () => true,
     disconnect: () => {},

@@ -524,7 +524,7 @@ describe('Full-stack Managed Agent live libfx@0.0.20 + SqliteDurableWorld E2E & 
       },
     );
     assert.equal(steerRes.status, 200);
-    releaseSlowStep?.();
+    (releaseSlowStep as (() => void) | null)?.();
 
     await sse1.waitForEvent((e) => e.type === 'steer.accepted');
 

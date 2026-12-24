@@ -237,7 +237,7 @@ function createLightweightMockHostBrowser() {
         tabId: t.id,
         appId: t.appId,
       })),
-    cdpCommand: async () => ({ ok: true, targetId: activeTabId, result: {} }),
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: activeTabId, result: {} as T }),
     cdpBatch: async (cmds) => ({ ok: true, targetId: activeTabId, results: cmds.map(() => ({})) }),
   };
 
@@ -256,13 +256,23 @@ function makeMinimalVm(onLaunch?: (app: string, args?: string[]) => void): VmCon
       waylandReady: true,
       workspaceDir: '/workspace',
       apps: [
-        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, running: false },
+        {
+          id: 'chromium',
+          title: 'Chromium',
+          kind: 'builtin',
+          installed: true,
+          preinstalled: true,
+          running: false,
+          pid: null,
+        },
         {
           id: 'libreoffice',
           title: 'LibreOffice',
           kind: 'builtin',
           installed: true,
+          preinstalled: true,
           running: false,
+          pid: null,
         },
       ],
     }),
@@ -1424,7 +1434,7 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
     subscribeState: () => () => undefined,
     dispatchInput: async () => ({ ok: true }),
     cdpTargets: async () => [],
-    cdpCommand: async () => ({ ok: true, targetId: openTab.id, result: {} }),
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: openTab.id, result: {} as T }),
     cdpBatch: async () => ({ ok: true, targetId: openTab.id, results: [] }),
   };
 
@@ -1440,7 +1450,6 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
   } as unknown as WebSocket;
 
   const controller = createHostBrowserRouteController({
-    demoMode: false,
     hostBrowser: runningBrowser,
     canForwardInput: () => false,
     shadowClientId: '__hi0_shadow__',
@@ -1464,7 +1473,7 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
 
     // Release listTabs() -> both snapshot & hydrated surface broadcast MUST carry the real open tab!
     listTabsGate = null;
-    releaseListTabs?.();
+    (releaseListTabs as (() => void) | null)?.();
     await new Promise((r) => setTimeout(r, 30));
 
     assert.ok(sentMessages.length >= 1, 'Expected hydrated state messages after listTabs resolves');
@@ -1485,7 +1494,6 @@ test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[]
 
     // 2. Also verify GET /api/browser/tabs hydrates cachedTabs on a fresh controller
     const freshController = createHostBrowserRouteController({
-      demoMode: false,
       hostBrowser: runningBrowser,
       canForwardInput: () => false,
       shadowClientId: '__hi0_shadow__',

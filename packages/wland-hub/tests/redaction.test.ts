@@ -219,7 +219,7 @@ test('ui_observe redacts AT-SPI password text and CDP password values + secret t
           },
         ],
       }),
-      cdpCommand: async (method, params) => {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
         if (method === 'Runtime.evaluate') {
           const expr = String(params?.expression ?? '');
           if (expr.includes('sensitiveRects')) {
@@ -337,7 +337,7 @@ test('ui_screenshot with CDP viewport region crops locally without passing clip 
   const runtime = createMcpRuntime({
     arbiter,
     vm: {
-      cdpCommand: async (method, params) => {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
         if (method === 'Runtime.evaluate') {
           return {
             ok: true,
@@ -502,7 +502,7 @@ test('ui_screenshot with CDP sensitive fields and viewport region fuses redactio
   const runtime = createMcpRuntime({
     arbiter,
     vm: {
-      cdpCommand: async (method, params) => {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
         if (method === 'Runtime.evaluate') {
           return {
             ok: true,

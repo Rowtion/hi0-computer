@@ -18,7 +18,7 @@ function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
   return {
     async status() {
       return {
-        runtime: 'container',
+        runtime: 'apple-container',
         vmName: 'hi0-test',
         image: 'hi0-runtime:v1',
         vmRunning: true,
@@ -30,6 +30,7 @@ function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
             title: 'Chromium',
             kind: 'builtin',
             installed: true,
+            preinstalled: true,
             running: true,
             pid: 206,
           },
@@ -758,7 +759,7 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
       stdout: string;
       stderr: string;
       cwd: string;
-      user: string;
+      user: 'guiuser';
     }) => void;
 
     const vm = makeBaseVm({
@@ -831,7 +832,7 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
                 stdout: 'step 1/2\n',
                 stderr: 'Job cancelled',
                 cwd: '/workspace',
-                user: 'shelluser',
+                user: 'guiuser',
               });
             });
           });
@@ -842,10 +843,10 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
             stdout: 'A'.repeat(90_000),
             stderr: '',
             cwd: '/workspace',
-            user: 'shelluser',
+            user: 'guiuser',
           };
         }
-        return { exitCode: 0, stdout: 'ok\n', stderr: '', cwd: '/workspace', user: 'shelluser' };
+        return { exitCode: 0, stdout: 'ok\n', stderr: '', cwd: '/workspace', user: 'guiuser' };
       },
     });
 
@@ -1127,10 +1128,12 @@ test('ui_observe compacts duplicate text/internal fields and filters noisy GTK A
       ok: true,
       appName: 'gnome-text-editor',
       windowTitle: 'Notes',
+      windowBounds: { x: 0, y: 0, width: 800, height: 600 },
       nodes: [
         {
           role: 'frame',
           name: 'Notes',
+          description: '',
           text: 'Notes',
           actions: [
             'settings.spellcheck',
@@ -1139,8 +1142,10 @@ test('ui_observe compacts duplicate text/internal fields and filters noisy GTK A
             'default.activate',
             'click',
           ],
-          path: '/org/a11y/atspi/accessible/1',
+          states: [],
+          path: [0, 1],
           bounds: { x: 0, y: 0, width: 800, height: 600 },
+          screenBounds: null,
         },
       ],
     }),
@@ -1321,19 +1326,23 @@ test('ui_observe degrades Electron CDP connection refused to AT-SPI2 and marks u
             path: [0, 0, 1],
             role: 'push button',
             name: 'OK',
+            description: '',
             text: '',
             actions: ['click'],
             states: ['showing', 'visible', 'enabled'],
             bounds: { x: 520, y: 360, width: 80, height: 32 },
+            screenBounds: null,
           },
           {
             path: [0, 0, 2],
             role: 'menu item',
             name: 'Collapsed Item',
+            description: '',
             text: '',
             actions: ['click'],
             states: ['enabled'],
             bounds: null,
+            screenBounds: null,
           },
         ],
       };
@@ -1412,7 +1421,7 @@ test('ui_act(hover) on AT-SPI ref moves real Wayland pointer and ui_pointer(key)
       return dialogOpen ? [{ ...mainWin, focused: false }, modalWin] : [mainWin];
     },
     findWindow(q: { windowId?: string; app?: string }) {
-      const wins = this.windows();
+      const wins = dialogOpen ? [{ ...mainWin, focused: false }, modalWin] : [mainWin];
       if (q.windowId) return wins.find((w) => w.key === q.windowId);
       return wins[0];
     },
@@ -1444,10 +1453,12 @@ test('ui_act(hover) on AT-SPI ref moves real Wayland pointer and ui_pointer(key)
             path: [0, 0, 5],
             role: 'menu',
             name: 'Convert',
+            description: '',
             text: '',
             actions: ['click'],
             states: ['showing', 'visible', 'enabled'],
             bounds: { x: 200, y: 120, width: 100, height: 24 },
+            screenBounds: null,
           },
         ],
       };

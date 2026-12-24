@@ -563,7 +563,7 @@ test('HostEgressProxy.ensureContainerGatewayListener uses preferredPort when fre
   // or directly test preferredPort option type/behavior with 127.0.0.1.
   const proxy = new HostEgressProxy({
     getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
-    bindHost: '127.0.0.1',
+    host: '127.0.0.1',
   });
   try {
     const ep = await proxy.ensureContainerGatewayListener('127.0.0.1', { preferredPort: 0 });

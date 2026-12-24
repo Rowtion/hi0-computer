@@ -131,7 +131,7 @@ try {
 $WinShellDir = Join-Path $RootDir 'apps\win-shell'
 Push-Location $WinShellDir
 try {
-  Invoke-NativeCommand -FilePath 'cargo' -ArgumentList @('build', '--release', '--target', $RustTarget) -Description "cargo build --release --target $RustTarget"
+  Invoke-NativeCommand -FilePath 'cargo' -ArgumentList @('build', '--release', '--locked', '--target', $RustTarget) -Description "cargo build --release --locked --target $RustTarget"
 } finally {
   Pop-Location
 }

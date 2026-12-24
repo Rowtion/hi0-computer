@@ -14,10 +14,8 @@ import {
   formatCoalescedPhaseTitle,
   inferPhaseKindFromTitle,
   isNoisePhaseArtifact,
-  resolveDeclaredPhaseKind,
   type VisualTracePhase,
   type VisualTracePhaseKind,
-  type VisualTracePlan,
 } from './trace-phases.js';
 import type { ShellRunRecord, ShellRunStatus } from './shell-stream.js';
 
@@ -41,7 +39,6 @@ export interface ActivityLiveHierarchy {
   turnStartedAt: number;
   turnElapsedMs: number;
   turnStatus: 'running' | 'ok' | 'error' | 'blocked';
-  plan?: VisualTracePlan;
   /** L3 Aggregated Semantic Phases (default Dynamic Island milestone rows) */
   phases: VisualTracePhase[];
   activePhaseId?: string;
@@ -83,8 +80,6 @@ export interface ActivityEntry {
   phaseTitle?: string;
   phaseStepCount?: number;
   phaseElapsedMs?: number;
-  planStepIndex?: number;
-  planTotalSteps?: number;
   tier: ActionTier;
   tool: ActivityToolName;
   summary: string;

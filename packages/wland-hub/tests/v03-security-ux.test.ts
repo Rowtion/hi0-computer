@@ -17,6 +17,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import WebSocket from 'ws';
+import type { ToolResponse } from '@hi0/protocol';
 import { MacAppUpdater } from '../src/app-updater.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { validateHostBrowserCdpCommand } from '../src/host-browser-manager.js';
@@ -173,21 +174,32 @@ function makeStubHostBrowser() {
     isAvailable: () => true,
     isRunning: () => true,
     getStatus: () => ({
+      ok: true,
+      backend: 'host-cdp',
       available: true,
       running: true,
-      binaryPath: '/mock/chromium',
-      binaryKind: 'chrome',
       tabCount: tabs.length,
       activeTabId: tabs[0]?.id ?? null,
-      activeUrl: tabs[0]?.url ?? null,
-      activeTitle: tabs[0]?.title ?? null,
-      viewport: { width: 1280, height: 800, deviceScaleFactor: 2 },
+      viewport: { width: 1280, height: 800, dpr: 2 },
+      binary: { name: 'Chrome', kind: 'chrome', path: '/mock/chromium' },
+      pid: 1234,
+      debugPort: 9222,
     }),
-    ensureStarted: async () => browser.getStatus(),
+    ensureStarted: async () => {},
     stop: async () => {},
-    getTabs: async () => ({
+    setDownloadsDir: async () => {},
+    listTabs: async () => ({
       ok: true,
-      tabs: [...tabs],
+      backend: 'host-cdp',
+      tabs: tabs.map((t) => ({
+        id: t.id,
+        appId: 'chrome',
+        targetId: t.id,
+        url: t.url,
+        title: t.title,
+        canGoBack: false,
+        canGoForward: false,
+      })),
       activeTabId: tabs[0]?.id ?? null,
     }),
     newTab: async (url) => {
@@ -197,42 +209,82 @@ function makeStubHostBrowser() {
       });
       const item = { id, url: url ?? 'about:blank', title: 'New Tab', active: true };
       tabs.push(item);
-      return { ok: true, tabId: id, url: item.url, title: item.title };
+      const result = {
+        ok: true,
+        backend: 'host-cdp' as const,
+        activeTabId: id,
+        url: item.url,
+        tabs: tabs.map((t) => ({
+          id: t.id,
+          appId: 'chrome',
+          targetId: t.id,
+          url: t.url,
+          title: t.title,
+          canGoBack: false,
+          canGoForward: false,
+        })),
+      };
+      return result;
     },
-    navigate: async (url) => {
-      const active = tabs.find((t) => t.active) ?? tabs[0]!;
+    navigate: async (targetId, url) => {
+      const active = tabs.find((t) => t.id === targetId) ?? tabs.find((t) => t.active) ?? tabs[0]!;
       active.url = url;
-      return { ok: true, tabId: active.id, url, title: active.title };
+      return { ok: true, backend: 'host-cdp', tabId: active.id, url };
     },
     activateTab: async (tabId) => {
       const target = tabs.find((t) => t.id === tabId);
-      if (!target) return { ok: false, error: 'Tab not found' };
+      if (!target)
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          activeTabId: tabs[0]?.id ?? null,
+          tabs: [],
+          error: 'Tab not found',
+        };
       tabs.forEach((t) => {
         t.active = t.id === tabId;
       });
-      return { ok: true, tabId: target.id, url: target.url, title: target.title };
+      return {
+        ok: true,
+        backend: 'host-cdp',
+        activeTabId: target.id,
+        tabs: tabs.map((t) => ({
+          id: t.id,
+          appId: 'chrome',
+          targetId: t.id,
+          url: t.url,
+          title: t.title,
+          canGoBack: false,
+          canGoForward: false,
+        })),
+      };
     },
-    closeTab: async () => ({ ok: true }),
-    goBack: async () => ({ ok: true }),
-    goForward: async () => ({ ok: true }),
-    reload: async () => ({ ok: true }),
-    setViewport: async () => ({ width: 1280, height: 800, deviceScaleFactor: 2 }),
+    closeTab: async () => ({
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: tabs[0]?.id ?? null,
+      tabs: [],
+    }),
+    history: async (_targetId, action) => ({ ok: true, backend: 'host-cdp', action }),
+    resizeViewport: async () => ({ width: 1280, height: 800, dpr: 2 }),
+    closeAll: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
     setColorScheme: async (theme) => {
       colorSchemes.push(theme);
     },
-    startScreencast: async () => {},
-    stopScreencast: async () => {},
     dispatchInput: async () => ({ ok: true }),
-    cdpSend: async () => ({}),
-    screenshot: async () => ({
+    cdpTargets: async () => [],
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: null, result: {} as T }),
+    cdpBatch: async () => ({ ok: true, targetId: null, results: [] }),
+    captureScreenshot: async () => ({
       ok: true,
+      targetId: tabs[0]?.id ?? null,
       format: 'png',
       data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
       width: 1280,
       height: 800,
     }),
-    onFrame: () => () => {},
-    onStateChange: () => () => {},
+    subscribeFrames: () => () => {},
+    subscribeState: () => () => {},
   };
   return { browser, colorSchemes, tabs };
 }
@@ -254,7 +306,7 @@ test('P0-1 + D1: Dedicated preview origin is isolated from Hub, scopes tokens to
   const hub = await createHubServer({
     port: 0,
     host: '127.0.0.1',
-    spaceStorePath: join(tmpDir, 'spaces.json'),
+    baseDataDir: tmpDir,
     workspaceDir,
     hostBrowser: hb.browser,
   });
@@ -365,8 +417,8 @@ test('P1-1 + D2: Hub Session Auth gates privileged HTTP/WS routes, supports one-
   const hub = await createHubServer({
     port: 0,
     host: '127.0.0.1',
-    userStorePath: join(tmpDir, 'users.json'),
-    spaceStorePath: join(tmpDir, 'spaces.json'),
+    usersStorePath: join(tmpDir, 'users.json'),
+    baseDataDir: tmpDir,
     hostBrowser: null,
   });
 
@@ -533,7 +585,7 @@ test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-drive
     const driver = new DockerVmDriver({
       vmName: 'hi0-test-vm',
       workspaceDir: join(tmpDir, 'ws'),
-      appsDir: join(tmpDir, 'apps'),
+      baseDataDir: tmpDir,
       displayPort: 48080,
       launcherPort: fakeLauncherPort,
       execCli: async (args) => {
@@ -620,8 +672,8 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
     const hub = await createHubServer({
       port: 0,
       host: '127.0.0.1',
-      userStorePath: join(tmpDir, 'hub-users.json'),
-      spaceStorePath: join(tmpDir, 'spaces.json'),
+      usersStorePath: join(tmpDir, 'hub-users.json'),
+      baseDataDir: tmpDir,
       hostBrowser: null,
     });
     try {
@@ -903,7 +955,7 @@ test('P1-6 + P2s: retired demo routes return 404; wallpaper rejects spoofed HTML
     port: 0,
     host: '127.0.0.1',
     wallpaperDir: join(tmpDir, 'wp'),
-    preferencesStorePath: join(tmpDir, 'prefs.json'),
+    baseDataDir: tmpDir,
     hostBrowser: null,
   });
   try {
@@ -980,7 +1032,7 @@ test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config', () => {
       /ELOOP|symlink|symbolic link/i,
     );
     assert.throws(
-      () => safeWriteFileNoFollow(join(root, 'link.txt'), 'pwn'),
+      () => safeWriteFileNoFollow(join(root, 'link.txt'), Buffer.from('pwn')),
       /ELOOP|symlink|symbolic link/i,
     );
     assert.equal(safeReadFileNoFollow(join(root, 'good.txt')).data.toString('utf8'), 'INSIDE_DATA');
@@ -1001,7 +1053,13 @@ test('P1-7b: safeMkdirNoFollow, safeWriteFileNoFollow, and executeWorkspaceFiles
   mkdirSync(linkedWritableDir, { recursive: true });
   mkdirSync(linkedReadOnlyDir, { recursive: true });
 
-  const makeOk = <T>(data: T) => ({ ok: true as const, data });
+  const makeOk = <T>(data: T): ToolResponse<T> => ({
+    ok: true,
+    epoch: 1,
+    controlState: 'AGENT_CONTROL',
+    disposition: { delivery: 'confirmed', retry: 'safe' },
+    data,
+  });
   const makeFail = (code: string, message: string) => ({
     ok: false as const,
     error: { code, message },
@@ -1268,7 +1326,7 @@ test('UX P0-1 + D11: Omnibar converts search queries & routes localhost:<port> v
   const hub = await createHubServer({
     port: 0,
     host: '127.0.0.1',
-    preferencesStorePath: join(tmpDir, 'prefs.json'),
+    baseDataDir: tmpDir,
     hostBrowser: hb.browser,
   });
 

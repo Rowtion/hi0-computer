@@ -364,6 +364,15 @@ test(
           workspaceDir: chosenSpace,
           apps: [],
         }),
+        ensureRunning: async () => ({
+          runtime: 'apple-container',
+          vmName: 'hi0-computer',
+          image: 'hi0-runtime:v1',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: chosenSpace,
+          apps: [],
+        }),
         launchApp: async () => ({ ok: true, app: 'foot', pid: 1, apps: [] }),
         reset: async () => ({
           runtime: 'apple-container',
@@ -537,6 +546,15 @@ test(
       folderApprovalWaitMs: 80,
       vm: {
         status: async () => ({
+          runtime: 'apple-container',
+          vmName: 'hi0-computer',
+          image: 'hi0-runtime:v1',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: chosenSpace,
+          apps: [],
+        }),
+        ensureRunning: async () => ({
           runtime: 'apple-container',
           vmName: 'hi0-computer',
           image: 'hi0-runtime:v1',

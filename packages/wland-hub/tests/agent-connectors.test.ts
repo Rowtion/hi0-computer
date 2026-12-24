@@ -832,7 +832,9 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     assert.equal(statusData.slack.identityLabel, '@Hi0');
 
     // 1. Send a bot self-message envelope -> must be ACKed immediately, but NEVER trigger onInboundTask!
-    activeSlackClientSocket!.send(
+    const slackSocket = activeSlackClientSocket as WsSocket | null;
+    assert.ok(slackSocket, 'Expected Slack Socket Mode client to connect');
+    slackSocket.send(
       JSON.stringify({
         envelope_id: 'env_bot_self_1',
         type: 'events_api',
@@ -866,8 +868,8 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
         },
       },
     });
-    activeSlackClientSocket!.send(mentionFrame);
-    activeSlackClientSocket!.send(mentionFrame);
+    slackSocket.send(mentionFrame);
+    slackSocket.send(mentionFrame);
 
     await replyPostedPromise;
 

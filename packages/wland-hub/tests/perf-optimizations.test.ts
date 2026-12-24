@@ -200,19 +200,21 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
     getViewport: () => ({ width: 1280, height: 800 }),
   } as unknown as ShadowCompositor;
 
+  const mockVmStatus = {
+    runtime: 'apple-container' as const,
+    vmName: 'hi0-space',
+    image: 'hi0-runtime:v1',
+    vmRunning: true,
+    waylandReady: true,
+    firewallActive: true,
+    blockedCidrs: [],
+    workspaceDir: '/workspace',
+    apps: [],
+  };
   const mockVm: McpVmController = {
-    status: async () => ({
-      engine: 'mock',
-      name: 'hi0-space',
-      image: 'hi0-runtime:v1',
-      running: true,
-      waylandReady: true,
-      firewallActive: true,
-      blockedCidrs: [],
-      displayPort: 48080,
-      launcherPort: 48081,
-      apps: [],
-    }),
+    status: async () => mockVmStatus,
+    ensureRunning: async () => mockVmStatus,
+    reset: async () => mockVmStatus,
     launchApp: async (app) => ({ ok: true, app, pid: 123 }),
     cdpTargets: async () => [
       {
@@ -223,9 +225,9 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
         attached: true,
       },
     ],
-    cdpCommand: async (method, params) => {
+    cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
       if (method === 'Page.navigate') {
-        return { ok: true, targetId: 't1', result: {} };
+        return { ok: true, targetId: 't1', result: {} as T };
       }
       if (method === 'Runtime.evaluate') {
         const expr = String(params?.expression ?? '');
@@ -237,14 +239,21 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
             result: {
               value: { url: 'https://example.com/next', title: 'Next', width: 1100, height: 720 },
             },
-          },
+          } as T,
         };
       }
-      return { ok: true, targetId: 't1', result: {} };
+      return { ok: true, targetId: 't1', result: {} as T };
     },
     atspiApps: async () => {
       atspiCalls += 1;
-      return [{ name: 'libreoffice', pid: 456, windowCount: 1 }];
+      return [
+        {
+          index: 0,
+          name: 'libreoffice',
+          pid: 456,
+          windows: [{ index: 0, name: 'Writer', role: 'frame', bounds: null }],
+        },
+      ];
     },
   };
 

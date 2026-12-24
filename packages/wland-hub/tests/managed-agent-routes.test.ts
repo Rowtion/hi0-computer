@@ -59,7 +59,16 @@ function makeMockVmStatus(workspaceDir: string): VmStatus {
     firewallActive: true,
     blockedCidrs: [],
     workspaceDir,
-    apps: [{ id: 'foot', name: 'Foot Terminal', installed: true }],
+    apps: [
+      {
+        id: 'foot',
+        title: 'Foot Terminal',
+        installed: true,
+        preinstalled: true,
+        running: false,
+        pid: null,
+      },
+    ],
   };
 }
 
@@ -172,11 +181,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
 
     // Invalid viewer token -> 401
     const fakeViewerStore = new McpViewerGrantStore();
-    const fakeViewer = fakeViewerStore.issue({
-      sessionKey: 'ext-sess',
-      userId: 'admin',
-      canControl: true,
-    });
+    const fakeViewer = fakeViewerStore.issue('ext-sess', 'admin', true);
     const badViewerRes = await fetch(`${hub.url}/api/managed/status`, {
       headers: { 'X-Hi0-Viewer-Token': fakeViewer.token },
     });
@@ -769,7 +774,13 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         execShell: async (cmd, opts) => {
           shellCommandsRun.push(cmd);
           opts?.onChunk?.('stdout', 'built report successfully\n');
-          return { exitCode: 0, stdout: 'built report successfully\n', stderr: '' };
+          return {
+            exitCode: 0,
+            stdout: 'built report successfully\n',
+            stderr: '',
+            cwd: '/workspace',
+            user: 'guiuser',
+          };
         },
       },
       managedAgentHooks: {
@@ -1276,6 +1287,8 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
             exitCode: 0,
             stdout: 'STDOUT_MARKER=PHASE_ALPHA_4921\nDONE\n',
             stderr: '',
+            cwd: '/workspace',
+            user: 'guiuser',
           };
         },
       },

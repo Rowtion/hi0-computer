@@ -8,14 +8,15 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from typing import Any
 from unittest import mock
 
 CONTAINER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if CONTAINER_DIR not in sys.path:
     sys.path.insert(0, CONTAINER_DIR)
 
-import guest_launcher  # noqa: E402
-from hi0_guest import atspi_bridge, dev_ports  # noqa: E402
+import guest_launcher
+from hi0_guest import atspi_bridge, dev_ports
 
 
 class GuestLauncherTests(unittest.TestCase):
@@ -37,11 +38,19 @@ class GuestLauncherTests(unittest.TestCase):
         ):
             os.makedirs(d, exist_ok=True)
 
-        self.patches = [
+        self.patches: list[Any] = [
             mock.patch.object(guest_launcher, "WORKSPACE_DIR", self.workspace),
-            mock.patch.object(guest_launcher, "DESKTOP_APP_DIRS", [self.desktop_sys, self.desktop_user]),
+            mock.patch.object(
+                guest_launcher,
+                "DESKTOP_APP_DIRS",
+                [self.desktop_sys, self.desktop_user],
+            ),
             mock.patch.object(guest_launcher, "RUNTIME_DIR", self.runtime_dir),
-            mock.patch.object(guest_launcher, "WAYLAND_SOCKET", os.path.join(self.runtime_dir, "wayland-0")),
+            mock.patch.object(
+                guest_launcher,
+                "WAYLAND_SOCKET",
+                os.path.join(self.runtime_dir, "wayland-0"),
+            ),
             mock.patch.object(guest_launcher, "LOG_DIR", self.log_dir),
             mock.patch.object(guest_launcher, "FIREWALL_STATUS_PATH", self.fw_path),
             mock.patch.object(guest_launcher, "PROCESSES", {}),
@@ -72,7 +81,9 @@ class GuestLauncherTests(unittest.TestCase):
 
         # Dynamically discovered .desktop files from system & user dirs appear immediately
         py_bin = sys.executable
-        with open(os.path.join(self.desktop_sys, "gimp.desktop"), "w", encoding="utf-8") as f:
+        with open(
+            os.path.join(self.desktop_sys, "gimp.desktop"), "w", encoding="utf-8"
+        ) as f:
             f.write(
                 f"""[Desktop Entry]
 Type=Application
@@ -83,7 +94,9 @@ Categories=Graphics;
 StartupWMClass=gimp-3.0
 """
             )
-        with open(os.path.join(self.desktop_user, "my-tool.desktop"), "w", encoding="utf-8") as f:
+        with open(
+            os.path.join(self.desktop_user, "my-tool.desktop"), "w", encoding="utf-8"
+        ) as f:
             f.write(
                 f"""[Desktop Entry]
 Type=Application
@@ -93,7 +106,7 @@ Categories=Development;
 X-Hi0-Managed=true
 """
             )
-        items2, by_id2 = guest_launcher._resolve_all_apps()
+        _items2, by_id2 = guest_launcher._resolve_all_apps()
         self.assertEqual(set(by_id2.keys()), {"foot", "gimp", "my-tool"})
         self.assertEqual(by_id2["gimp"]["wmAppIds"], ["gimp-3.0"])
         self.assertEqual(by_id2["gimp"]["category"], "create")
@@ -132,7 +145,9 @@ Exec={py_bin} --wrong
             ("term.desktop", "Terminal=true"),
             ("link.desktop", "Type=Link"),
         ):
-            with open(os.path.join(self.desktop_sys, fname), "w", encoding="utf-8") as f:
+            with open(
+                os.path.join(self.desktop_sys, fname), "w", encoding="utf-8"
+            ) as f:
                 f.write(
                     f"""[Desktop Entry]
 Name=SkipMe
@@ -142,7 +157,9 @@ Exec={py_bin}
                 )
 
         # Catalog duplicate (e.g. gimp.desktop) should be deduplicated when exclude_ids includes gimp
-        with open(os.path.join(self.desktop_sys, "gimp.desktop"), "w", encoding="utf-8") as f:
+        with open(
+            os.path.join(self.desktop_sys, "gimp.desktop"), "w", encoding="utf-8"
+        ) as f:
             f.write(
                 f"""[Desktop Entry]
 Type=Application
@@ -151,7 +168,9 @@ Exec={py_bin}
 """
             )
 
-        apps = guest_launcher.discover_desktop_apps(exclude_ids={"gimp"}, exclude_bins={"foot"})
+        apps = guest_launcher.discover_desktop_apps(
+            exclude_ids={"gimp"}, exclude_bins={"foot"}
+        )
         self.assertEqual(len(apps), 1)
         app = apps[0]
         self.assertEqual(app["id"], "org-example-editor")
@@ -200,7 +219,9 @@ Exec={py_bin}
         script = os.path.join(self.tmp.name, "demo_gui.py")
         with open(script, "w", encoding="utf-8") as f:
             f.write("#!/usr/bin/env python3\nprint('demo')\n")
-        reg = hi0_app.register_native_app(name="Demo GUI", exec_spec=script, root=user_root)
+        reg = hi0_app.register_native_app(
+            name="Demo GUI", exec_spec=script, root=user_root
+        )
         self.assertTrue(reg["ok"], reg)
         self.assertTrue(os.path.isfile(reg["desktopPath"]))
 
@@ -218,11 +239,25 @@ Exec={py_bin}
 
     def test_builtin_launch_flags_and_removed_legacy_apps(self) -> None:
         # Only `foot` is built in
-        self.assertEqual(guest_launcher.build_app_cmd("foot"), ["foot", f"--working-directory={self.workspace}"])
+        self.assertEqual(
+            guest_launcher.build_app_cmd("foot"),
+            ["foot", f"--working-directory={self.workspace}"],
+        )
 
         # Removed apps must not resolve in build_app_cmd unless dynamically installed via .desktop
-        for removed_app in ("chromium", "nautilus", "pcmanfm", "l3afpad", "canvas", "eog", "gnome-text-editor", "papers"):
-            with self.assertRaises(ValueError, msg=f"Removed app {removed_app} must be rejected"):
+        for removed_app in (
+            "chromium",
+            "nautilus",
+            "pcmanfm",
+            "l3afpad",
+            "canvas",
+            "eog",
+            "gnome-text-editor",
+            "papers",
+        ):
+            with self.assertRaises(
+                ValueError, msg=f"Removed app {removed_app} must be rejected"
+            ):
                 guest_launcher.build_app_cmd(removed_app)
 
     def test_firewall_status_reading_and_http_endpoints(self) -> None:
@@ -250,16 +285,22 @@ Exec={py_bin}
         try:
             with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
                 # GET /health
-                health_req = urllib.request.Request(f"http://127.0.0.1:{port}/health", headers=auth_headers)
+                health_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/health", headers=auth_headers
+                )
                 with urllib.request.urlopen(health_req, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
                 self.assertTrue(health["firewallActive"])
                 self.assertNotIn("cdpReady", health)
-                self.assertEqual(health["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"])
+                self.assertEqual(
+                    health["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"]
+                )
                 app_ids = {a["id"] for a in health["apps"]}
-                self.assertTrue(any(a["id"] == "foot" and a["pinnedInDock"] for a in health["apps"]))
+                self.assertTrue(
+                    any(a["id"] == "foot" and a["pinnedInDock"] for a in health["apps"])
+                )
                 self.assertNotIn("chromium", app_ids)
                 self.assertNotIn("nautilus", app_ids)
                 self.assertNotIn("canvas", app_ids)
@@ -278,7 +319,9 @@ Exec={py_bin}
                 # Legacy /apps/webapp endpoints are removed (404)
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/apps/webapp",
-                    data=json.dumps({"title": "Linear Custom", "url": "https://linear.app/team"}).encode("utf-8"),
+                    data=json.dumps(
+                        {"title": "Linear Custom", "url": "https://linear.app/team"}
+                    ).encode("utf-8"),
                     headers={"Content-Type": "application/json", **auth_headers},
                     method="POST",
                 )
@@ -312,8 +355,14 @@ Exec={py_bin}
                 fake_proc = mock.MagicMock()
                 fake_proc.pid = 4242
                 fake_proc.poll.return_value = None
-                with mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
-                     mock.patch("subprocess.Popen", return_value=fake_proc) as popen_mock:
+                with (
+                    mock.patch.object(
+                        guest_launcher, "is_entry_installed", return_value=True
+                    ),
+                    mock.patch(
+                        "subprocess.Popen", return_value=fake_proc
+                    ) as popen_mock,
+                ):
                     launch_req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/launch",
                         data=json.dumps({"app": "foot"}).encode("utf-8"),
@@ -325,7 +374,9 @@ Exec={py_bin}
                         launched = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(launched["ok"])
                 self.assertEqual(launched["app"], "foot")
-                self.assertEqual(popen_mock.call_args[1]["env"]["WAYLAND_DISPLAY"], "wayland-0")
+                self.assertEqual(
+                    popen_mock.call_args[1]["env"]["WAYLAND_DISPLAY"], "wayland-0"
+                )
                 self.assertNotIn("HI0_LAUNCHER_TOKEN", popen_mock.call_args[1]["env"])
         finally:
             server.shutdown()
@@ -356,22 +407,36 @@ Exec={py_bin}
         with open(os.path.join(dri_dir, "libdril_dri.so"), "wb") as f:
             f.write(b"\x7fELF")
         dri_glob = os.path.join(self.tmp.name, "usr-lib", "*", "dri")
-        with mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", dri_glob), \
-             mock.patch.dict(os.environ, {}, clear=False):
+        with (
+            mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", dri_glob),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
             os.environ.pop("GSK_RENDERER", None)
             env_dri = guest_launcher._gui_env()
         self.assertNotIn("GSK_RENDERER", env_dri)
 
     def test_parse_proc_stat_filters_zombies(self) -> None:
-        self.assertEqual(guest_launcher._parse_proc_stat_state("206 (foot) Z 1 206"), "Z")
-        self.assertEqual(guest_launcher._parse_proc_stat_state("207 (app (main)) S 1 207"), "S")
-        self.assertEqual(guest_launcher._parse_proc_stat_state("208 (foot) R 1 208"), "R")
+        self.assertEqual(
+            guest_launcher._parse_proc_stat_state("206 (foot) Z 1 206"), "Z"
+        )
+        self.assertEqual(
+            guest_launcher._parse_proc_stat_state("207 (app (main)) S 1 207"), "S"
+        )
+        self.assertEqual(
+            guest_launcher._parse_proc_stat_state("208 (foot) R 1 208"), "R"
+        )
 
     def test_atspi_app_matches_wayland_appid_to_atspi_name(self) -> None:
-        self.assertTrue(atspi_bridge._atspi_app_matches("org.gnome.TextEditor", "gnome-text-editor"))
-        self.assertTrue(atspi_bridge._atspi_app_matches("gnome-text-editor", "gnome-text-editor"))
+        self.assertTrue(
+            atspi_bridge._atspi_app_matches("org.gnome.TextEditor", "gnome-text-editor")
+        )
+        self.assertTrue(
+            atspi_bridge._atspi_app_matches("gnome-text-editor", "gnome-text-editor")
+        )
         self.assertTrue(atspi_bridge._atspi_app_matches("org.gnome.Papers", "papers"))
-        self.assertFalse(atspi_bridge._atspi_app_matches("org.gnome.Papers", "gnome-text-editor"))
+        self.assertFalse(
+            atspi_bridge._atspi_app_matches("org.gnome.Papers", "gnome-text-editor")
+        )
 
     def test_is_running_skips_cli_and_uses_exact_comm_match(self) -> None:
         with mock.patch("subprocess.run") as run_mock:
@@ -380,36 +445,56 @@ Exec={py_bin}
         run_mock.assert_not_called()
 
         proc_dir = os.path.join(self.tmp.name, "fake-proc")
-        gui_uid = guest_launcher._resolve_guiuser_uid() if hasattr(guest_launcher, "_resolve_guiuser_uid") else os.getuid()
+        gui_uid = (
+            guest_launcher._resolve_guiuser_uid()
+            if hasattr(guest_launcher, "_resolve_guiuser_uid")
+            else os.getuid()
+        )
         # PID 1234: alive guiuser process with 15-char truncated comm
         os.makedirs(os.path.join(proc_dir, "1234"), exist_ok=True)
         with open(os.path.join(proc_dir, "1234", "comm"), "w", encoding="utf-8") as f:
             f.write("super-long-bina\n")
         with open(os.path.join(proc_dir, "1234", "status"), "w", encoding="utf-8") as f:
-            f.write(f"Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t{gui_uid}\t{gui_uid}\t{gui_uid}\t{gui_uid}\n")
+            f.write(
+                f"Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t{gui_uid}\t{gui_uid}\t{gui_uid}\t{gui_uid}\n"
+            )
         # PID 1111: other-UID (non-guiuser) process with same comm (must be ignored!)
         other_uid = gui_uid + 1
         os.makedirs(os.path.join(proc_dir, "1111"), exist_ok=True)
         with open(os.path.join(proc_dir, "1111", "comm"), "w", encoding="utf-8") as f:
             f.write("super-long-bina\n")
         with open(os.path.join(proc_dir, "1111", "status"), "w", encoding="utf-8") as f:
-            f.write(f"Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t{other_uid}\t{other_uid}\t{other_uid}\t{other_uid}\n")
+            f.write(
+                f"Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t{other_uid}\t{other_uid}\t{other_uid}\t{other_uid}\n"
+            )
         # PID 1050: zombie guiuser process (must be ignored!)
         os.makedirs(os.path.join(proc_dir, "1050"), exist_ok=True)
         with open(os.path.join(proc_dir, "1050", "comm"), "w", encoding="utf-8") as f:
             f.write("zombie-app\n")
         with open(os.path.join(proc_dir, "1050", "status"), "w", encoding="utf-8") as f:
-            f.write(f"Name:\tzombie-app\nState:\tZ (zombie)\nUid:\t{gui_uid}\t{gui_uid}\t{gui_uid}\t{gui_uid}\n")
+            f.write(
+                f"Name:\tzombie-app\nState:\tZ (zombie)\nUid:\t{gui_uid}\t{gui_uid}\t{gui_uid}\t{gui_uid}\n"
+            )
 
-        with mock.patch.object(guest_launcher, "PROC_ROOT", proc_dir, create=True), \
-             mock.patch("subprocess.run") as run_mock:
+        with (
+            mock.patch.object(guest_launcher, "PROC_ROOT", proc_dir, create=True),
+            mock.patch("subprocess.run") as run_mock,
+        ):
             running, pid = guest_launcher.is_running(
                 "custom-editor",
-                meta={"id": "custom-editor", "kind": "desktop", "bin": "/usr/bin/super-long-binary-name"},
+                meta={
+                    "id": "custom-editor",
+                    "kind": "desktop",
+                    "bin": "/usr/bin/super-long-binary-name",
+                },
             )
             z_running, z_pid = guest_launcher.is_running(
                 "zombie-app",
-                meta={"id": "zombie-app", "kind": "desktop", "bin": "/usr/bin/zombie-app"},
+                meta={
+                    "id": "zombie-app",
+                    "kind": "desktop",
+                    "bin": "/usr/bin/zombie-app",
+                },
             )
         self.assertEqual((running, pid), (True, 1234))
         self.assertEqual((z_running, z_pid), (False, None))
@@ -417,7 +502,9 @@ Exec={py_bin}
 
     def test_relaunch_with_args_forwards_to_running_desktop_apps(self) -> None:
         py_bin = sys.executable
-        with open(os.path.join(self.desktop_sys, "my-editor.desktop"), "w", encoding="utf-8") as f:
+        with open(
+            os.path.join(self.desktop_sys, "my-editor.desktop"), "w", encoding="utf-8"
+        ) as f:
             f.write(
                 f"""[Desktop Entry]
 Type=Application
@@ -434,21 +521,27 @@ Categories=TextEditor;
         helper_proc = mock.MagicMock()
         helper_proc.pid = 7003
         helper_proc.poll.return_value = None
-        with mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
-             mock.patch("subprocess.Popen", return_value=helper_proc) as popen_mock:
+        with (
+            mock.patch.object(guest_launcher, "is_entry_installed", return_value=True),
+            mock.patch("subprocess.Popen", return_value=helper_proc) as popen_mock,
+        ):
             nres = guest_launcher.launch_app("my-editor", ["/workspace/out/notes.txt"])
         self.assertTrue(nres["ok"])
         self.assertTrue(nres["alreadyRunning"])
         self.assertEqual(nres["forwardedArgs"], ["/workspace/out/notes.txt"])
-        self.assertEqual(popen_mock.call_args[0][0], [py_bin, "/workspace/out/notes.txt"])
+        self.assertEqual(
+            popen_mock.call_args[0][0], [py_bin, "/workspace/out/notes.txt"]
+        )
 
     def test_status_payload_includes_resource_profile(self) -> None:
-        fake_disk = mock.MagicMock(total=64 * (1024 ** 3), free=42 * (1024 ** 3))
+        fake_disk = mock.MagicMock(total=64 * (1024**3), free=42 * (1024**3))
         fake_meminfo = "MemTotal:        4194304 kB\nMemAvailable:    2097152 kB\n"
-        with mock.patch("shutil.disk_usage", return_value=fake_disk), \
-             mock.patch("os.cpu_count", return_value=4), \
-             mock.patch("os.path.isfile", side_effect=lambda p: p == "/proc/meminfo"), \
-             mock.patch("builtins.open", mock.mock_open(read_data=fake_meminfo)):
+        with (
+            mock.patch("shutil.disk_usage", return_value=fake_disk),
+            mock.patch("os.cpu_count", return_value=4),
+            mock.patch("os.path.isfile", side_effect=lambda p: p == "/proc/meminfo"),
+            mock.patch("builtins.open", mock.mock_open(read_data=fake_meminfo)),
+        ):
             res = guest_launcher.read_resource_profile()
         self.assertEqual(res["cpuCores"], 4)
         self.assertEqual(res["memoryTotalMb"], 4096)
@@ -456,7 +549,9 @@ Categories=TextEditor;
         self.assertEqual(res["diskTotalGb"], 64.0)
         self.assertEqual(res["diskFreeGb"], 42.0)
 
-        with mock.patch.object(guest_launcher, "read_resource_profile", return_value=res):
+        with mock.patch.object(
+            guest_launcher, "read_resource_profile", return_value=res
+        ):
             st = guest_launcher.status_payload()
         self.assertEqual(st["resources"], res)
 
@@ -464,13 +559,22 @@ Categories=TextEditor;
         gtk3_ini = os.path.join(self.tmp.name, ".config", "gtk-3.0", "settings.ini")
         os.makedirs(os.path.dirname(gtk3_ini), exist_ok=True)
         with open(gtk3_ini, "w", encoding="utf-8") as f:
-            f.write("[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n")
+            f.write(
+                "[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n"
+            )
 
         real_isdir = os.path.isdir
-        with mock.patch(
-            "os.path.isdir",
-            side_effect=lambda p: False if p in ("/home/guiuser", "/usr/share/icons/Adwaita") else real_isdir(p),
-        ), mock.patch("os.path.expanduser", return_value=self.tmp.name):
+        with (
+            mock.patch(
+                "os.path.isdir",
+                side_effect=lambda p: (
+                    False
+                    if p in ("/home/guiuser", "/usr/share/icons/Adwaita")
+                    else real_isdir(p)
+                ),
+            ),
+            mock.patch("os.path.expanduser", return_value=self.tmp.name),
+        ):
             res_light = guest_launcher.apply_theme("light")
             self.assertTrue(res_light["ok"])
             self.assertEqual(res_light["theme"], "light")
@@ -499,8 +603,13 @@ Categories=TextEditor;
                 os.path.join(self.tmp.name, ".config", "audacity", "audacity.cfg"),
                 os.path.join(self.tmp.name, ".config", "inkscape", "preferences.xml"),
             ):
-                self.assertFalse(os.path.exists(forbidden), f"Removed app config should not be created: {forbidden}")
-            self.assertFalse(any(p.startswith(("/etc/", "/root/")) for p in res_dark["updatedFiles"]))
+                self.assertFalse(
+                    os.path.exists(forbidden),
+                    f"Removed app config should not be created: {forbidden}",
+                )
+            self.assertFalse(
+                any(p.startswith(("/etc/", "/root/")) for p in res_dark["updatedFiles"])
+            )
 
         env = guest_launcher.inspect_environment()
         self.assertTrue(env["ok"])
@@ -509,7 +618,9 @@ Categories=TextEditor;
         self.assertIsInstance(env["cliTools"], list)
         self.assertFalse(hasattr(guest_launcher, "manage_python_packages"))
 
-    def test_get_env_reads_venv_metadata_readonly_without_executing_python(self) -> None:
+    def test_get_env_reads_venv_metadata_readonly_without_executing_python(
+        self,
+    ) -> None:
         """Security P0-2: GET /env MUST inspect .venv/dist-info/METADATA in-process and NEVER execute .venv/bin/python3."""
         venv_dir = os.path.join(self.workspace, ".venv")
         bin_dir = os.path.join(venv_dir, "bin")
@@ -523,19 +634,25 @@ Categories=TextEditor;
         pwn_marker = os.path.join(self.tmp.name, "venv-python-was-executed")
         trap_py = os.path.join(bin_dir, "python3")
         with open(trap_py, "w", encoding="utf-8") as f:
-            f.write(f"#!/bin/sh\ntouch {pwn_marker!r}\necho '[{{\"name\":\"pwn\",\"version\":\"1.0\"}}]'\n")
+            f.write(
+                f'#!/bin/sh\ntouch {pwn_marker!r}\necho \'[{{"name":"pwn","version":"1.0"}}]\'\n'
+            )
         os.chmod(trap_py, 0o755)
 
         # Valid dist-info/METADATA and egg-info/PKG-INFO
         dist_info = os.path.join(sp_dir, "my_demo_pkg-2.3.4.dist-info")
         os.makedirs(dist_info, exist_ok=True)
         with open(os.path.join(dist_info, "METADATA"), "w", encoding="utf-8") as f:
-            f.write("Metadata-Version: 2.1\nName: my-demo-pkg\nVersion: 2.3.4\nSummary: Read-only metadata test\n")
+            f.write(
+                "Metadata-Version: 2.1\nName: my-demo-pkg\nVersion: 2.3.4\nSummary: Read-only metadata test\n"
+            )
 
         egg_info = os.path.join(sp_dir, "legacy_tool-0.5.1.egg-info")
         os.makedirs(egg_info, exist_ok=True)
         with open(os.path.join(egg_info, "PKG-INFO"), "w", encoding="utf-8") as f:
-            f.write("Metadata-Version: 1.1\nName: legacy-tool\nVersion: 0.5.1\nSummary: Egg metadata test\n")
+            f.write(
+                "Metadata-Version: 1.1\nName: legacy-tool\nVersion: 0.5.1\nSummary: Egg metadata test\n"
+            )
 
         # Symlinked METADATA pointing outside venv MUST be ignored
         outside_secret = os.path.join(self.tmp.name, "outside-secret.txt")
@@ -549,13 +666,18 @@ Categories=TextEditor;
         executed_cmds: list[list[str]] = []
 
         def spy_run(cmd, *args, **kwargs):
-            executed_cmds.append([str(c) for c in cmd] if isinstance(cmd, (list, tuple)) else [str(cmd)])
+            executed_cmds.append(
+                [str(c) for c in cmd] if isinstance(cmd, (list, tuple)) else [str(cmd)]
+            )
             return real_run(cmd, *args, **kwargs)
 
         with mock.patch.object(guest_launcher.subprocess, "run", side_effect=spy_run):
             env_info = guest_launcher.inspect_environment()
 
-        self.assertFalse(os.path.exists(pwn_marker), "CRITICAL: /workspace/.venv/bin/python3 was executed during GET /env!")
+        self.assertFalse(
+            os.path.exists(pwn_marker),
+            "CRITICAL: /workspace/.venv/bin/python3 was executed during GET /env!",
+        )
         self.assertFalse(
             any(venv_dir in " ".join(c) for c in executed_cmds),
             f"subprocess.run MUST NEVER invoke anything inside .venv: {executed_cmds}",
@@ -572,7 +694,9 @@ Categories=TextEditor;
     def test_deleted_legacy_routes_return_404_and_body_cap_enforced(self) -> None:
         import http.client
 
-        server = guest_launcher.ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.Handler)
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -590,8 +714,13 @@ Categories=TextEditor;
                     "/vault/events",
                     "/capabilities",
                 ):
-                    req = urllib.request.Request(f"http://127.0.0.1:{port}{removed_get}", headers=auth_headers)
-                    with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 404 for GET {removed_get}") as ctx:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{removed_get}", headers=auth_headers
+                    )
+                    with self.assertRaises(
+                        urllib.error.HTTPError,
+                        msg=f"Expected 404 for GET {removed_get}",
+                    ) as ctx:
                         urllib.request.urlopen(req, timeout=3)
                     self.assertEqual(ctx.exception.code, 404)
 
@@ -613,7 +742,10 @@ Categories=TextEditor;
                         headers={"Content-Type": "application/json", **auth_headers},
                         method="POST",
                     )
-                    with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 404 for POST {removed_post}") as ctx:
+                    with self.assertRaises(
+                        urllib.error.HTTPError,
+                        msg=f"Expected 404 for POST {removed_post}",
+                    ) as ctx:
                         urllib.request.urlopen(req, timeout=3)
                     self.assertEqual(ctx.exception.code, 404)
 
@@ -622,7 +754,9 @@ Categories=TextEditor;
                 conn_big.putrequest("POST", "/launch")
                 conn_big.putheader("X-Hi0-Launcher-Token", test_token)
                 conn_big.putheader("Content-Type", "application/json")
-                conn_big.putheader("Content-Length", str(guest_launcher.MAX_JSON_BODY_BYTES + 1))
+                conn_big.putheader(
+                    "Content-Length", str(guest_launcher.MAX_JSON_BODY_BYTES + 1)
+                )
                 conn_big.endheaders()
                 resp_big = conn_big.getresponse()
                 _ = resp_big.read()
@@ -638,7 +772,11 @@ Categories=TextEditor;
                     conn_bad.endheaders()
                     resp_bad = conn_bad.getresponse()
                     _ = resp_bad.read()
-                    self.assertEqual(resp_bad.status, 400, f"Expected 400 for Content-Length={bad_cl}")
+                    self.assertEqual(
+                        resp_bad.status,
+                        400,
+                        f"Expected 400 for Content-Length={bad_cl}",
+                    )
                     conn_bad.close()
         finally:
             server.shutdown()
@@ -653,7 +791,10 @@ Categories=TextEditor;
             ]
         )
         feature_flags = [a for a in merged if a.startswith("--enable-features=")]
-        self.assertEqual(feature_flags, ["--enable-features=UseOzonePlatform,WaylandWindowDecorations"])
+        self.assertEqual(
+            feature_flags,
+            ["--enable-features=UseOzonePlatform,WaylandWindowDecorations"],
+        )
 
         # Dynamically discovered Electron .desktop app gets automatic pure-Wayland flags
         electron_dir = os.path.join(self.tmp.name, "opt-code")
@@ -667,10 +808,12 @@ Categories=TextEditor;
             f.write(b"pak")
         code_shim = os.path.join(electron_bin_dir, "code")
         with open(code_shim, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\nexec ../code \"$@\"\n")
+            f.write('#!/bin/sh\nexec ../code "$@"\n')
         os.chmod(code_shim, 0o755)
 
-        with open(os.path.join(self.desktop_sys, "code.desktop"), "w", encoding="utf-8") as f:
+        with open(
+            os.path.join(self.desktop_sys, "code.desktop"), "w", encoding="utf-8"
+        ) as f:
             f.write(
                 f"""[Desktop Entry]
 Type=Application
@@ -687,7 +830,9 @@ StartupWMClass=Code
         self.assertIn("--no-sandbox", cmd)
         self.assertIn("--disable-gpu-sandbox", cmd)
         self.assertIn("--disable-dev-shm-usage", cmd)
-        self.assertIn("--enable-features=WaylandWindowDecorations,UseOzonePlatform", cmd)
+        self.assertIn(
+            "--enable-features=WaylandWindowDecorations,UseOzonePlatform", cmd
+        )
         self.assertEqual(cmd[-1], "/workspace/demo.py")
 
         # Non-Electron .desktop app MUST NOT receive Electron flags
@@ -695,7 +840,9 @@ StartupWMClass=Code
         with open(plain_bin, "w", encoding="utf-8") as f:
             f.write("#!/bin/sh\nexit 0\n")
         os.chmod(plain_bin, 0o755)
-        with open(os.path.join(self.desktop_sys, "plain.desktop"), "w", encoding="utf-8") as f:
+        with open(
+            os.path.join(self.desktop_sys, "plain.desktop"), "w", encoding="utf-8"
+        ) as f:
             f.write(
                 f"""[Desktop Entry]
 Type=Application
@@ -710,11 +857,15 @@ Exec={plain_bin} --foo %U
         # 1. Known X11-only packages/debs should emit clear warnings; Wayland apps return None
         krita_warn = guest_launcher.check_known_x11_warning("krita")
         self.assertIsNotNone(krita_warn)
+        assert krita_warn is not None
         self.assertEqual(krita_warn["code"], "WAYLAND_INCOMPATIBLE")
         self.assertIn("GIMP", krita_warn["suggestion"])
 
-        oo_warn = guest_launcher.check_known_x11_warning("onlyoffice-desktopeditors_10.0.0_arm64.deb")
+        oo_warn = guest_launcher.check_known_x11_warning(
+            "onlyoffice-desktopeditors_10.0.0_arm64.deb"
+        )
         self.assertIsNotNone(oo_warn)
+        assert oo_warn is not None
         self.assertEqual(oo_warn["code"], "WAYLAND_INCOMPATIBLE")
 
         self.assertIsNone(guest_launcher.check_known_x11_warning("vscode"))
@@ -728,8 +879,11 @@ Exec={plain_bin} --foo %U
             "Exception in thread main java.awt.HeadlessException: No X11 DISPLAY variable was set",
             "Gtk-WARNING **: 10:00:00.000: cannot open display:",
         ):
-            diag = guest_launcher.diagnose_wayland_incompatibility("custom-x11-app", sample, exit_code=1)
+            diag = guest_launcher.diagnose_wayland_incompatibility(
+                "custom-x11-app", sample, exit_code=1
+            )
             self.assertIsNotNone(diag, f"Expected match for: {sample}")
+            assert diag is not None
             self.assertEqual(diag["code"], "WAYLAND_INCOMPATIBLE")
             self.assertIn("纯 Wayland", diag["reason"])
 
@@ -738,8 +892,11 @@ Exec={plain_bin} --foo %U
             'qt.qpa.plugin: Could not find the Qt platform plugin "wayland" in ""\n'
             "This application failed to start because no Qt platform plugin could be initialized."
         )
-        qt_diag = guest_launcher.diagnose_wayland_incompatibility("okular", qt_stderr, exit_code=1, title="Okular")
+        qt_diag = guest_launcher.diagnose_wayland_incompatibility(
+            "okular", qt_stderr, exit_code=1, title="Okular"
+        )
         self.assertIsNotNone(qt_diag)
+        assert qt_diag is not None
         self.assertEqual(qt_diag["code"], "WAYLAND_INCOMPATIBLE")
         self.assertEqual(qt_diag.get("missingDependency"), "qt6-wayland")
         self.assertIn("sudo apt-get install -y qt6-wayland", qt_diag["suggestion"])
@@ -748,7 +905,9 @@ Exec={plain_bin} --foo %U
 
         # Clean stderr should not trigger false positive
         self.assertIsNone(
-            guest_launcher.diagnose_wayland_incompatibility("custom-ok", "Listening on 127.0.0.1:8000", exit_code=1)
+            guest_launcher.diagnose_wayland_incompatibility(
+                "custom-ok", "Listening on 127.0.0.1:8000", exit_code=1
+            )
         )
 
         # 3. End-to-end early-crash probe on a real subprocess simulating an X11-only binary
@@ -772,6 +931,7 @@ Exec={plain_bin} --foo %U
             quick_probe_sec=1.5,
         )
         self.assertIsNotNone(err)
+        assert err is not None
         self.assertFalse(err["ok"])
         self.assertEqual(err["code"], "WAYLAND_INCOMPATIBLE")
         self.assertIn("Fake X11 App", err["error"])
@@ -819,7 +979,11 @@ Exec={plain_bin} --foo %U
                 self.assertTrue(hw["cudaAvailable"])
                 self.assertEqual(hw["adapter"], "NVIDIA GeForce RTX 4090")
 
-                blender_env = {"LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe", "PATH": "/usr/bin"}
+                blender_env = {
+                    "LIBGL_ALWAYS_SOFTWARE": "1",
+                    "GALLIUM_DRIVER": "llvmpipe",
+                    "PATH": "/usr/bin",
+                }
                 upgraded = guest_launcher._apply_gpu_env(blender_env, hw)
                 self.assertNotIn("LIBGL_ALWAYS_SOFTWARE", upgraded)
                 self.assertEqual(upgraded["GALLIUM_DRIVER"], "d3d12")
@@ -836,7 +1000,9 @@ Exec={plain_bin} --foo %U
                 self.assertFalse(forced_sw["active"])
                 self.assertEqual(forced_sw["backend"], "software")
 
-    def test_atspi_observe_skips_collapsed_menus_and_uses_bfs_while_query_finds_menu_items(self) -> None:
+    def test_atspi_observe_skips_collapsed_menus_and_uses_bfs_while_query_finds_menu_items(
+        self,
+    ) -> None:
         class FakeState:
             def __init__(self, nick: str) -> None:
                 self.value_nick = nick
@@ -903,11 +1069,18 @@ Exec={plain_bin} --foo %U
                 return self._pid
 
         closed_items = [
-            FakeAcc("menu item", f"Hidden Submenu Item {i}", states=["enabled"], actions=["click"])
+            FakeAcc(
+                "menu item",
+                f"Hidden Submenu Item {i}",
+                states=["enabled"],
+                actions=["click"],
+            )
             for i in range(40)
         ]
         closed_items.append(
-            FakeAcc("menu item", "Insert Sheet...", states=["enabled"], actions=["click"])
+            FakeAcc(
+                "menu item", "Insert Sheet...", states=["enabled"], actions=["click"]
+            )
         )
         file_menu = FakeAcc(
             "menu",
@@ -931,7 +1104,12 @@ Exec={plain_bin} --foo %U
             bounds=(400, 300, 80, 32),
             actions=["click"],
         )
-        menubar = FakeAcc("menu bar", "", states=["showing", "visible"], children=[file_menu, insert_menu])
+        menubar = FakeAcc(
+            "menu bar",
+            "",
+            states=["showing", "visible"],
+            children=[file_menu, insert_menu],
+        )
         body = FakeAcc("panel", "", states=["showing", "visible"], children=[ok_btn])
         win = FakeAcc(
             "frame",
@@ -976,11 +1154,15 @@ Exec={plain_bin} --foo %U
         self.assertIn("OK", names)
         self.assertFalse(any("Hidden Submenu Item" in nm for nm in names), names)
 
-        queried = bridge.observe(app_filter="libreoffice-calc", query="Insert Sheet", max_nodes=10)
+        queried = bridge.observe(
+            app_filter="libreoffice-calc", query="Insert Sheet", max_nodes=10
+        )
         qnames = [n["name"] for n in queried["nodes"]]
         self.assertIn("Insert Sheet...", qnames)
 
-    def test_atspi_observe_and_act_support_value_interface_and_child_editable_text(self) -> None:
+    def test_atspi_observe_and_act_support_value_interface_and_child_editable_text(
+        self,
+    ) -> None:
         class FakeState:
             def __init__(self, nick: str) -> None:
                 self.value_nick = nick
@@ -997,7 +1179,9 @@ Exec={plain_bin} --foo %U
                 self.x, self.y, self.width, self.height = x, y, w, h
 
         class FakeValueHolder:
-            def __init__(self, cur: float, lo: float = -127.0, hi: float = 127.0) -> None:
+            def __init__(
+                self, cur: float, lo: float = -127.0, hi: float = 127.0
+            ) -> None:
                 self.cur = cur
                 self.lo = lo
                 self.hi = hi
@@ -1164,23 +1348,32 @@ Exec={plain_bin} --foo %U
         self.assertFalse(obs.get("truncated"))
         self.assertGreater(obs.get("nodesObserved", 0), 0)
 
-    def test_atspi_actionability_gate_refuses_defunct_disabled_and_hidden_nodes(self) -> None:
+    def test_atspi_actionability_gate_refuses_defunct_disabled_and_hidden_nodes(
+        self,
+    ) -> None:
         bridge = guest_launcher.AtspiBridge()
 
-        defunct = bridge._check_actionability(["defunct", "showing", "enabled"], "click")
+        defunct = bridge._check_actionability(
+            ["defunct", "showing", "enabled"], "click"
+        )
         self.assertIsNotNone(defunct)
+        assert defunct is not None
         self.assertEqual(defunct["errorCode"], "NODE_DEFUNCT")
         self.assertTrue(defunct["stale"])
 
         disabled = bridge._check_actionability(["showing", "visible"], "click")
         self.assertIsNotNone(disabled)
+        assert disabled is not None
         self.assertEqual(disabled["errorCode"], "NODE_DISABLED")
 
         hidden = bridge._check_actionability(["enabled", "sensitive"], "click")
         self.assertIsNotNone(hidden)
+        assert hidden is not None
         self.assertEqual(hidden["errorCode"], "NODE_HIDDEN")
 
-        ok = bridge._check_actionability(["showing", "visible", "enabled", "sensitive"], "click")
+        ok = bridge._check_actionability(
+            ["showing", "visible", "enabled", "sensitive"], "click"
+        )
         self.assertIsNone(ok)
         # Empty state list (e.g. minimal stubs) stays permissive
         self.assertIsNone(bridge._check_actionability([], "click"))
@@ -1205,9 +1398,13 @@ Exec={plain_bin} --foo %U
                 open_calls["count"] += 1
             return real_open(file, *args, **kwargs)
 
-        with mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", dpkg_status, create=True), \
-             mock.patch("builtins.open", side_effect=counting_open), \
-             mock.patch("subprocess.run") as run_mock:
+        with (
+            mock.patch.object(
+                guest_launcher, "DPKG_STATUS_PATH", dpkg_status, create=True
+            ),
+            mock.patch("builtins.open", side_effect=counting_open),
+            mock.patch("subprocess.run") as run_mock,
+        ):
             self.assertTrue(guest_launcher._is_dpkg_installed("ripgrep"))
             self.assertFalse(guest_launcher._is_dpkg_installed("half-removed"))
             self.assertFalse(guest_launcher._is_dpkg_installed("jq"))
@@ -1226,7 +1423,9 @@ Exec={plain_bin} --foo %U
             self.assertEqual(open_calls["count"], 2)
             run_mock.assert_not_called()
 
-    def test_launcher_token_enforcement_fail_closed_and_dev_port_binds_and_ipv6_connect(self) -> None:
+    def test_launcher_token_enforcement_fail_closed_and_dev_port_binds_and_ipv6_connect(
+        self,
+    ) -> None:
         import socket
         import struct
 
@@ -1249,18 +1448,34 @@ Exec={plain_bin} --foo %U
 
         with open(proc_tcp, "w", encoding="utf-8") as f:
             f.write(header)
-            f.write(f"   0: {ipv4_hex('0.0.0.0', 3000)} 00000000:0000 0A 0:0 0:0 0 1000 0 10001\n")
-            f.write(f"   1: {ipv4_hex('127.0.0.1', 3001)} 00000000:0000 0A 0:0 0:0 0 1000 0 10002\n")
-            f.write(f"   2: {ipv4_hex('10.0.2.15', 3002)} 00000000:0000 0A 0:0 0:0 0 1000 0 10003\n")
+            f.write(
+                f"   0: {ipv4_hex('0.0.0.0', 3000)} 00000000:0000 0A 0:0 0:0 0 1000 0 10001\n"
+            )
+            f.write(
+                f"   1: {ipv4_hex('127.0.0.1', 3001)} 00000000:0000 0A 0:0 0:0 0 1000 0 10002\n"
+            )
+            f.write(
+                f"   2: {ipv4_hex('10.0.2.15', 3002)} 00000000:0000 0A 0:0 0:0 0 1000 0 10003\n"
+            )
         with open(proc_tcp6, "w", encoding="utf-8") as f:
             f.write(header)
-            f.write(f"   0: {ipv6_hex('::', 4000)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10004\n")
-            f.write(f"   1: {ipv6_hex('::1', 4001)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10005\n")
-            f.write(f"   2: {ipv6_hex('fe80::1', 4002)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10006\n")
-            f.write(f"   3: {ipv6_hex('::ffff:192.168.64.2', 4003)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10007\n")
+            f.write(
+                f"   0: {ipv6_hex('::', 4000)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10004\n"
+            )
+            f.write(
+                f"   1: {ipv6_hex('::1', 4001)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10005\n"
+            )
+            f.write(
+                f"   2: {ipv6_hex('fe80::1', 4002)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10006\n"
+            )
+            f.write(
+                f"   3: {ipv6_hex('::ffff:192.168.64.2', 4003)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10007\n"
+            )
 
         with mock.patch.object(dev_ports, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6)):
-            binds = {e["port"]: e["bind"] for e in dev_ports._parse_proc_net_listen_inodes()}
+            binds = {
+                e["port"]: e["bind"] for e in dev_ports._parse_proc_net_listen_inodes()
+            }
         self.assertEqual(
             binds,
             {
@@ -1280,9 +1495,13 @@ Exec={plain_bin} --foo %U
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "super-secret-launcher-token"}):
+            with mock.patch.dict(
+                os.environ, {"HI0_LAUNCHER_TOKEN": "super-secret-launcher-token"}
+            ):
                 with self.assertRaises(urllib.error.HTTPError) as ctx_no_tok:
-                    urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{srv_port}/health", timeout=5
+                    )
                 self.assertEqual(ctx_no_tok.exception.code, 403)
 
                 bad_req = urllib.request.Request(
@@ -1302,7 +1521,9 @@ Exec={plain_bin} --foo %U
 
             with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": ""}):
                 with self.assertRaises(urllib.error.HTTPError) as ctx_empty:
-                    urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{srv_port}/health", timeout=5
+                    )
                 self.assertEqual(ctx_empty.exception.code, 403)
 
             # 3. _connect_guest_loopback & do_CONNECT fall back from 127.0.0.1 to ::1 for IPv6-only dev servers
@@ -1315,7 +1536,9 @@ Exec={plain_bin} --foo %U
                     raise ConnectionRefusedError("IPv4 refused")
                 return fake_v6_sock
 
-            with mock.patch.object(guest_launcher.socket, "create_connection", side_effect=fake_create_conn):
+            with mock.patch.object(
+                guest_launcher.socket, "create_connection", side_effect=fake_create_conn
+            ):
                 got_sock = guest_launcher._connect_guest_loopback(5173)
             self.assertIs(got_sock, fake_v6_sock)
             self.assertEqual(attempts, [("127.0.0.1", 5173), ("::1", 5173)])
@@ -1347,24 +1570,28 @@ Exec={plain_bin} --foo %U
                 t_v6 = threading.Thread(target=echo_v6, daemon=True)
                 t_v6.start()
                 try:
-                    with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "v6-tok"}):
-                        with socket.create_connection(("127.0.0.1", srv_port), timeout=5) as cli:
-                            cli.sendall(
-                                f"CONNECT /dev/tunnel/{v6_port} HTTP/1.1\r\n"
-                                f"Host: 127.0.0.1:{srv_port}\r\n"
-                                "X-Hi0-Launcher-Token: v6-tok\r\n\r\n".encode("ascii")
-                            )
-                            resp_head = b""
-                            while b"\r\n\r\n" not in resp_head:
-                                chunk = cli.recv(256)
-                                if not chunk:
-                                    break
-                                resp_head += chunk
-                            self.assertIn(b"200 Connection Established", resp_head)
-                            cli.sendall(b"ping")
-                            cli.shutdown(socket.SHUT_WR)
-                            echoed = cli.recv(64)
-                            self.assertEqual(echoed, b"v6:ping")
+                    with (
+                        mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "v6-tok"}),
+                        socket.create_connection(
+                            ("127.0.0.1", srv_port), timeout=5
+                        ) as cli,
+                    ):
+                        cli.sendall(
+                            f"CONNECT /dev/tunnel/{v6_port} HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{srv_port}\r\n"
+                            "X-Hi0-Launcher-Token: v6-tok\r\n\r\n".encode("ascii")
+                        )
+                        resp_head = b""
+                        while b"\r\n\r\n" not in resp_head:
+                            chunk = cli.recv(256)
+                            if not chunk:
+                                break
+                            resp_head += chunk
+                        self.assertIn(b"200 Connection Established", resp_head)
+                        cli.sendall(b"ping")
+                        cli.shutdown(socket.SHUT_WR)
+                        echoed = cli.recv(64)
+                        self.assertEqual(echoed, b"v6:ping")
                 finally:
                     v6_srv.close()
                     t_v6.join(timeout=2.0)
@@ -1372,9 +1599,14 @@ Exec={plain_bin} --foo %U
             server.shutdown()
             server.server_close()
 
-    def test_p0_4a_foot_forbids_command_exec_args_and_direct_launch_forbids_workspace_scripts(self) -> None:
+    def test_p0_4a_foot_forbids_command_exec_args_and_direct_launch_forbids_workspace_scripts(
+        self,
+    ) -> None:
         # 1. foot accepts no args or a validated /workspace cwd, and rejects command-exec trailing args
-        self.assertEqual(guest_launcher.build_app_cmd("foot"), ["foot", f"--working-directory={self.workspace}"])
+        self.assertEqual(
+            guest_launcher.build_app_cmd("foot"),
+            ["foot", f"--working-directory={self.workspace}"],
+        )
         sub = os.path.join(self.workspace, "proj")
         os.makedirs(sub, exist_ok=True)
         self.assertEqual(
@@ -1399,7 +1631,9 @@ Exec={plain_bin} --foo %U
             [f"--working-directory={self.workspace}/../etc"],
             [sub, "sh", "-c", "id"],
         ):
-            with self.assertRaises(ValueError, msg=f"Expected foot args {bad_args!r} to be rejected"):
+            with self.assertRaises(
+                ValueError, msg=f"Expected foot args {bad_args!r} to be rejected"
+            ):
                 guest_launcher.build_app_cmd("foot", bad_args)
 
         # 2. Direct launch of arbitrary /workspace/* script/binary as guiuser MUST be rejected
@@ -1413,7 +1647,10 @@ Exec={plain_bin} --foo %U
         for p in (evil_sh, evil_py):
             res = guest_launcher._launch_direct_target(p, [])
             self.assertIsNotNone(res)
-            self.assertFalse(res["ok"], f"Direct launch of workspace script {p} MUST be blocked")
+            assert res is not None
+            self.assertFalse(
+                res["ok"], f"Direct launch of workspace script {p} MUST be blocked"
+            )
             self.assertIn("forbidden", res["error"].lower())
 
         # Group-writable file even inside USER_APPS_DIR/bin MUST also be rejected
@@ -1423,9 +1660,12 @@ Exec={plain_bin} --foo %U
         with open(gw_script, "w", encoding="utf-8") as f:
             f.write("#!/bin/sh\necho hi\n")
         os.chmod(gw_script, 0o775)
-        with mock.patch.object(guest_launcher, "ALLOWED_DIRECT_LAUNCH_ROOTS", (user_bin,)):
+        with mock.patch.object(
+            guest_launcher, "ALLOWED_DIRECT_LAUNCH_ROOTS", (user_bin,)
+        ):
             gw_res = guest_launcher._launch_direct_target(gw_script, [])
             self.assertIsNotNone(gw_res)
+            assert gw_res is not None
             self.assertFalse(gw_res["ok"], "Group-writable script MUST be refused")
 
         # Static HTML under /workspace is NOT executed as script and returns HOST_BROWSER_REQUIRED
@@ -1434,11 +1674,14 @@ Exec={plain_bin} --foo %U
             f.write("<h1>ok</h1>")
         html_res = guest_launcher._launch_direct_target(html_file, [])
         self.assertIsNotNone(html_res)
+        assert html_res is not None
         self.assertFalse(html_res["ok"])
         self.assertEqual(html_res.get("code"), "HOST_BROWSER_REQUIRED")
 
         # 3. _gui_env() MUST strip HI0_LAUNCHER_TOKEN so GUI apps never inherit it
-        with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "top-secret-boot-token"}):
+        with mock.patch.dict(
+            os.environ, {"HI0_LAUNCHER_TOKEN": "top-secret-boot-token"}
+        ):
             gui_env = guest_launcher._gui_env()
             self.assertNotIn("HI0_LAUNCHER_TOKEN", gui_env)
 
@@ -1452,10 +1695,13 @@ Exec={plain_bin} --foo %U
         test_token = "test-launcher-token-connect"
         try:
             with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
+
                 def open_raw_connect(target: str) -> tuple[socket.socket, bytes]:
                     s = socket.create_connection(("127.0.0.1", srv_port), timeout=5.0)
                     s.sendall(
-                        f"CONNECT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Hi0-Launcher-Token: {test_token}\r\n\r\n".encode("ascii")
+                        f"CONNECT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Hi0-Launcher-Token: {test_token}\r\n\r\n".encode(
+                            "ascii"
+                        )
                     )
                     buf = bytearray()
                     while not buf.endswith(b"\r\n\r\n") and len(buf) < 16384:
@@ -1476,7 +1722,11 @@ Exec={plain_bin} --foo %U
                 ):
                     s, head = open_raw_connect(forbidden)
                     s.close()
-                    self.assertIn(b" 403 ", head.splitlines()[0], f"Expected 403 for {forbidden}: {head!r}")
+                    self.assertIn(
+                        b" 403 ",
+                        head.splitlines()[0],
+                        f"Expected 403 for {forbidden}: {head!r}",
+                    )
 
                 # 2. Closed guest port returns 502
                 probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1535,10 +1785,18 @@ Exec={plain_bin} --foo %U
                 payload_u2c = b"U" * (512 * 1024)
                 up_received = bytearray()
 
+                def _send_and_shutdown(sock: socket.socket, data: bytes) -> None:
+                    sock.sendall(data)
+                    sock.shutdown(socket.SHUT_WR)
+
                 def duplex_upstream() -> None:
                     conn, _ = duplex_srv.accept()
                     with conn:
-                        t_send = threading.Thread(target=lambda: (conn.sendall(payload_u2c), conn.shutdown(socket.SHUT_WR)), daemon=True)
+                        t_send = threading.Thread(
+                            target=_send_and_shutdown,
+                            args=(conn, payload_u2c),
+                            daemon=True,
+                        )
                         t_send.start()
                         while True:
                             chunk = conn.recv(65536)
@@ -1554,7 +1812,8 @@ Exec={plain_bin} --foo %U
                     with tun:
                         self.assertIn(b" 200 ", head.splitlines()[0])
                         t_cli_send = threading.Thread(
-                            target=lambda: (tun.sendall(payload_c2u), tun.shutdown(socket.SHUT_WR)),
+                            target=_send_and_shutdown,
+                            args=(tun, payload_c2u),
                             daemon=True,
                         )
                         t_cli_send.start()
@@ -1587,7 +1846,9 @@ Exec={plain_bin} --foo %U
                 t_idle = threading.Thread(target=silent_upstream, daemon=True)
                 t_idle.start()
                 try:
-                    with mock.patch.object(dev_ports, "DEV_TUNNEL_IDLE_TIMEOUT_SEC", 0.18):
+                    with mock.patch.object(
+                        dev_ports, "DEV_TUNNEL_IDLE_TIMEOUT_SEC", 0.18
+                    ):
                         tun, head = open_raw_connect(f"/dev/tunnel/{idle_port}")
                         with tun:
                             self.assertIn(b" 200 ", head.splitlines()[0])
@@ -1609,6 +1870,7 @@ Exec={plain_bin} --foo %U
         self.assertFalse(hasattr(guest_launcher, "ALLOCATED_CDP_PORTS"))
         import hi0_guest
         from hi0_guest import atspi_bridge, dev_ports, theme_sync
+
         self.assertIs(guest_launcher.AtspiBridge, atspi_bridge.AtspiBridge)
         self.assertIs(guest_launcher.apply_theme, theme_sync.apply_theme)
         self.assertIs(guest_launcher.discover_dev_ports, dev_ports.discover_dev_ports)
@@ -1648,7 +1910,11 @@ Exec={plain_bin} --foo %U
             ) -> None:
                 self._role = role
                 self._name = name
-                self._states = states if states is not None else ["showing", "visible", "enabled", "sensitive"]
+                self._states = (
+                    states
+                    if states is not None
+                    else ["showing", "visible", "enabled", "sensitive"]
+                )
                 self._bounds = bounds
                 self._children = children or []
                 self._actions = actions or []
@@ -1679,7 +1945,6 @@ Exec={plain_bin} --foo %U
             def get_text_iface(self):
                 if self._on_text_read is not None:
                     self._on_text_read(self._name)
-                return None
 
             def get_action_iface(self):
                 return self._actions if self._actions else None
@@ -1727,13 +1992,26 @@ Exec={plain_bin} --foo %U
 
         return FakeAcc, make_atspi
 
-    def test_atspi_observe_modal_dialogs_first_blocks_background_window_and_keeps_single_dialog(self) -> None:
+    def test_atspi_observe_modal_dialogs_first_blocks_background_window_and_keeps_single_dialog(
+        self,
+    ) -> None:
         FakeAcc, make_atspi = self._make_atspi_stubs()
 
-        bg_btn = FakeAcc("push button", "Background Write", bounds=(40, 40, 120, 32), actions=["click"])
-        main_win = FakeAcc("frame", "LibreOffice Writer", bounds=(0, 0, 1000, 700), children=[bg_btn])
-        save_btn = FakeAcc("push button", "Save", bounds=(200, 180, 90, 32), actions=["click"])
-        cancel_btn = FakeAcc("push button", "Cancel", bounds=(100, 180, 90, 32), actions=["click"])
+        bg_btn = FakeAcc(
+            "push button",
+            "Background Write",
+            bounds=(40, 40, 120, 32),
+            actions=["click"],
+        )
+        main_win = FakeAcc(
+            "frame", "LibreOffice Writer", bounds=(0, 0, 1000, 700), children=[bg_btn]
+        )
+        save_btn = FakeAcc(
+            "push button", "Save", bounds=(200, 180, 90, 32), actions=["click"]
+        )
+        cancel_btn = FakeAcc(
+            "push button", "Cancel", bounds=(100, 180, 90, 32), actions=["click"]
+        )
         modal_dlg = FakeAcc(
             "dialog",
             "Confirm Save",
@@ -1757,7 +2035,9 @@ Exec={plain_bin} --foo %U
         self.assertNotIn("Background Write", names)
 
         # 1b. Same modal dialog MUST still override even when Hub passes window_title of the main window!
-        obs_with_title = bridge.observe(app_filter="libreoffice", window_title="LibreOffice Writer")
+        obs_with_title = bridge.observe(
+            app_filter="libreoffice", window_title="LibreOffice Writer"
+        )
         title_names = [n["name"] for n in obs_with_title["nodes"]]
         self.assertTrue(obs_with_title["modalBlocking"])
         self.assertEqual(obs_with_title.get("modalTitle"), "Confirm Save")
@@ -1765,7 +2045,9 @@ Exec={plain_bin} --foo %U
         self.assertNotIn("Background Write", title_names)
 
         # 1c. Top-level file chooser (even without explicit "modal" state) blocks background window
-        open_btn = FakeAcc("push button", "Open File", bounds=(200, 180, 90, 32), actions=["click"])
+        open_btn = FakeAcc(
+            "push button", "Open File", bounds=(200, 180, 90, 32), actions=["click"]
+        )
         file_chooser = FakeAcc(
             "file chooser",
             "Open Document",
@@ -1774,14 +2056,18 @@ Exec={plain_bin} --foo %U
             children=[open_btn],
         )
         app._children = [main_win, file_chooser]
-        obs_fc = bridge.observe(app_filter="libreoffice", window_title="LibreOffice Writer")
+        obs_fc = bridge.observe(
+            app_filter="libreoffice", window_title="LibreOffice Writer"
+        )
         self.assertTrue(obs_fc["modalBlocking"])
         self.assertEqual(obs_fc.get("modalTitle"), "Open Document")
         self.assertIn("Open File", [n["name"] for n in obs_fc["nodes"]])
         self.assertNotIn("Background Write", [n["name"] for n in obs_fc["nodes"]])
 
         # 1d. Non-modal floating tool dialog (no "modal" state) must NOT hide the main window!
-        palette_btn = FakeAcc("push button", "New Layer", bounds=(20, 40, 80, 28), actions=["click"])
+        palette_btn = FakeAcc(
+            "push button", "New Layer", bounds=(20, 40, 80, 28), actions=["click"]
+        )
         floating_palette = FakeAcc(
             "dialog",
             "Layers Palette",
@@ -1790,12 +2076,16 @@ Exec={plain_bin} --foo %U
             children=[palette_btn],
         )
         app._children = [main_win, floating_palette]
-        obs_float = bridge.observe(app_filter="libreoffice", window_title="LibreOffice Writer")
+        obs_float = bridge.observe(
+            app_filter="libreoffice", window_title="LibreOffice Writer"
+        )
         self.assertFalse(obs_float["modalBlocking"])
         self.assertIn("Background Write", [n["name"] for n in obs_float["nodes"]])
 
         # 2. Nested modal dialog inside a single frame window isolates dialog controls
-        nested_main = FakeAcc("frame", "GIMP", bounds=(0, 0, 1000, 700), children=[bg_btn, modal_dlg])
+        nested_main = FakeAcc(
+            "frame", "GIMP", bounds=(0, 0, 1000, 700), children=[bg_btn, modal_dlg]
+        )
         app._children = [nested_main]
         obs_nested = bridge.observe(app_filter="soffice")
         nested_names = [n["name"] for n in obs_nested["nodes"]]
@@ -1804,7 +2094,12 @@ Exec={plain_bin} --foo %U
         self.assertNotIn("Background Write", nested_names)
 
         # 2b. Non-modal in-window alert banner (e.g. GtkInfoBar without "modal" state) must NOT hide main UI!
-        dismiss_btn = FakeAcc("push button", "Dismiss Banner", bounds=(800, 10, 100, 24), actions=["click"])
+        dismiss_btn = FakeAcc(
+            "push button",
+            "Dismiss Banner",
+            bounds=(800, 10, 100, 24),
+            actions=["click"],
+        )
         info_bar = FakeAcc(
             "alert",
             "Read-only document",
@@ -1812,7 +2107,12 @@ Exec={plain_bin} --foo %U
             bounds=(0, 0, 1000, 36),
             children=[dismiss_btn],
         )
-        banner_main = FakeAcc("frame", "LibreOffice Writer", bounds=(0, 0, 1000, 700), children=[info_bar, bg_btn])
+        banner_main = FakeAcc(
+            "frame",
+            "LibreOffice Writer",
+            bounds=(0, 0, 1000, 700),
+            children=[info_bar, bg_btn],
+        )
         app._children = [banner_main]
         obs_banner = bridge.observe(app_filter="soffice")
         banner_names = [n["name"] for n in obs_banner["nodes"]]
@@ -1826,25 +2126,76 @@ Exec={plain_bin} --foo %U
         self.assertFalse(obs_single["modalBlocking"])
         self.assertIn("Save", [n["name"] for n in obs_single["nodes"]])
 
-    def test_atspi_observe_prunes_offscreen_rows_and_reports_offscreen_skipped(self) -> None:
+    def test_atspi_observe_prunes_offscreen_rows_and_reports_offscreen_skipped(
+        self,
+    ) -> None:
         FakeAcc, make_atspi = self._make_atspi_stubs()
         text_reads: list[str] = []
 
         rows = [
-            FakeAcc("list item", "Visible Row 1", bounds=(10, 40, 300, 28), on_text_read=text_reads.append),
-            FakeAcc("list item", "Visible Row 2", bounds=(10, 80, 300, 28), on_text_read=text_reads.append),
-            FakeAcc("list item", "Scrolled Above", bounds=(10, -120, 300, 28), on_text_read=text_reads.append),
-            FakeAcc("list item", "Scrolled Below 1", bounds=(10, 850, 300, 28), on_text_read=text_reads.append),
-            FakeAcc("list item", "Scrolled Below 2", bounds=(10, 920, 300, 28), on_text_read=text_reads.append),
-            FakeAcc("list item", "Scrolled Below 3", bounds=(10, 1020, 300, 28), on_text_read=text_reads.append),
+            FakeAcc(
+                "list item",
+                "Visible Row 1",
+                bounds=(10, 40, 300, 28),
+                on_text_read=text_reads.append,
+            ),
+            FakeAcc(
+                "list item",
+                "Visible Row 2",
+                bounds=(10, 80, 300, 28),
+                on_text_read=text_reads.append,
+            ),
+            FakeAcc(
+                "list item",
+                "Scrolled Above",
+                bounds=(10, -120, 300, 28),
+                on_text_read=text_reads.append,
+            ),
+            FakeAcc(
+                "list item",
+                "Scrolled Below 1",
+                bounds=(10, 850, 300, 28),
+                on_text_read=text_reads.append,
+            ),
+            FakeAcc(
+                "list item",
+                "Scrolled Below 2",
+                bounds=(10, 920, 300, 28),
+                on_text_read=text_reads.append,
+            ),
+            FakeAcc(
+                "list item",
+                "Scrolled Below 3",
+                bounds=(10, 1020, 300, 28),
+                on_text_read=text_reads.append,
+            ),
         ]
         # Popup menu extending below main window bounds must NOT be pruned as offscreen
-        popup_item = FakeAcc("menu item", "Export as PDF", bounds=(120, 780, 180, 28), actions=["click"])
-        popup_menu = FakeAcc("popup menu", "Context Menu", bounds=(110, 560, 200, 260), children=[popup_item])
+        popup_item = FakeAcc(
+            "menu item", "Export as PDF", bounds=(120, 780, 180, 28), actions=["click"]
+        )
+        popup_menu = FakeAcc(
+            "popup menu",
+            "Context Menu",
+            bounds=(110, 560, 200, 260),
+            children=[popup_item],
+        )
         table = FakeAcc("list box", "Documents", bounds=(0, 0, 800, 600), children=rows)
-        win = FakeAcc("frame", "Text Editor", bounds=(0, 0, 800, 600), children=[table, popup_menu])
-        app = FakeAcc("application", "org.gnome.TextEditor", bounds=(0, 0, 800, 600), children=[win])
-        desktop = FakeAcc("desktop frame", "main", bounds=(0, 0, 1280, 800), children=[app])
+        win = FakeAcc(
+            "frame",
+            "Text Editor",
+            bounds=(0, 0, 800, 600),
+            children=[table, popup_menu],
+        )
+        app = FakeAcc(
+            "application",
+            "org.gnome.TextEditor",
+            bounds=(0, 0, 800, 600),
+            children=[win],
+        )
+        desktop = FakeAcc(
+            "desktop frame", "main", bounds=(0, 0, 1280, 800), children=[app]
+        )
 
         bridge = guest_launcher.AtspiBridge()
         bridge._atspi = make_atspi(desktop)
@@ -1867,22 +2218,41 @@ Exec={plain_bin} --foo %U
 
         # Offscreen container with >120 children must NOT inflate offscreenSkipped for itself
         # and MUST report "child_cap" in truncatedReasons!
-        many_rows = [FakeAcc("list item", f"OffRow {i}", bounds=(10, 900 + i * 30, 200, 24)) for i in range(125)]
-        offscreen_panel = FakeAcc("panel", "Offscreen Holder", bounds=(0, 900, 800, 4000), children=many_rows)
-        win_cap = FakeAcc("frame", "Text Editor", bounds=(0, 0, 800, 600), children=[offscreen_panel])
+        many_rows = [
+            FakeAcc("list item", f"OffRow {i}", bounds=(10, 900 + i * 30, 200, 24))
+            for i in range(125)
+        ]
+        offscreen_panel = FakeAcc(
+            "panel", "Offscreen Holder", bounds=(0, 900, 800, 4000), children=many_rows
+        )
+        win_cap = FakeAcc(
+            "frame", "Text Editor", bounds=(0, 0, 800, 600), children=[offscreen_panel]
+        )
         app._children = [win_cap]
         obs_cap = bridge.observe(app_filter="gnome-text-editor", max_nodes=200)
         self.assertEqual(obs_cap["offscreenSkipped"], 120)
         self.assertIn("child_cap", obs_cap["truncatedReasons"])
 
-    def test_atspi_act_pre_action_identity_recheck_refuses_mutated_role_or_name(self) -> None:
+    def test_atspi_act_pre_action_identity_recheck_refuses_mutated_role_or_name(
+        self,
+    ) -> None:
         FakeAcc, make_atspi = self._make_atspi_stubs()
         invoked: list[str] = []
 
-        btn = FakeAcc("push button", "Delete All", bounds=(20, 20, 100, 30), actions=["click"])
+        btn = FakeAcc(
+            "push button", "Delete All", bounds=(20, 20, 100, 30), actions=["click"]
+        )
         child_lbl = FakeAcc("label", "Save Copy", bounds=(20, 60, 100, 24))
-        lbl_btn = FakeAcc("push button", "", bounds=(20, 60, 120, 30), actions=["click"], children=[child_lbl])
-        win = FakeAcc("frame", "Confirm", bounds=(0, 0, 400, 300), children=[btn, lbl_btn])
+        lbl_btn = FakeAcc(
+            "push button",
+            "",
+            bounds=(20, 60, 120, 30),
+            actions=["click"],
+            children=[child_lbl],
+        )
+        win = FakeAcc(
+            "frame", "Confirm", bounds=(0, 0, 400, 300), children=[btn, lbl_btn]
+        )
         app = FakeAcc("application", "gnome-text-editor", children=[win])
         desktop = FakeAcc("desktop frame", "main", children=[app])
 
@@ -1890,59 +2260,90 @@ Exec={plain_bin} --foo %U
         bridge._atspi = make_atspi(desktop, invoked=invoked)
 
         # Label swapped from Cancel -> Delete All: must refuse without clicking!
-        res_name = bridge.act([0, 0, 0], "click", expected_role="push button", expected_name="Cancel")
+        res_name = bridge.act(
+            [0, 0, 0], "click", expected_role="push button", expected_name="Cancel"
+        )
         self.assertFalse(res_name["ok"])
         self.assertTrue(res_name.get("stale"))
         self.assertEqual(res_name.get("errorCode"), "ELEMENT_MISMATCH")
         self.assertEqual(invoked, [])
 
         # Role changed: must refuse without clicking!
-        res_role = bridge.act([0, 0, 0], "click", expected_role="check box", expected_name="Delete All")
+        res_role = bridge.act(
+            [0, 0, 0], "click", expected_role="check box", expected_name="Delete All"
+        )
         self.assertFalse(res_role["ok"])
         self.assertTrue(res_role.get("stale"))
         self.assertEqual(res_role.get("errorCode"), "ELEMENT_MISMATCH")
         self.assertEqual(invoked, [])
 
         # Expired path: must return stale=True + explicit errorCode="NODE_PATH_EXPIRED"
-        res_expired = bridge.act([0, 99], "click", expected_role="push button", expected_name="Delete All")
+        res_expired = bridge.act(
+            [0, 99], "click", expected_role="push button", expected_name="Delete All"
+        )
         self.assertFalse(res_expired["ok"])
         self.assertTrue(res_expired.get("stale"))
         self.assertEqual(res_expired.get("errorCode"), "NODE_PATH_EXPIRED")
         self.assertEqual(invoked, [])
 
         # Child-label-only button shares exact name resolution between observe() and act()
-        res_lbl_bad = bridge.act([0, 0, 1], "click", expected_role="push button", expected_name="Cancel")
+        res_lbl_bad = bridge.act(
+            [0, 0, 1], "click", expected_role="push button", expected_name="Cancel"
+        )
         self.assertFalse(res_lbl_bad["ok"])
         self.assertEqual(res_lbl_bad.get("errorCode"), "ELEMENT_MISMATCH")
         self.assertEqual(invoked, [])
 
-        res_lbl_ok = bridge.act([0, 0, 1], "click", expected_role="push button", expected_name="Save Copy")
+        res_lbl_ok = bridge.act(
+            [0, 0, 1], "click", expected_role="push button", expected_name="Save Copy"
+        )
         self.assertTrue(res_lbl_ok["ok"])
         self.assertEqual(invoked, ["click"])
 
         # Matching role and name: succeeds normally!
-        res_ok = bridge.act([0, 0, 0], "click", expected_role="push button", expected_name="Delete All")
+        res_ok = bridge.act(
+            [0, 0, 0], "click", expected_role="push button", expected_name="Delete All"
+        )
         self.assertTrue(res_ok["ok"])
         self.assertEqual(invoked, ["click", "click"])
 
-    def test_atspi_input_roles_empty_live_name_mismatch_and_hung_dbus_timeout(self) -> None:
+    def test_atspi_input_roles_empty_live_name_mismatch_and_hung_dbus_timeout(
+        self,
+    ) -> None:
         import time as _time
 
         FakeAcc, make_atspi = self._make_atspi_stubs()
         invoked: list[str] = []
 
         # Text/input roles MUST enforce expected_name and refuse empty live_name bypass
-        entry_named = FakeAcc("entry", "Email", bounds=(20, 20, 200, 30), actions=["click"])
+        entry_named = FakeAcc(
+            "entry", "Email", bounds=(20, 20, 200, 30), actions=["click"]
+        )
         entry_unnamed = FakeAcc("text", "", bounds=(20, 60, 200, 30), actions=["click"])
-        pwd_box = FakeAcc("password text", "API Token", bounds=(20, 100, 200, 30), actions=["click"])
-        search_box = FakeAcc("search box", "Filter", bounds=(20, 140, 200, 30), actions=["click"])
-        doc_text = FakeAcc("document text", "Editor", bounds=(20, 180, 200, 30), actions=["click"])
-        tbl_cell = FakeAcc("table cell", "Cell B2", bounds=(20, 220, 120, 24), actions=["click"])
+        pwd_box = FakeAcc(
+            "password text", "API Token", bounds=(20, 100, 200, 30), actions=["click"]
+        )
+        search_box = FakeAcc(
+            "search box", "Filter", bounds=(20, 140, 200, 30), actions=["click"]
+        )
+        doc_text = FakeAcc(
+            "document text", "Editor", bounds=(20, 180, 200, 30), actions=["click"]
+        )
+        tbl_cell = FakeAcc(
+            "table cell", "Cell B2", bounds=(20, 220, 120, 24), actions=["click"]
+        )
         win = FakeAcc(
             "frame",
             "Form",
             bounds=(0, 0, 400, 400),
-            children=[entry_named, entry_unnamed, pwd_box, search_box, doc_text, tbl_cell],
+            children=[
+                entry_named,
+                entry_unnamed,
+                pwd_box,
+                search_box,
+                doc_text,
+                tbl_cell,
+            ],
         )
         app = FakeAcc("application", "demo-app", children=[win])
         desktop = FakeAcc("desktop frame", "main", children=[app])
@@ -1951,13 +2352,26 @@ Exec={plain_bin} --foo %U
         bridge._atspi = make_atspi(desktop, invoked=invoked)
 
         # Wrong expected_name on each text/input role must be refused with ELEMENT_MISMATCH
-        for idx, role_name in ((0, "entry"), (2, "password text"), (3, "search box"), (4, "document text"), (5, "table cell")):
-            res_bad = bridge.act([0, 0, idx], "click", expected_role=role_name, expected_name="Wrong Label")
+        for idx, role_name in (
+            (0, "entry"),
+            (2, "password text"),
+            (3, "search box"),
+            (4, "document text"),
+            (5, "table cell"),
+        ):
+            res_bad = bridge.act(
+                [0, 0, idx],
+                "click",
+                expected_role=role_name,
+                expected_name="Wrong Label",
+            )
             self.assertFalse(res_bad["ok"], f"Expected mismatch on role {role_name}")
             self.assertEqual(res_bad.get("errorCode"), "ELEMENT_MISMATCH")
 
         # Empty live_name MUST NOT bypass expected_name check!
-        res_empty_live = bridge.act([0, 0, 1], "click", expected_role="text", expected_name="Search")
+        res_empty_live = bridge.act(
+            [0, 0, 1], "click", expected_role="text", expected_name="Search"
+        )
         self.assertFalse(res_empty_live["ok"])
         self.assertEqual(res_empty_live.get("errorCode"), "ELEMENT_MISMATCH")
         self.assertEqual(res_empty_live.get("actualName"), "")
@@ -1974,7 +2388,9 @@ Exec={plain_bin} --foo %U
             )
             for i in range(15)
         ]
-        slow_win = FakeAcc("frame", "Hung App", bounds=(0, 0, 400, 400), children=slow_nodes)
+        slow_win = FakeAcc(
+            "frame", "Hung App", bounds=(0, 0, 400, 400), children=slow_nodes
+        )
         slow_app = FakeAcc("application", "hung-app", children=[slow_win])
         slow_desktop = FakeAcc("desktop frame", "main", children=[slow_app])
         bridge._atspi = make_atspi(slow_desktop)
@@ -1991,12 +2407,11 @@ Exec={plain_bin} --foo %U
         finally:
             bridge._lock.release()
 
-    def test_inspect_environment_parallel_cli_probes_order_fault_isolation_and_cache(self) -> None:
+    def test_inspect_environment_parallel_cli_probes_order_fault_isolation_and_cache(
+        self,
+    ) -> None:
         """inspect_environment probes CURATED_CLI_TOOLS concurrently, preserves order, isolates failures, and caches by PATH."""
-        sample_tools = [
-            (f"tool-{i:02d}", ["--version"])
-            for i in range(12)
-        ]
+        sample_tools = [(f"tool-{i:02d}", ["--version"]) for i in range(12)]
         active = 0
         max_active = 0
         active_lock = threading.Lock()
@@ -2012,8 +2427,7 @@ Exec={plain_bin} --foo %U
             nonlocal active, max_active
             with active_lock:
                 active += 1
-                if active > max_active:
-                    max_active = active
+                max_active = max(max_active, active)
                 run_calls.append(list(cmd))
             try:
                 tool_bin = os.path.basename(cmd[0])
@@ -2023,7 +2437,9 @@ Exec={plain_bin} --foo %U
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.5)
                 if tool_bin == "tool-05":
                     raise OSError("exec failed")
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{tool_bin} 1.2.3\nextra line\n", stderr="")
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"{tool_bin} 1.2.3\nextra line\n", stderr=""
+                )
             finally:
                 with active_lock:
                     active -= 1
@@ -2037,7 +2453,9 @@ Exec={plain_bin} --foo %U
             mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_VALUE", []),
             mock.patch.object(guest_launcher.shutil, "which", side_effect=fake_which),
             mock.patch.object(guest_launcher.subprocess, "run", side_effect=fake_run),
-            mock.patch.object(guest_launcher.time, "monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch.object(
+                guest_launcher.time, "monotonic", side_effect=lambda: fake_now[0]
+            ),
             mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
         ):
             env1 = guest_launcher.inspect_environment()
@@ -2051,7 +2469,9 @@ Exec={plain_bin} --foo %U
                 self.assertNotIn("dpkg-query", os.path.basename(cmd[0]))
 
             cli_tools = env1["cliTools"]
-            self.assertEqual([t["name"] for t in cli_tools], [name for name, _ in sample_tools])
+            self.assertEqual(
+                [t["name"] for t in cli_tools], [name for name, _ in sample_tools]
+            )
             by_name = {t["name"]: t for t in cli_tools}
             self.assertEqual(by_name["tool-00"]["version"], "tool-00 1.2.3")
             self.assertTrue(by_name["tool-00"]["installed"])
@@ -2083,7 +2503,9 @@ Exec={plain_bin} --foo %U
                 guest_launcher.inspect_environment()
                 self.assertEqual(len(run_calls), 33)
 
-    def test_inspect_environment_in_process_dpkg_and_sockets_and_missing_fallbacks(self) -> None:
+    def test_inspect_environment_in_process_dpkg_and_sockets_and_missing_fallbacks(
+        self,
+    ) -> None:
         """inspect_environment reads dpkg count and listening sockets in-process without ss/dpkg-query."""
         import socket
         import struct
@@ -2112,29 +2534,43 @@ Exec={plain_bin} --foo %U
 
         with open(proc_tcp, "w", encoding="utf-8") as f:
             f.write(header)
-            f.write(f"   0: {ipv4_hex('0.0.0.0', 22)} 00000000:0000 0A 0:0 0:0 0 0 0 20001\n")
-            f.write(f"   1: {ipv4_hex('127.0.0.1', 3000)} 00000000:0000 0A 0:0 0:0 0 1000 0 20002\n")
+            f.write(
+                f"   0: {ipv4_hex('0.0.0.0', 22)} 00000000:0000 0A 0:0 0:0 0 0 0 20001\n"
+            )
+            f.write(
+                f"   1: {ipv4_hex('127.0.0.1', 3000)} 00000000:0000 0A 0:0 0:0 0 1000 0 20002\n"
+            )
         with open(proc_tcp6, "w", encoding="utf-8") as f:
             f.write(header)
-            f.write(f"   0: {ipv6_hex('::1', 4001)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20003\n")
-            f.write(f"   1: {ipv6_hex('::', 48081)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20004\n")
+            f.write(
+                f"   0: {ipv6_hex('::1', 4001)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20003\n"
+            )
+            f.write(
+                f"   1: {ipv6_hex('::', 48081)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20004\n"
+            )
 
         # Create fake /proc/<pid> entries for 20002 (node) and 20003 (python3); leave 20001/20004 unmapped
         for pid_str, ino, comm in (("1234", 20002, "node"), ("5678", 20003, "python3")):
             fd_dir = os.path.join(proc_root, pid_str, "fd")
             os.makedirs(fd_dir, exist_ok=True)
             os.symlink(f"socket:[{ino}]", os.path.join(fd_dir, "3"))
-            with open(os.path.join(proc_root, pid_str, "comm"), "w", encoding="utf-8") as f:
+            with open(
+                os.path.join(proc_root, pid_str, "comm"), "w", encoding="utf-8"
+            ) as f:
                 f.write(f"{comm}\n")
-            with open(os.path.join(proc_root, pid_str, "cmdline"), "wb") as f:
-                f.write(f"{comm}\x00--serve\x00".encode("utf-8"))
+            with open(os.path.join(proc_root, pid_str, "cmdline"), "wb") as bf:
+                bf.write(f"{comm}\x00--serve\x00".encode())
 
         with (
             mock.patch.object(guest_launcher, "CURATED_CLI_TOOLS", []),
             mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_KEY", None),
             mock.patch.object(guest_launcher, "_DPKG_CACHE_KEY", None),
-            mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", dpkg_status, create=True),
-            mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6), create=True),
+            mock.patch.object(
+                guest_launcher, "DPKG_STATUS_PATH", dpkg_status, create=True
+            ),
+            mock.patch.object(
+                guest_launcher, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6), create=True
+            ),
             mock.patch.object(guest_launcher, "PROC_ROOT", proc_root, create=True),
             mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
         ):
@@ -2169,14 +2605,23 @@ Exec={plain_bin} --foo %U
             f.write(header)
             for idx in range(30):
                 port = 5000 + idx
-                f.write(f"   {idx}: {ipv4_hex('127.0.0.1', port)} 00000000:0000 0A 0:0 0:0 0 1000 0 {30000 + idx}\n")
+                f.write(
+                    f"   {idx}: {ipv4_hex('127.0.0.1', port)} 00000000:0000 0A 0:0 0:0 0 1000 0 {30000 + idx}\n"
+                )
 
         with (
             mock.patch.object(guest_launcher, "CURATED_CLI_TOOLS", []),
             mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_KEY", None),
-            mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (many_tcp,), create=True),
+            mock.patch.object(
+                guest_launcher, "PROC_NET_TCP_PATHS", (many_tcp,), create=True
+            ),
             mock.patch.object(guest_launcher, "PROC_ROOT", proc_root, create=True),
-            mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", os.path.join(self.tmp.name, "missing-dpkg"), create=True),
+            mock.patch.object(
+                guest_launcher,
+                "DPKG_STATUS_PATH",
+                os.path.join(self.tmp.name, "missing-dpkg"),
+                create=True,
+            ),
             mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
         ):
             env_many = guest_launcher.inspect_environment()
@@ -2191,11 +2636,24 @@ Exec={plain_bin} --foo %U
             mock.patch.object(
                 guest_launcher,
                 "PROC_NET_TCP_PATHS",
-                (os.path.join(self.tmp.name, "no-tcp"), os.path.join(self.tmp.name, "no-tcp6")),
+                (
+                    os.path.join(self.tmp.name, "no-tcp"),
+                    os.path.join(self.tmp.name, "no-tcp6"),
+                ),
                 create=True,
             ),
-            mock.patch.object(guest_launcher, "PROC_ROOT", os.path.join(self.tmp.name, "no-proc"), create=True),
-            mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", os.path.join(self.tmp.name, "no-dpkg"), create=True),
+            mock.patch.object(
+                guest_launcher,
+                "PROC_ROOT",
+                os.path.join(self.tmp.name, "no-proc"),
+                create=True,
+            ),
+            mock.patch.object(
+                guest_launcher,
+                "DPKG_STATUS_PATH",
+                os.path.join(self.tmp.name, "no-dpkg"),
+                create=True,
+            ),
             mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
         ):
             env_missing = guest_launcher.inspect_environment()
@@ -2204,7 +2662,9 @@ Exec={plain_bin} --foo %U
             self.assertEqual(env_missing["services"], [])
             self.assertEqual(env_missing["systemPackageCount"], 0)
 
-    def test_token_file_and_fd_loading_refuses_symlinks_and_scrubs_environ(self) -> None:
+    def test_token_file_and_fd_loading_refuses_symlinks_and_scrubs_environ(
+        self,
+    ) -> None:
         token_val = "file-loaded-secret-token-123456"
         token_path = os.path.join(self.tmp.name, "launcher.token")
         with open(token_path, "w", encoding="utf-8") as f:
@@ -2230,7 +2690,10 @@ Exec={plain_bin} --foo %U
                 self.assertNotIn("HI0_LAUNCHER_TOKEN", os.environ)
                 self.assertNotIn("HI0_LAUNCHER_TOKEN_FILE", os.environ)
                 self.assertNotIn("HI0_LAUNCHER_TOKEN_UNLINK", os.environ)
-                self.assertFalse(os.path.exists(token_path), "Token file must be unlinked when unlink=1")
+                self.assertFalse(
+                    os.path.exists(token_path),
+                    "Token file must be unlinked when unlink=1",
+                )
 
             # FD loading reads token from pipe and closes FD
             r_fd, w_fd = os.pipe()
@@ -2243,7 +2706,9 @@ Exec={plain_bin} --foo %U
         finally:
             guest_launcher.reset_launcher_token_cache()
 
-    def test_auth_proxy_unix_backend_so_peercred_and_proc_environ_isolation(self) -> None:
+    def test_auth_proxy_unix_backend_so_peercred_and_proc_environ_isolation(
+        self,
+    ) -> None:
         import socket
         import subprocess
         import time
@@ -2259,14 +2724,17 @@ Exec={plain_bin} --foo %U
                 seen_headers.append({k.lower(): v for k, v in self.headers.items()})
                 self._send_json(200, {"ok": True, "waylandReady": True})
 
-        backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(sock_path, RecordingBackendHandler)
+        backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(
+            sock_path, RecordingBackendHandler
+        )
         backend_srv.allowed_peer_uid = os.geteuid()
         backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
         backend_thread.start()
 
-        proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.AuthProxyHandler)
-        proxy_srv.daemon_threads = True
-        setattr(proxy_srv, "backend_socket", sock_path)
+        proxy_srv = guest_launcher.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = sock_path
         proxy_port = proxy_srv.server_address[1]
         proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
         proxy_thread.start()
@@ -2282,7 +2750,9 @@ Exec={plain_bin} --foo %U
 
             # Unauthenticated request -> 403
             with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
-                urllib.request.urlopen(f"http://127.0.0.1:{proxy_port}/health", timeout=5)
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{proxy_port}/health", timeout=5
+                )
             self.assertEqual(ctx_unauth.exception.code, 403)
 
             # Authenticated request -> 200 and X-Hi0-Launcher-Token stripped before reaching backend
@@ -2330,7 +2800,10 @@ Exec={plain_bin} --foo %U
         child_env["HI0_GUEST_LAUNCHER_PORT"] = str(live_port)
         child_env["HI0_LAUNCHER_TOKEN_FILE"] = live_tok_file
         child_env["HI0_LAUNCHER_TOKEN_UNLINK"] = "1"
-        launcher_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guest_launcher.py")
+        launcher_script = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "guest_launcher.py",
+        )
         proc = subprocess.Popen(
             [sys.executable, launcher_script],
             env=child_env,
@@ -2343,20 +2816,25 @@ Exec={plain_bin} --foo %U
             ready = False
             while time.monotonic() < deadline:
                 try:
-                    urllib.request.urlopen(f"http://127.0.0.1:{live_port}/health", timeout=1)
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{live_port}/health", timeout=1
+                    )
                 except urllib.error.HTTPError as err:
                     if err.code == 403:
                         ready = True
                         break
                 except OSError:
                     time.sleep(0.05)
-            self.assertTrue(ready, "Standalone guest_launcher.py did not start and return 403 unauthenticated")
+            self.assertTrue(
+                ready,
+                "Standalone guest_launcher.py did not start and return 403 unauthenticated",
+            )
 
             # Verify /proc/<pid>/environ does NOT contain HI0_LAUNCHER_TOKEN or the token value
             proc_env_path = f"/proc/{proc.pid}/environ"
             if os.path.exists(proc_env_path):
-                with open(proc_env_path, "rb") as f:
-                    raw_env = f.read().decode("utf-8", errors="ignore")
+                with open(proc_env_path, "rb") as env_f:
+                    raw_env = env_f.read().decode("utf-8", errors="ignore")
                 self.assertNotIn("HI0_LAUNCHER_TOKEN=", raw_env)
                 self.assertNotIn(live_token, raw_env)
 
@@ -2379,9 +2857,12 @@ Exec={plain_bin} --foo %U
         import time as _time
 
         FakeAcc, make_atspi = self._make_atspi_stubs()
+        fake_acc_base: Any = FakeAcc
 
-        class InstrumentedAcc(FakeAcc):
-            def __init__(self, counter: dict[str, int], *args, delay_sec: float = 0.0, **kwargs):
+        class InstrumentedAcc(fake_acc_base):  # type: ignore[valid-type, misc]
+            def __init__(
+                self, counter: dict[str, int], *args, delay_sec: float = 0.0, **kwargs
+            ):
                 super().__init__(*args, **kwargs)
                 self._counter = counter
                 self._delay_sec = delay_sec
@@ -2434,7 +2915,13 @@ Exec={plain_bin} --foo %U
                 self._bump("get_process_id")
                 return super().get_process_id()
 
-        def build_tree(counter: dict[str, int], fanout: int, depth: int, delay_sec: float = 0.0, prefix: str = "L"):
+        def build_tree(
+            counter: dict[str, int],
+            fanout: int,
+            depth: int,
+            delay_sec: float = 0.0,
+            prefix: str = "L",
+        ):
             if depth == 1:
                 return [
                     InstrumentedAcc(
@@ -2453,7 +2940,13 @@ Exec={plain_bin} --foo %U
                     "panel",
                     "",
                     bounds=(0, 0, 800, 600),
-                    children=build_tree(counter, fanout, depth - 1, delay_sec=delay_sec, prefix=f"{prefix}{i}"),
+                    children=build_tree(
+                        counter,
+                        fanout,
+                        depth - 1,
+                        delay_sec=delay_sec,
+                        prefix=f"{prefix}{i}",
+                    ),
                     delay_sec=delay_sec,
                 )
                 for i in range(fanout)
@@ -2471,8 +2964,16 @@ Exec={plain_bin} --foo %U
             children=build_tree(wide_counts, 12, 3, delay_sec=0.0005),
             delay_sec=0.0005,
         )
-        wide_app = InstrumentedAcc(wide_counts, "application", "wide-app", children=[wide_win], delay_sec=0.0005)
-        wide_desktop = InstrumentedAcc(wide_counts, "desktop frame", "main", children=[wide_app], delay_sec=0.0005)
+        wide_app = InstrumentedAcc(
+            wide_counts,
+            "application",
+            "wide-app",
+            children=[wide_win],
+            delay_sec=0.0005,
+        )
+        wide_desktop = InstrumentedAcc(
+            wide_counts, "desktop frame", "main", children=[wide_app], delay_sec=0.0005
+        )
         bridge._atspi = make_atspi(wide_desktop)
 
         t0 = _time.monotonic()
@@ -2480,7 +2981,11 @@ Exec={plain_bin} --foo %U
         elapsed_wide = _time.monotonic() - t0
         self.assertTrue(obs_wide_timeout["truncated"])
         self.assertIn("timeout", obs_wide_timeout["truncatedReasons"])
-        self.assertLess(elapsed_wide, 0.25, f"observe overran timeout_sec=0.05 (took {elapsed_wide:.3f}s)")
+        self.assertLess(
+            elapsed_wide,
+            0.25,
+            f"observe overran timeout_sec=0.05 (took {elapsed_wide:.3f}s)",
+        )
         self.assertLess(wide_counts["__total__"], 500)
 
         # 2. Wide 12x12x12 tree without timeout MUST cap modal probes and still walk_bfs to return controls
@@ -2492,10 +2997,16 @@ Exec={plain_bin} --foo %U
             bounds=(0, 0, 800, 600),
             children=build_tree(fast_wide_counts, 12, 3),
         )
-        fast_wide_app = InstrumentedAcc(fast_wide_counts, "application", "wide-fast", children=[fast_wide_win])
-        fast_wide_desktop = InstrumentedAcc(fast_wide_counts, "desktop frame", "main", children=[fast_wide_app])
+        fast_wide_app = InstrumentedAcc(
+            fast_wide_counts, "application", "wide-fast", children=[fast_wide_win]
+        )
+        fast_wide_desktop = InstrumentedAcc(
+            fast_wide_counts, "desktop frame", "main", children=[fast_wide_app]
+        )
         bridge._atspi = make_atspi(fast_wide_desktop)
-        obs_wide_fast = bridge.observe(app_filter="wide-fast", max_nodes=40, timeout_sec=2.0)
+        obs_wide_fast = bridge.observe(
+            app_filter="wide-fast", max_nodes=40, timeout_sec=2.0
+        )
         self.assertEqual(len(obs_wide_fast["nodes"]), 40)
         self.assertNotIn("timeout", obs_wide_fast["truncatedReasons"])
 
@@ -2542,7 +3053,12 @@ Exec={plain_bin} --foo %U
             "panel",
             "Top Section",
             bounds=(0, 0, 800, 600),
-            children=[deep_pure_panel, focusable_panel, non_showing_btn, clickable_deep_panel],
+            children=[
+                deep_pure_panel,
+                focusable_panel,
+                non_showing_btn,
+                clickable_deep_panel,
+            ],
         )
         layout_children = [depth2_panel, *build_tree(layout_counts, 6, 3)]
         win_main = InstrumentedAcc(
@@ -2560,13 +3076,28 @@ Exec={plain_bin} --foo %U
             bounds=(0, 0, 800, 600),
             children=build_tree(layout_counts, 6, 2),
         )
-        other_app = InstrumentedAcc(layout_counts, "application", "other-app", pid=999, children=[])
-        target_app = InstrumentedAcc(layout_counts, "application", "layout-app", pid=4321, children=[win_main, win_secondary])
-        layout_desktop = InstrumentedAcc(layout_counts, "desktop frame", "main", children=[other_app, target_app])
+        other_app = InstrumentedAcc(
+            layout_counts, "application", "other-app", pid=999, children=[]
+        )
+        target_app = InstrumentedAcc(
+            layout_counts,
+            "application",
+            "layout-app",
+            pid=4321,
+            children=[win_main, win_secondary],
+        )
+        layout_desktop = InstrumentedAcc(
+            layout_counts, "desktop frame", "main", children=[other_app, target_app]
+        )
         bridge._atspi = make_atspi(layout_desktop)
 
         # Trigger PID miss -> name miss -> window_title fallback pass to verify single desktop enumeration
-        obs_layout = bridge.observe(app_filter="unmatched-name", window_title="Primary Workspace", pid=1111, max_nodes=80)
+        obs_layout = bridge.observe(
+            app_filter="unmatched-name",
+            window_title="Primary Workspace",
+            pid=1111,
+            max_nodes=80,
+        )
         layout_names = [n["name"] for n in obs_layout["nodes"]]
         self.assertEqual(len(obs_layout["nodes"]), 80)
         self.assertIn("Deep Action", layout_names)
@@ -2594,14 +3125,28 @@ Exec={plain_bin} --foo %U
         self.assertLess(layout_counts["__total__"], 1500)
 
         # 4. Query search MUST bypass both pure-layout and non-showing skips
-        obs_query_panel = bridge.observe(app_filter="layout-app", query="Clickable Layout")
-        self.assertEqual([n["name"] for n in obs_query_panel["nodes"]], ["Clickable Layout"])
+        obs_query_panel = bridge.observe(
+            app_filter="layout-app", query="Clickable Layout"
+        )
+        self.assertEqual(
+            [n["name"] for n in obs_query_panel["nodes"]], ["Clickable Layout"]
+        )
         self.assertGreater(deep_pure_panel.method_calls.get("get_name", 0), 0)
-        obs_query_hidden = bridge.observe(app_filter="layout-app", query="Unmapped Button")
-        self.assertEqual([n["name"] for n in obs_query_hidden["nodes"]], ["Unmapped Button"])
+        obs_query_hidden = bridge.observe(
+            app_filter="layout-app", query="Unmapped Button"
+        )
+        self.assertEqual(
+            [n["name"] for n in obs_query_hidden["nodes"]], ["Unmapped Button"]
+        )
 
         # 5. Nested modal dialog detection remains intact with caching + probe cap
-        modal_ok = InstrumentedAcc(layout_counts, "push button", "Confirm Modal", bounds=(100, 100, 80, 28), actions=["click"])
+        modal_ok = InstrumentedAcc(
+            layout_counts,
+            "push button",
+            "Confirm Modal",
+            bounds=(100, 100, 80, 28),
+            actions=["click"],
+        )
         nested_modal = InstrumentedAcc(
             layout_counts,
             "dialog",
@@ -2617,8 +3162,12 @@ Exec={plain_bin} --foo %U
             bounds=(0, 0, 800, 600),
             children=[deep_panel_child, nested_modal],
         )
-        modal_app = InstrumentedAcc(layout_counts, "application", "modal-app", children=[modal_host])
-        modal_desktop = InstrumentedAcc(layout_counts, "desktop frame", "main", children=[modal_app])
+        modal_app = InstrumentedAcc(
+            layout_counts, "application", "modal-app", children=[modal_host]
+        )
+        modal_desktop = InstrumentedAcc(
+            layout_counts, "desktop frame", "main", children=[modal_app]
+        )
         bridge._atspi = make_atspi(modal_desktop)
         obs_modal = bridge.observe(app_filter="modal-app")
         self.assertTrue(obs_modal["modalBlocking"])
