@@ -1,7 +1,5 @@
-import io
 import json
 import os
-import shutil
 import sys
 import tempfile
 import threading
@@ -16,6 +14,7 @@ if CONTAINER_DIR not in sys.path:
     sys.path.insert(0, CONTAINER_DIR)
 
 import guest_launcher  # noqa: E402
+from hi0_guest import atspi_bridge, dev_ports  # noqa: E402
 
 
 class GuestLauncherTests(unittest.TestCase):
@@ -46,7 +45,7 @@ class GuestLauncherTests(unittest.TestCase):
             mock.patch.object(guest_launcher, "FIREWALL_STATUS_PATH", self.fw_path),
             mock.patch.object(guest_launcher, "PROCESSES", {}),
             mock.patch.object(guest_launcher, "RETIRED_PROCS", []),
-            mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (), create=True),
+            mock.patch.object(dev_ports, "PROC_NET_TCP_PATHS", ()),
         ]
         for p in self.patches:
             p.start()
@@ -368,10 +367,10 @@ Exec={py_bin}
         self.assertEqual(guest_launcher._parse_proc_stat_state("208 (foot) R 1 208"), "R")
 
     def test_atspi_app_matches_wayland_appid_to_atspi_name(self) -> None:
-        self.assertTrue(guest_launcher._atspi_app_matches("org.gnome.TextEditor", "gnome-text-editor"))
-        self.assertTrue(guest_launcher._atspi_app_matches("gnome-text-editor", "gnome-text-editor"))
-        self.assertTrue(guest_launcher._atspi_app_matches("org.gnome.Papers", "papers"))
-        self.assertFalse(guest_launcher._atspi_app_matches("org.gnome.Papers", "gnome-text-editor"))
+        self.assertTrue(atspi_bridge._atspi_app_matches("org.gnome.TextEditor", "gnome-text-editor"))
+        self.assertTrue(atspi_bridge._atspi_app_matches("gnome-text-editor", "gnome-text-editor"))
+        self.assertTrue(atspi_bridge._atspi_app_matches("org.gnome.Papers", "papers"))
+        self.assertFalse(atspi_bridge._atspi_app_matches("org.gnome.Papers", "gnome-text-editor"))
 
     def test_is_running_skips_cli_and_uses_exact_comm_match(self) -> None:
         with mock.patch("subprocess.run") as run_mock:
@@ -1259,8 +1258,8 @@ Exec={plain_bin} --foo %U
             f.write(f"   2: {ipv6_hex('fe80::1', 4002)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10006\n")
             f.write(f"   3: {ipv6_hex('::ffff:192.168.64.2', 4003)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10007\n")
 
-        with mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6), create=True):
-            binds = {e["port"]: e["bind"] for e in guest_launcher._parse_proc_net_listen_inodes()}
+        with mock.patch.object(dev_ports, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6)):
+            binds = {e["port"]: e["bind"] for e in dev_ports._parse_proc_net_listen_inodes()}
         self.assertEqual(
             binds,
             {
@@ -1587,7 +1586,7 @@ Exec={plain_bin} --foo %U
                 t_idle = threading.Thread(target=silent_upstream, daemon=True)
                 t_idle.start()
                 try:
-                    with mock.patch.object(guest_launcher, "DEV_TUNNEL_IDLE_TIMEOUT_SEC", 0.18, create=True):
+                    with mock.patch.object(dev_ports, "DEV_TUNNEL_IDLE_TIMEOUT_SEC", 0.18):
                         tun, head = open_raw_connect(f"/dev/tunnel/{idle_port}")
                         with tun:
                             self.assertIn(b" 200 ", head.splitlines()[0])

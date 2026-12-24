@@ -1595,15 +1595,7 @@ CURATED_CLI_TOOLS = [
 ]
 
 
-from hi0_guest.theme_sync import (
-    _copy_theme_asset,
-    _discover_foot_ptys,
-    _parse_foot_osc_palette,
-    _resolve_theme_asset,
-    _sync_foot_ptys_osc,
-    _update_gtk_ini_dark,
-    apply_theme,
-)
+from hi0_guest.theme_sync import apply_theme
 
 MAX_VENV_METADATA_BYTES = 64 * 1024
 MAX_VENV_PACKAGES = 2000
@@ -1912,27 +1904,10 @@ def set_clipboard(text: str) -> dict:
         return {"ok": False, "error": str(err)}
 
 
-from hi0_guest.atspi_bridge import (
-    AtspiBridge,
-    _ATSPI_ALIAS_GROUPS,
-    _ATSPI_REVERSE_DNS_TLDS,
-    _atspi_app_matches,
-    _atspi_candidate_tokens,
-    _atspi_title_matches,
-    _normalize_atspi_title,
-    _normalize_atspi_token,
-    _strip_atspi_suffixes,
-)
+from hi0_guest.atspi_bridge import AtspiBridge
 from hi0_guest.dev_ports import (
-    DEV_TUNNEL_IDLE_TIMEOUT_SEC,
-    PROC_NET_TCP_PATHS,
-    _DEV_PORT_RESERVED,
     _is_allowed_dev_port,
-    _map_inodes_to_processes,
-    _parse_proc_net_bind_ip,
-    _parse_proc_net_listen_inodes,
     _relay_bidirectional_sockets,
-    _slugify_dev_alias,
     discover_dev_ports,
 )
 
