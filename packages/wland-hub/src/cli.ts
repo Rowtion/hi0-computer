@@ -44,28 +44,30 @@ async function main() {
   const preferredDisplayPort = Number(process.env.HI0_VM_DISPLAY_PORT ?? (cloudLocal ? 48080 : 18080));
   const preferredLauncherPort = Number(process.env.HI0_VM_LAUNCHER_PORT ?? (cloudLocal ? 48081 : 18081));
 
-  let displayPort: number;
-  let launcherPort: number;
-  if (cloudLocal) {
-    displayPort = preferredDisplayPort;
-    launcherPort = preferredLauncherPort;
-  } else {
-    const probeVm = createVmDriver({
-      vmName,
-      image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
-      baseDataDir,
-      workspaceDir: initialSpace.spaceDir,
-    });
-    const livePorts = await probeVm.inspectRunningMappedPorts().catch(() => null);
+  const vm = createVmDriver({
+    vmName,
+    image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
+    displayPort: preferredDisplayPort,
+    launcherPort: preferredLauncherPort,
+    baseDataDir,
+    workspaceDir: initialSpace.spaceDir,
+    linkedFolders: initialSpace.linkedFolders,
+    localMode: cloudLocal,
+  });
 
+  let initialVmRunning: boolean | undefined;
+  if (!cloudLocal) {
+    const livePorts = await vm.inspectRunningMappedPorts().catch(() => null);
     if (livePorts) {
-      displayPort = livePorts.displayPort;
-      launcherPort = livePorts.launcherPort;
+      vm.setMappedPorts(livePorts.displayPort, livePorts.launcherPort);
+      initialVmRunning = true;
     } else {
+      initialVmRunning = vm.getCachedVmRunning() ?? false;
       const reserved = new Set<number>([port]);
-      displayPort = await findAvailableLocalPort(preferredDisplayPort, { exclude: reserved });
+      const displayPort = await findAvailableLocalPort(preferredDisplayPort, { exclude: reserved });
       reserved.add(displayPort);
-      launcherPort = await findAvailableLocalPort(preferredLauncherPort, { exclude: reserved });
+      const launcherPort = await findAvailableLocalPort(preferredLauncherPort, { exclude: reserved });
+      vm.setMappedPorts(displayPort, launcherPort);
       if (displayPort !== preferredDisplayPort || launcherPort !== preferredLauncherPort) {
         console.log(
           `[hi0-hub] host VM ports auto-assigned display=${displayPort} launcher=${launcherPort}`,
@@ -73,17 +75,6 @@ async function main() {
       }
     }
   }
-
-  const vm = createVmDriver({
-    vmName,
-    image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
-    displayPort,
-    launcherPort,
-    baseDataDir,
-    workspaceDir: initialSpace.spaceDir,
-    linkedFolders: initialSpace.linkedFolders,
-    localMode: cloudLocal,
-  });
 
   const bootstrap = cloudLocal
     ? undefined
@@ -115,6 +106,7 @@ async function main() {
     initialControllerClientId: 'local-console',
     autoYieldOnAgentTask: true,
     vm,
+    initialVmRunning,
     bootstrap,
     cftInstaller,
   });
