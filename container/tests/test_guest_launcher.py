@@ -3717,6 +3717,291 @@ print(json.dumps({{
             server.shutdown()
             server.server_close()
 
+    def test_wayland_socket_live_probe_rejects_stale_socket_and_accepts_listening(
+        self,
+    ) -> None:
+        import socket
+
+        sock_path = os.path.join(self.tmp.name, "wayland-0")
+
+        # 1. Missing socket -> False
+        with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+            self.assertFalse(guest_launcher.is_wayland_socket_ready())
+            self.assertFalse(guest_launcher.status_payload()["waylandReady"])
+
+        # 2. Stale socket file left on disk after server crash -> False
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(sock_path)
+        stale.close()
+        self.assertTrue(os.path.exists(sock_path))
+        with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+            self.assertFalse(guest_launcher.is_wayland_socket_ready())
+            self.assertFalse(guest_launcher.status_payload()["waylandReady"])
+        os.unlink(sock_path)
+
+        # 3. Actively listening AF_UNIX socket -> True
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        try:
+            with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+                self.assertTrue(guest_launcher.is_wayland_socket_ready())
+                self.assertTrue(guest_launcher.status_payload()["waylandReady"])
+        finally:
+            srv.close()
+
+        # 4. After listener closes, stale socket file again reports False
+        with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+            self.assertFalse(guest_launcher.is_wayland_socket_ready())
+            self.assertFalse(guest_launcher.status_payload()["waylandReady"])
+
+    def test_reap_confirmed_orphan_zombies_is_thread_safe_under_concurrent_calls(
+        self,
+    ) -> None:
+        my_pid = os.getpid()
+        fake_pids = [900001, 900002, 900003]
+        reaped_pids: list[int] = []
+        reaped_lock = threading.Lock()
+        errors: list[BaseException] = []
+        active_entries = set(fake_pids)
+
+        def fake_listdir(path: str) -> list[str]:
+            if path == "/proc":
+                return [str(p) for p in list(active_entries)]
+            return []
+
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if (
+                isinstance(path, str)
+                and path.startswith("/proc/")
+                and path.endswith("/stat")
+            ):
+                pid_str = path.split("/")[2]
+                return mock.mock_open(
+                    read_data=f"{pid_str} (zombie) Z {my_pid} 1 1 0\n"
+                )()
+            return real_open(path, *args, **kwargs)
+
+        def fake_waitpid(pid: int, _opts: int) -> tuple[int, int]:
+            with reaped_lock:
+                if pid in active_entries:
+                    active_entries.remove(pid)
+                    reaped_pids.append(pid)
+                    return pid, 0
+            raise ChildProcessError
+
+        with guest_launcher._ORPHAN_ZOMBIE_LOCK:
+            guest_launcher._ORPHAN_ZOMBIE_CANDIDATES.clear()
+
+        try:
+            with (
+                mock.patch("os.listdir", side_effect=fake_listdir),
+                mock.patch("builtins.open", side_effect=fake_open),
+                mock.patch("os.waitpid", side_effect=fake_waitpid),
+            ):
+                barrier = threading.Barrier(8)
+
+                def worker() -> None:
+                    try:
+                        barrier.wait()
+                        for _ in range(10):
+                            guest_launcher._reap_confirmed_orphan_zombies()
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+                    self.assertFalse(t.is_alive())
+        finally:
+            with guest_launcher._ORPHAN_ZOMBIE_LOCK:
+                guest_launcher._ORPHAN_ZOMBIE_CANDIDATES.clear()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(reaped_pids), fake_pids)
+
+    def test_http_client_timeout_returns_408_on_stalled_bodies_without_breaking_connect(
+        self,
+    ) -> None:
+        import socket
+        import time
+
+        token_val = "timeout-test-token-123456"
+
+        class FastTimeoutHandler(guest_launcher.Handler):
+            timeout = 0.25
+
+        class FastTimeoutAuthProxyHandler(guest_launcher.AuthProxyHandler):
+            timeout = 0.25
+
+        # 1. Direct Handler: stalled POST body -> 408, while healthy GET succeeds
+        direct_srv = ThreadingHTTPServer(("127.0.0.1", 0), FastTimeoutHandler)
+        direct_srv.daemon_threads = True
+        direct_port = direct_srv.server_address[1]
+        direct_thread = threading.Thread(target=direct_srv.serve_forever, daemon=True)
+        direct_thread.start()
+
+        # 2. AuthProxyHandler -> Unix backend: stalled POST body -> 408
+        backend_sock = os.path.join(self.tmp.name, "timeout-backend.sock")
+        backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(
+            backend_sock, FastTimeoutHandler
+        )
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = guest_launcher.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), FastTimeoutAuthProxyHandler
+        )
+        proxy_srv.backend_socket = backend_sock
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        # 3. Upstream echo server for CONNECT tunnel longer than 0.25s HTTP timeout
+        up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv.bind(("127.0.0.1", 0))
+        up_srv.listen(4)
+        up_port = up_srv.getsockname()[1]
+
+        def slow_echo_upstream() -> None:
+            conn, _ = up_srv.accept()
+            with conn:
+                data = conn.recv(1024)
+                if data:
+                    time.sleep(0.5)
+                    conn.sendall(b"ECHO:" + data)
+
+        t_up = threading.Thread(target=slow_echo_upstream, daemon=True)
+        t_up.start()
+
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": token_val}):
+                for target_port in (direct_port, proxy_port):
+                    with socket.create_connection(
+                        ("127.0.0.1", target_port), timeout=5.0
+                    ) as s:
+                        s.settimeout(3.0)
+                        # Claim Content-Length: 100 but only send 2 bytes and stall
+                        s.sendall(
+                            (
+                                "POST /theme HTTP/1.1\r\n"
+                                "Host: 127.0.0.1\r\n"
+                                f"X-Hi0-Launcher-Token: {token_val}\r\n"
+                                "Content-Type: application/json\r\n"
+                                "Content-Length: 100\r\n"
+                                "\r\n"
+                                "{}"
+                            ).encode("ascii")
+                        )
+                        resp_bytes = s.recv(4096)
+                    self.assertIn(b" 408 ", resp_bytes.splitlines()[0])
+
+                # Healthy request still succeeds immediately
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/health",
+                    headers={"X-Hi0-Launcher-Token": token_val},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # Long-lived CONNECT tunnel outlives the 0.25s HTTP socket timeout
+                with socket.create_connection(
+                    ("127.0.0.1", proxy_port), timeout=5.0
+                ) as tun:
+                    tun.settimeout(3.0)
+                    tun.sendall(
+                        (
+                            f"CONNECT /dev/tunnel/{up_port} HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\n"
+                            f"X-Hi0-Launcher-Token: {token_val}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head = bytearray()
+                    while not head.endswith(b"\r\n\r\n"):
+                        ch = tun.recv(1)
+                        if not ch:
+                            break
+                        head.extend(ch)
+                    self.assertIn(b" 200 ", bytes(head).splitlines()[0])
+                    tun.sendall(b"keepalive-past-http-timeout")
+                    reply = tun.recv(1024)
+                    self.assertEqual(reply, b"ECHO:keepalive-past-http-timeout")
+        finally:
+            up_srv.close()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+            direct_srv.shutdown()
+            direct_srv.server_close()
+
+    def test_auth_proxy_exits_cleanly_on_shutdown_pipe_eof(self) -> None:
+        import socket
+        import subprocess
+        import time
+
+        tok_file = os.path.join(self.tmp.name, "eof.token")
+        with open(tok_file, "w", encoding="utf-8") as f:
+            f.write("eof-shutdown-token-1234\n")
+        os.chmod(tok_file, 0o600)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(r_fd, True)
+        env = {k: v for k, v in os.environ.items() if k != "HI0_LAUNCHER_TOKEN"}
+        env["HI0_GUEST_LAUNCHER_PORT"] = str(port)
+        env["HI0_LAUNCHER_TOKEN_FILE"] = tok_file
+        env["HI0_LAUNCHER_TOKEN_UNLINK"] = "1"
+        env["HI0_AUTH_PROXY_SHUTDOWN_FD"] = str(r_fd)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                os.path.join(CONTAINER_DIR, "guest_launcher.py"),
+                "--auth-proxy",
+                "--backend-socket",
+                os.path.join(self.tmp.name, "unused-backend.sock"),
+            ],
+            env=env,
+            pass_fds=(r_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        os.close(r_fd)
+        try:
+            # Wait until --auth-proxy is listening on its TCP port
+            deadline = time.monotonic() + 5.0
+            listening = False
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        listening = True
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            self.assertTrue(listening, "--auth-proxy failed to start listening")
+            self.assertFalse(os.path.exists(tok_file))
+
+            # Closing write end of shutdown pipe must cause --auth-proxy to exit cleanly
+            os.close(w_fd)
+            w_fd = -1
+            rc = proc.wait(timeout=5.0)
+            self.assertEqual(rc, 0)
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

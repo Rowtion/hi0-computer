@@ -1027,25 +1027,7 @@ if [ -z "$(ls -A /usr/lib/*/dri 2>/dev/null || true)" ]; then
   export GSK_RENDERER=cairo
 fi
 
-exec dbus-run-session -- sh -c '
-  set -eu
-  if [ -x /usr/libexec/at-spi-bus-launcher ]; then
-    /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/hi0-atspi.log 2>&1 &
-    sleep 0.2
-    dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
-    dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
-  fi
-
-  wlandr --profile session --lodpi --host 0.0.0.0 --port "${HI0_DISPLAY_PORT:-48080}" --display wayland-0 --xwayland off >/tmp/hi0-wlandr.log 2>&1 &
-
-  i=0
-  while [ ! -S /run/hi0-gui/wayland-0 ] && [ "$i" -lt 100 ]; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-
-  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
-'
+exec dbus-run-session -- env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/hi0_guest/session_supervisor.py --wayland-socket /run/hi0-gui/wayland-0 --display-port "${HI0_DISPLAY_PORT:-48080}" --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
 
@@ -1055,28 +1037,52 @@ if [ -n "$_WSL_CGROUP_DIR" ] && [ -w "${_WSL_CGROUP_DIR}/cgroup.procs" ]; then
   printf '%s\n' "$$" > "${_WSL_CGROUP_DIR}/cgroup.procs" 2>/dev/null || true
 fi
 
+# Create an anonymous shutdown pipe coupling PID 1 / session_supervisor (FD 4 write-end)
+# and UID 1001 --auth-proxy (FD 5 read-end). The FIFO is unlinked immediately so no path
+# remains on disk: PID 1 exit closes FD 4 (EOF on FD 5 -> --auth-proxy exits), and
+# --auth-proxy death closes FD 5 (POLLERR on FD 4 -> session_supervisor fails fast).
+_AUTH_PROXY_PIPE="/run/hi0-auth-proxy-shutdown.$$.fifo"
+rm -f "$_AUTH_PROXY_PIPE"
+mkfifo -m 0600 "$_AUTH_PROXY_PIPE"
+exec 3<>"$_AUTH_PROXY_PIPE"
+exec 4>"$_AUTH_PROXY_PIPE"
+exec 5<"$_AUTH_PROXY_PIPE"
+exec 3>&-
+rm -f "$_AUTH_PROXY_PIPE"
+
 # Start the capability-dropped hi0launcher (UID 1001) auth gatekeeper before dropping
 # PID 1 to UID 1000 (guiuser). The gatekeeper reads /run/hi0-launcher.token once, unlinks
 # it, validates X-Hi0-Launcher-Token, and forwards authenticated requests to the guiuser
 # Unix socket backend (which verifies SO_PEERCRED UID 1001).
-setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock python3 /usr/local/lib/hi0/guest_launcher.py --auth-proxy >/run/hi0-launcher-auth.log 2>&1 &
+setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock HI0_AUTH_PROXY_SHUTDOWN_FD=5 python3 /usr/local/lib/hi0/guest_launcher.py --auth-proxy 4>&- >/run/hi0-launcher-auth.log 2>&1 &
+exec 5<&-
+export HI0_AUTH_PROXY_WATCH_FD=4
 
 # Plan A: Permanently drop CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF (uid/gid 1000)
 # WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process
 # in the container (not even PID 1 or sudo root) retains CAP_NET_ADMIN / CAP_NET_RAW / CAP_SYS_ADMIN.
-# Reap all reparented orphan/zombie processes cleanly as PID 1 via tini.
+# Reap all reparented orphan/zombie processes cleanly as PID 1 via tini -s -g (process group signaling).
 if command -v tini >/dev/null 2>&1; then
-  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- tini -s -- /bin/sh /run/hi0-gui-session.sh
+  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- tini -s -g -- /bin/sh /run/hi0-gui-session.sh
 fi
 
 exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- python3 -c '
 import os, signal, subprocess, sys
-child = subprocess.Popen(["/bin/sh", "/run/hi0-gui-session.sh"])
+watch_raw = (os.environ.get("HI0_AUTH_PROXY_WATCH_FD") or "").strip()
+pass_fds = (int(watch_raw),) if watch_raw.isdigit() else ()
+child = subprocess.Popen(
+    ["/bin/sh", "/run/hi0-gui-session.sh"],
+    start_new_session=True,
+    pass_fds=pass_fds,
+)
 def _forward(sig, _frame):
     try:
-        child.send_signal(sig)
+        os.killpg(child.pid, sig)
     except OSError:
-        pass
+        try:
+            child.send_signal(sig)
+        except OSError:
+            pass
 for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(_s, _forward)
 exit_code = 0
