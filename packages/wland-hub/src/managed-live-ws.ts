@@ -19,8 +19,9 @@ import {
   sanitizeLiveTranscriptText,
   shouldAutoGroundDashboardGoal,
   splitProgressiveOutputDeltas,
+  StreamingHi0UiFenceExtractor,
+  StreamingLiveTranscriptSanitizer,
   stripVoiceChatbotButtons,
-  wrapCanonicalHi0UiMarkdownFence,
   type GeminiLiveStageExtras,
   type Hi0SystemControlPatch,
   type IntelligentUiSynthesisRequest,
@@ -51,7 +52,7 @@ import {
   type LiveReflexVmLike,
   type RawDomPageSummary,
 } from './managed-live-reflex.js';
-import { redactSecretText } from './redaction.js';
+import { redactSecretText, StreamingSecretRedactor } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import {
   resolveCleanSearchSourceDomain,
@@ -785,6 +786,7 @@ export function createManagedLiveWebSocketController(
 
   const handleClientConnection = async (clientWs: WebSocket, url: URL): Promise<void> => {
     const binaryAudioOut = url.searchParams.get('binary') === '1';
+    let clientSupportsDeltaTranscript = url.searchParams.get('transcriptDelta') === '1';
     const requestedTransport: 'webrtc' | 'websocket' =
       url.searchParams.get('transport')?.trim().toLowerCase() === 'webrtc'
         ? 'webrtc'
@@ -982,7 +984,13 @@ export function createManagedLiveWebSocketController(
     let lastPersistedAssistantTranscript = '';
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
-    const rollingOutputByQuery = new Map<string, string>();
+    interface RollingOutputTranscriptState {
+      redactor: StreamingSecretRedactor;
+      sanitizer: StreamingLiveTranscriptSanitizer;
+      emittedChunks: string[];
+      accumulatedText: string;
+    }
+    const rollingOutputByQuery = new Map<string, RollingOutputTranscriptState>();
     const discoveredSourcesByUrl = new Map<string, { label: string; url: string; domain: string }>();
     const discoveredPageSummariesByUrl = new Map<string, SynthesizableStageSource>();
     const rollingMicChunks: Buffer[] = [];
@@ -1042,7 +1050,7 @@ export function createManagedLiveWebSocketController(
       250,
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
     );
-    const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 36);
+    const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 0);
 
     const emitLiveActivity = (
       phase: 'browsing' | 'synthesizing' | 'idle',
@@ -1907,16 +1915,18 @@ export function createManagedLiveWebSocketController(
               }
             }
 
-            let lastFencedText = '';
+            const emittedUiChunks: string[] = [];
             let finalFencedText = '';
 
             if (synthMode === 'dashboard') {
+              const fenceExtractor = new StreamingHi0UiFenceExtractor();
+              const streamRedactor = new StreamingSecretRedactor();
               try {
                 const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
                   ...synthReq,
                   outputId,
                   signal: synthAbort.signal,
-                  onDelta: (_delta, accumulated) => {
+                  onDelta: (rawDelta) => {
                     if (
                       cleanedUp ||
                       synthAbort.signal.aborted ||
@@ -1924,31 +1934,34 @@ export function createManagedLiveWebSocketController(
                     ) {
                       return;
                     }
-                    const fenced = redactSecretText(
-                      wrapCanonicalHi0UiMarkdownFence(accumulated, false),
+                    const fencedDelta = fenceExtractor.push(rawDelta);
+                    if (!fencedDelta) return;
+                    const safeDelta = streamRedactor.push(fencedDelta);
+                    if (!safeDelta) return;
+                    emittedUiChunks.push(safeDelta);
+                    sendClientJson(
+                      {
+                        type: 'live.output',
+                        sessionId: synthesisSessionId,
+                        outputId,
+                        kind: 'hi0-ui',
+                        ...(cleanTitle ? { title: cleanTitle } : {}),
+                        status: 'streaming',
+                        delta: safeDelta,
+                        final: false,
+                        timestamp: Date.now(),
+                      },
+                      'droppable',
                     );
-                    if (!fenced || fenced === lastFencedText) return;
-                    const deltaChunk = fenced.startsWith(lastFencedText)
-                      ? fenced.slice(lastFencedText.length)
-                      : fenced;
-                    lastFencedText = fenced;
-                    streamedOutputState = { id: outputId, emittedText: fenced };
-                    sendClientJson({
-                      type: 'live.output',
-                      sessionId: synthesisSessionId,
-                      outputId,
-                      kind: 'hi0-ui',
-                      ...(cleanTitle ? { title: cleanTitle } : {}),
-                      status: 'streaming',
-                      delta: deltaChunk,
-                      ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-                      final: false,
-                      timestamp: Date.now(),
-                    });
                   },
                 });
 
                 if (cleanedUp || synthAbort.signal.aborted) return;
+
+                const flushedDelta = streamRedactor.flush();
+                if (flushedDelta) {
+                  emittedUiChunks.push(flushedDelta);
+                }
 
                 const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
                 let parsedDoc = null;
@@ -2022,6 +2035,7 @@ export function createManagedLiveWebSocketController(
               emitLiveActivity('idle');
             }
 
+            const lastEmittedUiText = emittedUiChunks.join('');
             sendClientJson({
               type: 'live.output',
               sessionId: synthesisSessionId,
@@ -2029,9 +2043,9 @@ export function createManagedLiveWebSocketController(
               kind: 'hi0-ui',
               ...(cleanTitle ? { title: cleanTitle } : {}),
               status: 'completed',
-              delta: finalFencedText.startsWith(lastFencedText)
-                ? finalFencedText.slice(lastFencedText.length)
-                : finalFencedText,
+              delta: finalFencedText.startsWith(lastEmittedUiText)
+                ? finalFencedText.slice(lastEmittedUiText.length)
+                : '',
               text: finalFencedText,
               ...(cardSources.length > 0 ? { sources: cardSources } : {}),
               final: true,
@@ -2105,6 +2119,23 @@ export function createManagedLiveWebSocketController(
           const suffixToStream = canAppendIncremental
             ? cleanMarkdown.slice(accumulated.length)
             : cleanMarkdown;
+
+          if (outputIntervalMs <= 0) {
+            streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+            sendClientJson({
+              type: 'live.output',
+              sessionId: activeSessionId,
+              outputId: output.id,
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              delta: suffixToStream.trim() ? suffixToStream : '',
+              text: cleanMarkdown,
+              final: true,
+              ...(savedPath ? { savedOutputPath: savedPath } : {}),
+              timestamp: Date.now(),
+            });
+            return savedPath ? { savedOutputPath: savedPath } : {};
+          }
+
           const chunks = splitProgressiveOutputDeltas(suffixToStream, 96, {
             preserveLeadingWhitespace: canAppendIncremental,
           });
@@ -2125,7 +2156,7 @@ export function createManagedLiveWebSocketController(
             return savedPath ? { savedOutputPath: savedPath } : {};
           }
 
-          if (chunks.length === 1 || outputIntervalMs <= 0) {
+          if (chunks.length === 1) {
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
             sendClientJson({
               type: 'live.output',
@@ -2319,10 +2350,13 @@ export function createManagedLiveWebSocketController(
 
     const flushPendingAssistantTranscripts = (): void => {
       if (rollingOutputByQuery.size === 0) return;
-      for (const [, pendingText] of Array.from(rollingOutputByQuery.entries())) {
-        const finalSpoken = sanitizeLiveTranscriptText(redactSecretText(pendingText), {
-          trim: true,
-        });
+      for (const [, state] of Array.from(rollingOutputByQuery.entries())) {
+        const flushedRedacted = state.redactor.flush();
+        const tailFromRedactor = flushedRedacted ? state.sanitizer.push(flushedRedacted) : '';
+        const flushedSanitized = state.sanitizer.flush();
+        if (tailFromRedactor) state.emittedChunks.push(tailFromRedactor);
+        if (flushedSanitized) state.emittedChunks.push(flushedSanitized);
+        const finalSpoken = state.emittedChunks.join('').trim();
         if (finalSpoken && finalSpoken !== lastPersistedAssistantTranscript) {
           lastPersistedAssistantTranscript = finalSpoken;
           try {
@@ -2643,12 +2677,43 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.transcript.output': {
           const qid = ev.queryId ?? 'default';
-          const cleanDelta = sanitizeLiveTranscriptText(redactSecretText(ev.delta));
-          const prev = rollingOutputByQuery.get(qid) ?? '';
-          const nextText = prev + cleanDelta;
-          const cleanFull = sanitizeLiveTranscriptText(nextText, { trim: true });
+          let state = rollingOutputByQuery.get(qid);
+          if (!state) {
+            state = {
+              redactor: new StreamingSecretRedactor(),
+              sanitizer: new StreamingLiveTranscriptSanitizer(),
+              emittedChunks: [],
+              accumulatedText: '',
+            };
+            rollingOutputByQuery.set(qid, state);
+          }
+
+          let cleanDelta = '';
+          const redactedChunk = state.redactor.push(ev.delta);
+          if (redactedChunk) {
+            cleanDelta += state.sanitizer.push(redactedChunk);
+          }
+          if (ev.final) {
+            const flushedRedacted = state.redactor.flush();
+            if (flushedRedacted) {
+              cleanDelta += state.sanitizer.push(flushedRedacted);
+            }
+            const flushedSanitized = state.sanitizer.flush();
+            if (flushedSanitized) {
+              cleanDelta += flushedSanitized;
+            }
+          }
+
+          if (cleanDelta) {
+            state.emittedChunks.push(cleanDelta);
+            if (!clientSupportsDeltaTranscript) {
+              state.accumulatedText += cleanDelta;
+            }
+          }
+
           if (ev.final) {
             rollingOutputByQuery.delete(qid);
+            const cleanFull = state.emittedChunks.join('').trim();
             if (cleanFull && cleanFull !== lastPersistedAssistantTranscript) {
               lastPersistedAssistantTranscript = cleanFull;
               try {
@@ -2660,21 +2725,45 @@ export function createManagedLiveWebSocketController(
                 // Non-fatal
               }
             }
-          } else {
-            rollingOutputByQuery.set(qid, nextText);
-          }
-          if (!cleanDelta && !cleanFull && !ev.final) {
+            sendClientJson({
+              type: 'transcript.output',
+              sessionId: activeSessionId,
+              queryId: qid,
+              delta: cleanDelta,
+              text: cleanFull,
+              final: true,
+              timestamp: ev.timestamp,
+            });
             return;
           }
-          sendClientJson({
-            type: 'transcript.output',
-            sessionId: activeSessionId,
-            queryId: qid,
-            delta: cleanDelta,
-            text: cleanFull,
-            final: ev.final,
-            timestamp: ev.timestamp,
-          });
+
+          if (!cleanDelta) {
+            return;
+          }
+
+          if (clientSupportsDeltaTranscript) {
+            sendClientJson(
+              {
+                type: 'transcript.output',
+                sessionId: activeSessionId,
+                queryId: qid,
+                delta: cleanDelta,
+                final: false,
+                timestamp: ev.timestamp,
+              },
+              'droppable',
+            );
+          } else {
+            sendClientJson({
+              type: 'transcript.output',
+              sessionId: activeSessionId,
+              queryId: qid,
+              delta: cleanDelta,
+              text: state.accumulatedText.trim(),
+              final: false,
+              timestamp: ev.timestamp,
+            });
+          }
           return;
         }
         case 'audio.barge_in': {
@@ -3087,6 +3176,10 @@ export function createManagedLiveWebSocketController(
           channels: 1,
           timestamp: Date.now(),
         });
+      } else if (msgType === 'live.capabilities') {
+        if (typeof parsed.deltaTranscript === 'boolean') {
+          clientSupportsDeltaTranscript = parsed.deltaTranscript;
+        }
       } else if (msgType === 'audio.interrupt') {
         transport.interruptOutput();
       } else if (msgType === 'voice.switch' && typeof parsed.voice === 'string') {
