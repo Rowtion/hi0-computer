@@ -21,6 +21,7 @@ import {
 import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
 import { pipeline, Transform } from 'node:stream';
+import { listenServerSafely } from './emitter-lifecycle.js';
 import {
   isPathEqualOrInside,
   normalizeComparablePath,
@@ -1238,12 +1239,9 @@ export function createWorkspacePreviewController(
       }
     });
 
-    await new Promise<void>((resolveListen, rejectListen) => {
-      srv.once('error', rejectListen);
-      srv.listen(0, '127.0.0.1', () => {
-        srv.off('error', rejectListen);
-        resolveListen();
-      });
+    await listenServerSafely(srv, 0, '127.0.0.1', {
+      subsystem: 'workspace-preview',
+      operation: 'http-server',
     });
 
     const addr = srv.address() as AddressInfo | null;

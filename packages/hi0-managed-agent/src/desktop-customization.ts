@@ -5,7 +5,7 @@ import {
   compileStreamingHi0Ui,
   normalizeHi0UiDocument,
   type Hi0UiDocument,
-} from './intelligent-ui-spec.js';
+} from '@hi0/protocol/intelligent-ui';
 
 export type AgentOrbPreset =
   | 'ink'

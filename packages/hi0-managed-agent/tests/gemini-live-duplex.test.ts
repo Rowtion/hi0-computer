@@ -24,7 +24,7 @@ import {
   LIVE_VOICE_SYSTEM_INSTRUCTION,
   type GeminiLiveToolCallTelemetry,
 } from '../src/gemini-live-duplex.js';
-import { compileStreamingHi0Ui } from '../src/intelligent-ui-spec.js';
+import { compileStreamingHi0Ui } from '@hi0/protocol/intelligent-ui';
 import {
   buildDeliverableMarkdownFilename,
   normalizeLiveVisualOutputInput,

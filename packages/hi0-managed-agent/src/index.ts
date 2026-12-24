@@ -35,7 +35,7 @@ export {
   type GeminiLiveStageExtras,
   type LiveWebSocketLike,
 } from './gemini-live-duplex.js';
-export { normalizeHi0UiDocument } from './intelligent-ui-spec.js';
+export { normalizeHi0UiDocument } from '@hi0/protocol/intelligent-ui';
 export {
   buildDeliverableMarkdownFilename,
   splitProgressiveOutputDeltas,
@@ -65,6 +65,7 @@ export {
 export {
   createSandboxKernelTools,
   MAX_IMAGE_FILE_BYTES,
+  MAX_TOOL_RESULT_BYTES,
   type SandboxExecutionBackend,
   type SandboxImageAttachment,
   type SandboxToolActivityEvent,

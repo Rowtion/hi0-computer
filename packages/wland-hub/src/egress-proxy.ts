@@ -9,6 +9,11 @@ import {
 import { BlockList, connect as netConnect, isIP, type Socket } from 'node:net';
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
 import type { Duplex } from 'node:stream';
+import {
+  guardProxySocket,
+  listenServerSafely,
+  logEmitterError,
+} from './emitter-lifecycle.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
 import type { VmRuntimeKind } from './platform.js';
 
@@ -753,12 +758,9 @@ export class HostEgressProxy {
 
     const server = this.createListenerServer('container');
 
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(this.requestedPort, this.bindHost, () => {
-        server.off('error', reject);
-        resolve();
-      });
+    await listenServerSafely(server, this.requestedPort, this.bindHost, {
+      subsystem: 'egress-proxy',
+      operation: 'container-listener',
     });
 
     const addr = server.address();
@@ -782,12 +784,9 @@ export class HostEgressProxy {
     const listenPort = port ?? this.requestedBrowserPort;
     const server = this.createListenerServer('browser');
 
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(listenPort, '127.0.0.1', () => {
-        server.off('error', reject);
-        resolve();
-      });
+    await listenServerSafely(server, listenPort, '127.0.0.1', {
+      subsystem: 'egress-proxy',
+      operation: 'browser-listener',
     });
 
     const addr = server.address();
@@ -840,12 +839,9 @@ export class HostEgressProxy {
         : 0;
     const tryListen = async (bindPort: number): Promise<Server> => {
       const srv = this.createListenerServer('container');
-      await new Promise<void>((resolve, reject) => {
-        srv.once('error', reject);
-        srv.listen(bindPort, cleanHost, () => {
-          srv.off('error', reject);
-          resolve();
-        });
+      await listenServerSafely(srv, bindPort, cleanHost, {
+        subsystem: 'egress-proxy',
+        operation: 'gateway-listener',
       });
       return srv;
     };
@@ -1109,9 +1105,21 @@ export class HostEgressProxy {
     head: Buffer,
     source: EgressViolationSource = 'container',
   ): Promise<void> {
+    const clientGuard = guardProxySocket(clientSocket, {
+      subsystem: 'egress-proxy',
+      operation: 'connect.client-socket',
+      detail: `source=${source}`,
+    });
+
     const parsed = parseConnectAuthority(req.url ?? '');
     if (!parsed) {
-      clientSocket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        } catch {
+          // Ignore write failure on closing socket
+        }
+      }
       clientSocket.destroy();
       return;
     }
@@ -1140,9 +1148,15 @@ export class HostEgressProxy {
     if (clientSocket.destroyed) return;
     if (!decision.ok) {
       const phrase = decision.status === 502 ? 'Bad Gateway' : decision.status === 400 ? 'Bad Request' : 'Forbidden';
-      clientSocket.write(
-        `HTTP/1.1 ${decision.status} ${phrase}\r\nX-Hi0-Proxy-Error: ${sanitizeViolationText(decision.message, 120)}\r\nConnection: close\r\n\r\n`,
-      );
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.write(
+            `HTTP/1.1 ${decision.status} ${phrase}\r\nX-Hi0-Proxy-Error: ${sanitizeViolationText(decision.message, 120)}\r\nConnection: close\r\n\r\n`,
+          );
+        } catch {
+          // Ignore write failure on closing socket
+        }
+      }
       clientSocket.destroy();
       return;
     }
@@ -1155,12 +1169,39 @@ export class HostEgressProxy {
     });
     this.activeSockets.add(upstream);
     upstream.once('close', () => this.activeSockets.delete(upstream));
-    upstream.setTimeout(30_000, () => upstream.destroy());
+    clientGuard.setPeer(upstream);
 
     let connected = false;
+    guardProxySocket(
+      upstream,
+      {
+        subsystem: 'egress-proxy',
+        operation: 'connect.upstream-socket',
+        detail: `source=${source}`,
+      },
+      {
+        peer: clientSocket,
+        onError: () => {
+          if (!connected && !clientSocket.destroyed) {
+            try {
+              clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+            } catch {
+              // Ignore write failure on closing socket
+            }
+          }
+        },
+      },
+    );
+
+    upstream.setTimeout(30_000, () => upstream.destroy());
+
     upstream.once('connect', () => {
       connected = true;
       upstream.setTimeout(0);
+      if (clientSocket.destroyed) {
+        upstream.destroy();
+        return;
+      }
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head && head.length > 0) {
         upstream.write(head);
@@ -1169,14 +1210,6 @@ export class HostEgressProxy {
       clientSocket.pipe(upstream);
     });
 
-    upstream.once('error', () => {
-      if (!connected && !clientSocket.destroyed) {
-        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-      }
-      clientSocket.destroy();
-    });
-
-    clientSocket.once('error', () => upstream.destroy());
     clientSocket.once('close', () => upstream.destroy());
   }
 
@@ -1186,6 +1219,12 @@ export class HostEgressProxy {
     head: Buffer,
     source: EgressViolationSource = 'container',
   ): Promise<void> {
+    const clientGuard = guardProxySocket(clientSocket, {
+      subsystem: 'egress-proxy',
+      operation: 'upgrade.client-socket',
+      detail: `source=${source}`,
+    });
+
     const reject403 = () => {
       try {
         if (!clientSocket.destroyed) {
@@ -1254,12 +1293,39 @@ export class HostEgressProxy {
     });
     this.activeSockets.add(upstream);
     upstream.once('close', () => this.activeSockets.delete(upstream));
-    upstream.setTimeout(30_000, () => upstream.destroy());
+    clientGuard.setPeer(upstream);
 
     let connected = false;
+    guardProxySocket(
+      upstream,
+      {
+        subsystem: 'egress-proxy',
+        operation: 'upgrade.upstream-socket',
+        detail: `source=${source}`,
+      },
+      {
+        peer: clientSocket,
+        onError: () => {
+          if (!connected && !clientSocket.destroyed) {
+            try {
+              clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+            } catch {
+              // Ignore
+            }
+          }
+        },
+      },
+    );
+
+    upstream.setTimeout(30_000, () => upstream.destroy());
+
     upstream.once('connect', () => {
       connected = true;
       upstream.setTimeout(0);
+      if (clientSocket.destroyed) {
+        upstream.destroy();
+        return;
+      }
       const lines: string[] = [`GET ${targetUrl.pathname}${targetUrl.search} HTTP/1.1`];
       let hasHost = false;
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
@@ -1291,18 +1357,6 @@ export class HostEgressProxy {
       clientSocket.pipe(upstream);
     });
 
-    upstream.once('error', () => {
-      if (!connected && !clientSocket.destroyed) {
-        try {
-          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-        } catch {
-          // Ignore
-        }
-      }
-      clientSocket.destroy();
-    });
-
-    clientSocket.once('error', () => upstream.destroy());
     clientSocket.once('close', () => upstream.destroy());
   }
 
@@ -1430,8 +1484,57 @@ export class HostEgressProxy {
       },
       (upRes) => {
         activeUpRes = upRes;
+        guardProxySocket(
+          upRes,
+          {
+            subsystem: 'egress-proxy',
+            operation: 'http-forward.upstream-response',
+            detail: `source=${source}`,
+          },
+          {
+            peer: upReq,
+            onError: () => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.destroy();
+              }
+            },
+          },
+        );
+        if (res.destroyed || res.writableEnded) {
+          upRes.destroy();
+          return;
+        }
         res.writeHead(upRes.statusCode ?? 502, upRes.headers);
         upRes.pipe(res);
+      },
+    );
+
+    guardProxySocket(
+      req,
+      {
+        subsystem: 'egress-proxy',
+        operation: 'http-forward.client-request',
+        detail: `source=${source}`,
+      },
+      {
+        peer: upReq,
+        onError: () => {
+          activeUpRes?.destroy();
+        },
+      },
+    );
+    guardProxySocket(
+      res,
+      {
+        subsystem: 'egress-proxy',
+        operation: 'http-forward.client-response',
+        detail: `source=${source}`,
+      },
+      {
+        peer: upReq,
+        onError: () => {
+          activeUpRes?.destroy();
+        },
       },
     );
 
@@ -1442,7 +1545,16 @@ export class HostEgressProxy {
       }
     });
 
-    upReq.once('error', () => {
+    upReq.once('error', (err) => {
+      logEmitterError(
+        {
+          subsystem: 'egress-proxy',
+          operation: 'http-forward.upstream-request',
+          detail: `source=${source}`,
+        },
+        err,
+      );
+      activeUpRes?.destroy();
       if (!res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Upstream connection failed');

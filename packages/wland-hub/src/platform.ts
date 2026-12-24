@@ -4,6 +4,7 @@ import { realpath as realpathAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
+import { spawnDetachedSafely } from './emitter-lifecycle.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -55,14 +56,19 @@ export function buildHostToolEnv(
     return { ...baseEnv };
   }
   const currentPath = baseEnv.PATH ?? '';
-  const pathPrefix = '/opt/homebrew/bin:/usr/local/bin';
-  return {
-    ...baseEnv,
-    PATH: currentPath.includes('/opt/homebrew/bin')
+  const pathEntries = currentPath.split(delimiter).filter(Boolean);
+  const missingDirs = ['/opt/homebrew/bin', '/usr/local/bin'].filter(
+    (dir) => !pathEntries.includes(dir),
+  );
+  const nextPath =
+    missingDirs.length === 0
       ? currentPath
       : currentPath
-        ? `${pathPrefix}${delimiter}${currentPath}`
-        : pathPrefix,
+        ? `${missingDirs.join(delimiter)}${delimiter}${currentPath}`
+        : missingDirs.join(delimiter);
+  return {
+    ...baseEnv,
+    PATH: nextPath,
   };
 }
 
@@ -260,18 +266,34 @@ export async function openExternalUrlOnHost(
   await run('xdg-open', [safeUrl], { timeout: 5_000 });
 }
 
+export interface KillProcessTreeOptions {
+  /** Whether the child was spawned with `detached: true` on POSIX (has its own process group). */
+  detached?: boolean;
+  /** Grace period in ms between SIGTERM and SIGKILL on POSIX (default: 1500). */
+  graceMs?: number;
+}
+
 export function killProcessTree(
   child: ChildProcess,
   platform: NodeJS.Platform = process.platform,
+  options?: KillProcessTreeOptions,
 ): void {
   const pid = child.pid;
   if (platform === 'win32' && typeof pid === 'number' && pid > 0) {
     try {
-      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      killer.unref();
+      spawnDetachedSafely(
+        'taskkill',
+        ['/PID', String(pid), '/T', '/F'],
+        {
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+        {
+          subsystem: 'platform',
+          operation: 'kill-process-tree-taskkill',
+          detail: `pid=${pid}`,
+        },
+      );
     } catch {
       // Fallback below
     }
@@ -282,19 +304,246 @@ export function killProcessTree(
     }
     return;
   }
-  try {
-    child.kill('SIGTERM');
-    const forceTimer = setTimeout(() => {
+
+  const sendPosixSignal = (signal: NodeJS.Signals): void => {
+    if (options?.detached && typeof pid === 'number' && pid > 0) {
       try {
-        child.kill('SIGKILL');
+        process.kill(-pid, signal);
+        return;
       } catch {
-        // Ignore
+        // Fall back to signaling the direct child if process-group signaling fails
       }
-    }, 1500);
-    forceTimer.unref();
-  } catch {
-    // Ignore
+    }
+    try {
+      child.kill(signal);
+    } catch {
+      // Ignore
+    }
+  };
+
+  sendPosixSignal('SIGTERM');
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
   }
+
+  const graceMs = Math.max(0, options?.graceMs ?? 1500);
+  const forceTimer = setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    sendPosixSignal('SIGKILL');
+  }, graceMs);
+  forceTimer.unref();
+
+  child.once('exit', () => {
+    clearTimeout(forceTimer);
+  });
+}
+
+export interface HostCommandOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  timeout?: number;
+  maxBuffer?: number;
+  encoding?: 'utf8' | 'buffer';
+  windowsHide?: boolean;
+  stdin?: string | Buffer;
+  killGraceMs?: number;
+  detached?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface HostCommandError extends Error {
+  code?: number | string | null;
+  signal?: NodeJS.Signals | null;
+  killed?: boolean;
+  timedOut?: boolean;
+  stdout?: string | Buffer;
+  stderr?: string | Buffer;
+}
+
+export function execHostCommand(
+  file: string,
+  args: readonly string[],
+  options: HostCommandOptions & { encoding: 'buffer' },
+): Promise<{ stdout: Buffer; stderr: Buffer }>;
+export function execHostCommand(
+  file: string,
+  args?: readonly string[],
+  options?: HostCommandOptions & { encoding?: 'utf8' },
+): Promise<{ stdout: string; stderr: string }>;
+export function execHostCommand(
+  file: string,
+  args?: readonly string[],
+  options?: HostCommandOptions,
+): Promise<{ stdout: string | Buffer; stderr: string | Buffer }>;
+export function execHostCommand(
+  file: string,
+  args: readonly string[] = [],
+  options: HostCommandOptions = {},
+): Promise<{ stdout: string | Buffer; stderr: string | Buffer }> {
+  const toAbortError = (reason: unknown): Error =>
+    reason instanceof Error
+      ? reason
+      : Object.assign(new Error('The operation was aborted'), {
+          name: 'AbortError',
+          code: 'ABORT_ERR',
+        });
+
+  if (options.signal?.aborted) {
+    return Promise.reject(toAbortError(options.signal.reason));
+  }
+
+  const timeoutMs = options.timeout ?? 60_000;
+  const maxBuffer = options.maxBuffer ?? 4 * 1024 * 1024;
+  const encoding = options.encoding ?? 'utf8';
+  const hasStdin = options.stdin !== undefined;
+  const useDetached = options.detached ?? process.platform !== 'win32';
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(file, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      windowsHide: options.windowsHide ?? true,
+      detached: useDetached,
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const decodeOutput = (chunks: Buffer[]): string | Buffer => {
+      const combined = Buffer.concat(chunks);
+      return encoding === 'buffer' ? combined : combined.toString('utf8');
+    };
+
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      killProcessTree(child, process.platform, {
+        detached: useDetached,
+        graceMs: options.killGraceMs,
+      });
+      child.unref();
+      rejectPromise(toAbortError(options.signal?.reason));
+    };
+
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      options.signal?.removeEventListener('abort', onAbort);
+    };
+
+    if (options.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        killProcessTree(child, process.platform, {
+          detached: useDetached,
+          graceMs: options.killGraceMs,
+        });
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+
+        const timeoutErr = new Error(
+          `Command "${file}" timed out after ${timeoutMs}ms`,
+        ) as HostCommandError;
+        timeoutErr.code = 'ETIMEDOUT';
+        timeoutErr.killed = true;
+        timeoutErr.timedOut = true;
+        timeoutErr.stdout = decodeOutput(stdoutChunks);
+        timeoutErr.stderr = decodeOutput(stderrChunks);
+        rejectPromise(timeoutErr);
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    child.stdout?.on('error', () => {
+      // Ignore stream errors after timeout destroy
+    });
+    child.stderr?.on('error', () => {
+      // Ignore stream errors after timeout destroy
+    });
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      if (stdoutBytes < maxBuffer) {
+        const remaining = maxBuffer - stdoutBytes;
+        stdoutChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+        stdoutBytes += Math.min(chunk.length, remaining);
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      if (stderrBytes < maxBuffer) {
+        const remaining = maxBuffer - stderrBytes;
+        stderrChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+        stderrBytes += Math.min(chunk.length, remaining);
+      }
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(err);
+    });
+
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const rawStdout = Buffer.concat(stdoutChunks);
+      const rawStderr = Buffer.concat(stderrChunks);
+      const stdout = encoding === 'buffer' ? rawStdout : rawStdout.toString('utf8');
+      const stderr = encoding === 'buffer' ? rawStderr : rawStderr.toString('utf8');
+
+      if (code !== 0) {
+        const msg =
+          rawStderr.toString('utf8').trim() ||
+          rawStdout.toString('utf8').trim() ||
+          `Command "${file}" exited with code ${code ?? 'null'}${signal ? ` (signal ${signal})` : ''}`;
+        const wrapped = new Error(msg) as HostCommandError;
+        wrapped.code = typeof code === 'number' ? code : 1;
+        wrapped.signal = signal;
+        wrapped.stdout = stdout;
+        wrapped.stderr = stderr;
+        rejectPromise(wrapped);
+        return;
+      }
+
+      resolvePromise({ stdout, stderr });
+    });
+
+    if (hasStdin && child.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore async EPIPE if the child exits before draining all stdin
+      });
+      if (typeof options.stdin === 'string') {
+        child.stdin.end(options.stdin, 'utf8');
+      } else {
+        child.stdin.end(options.stdin);
+      }
+    }
+  });
 }
 
 export function findExecutableOnPath(
@@ -378,10 +627,77 @@ export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
   return actualLen < expectedLen ? buf.subarray(0, leadIdx) : buf;
 }
 
+function findAnsiSequenceEnd(text: string, escIdx: number): number {
+  const nextIdx = escIdx + 1;
+  if (nextIdx >= text.length) return text.length;
+  const nextCode = text.charCodeAt(nextIdx);
+  // CSI: ESC [ <params/intermediates 0x20-0x3F>* <final 0x40-0x7E>
+  if (nextCode === 0x5b /* '[' */) {
+    let i = nextIdx + 1;
+    while (i < text.length) {
+      const c = text.charCodeAt(i);
+      if (c >= 0x20 && c <= 0x3f) {
+        i += 1;
+        continue;
+      }
+      if (c >= 0x40 && c <= 0x7e) {
+        return i + 1;
+      }
+      return i;
+    }
+    return text.length;
+  }
+  // OSC: ESC ] ... (BEL or ESC \)
+  if (nextCode === 0x5d /* ']' */) {
+    let i = nextIdx + 1;
+    while (i < text.length) {
+      const c = text.charCodeAt(i);
+      if (c === 0x07 /* BEL */) {
+        return i + 1;
+      }
+      if (c === 0x1b && i + 1 < text.length && text.charCodeAt(i + 1) === 0x5c /* '\\' */) {
+        return i + 2;
+      }
+      i += 1;
+    }
+    return text.length;
+  }
+  // Charset designation: ESC ( / ) / * / + <final>
+  if (nextCode === 0x28 || nextCode === 0x29 || nextCode === 0x2a || nextCode === 0x2b) {
+    return Math.min(text.length, escIdx + 3);
+  }
+  // 2-byte ESC sequence (e.g. ESC M, ESC 7, ESC \)
+  if (nextCode >= 0x30 && nextCode <= 0x7e) {
+    return escIdx + 2;
+  }
+  return nextIdx;
+}
+
 export function appendRing(existing: string, chunk: string, maxChars: number): string {
   if (!chunk) return existing;
+  if (maxChars <= 0) return '';
   const combined = existing + chunk;
-  return combined.length > maxChars ? combined.slice(combined.length - maxChars) : combined;
+  if (combined.length <= maxChars) return combined;
+
+  let start = combined.length - maxChars;
+  if (start > 0) {
+    const escIdx = combined.lastIndexOf('\x1b', start - 1);
+    if (escIdx !== -1) {
+      const seqEnd = findAnsiSequenceEnd(combined, escIdx);
+      if (seqEnd > start) {
+        start = Math.min(seqEnd, combined.length);
+      }
+    }
+  }
+  while (start < combined.length) {
+    const code = combined.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      start += 1;
+    } else {
+      break;
+    }
+  }
+  return combined.slice(start);
 }
 
 /**

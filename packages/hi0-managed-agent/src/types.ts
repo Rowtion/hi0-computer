@@ -186,8 +186,7 @@ export type ManagedSessionEventPayload =
       error: string;
     };
 
-type ManagedDriverEvent = ManagedEventEnvelope & ManagedSessionEventPayload;
-export type ManagedSessionEvent = ManagedDriverEvent;
+export type ManagedDriverEvent = ManagedEventEnvelope & ManagedSessionEventPayload;
 
 export interface ManagedInputImage {
   mimeType: string;

@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { McpToolName } from '@hi0/protocol';
 import type { GuestExecSpec } from './vm-driver.js';
@@ -6,6 +8,7 @@ import {
   CODE_MODE_DEFAULT_TIMEOUT_MS,
   CODE_MODE_MAX_TIMEOUT_MS,
 } from './code-mode-mcp.js';
+import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import {
   CODE_MODE_DISPATCHER_PY,
   CODE_MODE_EXIT_PREFIX,
@@ -16,6 +19,13 @@ import {
   HI0_JS_SDK_SOURCE,
   HI0_PYTHON_SDK_SOURCE,
 } from './code-mode-sdk.js';
+import {
+  isToolResultSpillDescriptor,
+  pruneToolResultSpillDir,
+  spillJsonPayloadToWorkspace,
+  TOOL_RESULT_INLINE_MAX_BYTES,
+  TOOL_RESULTS_REL_DIR,
+} from './tool-result-spill.js';
 
 interface CodeModeRpcRequest {
   id: string;
@@ -44,6 +54,8 @@ export interface CodeModeExecutionOptions {
   signal?: AbortSignal;
   /** Optional extra environment variables injected into the guest child process (e.g. opaque credential sentinels). */
   extraEnv?: Record<string, string>;
+  /** Optional host workspace directory backing `/workspace` (used for spilling oversized `hi0.result()` payloads). */
+  workspaceDir?: string;
 }
 
 export interface CodeModeExecutionResult {
@@ -88,10 +100,19 @@ function killChildHard(child: ChildProcess, sendAbort = true): void {
     try {
       if (child.exitCode === null && child.signalCode === null) {
         if (process.platform === 'win32' && child.pid) {
-          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          }).unref();
+          spawnDetachedSafely(
+            'taskkill',
+            ['/PID', String(child.pid), '/T', '/F'],
+            {
+              stdio: 'ignore',
+              windowsHide: true,
+            },
+            {
+              subsystem: 'code-mode-bridge',
+              operation: 'terminate-child-taskkill',
+              detail: `pid=${child.pid}`,
+            },
+          );
         } else {
           child.kill('SIGTERM');
         }
@@ -466,9 +487,20 @@ export class CodeModeDispatcher {
 
       if (req.method === '__hi0_result__') {
         const val = req.params?.value;
-        const serialized = JSON.stringify(val ?? null);
-        if (serialized && serialized.length > 512 * 1024) {
-          run.scriptResult = `${serialized.slice(0, 512 * 1024)}... [truncated]`;
+        const serialized = JSON.stringify(val ?? null) ?? 'null';
+        const byteLen = Buffer.byteLength(serialized, 'utf8');
+        const spillWorkspaceDir = run.options.workspaceDir || run.options.cwd;
+
+        if (isToolResultSpillDescriptor(val) && byteLen <= TOOL_RESULT_INLINE_MAX_BYTES) {
+          run.scriptResult = val;
+          if (spillWorkspaceDir) {
+            pruneToolResultSpillDir(join(spillWorkspaceDir, TOOL_RESULTS_REL_DIR));
+          }
+        } else if (byteLen > TOOL_RESULT_INLINE_MAX_BYTES) {
+          run.scriptResult = spillJsonPayloadToWorkspace(serialized, {
+            workspaceDir: spillWorkspaceDir,
+            runId: run.runId,
+          });
         } else {
           run.scriptResult = val;
         }
@@ -718,7 +750,7 @@ export class CodeModeDispatcher {
       Math.min(CODE_MODE_MAX_TIMEOUT_MS, Math.round(options.timeoutMs || CODE_MODE_DEFAULT_TIMEOUT_MS)),
     );
     const maxRpcCalls = Math.max(1, Math.min(5000, options.maxRpcCalls ?? DEFAULT_MAX_RPC_CALLS));
-    const runId = `cm_${++this.nextRunSeq}`;
+    const runId = `cm_${++this.nextRunSeq}_${randomBytes(3).toString('hex')}`;
 
     return await new Promise<CodeModeExecutionResult>((resolvePromise) => {
       const run: DispatcherRunState = {

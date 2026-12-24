@@ -4,15 +4,22 @@ import { refreshCredentials as refreshChatgptCredentials } from 'libfx/chatgpt';
 import { refreshCredentials as refreshGrokCredentials } from 'libfx/grok';
 import {
   MANAGED_CUSTOM_PROFILE_ID_REGEX,
+  MANAGED_PROVIDER_PRESETS,
+  isCustomRelayProviderId,
+  normalizeRelayProtocol,
+  slugifyRelayProfileId,
   type ManagedCustomProfileId,
   type ManagedModelInfo,
   type ManagedModelSource,
-  type ManagedProviderCategory,
   type ManagedProviderId,
   type ManagedProviderPreset,
   type ManagedProviderTestStage,
   type ManagedRelayProtocol,
 } from '@hi0/protocol';
+export {
+  MANAGED_PROVIDER_PRESETS,
+  normalizeRelayProtocol,
+};
 import {
   ANTHROPIC_API_VERSION,
   supportsAnthropicExtendedThinking,
@@ -25,250 +32,6 @@ import {
 } from './model-catalog.js';
 import { isGoogleAutoModelAlias } from './gemini-decision-router.js';
 import type { ManagedOAuthCredentials } from './types.js';
-
-function definePreset(
-  preset: Omit<ManagedProviderPreset, 'modelInfos'> & { category: ManagedProviderCategory },
-): ManagedProviderPreset {
-  return {
-    ...preset,
-    modelInfos: preset.suggestedModels.map((modelId) =>
-      inferModelCapabilities(modelId, preset.id, preset.protocol, 'preset'),
-    ),
-  };
-}
-
-export const MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] = [
-  definePreset({
-    id: 'anthropic',
-    label: 'Anthropic',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'anthropic-messages',
-    defaultBaseUrl: 'https://api.anthropic.com/v1',
-    defaultModel: 'claude-sonnet-5-5',
-    suggestedModels: [
-      'claude-sonnet-5-5',
-      'claude-opus-5-5',
-      'claude-haiku-5-5',
-      'claude-fable-5-2',
-      'claude-opus-5',
-      'claude-sonnet-5',
-      'claude-opus-4-8',
-      'claude-sonnet-4-6',
-    ],
-    editableBaseUrl: true,
-    envVars: ['ANTHROPIC_API_KEY'],
-  }),
-  definePreset({
-    id: 'openai',
-    label: 'OpenAI',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-6.3-astra',
-    suggestedModels: [
-      'gpt-6.3-astra',
-      'gpt-6.2-sol',
-      'gpt-6.1-sol',
-      'gpt-6-luna',
-      'gpt-5.6-sol',
-      'gpt-5.4',
-    ],
-    editableBaseUrl: true,
-    envVars: ['OPENAI_API_KEY'],
-  }),
-  definePreset({
-    id: 'gemini',
-    label: 'Google Gemini',
-    authKind: 'api_key',
-    category: 'cloud',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    defaultModel: 'gemini-4-carbon',
-    suggestedModels: [
-      'auto',
-      'gemini-helium',
-      'gemini-4-neon',
-      'gemini-4-carbon',
-      'gemini-4-hydrogen',
-      'gemini-3.8-flash',
-      'gemini-3.5-flash-lite',
-    ],
-    editableBaseUrl: true,
-    envVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
-  }),
-  definePreset({
-    id: 'gateway',
-    label: 'Vercel AI Gateway',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'https://ai-gateway.vercel.sh/v1',
-    defaultModel: 'anthropic/claude-sonnet-5.5',
-    suggestedModels: [
-      'anthropic/claude-sonnet-5.5',
-      'anthropic/claude-opus-5.5',
-      'openai/gpt-6.3-astra',
-      'openai/gpt-6.2-sol',
-      'google/gemini-4-carbon',
-      'google/gemini-4-neon',
-      'deepseek/deepseek-v4.1-flash-1214',
-      'zai/glm-5.4',
-      'alibaba/qwen4-max',
-      'moonshotai/kimi-k3.1-pro',
-    ],
-    editableBaseUrl: false,
-    envVars: ['AI_GATEWAY_API_KEY'],
-  }),
-  definePreset({
-    id: 'openrouter',
-    label: 'OpenRouter',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'anthropic/claude-sonnet-5.5',
-    suggestedModels: [
-      'anthropic/claude-sonnet-5.5',
-      'anthropic/claude-opus-5.5',
-      'openai/gpt-6.3-astra',
-      'google/gemini-4-carbon',
-      'deepseek/deepseek-v4.1-flash-1214',
-      'qwen/qwen4-max',
-      'z-ai/glm-5.4',
-      'moonshotai/kimi-k3.1-pro',
-    ],
-    editableBaseUrl: true,
-    envVars: ['OPENROUTER_API_KEY'],
-  }),
-  definePreset({
-    id: 'deepseek',
-    label: 'DeepSeek',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-v4-pro',
-    suggestedModels: [
-      'deepseek-v4-pro',
-      'deepseek-v4-flash',
-      'deepseek-v4-flash-vision-exp',
-      'deepseek-chat',
-      'deepseek-reasoner',
-    ],
-    editableBaseUrl: true,
-    envVars: ['DEEPSEEK_API_KEY'],
-  }),
-  definePreset({
-    id: 'zai',
-    label: 'Z.AI (GLM)',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'https://api.z.ai/api/paas/v4',
-    defaultModel: 'glm-5.4',
-    suggestedModels: ['glm-5.4', 'glm-5.3-flashx', 'glm-5.3-flash', 'glm-5.3'],
-    editableBaseUrl: true,
-    envVars: ['ZAI_API_KEY', 'ZHIPU_API_KEY'],
-  }),
-  definePreset({
-    id: 'moonshot',
-    label: 'Moonshot (Kimi)',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'https://api.moonshot.cn/v1',
-    defaultModel: 'kimi-k3.1-pro',
-    suggestedModels: [
-      'kimi-k3.1-pro',
-      'kimi-k3.1-pro-highspeed',
-      'kimi-k3',
-      'kimi-k2.7-code',
-    ],
-    editableBaseUrl: true,
-    envVars: ['MOONSHOT_API_KEY'],
-  }),
-  definePreset({
-    id: 'qwen',
-    label: 'Alibaba Qwen (DashScope)',
-    authKind: 'api_key',
-    category: 'cloud',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    defaultModel: 'qwen4-max',
-    suggestedModels: ['qwen4-max', 'qwen4-35b-a3b', 'qwen3.8-max', 'qwen3.8-flash'],
-    editableBaseUrl: true,
-    envVars: ['DASHSCOPE_API_KEY'],
-  }),
-  definePreset({
-    id: 'ollama',
-    label: 'Ollama (Local)',
-    authKind: 'optional_key',
-    category: 'local',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'qwen4:35b-a3b',
-    suggestedModels: ['qwen4:35b-a3b', 'glm-5.4:latest', 'deepseek-v4:latest'],
-    isLocal: true,
-    editableBaseUrl: true,
-    envVars: ['OLLAMA_API_KEY'],
-  }),
-  definePreset({
-    id: 'lmstudio',
-    label: 'LM Studio (Local)',
-    authKind: 'optional_key',
-    category: 'local',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: 'http://127.0.0.1:1234/v1',
-    defaultModel: 'local-model',
-    suggestedModels: [],
-    isLocal: true,
-    editableBaseUrl: true,
-    envVars: ['LMSTUDIO_API_KEY'],
-  }),
-  definePreset({
-    id: 'custom',
-    label: 'Custom / Relay Endpoint',
-    authKind: 'api_key',
-    category: 'custom',
-    protocol: 'openai-chat-completions',
-    defaultBaseUrl: '',
-    defaultModel: 'claude-sonnet-5-5',
-    suggestedModels: [],
-    editableBaseUrl: true,
-    envVars: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY'],
-  }),
-  definePreset({
-    id: 'codex',
-    label: 'ChatGPT Plan (Codex OAuth)',
-    authKind: 'oauth',
-    category: 'oauth',
-    defaultBaseUrl: '',
-    defaultModel: 'gpt-6.2-sol',
-    suggestedModels: [
-      'gpt-6.2-sol',
-      'gpt-6.3-astra',
-      'gpt-6.1-sol',
-      'gpt-6-luna',
-      'gpt-5.4',
-    ],
-    supportsOAuth: true,
-    editableBaseUrl: false,
-    envVars: [],
-  }),
-  definePreset({
-    id: 'grok',
-    label: 'Grok Plan (xAI OAuth)',
-    authKind: 'oauth',
-    category: 'oauth',
-    defaultBaseUrl: '',
-    defaultModel: 'grok-4.7',
-    suggestedModels: ['grok-4.7', 'grok-4.6', 'grok-4.5', 'grok-4.3'],
-    supportsOAuth: true,
-    editableBaseUrl: false,
-    envVars: [],
-  }),
-];
 
 const PRESET_MAP = new Map<string, ManagedProviderPreset>(
   MANAGED_PROVIDER_PRESETS.map((p) => [p.id, p]),
@@ -284,29 +47,6 @@ export function isCustomProfileId(value: unknown): value is ManagedCustomProfile
 export function isValidManagedProviderId(value: unknown): value is ManagedProviderId {
   if (typeof value !== 'string') return false;
   return PRESET_MAP.has(value) || MANAGED_CUSTOM_PROFILE_ID_REGEX.test(value);
-}
-
-export function normalizeRelayProtocol(
-  raw: unknown,
-  providerId?: ManagedProviderId,
-): ManagedRelayProtocol {
-  if (typeof raw === 'string') {
-    const clean = raw.trim().toLowerCase();
-    if (clean === 'anthropic-messages' || clean === 'anthropic' || clean === 'messages') {
-      return 'anthropic-messages';
-    }
-    if (
-      clean === 'openai-chat-completions' ||
-      clean === 'openai' ||
-      clean === 'chat-completions'
-    ) {
-      return 'openai-chat-completions';
-    }
-  }
-  if (providerId === 'anthropic') {
-    return 'anthropic-messages';
-  }
-  return 'openai-chat-completions';
 }
 
 export function mintCustomProfileId(
