@@ -2228,12 +2228,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       '</script></body></html>',
     ].join('\n');
 
-    const failedCheck = smokeTestInteractiveHtmlApp(brokenHtml);
+    const failedCheck = await smokeTestInteractiveHtmlApp(brokenHtml);
     assert.equal(failedCheck.ok, false);
     assert.match(failedCheck.error ?? '', /TypeError:.*reading '0'/);
     assert.match(failedCheck.error ?? '', /script line \d+/);
 
-    const passedCheck = smokeTestInteractiveHtmlApp(fixedHtml);
+    const passedCheck = await smokeTestInteractiveHtmlApp(fixedHtml);
     assert.equal(passedCheck.ok, true);
 
     // Verify ManagedDuplexSidecar automatically triggers a 1-shot repair pass when initial HTML fails smoke test
@@ -2283,21 +2283,63 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(promptsSeen.length, 2, 'Should trigger 1 repair turn after boot crash');
     assert.match(promptsSeen[1] ?? '', /<startup_error>/);
     assert.match(promptsSeen[1] ?? '', /TypeError/);
-    assert.equal(smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark')).ok, true);
+    assert.equal(
+      (await smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark'))).ok,
+      true,
+    );
 
     // P0-1 Security Regression: isolated child-process smoke test must block VM constructor escape
     // and terminate infinite loops in DOMContentLoaded / rAF callbacks without hanging host.
     const escapeHtml =
       '<!DOCTYPE html><html><body><script>const p = document.constructor.constructor("return process")(); p.exit(0);</script></body></html>';
-    const escapeCheck = smokeTestInteractiveHtmlApp(escapeHtml);
+    const escapeCheck = await smokeTestInteractiveHtmlApp(escapeHtml);
     assert.equal(escapeCheck.ok, false);
 
     const infiniteLoopHtml =
       '<!DOCTYPE html><html><body><script>document.addEventListener("DOMContentLoaded", () => { while (true) {} });</script></body></html>';
-    const loopCheck = smokeTestInteractiveHtmlApp(infiniteLoopHtml);
+    const loopCheck = await smokeTestInteractiveHtmlApp(infiniteLoopHtml);
     assert.equal(loopCheck.ok, false);
 
     await sidecar.close();
+  });
+
+  it('smokeTestInteractiveHtmlApp does not block the event loop and respects AbortSignal', async () => {
+    const infiniteLoopHtml =
+      '<!DOCTYPE html><html><body><script>document.addEventListener("DOMContentLoaded", () => { while (true) {} });</script></body></html>';
+
+    // Non-blocking regression: a 5 ms timer must fire while smokeTestInteractiveHtmlApp runs
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks += 1;
+    }, 5);
+    try {
+      const loopCheck = await smokeTestInteractiveHtmlApp(infiniteLoopHtml);
+      assert.equal(loopCheck.ok, false);
+    } finally {
+      clearInterval(timer);
+    }
+    assert.ok(
+      timerTicks >= 1,
+      `Expected 5ms timer to fire while smoke test ran asynchronously (ticks=${timerTicks})`,
+    );
+
+    // AbortSignal regression: aborting terminates the child promptly and resolves cleanly
+    const abortCtrl = new AbortController();
+    const abortTimer = setTimeout(() => abortCtrl.abort(), 30);
+    const startedAt = Date.now();
+    try {
+      const abortedCheck = await smokeTestInteractiveHtmlApp(infiniteLoopHtml, {
+        signal: abortCtrl.signal,
+      });
+      assert.equal(abortedCheck.ok, false);
+      assert.match(abortedCheck.error ?? '', /AbortError/i);
+      assert.ok(
+        Date.now() - startedAt < 700,
+        'Expected aborted smoke test to terminate before the 800ms timeout',
+      );
+    } finally {
+      clearTimeout(abortTimer);
+    }
   });
 
   it('configures high-sensitivity auto VAD on gemini-live-1 WebRTC and emits deduped barge-in on post-stop user speech start', async () => {

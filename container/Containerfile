@@ -98,13 +98,14 @@ RUN set -eu; \
 
 # Harden WSL2 runtime isolation (ignored outside WSL2): disable automatic Windows drive mounts & Windows binary interop
 COPY configs/wsl.conf /etc/wsl.conf
-RUN chmod 0644 /etc/wsl.conf
 
 # Unified non-root user: guiuser (UID 1000, private primary group guiuser GID 1000, umask 0022).
 # Plan A: guiuser gets passwordless sudo for self-service package installation (`sudo apt-get install`),
 # while the container desktop session and host-invoked commands permanently drop CAP_NET_ADMIN, CAP_NET_RAW,
 # and CAP_SYS_ADMIN from the kernel bounding set via setpriv so even sudo root cannot modify iptables/routes/mounts/raw sockets.
-RUN groupadd --gid 1000 guiuser \
+# Also configure global pure-Wayland environment defaults (GSK_RENDERER=cairo is applied dynamically when no /usr/lib/*/dri exists).
+RUN chmod 0644 /etc/wsl.conf \
+ && groupadd --gid 1000 guiuser \
  && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser \
  && groupadd --gid 1001 hi0launcher \
  && useradd --uid 1001 --gid 1001 --no-create-home --shell /usr/sbin/nologin hi0launcher \
@@ -140,10 +141,8 @@ RUN groupadd --gid 1000 guiuser \
  && chown -R guiuser:guiuser /opt/hi0-apps/user \
  && chmod 0755 /opt/hi0-apps/user /opt/hi0-apps/user/apps /opt/hi0-apps/user/bin /opt/hi0-apps/user/applications /opt/hi0-apps/user/icons \
  && chown -R guiuser:guiuser /workspace \
- && chmod 0755 /workspace /workspace/input /workspace/downloads /workspace/out
-
-# Global pure-Wayland environment defaults (GSK_RENDERER=cairo is applied dynamically when no /usr/lib/*/dri exists)
-RUN printf '%s\n' \
+ && chmod 0755 /workspace /workspace/input /workspace/downloads /workspace/out \
+ && printf '%s\n' \
     'GDK_BACKEND=wayland' \
     'QT_QPA_PLATFORM=wayland' \
     'ELECTRON_OZONE_PLATFORM_HINT=wayland' \
@@ -153,57 +152,58 @@ RUN printf '%s\n' \
     >> /etc/environment \
  && chmod 0644 /etc/environment
 
-COPY configs/fonts-local.conf /etc/fonts/local.conf
-RUN chmod 0644 /etc/fonts/local.conf && fc-cache -f || true
-
-COPY configs/foot-dark.ini /etc/xdg/foot/foot.ini
-COPY configs/foot-dark.ini /home/guiuser/.config/foot/foot.ini
-COPY configs/gtk-settings.ini /etc/gtk-3.0/settings.ini
-COPY configs/gtk-settings.ini /home/guiuser/.config/gtk-3.0/settings.ini
-COPY configs/gtk-4.0-settings.ini /etc/gtk-4.0/settings.ini
-COPY configs/gtk-4.0-settings.ini /home/guiuser/.config/gtk-4.0/settings.ini
-COPY configs/gtk-dark.css /etc/gtk-3.0/gtk.css
-COPY configs/gtk-dark.css /home/guiuser/.config/gtk-3.0/gtk.css
-COPY configs/gtk-4.0-dark.css /etc/gtk-4.0/gtk.css
-COPY configs/gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css
-COPY configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh
-RUN printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/bash.bashrc \
+COPY configs/fonts-local.conf \
+     configs/hi0-profile.sh \
+     configs/foot-dark.ini \
+     configs/foot-light.ini \
+     configs/gtk-settings.ini \
+     configs/gtk-4.0-settings.ini \
+     configs/gtk-dark.css \
+     configs/gtk-light.css \
+     configs/gtk-4.0-dark.css \
+     configs/gtk-4.0-light.css \
+     /tmp/hi0-configs/
+RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
+ && install -D -m 0644 /tmp/hi0-configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh \
+ && install -D -m 0644 /tmp/hi0-configs/foot-dark.ini /etc/xdg/foot/foot.ini \
+ && install -D -m 0644 /tmp/hi0-configs/foot-dark.ini /home/guiuser/.config/foot/foot.ini \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-settings.ini /etc/gtk-3.0/settings.ini \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-settings.ini /home/guiuser/.config/gtk-3.0/settings.ini \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-4.0-settings.ini /etc/gtk-4.0/settings.ini \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-4.0-settings.ini /home/guiuser/.config/gtk-4.0/settings.ini \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-dark.css /etc/gtk-3.0/gtk.css \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-dark.css /home/guiuser/.config/gtk-3.0/gtk.css \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-4.0-dark.css /etc/gtk-4.0/gtk.css \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-4.0-light.css /usr/local/lib/hi0/themes/gtk-4.0-light.css \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-4.0-dark.css /usr/local/lib/hi0/themes/gtk-4.0-dark.css \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-light.css /usr/local/lib/hi0/themes/gtk-light.css \
+ && install -D -m 0644 /tmp/hi0-configs/gtk-dark.css /usr/local/lib/hi0/themes/gtk-dark.css \
+ && install -D -m 0644 /tmp/hi0-configs/foot-light.ini /usr/local/lib/hi0/themes/foot-light.ini \
+ && install -D -m 0644 /tmp/hi0-configs/foot-dark.ini /usr/local/lib/hi0/themes/foot-dark.ini \
+ && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/bash.bashrc \
  && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/skel/.bashrc \
  && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /home/guiuser/.bashrc \
  && chown guiuser:guiuser /home/guiuser/.bashrc \
- && chmod 0644 /etc/profile.d/hi0-tools.sh /home/guiuser/.bashrc \
- && update-desktop-database /usr/share/applications || true
-RUN printf '%s\n' \
+ && chmod 0644 /home/guiuser/.bashrc \
+ && printf '%s\n' \
     'file:///workspace Workspace' \
     'file:///workspace/downloads Downloads' \
     'file:///workspace/out Outputs' \
     > /home/guiuser/.config/gtk-3.0/bookmarks \
+ && chmod 0644 /home/guiuser/.config/gtk-3.0/bookmarks \
  && chown -R guiuser:guiuser /home/guiuser/.config \
- && chmod 0644 \
-    /etc/xdg/foot/foot.ini \
-    /etc/gtk-3.0/settings.ini \
-    /etc/gtk-3.0/gtk.css \
-    /etc/gtk-4.0/settings.ini \
-    /etc/gtk-4.0/gtk.css \
-    /home/guiuser/.config/foot/foot.ini \
-    /home/guiuser/.config/gtk-3.0/settings.ini \
-    /home/guiuser/.config/gtk-3.0/gtk.css \
-    /home/guiuser/.config/gtk-4.0/settings.ini \
-    /home/guiuser/.config/gtk-4.0/gtk.css
+ && rm -rf /tmp/hi0-configs \
+ && (fc-cache -f || true) \
+ && (update-desktop-database /usr/share/applications || true)
 
-COPY configs/gtk-4.0-light.css /usr/local/lib/hi0/themes/gtk-4.0-light.css
-COPY configs/gtk-4.0-dark.css /usr/local/lib/hi0/themes/gtk-4.0-dark.css
-COPY configs/gtk-light.css /usr/local/lib/hi0/themes/gtk-light.css
-COPY configs/gtk-dark.css /usr/local/lib/hi0/themes/gtk-dark.css
-COPY configs/foot-light.ini /usr/local/lib/hi0/themes/foot-light.ini
-COPY configs/foot-dark.ini /usr/local/lib/hi0/themes/foot-dark.ini
-COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py
+COPY guest_launcher.py hi0_app.py /usr/local/lib/hi0/
 COPY hi0_guest /usr/local/lib/hi0/hi0_guest
-COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py
 COPY firewall.sh /usr/local/bin/hi0-firewall.sh
 COPY entrypoint.sh /usr/local/bin/hi0-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/lib/hi0/hi0_app.py \
- && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app
+ && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app \
+ && python3 -m compileall -q /usr/local/lib/hi0
 
 EXPOSE 48080 48081
 

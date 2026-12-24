@@ -553,6 +553,6 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     buildViewerMeta,
     handleEntrypointLaunch,
     revokeSession: (sessionKey: string) => deps.grantStore.revokeSession(sessionKey),
-    activeViewerCount: () => deps.grantStore.size(),
+    activeGrantCount: () => deps.grantStore.size(),
   };
 }
