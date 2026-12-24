@@ -103,6 +103,7 @@ import {
   isBuiltinClientId,
 } from './onboarding/ai-agents';
 import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
+import { ReconnectingWebSocket } from './lib/reconnecting-ws';
 
 const SettingsModal = lazyWithReload(() =>
   import('./settings/SettingsModal').then((m) => ({ default: m.SettingsModal })),
@@ -842,7 +843,7 @@ export function App() {
 
   const wlandRef = useRef<Wland | null>(null);
   const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const wsRef = useRef<ReconnectingWebSocket | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const handoffAutoRaisedRef = useRef(false);
 
@@ -986,9 +987,6 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
-    let ws: WebSocket | null = null;
-    let retryTimer: number | null = null;
-    let attempt = 0;
     let initialConsoleBuildId: string | null = null;
     let pendingBuildReload = false;
 
@@ -999,27 +997,13 @@ export function App() {
       requestAppReload(false);
     };
 
-    const scheduleReconnect = () => {
-      if (cancelled || retryTimer !== null) return;
-      const delay = Math.min(3000, 700 + attempt * 500);
-      attempt += 1;
-      retryTimer = window.setTimeout(() => {
-        retryTimer = null;
-        connect();
-      }, delay);
-    };
-
-    const connect = () => {
-      if (cancelled) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const controlQuery = mcpEmbedMode ? `?clientId=${encodeURIComponent(consoleClientId)}` : '';
-      const sock = new WebSocket(
-        appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/control${controlQuery}`),
-      );
-      ws = sock;
-      wsRef.current = sock;
-      sock.onopen = () => {
-        attempt = 0;
+    const controlSocket = new ReconnectingWebSocket({
+      url: () => {
+        const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+        const controlQuery = mcpEmbedMode ? `?clientId=${encodeURIComponent(consoleClientId)}` : '';
+        return appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/control${controlQuery}`);
+      },
+      onOpen: () => {
         if (hubOfflineRef.current) {
           hubOfflineRef.current = false;
           setHubOffline(false);
@@ -1033,8 +1017,8 @@ export function App() {
           void refreshStatus();
           void refreshWallpaper();
         }
-      };
-      sock.onmessage = (event) => {
+      },
+      onMessage: (event) => {
         try {
           const msg = JSON.parse(String(event.data)) as HubServerEvent & {
             consoleBuildId?: unknown;
@@ -1286,133 +1270,86 @@ export function App() {
         } catch {
           // Ignore
         }
-      };
-      sock.onerror = () => {
-        try {
-          sock.close();
-        } catch {
-          // Ignore
-        }
-      };
-      sock.onclose = () => {
-        if (wsRef.current === sock) {
-          wsRef.current = null;
-        }
-        if (!cancelled) {
-          void hubFetch('/api/health', { cache: 'no-store' })
-            .then((r) => {
-              if (!r.ok) throw new Error(`HTTP ${r.status}`);
-              if (mcpEmbedMode && window.parent !== window) {
-                void hubFetch('/api/status', { cache: 'no-store' })
-                  .then((sr) => {
-                    if (!cancelled && sr.status === 401) {
-                      requestMcpViewerTokenRefresh();
-                    }
-                  })
-                  .catch(() => undefined);
-              }
-            })
-            .catch(() => {
-              if (cancelled) return;
-              if (!hubOfflineRef.current) {
-                hubOfflineRef.current = true;
-                setHubOffline(true);
-                if (mcpEmbedMode && window.parent !== window) {
-                  try {
-                    window.parent.postMessage({ type: 'hi0-mcp-hub-offline', offline: true }, '*');
-                  } catch {
-                    // Ignore
+      },
+      onClose: () => {
+        if (cancelled) return;
+        void hubFetch('/api/health', { cache: 'no-store', timeoutMs: 3_000 })
+          .then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            if (mcpEmbedMode && window.parent !== window) {
+              void hubFetch('/api/status', { cache: 'no-store', timeoutMs: 3_000 })
+                .then((sr) => {
+                  if (!cancelled && sr.status === 401) {
+                    requestMcpViewerTokenRefresh();
                   }
+                })
+                .catch(() => undefined);
+            }
+          })
+          .catch(() => {
+            if (cancelled) return;
+            if (!hubOfflineRef.current) {
+              hubOfflineRef.current = true;
+              setHubOffline(true);
+              if (mcpEmbedMode && window.parent !== window) {
+                try {
+                  window.parent.postMessage({ type: 'hi0-mcp-hub-offline', offline: true }, '*');
+                } catch {
+                  // Ignore
                 }
               }
-            });
-          scheduleReconnect();
+            }
+          });
+      },
+      onWake: () => {
+        if (pendingBuildReload) {
+          triggerBuildReloadIfVisible();
+          return false;
         }
-      };
-    };
+        return true;
+      },
+    });
 
-    const onWake = () => {
-      if (cancelled || document.hidden) return;
-      if (pendingBuildReload) {
-        triggerBuildReloadIfVisible();
-        return;
-      }
-      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
-        if (retryTimer !== null) {
-          window.clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        attempt = 0;
-        connect();
-      }
-    };
+    wsRef.current = controlSocket;
 
     const unsubDeliverableCancel = subscribeSpatialDeliverableCancel((outputId) => {
-      const sock = wsRef.current;
-      if (!sock || sock.readyState !== WebSocket.OPEN) return;
-      try {
-        sock.send(
-          JSON.stringify({
-            type: 'ui.cancel_deliverable',
-            ...(outputId ? { outputId } : {}),
-          }),
-        );
-      } catch {
-        // Ignore cancel send race
-      }
+      controlSocket.sendJson({
+        type: 'ui.cancel_deliverable',
+        ...(outputId ? { outputId } : {}),
+      });
     });
 
     const unsubViewerToken = onMcpViewerTokenChange(() => {
       if (cancelled) return;
       void refreshStatus();
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-        if (retryTimer !== null) {
-          window.clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        try {
-          ws?.close();
-        } catch {
-          // Ignore
-        }
-        attempt = 0;
-        connect();
-      }
+      controlSocket.reconnectNow();
     });
 
-    connect();
-    window.addEventListener('online', onWake);
-    window.addEventListener('focus', onWake);
-    document.addEventListener('visibilitychange', onWake);
+    controlSocket.start();
 
     return () => {
       cancelled = true;
       unsubDeliverableCancel();
       unsubViewerToken();
-      window.removeEventListener('online', onWake);
-      window.removeEventListener('focus', onWake);
-      document.removeEventListener('visibilitychange', onWake);
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
       }
-      wsRef.current = null;
-      ws?.close();
+      if (wsRef.current === controlSocket) {
+        wsRef.current = null;
+      }
+      controlSocket.dispose();
     };
   }, [mcpEmbedMode, consoleClientId]);
 
   useEffect(() => {
     if (mcpEmbedMode) return;
-    let cancelled = false;
-    let ws: WebSocket | null = null;
-    let retryTimer: number | null = null;
-
-    const connect = () => {
-      if (cancelled) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      ws = new WebSocket(appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/activity`));
-      ws.onmessage = (event) => {
+    const activitySocket = new ReconnectingWebSocket({
+      url: () => {
+        const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+        return appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/activity`);
+      },
+      onMessage: (event) => {
         try {
           const msg = JSON.parse(String(event.data)) as
             | {
@@ -1555,20 +1492,12 @@ export function App() {
         } catch {
           // Ignore malformed activity frames
         }
-      };
-      ws.onclose = () => {
-        if (!cancelled) {
-          retryTimer = window.setTimeout(connect, 1500);
-        }
-      };
-    };
+      },
+    });
 
-    connect();
+    activitySocket.start();
     return () => {
-      cancelled = true;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
-      ws?.close();
+      activitySocket.dispose();
     };
   }, [mcpEmbedMode]);
 
@@ -1625,11 +1554,7 @@ export function App() {
   }, [launcherOpen]);
 
   const sendControl = useCallback((cmd: unknown): boolean => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(cmd));
-      return true;
-    }
-    return false;
+    return wsRef.current?.sendJson(cmd) ?? false;
   }, []);
 
   const handleTakeover = useCallback(
@@ -3130,7 +3055,7 @@ export function App() {
     if (retryingOffline) return;
     setRetryingOffline(true);
     try {
-      const res = await hubFetch('/api/health', { cache: 'no-store' });
+      const res = await hubFetch('/api/health', { cache: 'no-store', timeoutMs: 3_000 });
       if (res.ok) {
         hubOfflineRef.current = false;
         setHubOffline(false);
