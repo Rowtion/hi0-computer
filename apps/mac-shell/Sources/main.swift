@@ -1379,7 +1379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.resolvePickFolder(requestId: requestId, path: nil)
                 return
             }
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
@@ -1796,12 +1796,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if wasAccessory {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window.isVisible else { return }
                 self.window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+                NSApp.activate()
             }
         }
         refreshStatusMenuTitles()
@@ -2030,7 +2030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let cancelBtn = alert.addButton(withTitle: s.cancel)
         cancelBtn.keyEquivalent = "\u{1b}"
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if alert.runModal() == .alertFirstButtonReturn {
             quitApplication()
         }
@@ -2226,7 +2226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         if !window.isVisible {
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
         }
         let safeTitle = escapeHTML(title)
         let safeDetail = escapeHTML(detail)
