@@ -102,22 +102,26 @@ export function splitStreamV2Frames(buf: Buffer): Buffer[] {
     const len = streamV2FrameLen(buf, off, buf.length);
     if (len <= 0 || off + len > buf.length) {
       // Preserve remainder if unknown framing occurs
-      frames.push(buf.subarray(off));
+      frames.push(off === 0 ? buf : buf.subarray(off));
       break;
     }
-    frames.push(buf.subarray(off, off + len));
+    frames.push(off === 0 && len === buf.length ? buf : buf.subarray(off, off + len));
     off += len;
   }
   return frames;
 }
 
 interface SurfaceBufferLog {
-  frames: Buffer[];
+  base: Buffer | null;
+  patches: Array<Buffer | undefined>;
+  head: number;
+  count: number;
   bytes: number;
 }
 
 const MAX_SURFACE_BUFFER_BYTES = 6 * 1024 * 1024;
 const MAX_SURFACE_BUFFER_FRAMES = 32;
+const MAX_SURFACE_BUFFER_PATCHES = MAX_SURFACE_BUFFER_FRAMES - 1;
 const SHADOW_VIEWER_CLIENT_ID = '__hi0_shadow__';
 const MAX_VIEWER_ACK_BUFFERED_BYTES = 4 * 1024 * 1024;
 
@@ -172,7 +176,8 @@ export class DisplayProtocolLedger {
     }
   }
 
-  ingest(raw: Buffer): void {
+  ingest(raw: Buffer, options?: { immutable?: boolean }): void {
+    const immutable = options?.immutable === true;
     for (const frame of splitStreamV2Frames(raw)) {
       if (frame.length === 0) continue;
       const t = frame[0];
@@ -214,7 +219,10 @@ export class DisplayProtocolLedger {
         const height = frame.readInt32LE(13);
         const nRects = frame.readUInt32LE(17);
         const key = `${conn}:${surface}`;
-        const copy = Buffer.from(frame);
+        const retained =
+          immutable && frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength
+            ? frame
+            : Buffer.from(frame);
 
         let isFullReplace = false;
         if (nRects === 1 && frame.length >= BUFFER_HEADER + 16) {
@@ -228,23 +236,68 @@ export class DisplayProtocolLedger {
         }
 
         if (isFullReplace) {
-          this.surfaceBuffers.set(key, { frames: [copy], bytes: copy.length });
-        } else {
-          let log = this.surfaceBuffers.get(key);
-          if (!log) {
-            log = { frames: [], bytes: 0 };
-            this.surfaceBuffers.set(key, log);
+          const log = this.surfaceBuffers.get(key);
+          if (log) {
+            for (let i = 0; i < log.count; i++) {
+              log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES] = undefined;
+            }
+            log.base = retained;
+            log.head = 0;
+            log.count = 0;
+            log.bytes = retained.length;
+          } else {
+            this.surfaceBuffers.set(key, {
+              base: retained,
+              patches: new Array<Buffer | undefined>(MAX_SURFACE_BUFFER_PATCHES),
+              head: 0,
+              count: 0,
+              bytes: retained.length,
+            });
           }
-          log.frames.push(copy);
-          log.bytes += copy.length;
-          while (
-            log.frames.length > 1 &&
-            (log.frames.length > MAX_SURFACE_BUFFER_FRAMES || log.bytes > MAX_SURFACE_BUFFER_BYTES)
-          ) {
-            // Keep index 0 (initial full frame) when trimming intermediate incremental patches if possible
-            const removeIdx = log.frames.length > 2 ? 1 : 0;
-            const removed = log.frames.splice(removeIdx, 1)[0];
-            log.bytes -= removed.length;
+        } else {
+          const log = this.surfaceBuffers.get(key);
+          if (!log) {
+            this.surfaceBuffers.set(key, {
+              base: retained,
+              patches: new Array<Buffer | undefined>(MAX_SURFACE_BUFFER_PATCHES),
+              head: 0,
+              count: 0,
+              bytes: retained.length,
+            });
+          } else if (log.base === null) {
+            log.base = retained;
+            log.head = 0;
+            log.count = 0;
+            log.bytes = retained.length;
+          } else {
+            if (log.count === MAX_SURFACE_BUFFER_PATCHES) {
+              const removed = log.patches[log.head]!;
+              log.bytes -= removed.length;
+              log.patches[log.head] = retained;
+              log.head = (log.head + 1) % MAX_SURFACE_BUFFER_PATCHES;
+              log.bytes += retained.length;
+            } else {
+              const tail = (log.head + log.count) % MAX_SURFACE_BUFFER_PATCHES;
+              log.patches[tail] = retained;
+              log.count += 1;
+              log.bytes += retained.length;
+            }
+            while (log.count > 0 && log.bytes > MAX_SURFACE_BUFFER_BYTES) {
+              if (log.count > 1) {
+                const removed = log.patches[log.head]!;
+                log.patches[log.head] = undefined;
+                log.head = (log.head + 1) % MAX_SURFACE_BUFFER_PATCHES;
+                log.count -= 1;
+                log.bytes -= removed.length;
+              } else {
+                log.bytes -= log.base.length;
+                const promoted = log.patches[log.head]!;
+                log.patches[log.head] = undefined;
+                log.base = promoted;
+                log.head = 0;
+                log.count = 0;
+              }
+            }
           }
         }
       }
@@ -265,7 +318,11 @@ export class DisplayProtocolLedger {
     }
 
     for (const log of this.surfaceBuffers.values()) {
-      for (const f of log.frames) out.push(f);
+      if (log.base) out.push(log.base);
+      for (let i = 0; i < log.count; i++) {
+        const patch = log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES];
+        if (patch) out.push(patch);
+      }
     }
 
     if (this.syncedFrame) {
@@ -616,10 +673,10 @@ export class DisplayMux {
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       this.upstreamFramesReceived = true;
       const wasSynced = this.ledger.isSynced();
-      this.ledger.ingest(buf);
+      this.ledger.ingest(buf, { immutable: true });
       const nowSynced = this.ledger.isSynced();
 
-      for (const viewer of Array.from(this.viewers.values())) {
+      for (const viewer of this.viewers.values()) {
         if (viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (!this.checkViewerBufferLimit(viewer)) continue;
         if (viewer.syncedSent) {

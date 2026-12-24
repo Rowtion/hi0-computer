@@ -542,25 +542,26 @@ test('guest_launcher.py AT-SPI matching and fallback work cleanly', () => {
 import sys
 sys.path.insert(0, ${JSON.stringify(resolve(repoRoot, 'container'))})
 import guest_launcher as gl
+from hi0_guest import atspi_bridge
 
 # 1. AT-SPI app matching, reverse-DNS last segment, version suffixes, aliases
-assert gl._atspi_app_matches("org.gimp.GIMP", "gimp-3.0")
-assert gl._atspi_app_matches("gimp-3.0", "org.gimp.GIMP")
-assert gl._atspi_app_matches("libreoffice-writer", "soffice.bin")
-assert gl._atspi_app_matches("libreoffice-calc", "soffice.bin")
-assert gl._atspi_app_matches("org.gnome.TwentyFortyEight", "gnome-2048")
-assert gl._atspi_app_matches("twentyfortyeight", "gnome-2048")
-assert gl._atspi_app_matches("dbeaver", "java")
-assert gl._atspi_app_matches("DBeaver", "SWT")
-assert gl._atspi_app_matches("aisleriot", "sol")
-assert gl._atspi_app_matches("sol", "aisleriot")
-assert not gl._atspi_app_matches("aisleriot", "console")
-assert not gl._atspi_app_matches("nautilus", "gnome-text-editor")
+assert atspi_bridge._atspi_app_matches("org.gimp.GIMP", "gimp-3.0")
+assert atspi_bridge._atspi_app_matches("gimp-3.0", "org.gimp.GIMP")
+assert atspi_bridge._atspi_app_matches("libreoffice-writer", "soffice.bin")
+assert atspi_bridge._atspi_app_matches("libreoffice-calc", "soffice.bin")
+assert atspi_bridge._atspi_app_matches("org.gnome.TwentyFortyEight", "gnome-2048")
+assert atspi_bridge._atspi_app_matches("twentyfortyeight", "gnome-2048")
+assert atspi_bridge._atspi_app_matches("dbeaver", "java")
+assert atspi_bridge._atspi_app_matches("DBeaver", "SWT")
+assert atspi_bridge._atspi_app_matches("aisleriot", "sol")
+assert atspi_bridge._atspi_app_matches("sol", "aisleriot")
+assert not atspi_bridge._atspi_app_matches("aisleriot", "console")
+assert not atspi_bridge._atspi_app_matches("nautilus", "gnome-text-editor")
 
 # 4. AT-SPI title matching (dashes/whitespace normalization + bidirectional)
-assert gl._atspi_title_matches("Untitled 1 — LibreOffice Writer", "Untitled 1 - LibreOffice Writer")
-assert gl._atspi_title_matches("Calculator", "GNOME Calculator")
-assert gl._atspi_title_matches("GNOME Calculator", "Calculator")
+assert atspi_bridge._atspi_title_matches("Untitled 1 — LibreOffice Writer", "Untitled 1 - LibreOffice Writer")
+assert atspi_bridge._atspi_title_matches("Calculator", "GNOME Calculator")
+assert atspi_bridge._atspi_title_matches("GNOME Calculator", "Calculator")
 
 # 5. AtspiBridge.observe: pid matching + primary visible window fallback when title mismatches
 class FakeState:

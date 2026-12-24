@@ -6,6 +6,7 @@ import {
   DisplayProtocolLedger,
   FRAME_ACK,
   FRAME_BUFFER,
+  FRAME_BUFFER_LZ,
   FRAME_CALL,
   FRAME_CONN_CLOSE,
   FRAME_CONN_OPEN,
@@ -831,6 +832,332 @@ test('P1-10: DisplayMux resumes suspended upstream when ShadowCompositor or view
   } finally {
     tabWs?.close();
     shadowWs?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+function encodeRectBuffer(
+  conn: number,
+  surface: number,
+  w: number,
+  h: number,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number,
+  fill: number,
+): Buffer {
+  const pixelBytes = rw * rh * 4;
+  const total = 21 + 16 + pixelBytes;
+  // Allocate an exact unpooled ArrayBuffer so byteOffset === 0 && byteLength === buffer.byteLength
+  const b = Buffer.from(new ArrayBuffer(total));
+  b[0] = FRAME_BUFFER;
+  b.writeUInt32LE(conn, 1);
+  b.writeUInt32LE(surface, 5);
+  b.writeInt32LE(w, 9);
+  b.writeInt32LE(h, 13);
+  b.writeUInt32LE(1, 17);
+  b.writeInt32LE(rx, 21);
+  b.writeInt32LE(ry, 25);
+  b.writeInt32LE(rw, 29);
+  b.writeInt32LE(rh, 33);
+  b.fill(fill, 37);
+  return b;
+}
+
+function encodeRectBufferLz(
+  conn: number,
+  surface: number,
+  w: number,
+  h: number,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number,
+  compLen: number,
+  fill: number,
+): Buffer {
+  const total = 21 + 16 + 8 + compLen;
+  const b = Buffer.from(new ArrayBuffer(total));
+  b[0] = FRAME_BUFFER_LZ;
+  b.writeUInt32LE(conn, 1);
+  b.writeUInt32LE(surface, 5);
+  b.writeInt32LE(w, 9);
+  b.writeInt32LE(h, 13);
+  b.writeUInt32LE(1, 17);
+  b.writeInt32LE(rx, 21);
+  b.writeInt32LE(ry, 25);
+  b.writeInt32LE(rw, 29);
+  b.writeInt32LE(rh, 33);
+  b.writeUInt32LE(rw * rh * 4, 37);
+  b.writeUInt32LE(compLen, 41);
+  b.fill(fill, 45);
+  return b;
+}
+
+test('DisplayProtocolLedger retains immutable full-buffer frames zero-copy and copies mutable, bundled, or pooled-slab frames', () => {
+  // 1. Immutable full-buffer FRAME_BUFFER retained zero-copy
+  const ledger = new DisplayProtocolLedger();
+  const fullRaw = encodeRectBuffer(1, 1, 64, 64, 0, 0, 64, 64, 0x11);
+  assert.equal(fullRaw.byteOffset, 0);
+  assert.equal(fullRaw.byteLength, fullRaw.buffer.byteLength);
+  ledger.ingest(fullRaw, { immutable: true });
+  const snapFull = ledger.buildSnapshotFrames();
+  assert.equal(snapFull.length, 1);
+  assert.equal(
+    snapFull[0],
+    fullRaw,
+    'Immutable full-buffer FRAME_BUFFER must be retained zero-copy',
+  );
+  assert.equal(snapFull[0].buffer, fullRaw.buffer);
+
+  // 2. Immutable full-buffer FRAME_BUFFER_LZ retained zero-copy
+  const lzPatch = encodeRectBufferLz(1, 1, 64, 64, 0, 0, 8, 8, 128, 0x22);
+  ledger.ingest(lzPatch, { immutable: true });
+  const snapLz = ledger.buildSnapshotFrames();
+  assert.equal(snapLz.length, 2);
+  assert.equal(
+    snapLz[1],
+    lzPatch,
+    'Immutable full-buffer FRAME_BUFFER_LZ must be retained zero-copy',
+  );
+  assert.equal(snapLz[1].buffer, lzPatch.buffer);
+
+  // 3. Mutable caller (default immutable: false) defensively copies
+  const mutableLedger = new DisplayProtocolLedger();
+  const mutableFrame = encodeRectBuffer(1, 2, 16, 16, 0, 0, 16, 16, 0x33);
+  mutableLedger.ingest(mutableFrame);
+  mutableFrame.fill(0x99, 37);
+  const snapMutable = mutableLedger.buildSnapshotFrames();
+  assert.equal(snapMutable.length, 1);
+  assert.notEqual(snapMutable[0], mutableFrame);
+  assert.notEqual(snapMutable[0].buffer, mutableFrame.buffer);
+  assert.equal(
+    snapMutable[0][37],
+    0x33,
+    'Mutating source buffer after default ingest must not affect ledger',
+  );
+
+  // 4. Multi-frame bundle with immutable: true copies each sub-frame so bundle backing buffer is not pinned
+  const bundleLedger = new DisplayProtocolLedger();
+  const f1 = encodeRectBuffer(1, 3, 16, 16, 0, 0, 16, 16, 0x44);
+  const f2 = encodeRectBuffer(1, 3, 16, 16, 0, 0, 4, 4, 0x55);
+  const bundle = Buffer.from(new ArrayBuffer(f1.length + f2.length));
+  f1.copy(bundle, 0);
+  f2.copy(bundle, f1.length);
+  bundleLedger.ingest(bundle, { immutable: true });
+  const snapBundle = bundleLedger.buildSnapshotFrames();
+  assert.equal(snapBundle.length, 2);
+  assert.notEqual(
+    snapBundle[0].buffer,
+    bundle.buffer,
+    'Bundled frame 0 must not pin shared bundle buffer',
+  );
+  assert.notEqual(
+    snapBundle[1].buffer,
+    bundle.buffer,
+    'Bundled frame 1 must not pin shared bundle buffer',
+  );
+  assert.equal(snapBundle[0][37], 0x44);
+  assert.equal(snapBundle[1][37], 0x55);
+
+  // 5. Sub-slice from a larger slab (like Node's 8 KiB Buffer pool) with immutable: true copies defensively
+  const slabLedger = new DisplayProtocolLedger();
+  const slab = Buffer.alloc(8192);
+  const smallFrame = encodeRectBuffer(1, 4, 4, 4, 0, 0, 4, 4, 0x66);
+  smallFrame.copy(slab, 32);
+  const slabSlice = slab.subarray(32, 32 + smallFrame.length);
+  slabLedger.ingest(slabSlice, { immutable: true });
+  const snapSlab = slabLedger.buildSnapshotFrames();
+  assert.equal(snapSlab.length, 1);
+  assert.notEqual(
+    snapSlab[0].buffer,
+    slab.buffer,
+    'Sub-slice of pooled slab must copy to avoid pinning slab',
+  );
+  assert.equal(snapSlab[0][37], 0x66);
+});
+
+test('DisplayProtocolLedger ring buffer evicts incremental patches in exact O(1) order under frame and byte limits', () => {
+  // 1. MAX_SURFACE_BUFFER_FRAMES (32): base + 40 patches -> keeps base + patches 10..40 in order
+  const ledger = new DisplayProtocolLedger();
+  const base = encodeRectBuffer(1, 1, 100, 100, 0, 0, 100, 100, 0);
+  ledger.ingest(base, { immutable: true });
+
+  for (let i = 1; i <= 40; i++) {
+    const patch = encodeRectBuffer(1, 1, 100, 100, 0, 0, 4, 4, i);
+    ledger.ingest(patch, { immutable: true });
+  }
+
+  const snap = ledger.buildSnapshotFrames();
+  assert.equal(snap.length, 32, 'Must cap retained frames at MAX_SURFACE_BUFFER_FRAMES (32)');
+  assert.equal(snap[0][37], 0, 'Must preserve base full frame at index 0');
+  const patchTags = snap.slice(1).map((f) => f[37]);
+  const expectedTags = Array.from({ length: 31 }, (_, idx) => idx + 10);
+  assert.deepEqual(
+    patchTags,
+    expectedTags,
+    'Must retain the 31 newest patches in exact chronological order',
+  );
+
+  // Full replace clears patch ring and resets cleanly
+  const replacement = encodeRectBuffer(1, 1, 100, 100, 0, 0, 100, 100, 0xfe);
+  ledger.ingest(replacement, { immutable: true });
+  const afterReplace = ledger.buildSnapshotFrames();
+  assert.equal(afterReplace.length, 1);
+  assert.equal(afterReplace[0], replacement);
+
+  const postReplacePatch = encodeRectBuffer(1, 1, 100, 100, 0, 0, 4, 4, 0xfd);
+  ledger.ingest(postReplacePatch, { immutable: true });
+  assert.deepEqual(
+    ledger.buildSnapshotFrames().map((f) => f[37]),
+    [0xfe, 0xfd],
+  );
+
+  // 2. MAX_SURFACE_BUFFER_BYTES (6 MiB): drops oldest patches while preserving base when possible
+  const byteLedger = new DisplayProtocolLedger();
+  const mib = 1024 * 1024;
+  // Base = 2 MiB (full replace)
+  const base2M = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 1000, 1000, 2 * mib - 45, 0x01);
+  byteLedger.ingest(base2M, { immutable: true });
+  // 3 patches of 1 MiB each -> total 5 MiB
+  const p1 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, 1 * mib - 45, 0x02);
+  const p2 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, 1 * mib - 45, 0x03);
+  const p3 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, 1 * mib - 45, 0x04);
+  byteLedger.ingest(p1, { immutable: true });
+  byteLedger.ingest(p2, { immutable: true });
+  byteLedger.ingest(p3, { immutable: true });
+  assert.deepEqual(
+    byteLedger.buildSnapshotFrames().map((f) => f[45]),
+    [0x01, 0x02, 0x03, 0x04],
+  );
+
+  // Add 2.5 MiB patch -> 7.5 MiB > 6 MiB -> evicts p1 (6.5) and p2 (5.5 <= 6 MiB), keeps [base2M, p3, p4]
+  const p4 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, Math.floor(2.5 * mib) - 45, 0x05);
+  byteLedger.ingest(p4, { immutable: true });
+  assert.deepEqual(
+    byteLedger.buildSnapshotFrames().map((f) => f[45]),
+    [0x01, 0x04, 0x05],
+    'Byte-limit eviction must drop oldest patches while preserving base when <= 6 MiB',
+  );
+
+  // 3. MAX_SURFACE_BUFFER_BYTES when only 2 frames remain: drops base and promotes patch to base
+  const promoteLedger = new DisplayProtocolLedger();
+  const base4M = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 1000, 1000, 4 * mib - 45, 0x10);
+  const patch3M = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 500, 500, 3 * mib - 45, 0x20);
+  promoteLedger.ingest(base4M, { immutable: true });
+  promoteLedger.ingest(patch3M, { immutable: true });
+  const afterPromote = promoteLedger.buildSnapshotFrames();
+  assert.equal(
+    afterPromote.length,
+    1,
+    'Must drop base and promote single remaining patch when 2 frames exceed 6 MiB',
+  );
+  assert.equal(afterPromote[0], patch3M);
+
+  // Appending another small patch after promotion keeps [promotedBase, nextPatch]
+  const afterPatch = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 100, 100, 1024, 0x30);
+  promoteLedger.ingest(afterPatch, { immutable: true });
+  assert.deepEqual(
+    promoteLedger.buildSnapshotFrames().map((f) => f[45]),
+    [0x20, 0x30],
+  );
+});
+
+test('DisplayMux safely evicts a stalled viewer during direct Map.values() fan-out without skipping active viewers', async () => {
+  let upstreamSocket: WebSocket | null = null;
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    upstreamSocket = ws;
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(encodeEvent(13), { binary: true });
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  const serverSockets: WebSocket[] = [];
+  frontWss.on('connection', (ws) => {
+    serverSockets.push(ws);
+    mux.attachViewer(ws, `viewer-${serverSockets.length}`);
+  });
+
+  const connectAndSync = () =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  let v1: WebSocket | null = null;
+  let v2: WebSocket | null = null;
+  let v3: WebSocket | null = null;
+  try {
+    v1 = await connectAndSync();
+    v2 = await connectAndSync();
+    v3 = await connectAndSync();
+    assert.equal(mux.viewerCount(), 3);
+
+    // Simulate middle viewer (v2) exceeding the 32 MiB bufferedAmount cap
+    Object.defineProperty(serverSockets[1], 'bufferedAmount', {
+      value: 33 * 1024 * 1024,
+      configurable: true,
+    });
+
+    const v1GotFrame = new Promise<Buffer>((r) =>
+      v1!.once('message', (d) => r(Buffer.from(d as Buffer))),
+    );
+    const v3GotFrame = new Promise<Buffer>((r) =>
+      v3!.once('message', (d) => r(Buffer.from(d as Buffer))),
+    );
+    const v2Closed = new Promise<number>((r) => v2!.once('close', (code) => r(code)));
+
+    const liveFrame = encodeRectBuffer(1, 1, 16, 16, 0, 0, 16, 16, 0xab);
+    upstreamSocket!.send(liveFrame, { binary: true });
+
+    const [b1, b3, closeCode] = await Promise.all([v1GotFrame, v3GotFrame, v2Closed]);
+    assert.equal(
+      closeCode,
+      1008,
+      'Stalled middle viewer must be closed with policy violation 1008',
+    );
+    assert.equal(
+      b1.equals(liveFrame),
+      true,
+      'Viewer 1 before stalled viewer must receive live frame',
+    );
+    assert.equal(
+      b3.equals(liveFrame),
+      true,
+      'Viewer 3 after stalled viewer must receive live frame',
+    );
+    assert.equal(mux.viewerCount(), 2, 'Only stalled viewer must be removed from viewers Map');
+  } finally {
+    v1?.close();
+    v2?.close();
+    v3?.close();
     mux.close();
     await new Promise<void>((r) => frontWss.close(() => r()));
     await new Promise<void>((r) => mockUpstream.close(() => r()));

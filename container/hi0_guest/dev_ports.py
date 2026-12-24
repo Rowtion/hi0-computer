@@ -55,7 +55,7 @@ def _parse_proc_net_bind_ip(hex_ip: str, is_v6: bool) -> str:
     return "::" if is_v6 else "0.0.0.0"
 
 
-def _parse_proc_net_listen_inodes() -> list[dict]:
+def _parse_proc_net_listen_inodes(include_all: bool = False) -> list[dict]:
     """Parse /proc/net/tcp and /proc/net/tcp6 for listening TCP sockets."""
     found: dict[int, dict] = {}
     tcp_paths = launcher_attr("PROC_NET_TCP_PATHS", PROC_NET_TCP_PATHS)
@@ -81,7 +81,7 @@ def _parse_proc_net_listen_inodes() -> list[dict]:
                 inode = int(parts[9])
             except ValueError:
                 continue
-            if not _is_allowed_dev_port(port):
+            if not include_all and not _is_allowed_dev_port(port):
                 continue
             bind = _parse_proc_net_bind_ip(hex_ip, is_v6)
             prev = found.get(port)

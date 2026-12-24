@@ -106,6 +106,8 @@ RUN chmod 0644 /etc/wsl.conf
 # and CAP_SYS_ADMIN from the kernel bounding set via setpriv so even sudo root cannot modify iptables/routes/mounts/raw sockets.
 RUN groupadd --gid 1000 guiuser \
  && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser \
+ && groupadd --gid 1001 hi0launcher \
+ && useradd --uid 1001 --gid 1001 --no-create-home --shell /usr/sbin/nologin hi0launcher \
  && for g in video render; do \
       if getent group "$g" >/dev/null 2>&1; then \
         usermod -aG "$g" guiuser || true; \
@@ -118,6 +120,7 @@ RUN groupadd --gid 1000 guiuser \
  && visudo -c \
  && mkdir -p \
     /run/hi0-gui \
+    /run/hi0-launcher \
     /opt/hi0-apps/apt-cache/partial \
     /opt/hi0-apps/opt \
     /opt/hi0-apps/user/apps \
@@ -130,6 +133,8 @@ RUN groupadd --gid 1000 guiuser \
     /usr/local/lib/hi0 \
  && chown -R guiuser:guiuser /run/hi0-gui \
  && chmod 0700 /run/hi0-gui \
+ && chown guiuser:hi0launcher /run/hi0-launcher \
+ && chmod 2750 /run/hi0-launcher \
  && chown root:root /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt \
  && chmod 0755 /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt \
  && chown -R guiuser:guiuser /opt/hi0-apps/user \
