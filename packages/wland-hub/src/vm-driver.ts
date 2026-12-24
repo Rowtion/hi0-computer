@@ -614,6 +614,8 @@ export function resolveAllowedShellCwd(requestedCwd?: string): string {
   throw new Error(`Working directory must stay inside /workspace or /projects: ${resolvedCwd}`);
 }
 
+const DEFAULT_STATUS_CACHE_TTL_MS = 15_000;
+
 export abstract class BaseHttpGuestVmDriver {
   abstract readonly runtime: VmRuntimeKind;
   readonly imageFormat: 'oci' | 'wsl-rootfs' = 'oci';
@@ -640,6 +642,9 @@ export abstract class BaseHttpGuestVmDriver {
   protected launcherToken: string;
   protected hasPersistedLauncherToken = false;
   private pendingStatus: Promise<VmStatus> | null = null;
+  private cachedStatus: VmStatus | null = null;
+  private cachedStatusAt = 0;
+  private statusCacheEpoch = 0;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
 
   constructor(options: VmDriverOptions = {}) {
@@ -1155,7 +1160,7 @@ export abstract class BaseHttpGuestVmDriver {
             }
           }
         }
-        return {
+        return this.recordCachedStatus({
           runtime: this.runtime,
           vmName: this.vmName,
           image: this.image,
@@ -1169,7 +1174,7 @@ export abstract class BaseHttpGuestVmDriver {
           workspaceDir: this.workspaceDir,
           linkedFolders: this.linkedFolders,
           apps: health.apps,
-        };
+        });
       }
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -1185,8 +1190,35 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
+    this.clearCachedStatus();
     await this.stopAndRemoveGuestUnlocked();
     return this.ensureRunningUnlocked();
+  }
+
+  protected recordCachedStatus(status: VmStatus): VmStatus {
+    this.cachedStatus = status;
+    this.cachedStatusAt = Date.now();
+    return status;
+  }
+
+  protected clearCachedStatus(): void {
+    this.statusCacheEpoch += 1;
+    this.cachedStatus = null;
+    this.cachedStatusAt = 0;
+  }
+
+  getCachedStatus(maxAgeMs = DEFAULT_STATUS_CACHE_TTL_MS): VmStatus | null {
+    if (
+      this.cachedStatus !== null &&
+      maxAgeMs > 0 &&
+      Date.now() - this.cachedStatusAt <= maxAgeMs
+    ) {
+      return this.cachedStatus;
+    }
+    if (!this.pendingStatus) {
+      void this.status().catch(() => undefined);
+    }
+    return null;
   }
 
   async status(): Promise<VmStatus> {
@@ -1194,10 +1226,11 @@ export abstract class BaseHttpGuestVmDriver {
       return this.pendingStatus;
     }
 
+    const epoch = this.statusCacheEpoch;
     const job = (async (): Promise<VmStatus> => {
       const health = await this.fetchGuestHealth();
       if (health !== null) {
-        return {
+        const result: VmStatus = {
           runtime: this.runtime,
           vmName: this.vmName,
           image: this.image,
@@ -1213,10 +1246,14 @@ export abstract class BaseHttpGuestVmDriver {
           apps: health.apps,
           ...(health.recentLaunchIssues?.length ? { recentLaunchIssues: health.recentLaunchIssues } : {}),
         };
+        if (this.statusCacheEpoch === epoch) {
+          this.recordCachedStatus(result);
+        }
+        return result;
       }
 
       const running = await this.isVmRunning();
-      return {
+      const result: VmStatus = {
         runtime: this.runtime,
         vmName: this.vmName,
         image: this.image,
@@ -1229,6 +1266,10 @@ export abstract class BaseHttpGuestVmDriver {
         linkedFolders: this.linkedFolders,
         apps: DEFAULT_APPS,
       };
+      if (this.statusCacheEpoch === epoch) {
+        this.recordCachedStatus(result);
+      }
+      return result;
     })();
 
     this.pendingStatus = job;
@@ -1935,6 +1976,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
+    this.clearCachedStatus();
     this.shellPromptApplied = false;
     this.ensureHostDirs();
     await this.ensureSystemStarted();
@@ -1952,6 +1994,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');
     }
+    this.clearCachedStatus();
     await this.stopAndRemoveGuestUnlocked();
     return this.ensureRunningUnlocked();
   }
@@ -2085,6 +2128,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
+    this.clearCachedStatus();
     if (this.hasPendingQuotaChange()) {
       await this.stopAndRemoveGuestUnlocked();
       await this.ensureGuestStartedUnlocked();
@@ -2106,6 +2150,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.clearCachedStatus();
     this.cleanupLauncherSecretFile();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
@@ -2120,6 +2165,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async removeStoppedGuestUnlocked(): Promise<void> {
+    this.clearCachedStatus();
     try {
       await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
     } catch {
