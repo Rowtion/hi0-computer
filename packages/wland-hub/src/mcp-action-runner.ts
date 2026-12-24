@@ -51,7 +51,7 @@ import {
 import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
-import { redactSecretText } from './redaction.js';
+import { redactSecretText, redactStructuredValue } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
 import type { ShellWakeTrigger } from './shell-wake.js';
@@ -173,22 +173,6 @@ export function createMcpActionRunner(deps: {
   }) => void;
 }) {
   let actionSeq = 0;
-
-  function redactArbitraryValue(value: unknown, depth = 0): unknown {
-    if (depth > 8 || value === null || value === undefined) return value;
-    if (typeof value === 'string') return redactSecretText(value);
-    if (Array.isArray(value)) {
-      return value.map((item) => redactArbitraryValue(item, depth + 1));
-    }
-    if (typeof value === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = redactArbitraryValue(v, depth + 1);
-      }
-      return out;
-    }
-    return value;
-  }
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
     '__hi0_browser_console__',
@@ -1847,7 +1831,9 @@ export function createMcpActionRunner(deps: {
                     return {
                       id: rpcReq.id,
                       ok: true,
-                      data: redactArbitraryValue(cdpRes.result?.result?.value ?? null),
+                      data: redactStructuredValue(cdpRes.result?.result?.value ?? null, {
+                        maxDepth: 8,
+                      }),
                     };
                   }
 

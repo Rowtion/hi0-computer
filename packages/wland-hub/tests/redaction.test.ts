@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { InputArbiter } from '../src/index.js';
+import { InputArbiter, maskSecretKey } from '../src/index.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import {
   decodePngToRgba,
@@ -12,8 +12,10 @@ import {
   redactPngRegions,
   redactPngRegionsAsync,
   redactSecretText,
+  redactStructuredValue,
   shutdownPngWorker,
 } from '../src/redaction.js';
+import { maskUserToken } from '../src/users.js';
 
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -107,7 +109,8 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
     'Raw JWT: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzQifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
     'Git URL: https://deploy:s3cr3tP4ss!@git.example.com/org/repo.git',
     'AWS temp: ASIA1234567890ABCDEF and permanent AKIA1234567890ABCDEF',
-    'CLI args: --api_key=my_api_key_value_12345 password="MyPassword98765" client_secret: topSecretClientVal',
+    'OpenRouter: sk-or-v1-abcdefghijklmnopqrstuvwxyz123456 and Vercel: vck_abcdefghijklmnopqrstuvwxyz123456',
+    'CLI args: --api_key=my_api_key_value_12345 --token myCliTokenValue9876 password="MyPassword98765" client_secret: topSecretClientVal',
     '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----',
   ].join('\n');
 
@@ -116,6 +119,8 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
   assert.doesNotMatch(out, /sk-proj-abcdef/);
   assert.doesNotMatch(out, /sk-svcacct-abcdef/);
   assert.doesNotMatch(out, /sk-ant-api03-abcdef/);
+  assert.doesNotMatch(out, /sk-or-v1-abcdef/);
+  assert.doesNotMatch(out, /vck_abcdef/);
   assert.doesNotMatch(out, /ghp_1234567890/);
   assert.doesNotMatch(out, /eyJhbGciOiJIUzI1Ni/);
   assert.doesNotMatch(out, /dXNlcjpzdXBlcnNlY3JldHBhc3M=/);
@@ -125,6 +130,7 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
   assert.doesNotMatch(out, /ASIA1234567890ABCDEF/);
   assert.doesNotMatch(out, /AKIA1234567890ABCDEF/);
   assert.doesNotMatch(out, /my_api_key_value_12345/);
+  assert.doesNotMatch(out, /myCliTokenValue9876/);
   assert.doesNotMatch(out, /MyPassword98765/);
   assert.doesNotMatch(out, /topSecretClientVal/);
   assert.doesNotMatch(out, /MIIEowIBAAKCAQEAtest/);
@@ -135,6 +141,27 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
   assert.match(out, /https:\/\/deploy:\[redacted\]@git\.example\.com/);
   assert.match(out, /\[redacted-private-key\]/);
   assert.equal(redactSecretText(out), out, 'redactSecretText must be idempotent');
+});
+
+test('wland-hub re-exports redactStructuredValue and routes maskSecretKey and maskUserToken through shared helper', () => {
+  const scrubbed = redactStructuredValue(
+    {
+      token: 'vck_abcdefghijklmnopqrstuvwxyz123456',
+      nested: { deep: { key: 'sk-or-v1-abcdefghijklmnopqrstuvwxyz123456' } },
+    },
+    { maxDepth: 2, depthExceededValue: '[truncated]' },
+  ) as { token: string; nested: { deep: { key: unknown } } };
+  assert.equal(scrubbed.token, REDACTED_VALUE);
+  assert.deepEqual(scrubbed.nested.deep, { key: '[truncated]' });
+
+  assert.equal(maskSecretKey(''), '');
+  assert.equal(maskSecretKey('   '), '');
+  assert.equal(maskSecretKey('short123'), 'sh••••');
+  assert.equal(maskSecretKey('sk-proj-1234567890abcd'), 'sk-p••••abcd');
+
+  assert.equal(maskUserToken(''), 'hi0_u_••••');
+  assert.equal(maskUserToken('hi0_u_short'), 'hi0_u_••••');
+  assert.equal(maskUserToken('hi0_u_0123456789abcdef01234567'), 'hi0_u_0123…4567');
 });
 
 test('redactPngRegions masks sensitive rectangles cleanly while preserving surrounding pixels', () => {

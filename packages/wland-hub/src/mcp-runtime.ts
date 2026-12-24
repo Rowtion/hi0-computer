@@ -29,6 +29,7 @@ import {
   redactAndCropPngAsync,
   redactPngRegionsAsync,
   redactSecretText,
+  redactStructuredValue,
   type RedactRect,
 } from './redaction.js';
 import {
@@ -4484,18 +4485,6 @@ export function createMcpRuntime(options: {
     }
   }
 
-  function redactEvalValue(val: unknown, depth = 0): unknown {
-    if (depth > 20 || val === null || val === undefined) return val;
-    if (typeof val === 'string') return redactSecretText(val);
-    if (typeof val !== 'object') return val;
-    if (Array.isArray(val)) return val.map((item) => redactEvalValue(item, depth + 1));
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = redactEvalValue(v, depth + 1);
-    }
-    return out;
-  }
-
   async function evaluateBrowserJs(input: {
     expression: string;
     targetId?: string;
@@ -4575,7 +4564,7 @@ export function createMcpRuntime(options: {
           : remoteObj?.unserializableValue !== undefined
             ? remoteObj.unserializableValue
             : null;
-      rawValue = redactEvalValue(rawValue);
+      rawValue = redactStructuredValue(rawValue, { maxDepth: 20 });
       const serialized = JSON.stringify(rawValue ?? null);
       if (serialized && Buffer.byteLength(serialized, 'utf8') > 256 * 1024) {
         return makeFail(
