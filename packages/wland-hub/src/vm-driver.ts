@@ -1,9 +1,23 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import {
   buildHostToolEnv,
   execHostCommand,
@@ -2469,17 +2483,48 @@ export type AppleContainerExecFn = (
   timeoutMs?: number,
   signal?: AbortSignal,
 ) => Promise<string>;
+export type AppleContainerSpawnFn = (args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
 
 export interface AppleContainerVmDriverOptions extends VmDriverOptions {
   /** Optional runner override for unit testing. */
   execContainer?: AppleContainerExecFn;
+  /** Optional spawn override for unit testing streaming image loads. */
+  spawnContainer?: AppleContainerSpawnFn;
+}
+
+function isGzipArchiveFile(filePath: string): boolean {
+  if (existsSync(filePath)) {
+    let fd: number | null = null;
+    try {
+      fd = openSync(filePath, 'r');
+      const header = Buffer.alloc(2);
+      const bytesRead = readSync(fd, header, 0, 2, 0);
+      if (bytesRead === 2) {
+        return header[0] === 0x1f && header[1] === 0x8b;
+      }
+      return false;
+    } catch {
+      // Fall back to filename heuristic below
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+  return /\.(tar\.gz|tgz)(\.part)?$/i.test(filePath);
 }
 
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
+  readonly supportsGzipArchive = true as const;
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['delete', '--force'] as const;
   private readonly execContainerFn: AppleContainerExecFn;
+  private readonly spawnContainerFn: AppleContainerSpawnFn;
 
   constructor(options: AppleContainerVmDriverOptions = {}) {
     super({
@@ -2497,6 +2542,13 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         });
         return stdout;
       });
+    this.spawnContainerFn =
+      options.spawnContainer ??
+      ((args, env) =>
+        spawn(this.getContainerCliBin(), args, {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }));
   }
 
   protected getContainerCliBin(): string {
@@ -2620,8 +2672,98 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
   async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    signal?.throwIfAborted();
-    await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
+    const toAbortError = (reason: unknown): Error =>
+      reason instanceof Error
+        ? reason
+        : Object.assign(new Error('The operation was aborted'), {
+            name: 'AbortError',
+            code: 'ABORT_ERR',
+          });
+    if (signal?.aborted) {
+      throw toAbortError(signal.reason);
+    }
+    if (!isGzipArchiveFile(tarPath)) {
+      await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
+      return;
+    }
+
+    // Stream decompressed OCI tar bytes directly into `container image load` stdin
+    // so compressed `.tar.gz` archives never write a second uncompressed `.tar` file to disk.
+    const timeoutMs = 300_000;
+    const child = this.spawnContainerFn(['image', 'load'], this.env());
+    if (!child.stdin) {
+      child.kill('SIGKILL');
+      throw new Error('container image load process missing writable stdin');
+    }
+
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderr.length < 16_384) {
+        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      }
+    });
+    // Drain stdout so the child process never blocks on a full pipe buffer
+    child.stdout?.resume();
+
+    let timedOut = false;
+    let aborted = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
+      },
+    );
+
+    let pipeError: Error | null = null;
+    try {
+      await pipeline(
+        createReadStream(tarPath),
+        createGunzip(),
+        child.stdin,
+        ...(signal ? [{ signal }] : []),
+      );
+    } catch (err) {
+      pipeError = err instanceof Error ? err : new Error(String(err));
+      if (child.exitCode === null && !child.killed) {
+        killProcessTree(child, process.platform, { graceMs: 200 });
+      }
+    }
+
+    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
+    try {
+      exitResult = await exitPromise;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (aborted || signal?.aborted) {
+      throw toAbortError(signal?.reason);
+    }
+    if (timedOut) {
+      throw new Error(`container image load timed out after ${timeoutMs}ms`);
+    }
+    if (exitResult.code !== 0) {
+      const detail =
+        stderr.trim() ||
+        pipeError?.message ||
+        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
+      throw new Error(`container image load failed: ${detail}`);
+    }
+    if (pipeError) {
+      throw pipeError;
+    }
   }
 
   async isVmRunning(): Promise<boolean> {

@@ -22,6 +22,7 @@ export interface DockerVmDriverOptions extends VmDriverOptions {
 export class DockerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime: 'docker' | 'podman';
   readonly cliBin: 'docker' | 'podman';
+  readonly supportsGzipArchive = true as const;
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['rm', '-f'] as const;
   private readonly execCliFn: DockerExecFn;
