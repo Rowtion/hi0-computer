@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
@@ -39,15 +39,20 @@ use crate::runtime::{
 };
 #[cfg(windows)]
 use crate::win32::{
-    apply_window_chrome, install_end_session_handler, request_window_attention,
-    set_window_dark_mode, show_window_no_activate,
+    apply_window_chrome, get_monitor_work_area, install_end_session_handler,
+    request_window_attention, set_window_dark_mode, show_window_no_activate,
 };
 use crate::win32::{
     detect_system_locale, show_error_yes_no_dialog, EndSessionReason, JobObjectGuard,
+    MonitorWorkArea,
     SingleInstanceGuard,
 };
 
 const WINDOW_TITLE: &str = "Hi0 Computer";
+const DEFAULT_WINDOW_LOGICAL_WIDTH: f64 = 1360.0;
+const DEFAULT_WINDOW_LOGICAL_HEIGHT: f64 = 880.0;
+const MIN_WINDOW_LOGICAL_WIDTH: f64 = 960.0;
+const MIN_WINDOW_LOGICAL_HEIGHT: f64 = 640.0;
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\Hi0ComputerSingleInstanceMutex";
 const WEBVIEW2_DOWNLOAD_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../resources/tray-icon.png");
@@ -72,6 +77,52 @@ enum UserEvent {
     TrayClick,
     #[cfg_attr(not(windows), allow(dead_code))]
     EndSession(EndSessionReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InitialWindowBounds {
+    inner_size: PhysicalSize<u32>,
+    min_inner_size: PhysicalSize<u32>,
+    outer_position: PhysicalPosition<i32>,
+}
+
+/// Computes initial physical window size, minimum size, and centered outer position clamped
+/// strictly inside the target monitor's usable work area (preserving negative or offset origins
+/// on multi-monitor setups).
+fn compute_initial_window_bounds(
+    work_area: MonitorWorkArea,
+    scale_factor: f64,
+) -> InitialWindowBounds {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let max_width = work_area.width.max(1);
+    let max_height = work_area.height.max(1);
+
+    let desired_width = (DEFAULT_WINDOW_LOGICAL_WIDTH * scale).round().max(1.0) as u32;
+    let desired_height = (DEFAULT_WINDOW_LOGICAL_HEIGHT * scale).round().max(1.0) as u32;
+    let desired_min_width = (MIN_WINDOW_LOGICAL_WIDTH * scale).round().max(1.0) as u32;
+    let desired_min_height = (MIN_WINDOW_LOGICAL_HEIGHT * scale).round().max(1.0) as u32;
+
+    let width = desired_width.min(max_width);
+    let height = desired_height.min(max_height);
+    let min_width = desired_min_width.min(width);
+    let min_height = desired_min_height.min(height);
+
+    let x = work_area
+        .x
+        .saturating_add(((max_width - width) / 2) as i32);
+    let y = work_area
+        .y
+        .saturating_add(((max_height - height) / 2) as i32);
+
+    InitialWindowBounds {
+        inner_size: PhysicalSize::new(width, height),
+        min_inner_size: PhysicalSize::new(min_width, min_height),
+        outer_position: PhysicalPosition::new(x, y),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1432,21 +1483,46 @@ fn main() {
 
     let window = WindowBuilder::new()
         .with_title(WINDOW_TITLE)
-        .with_inner_size(LogicalSize::new(1360.0, 880.0))
-        .with_min_inner_size(LogicalSize::new(960.0, 640.0))
+        .with_inner_size(LogicalSize::new(
+            DEFAULT_WINDOW_LOGICAL_WIDTH,
+            DEFAULT_WINDOW_LOGICAL_HEIGHT,
+        ))
+        .with_min_inner_size(LogicalSize::new(
+            MIN_WINDOW_LOGICAL_WIDTH,
+            MIN_WINDOW_LOGICAL_HEIGHT,
+        ))
         .with_decorations(false)
         .with_resizable(true)
-        .with_visible(show_window_on_launch)
+        .with_visible(false)
         .build(&event_loop)
         .expect("failed to create Hi0 main window");
 
-    // Center window on primary monitor
-    if let Some(monitor) = window.primary_monitor() {
-        let m_size = monitor.size();
-        let w_size = window.outer_size();
-        let x = ((m_size.width as i32) - (w_size.width as i32)).max(0) / 2;
-        let y = ((m_size.height as i32) - (w_size.height as i32)).max(0) / 2;
-        window.set_outer_position(PhysicalPosition::new(x, y));
+    // Clamp window bounds and center within the active monitor's usable work area before showing
+    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+    let scale_factor = monitor
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| window.scale_factor());
+    let fallback_work_area = monitor.as_ref().map(|m| {
+        let pos = m.position();
+        let size = m.size();
+        MonitorWorkArea {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+        }
+    });
+    #[cfg(windows)]
+    let work_area = get_monitor_work_area(window.hwnd()).or(fallback_work_area);
+    #[cfg(not(windows))]
+    let work_area = fallback_work_area;
+
+    if let Some(work_area) = work_area {
+        let bounds = compute_initial_window_bounds(work_area, scale_factor);
+        window.set_min_inner_size(Some(bounds.min_inner_size));
+        window.set_inner_size(bounds.inner_size);
+        window.set_outer_position(bounds.outer_position);
     }
 
     #[cfg(windows)]
@@ -1458,6 +1534,10 @@ fn main() {
         }) {
             log_shell("warning: failed to install Win32 WM_ENDSESSION subclass handler");
         }
+    }
+
+    if show_window_on_launch {
+        window.set_visible(true);
     }
 
     let ipc_proxy = proxy.clone();
@@ -2118,14 +2198,18 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use tao::dpi::{PhysicalPosition, PhysicalSize};
+
     use super::{
         boot_html, classify_main_frame_navigation, classify_new_window_request,
-        is_trusted_ipc_sender_uri, is_trusted_media_permission_uri, plan_hub_crash_recovery,
-        should_apply_shell_wake, should_label_hide, should_reclaim_existing_hub,
-        should_show_window_on_launch, startup_error_html, HideUnloadScheduler, HubCrashAction,
+        compute_initial_window_bounds, is_trusted_ipc_sender_uri,
+        is_trusted_media_permission_uri, plan_hub_crash_recovery, should_apply_shell_wake,
+        should_label_hide, should_reclaim_existing_hub, should_show_window_on_launch,
+        startup_error_html, HideUnloadScheduler, HubCrashAction, InitialWindowBounds,
         MainFrameNavPolicy, NewWindowPolicy, WebViewCrashTracker, HIDE_UNLOAD_GRACE,
         NATIVE_BRIDGE_INIT_SCRIPT,
     };
+    use crate::win32::MonitorWorkArea;
     use crate::runtime::{
         build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
         generate_hub_session_token, parse_hub_status_probe, parse_shell_wake_command,
@@ -2716,6 +2800,168 @@ mod tests {
             Some("sess-1")
         ));
         assert!(should_apply_shell_wake(&forced, true, false, false, None));
+    }
+
+    #[test]
+    fn clamps_and_centers_initial_window_bounds_across_dpis_and_monitors() {
+        // 1920x1080 at 100% DPI (40px taskbar -> 1920x1040 work area): preserves default 1360x880
+        let fhd_100 = compute_initial_window_bounds(
+            MonitorWorkArea {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            1.0,
+        );
+        assert_eq!(
+            fhd_100,
+            InitialWindowBounds {
+                inner_size: PhysicalSize::new(1360, 880),
+                min_inner_size: PhysicalSize::new(960, 640),
+                outer_position: PhysicalPosition::new(280, 80),
+            }
+        );
+
+        // 1920x1080 at 125% DPI (50px taskbar -> 1920x1030 work area): 1700x1100 clamps height to 1030
+        let fhd_125 = compute_initial_window_bounds(
+            MonitorWorkArea {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1030,
+            },
+            1.25,
+        );
+        assert_eq!(
+            fhd_125,
+            InitialWindowBounds {
+                inner_size: PhysicalSize::new(1700, 1030),
+                min_inner_size: PhysicalSize::new(1200, 800),
+                outer_position: PhysicalPosition::new(110, 0),
+            }
+        );
+
+        // 1920x1080 at 150% DPI (60px taskbar -> 1920x1020 work area): 2040x1320 clamps to 1920x1020
+        let fhd_150 = compute_initial_window_bounds(
+            MonitorWorkArea {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1020,
+            },
+            1.5,
+        );
+        assert_eq!(
+            fhd_150,
+            InitialWindowBounds {
+                inner_size: PhysicalSize::new(1920, 1020),
+                min_inner_size: PhysicalSize::new(1440, 960),
+                outer_position: PhysicalPosition::new(0, 0),
+            }
+        );
+
+        // 1920x1080 at 175% DPI (70px taskbar -> 1920x1010 work area): min height 1120 clamps to 1010
+        let fhd_175 = compute_initial_window_bounds(
+            MonitorWorkArea {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1010,
+            },
+            1.75,
+        );
+        assert_eq!(
+            fhd_175,
+            InitialWindowBounds {
+                inner_size: PhysicalSize::new(1920, 1010),
+                min_inner_size: PhysicalSize::new(1680, 1010),
+                outer_position: PhysicalPosition::new(0, 0),
+            }
+        );
+
+        // Compact 1366x768 at 100% DPI (40px taskbar -> 1366x728 work area): height clamps to 728
+        let compact = compute_initial_window_bounds(
+            MonitorWorkArea {
+                x: 0,
+                y: 0,
+                width: 1366,
+                height: 728,
+            },
+            1.0,
+        );
+        assert_eq!(
+            compact,
+            InitialWindowBounds {
+                inner_size: PhysicalSize::new(1360, 728),
+                min_inner_size: PhysicalSize::new(960, 640),
+                outer_position: PhysicalPosition::new(3, 0),
+            }
+        );
+
+        // Secondary monitor to the left of primary with negative origin and top taskbar offset
+        let secondary_left = compute_initial_window_bounds(
+            MonitorWorkArea {
+                x: -1920,
+                y: 40,
+                width: 1920,
+                height: 1040,
+            },
+            1.0,
+        );
+        assert_eq!(
+            secondary_left,
+            InitialWindowBounds {
+                inner_size: PhysicalSize::new(1360, 880),
+                min_inner_size: PhysicalSize::new(960, 640),
+                outer_position: PhysicalPosition::new(-1640, 120),
+            }
+        );
+
+        // Secondary monitor with negative origin at 150% DPI stays pinned to its negative origin
+        let secondary_scaled = compute_initial_window_bounds(
+            MonitorWorkArea {
+                x: -1920,
+                y: -1080,
+                width: 1920,
+                height: 1020,
+            },
+            1.5,
+        );
+        assert_eq!(
+            secondary_scaled,
+            InitialWindowBounds {
+                inner_size: PhysicalSize::new(1920, 1020),
+                min_inner_size: PhysicalSize::new(1440, 960),
+                outer_position: PhysicalPosition::new(-1920, -1080),
+            }
+        );
+
+        // Non-positive or non-finite scale factor falls back safely to 1.0
+        assert_eq!(
+            compute_initial_window_bounds(
+                MonitorWorkArea {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                0.0,
+            ),
+            fhd_100
+        );
+        assert_eq!(
+            compute_initial_window_bounds(
+                MonitorWorkArea {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                f64::NAN,
+            ),
+            fhd_100
+        );
     }
 
     #[test]

@@ -9,6 +9,15 @@
 
 use std::process::Child;
 
+/// Physical monitor work-area rectangle (excluding taskbar and docked appbars).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorWorkArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 pub const ENDSESSION_CLOSEAPP_FLAG: usize = 0x0000_0001;
 pub const ENDSESSION_CRITICAL_FLAG: usize = 0x4000_0000;
 pub const ENDSESSION_LOGOFF_FLAG: usize = 0x8000_0000;
@@ -42,7 +51,7 @@ pub fn classify_end_session(ending: bool, lparam_flags: usize) -> EndSessionActi
 
 #[cfg(windows)]
 mod imp {
-    use super::{classify_end_session, EndSessionAction, EndSessionReason};
+    use super::{classify_end_session, EndSessionAction, EndSessionReason, MonitorWorkArea};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -55,6 +64,9 @@ mod imp {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::Security::Cryptography::{
         BCryptGenRandom, CryptProtectData, CryptUnprotectData, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
@@ -256,6 +268,35 @@ mod imp {
         }
     }
 
+    pub fn get_monitor_work_area(hwnd: isize) -> Option<MonitorWorkArea> {
+        unsafe {
+            let hwnd_ptr = hwnd as HWND;
+            if hwnd_ptr.is_null() {
+                return None;
+            }
+            let monitor = MonitorFromWindow(hwnd_ptr, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+            let width = info.rcWork.right.saturating_sub(info.rcWork.left);
+            let height = info.rcWork.bottom.saturating_sub(info.rcWork.top);
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            Some(MonitorWorkArea {
+                x: info.rcWork.left,
+                y: info.rcWork.top,
+                width: width as u32,
+                height: height as u32,
+            })
+        }
+    }
+
     pub fn show_window_no_activate(hwnd: isize) {
         unsafe {
             let hwnd_ptr = hwnd as HWND;
@@ -382,6 +423,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use super::MonitorWorkArea;
     use std::fs::File;
     use std::io::Read;
     use std::process::Child;
@@ -406,6 +448,11 @@ mod imp {
 
     #[allow(dead_code)]
     pub fn apply_window_chrome(_hwnd: isize, _is_dark: bool) {}
+
+    #[allow(dead_code)]
+    pub fn get_monitor_work_area(_hwnd: isize) -> Option<MonitorWorkArea> {
+        None
+    }
 
     #[allow(dead_code)]
     pub fn show_window_no_activate(_hwnd: isize) {}
@@ -448,8 +495,9 @@ mod imp {
 #[allow(unused_imports)]
 pub use imp::{
     apply_window_chrome, detect_system_locale, dpapi_protect, dpapi_unprotect, fill_random_bytes,
-    install_end_session_handler, request_window_attention, set_window_dark_mode,
-    show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
+    get_monitor_work_area, install_end_session_handler, request_window_attention,
+    set_window_dark_mode, show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard,
+    SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {
