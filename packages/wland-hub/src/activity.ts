@@ -10,7 +10,6 @@ import type {
   ErrorCode,
   McpToolName,
   PendingHostFolderLinkRequest,
-  StudioOutputAppSpec,
   VisualTracePhase,
   VisualTracePhaseKind,
   WorkspaceOutputItem,
@@ -21,16 +20,13 @@ import {
   inferPhaseKindFromTitle,
   isNoisePhaseArtifact,
 } from './trace-phases.js';
-import type { ShellRunRecord, ShellRunStatus } from './shell-stream.js';
+import type { ShellRunRecord } from './shell-stream.js';
 
 export type {
   ActivityEntry,
   ActivityHighlight,
   ActivityLiveHierarchy,
   PendingHostFolderLinkRequest,
-  ShellRunRecord,
-  ShellRunStatus,
-  StudioOutputAppSpec,
   WorkspaceOutputItem,
 };
 
@@ -435,13 +431,6 @@ export function describeMcpToolCall(
         };
   }
   return { summary: String(tool) };
-}
-
-export function summarizeMcpToolCall(
-  tool: McpToolName,
-  input: Record<string, unknown>,
-): string {
-  return describeMcpToolCall(tool, input).summary;
 }
 
 function compactValueForTui(value: unknown, maxLen = 240): string {

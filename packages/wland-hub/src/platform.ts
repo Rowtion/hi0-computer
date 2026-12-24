@@ -48,23 +48,6 @@ export function getDefaultBaseDataDir(options?: {
   return join(xdgData, 'hi0');
 }
 
-export function getHostAppConfigDir(options?: {
-  platform?: NodeJS.Platform;
-  homeDir?: string;
-  appData?: string;
-  xdgConfigHome?: string;
-}): string {
-  const platform = options?.platform ?? process.platform;
-  const home = options?.homeDir ?? homedir();
-  if (platform === 'darwin') {
-    return join(home, 'Library', 'Application Support');
-  }
-  if (platform === 'win32') {
-    return options?.appData ?? process.env.APPDATA ?? join(home, 'AppData', 'Roaming');
-  }
-  return options?.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? join(home, '.config');
-}
-
 export function buildHostToolEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -609,11 +592,6 @@ export function getAppSupportDir(home: string): string {
   if (process.platform === 'win32') {
     return (isDefaultHome && process.env.APPDATA) || join(home, 'AppData', 'Roaming');
   }
-  return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
-}
-
-export function getXdgConfigDir(home: string): string {
-  const isDefaultHome = home === homedir();
   return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
 }
 

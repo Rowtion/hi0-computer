@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bot,
@@ -38,6 +38,7 @@ import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import type {
   ManagedInputMode,
+  ManagedMessage,
   ManagedSessionDetail,
   ManagedSessionSummary,
   ManagedStreamingTurnState,
@@ -156,7 +157,7 @@ function DeliverablePreviewChip({
   );
 }
 
-function ToolTracesList({
+const ToolTracesList = memo(function ToolTracesList({
   traces,
   outputsByRel,
   taskOutputs,
@@ -329,7 +330,98 @@ function ToolTracesList({
       })}
     </div>
   );
-}
+});
+
+const EMPTY_DETAIL_MESSAGES: readonly ManagedMessage[] = [];
+
+const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
+  msg,
+  thoughtOpen,
+  onToggleThought,
+  outputsByRel,
+  taskOutputs,
+  onOpenOutput,
+}: {
+  msg: ManagedMessage;
+  thoughtOpen: boolean;
+  onToggleThought: (msgId: string) => void;
+  outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>;
+  taskOutputs: LiveWorkspaceOutput[];
+  onOpenOutput?: (
+    path: string,
+    siblings?: LiveWorkspaceOutput[],
+    originRect?: QuickLookOriginRect | null,
+  ) => void;
+}) {
+  const { t, tp } = useI18n();
+  const roleLabel =
+    msg.role === 'user'
+      ? t('activity.managed.roleUser')
+      : msg.role === 'system'
+        ? t('activity.managed.roleSystem')
+        : t('activity.managed.roleAssistant');
+  const clock = formatClockTime(msg.createdAt, false);
+
+  return (
+    <article className="hi0-msess__turn" data-role={msg.role}>
+      <div className="hi0-msess__turn-head">
+        <span className="hi0-msess__role">{roleLabel}</span>
+        {msg.mode === 'steer' ? (
+          <Badge size="sm" tone="info">
+            {t('activity.managed.modeSteer')}
+          </Badge>
+        ) : msg.mode === 'followup' ? (
+          <Badge size="sm" tone="neutral">
+            {t('activity.managed.modeFollowup')}
+          </Badge>
+        ) : null}
+        {msg.toolTraces && msg.toolTraces.length > 0 ? (
+          <span>{tp('activity.managed.toolsCount', msg.toolTraces.length)}</span>
+        ) : null}
+        {clock ? <span>{clock}</span> : null}
+      </div>
+
+      {msg.thought?.trim() ? (
+        <div className="hi0-msess__thought-box">
+          <div>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => onToggleThought(msg.id)}
+            >
+              {thoughtOpen ? (
+                <ChevronDown size={12.5} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={12.5} aria-hidden="true" />
+              )}
+              <span>{t('activity.managed.thoughtLabel')}</span>
+            </Button>
+          </div>
+          {thoughtOpen ? (
+            <pre className="hi0-msess__thought-pre">{msg.thought.trim()}</pre>
+          ) : null}
+        </div>
+      ) : null}
+
+      {msg.toolTraces && msg.toolTraces.length > 0 ? (
+        <ToolTracesList
+          traces={msg.toolTraces}
+          outputsByRel={outputsByRel}
+          taskOutputs={taskOutputs}
+          onOpenOutput={onOpenOutput}
+        />
+      ) : null}
+
+      {msg.text.trim() ? (
+        msg.role === 'user' ? (
+          <p className="hi0-msess__text">{msg.text}</p>
+        ) : (
+          <ManagedMarkdown text={msg.text} className="hi0-msess__markdown" />
+        )
+      ) : null}
+    </article>
+  );
+});
 
 export function ManagedSessionDetailView({
   configured,
@@ -373,6 +465,10 @@ export function ManagedSessionDetailView({
 
   const mutableTaskOutputs = useMemo(() => taskOutputs.slice(), [taskOutputs]);
 
+  const handleToggleThought = useCallback((msgId: string) => {
+    setOpenThoughts((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  }, []);
+
   if (!session) {
     return (
       <div className="hi0-msess__empty-wrap">
@@ -401,7 +497,10 @@ export function ManagedSessionDetailView({
     session.status === 'waiting_question' ||
     session.status === 'waiting_human';
 
-  const messages = 'messages' in session && Array.isArray(session.messages) ? session.messages : [];
+  const messages =
+    'messages' in session && Array.isArray(session.messages)
+      ? session.messages
+      : EMPTY_DETAIL_MESSAGES;
   const updatedClock = formatClockTime(session.updatedAt, false);
   const displayTitle = resolveTaskDisplayTitle(
     session,
@@ -511,78 +610,17 @@ export function ManagedSessionDetailView({
       ) : null}
 
       <div className="hi0-msess__stream">
-        {messages.map((msg) => {
-          const roleLabel =
-            msg.role === 'user'
-              ? t('activity.managed.roleUser')
-              : msg.role === 'system'
-                ? t('activity.managed.roleSystem')
-                : t('activity.managed.roleAssistant');
-          const clock = formatClockTime(msg.createdAt, false);
-          const thoughtOpen = Boolean(openThoughts[msg.id]);
-
-          return (
-            <article key={msg.id} className="hi0-msess__turn" data-role={msg.role}>
-              <div className="hi0-msess__turn-head">
-                <span className="hi0-msess__role">{roleLabel}</span>
-                {msg.mode === 'steer' ? (
-                  <Badge size="sm" tone="info">
-                    {t('activity.managed.modeSteer')}
-                  </Badge>
-                ) : msg.mode === 'followup' ? (
-                  <Badge size="sm" tone="neutral">
-                    {t('activity.managed.modeFollowup')}
-                  </Badge>
-                ) : null}
-                {msg.toolTraces && msg.toolTraces.length > 0 ? (
-                  <span>{tp('activity.managed.toolsCount', msg.toolTraces.length)}</span>
-                ) : null}
-                {clock ? <span>{clock}</span> : null}
-              </div>
-
-              {msg.thought?.trim() ? (
-                <div className="hi0-msess__thought-box">
-                  <div>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() =>
-                        setOpenThoughts((prev) => ({ ...prev, [msg.id]: !thoughtOpen }))
-                      }
-                    >
-                      {thoughtOpen ? (
-                        <ChevronDown size={12.5} aria-hidden="true" />
-                      ) : (
-                        <ChevronRight size={12.5} aria-hidden="true" />
-                      )}
-                      <span>{t('activity.managed.thoughtLabel')}</span>
-                    </Button>
-                  </div>
-                  {thoughtOpen ? (
-                    <pre className="hi0-msess__thought-pre">{msg.thought.trim()}</pre>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {msg.toolTraces && msg.toolTraces.length > 0 ? (
-                <ToolTracesList
-                  traces={msg.toolTraces}
-                  outputsByRel={resolvedOutputsMap}
-                  taskOutputs={mutableTaskOutputs}
-                  onOpenOutput={onOpenOutput}
-                />
-              ) : null}
-
-              {msg.text.trim() ? (
-                msg.role === 'user' ? (
-                  <p className="hi0-msess__text">{msg.text}</p>
-                ) : (
-                  <ManagedMarkdown text={msg.text} className="hi0-msess__markdown" />
-                )
-              ) : null}
-            </article>
-          );
-        })}
+        {messages.map((msg) => (
+          <ManagedHistoryTurnItem
+            key={msg.id}
+            msg={msg}
+            thoughtOpen={Boolean(openThoughts[msg.id])}
+            onToggleThought={handleToggleThought}
+            outputsByRel={resolvedOutputsMap}
+            taskOutputs={mutableTaskOutputs}
+            onOpenOutput={onOpenOutput}
+          />
+        ))}
 
         {/* Live streaming assistant turn */}
         {streaming &&

@@ -1881,6 +1881,8 @@ export function IntelligentUiRenderer({
   );
 }
 
+const STREAMING_UI_THROTTLE_MS = 64;
+
 export function IntelligentUiMarkdownBlock({
   rawCode,
   fenceClosed,
@@ -1893,12 +1895,106 @@ export function IntelligentUiMarkdownBlock({
   fallback: ReactNode;
 }) {
   const { t } = useI18n();
-  const compiled = useMemo(
-    () => compileStreamingHi0Ui(rawCode, { fenceClosed }),
-    [rawCode, fenceClosed],
+  const [throttledCode, setThrottledCode] = useState(rawCode);
+  const lastCompileAtRef = useRef<number>(rawCode.trim().length > 0 ? Date.now() : 0);
+  const hasCompiledNonEmptyRef = useRef<boolean>(rawCode.trim().length > 0);
+  const lastBlockKeyRef = useRef<string>(blockKey);
+  const lastValidDocRef = useRef<Hi0UiDocument | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestRawCodeRef = useRef<string>(rawCode);
+  latestRawCodeRef.current = rawCode;
+
+  if (lastBlockKeyRef.current !== blockKey) {
+    lastBlockKeyRef.current = blockKey;
+    hasCompiledNonEmptyRef.current = rawCode.trim().length > 0;
+    lastCompileAtRef.current = rawCode.trim().length > 0 ? Date.now() : 0;
+    lastValidDocRef.current = null;
+  }
+
+  const isFirstNonEmpty = !hasCompiledNonEmptyRef.current && rawCode.trim().length > 0;
+  const effectiveRawCode = fenceClosed || isFirstNonEmpty ? rawCode : throttledCode;
+
+  useEffect(() => {
+    if (fenceClosed) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (rawCode.trim().length > 0) {
+        hasCompiledNonEmptyRef.current = true;
+        lastCompileAtRef.current = Date.now();
+      }
+      setThrottledCode(rawCode);
+      return;
+    }
+
+    if (!rawCode.trim()) {
+      return;
+    }
+
+    if (!hasCompiledNonEmptyRef.current) {
+      hasCompiledNonEmptyRef.current = true;
+      lastCompileAtRef.current = Date.now();
+      setThrottledCode(rawCode);
+      return;
+    }
+
+    if (rawCode === throttledCode) {
+      return;
+    }
+
+    const elapsed = Date.now() - lastCompileAtRef.current;
+    if (elapsed >= STREAMING_UI_THROTTLE_MS) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastCompileAtRef.current = Date.now();
+      setThrottledCode(rawCode);
+      return;
+    }
+
+    if (timerRef.current === null) {
+      const delay = Math.max(1, STREAMING_UI_THROTTLE_MS - elapsed);
+      const timer = setTimeout(() => {
+        timerRef.current = null;
+        lastCompileAtRef.current = Date.now();
+        setThrottledCode(latestRawCodeRef.current);
+      }, delay);
+      if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      timerRef.current = timer;
+    }
+  }, [rawCode, fenceClosed, throttledCode, blockKey]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    },
+    [],
   );
 
-  if (!compiled.ok || !compiled.document) {
+  const compiled = useMemo(
+    () => compileStreamingHi0Ui(effectiveRawCode, { fenceClosed }),
+    [effectiveRawCode, fenceClosed],
+  );
+
+  if (compiled.ok && compiled.document) {
+    lastValidDocRef.current = compiled.document;
+  }
+
+  const activeDocument =
+    compiled.ok && compiled.document
+      ? compiled.document
+      : !fenceClosed
+        ? lastValidDocRef.current
+        : null;
+
+  if (!activeDocument) {
     if (!fenceClosed) {
       return (
         <div className="hi0-iui hi0-iui--inline hi0-iui--skeleton" data-streaming="true">
@@ -1918,14 +2014,14 @@ export function IntelligentUiMarkdownBlock({
     return <>{fallback}</>;
   }
 
-  const scopeKey = resolveInlineHi0UiScopeKey(compiled.document, blockKey);
+  const scopeKey = resolveInlineHi0UiScopeKey(activeDocument, blockKey);
 
   return (
     <IntelligentUiRenderer
-      document={compiled.document}
+      document={activeDocument}
       scopeKey={scopeKey}
       surface="inline"
-      streaming={compiled.streaming}
+      streaming={compiled.ok && compiled.document ? compiled.streaming : true}
     />
   );
 }
