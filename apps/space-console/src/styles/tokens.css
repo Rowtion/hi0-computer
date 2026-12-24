@@ -10,9 +10,9 @@
   --measure-chat: 46rem;
   --measure-prose: min(66ch, 38rem);
   --inset-panel: clamp(1rem, 2.5vw, 1.5rem);
-  --surface-reading: var(--surface);
-  --surface-control: var(--surface-raised);
-  --surface-overlay: var(--surface-raised);
+  --surface-reading: var(--hi0-canvas);
+  --surface-control: var(--hi0-card);
+  --surface-overlay: var(--hi0-card);
   --shell-max: 1120px;
   --shell-max-split: 1360px;
   --command-height: 8.5rem;
