@@ -6,7 +6,7 @@ import { MacScrollArea } from '../components/MacScrollArea';
 import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
@@ -21,7 +21,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Button, ToggleButton, Tooltip } from '../ui';
+import { Button, OverlayDialog, Tabs, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import { DynamicIslandConnectView, type IslandCustomAgentUser } from './DynamicIslandConnectView';
 import {
@@ -259,7 +259,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   const [userFilter, setUserFilter] = useState<string>('all');
   const prevOpenRef = useRef(open);
   const lastRequestedTabSeqRef = useRef<number | null>(requestedTab?.seq ?? null);
-  const islandRef = useRef<HTMLDivElement>(null);
+  const pillTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const runningEntry = useMemo(
     () => entries.find((e) => e.status === 'running') ?? null,
@@ -519,19 +519,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => onOpenChange(false));
 
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target instanceof Node ? ev.target : null;
-      if (islandRef.current && target && islandRef.current.contains(target)) return;
-      onOpenChange(false);
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-    };
-  }, [open, onOpenChange]);
-
   const knownUsers = useMemo(() => {
     const map = new Map<string, { id: string; label: string; color: string }>();
     for (const h of liveHierarchies) {
@@ -592,17 +579,15 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.kind ??
     null;
 
-  const morphMode:
+  const collapsedMode:
     | 'idle'
     | 'unconnected'
     | 'paused'
     | 'locked'
     | 'compact'
-    | 'expanded'
     | 'needs-you'
-    | 'needs-you-pill' = open
-    ? 'expanded'
-    : needsYouCount > 0
+    | 'needs-you-pill' =
+    needsYouCount > 0
       ? needsYouCollapsed
         ? 'needs-you-pill'
         : 'needs-you'
@@ -616,6 +601,46 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
               ? 'unconnected'
               : 'idle';
 
+  const morphMode:
+    | 'idle'
+    | 'unconnected'
+    | 'paused'
+    | 'locked'
+    | 'compact'
+    | 'expanded'
+    | 'needs-you'
+    | 'needs-you-pill' = open ? 'expanded' : collapsedMode;
+
+  const { announce } = useLiveAnnouncer();
+  const lastAlertAnnouncementRef = useRef<string | null>(null);
+  useEffect(() => {
+    const isNeedsYouMode = morphMode === 'needs-you' || morphMode === 'needs-you-pill';
+    if (isNeedsYouMode && activeBlockedDomain) {
+      const key = `egress-blocked:${activeBlockedDomain}`;
+      if (lastAlertAnnouncementRef.current !== key) {
+        lastAlertAnnouncementRef.current = key;
+        announce(t('drawer.state.blockedDomain', { domain: activeBlockedDomain }), {
+          politeness: 'assertive',
+          dedupeKey: key,
+        });
+      }
+      return;
+    }
+    if (isNeedsYouMode && isBlocked && blockedNotice) {
+      const summary = formatActivitySummary(blockedNotice, locale);
+      const key = `alert:${summary}`;
+      if (lastAlertAnnouncementRef.current !== key) {
+        lastAlertAnnouncementRef.current = key;
+        announce(t('drawer.requestSummary', { summary }), {
+          politeness: 'assertive',
+          dedupeKey: key,
+        });
+      }
+      return;
+    }
+    lastAlertAnnouncementRef.current = null;
+  }, [activeBlockedDomain, announce, blockedNotice, isBlocked, locale, morphMode, t]);
+
   const targetWidth: number | 'auto' =
     morphMode === 'expanded'
       ? expandedView === 'connect'
@@ -627,19 +652,16 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
           ? 430
           : 'auto';
 
-  const targetHeight: number | 'auto' =
-    morphMode === 'expanded' || morphMode === 'needs-you' ? 'auto' : isSereneIdle ? 28 : 36;
+  const collapsedWidth: number | 'auto' =
+    collapsedMode === 'needs-you' ? 444 : collapsedMode === 'compact' ? 430 : 'auto';
 
-  const targetRadius =
-    morphMode === 'expanded'
-      ? expandedView === 'connect'
-        ? 24
-        : 22
-      : morphMode === 'needs-you'
-        ? 22
-        : isSereneIdle
-          ? 14
-          : 18;
+  const collapsedHeight: number | 'auto' =
+    collapsedMode === 'needs-you' ? 'auto' : isSereneIdle ? 28 : 36;
+
+  const collapsedRadius = collapsedMode === 'needs-you' ? 22 : isSereneIdle ? 14 : 18;
+
+  const expandedWidth = expandedView === 'connect' ? 472 : 520;
+  const expandedRadius = expandedView === 'connect' ? 24 : 22;
 
   const latestPhaseTitle = liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
 
@@ -727,147 +749,482 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   }
 
   return (
-    <div
-      ref={islandRef}
-      className="hi0-di-anchor arc-ui"
-      data-open={open ? 'true' : undefined}
-      data-handoff-active={handoffActive ? 'true' : undefined}
-      data-fullscreen-overlay={fullscreenOverlayActive ? 'true' : undefined}
-      role="region"
-      aria-label={t('drawer.islandAria')}
-      onWheel={(ev) => ev.stopPropagation()}
-    >
-      <div className="hi0-di-cluster">
-        <div className="hi0-di-row">
-          <m.div
-            layout={!reducedMotion}
-            className="hi0-di-shell"
-            data-hi0-scope="dark-obsidian"
-            data-state={islandState}
-            data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
-            data-serene={isSereneIdle ? 'true' : undefined}
-            data-mode={morphMode}
-            data-open={open}
-            style={{
-              width: targetWidth,
-              height: targetHeight,
-              borderRadius: targetRadius,
-              maxWidth:
-                fullscreenOverlayActive && !open
-                  ? 'min(340px, calc(100vw - 28px))'
-                  : 'calc(100vw - 28px)',
-            }}
-            transition={{ layout: diSpring }}
+    <>
+      <div
+        className="hi0-di-anchor arc-ui"
+        data-open={open ? 'true' : undefined}
+        data-handoff-active={handoffActive ? 'true' : undefined}
+        data-fullscreen-overlay={fullscreenOverlayActive ? 'true' : undefined}
+        role="region"
+        aria-label={t('drawer.islandAria')}
+        onWheel={(ev) => ev.stopPropagation()}
+      >
+        <div className="hi0-di-cluster">
+          <div
+            className="hi0-di-row"
+            style={open ? { visibility: 'hidden', pointerEvents: 'none' } : undefined}
           >
-            <span className="hi0-island__rim" aria-hidden="true" />
+            <m.div
+              layout={!reducedMotion}
+              className="hi0-di-shell"
+              data-hi0-scope="dark-obsidian"
+              data-state={islandState}
+              data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
+              data-serene={isSereneIdle ? 'true' : undefined}
+              data-mode={collapsedMode}
+              data-open={false}
+              style={{
+                width: collapsedWidth,
+                height: collapsedHeight,
+                borderRadius: collapsedRadius,
+                maxWidth:
+                  fullscreenOverlayActive && !open
+                    ? 'min(340px, calc(100vw - 28px))'
+                    : 'calc(100vw - 28px)',
+              }}
+              transition={{ layout: diSpring }}
+            >
+              <span className="hi0-island__rim" aria-hidden="true" />
 
-            <AnimatePresence mode="popLayout" initial={false}>
-              {morphMode === 'needs-you' ? (
-                <m.div
-                  key="mode-needs-you"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-needs-you-wrap"
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: {
-                      delay: reducedMotion ? 0 : 0.04,
-                      duration: 0.16,
-                      ease: [0.16, 1, 0.3, 1],
-                    },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                >
-                  <NeedsYouTray
-                    pendingQuestion={pendingQuestion}
-                    onAnswerQuestion={onAnswerQuestion}
-                    awaitingHuman={isAwaitingHuman}
-                    takeoverReason={takeoverReason}
-                    onHandback={onHandback}
-                    blockedNotice={activeBlockedNotice}
-                    controlLocked={controlLocked}
-                    onResolveBlockedNotice={() => {
-                      onDismissBlocked();
-                      if (controlLocked) {
-                        (onUnlockHuman ?? onHandback)();
-                      } else {
-                        onHandback();
-                      }
+              <AnimatePresence mode="popLayout" initial={false}>
+                {collapsedMode === 'needs-you' ? (
+                  <m.div
+                    key="mode-needs-you"
+                    layout={reducedMotion ? false : 'position'}
+                    className="hi0-di-needs-you-wrap"
+                    initial={{ opacity: 0 }}
+                    animate={{
+                      opacity: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.04,
+                        duration: 0.16,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
                     }}
-                    onDismissBlocked={onDismissBlocked}
-                    blockedEgressDomain={activeBlockedDomain}
-                    allowingDomain={allowingDomain}
-                    onAllowDomain={(domain) => void handleAllowBlockedDomain(domain)}
-                    onDismissDomain={(domain) => setDismissedBlockedDomain(domain)}
-                    onOpenNetworkSettings={onOpenNetworkSettings}
-                    pendingApprovals={activeApprovals}
-                    decidingApprovalId={decidingApprovalId}
-                    onDecideApproval={handleDecideApproval}
-                    onCollapse={() => setCollapsedDecisionSig(decisionSig)}
-                  />
-                </m.div>
-              ) : morphMode === 'needs-you-pill' ? (
-                <m.button
-                  key="mode-needs-you-pill"
-                  layout={reducedMotion ? false : 'position'}
-                  type="button"
-                  className="hi0-di-pill-btn hi0-di-pill-btn--locked"
-                  aria-expanded={false}
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: {
-                      delay: reducedMotion ? 0 : 0.04,
-                      duration: 0.16,
-                      ease: [0.16, 1, 0.3, 1],
-                    },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                  onClick={(ev) => {
-                    if (!isTrustedPhysicalEvent(ev)) return;
-                    setCollapsedDecisionSig(null);
-                  }}
-                >
-                  <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
-                  <MorphingLabel
-                    text={t('drawer.needsYou.title')}
-                    className="hi0-di-lock-pill__label"
-                  />
-                  <span className="hi0-di-lock-pill__badge">
-                    <RollingNumber value={String(needsYouCount)} />
-                  </span>
-                </m.button>
-              ) : morphMode === 'paused' ? (
-                <m.div
-                  key="mode-paused"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-pill-row"
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: {
-                      delay: reducedMotion ? 0 : 0.04,
-                      duration: 0.16,
-                      ease: [0.16, 1, 0.3, 1],
-                    },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                >
-                  <button
+                    exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+                  >
+                    <NeedsYouTray
+                      pendingQuestion={pendingQuestion}
+                      onAnswerQuestion={onAnswerQuestion}
+                      awaitingHuman={isAwaitingHuman}
+                      takeoverReason={takeoverReason}
+                      onHandback={onHandback}
+                      blockedNotice={activeBlockedNotice}
+                      controlLocked={controlLocked}
+                      onResolveBlockedNotice={() => {
+                        onDismissBlocked();
+                        if (controlLocked) {
+                          (onUnlockHuman ?? onHandback)();
+                        } else {
+                          onHandback();
+                        }
+                      }}
+                      onDismissBlocked={onDismissBlocked}
+                      blockedEgressDomain={activeBlockedDomain}
+                      allowingDomain={allowingDomain}
+                      onAllowDomain={(domain) => void handleAllowBlockedDomain(domain)}
+                      onDismissDomain={(domain) => setDismissedBlockedDomain(domain)}
+                      onOpenNetworkSettings={onOpenNetworkSettings}
+                      pendingApprovals={activeApprovals}
+                      decidingApprovalId={decidingApprovalId}
+                      onDecideApproval={handleDecideApproval}
+                      onCollapse={() => setCollapsedDecisionSig(decisionSig)}
+                    />
+                  </m.div>
+                ) : collapsedMode === 'needs-you-pill' ? (
+                  <m.button
+                    key="mode-needs-you-pill"
+                    layout={reducedMotion ? false : 'position'}
                     type="button"
-                    className="hi0-di-pill-main"
+                    className="hi0-di-pill-btn hi0-di-pill-btn--locked"
                     aria-expanded={false}
+                    initial={{ opacity: 0 }}
+                    animate={{
+                      opacity: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.04,
+                        duration: 0.16,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
+                    }}
+                    exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+                    onClick={(ev) => {
+                      if (!isTrustedPhysicalEvent(ev)) return;
+                      setCollapsedDecisionSig(null);
+                    }}
+                  >
+                    <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                    <MorphingLabel
+                      text={t('drawer.needsYou.title')}
+                      className="hi0-di-lock-pill__label"
+                    />
+                    <span className="hi0-di-lock-pill__badge">
+                      <RollingNumber value={String(needsYouCount)} />
+                    </span>
+                  </m.button>
+                ) : collapsedMode === 'paused' ? (
+                  <m.div
+                    key="mode-paused"
+                    layout={reducedMotion ? false : 'position'}
+                    className="hi0-di-pill-row"
+                    initial={{ opacity: 0 }}
+                    animate={{
+                      opacity: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.04,
+                        duration: 0.16,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
+                    }}
+                    exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+                  >
+                    <button
+                      ref={pillTriggerRef}
+                      type="button"
+                      className="hi0-di-pill-main"
+                      aria-expanded={open}
+                      onClick={() => onOpenChange(true)}
+                    >
+                      <span className="hi0-di-pill-left">
+                        <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                        <MorphingLabel
+                          text={t('drawer.state.paused')}
+                          className="hi0-di-lock-pill__label"
+                        />
+                      </span>
+                    </button>
+                    {onResumeAgent ? (
+                      <button
+                        type="button"
+                        className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                        data-action="resume-agent"
+                        aria-label={t('drawer.action.resume')}
+                        onClick={onResumeAgent}
+                      >
+                        <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                        <span>{t('drawer.action.resume')}</span>
+                      </button>
+                    ) : null}
+                  </m.div>
+                ) : collapsedMode === 'locked' ? (
+                  <m.div
+                    key="mode-locked"
+                    layout={reducedMotion ? false : 'position'}
+                    className="hi0-di-pill-row"
+                    initial={{ opacity: 0 }}
+                    animate={{
+                      opacity: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.04,
+                        duration: 0.16,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
+                    }}
+                    exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+                  >
+                    <Button
+                      ref={pillTriggerRef}
+                      variant="ghost"
+                      size="sm"
+                      className="hi0-di-pill-main"
+                      aria-expanded={open}
+                      onClick={() => onOpenChange(true)}
+                    >
+                      <span className="hi0-di-pill-left">
+                        <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                        <MorphingLabel
+                          text={
+                            controlState === 'AWAITING_HUMAN'
+                              ? t('desktop.control.awaitingHuman')
+                              : t('drawer.state.locked')
+                          }
+                          className="hi0-di-lock-pill__label"
+                        />
+                        {compactBadge ? (
+                          <span className="hi0-di-lock-pill__badge">
+                            <RollingNumber value={compactBadge} />
+                          </span>
+                        ) : null}
+                      </span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                      data-action={isAwaitingHuman ? 'hand-back' : 'unlock-human'}
+                      aria-label={
+                        isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')
+                      }
+                      onClick={isAwaitingHuman ? onHandback : (onUnlockHuman ?? onHandback)}
+                    >
+                      {isAwaitingHuman ? (
+                        <Hand size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                      ) : (
+                        <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                      )}
+                      <span>
+                        {isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
+                      </span>
+                    </Button>
+                  </m.div>
+                ) : collapsedMode === 'idle' || collapsedMode === 'unconnected' ? (
+                  <m.button
+                    ref={pillTriggerRef}
+                    key="mode-status-pill"
+                    layout={reducedMotion ? false : 'position'}
+                    type="button"
+                    className="hi0-di-pill-btn hi0-di-pill-btn--idle"
+                    aria-expanded={open}
+                    initial={{ opacity: 0 }}
+                    animate={{
+                      opacity: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.04,
+                        duration: 0.16,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
+                    }}
+                    exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                     onClick={() => onOpenChange(true)}
                   >
-                    <span className="hi0-di-pill-left">
-                      <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
-                      <MorphingLabel
-                        text={t('drawer.state.paused')}
-                        className="hi0-di-lock-pill__label"
-                      />
-                    </span>
-                  </button>
-                  {onResumeAgent ? (
+                    <span
+                      className="hi0-di-status-dot"
+                      data-tone={collapsedMode === 'unconnected' ? 'red' : 'ready'}
+                      aria-hidden="true"
+                    />
+                    <MorphingLabel
+                      text={
+                        collapsedMode === 'unconnected'
+                          ? t('drawer.state.unconnected')
+                          : t('drawer.state.hi0Ready')
+                      }
+                      className={
+                        collapsedMode === 'unconnected'
+                          ? 'hi0-di-pill-unconnected-text'
+                          : 'hi0-di-pill-idle-text'
+                      }
+                    />
+                    <ChevronDown
+                      size={12}
+                      style={{ opacity: 0.55, flexShrink: 0 }}
+                      aria-hidden="true"
+                    />
+                  </m.button>
+                ) : (
+                  <m.div
+                    key="mode-compact"
+                    layout={reducedMotion ? false : 'position'}
+                    className="hi0-di-pill-row"
+                    initial={{ opacity: 0 }}
+                    animate={{
+                      opacity: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.04,
+                        duration: 0.16,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
+                    }}
+                    exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+                  >
+                    <button
+                      ref={pillTriggerRef}
+                      type="button"
+                      className="hi0-di-pill-main"
+                      aria-expanded={open}
+                      onClick={() => onOpenChange(true)}
+                    >
+                      <span className="hi0-di-pill-left">
+                        {isLockedMode ? (
+                          <span
+                            className="hi0-di-status-dot"
+                            data-tone="amber"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <span className="hi0-di-pill-avatar" data-working={isVisuallyWorking}>
+                            <AgentPillIcon userId={pillUser.id} color={pillUser.color} size={13} />
+                          </span>
+                        )}
+                        <MorphingLabel
+                          text={compactTitle}
+                          className="hi0-di-pill-title"
+                          title={compactTitle}
+                        />
+                      </span>
+                      <span className="hi0-di-pill-right">
+                        {isVisuallyWorking ? (
+                          <PixelStatusMatrix
+                            variant={resolvePixelVariantForPhase(activePhaseKind)}
+                            color="var(--hi0-accent, #58a0f8)"
+                            size={14}
+                          />
+                        ) : compactBadge ? (
+                          <span className="hi0-di-pill-badge">
+                            <RollingNumber value={compactBadge} />
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                    {isVisuallyWorking && stopActionHandler ? (
+                      <button
+                        type="button"
+                        className="hi0-di-pill-cta hi0-di-pill-cta--stop"
+                        data-action="stop-agent"
+                        aria-label={t('drawer.action.stop')}
+                        onClick={stopActionHandler}
+                      >
+                        <Square size={9} fill="currentColor" aria-hidden="true" />
+                        <span>{t('drawer.action.stop')}</span>
+                      </button>
+                    ) : null}
+                  </m.div>
+                )}
+              </AnimatePresence>
+            </m.div>
+          </div>
+        </div>
+      </div>
+
+      <OverlayDialog
+        open={open}
+        onOpenChange={onOpenChange}
+        aria-label={t('drawer.islandAria')}
+        returnFocusRef={pillTriggerRef}
+        onEscapeKeyDown={(ev) => {
+          if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER)) {
+            ev.preventDefault();
+          }
+        }}
+        asChild
+      >
+        <m.div
+          key="mode-expanded-shell"
+          className="hi0-di-shell hi0-di-shell--portal arc-ui"
+          data-hi0-scope="dark-obsidian"
+          data-state={islandState}
+          data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
+          data-handoff-active={handoffActive ? 'true' : undefined}
+          data-fullscreen-overlay={fullscreenOverlayActive ? 'true' : undefined}
+          data-mode="expanded"
+          data-open="true"
+          style={{
+            width: expandedWidth,
+            height: 'auto',
+            borderRadius: expandedRadius,
+            maxWidth: 'calc(100vw - 28px)',
+          }}
+          initial={{
+            opacity: 0,
+            x: '-50%',
+            scale: reducedMotion ? 1 : 0.96,
+            y: reducedMotion ? 0 : -4,
+          }}
+          animate={{
+            opacity: 1,
+            x: '-50%',
+            scale: 1,
+            y: 0,
+            transition: reducedMotion
+              ? { duration: 0.1 }
+              : { duration: 0.2, ease: [0.16, 1, 0.3, 1] },
+          }}
+          exit={{
+            opacity: 0,
+            x: '-50%',
+            scale: reducedMotion ? 1 : 0.97,
+            y: reducedMotion ? 0 : -4,
+            transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
+          }}
+          onWheel={(ev) => ev.stopPropagation()}
+        >
+          <span className="hi0-island__rim" aria-hidden="true" />
+          <Tabs.Root
+            value={expandedView}
+            onValueChange={(next) => setExpandedView(next as 'activity' | 'connect')}
+            asChild
+          >
+            <m.div
+              key="mode-expanded"
+              layout={reducedMotion ? false : 'position'}
+              className="hi0-di-expanded"
+              style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
+              initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
+              animate={{
+                opacity: 1,
+                scale: 1,
+                transition: {
+                  delay: reducedMotion ? 0 : 0.055,
+                  duration: 0.2,
+                  ease: [0.16, 1, 0.3, 1],
+                },
+              }}
+              exit={{
+                opacity: 0,
+                scale: reducedMotion ? 1 : 0.97,
+                transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
+              }}
+            >
+              <div className="hi0-di-expanded__bar">
+                <LayoutGroup id="hi0-di-tabs">
+                  <Tabs.List className="hi0-di-tabs" aria-label={t('drawer.viewSwitchAria')}>
+                    <Tabs.Trigger
+                      value="activity"
+                      className="hi0-di-tab"
+                      data-active={expandedView === 'activity'}
+                    >
+                      {expandedView === 'activity' ? (
+                        <m.span
+                          layoutId="hi0-di-tab-thumb"
+                          className="hi0-di-tab__thumb"
+                          transition={
+                            reducedMotion
+                              ? { duration: 0 }
+                              : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                          }
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      <span className="hi0-di-tab__label">
+                        {visibleEntries.length > 0
+                          ? t('drawer.tab.streamCount', { count: visibleEntries.length })
+                          : t('drawer.tab.stream')}
+                      </span>
+                    </Tabs.Trigger>
+                    <Tabs.Trigger
+                      value="connect"
+                      className="hi0-di-tab"
+                      data-active={expandedView === 'connect'}
+                      data-action="open-connect"
+                    >
+                      {expandedView === 'connect' ? (
+                        <m.span
+                          layoutId="hi0-di-tab-thumb"
+                          className="hi0-di-tab__thumb"
+                          transition={
+                            reducedMotion
+                              ? { duration: 0 }
+                              : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                          }
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      <span className="hi0-di-tab__label">
+                        <span>{t('drawer.tab.agents')}</span>
+                        {connectedAgentCount > 0 ? (
+                          <>
+                            <span className="hi0-di-tab__agent-dot" aria-hidden="true" />
+                            <span className="hi0-di-tab__agent-count tabular-nums">
+                              {connectedAgentCount}
+                            </span>
+                          </>
+                        ) : null}
+                      </span>
+                    </Tabs.Trigger>
+                  </Tabs.List>
+                </LayoutGroup>
+
+                <div className="hi0-di-expanded__tools">
+                  {expandedView === 'activity' && isPaused && onResumeAgent ? (
                     <button
                       type="button"
                       className="hi0-di-pill-cta hi0-di-pill-cta--handback"
@@ -879,160 +1236,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       <span>{t('drawer.action.resume')}</span>
                     </button>
                   ) : null}
-                </m.div>
-              ) : morphMode === 'locked' ? (
-                <m.div
-                  key="mode-locked"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-pill-row"
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: {
-                      delay: reducedMotion ? 0 : 0.04,
-                      duration: 0.16,
-                      ease: [0.16, 1, 0.3, 1],
-                    },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                >
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="hi0-di-pill-main"
-                    aria-expanded={false}
-                    onClick={() => onOpenChange(true)}
-                  >
-                    <span className="hi0-di-pill-left">
-                      <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
-                      <MorphingLabel
-                        text={
-                          controlState === 'AWAITING_HUMAN'
-                            ? t('desktop.control.awaitingHuman')
-                            : t('drawer.state.locked')
-                        }
-                        className="hi0-di-lock-pill__label"
-                      />
-                      {compactBadge ? (
-                        <span className="hi0-di-lock-pill__badge">
-                          <RollingNumber value={compactBadge} />
-                        </span>
-                      ) : null}
-                    </span>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="hi0-di-pill-cta hi0-di-pill-cta--handback"
-                    data-action={isAwaitingHuman ? 'hand-back' : 'unlock-human'}
-                    aria-label={
-                      isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')
-                    }
-                    onClick={isAwaitingHuman ? onHandback : (onUnlockHuman ?? onHandback)}
-                  >
-                    {isAwaitingHuman ? (
-                      <Hand size={10.5} strokeWidth={2.2} aria-hidden="true" />
-                    ) : (
-                      <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
-                    )}
-                    <span>
-                      {isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
-                    </span>
-                  </Button>
-                </m.div>
-              ) : morphMode === 'idle' || morphMode === 'unconnected' ? (
-                <m.button
-                  key="mode-status-pill"
-                  layout={reducedMotion ? false : 'position'}
-                  type="button"
-                  className="hi0-di-pill-btn hi0-di-pill-btn--idle"
-                  aria-expanded={false}
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: {
-                      delay: reducedMotion ? 0 : 0.04,
-                      duration: 0.16,
-                      ease: [0.16, 1, 0.3, 1],
-                    },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                  onClick={() => onOpenChange(true)}
-                >
-                  <span
-                    className="hi0-di-status-dot"
-                    data-tone={morphMode === 'unconnected' ? 'red' : 'ready'}
-                    aria-hidden="true"
-                  />
-                  <MorphingLabel
-                    text={
-                      morphMode === 'unconnected'
-                        ? t('drawer.state.unconnected')
-                        : t('drawer.state.hi0Ready')
-                    }
-                    className={
-                      morphMode === 'unconnected'
-                        ? 'hi0-di-pill-unconnected-text'
-                        : 'hi0-di-pill-idle-text'
-                    }
-                  />
-                  <ChevronDown
-                    size={12}
-                    style={{ opacity: 0.55, flexShrink: 0 }}
-                    aria-hidden="true"
-                  />
-                </m.button>
-              ) : morphMode === 'compact' ? (
-                <m.div
-                  key="mode-compact"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-pill-row"
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: {
-                      delay: reducedMotion ? 0 : 0.04,
-                      duration: 0.16,
-                      ease: [0.16, 1, 0.3, 1],
-                    },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                >
-                  <button
-                    type="button"
-                    className="hi0-di-pill-main"
-                    aria-expanded={false}
-                    onClick={() => onOpenChange(true)}
-                  >
-                    <span className="hi0-di-pill-left">
-                      {isLockedMode ? (
-                        <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
-                      ) : (
-                        <span className="hi0-di-pill-avatar" data-working={isVisuallyWorking}>
-                          <AgentPillIcon userId={pillUser.id} color={pillUser.color} size={13} />
-                        </span>
-                      )}
-                      <MorphingLabel
-                        text={compactTitle}
-                        className="hi0-di-pill-title"
-                        title={compactTitle}
-                      />
-                    </span>
-                    <span className="hi0-di-pill-right">
-                      {isVisuallyWorking ? (
-                        <PixelStatusMatrix
-                          variant={resolvePixelVariantForPhase(activePhaseKind)}
-                          color="var(--hi0-accent, #58a0f8)"
-                          size={14}
-                        />
-                      ) : compactBadge ? (
-                        <span className="hi0-di-pill-badge">
-                          <RollingNumber value={compactBadge} />
-                        </span>
-                      ) : null}
-                    </span>
-                  </button>
-                  {isVisuallyWorking && stopActionHandler ? (
+                  {expandedView === 'activity' &&
+                  isVisuallyWorking &&
+                  !isPaused &&
+                  stopActionHandler ? (
                     <button
                       type="button"
                       className="hi0-di-pill-cta hi0-di-pill-cta--stop"
@@ -1044,323 +1251,195 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       <span>{t('drawer.action.stop')}</span>
                     </button>
                   ) : null}
-                </m.div>
-              ) : (
-                <m.div
-                  key="mode-expanded"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-expanded"
-                  style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
-                  initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
-                  animate={{
-                    opacity: 1,
-                    scale: 1,
-                    transition: {
-                      delay: reducedMotion ? 0 : 0.055,
-                      duration: 0.2,
-                      ease: [0.16, 1, 0.3, 1],
-                    },
-                  }}
-                  exit={{
-                    opacity: 0,
-                    scale: reducedMotion ? 1 : 0.97,
-                    transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
-                  }}
-                >
-                  <div className="hi0-di-expanded__bar">
-                    <LayoutGroup id="hi0-di-tabs">
-                      <div
-                        className="hi0-di-tabs"
-                        role="tablist"
-                        aria-label={t('drawer.viewSwitchAria')}
+                  {expandedView === 'activity' && isAwaitingHuman ? (
+                    <button
+                      type="button"
+                      className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                      data-action="hand-back"
+                      aria-label={t('drawer.action.handBack')}
+                      onClick={onHandback}
+                    >
+                      <Hand size={10.5} aria-hidden="true" />
+                      <span>{t('drawer.action.handBack')}</span>
+                    </button>
+                  ) : expandedView === 'activity' && isHumanLocked ? (
+                    <m.button
+                      key="lock-active"
+                      type="button"
+                      className="hi0-di-lock-toggle"
+                      data-locked="true"
+                      data-action="unlock-human"
+                      aria-pressed={true}
+                      aria-label={t('drawer.action.unlock')}
+                      onClick={onUnlockHuman ?? onHandback}
+                      initial={reducedMotion ? false : { scale: 0.92 }}
+                      animate={{ scale: 1 }}
+                      transition={
+                        reducedMotion
+                          ? { duration: 0 }
+                          : { type: 'spring', stiffness: 540, damping: 24 }
+                      }
+                    >
+                      <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                      <span>{t('drawer.action.unlock')}</span>
+                    </m.button>
+                  ) : expandedView === 'activity' &&
+                    !isVisuallyWorking &&
+                    !isPaused &&
+                    onLockHuman ? (
+                    <Tooltip content={t('drawer.action.lockTitle')}>
+                      <button
+                        type="button"
+                        className="hi0-di-lock-toggle"
+                        data-locked="false"
+                        data-action="lock-human"
+                        aria-pressed={false}
+                        aria-label={t('drawer.action.lockTitle')}
+                        onClick={onLockHuman}
                       >
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          role="tab"
-                          aria-selected={expandedView === 'activity'}
-                          className="hi0-di-tab"
-                          data-active={expandedView === 'activity'}
-                          onClick={() => setExpandedView('activity')}
-                        >
-                          {expandedView === 'activity' ? (
-                            <m.span
-                              layoutId="hi0-di-tab-thumb"
-                              className="hi0-di-tab__thumb"
-                              transition={
-                                reducedMotion
-                                  ? { duration: 0 }
-                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
-                              }
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                          <span className="hi0-di-tab__label">
-                            {visibleEntries.length > 0
-                              ? t('drawer.tab.streamCount', { count: visibleEntries.length })
-                              : t('drawer.tab.stream')}
-                          </span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          role="tab"
-                          aria-selected={expandedView === 'connect'}
-                          className="hi0-di-tab"
-                          data-active={expandedView === 'connect'}
-                          data-action="open-connect"
-                          onClick={() => setExpandedView('connect')}
-                        >
-                          {expandedView === 'connect' ? (
-                            <m.span
-                              layoutId="hi0-di-tab-thumb"
-                              className="hi0-di-tab__thumb"
-                              transition={
-                                reducedMotion
-                                  ? { duration: 0 }
-                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
-                              }
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                          <span className="hi0-di-tab__label">
-                            <span>{t('drawer.tab.agents')}</span>
-                            {connectedAgentCount > 0 ? (
-                              <>
-                                <span className="hi0-di-tab__agent-dot" aria-hidden="true" />
-                                <span className="hi0-di-tab__agent-count tabular-nums">
-                                  {connectedAgentCount}
-                                </span>
-                              </>
-                            ) : null}
-                          </span>
-                        </Button>
-                      </div>
-                    </LayoutGroup>
+                        <Lock size={10.5} aria-hidden="true" />
+                        <span>{t('drawer.action.lock')}</span>
+                      </button>
+                    </Tooltip>
+                  ) : null}
+                  {onExpandWindow ? (
+                    <Tooltip content={t('drawer.action.expandTitle')}>
+                      <button
+                        type="button"
+                        className="hi0-di-micro-btn"
+                        data-action="expand-activity"
+                        aria-label={t('drawer.action.expandTitle')}
+                        onClick={() => onExpandWindow('stream')}
+                      >
+                        <Maximize2 size={11.5} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+                  ) : null}
+                  <Tooltip content={t('common.close')}>
+                    <button
+                      type="button"
+                      className="hi0-di-micro-btn"
+                      aria-label={t('common.close')}
+                      onClick={() => onOpenChange(false)}
+                    >
+                      <X size={12.5} aria-hidden="true" />
+                    </button>
+                  </Tooltip>
+                </div>
+              </div>
 
-                    <div className="hi0-di-expanded__tools">
-                      {expandedView === 'activity' && isPaused && onResumeAgent ? (
-                        <button
-                          type="button"
-                          className="hi0-di-pill-cta hi0-di-pill-cta--handback"
-                          data-action="resume-agent"
-                          aria-label={t('drawer.action.resume')}
-                          onClick={onResumeAgent}
-                        >
-                          <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
-                          <span>{t('drawer.action.resume')}</span>
-                        </button>
-                      ) : null}
-                      {expandedView === 'activity' &&
-                      isVisuallyWorking &&
-                      !isPaused &&
-                      stopActionHandler ? (
-                        <button
-                          type="button"
-                          className="hi0-di-pill-cta hi0-di-pill-cta--stop"
-                          data-action="stop-agent"
-                          aria-label={t('drawer.action.stop')}
-                          onClick={stopActionHandler}
-                        >
-                          <Square size={9} fill="currentColor" aria-hidden="true" />
-                          <span>{t('drawer.action.stop')}</span>
-                        </button>
-                      ) : null}
-                      {expandedView === 'activity' && isAwaitingHuman ? (
-                        <button
-                          type="button"
-                          className="hi0-di-pill-cta hi0-di-pill-cta--handback"
-                          data-action="hand-back"
-                          aria-label={t('drawer.action.handBack')}
-                          onClick={onHandback}
-                        >
-                          <Hand size={10.5} aria-hidden="true" />
-                          <span>{t('drawer.action.handBack')}</span>
-                        </button>
-                      ) : expandedView === 'activity' && isHumanLocked ? (
-                        <m.button
-                          key="lock-active"
-                          type="button"
-                          className="hi0-di-lock-toggle"
-                          data-locked="true"
-                          data-action="unlock-human"
-                          aria-pressed={true}
-                          aria-label={t('drawer.action.unlock')}
-                          onClick={onUnlockHuman ?? onHandback}
-                          initial={reducedMotion ? false : { scale: 0.92 }}
-                          animate={{ scale: 1 }}
-                          transition={
-                            reducedMotion
-                              ? { duration: 0 }
-                              : { type: 'spring', stiffness: 540, damping: 24 }
-                          }
-                        >
-                          <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
-                          <span>{t('drawer.action.unlock')}</span>
-                        </m.button>
-                      ) : expandedView === 'activity' &&
-                        !isVisuallyWorking &&
-                        !isPaused &&
-                        onLockHuman ? (
-                        <Tooltip content={t('drawer.action.lockTitle')}>
-                          <button
-                            type="button"
-                            className="hi0-di-lock-toggle"
-                            data-locked="false"
-                            data-action="lock-human"
-                            aria-pressed={false}
-                            aria-label={t('drawer.action.lockTitle')}
-                            onClick={onLockHuman}
-                          >
-                            <Lock size={10.5} aria-hidden="true" />
-                            <span>{t('drawer.action.lock')}</span>
-                          </button>
-                        </Tooltip>
-                      ) : null}
-                      {onExpandWindow ? (
-                        <Tooltip content={t('drawer.action.expandTitle')}>
-                          <button
-                            type="button"
-                            className="hi0-di-micro-btn"
-                            data-action="expand-activity"
-                            aria-label={t('drawer.action.expandTitle')}
-                            onClick={() => onExpandWindow('stream')}
-                          >
-                            <Maximize2 size={11.5} aria-hidden="true" />
-                          </button>
-                        </Tooltip>
-                      ) : null}
-                      <Tooltip content={t('common.close')}>
-                        <button
-                          type="button"
-                          className="hi0-di-micro-btn"
-                          aria-label={t('common.close')}
-                          onClick={() => onOpenChange(false)}
-                        >
-                          <X size={12.5} aria-hidden="true" />
-                        </button>
-                      </Tooltip>
-                    </div>
+              <Tabs.Content value="connect">
+                <DynamicIslandConnectView
+                  clients={hostMcpClients}
+                  customUsers={customAgentUsers}
+                  onClose={() => onOpenChange(false)}
+                  onManageInSettings={onOpenMcpSettings}
+                  onAgentChanged={onAgentChanged}
+                  hideHeaderBar
+                />
+              </Tabs.Content>
+
+              <Tabs.Content value="activity">
+                <AnimatePresence mode="popLayout" initial={false}>
+                  {isLockedMode || isPaused ? (
+                    <m.div
+                      key={isPaused ? 'paused-sync-banner' : 'locked-sync-banner'}
+                      layout={reducedMotion ? false : 'position'}
+                      className="hi0-di-lock-banner-wrap"
+                      initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                      transition={
+                        reducedMotion
+                          ? { duration: 0.1 }
+                          : { duration: 0.18, ease: [0.16, 1, 0.3, 1] }
+                      }
+                    >
+                      <div className="hi0-di-lock-banner" role="status">
+                        <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                        <span className="hi0-di-lock-banner__title">
+                          {isPaused
+                            ? t('drawer.state.pausedBanner')
+                            : isAwaitingHuman
+                              ? t('desktop.control.awaitingHuman')
+                              : t('drawer.state.lockedBanner')}
+                        </span>
+                      </div>
+                    </m.div>
+                  ) : null}
+                </AnimatePresence>
+
+                {knownUsers.length > 1 ? (
+                  <div
+                    className="hi0-island__user-filters"
+                    role="group"
+                    aria-label={t('drawer.filterByUserAria')}
+                  >
+                    <ToggleButton
+                      pressed={userFilter === 'all'}
+                      className="hi0-runcard__chip"
+                      data-active={userFilter === 'all'}
+                      onClick={() => setUserFilter('all')}
+                    >
+                      {t('common.all')}
+                    </ToggleButton>
+                    {knownUsers.map((u) => (
+                      <ToggleButton
+                        key={u.id}
+                        pressed={userFilter === u.id}
+                        className="hi0-runcard__chip hi0-runcard__chip--user"
+                        data-active={userFilter === u.id}
+                        onClick={() => setUserFilter(u.id)}
+                      >
+                        <AgentPillIcon userId={u.id} color={u.color} size={12} />
+                        <span>{u.label}</span>
+                      </ToggleButton>
+                    ))}
                   </div>
+                ) : null}
 
-                  {expandedView === 'connect' ? (
-                    <DynamicIslandConnectView
-                      clients={hostMcpClients}
-                      customUsers={customAgentUsers}
-                      onClose={() => onOpenChange(false)}
-                      onManageInSettings={onOpenMcpSettings}
-                      onAgentChanged={onAgentChanged}
-                      hideHeaderBar
-                    />
+                <div className="hi0-island__stream-only">
+                  {filteredHierarchies.length > 0 ? (
+                    <MacScrollArea
+                      className="hi0-island__timeline-scroll"
+                      onWheel={(ev) => ev.stopPropagation()}
+                    >
+                      <ActivityTimeline
+                        variant="compact"
+                        hierarchies={filteredHierarchies}
+                        entries={entries}
+                        onOpenRun={() => {
+                          onOpenChange(false);
+                          onExpandWindow?.('stream');
+                        }}
+                        onOpenOutput={(p) => {
+                          onOpenChange(false);
+                          onOpenOutput(p);
+                        }}
+                      />
+                    </MacScrollArea>
                   ) : (
-                    <>
-                      <AnimatePresence mode="popLayout" initial={false}>
-                        {isLockedMode || isPaused ? (
-                          <m.div
-                            key={isPaused ? 'paused-sync-banner' : 'locked-sync-banner'}
-                            layout={reducedMotion ? false : 'position'}
-                            className="hi0-di-lock-banner-wrap"
-                            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0.1 }
-                                : { duration: 0.18, ease: [0.16, 1, 0.3, 1] }
-                            }
-                          >
-                            <div className="hi0-di-lock-banner" role="status">
-                              <span
-                                className="hi0-di-status-dot"
-                                data-tone="amber"
-                                aria-hidden="true"
-                              />
-                              <span className="hi0-di-lock-banner__title">
-                                {isPaused
-                                  ? t('drawer.state.pausedBanner')
-                                  : isAwaitingHuman
-                                    ? t('desktop.control.awaitingHuman')
-                                    : t('drawer.state.lockedBanner')}
-                              </span>
-                            </div>
-                          </m.div>
-                        ) : null}
-                      </AnimatePresence>
-
-                      {knownUsers.length > 1 ? (
-                        <div
-                          className="hi0-island__user-filters"
-                          role="group"
-                          aria-label={t('drawer.filterByUserAria')}
-                        >
-                          <ToggleButton
-                            pressed={userFilter === 'all'}
-                            className="hi0-runcard__chip"
-                            data-active={userFilter === 'all'}
-                            onClick={() => setUserFilter('all')}
-                          >
-                            {t('common.all')}
-                          </ToggleButton>
-                          {knownUsers.map((u) => (
-                            <ToggleButton
-                              key={u.id}
-                              pressed={userFilter === u.id}
-                              className="hi0-runcard__chip hi0-runcard__chip--user"
-                              data-active={userFilter === u.id}
-                              onClick={() => setUserFilter(u.id)}
-                            >
-                              <AgentPillIcon userId={u.id} color={u.color} size={12} />
-                              <span>{u.label}</span>
-                            </ToggleButton>
-                          ))}
-                        </div>
-                      ) : null}
-
-                      <div className="hi0-island__stream-only">
-                        {filteredHierarchies.length > 0 ? (
-                          <MacScrollArea
-                            className="hi0-island__timeline-scroll"
-                            onWheel={(ev) => ev.stopPropagation()}
-                          >
-                            <ActivityTimeline
-                              variant="compact"
-                              hierarchies={filteredHierarchies}
-                              entries={entries}
-                              onOpenRun={() => {
-                                onOpenChange(false);
-                                onExpandWindow?.('stream');
-                              }}
-                              onOpenOutput={(p) => {
-                                onOpenChange(false);
-                                onOpenOutput(p);
-                              }}
-                            />
-                          </MacScrollArea>
-                        ) : (
-                          <div className="hi0-island__empty">{t('drawer.emptyStream')}</div>
-                        )}
-                      </div>
-
-                      {isUnconnectedSystem && hasHistoryOrOutputs ? (
-                        <div className="hi0-di-history-connect-banner" role="status">
-                          <span>{t('drawer.connect.historyBanner')}</span>
-                          <button
-                            type="button"
-                            className="hi0-di-history-connect-banner__btn"
-                            onClick={() => setExpandedView('connect')}
-                          >
-                            {t('drawer.connect.historyAction')}
-                          </button>
-                        </div>
-                      ) : null}
-                    </>
+                    <div className="hi0-island__empty">{t('drawer.emptyStream')}</div>
                   )}
-                </m.div>
-              )}
-            </AnimatePresence>
-          </m.div>
-        </div>
-      </div>
-    </div>
+                </div>
+
+                {isUnconnectedSystem && hasHistoryOrOutputs ? (
+                  <div className="hi0-di-history-connect-banner" role="status">
+                    <span>{t('drawer.connect.historyBanner')}</span>
+                    <button
+                      type="button"
+                      className="hi0-di-history-connect-banner__btn"
+                      onClick={() => setExpandedView('connect')}
+                    >
+                      {t('drawer.connect.historyAction')}
+                    </button>
+                  </div>
+                ) : null}
+              </Tabs.Content>
+            </m.div>
+          </Tabs.Root>
+        </m.div>
+      </OverlayDialog>
+    </>
   );
 });

@@ -8,14 +8,14 @@ import {
   useState,
   type ChangeEvent,
 } from 'react';
-import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { m, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
 import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { useWindowDrag } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import {
@@ -28,6 +28,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
+import { OverlayDialog } from '../ui';
 
 const Hi0ActivityApp = lazyWithReload(() =>
   import('./Hi0ActivityApp').then((m) => ({ default: m.Hi0ActivityApp })),
@@ -150,103 +151,109 @@ export const NativeAppManager = memo(function NativeAppManager({
   }, [isOpen]);
 
   return (
-    <AnimatePresence>
-      {isOpen ? (
-        <m.div
-          key="hi0-activity-fullscreen"
-          className="hi0-act-fullscreen"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('activity.historyPanel.title')}
-          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
-          animate={{ opacity: 1, scale: 1 }}
-          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
-          transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.22, 1, 0.36, 1] }}
-        >
-          <header className="hi0-act-fullscreen__header" {...headerDragProps}>
-            <div className="hi0-act-fullscreen__brand">
-              <History size={14.5} strokeWidth={1.9} aria-hidden="true" />
-              <span>{t('activity.historyPanel.title')}</span>
-            </div>
+    <OverlayDialog
+      open={isOpen}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose('activity');
+      }}
+      aria-label={t('activity.historyPanel.title')}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ACTIVITY)) {
+          ev.preventDefault();
+        }
+      }}
+      onPointerDownOutside={(ev) => ev.preventDefault()}
+      asChild
+    >
+      <m.div
+        key="hi0-activity-fullscreen"
+        className="hi0-act-fullscreen"
+        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
+        animate={{ opacity: 1, scale: 1 }}
+        exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
+        transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <header className="hi0-act-fullscreen__header" {...headerDragProps}>
+          <div className="hi0-act-fullscreen__brand">
+            <History size={14.5} strokeWidth={1.9} aria-hidden="true" />
+            <span>{t('activity.historyPanel.title')}</span>
+          </div>
 
-            <div className="hi0-act-fullscreen__actions">
-              <input
-                ref={uploadInputRef}
-                type="file"
-                multiple
-                style={{ display: 'none' }}
-                aria-hidden="true"
-                tabIndex={-1}
-                onChange={(ev) => void handleUploadInputChange(ev)}
-              />
+          <div className="hi0-act-fullscreen__actions">
+            <input
+              ref={uploadInputRef}
+              type="file"
+              multiple
+              style={{ display: 'none' }}
+              aria-hidden="true"
+              tabIndex={-1}
+              onChange={(ev) => void handleUploadInputChange(ev)}
+            />
+            <button
+              type="button"
+              className="hi0-act-fullscreen__pill"
+              disabled={uploadProgress !== null}
+              title={t('outputs.upload.button')}
+              onClick={handleOpenUploadPicker}
+            >
+              <Upload size={13.5} aria-hidden="true" />
+              <span>
+                {uploadProgress
+                  ? t('outputs.upload.uploading', {
+                      completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
+                      total: uploadProgress.total,
+                    })
+                  : t('outputs.upload.button')}
+              </span>
+            </button>
+
+            {onOpenHostFileManager ? (
               <button
                 type="button"
                 className="hi0-act-fullscreen__pill"
-                disabled={uploadProgress !== null}
-                title={t('outputs.upload.button')}
-                onClick={handleOpenUploadPicker}
+                title={openHostLabel}
+                onClick={onOpenHostFileManager}
               >
-                <Upload size={13.5} aria-hidden="true" />
-                <span>
-                  {uploadProgress
-                    ? t('outputs.upload.uploading', {
-                        completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
-                        total: uploadProgress.total,
-                      })
-                    : t('outputs.upload.button')}
-                </span>
+                <FolderOpen size={13.5} aria-hidden="true" />
+                <span>{openHostLabel}</span>
               </button>
+            ) : null}
 
-              {onOpenHostFileManager ? (
-                <button
-                  type="button"
-                  className="hi0-act-fullscreen__pill"
-                  title={openHostLabel}
-                  onClick={onOpenHostFileManager}
-                >
-                  <FolderOpen size={13.5} aria-hidden="true" />
-                  <span>{openHostLabel}</span>
-                </button>
-              ) : null}
-
-              <button
-                type="button"
-                className="hi0-act-fullscreen__close"
-                aria-label={t('activity.historyPanel.closeAria')}
-                title={t('activity.historyPanel.closeAria')}
-                onClick={() => onClose('activity')}
-              >
-                <X size={16} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-            </div>
-          </header>
-
-          <div className="hi0-act-fullscreen__body">
-            <SurfaceErrorBoundary
-              surfaceName={t('activity.historyPanel.title')}
-              resetKey={initialManagedSessionId ?? ''}
-              onClose={() => onClose('activity')}
+            <button
+              type="button"
+              className="hi0-act-fullscreen__close"
+              aria-label={t('activity.historyPanel.closeAria')}
+              title={t('activity.historyPanel.closeAria')}
+              onClick={() => onClose('activity')}
             >
-              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
-                <Hi0ActivityApp
-                  entries={activityEntries}
-                  liveHierarchies={liveHierarchies}
-                  recentOutputs={recentOutputs}
-                  initialManagedSessionId={initialManagedSessionId}
-                  searchFocusSignal={searchSignal}
-                  onOpenOutput={(p, siblings, originRect) =>
-                    onOpenQuickLook(p, siblings, originRect)
-                  }
-                  onUploadFiles={handleOpenUploadPicker}
-                  uploadingFiles={uploadProgress !== null}
-                  onOpenMcpSettings={onOpenMcpSettings}
-                  onOpenAgentSettings={onOpenAgentSettings}
-                />
-              </Suspense>
-            </SurfaceErrorBoundary>
+              <X size={16} strokeWidth={1.9} aria-hidden="true" />
+            </button>
           </div>
-        </m.div>
-      ) : null}
-    </AnimatePresence>
+        </header>
+
+        <div className="hi0-act-fullscreen__body">
+          <SurfaceErrorBoundary
+            surfaceName={t('activity.historyPanel.title')}
+            resetKey={initialManagedSessionId ?? ''}
+            onClose={() => onClose('activity')}
+          >
+            <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+              <Hi0ActivityApp
+                entries={activityEntries}
+                liveHierarchies={liveHierarchies}
+                recentOutputs={recentOutputs}
+                initialManagedSessionId={initialManagedSessionId}
+                searchFocusSignal={searchSignal}
+                onOpenOutput={(p, siblings, originRect) => onOpenQuickLook(p, siblings, originRect)}
+                onUploadFiles={handleOpenUploadPicker}
+                uploadingFiles={uploadProgress !== null}
+                onOpenMcpSettings={onOpenMcpSettings}
+                onOpenAgentSettings={onOpenAgentSettings}
+              />
+            </Suspense>
+          </SurfaceErrorBoundary>
+        </div>
+      </m.div>
+    </OverlayDialog>
   );
 });

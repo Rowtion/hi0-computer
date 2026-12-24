@@ -1,15 +1,9 @@
 'use client';
 
-import {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  type KeyboardEvent,
-  type ReactNode,
-} from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { LayoutGroup, m, useReducedMotion } from 'motion/react';
 import { motionTokens } from '../motion-tokens';
+import { RadioGroup } from '../radio-group/radio-group';
 import styles from './segmented-control.module.css';
 
 export interface Segment {
@@ -64,7 +58,7 @@ export default function SegmentedControl({
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional trigger dependencies to re-run hook when these values change
   useEffect(() => {
     const node = track.current;
-    const button = node?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    const button = node?.querySelector<HTMLElement>('[aria-checked="true"]');
     if (!node || !button || node.scrollWidth <= node.clientWidth) {
       first.current = false;
       return;
@@ -81,50 +75,23 @@ export default function SegmentedControl({
     first.current = false;
   }, [value, reduced]);
 
-  // Arrow keys, Home and End move the selection like a tab list; only the selected option is a tab stop.
-  const selectedIndex = Math.max(
-    0,
-    options.findIndex((option) => option.value === value),
-  );
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    const last = options.length - 1;
-    const target =
-      event.key === 'ArrowRight' || event.key === 'ArrowDown'
-        ? selectedIndex === last
-          ? 0
-          : selectedIndex + 1
-        : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
-          ? selectedIndex === 0
-            ? last
-            : selectedIndex - 1
-          : event.key === 'Home'
-            ? 0
-            : event.key === 'End'
-              ? last
-              : -1;
-    if (target < 0 || !options[target]) return;
-    event.preventDefault();
-    onValueChange(options[target].value);
-    track.current
-      ?.querySelector<HTMLElement>(`[data-value="${CSS.escape(options[target].value)}"]`)
-      ?.focus({ preventScroll: true });
-  };
-
   return (
-    <div className={`${styles.root} ${className ?? ''}`} role="group" aria-label={label}>
+    <RadioGroup.Root
+      className={`${styles.root} ${className ?? ''}`}
+      value={value}
+      onValueChange={onValueChange}
+      aria-label={label}
+      orientation="horizontal"
+    >
       <LayoutGroup id={id}>
         <m.div ref={track} layoutScroll className={styles.track}>
-          {options.map((option, index) => (
-            <button
+          {options.map((option) => (
+            <RadioGroup.Item
               key={option.value}
               id={`${id}-${option.value}`}
+              value={option.value}
               className={styles.button}
-              type="button"
               data-value={option.value}
-              aria-pressed={value === option.value}
-              tabIndex={index === selectedIndex ? 0 : -1}
-              onClick={() => onValueChange(option.value)}
-              onKeyDown={onKeyDown}
               onPointerEnter={onOptionIntent ? () => onOptionIntent(option.value) : undefined}
               onFocus={onOptionIntent ? () => onOptionIntent(option.value) : undefined}
             >
@@ -141,10 +108,10 @@ export default function SegmentedControl({
                 {option.label}
                 {option.accessory}
               </span>
-            </button>
+            </RadioGroup.Item>
           ))}
         </m.div>
       </LayoutGroup>
-    </div>
+    </RadioGroup.Root>
   );
 }

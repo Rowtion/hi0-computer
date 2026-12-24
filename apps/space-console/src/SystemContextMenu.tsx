@@ -1,5 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { useI18n } from './i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
+import { DropdownMenu } from './ui';
 
 export type ContextMenuEntry =
   | {
@@ -20,6 +22,8 @@ export interface ContextMenuState {
   x: number;
   y: number;
   items: ContextMenuEntry[];
+  triggerEl?: HTMLElement | null;
+  ariaLabel?: string;
 }
 
 export interface SystemContextMenuProps {
@@ -27,76 +31,64 @@ export interface SystemContextMenuProps {
   onClose: () => void;
 }
 
-type MenuOrigin = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+export function getNextEnabledMenuIndex(
+  enabledFlags: readonly boolean[],
+  currentIndex: number,
+  key: 'ArrowDown' | 'ArrowUp' | 'Home' | 'End',
+): number {
+  const count = enabledFlags.length;
+  if (count === 0) return -1;
+
+  if (key === 'Home') {
+    for (let i = 0; i < count; i++) {
+      if (enabledFlags[i]) return i;
+    }
+    return -1;
+  }
+
+  if (key === 'End') {
+    for (let i = count - 1; i >= 0; i--) {
+      if (enabledFlags[i]) return i;
+    }
+    return -1;
+  }
+
+  const step = key === 'ArrowDown' ? 1 : -1;
+  const start =
+    currentIndex < 0 || currentIndex >= count ? (step === 1 ? -1 : count) : currentIndex;
+  for (let offset = 1; offset <= count; offset++) {
+    const idx = (start + step * offset + count * 2) % count;
+    if (enabledFlags[idx]) return idx;
+  }
+  return -1;
+}
 
 export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number; origin: MenuOrigin } | null>(null);
-
-  useLayoutEffect(() => {
-    if (!menu) {
-      setPos(null);
-      return;
-    }
-    const el = menuRef.current;
-    const width = el?.offsetWidth ?? 208;
-    const height = el?.offsetHeight ?? 180;
-    const pad = 10;
-    const flippedX = menu.x + width + pad > window.innerWidth;
-    const flippedY = menu.y + height + pad > window.innerHeight;
-    const rawLeft = flippedX ? menu.x - width : menu.x;
-    const rawTop = flippedY ? menu.y - height : menu.y;
-    const left = Math.max(pad, Math.min(rawLeft, window.innerWidth - width - pad));
-    const top = Math.max(pad, Math.min(rawTop, window.innerHeight - height - pad));
-    const origin: MenuOrigin = `${flippedY ? 'bottom' : 'top'}-${flippedX ? 'right' : 'left'}`;
-    setPos({ left, top, origin });
-  }, [menu]);
+  const { t } = useI18n();
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const selectedRef = useRef(false);
 
   useEscapeLayer(Boolean(menu), ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, onClose);
 
   useEffect(() => {
     if (!menu) return;
-    const getEnabledItems = (): HTMLButtonElement[] => {
-      if (!menuRef.current) return [];
-      return Array.from(
-        menuRef.current.querySelectorAll<HTMLButtonElement>(
-          'button[role="menuitem"]:not(:disabled)',
-        ),
+    selectedRef.current = false;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const raf = requestAnimationFrame(() => {
+      const firstEnabled = contentRef.current?.querySelector<HTMLElement>(
+        '[role="menuitem"]:not([data-disabled])',
       );
-    };
+      (firstEnabled ?? contentRef.current)?.focus({ preventScroll: true });
+    });
 
-    const onPointerDown = (ev: PointerEvent) => {
-      if (menuRef.current && ev.target instanceof Node && menuRef.current.contains(ev.target)) {
-        return;
-      }
-      onClose();
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
-        const items = getEnabledItems();
-        if (items.length === 0) return;
-        ev.preventDefault();
-        const activeIdx = items.indexOf(document.activeElement as HTMLButtonElement);
-        let nextIdx = 0;
-        if (ev.key === 'ArrowDown') {
-          nextIdx = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
-        } else if (ev.key === 'ArrowUp') {
-          nextIdx = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
-        } else if (ev.key === 'End') {
-          nextIdx = items.length - 1;
-        }
-        items[nextIdx]?.focus({ preventScroll: true });
-      }
-    };
     const onScrollOrResize = () => onClose();
-
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('resize', onScrollOrResize);
     window.addEventListener('blur', onScrollOrResize);
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
+      cancelAnimationFrame(raf);
       window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('blur', onScrollOrResize);
     };
@@ -104,41 +96,81 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
 
   if (!menu) return null;
 
-  return (
-    <div
-      ref={menuRef}
-      role="menu"
+  const menuLabel = menu.ariaLabel ?? t('menu.context.aria');
+
+  const contentNode = (
+    <DropdownMenu.Content
+      ref={contentRef}
+      forceMount
       className="hi0-ctx-menu arc-ui"
-      data-origin={pos?.origin ?? 'top-left'}
-      style={{
-        left: `${pos?.left ?? menu.x}px`,
-        top: `${pos?.top ?? menu.y}px`,
-        visibility: pos ? 'visible' : 'hidden',
-      }}
+      aria-label={menuLabel}
+      side="bottom"
+      align="start"
+      collisionPadding={10}
+      style={{ zIndex: 5400 }}
       onContextMenu={(ev) => ev.preventDefault()}
+      onCloseAutoFocus={(ev) => {
+        ev.preventDefault();
+        const preferred =
+          (menu.triggerEl && menu.triggerEl.isConnected ? menu.triggerEl : null) ??
+          (previousFocusRef.current && previousFocusRef.current.isConnected
+            ? previousFocusRef.current
+            : null);
+        if (!selectedRef.current && preferred) {
+          preferred.focus({ preventScroll: true });
+        }
+      }}
     >
       {menu.items.map((entry) => {
         if (entry.type === 'separator') {
-          return <div key={entry.id} role="separator" className="hi0-ctx-menu__sep" />;
+          return <DropdownMenu.Separator key={entry.id} className="hi0-ctx-menu__sep" />;
         }
         return (
-          <button
+          <DropdownMenu.Item
             key={entry.id}
-            type="button"
-            role="menuitem"
             className="hi0-ctx-menu__item"
             data-tone={entry.tone ?? 'default'}
             disabled={entry.disabled}
-            onClick={() => {
+            onSelect={() => {
+              selectedRef.current = true;
               onClose();
               entry.onSelect();
             }}
           >
             {entry.icon ? <span className="hi0-ctx-menu__icon">{entry.icon}</span> : null}
             <span className="hi0-ctx-menu__label">{entry.label}</span>
-          </button>
+          </DropdownMenu.Item>
         );
       })}
-    </div>
+    </DropdownMenu.Content>
+  );
+
+  return (
+    <DropdownMenu.Root
+      open
+      modal={false}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <DropdownMenu.Trigger asChild>
+        <span
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: `${menu.x}px`,
+            top: `${menu.y}px`,
+            width: 0,
+            height: 0,
+            pointerEvents: 'none',
+          }}
+        />
+      </DropdownMenu.Trigger>
+      {typeof document === 'undefined' ? (
+        contentNode
+      ) : (
+        <DropdownMenu.Portal>{contentNode}</DropdownMenu.Portal>
+      )}
+    </DropdownMenu.Root>
   );
 }

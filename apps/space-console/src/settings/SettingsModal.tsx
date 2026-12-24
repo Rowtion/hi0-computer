@@ -19,7 +19,15 @@ import {
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
-import { Badge, Button, Dialog, DialogContent, SegmentedControl } from '../ui';
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  RadioGroup,
+  SegmentedControl,
+  useLiveAnnouncer,
+} from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { RollingNumber } from '../agent-island';
@@ -238,6 +246,7 @@ export function SettingsModal({
   onUninstalled,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
   const [route, setRoute] = useState<Exclude<SettingsRouteId, 'resources'>>(() =>
     resolveVisibleRoute(requestedRoute?.route),
@@ -367,18 +376,22 @@ export function SettingsModal({
   const handleClearBrowserData = async () => {
     setClearingBrowserData(true);
     setBrowserClearStatus('idle');
+    announce(t('settings.general.clearingBrowserData'), { politeness: 'polite' });
     try {
       const res = await hubFetch('/api/browser/clear-data', { method: 'POST' });
       const data = (await res.json().catch(() => ({ ok: false }))) as { ok?: boolean };
       if (!res.ok || !data.ok) {
         setBrowserClearStatus('error');
+        announce(t('settings.general.browserDataClearError'), { politeness: 'assertive' });
         return;
       }
       setClearBrowserConfirmOpen(false);
       setBrowserClearStatus('done');
+      announce(t('settings.general.browserDataCleared'), { politeness: 'polite' });
       window.setTimeout(() => setBrowserClearStatus('idle'), 2600);
     } catch {
       setBrowserClearStatus('error');
+      announce(t('settings.general.browserDataClearError'), { politeness: 'assertive' });
     } finally {
       setClearingBrowserData(false);
     }
@@ -1211,10 +1224,12 @@ export function SettingsModal({
                         {t('settings.appearance.mode')}
                       </div>
                       <div className="hi0-macset__group">
-                        <div
+                        <RadioGroup.Root
                           className="hi0-macset__theme-grid"
-                          role="radiogroup"
                           aria-label={t('settings.appearance.mode')}
+                          value={effectiveThemePref}
+                          onValueChange={(next) => applyThemePref(next as ThemePreference)}
+                          orientation="horizontal"
                         >
                           {(
                             [
@@ -1237,14 +1252,11 @@ export function SettingsModal({
                           ).map((opt) => {
                             const selected = effectiveThemePref === opt.value;
                             return (
-                              <button
+                              <RadioGroup.Item
                                 key={opt.value}
-                                type="button"
-                                role="radio"
-                                aria-checked={selected}
+                                value={opt.value}
                                 className="hi0-macset__theme-card"
                                 data-selected={selected}
-                                onClick={() => applyThemePref(opt.value)}
                               >
                                 <span
                                   className={`hi0-macset__theme-preview hi0-macset__theme-preview--${opt.value}`}
@@ -1282,10 +1294,10 @@ export function SettingsModal({
                                     </span>
                                   ) : null}
                                 </span>
-                              </button>
+                              </RadioGroup.Item>
                             );
                           })}
-                        </div>
+                        </RadioGroup.Root>
                       </div>
                     </div>
 

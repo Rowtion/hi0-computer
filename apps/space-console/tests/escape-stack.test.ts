@@ -313,11 +313,11 @@ test('Desktop overlay components route Escape exclusively through useEscapeLayer
   assert.doesNotMatch(nativeMgrSrc, /overlayAboveActive/);
   assert.doesNotMatch(appSrc, /overlayAboveActive/);
 
-  // Non-Escape keyboard shortcuts remain intact (SettingsModal delegates focus trapping to Radix DialogContent and blocks Radix Escape preemption)
+  // Non-Escape keyboard shortcuts remain intact (SettingsModal delegates focus trapping to Radix DialogContent and blocks Radix Escape preemption; SystemContextMenu delegates arrow-key navigation to Radix DropdownMenu.Content)
   assert.match(appSrc, /ev\.key\.toLowerCase\(\) === 'k'/);
   assert.match(settingsSrc, /<DialogContent[\s\S]*?onEscapeKeyDown=/);
-  assert.match(quickLookSrc, /ev\.key === 'Tab'/);
+  assert.match(quickLookSrc, /<OverlayDialog\b/);
   assert.match(quickLookSrc, /ev\.key === 'ArrowLeft'/);
   assert.match(nativeMgrSrc, /ev\.key\.toLowerCase\(\) === 'f'/);
-  assert.match(ctxMenuSrc, /ev\.key === 'ArrowDown'/);
+  assert.match(ctxMenuSrc, /<DropdownMenu\.Root/);
 });

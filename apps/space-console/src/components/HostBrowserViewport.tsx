@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { Button } from '../ui';
 import {
@@ -546,6 +546,23 @@ export interface HostBrowserImeInputEventLike {
   data?: string | null;
 }
 
+export function isHostBrowserExitShortcut(ev: {
+  key: string;
+  code?: string;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+}): boolean {
+  return (
+    (ev.key === 'Escape' || ev.code === 'Escape') &&
+    Boolean(ev.shiftKey) &&
+    !ev.altKey &&
+    !ev.ctrlKey &&
+    !ev.metaKey
+  );
+}
+
 /**
  * Pure keyboard + IME composition controller shared by the interactive canvas
  * and hidden IME textarea sink so CJK/dead-key input commits cleanly via CDP
@@ -555,6 +572,7 @@ export function createHostBrowserImeController(opts: {
   isInteractive: () => boolean;
   sendMessage: (msg: HostBrowserClientMessage) => boolean;
   now?: () => number;
+  onExitCapture?: () => void;
 }) {
   const now = opts.now ?? (() => Date.now());
   let composing = false;
@@ -583,6 +601,13 @@ export function createHostBrowserImeController(opts: {
       const keyId = ev.code || ev.key;
       if (composing || isHostBrowserImeKeyEvent(ev)) {
         if (keyId) suppressedImeKeys.add(keyId);
+        return;
+      }
+      if (opts.onExitCapture && isHostBrowserExitShortcut(ev)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (keyId) suppressedImeKeys.add(keyId);
+        opts.onExitCapture();
         return;
       }
       if (keyId) suppressedImeKeys.delete(keyId);
@@ -760,11 +785,16 @@ export function HostBrowserViewport({
   preserveDesktopLayout = false,
 }: HostBrowserViewportProps) {
   const { t } = useI18n();
+  const keyboardHintId = useId();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const wakeReconnectRef = useRef<(force?: boolean) => void>(() => {});
+  const [keyboardCaptured, setKeyboardCaptured] = useState(false);
+  const keyboardCapturedRef = useRef(false);
+  const suppressedActivationKeyRef = useRef<string | null>(null);
+  const exitKeyboardCaptureRef = useRef<(returnFocusToCanvas: boolean) => void>(() => {});
 
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
@@ -856,8 +886,9 @@ export function HostBrowserViewport({
   const imeControllerRef = useRef<ReturnType<typeof createHostBrowserImeController> | null>(null);
   if (!imeControllerRef.current) {
     imeControllerRef.current = createHostBrowserImeController({
-      isInteractive: () => interactiveRef.current,
+      isInteractive: () => interactiveRef.current && keyboardCapturedRef.current,
       sendMessage: (msg) => sendMessageRef.current(msg),
+      onExitCapture: () => exitKeyboardCaptureRef.current(true),
     });
   }
 
@@ -969,6 +1000,9 @@ export function HostBrowserViewport({
       sendCurrentViewportResizeRef.current(true);
       return;
     }
+    keyboardCapturedRef.current = false;
+    setKeyboardCaptured(false);
+    suppressedActivationKeyRef.current = null;
     const imeInput = imeInputRef.current;
     imeControllerRef.current?.reset(imeInput);
     if (imeInput && typeof document !== 'undefined' && document.activeElement === imeInput) {
@@ -1349,9 +1383,12 @@ export function HostBrowserViewport({
     imeInput.style.top = `${y}px`;
   };
 
-  const focusInputTarget = () => {
+  const enterKeyboardCapture = () => {
+    if (!interactiveRef.current) return;
+    keyboardCapturedRef.current = true;
+    setKeyboardCaptured(true);
     const imeInput = imeInputRef.current;
-    if (imeInput && interactiveRef.current) {
+    if (imeInput) {
       if (document.activeElement !== imeInput) {
         imeInput.focus({ preventScroll: true });
       }
@@ -1363,13 +1400,19 @@ export function HostBrowserViewport({
     }
   };
 
-  const handleCanvasFocus = () => {
-    if (!interactiveRef.current) return;
-    const imeInput = imeInputRef.current;
-    if (imeInput && document.activeElement !== imeInput) {
-      imeInput.focus({ preventScroll: true });
+  const exitKeyboardCapture = (returnFocusToCanvas: boolean) => {
+    keyboardCapturedRef.current = false;
+    setKeyboardCaptured(false);
+    suppressedActivationKeyRef.current = null;
+    imeControllerRef.current?.reset(imeInputRef.current);
+    if (returnFocusToCanvas) {
+      const canvas = canvasRef.current;
+      if (canvas && typeof document !== 'undefined' && document.activeElement !== canvas) {
+        canvas.focus({ preventScroll: true });
+      }
     }
   };
+  exitKeyboardCaptureRef.current = exitKeyboardCapture;
 
   const handleMouseDown = (ev: React.MouseEvent<HTMLCanvasElement>) => {
     if (!interactiveRef.current) return;
@@ -1383,7 +1426,7 @@ export function HostBrowserViewport({
       return;
     }
     positionImeAnchor(ev.clientX, ev.clientY);
-    focusInputTarget();
+    enterKeyboardCapture();
 
     flushQueuedMove();
     const pt = mapClientPointToViewport(
@@ -1487,6 +1530,13 @@ export function HostBrowserViewport({
   };
 
   const handleKeyUp = (ev: React.KeyboardEvent<HTMLElement>) => {
+    const keyId = ev.code || ev.key;
+    if (suppressedActivationKeyRef.current && suppressedActivationKeyRef.current === keyId) {
+      suppressedActivationKeyRef.current = null;
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
     imeControllerRef.current?.onKeyUp({
       key: ev.key,
       code: ev.code,
@@ -1500,6 +1550,34 @@ export function HostBrowserViewport({
       preventDefault: () => ev.preventDefault(),
       stopPropagation: () => ev.stopPropagation(),
     });
+  };
+
+  const handleCanvasKeyDown = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!interactiveRef.current) return;
+    if (!keyboardCapturedRef.current) {
+      const isActivationKey = ev.key === 'Enter' || ev.key === ' ' || ev.code === 'Space';
+      if (
+        isActivationKey &&
+        !ev.altKey &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.shiftKey &&
+        !ev.nativeEvent.isComposing
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        suppressedActivationKeyRef.current = ev.code || ev.key;
+        onInteractRef.current?.();
+        enterKeyboardCapture();
+      }
+      return;
+    }
+    handleKeyDown(ev);
+  };
+
+  const handleCanvasKeyUp = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!keyboardCapturedRef.current) return;
+    handleKeyUp(ev);
   };
 
   const handleCompositionStart = () => {
@@ -1533,6 +1611,9 @@ export function HostBrowserViewport({
   };
 
   const handleImeBlur = () => {
+    keyboardCapturedRef.current = false;
+    setKeyboardCaptured(false);
+    suppressedActivationKeyRef.current = null;
     imeControllerRef.current?.onBlur(imeInputRef.current);
   };
 
@@ -1594,6 +1675,7 @@ export function HostBrowserViewport({
       ref={wrapperRef}
       className="hi0-host-browser-viewport"
       data-interactive={String(interactive)}
+      data-keyboard-captured={String(keyboardCaptured)}
       data-connection={connectionState}
       data-has-frame={String(hasFrame)}
     >
@@ -1602,13 +1684,13 @@ export function HostBrowserViewport({
         className="hi0-host-browser-canvas"
         tabIndex={interactive ? 0 : -1}
         aria-label={t('browser.viewportAria')}
+        aria-describedby={interactive ? keyboardHintId : undefined}
         data-interactive={String(interactive)}
         style={canvasStyle}
-        onFocus={handleCanvasFocus}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
-        onKeyDown={handleKeyDown}
-        onKeyUp={handleKeyUp}
+        onKeyDown={handleCanvasKeyDown}
+        onKeyUp={handleCanvasKeyUp}
         onContextMenu={handleContextMenu}
       />
       <textarea
@@ -1616,6 +1698,7 @@ export function HostBrowserViewport({
         className="hi0-host-browser-ime-input"
         tabIndex={-1}
         aria-label={t('browser.viewportAria')}
+        aria-describedby={interactive ? keyboardHintId : undefined}
         data-ime-sink="true"
         autoCapitalize="off"
         autoComplete="off"
@@ -1631,6 +1714,16 @@ export function HostBrowserViewport({
         onPaste={handleImePaste}
         onBlur={handleImeBlur}
       />
+
+      {interactive ? (
+        <div
+          id={keyboardHintId}
+          className="hi0-host-browser-kbd-hint"
+          data-captured={String(keyboardCaptured)}
+        >
+          {t(keyboardCaptured ? 'browser.viewportHintCaptured' : 'browser.viewportHintIdle')}
+        </div>
+      ) : null}
 
       {(() => {
         const statusPill = resolveHostBrowserStatusPill(

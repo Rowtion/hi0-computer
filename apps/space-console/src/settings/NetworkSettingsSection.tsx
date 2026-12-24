@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
-import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
+import { Alert, Badge, Button, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
@@ -51,6 +51,7 @@ export function NetworkSettingsSection({
   onRestartVm,
 }: NetworkSettingsSectionProps) {
   const { t, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
   const [egressMode, setEgressMode] = useState<NetworkEgressMode>('all');
   const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
@@ -93,6 +94,21 @@ export function NetworkSettingsSection({
     if (!active) return;
     void loadPreferences();
   }, [active, loadPreferences]);
+
+  useEffect(() => {
+    if (egressError) {
+      const message = egressError.hint
+        ? `${egressError.summary} ${egressError.hint}`
+        : egressError.summary;
+      announce(message, { politeness: 'assertive' });
+    }
+  }, [announce, egressError]);
+
+  useEffect(() => {
+    if (restartRequired) {
+      announce(t('settings.resources.restartNotice'), { politeness: 'polite' });
+    }
+  }, [announce, restartRequired, t]);
 
   const saveNetworkPolicy = async (next: {
     mode?: NetworkEgressMode;
@@ -284,7 +300,8 @@ export function NetworkSettingsSection({
 
         {restartRequired && onRestartVm ? (
           <div className="hi0-macset__row">
-            <Alert tone="warning" title={t('settings.resources.restartNotice')} />
+            {/* biome-ignore lint/a11y/useValidAriaRole: Alert treats empty role as opting out of its default live-region role because LiveAnnouncer handles announcement */}
+            <Alert tone="warning" role="" title={t('settings.resources.restartNotice')} />
             <div className="hi0-macset__row-right">
               <Button
                 size="sm"
@@ -303,7 +320,8 @@ export function NetworkSettingsSection({
 
         {egressError ? (
           <div className="hi0-macset__row hi0-macset__row--col">
-            <Alert tone="danger" title={egressError.summary}>
+            {/* biome-ignore lint/a11y/useValidAriaRole: Alert treats empty role as opting out of its default live-region role because LiveAnnouncer handles announcement */}
+            <Alert tone="danger" role="" title={egressError.summary}>
               {egressError.hint}
             </Alert>
             <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   Bot,
@@ -15,8 +15,8 @@ import {
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
-import { Button } from '../ui';
 import { hubFetch } from '../lib/hub-auth';
+import { Button, useLiveAnnouncer } from '../ui';
 import {
   applyMcpClientsPayload,
   cachePendingCustomToken,
@@ -65,6 +65,7 @@ export function DynamicIslandConnectView({
   hideHeaderBar = false,
 }: DynamicIslandConnectViewProps) {
   const { t, tp, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
 
   const [subView, setSubView] = useState<'grid' | 'custom'>('grid');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -278,7 +279,9 @@ export function DynamicIslandConnectView({
         includeToken: true,
         locale,
       });
-      await copyJsonPrompt(nextPrompt);
+      if (await copyJsonPrompt(nextPrompt)) {
+        announce(t('common.copied'), { politeness: 'polite' });
+      }
       onAgentChanged?.();
     } catch {
       setCustomError(t('drawer.connect.error'));
@@ -307,8 +310,51 @@ export function DynamicIslandConnectView({
 
   async function handleCopySnippet() {
     if (!customSnippet) return;
-    await copyJsonPrompt(customSnippet);
+    if (await copyJsonPrompt(customSnippet)) {
+      announce(t('common.copied'), { politeness: 'polite' });
+    }
   }
+
+  const activeCustomUserForAnnounce = activeCustomUserId
+    ? (localCustomUsers.find((u) => u.id === activeCustomUserId) ?? null)
+    : null;
+  const customHandshakeConnectedForAnnounce = Boolean(activeCustomUserForAnnounce?.connected);
+  const lastHandshakeStateRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (customError) {
+      announce(customError, { politeness: 'assertive' });
+    }
+  }, [announce, customError]);
+
+  useEffect(() => {
+    if (hintTone === 'error' && hintText) {
+      announce(hintText, { politeness: 'assertive' });
+    }
+  }, [announce, hintText, hintTone]);
+
+  useEffect(() => {
+    if (subView !== 'custom' || !customSnippet) {
+      lastHandshakeStateRef.current = null;
+      return;
+    }
+    const nextKey = `${activeCustomUserId ?? 'custom'}:${customHandshakeConnectedForAnnounce ? 'connected' : 'awaiting'}`;
+    if (lastHandshakeStateRef.current === nextKey) return;
+    lastHandshakeStateRef.current = nextKey;
+    announce(
+      customHandshakeConnectedForAnnounce
+        ? t('settings.mcp.status.connected')
+        : t('settings.mcp.status.awaitingHandshake'),
+      { politeness: 'polite', dedupeKey: `connect-handshake:${nextKey}` },
+    );
+  }, [
+    activeCustomUserId,
+    announce,
+    customHandshakeConnectedForAnnounce,
+    customSnippet,
+    subView,
+    t,
+  ]);
 
   if (subView === 'custom') {
     const customHeading =

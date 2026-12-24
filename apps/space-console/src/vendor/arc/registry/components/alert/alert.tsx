@@ -144,6 +144,7 @@ function AlertBox({
   reduce,
   onDismiss,
   animateIcon = false,
+  role,
   ...props
 }: AlertBoxProps) {
   const Icon = icons[tone];
@@ -160,11 +161,13 @@ function AlertBox({
     exit: reduce ? fadeOut : textOut,
     transition: enter,
   };
+  const resolvedRole =
+    role !== undefined ? role || undefined : tone === 'danger' ? 'alert' : 'status';
   return (
     <div
       {...props}
       className={[styles.alert, styles[tone], className].filter(Boolean).join(' ')}
-      role={tone === 'danger' ? 'alert' : 'status'}
+      role={resolvedRole}
     >
       {/* A new tone morphs its icon in place; a newly shown alert gives the icon a small settle. */}
       <m.span

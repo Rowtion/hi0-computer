@@ -197,9 +197,7 @@
 }
 
 .hi0-os-ob__lang-menu {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
+  position: relative;
   width: 196px;
   max-height: 340px;
   overflow-y: auto;
@@ -239,13 +237,15 @@
   font-weight: 460;
   text-align: left;
   cursor: pointer;
+  outline: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.hi0-os-ob__lang-opt:hover {
+.hi0-os-ob__lang-opt:hover,
+.hi0-os-ob__lang-opt[data-highlighted] {
   background: var(--ob-ghost-hover);
   color: var(--ob-ink-strong);
 }
@@ -255,7 +255,8 @@
   outline-offset: -2px;
 }
 
-.hi0-os-ob__lang-opt[data-selected='true'] {
+.hi0-os-ob__lang-opt[data-selected='true'],
+.hi0-os-ob__lang-opt[data-state='checked'] {
   color: var(--ob-ink-strong);
   font-weight: 580;
 }

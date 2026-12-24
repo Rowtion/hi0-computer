@@ -1,8 +1,9 @@
-import { memo, useMemo } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { ArrowUpRight, Terminal } from 'lucide-react';
 import type { LiveActivityEntry } from '../types/activity';
 import { useI18n } from '../i18n';
 import { useActivityOutputTail } from '../stores/activity-store';
+import { useLiveAnnouncer } from '../ui';
 import './stage-live-stream.css';
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ANSI terminal escape sequences
@@ -40,6 +41,8 @@ export const StageLiveStreamStrip = memo(function StageLiveStreamStrip({
   onOpenActivity,
 }: StageLiveStreamStripProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
+  const lastAnnouncedActionIdRef = useRef<string | null>(null);
   const liveOutputTail = useActivityOutputTail(
     visible ? entry?.actionId : null,
     entry?.outputTail ?? '',
@@ -51,10 +54,29 @@ export const StageLiveStreamStrip = memo(function StageLiveStreamStrip({
     [entry?.actionId, liveOutputTail, entry?.command],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally keyed on entry actionId, command, and tool fields rather than the entry object reference
+  useEffect(() => {
+    if (!visible || !entry?.actionId) {
+      if (!entry) {
+        lastAnnouncedActionIdRef.current = null;
+      }
+      return;
+    }
+    if (lastAnnouncedActionIdRef.current === entry.actionId) return;
+    lastAnnouncedActionIdRef.current = entry.actionId;
+    const toolLabel =
+      entry.tool === 'hi0_execute' ? t('mcpTool.hi0_execute') : t('mcpTool.shell_exec');
+    const cmd = entry.command?.trim();
+    announce(cmd ? `${toolLabel}: ${cmd}` : toolLabel, {
+      politeness: 'polite',
+      dedupeKey: `live-stream:${entry.actionId}`,
+    });
+  }, [announce, entry?.actionId, entry?.command, entry?.tool, t, visible]);
+
   if (!visible || !entry || lines.length === 0) return null;
 
   return (
-    <div className="hi0-live-stream" role="status" aria-live="polite">
+    <div className="hi0-live-stream">
       <div className="hi0-live-stream__head">
         <span className="hi0-live-stream__dot" aria-hidden="true" />
         <Terminal size={12.5} strokeWidth={1.9} aria-hidden="true" />
