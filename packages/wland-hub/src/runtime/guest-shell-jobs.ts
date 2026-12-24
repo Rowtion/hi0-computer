@@ -1,9 +1,12 @@
-import { close as closeFd, write as writeFd } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { close as closeFd, lstatSync, readdirSync, write as writeFd } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
 import { appendRing } from '../platform.js';
 import type { ShellExecResult } from '../vm-driver.js';
 import {
   openWorkspaceSubpathForWriteNoSymlink,
+  unlinkWorkspaceSubpathNoSymlink,
   writeWorkspaceSubpathNoSymlink,
 } from '../space-config.js';
 
@@ -22,6 +25,7 @@ export interface BackgroundShellJob {
 }
 
 const MAX_FINISHED_JOBS = 50;
+const MAX_SPILL_LOG_FILES = 50;
 const MAX_JOB_RING_BYTES = 262_144;
 const MAX_BG_LOG_FILE_BYTES = 8 * 1024 * 1024;
 const SPILL_THRESHOLD = 65_536;
@@ -67,11 +71,11 @@ class BoundedAsyncLogWriter {
       .catch(() => undefined);
   }
 
-  close(): void {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closed) return this.queue;
     this.closed = true;
     const fdToClose = this.fd;
-    if (fdToClose === null) return;
+    if (fdToClose === null) return this.queue;
     this.queue = this.queue
       .then(
         () =>
@@ -81,6 +85,7 @@ class BoundedAsyncLogWriter {
           }),
       )
       .catch(() => undefined);
+    return this.queue;
   }
 }
 
@@ -110,18 +115,88 @@ export function createGuestShellJobManager(deps: {
   listDevPorts?: () => Promise<
     Array<{ port: number; alias?: string | null; suggestedName: string; url: string }>
   >;
+  maxFinishedJobs?: number;
+  maxSpillLogFiles?: number;
 }) {
+  const maxFinishedJobs = Math.max(1, deps.maxFinishedJobs ?? MAX_FINISHED_JOBS);
+  const maxSpillLogFiles = Math.max(1, deps.maxSpillLogFiles ?? MAX_SPILL_LOG_FILES);
+  const runtimeToken = randomBytes(4).toString('hex');
   const backgroundJobs = new Map<string, BackgroundShellJob>();
   const activeLogWriters = new Map<string, BoundedAsyncLogWriter>();
+  const closingLogWriters = new Map<string, Promise<void>>();
+  const jobLogFiles = new Map<string, string>();
   let jobSeq = 0;
+  let spillSeq = 0;
+
+  function closeJobLogWriter(jobId: string): Promise<void> | undefined {
+    const writer = activeLogWriters.get(jobId);
+    if (writer) {
+      activeLogWriters.delete(jobId);
+      const closePromise = writer.close();
+      closingLogWriters.set(jobId, closePromise);
+      return closePromise;
+    }
+    return closingLogWriters.get(jobId);
+  }
+
+  function pruneSpillLogs(wsRoot: string): void {
+    try {
+      const root = resolve(wsRoot);
+      const outDir = join(root, 'out');
+      const logsDir = join(outDir, 'logs');
+      for (const dir of [root, outDir, logsDir]) {
+        const st = lstatSync(dir);
+        if (st.isSymbolicLink() || !st.isDirectory()) return;
+      }
+      const spillEntries: Array<{ name: string; mtimeMs: number }> = [];
+      for (const name of readdirSync(logsDir)) {
+        if (!name.startsWith('shell-') || !name.endsWith('.log')) continue;
+        try {
+          const st = lstatSync(join(logsDir, name));
+          if (st.isSymbolicLink() || !st.isFile()) continue;
+          spillEntries.push({ name, mtimeMs: st.mtimeMs });
+        } catch {
+          // Ignore disappeared or unreadable entries
+        }
+      }
+      if (spillEntries.length <= maxSpillLogFiles) return;
+      spillEntries.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+      while (spillEntries.length > maxSpillLogFiles) {
+        const oldest = spillEntries.shift();
+        if (!oldest) break;
+        try {
+          unlinkWorkspaceSubpathNoSymlink(wsRoot, ['out', 'logs', oldest.name]);
+        } catch {
+          // Best-effort symlink-safe deletion
+        }
+      }
+    } catch {
+      // Best-effort spill log pruning
+    }
+  }
 
   function pruneFinishedJobs(): void {
     const finished = [...backgroundJobs.entries()]
       .filter(([, j]) => j.status !== 'running')
       .sort(([, a], [, b]) => (a.finishedAt ?? a.startedAt) - (b.finishedAt ?? b.startedAt));
-    while (finished.length > MAX_FINISHED_JOBS) {
+    while (finished.length > maxFinishedJobs) {
       const oldest = finished.shift();
-      if (oldest) backgroundJobs.delete(oldest[0]);
+      if (!oldest) continue;
+      const [evictedJobId] = oldest;
+      backgroundJobs.delete(evictedJobId);
+      const logFileName = jobLogFiles.get(evictedJobId);
+      jobLogFiles.delete(evictedJobId);
+      const closePromise = closeJobLogWriter(evictedJobId);
+      closingLogWriters.delete(evictedJobId);
+      if (logFileName) {
+        void Promise.resolve(closePromise)
+          .catch(() => undefined)
+          .then(async () => {
+            const wsRoot = await deps.resolveWorkspaceRoot();
+            unlinkWorkspaceSubpathNoSymlink(wsRoot, ['out', 'logs', logFileName]);
+          })
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -167,11 +242,7 @@ export function createGuestShellJobManager(deps: {
           job.exitCode = 130;
           job.finishedAt = Date.now();
           job.controller.abort();
-          const writer = activeLogWriters.get(job.jobId);
-          if (writer) {
-            activeLogWriters.delete(job.jobId);
-            writer.close();
-          }
+          void closeJobLogWriter(job.jobId);
           hooks?.onShellBackgroundDone?.(job.jobId, {
             status: 'cancelled',
             exitCode: 130,
@@ -229,16 +300,18 @@ export function createGuestShellJobManager(deps: {
     if (input.background === true) {
       jobSeq += 1;
       const jobId = `job-${jobSeq}`;
+      const logFileName = `job-${runtimeToken}-${jobSeq}.log`;
       const controller = new AbortController();
       let logPath: string | null = null;
       let logWriter: BoundedAsyncLogWriter | null = null;
       try {
         const wsRoot = await deps.resolveWorkspaceRoot();
-        const opened = openWorkspaceSubpathForWriteNoSymlink(wsRoot, ['out', 'logs', `${jobId}.log`]);
+        const opened = openWorkspaceSubpathForWriteNoSymlink(wsRoot, ['out', 'logs', logFileName]);
         logWriter = new BoundedAsyncLogWriter(opened.fd);
         activeLogWriters.set(jobId, logWriter);
+        jobLogFiles.set(jobId, logFileName);
         logWriter.append(`$ ${command}\n`);
-        logPath = `/workspace/out/logs/${jobId}.log`;
+        logPath = `/workspace/out/logs/${logFileName}`;
       } catch {
         // Optional log file (also safely refuses planted symlinks at out/ or out/logs/)
         logWriter = null;
@@ -267,14 +340,6 @@ export function createGuestShellJobManager(deps: {
         controller,
       });
 
-      const closeJobLogWriter = () => {
-        const writer = activeLogWriters.get(jobId);
-        if (writer) {
-          activeLogWriters.delete(jobId);
-          writer.close();
-        }
-      };
-
       void execShell(command, {
         cwd,
         timeoutMs: timeoutMs ?? 1_800_000,
@@ -290,7 +355,7 @@ export function createGuestShellJobManager(deps: {
         },
       })
         .then((res) => {
-          closeJobLogWriter();
+          void closeJobLogWriter(jobId);
           if (!job.stdout && res.stdout) job.stdout = appendRing(job.stdout, res.stdout, MAX_JOB_RING_BYTES);
           if (!job.stderr && res.stderr) job.stderr = appendRing(job.stderr, res.stderr, MAX_JOB_RING_BYTES);
           job.exitCode = res.exitCode;
@@ -311,7 +376,7 @@ export function createGuestShellJobManager(deps: {
           pruneFinishedJobs();
         })
         .catch((err) => {
-          closeJobLogWriter();
+          void closeJobLogWriter(jobId);
           const msg = `${(err as Error).message}\n`;
           job.stderr = appendRing(job.stderr, msg, MAX_JOB_RING_BYTES);
           job.exitCode = controller.signal.aborted ? 130 : 1;
@@ -347,9 +412,11 @@ export function createGuestShellJobManager(deps: {
       let logPath: string | undefined;
       try {
         const wsRoot = await deps.resolveWorkspaceRoot();
-        const fname = `shell-${Date.now()}.log`;
+        spillSeq += 1;
+        const fname = `shell-${Date.now()}-${runtimeToken}-${String(spillSeq).padStart(6, '0')}.log`;
         writeWorkspaceSubpathNoSymlink(wsRoot, ['out', 'logs', fname], out.stdout);
         logPath = `/workspace/out/logs/${fname}`;
+        pruneSpillLogs(wsRoot);
       } catch {
         // Best effort (also safely refuses planted symlinks)
       }
@@ -368,9 +435,8 @@ export function createGuestShellJobManager(deps: {
   }
 
   function close(): void {
-    for (const [jobId, writer] of activeLogWriters.entries()) {
-      activeLogWriters.delete(jobId);
-      writer.close();
+    for (const jobId of Array.from(activeLogWriters.keys())) {
+      void closeJobLogWriter(jobId);
     }
     for (const job of backgroundJobs.values()) {
       if (job.status === 'running') {
