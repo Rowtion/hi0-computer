@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const DOM_DEEP_TRAVERSAL_SNIPPET = `
   const MAX_TRAVERSE_DEPTH = 8;
   const getFrameContentOffset = (frameEl) => {
@@ -536,6 +538,13 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     nodes,
   };
 }`;
+
+export function buildObserveHelperKey(expression: string): string {
+  const shortHash = createHash('sha256').update(expression).digest('hex').slice(0, 12);
+  return `__hi0Observe_${shortHash}`;
+}
+
+export const OBSERVE_HELPER_KEY = buildObserveHelperKey(OBSERVE_EXPRESSION);
 
 export const SCROLL_REF_INTO_VIEW_EXPRESSION = `async (snapId, nodeId, expectedRole, expectedName) => {
   const el = window.__hi0Refs && window.__hi0Refs[snapId] && window.__hi0Refs[snapId][nodeId];
