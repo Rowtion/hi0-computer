@@ -1093,9 +1093,12 @@ export class ManagedDuplexSidecar {
               );
               if (
                 repairedSanitized &&
-                (await smokeTestInteractiveHtmlApp(repairedSanitized, {
-                  signal: abortController.signal,
-                })).ok
+                !abortController.signal.aborted &&
+                (
+                  await smokeTestInteractiveHtmlApp(repairedSanitized, {
+                    signal: abortController.signal,
+                  })
+                ).ok
               ) {
                 rawText = repairedRawText;
               }

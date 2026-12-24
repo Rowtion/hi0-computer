@@ -2307,6 +2307,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
   it('smokeTestInteractiveHtmlApp runs asynchronously without blocking the event loop and respects AbortSignal', async () => {
     const validHtml =
       '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillRect(0, 0, 10, 10);</script></body></html>';
+    const infiniteLoopHtml =
+      '<!DOCTYPE html><html><body><script>document.addEventListener("DOMContentLoaded", () => { while (true) {} });</script></body></html>';
 
     const histogram = monitorEventLoopDelay({ resolution: 1 });
     let timerTicks = 0;
@@ -2339,19 +2341,22 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       signal: preAborted.signal,
     });
     assert.equal(preAbortCheck.ok, false);
-    assert.match(preAbortCheck.error ?? '', /AbortError/);
+    assert.match(preAbortCheck.error ?? '', /AbortError/i);
 
     // In-flight abort cancels a long-running script well before the 800 ms timeout
-    const inflightController = new AbortController();
-    const slowHtml =
-      '<!DOCTYPE html><html><body><script>while (true) {}</script></body></html>';
-    const abortTimer = setTimeout(() => inflightController.abort(), 30);
+    const abortCtrl = new AbortController();
+    const abortTimer = setTimeout(() => abortCtrl.abort(), 30);
+    const startedAt = Date.now();
     try {
-      const inflightCheck = await smokeTestInteractiveHtmlApp(slowHtml, {
-        signal: inflightController.signal,
+      const abortedCheck = await smokeTestInteractiveHtmlApp(infiniteLoopHtml, {
+        signal: abortCtrl.signal,
       });
-      assert.equal(inflightCheck.ok, false);
-      assert.match(inflightCheck.error ?? '', /AbortError/);
+      assert.equal(abortedCheck.ok, false);
+      assert.match(abortedCheck.error ?? '', /AbortError/i);
+      assert.ok(
+        Date.now() - startedAt < 700,
+        'Expected aborted smoke test to terminate before the 800ms timeout',
+      );
     } finally {
       clearTimeout(abortTimer);
     }

@@ -741,7 +741,7 @@ export async function smokeTestInteractiveHtmlApp(
   }
 
   if (options?.signal?.aborted) {
-    return { ok: false, error: 'AbortError: Startup smoke test aborted.' };
+    return { ok: false, error: 'AbortError: Startup smoke test was aborted.' };
   }
 
   const combinedScript = scriptBlocks.join('\n;\n');
@@ -775,14 +775,14 @@ export async function smokeTestInteractiveHtmlApp(
             reject(err);
             return;
           }
-          resolve(out);
+          resolve(typeof out === 'string' ? out : String(out ?? ''));
         },
       );
       if (child.stdin) {
         child.stdin.on('error', () => {
-          // Ignore EPIPE if the child exits before consuming the full payload.
+          // Ignore EPIPE / broken pipe if child exits before stdin finishes writing
         });
-        child.stdin.end(payload);
+        child.stdin.end(payload, 'utf8');
       }
     });
     const parsed = JSON.parse(stdout.trim()) as {
@@ -818,9 +818,9 @@ export async function smokeTestInteractiveHtmlApp(
     const killed = errObj?.killed;
     const name = errObj?.name;
     if (code === 'ABORT_ERR' || name === 'AbortError' || options?.signal?.aborted) {
-      return { ok: false, error: 'AbortError: Startup smoke test aborted.' };
+      return { ok: false, error: 'AbortError: Startup smoke test was aborted.' };
     }
-    if (killed === true || code === 'ETIMEDOUT' || signal === 'SIGKILL') {
+    if (code === 'ETIMEDOUT' || signal === 'SIGKILL' || killed === true) {
       return { ok: false, error: 'TimeoutError: App startup script exceeded execution budget.' };
     }
     return {
