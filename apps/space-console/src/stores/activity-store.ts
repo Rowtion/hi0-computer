@@ -1,0 +1,313 @@
+import { useCallback, useSyncExternalStore } from 'react';
+import type { LiveActivityEntry, LiveActivityHierarchy } from '../types/activity';
+
+export const MAX_ACTIVITY_ENTRIES = 500;
+export const MAX_LIVE_HIERARCHIES = 12;
+export const MAX_OUTPUT_TAIL_CHARS = 16_000;
+
+export interface ActivitySummaryMeta {
+  runningActivityEntry: LiveActivityEntry | null;
+  latestActivityEntry: LiveActivityEntry | null;
+  hasEntries: boolean;
+}
+
+const EMPTY_ENTRIES: readonly LiveActivityEntry[] = [];
+const EMPTY_HIERARCHIES: readonly LiveActivityHierarchy[] = [];
+
+let structuralEntries: readonly LiveActivityEntry[] = EMPTY_ENTRIES;
+let liveHierarchies: readonly LiveActivityHierarchy[] = EMPTY_HIERARCHIES;
+const outputTails = new Map<string, string>();
+
+let summaryMeta: ActivitySummaryMeta = {
+  runningActivityEntry: null,
+  latestActivityEntry: null,
+  hasEntries: false,
+};
+
+const structuralListeners = new Set<() => void>();
+const outputListeners = new Map<string, Set<() => void>>();
+
+function truncateTail(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.length > MAX_OUTPUT_TAIL_CHARS ? raw.slice(-MAX_OUTPUT_TAIL_CHARS) : raw;
+}
+
+function emitStructural(): void {
+  for (const listener of structuralListeners) {
+    listener();
+  }
+}
+
+function emitOutput(actionId: string): void {
+  const listeners = outputListeners.get(actionId);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function recomputeSummaryMeta(): void {
+  const nextRunning = structuralEntries.find((entry) => entry.status === 'running') ?? null;
+  const nextLatest = nextRunning ?? structuralEntries[0] ?? null;
+  const nextHasEntries = structuralEntries.length > 0;
+  if (
+    summaryMeta.runningActivityEntry === nextRunning &&
+    summaryMeta.latestActivityEntry === nextLatest &&
+    summaryMeta.hasEntries === nextHasEntries
+  ) {
+    return;
+  }
+  summaryMeta = {
+    runningActivityEntry: nextRunning,
+    latestActivityEntry: nextLatest,
+    hasEntries: nextHasEntries,
+  };
+}
+
+function pruneOutputTails(entries: readonly LiveActivityEntry[]): void {
+  if (outputTails.size <= entries.length) return;
+  const activeIds = new Set<string>();
+  for (const entry of entries) {
+    activeIds.add(entry.actionId);
+  }
+  for (const actionId of outputTails.keys()) {
+    if (!activeIds.has(actionId)) {
+      outputTails.delete(actionId);
+      emitOutput(actionId);
+    }
+  }
+}
+
+function upsertHierarchy(incoming: LiveActivityHierarchy): void {
+  liveHierarchies = [
+    incoming,
+    ...liveHierarchies.filter((h) => h.traceId !== incoming.traceId),
+  ].slice(0, MAX_LIVE_HIERARCHIES);
+}
+
+/**
+ * Hydrates structural entries, hierarchies, and authoritative output tails from an
+ * `activity.snapshot` frame (initial load or WebSocket reconnect).
+ */
+export function applyActivitySnapshot(
+  entries: readonly LiveActivityEntry[],
+  hierarchies?: readonly LiveActivityHierarchy[],
+): void {
+  const capped = entries.slice(0, MAX_ACTIVITY_ENTRIES);
+  structuralEntries = capped;
+  if (hierarchies !== undefined) {
+    liveHierarchies = hierarchies.slice(0, MAX_LIVE_HIERARCHIES);
+  }
+
+  const nextIds = new Set<string>();
+  const changedOutputIds: string[] = [];
+
+  for (const entry of capped) {
+    nextIds.add(entry.actionId);
+    const nextTail = truncateTail(entry.outputTail);
+    const prevTail = outputTails.get(entry.actionId);
+    if (prevTail !== nextTail) {
+      outputTails.set(entry.actionId, nextTail);
+      changedOutputIds.push(entry.actionId);
+    }
+  }
+
+  for (const existingId of Array.from(outputTails.keys())) {
+    if (!nextIds.has(existingId)) {
+      outputTails.delete(existingId);
+      changedOutputIds.push(existingId);
+    }
+  }
+
+  recomputeSummaryMeta();
+  emitStructural();
+  for (const actionId of changedOutputIds) {
+    emitOutput(actionId);
+  }
+}
+
+/**
+ * Applies an `activity.start` frame, updating structural subscribers and seeding the
+ * per-action output tail buffer.
+ */
+export function applyActivityStart(
+  entry: LiveActivityEntry,
+  liveHierarchy?: LiveActivityHierarchy,
+): void {
+  structuralEntries = [
+    entry,
+    ...structuralEntries.filter((e) => e.actionId !== entry.actionId),
+  ].slice(0, MAX_ACTIVITY_ENTRIES);
+
+  if (liveHierarchy) {
+    upsertHierarchy(liveHierarchy);
+  }
+
+  const nextTail = truncateTail(entry.outputTail);
+  const prevTail = outputTails.get(entry.actionId);
+  outputTails.set(entry.actionId, nextTail);
+  pruneOutputTails(structuralEntries);
+
+  recomputeSummaryMeta();
+  emitStructural();
+  if (prevTail !== nextTail) {
+    emitOutput(entry.actionId);
+  }
+}
+
+/**
+ * Appends a streaming `activity.chunk` payload to the per-action output buffer.
+ * Keeps `structuralEntries` reference unchanged and notifies ONLY output subscribers
+ * listening to `actionId`.
+ */
+export function appendActivityChunk(actionId: string, chunk: string): void {
+  if (!actionId || !chunk) return;
+  const prev = outputTails.get(actionId) ?? '';
+  const combined = `${prev}${chunk}`;
+  const next =
+    combined.length > MAX_OUTPUT_TAIL_CHARS
+      ? combined.slice(-MAX_OUTPUT_TAIL_CHARS)
+      : combined;
+  if (next === prev) return;
+  outputTails.set(actionId, next);
+  emitOutput(actionId);
+}
+
+/**
+ * Applies an `activity.done` frame, updating structural subscribers and reconciling
+ * the buffered output tail with the authoritative `entry.outputTail` payload.
+ */
+export function applyActivityDone(
+  entry: LiveActivityEntry,
+  liveHierarchy?: LiveActivityHierarchy,
+): void {
+  structuralEntries = [
+    entry,
+    ...structuralEntries.filter((e) => e.actionId !== entry.actionId),
+  ].slice(0, MAX_ACTIVITY_ENTRIES);
+
+  if (liveHierarchy) {
+    upsertHierarchy(liveHierarchy);
+  }
+
+  const nextTail = truncateTail(entry.outputTail);
+  const prevTail = outputTails.get(entry.actionId);
+  outputTails.set(entry.actionId, nextTail);
+  pruneOutputTails(structuralEntries);
+
+  recomputeSummaryMeta();
+  emitStructural();
+  if (prevTail !== nextTail) {
+    emitOutput(entry.actionId);
+  }
+}
+
+/**
+ * Resets the activity store to its initial empty state (used by unit tests).
+ */
+export function resetActivityStore(): void {
+  const prevIds = Array.from(outputTails.keys());
+  structuralEntries = EMPTY_ENTRIES;
+  liveHierarchies = EMPTY_HIERARCHIES;
+  outputTails.clear();
+  summaryMeta = {
+    runningActivityEntry: null,
+    latestActivityEntry: null,
+    hasEntries: false,
+  };
+  emitStructural();
+  for (const actionId of prevIds) {
+    emitOutput(actionId);
+  }
+}
+
+export function subscribeActivityStructural(listener: () => void): () => void {
+  structuralListeners.add(listener);
+  return () => {
+    structuralListeners.delete(listener);
+  };
+}
+
+export function subscribeActivityOutput(actionId: string, listener: () => void): () => void {
+  let set = outputListeners.get(actionId);
+  if (!set) {
+    set = new Set();
+    outputListeners.set(actionId, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = outputListeners.get(actionId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      outputListeners.delete(actionId);
+    }
+  };
+}
+
+const noopSubscribe = (): (() => void) => () => {};
+
+export function getActivityEntriesSnapshot(): readonly LiveActivityEntry[] {
+  return structuralEntries;
+}
+
+export function getLiveHierarchiesSnapshot(): readonly LiveActivityHierarchy[] {
+  return liveHierarchies;
+}
+
+export function getActivitySummaryMetaSnapshot(): ActivitySummaryMeta {
+  return summaryMeta;
+}
+
+export function getActivityOutputTail(actionId: string, fallbackTail = ''): string {
+  if (outputTails.has(actionId)) {
+    return outputTails.get(actionId) ?? '';
+  }
+  return fallbackTail;
+}
+
+export function useActivityEntries(): readonly LiveActivityEntry[] {
+  return useSyncExternalStore(
+    subscribeActivityStructural,
+    getActivityEntriesSnapshot,
+    getActivityEntriesSnapshot,
+  );
+}
+
+export function useLiveHierarchies(): readonly LiveActivityHierarchy[] {
+  return useSyncExternalStore(
+    subscribeActivityStructural,
+    getLiveHierarchiesSnapshot,
+    getLiveHierarchiesSnapshot,
+  );
+}
+
+export function useActivitySummaryMeta(): ActivitySummaryMeta {
+  return useSyncExternalStore(
+    subscribeActivityStructural,
+    getActivitySummaryMetaSnapshot,
+    getActivitySummaryMetaSnapshot,
+  );
+}
+
+/**
+ * Subscribes only to the live `outputTail` buffer for a single `actionId`.
+ * Pass `null` / `undefined` to disable subscription (e.g. when a step card is collapsed).
+ */
+export function useActivityOutputTail(
+  actionId: string | null | undefined,
+  fallbackTail = '',
+): string {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!actionId) return noopSubscribe();
+      return subscribeActivityOutput(actionId, listener);
+    },
+    [actionId],
+  );
+  const getSnapshot = useCallback(
+    () => (actionId ? getActivityOutputTail(actionId, fallbackTail) : fallbackTail),
+    [actionId, fallbackTail],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}

@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
@@ -44,8 +44,8 @@ export interface NativeAppManagerProps {
   windows: Record<NativeAppId, NativeAppWindowState>;
   focusedId: NativeAppId | null;
   recentOutputs: LiveWorkspaceOutput[];
-  activityEntries?: LiveActivityEntry[];
-  liveHierarchies?: LiveActivityHierarchy[];
+  activityEntries?: readonly LiveActivityEntry[];
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   agentControlActive?: boolean;
   /** True when Quick Look or Settings modal sits above the panel (prevents Esc stealing). */
   overlayAboveActive?: boolean;
@@ -63,11 +63,11 @@ export interface NativeAppManagerProps {
   onOpenAgentSettings?: () => void;
 }
 
-export function NativeAppManager({
+export const NativeAppManager = memo(function NativeAppManager({
   windows,
   recentOutputs,
-  activityEntries = [],
-  liveHierarchies = [],
+  activityEntries,
+  liveHierarchies,
   overlayAboveActive = false,
   onClose,
   onOpenQuickLook,
@@ -256,4 +256,4 @@ export function NativeAppManager({
       ) : null}
     </AnimatePresence>
   );
-}
+});

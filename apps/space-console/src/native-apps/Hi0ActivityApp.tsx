@@ -46,6 +46,11 @@ import {
   type DayBucketId,
 } from '../lib/task-history-model';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
+import {
+  getActivityOutputTail,
+  useActivityEntries,
+  useLiveHierarchies,
+} from '../stores/activity-store';
 import { useMcpClientsLease } from '../stores/mcp-clients-store';
 import {
   formatByteSize,
@@ -54,8 +59,8 @@ import {
 } from './activity-helpers';
 
 export interface Hi0ActivityAppProps {
-  entries: LiveActivityEntry[];
-  liveHierarchies?: LiveActivityHierarchy[];
+  entries?: readonly LiveActivityEntry[];
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   recentOutputs: LiveWorkspaceOutput[];
   initialManagedSessionId?: string | null;
   searchFocusSignal?: number;
@@ -169,7 +174,8 @@ function buildStepCopyText(entry: LiveActivityEntry, localizedSummary: string): 
   if (entry.command) parts.push(`$ ${entry.command}`);
   if (entry.code) parts.push(entry.code);
   if (entry.inputPreview) parts.push(entry.inputPreview);
-  if (entry.outputTail) parts.push(entry.outputTail.trim());
+  const tail = getActivityOutputTail(entry.actionId, entry.outputTail);
+  if (tail) parts.push(tail.trim());
   if (entry.resultPreview) parts.push(entry.resultPreview.trim());
   if (entry.errorMessage) parts.push(`ERROR: ${entry.errorMessage}`);
   return parts.filter(Boolean).join('\n\n').trim();
@@ -183,8 +189,8 @@ function buildStepCopyText(entry: LiveActivityEntry, localizedSummary: string): 
  *   Input/Output, and task-scoped deliverables wired directly to native Quick Look preview.
  */
 export function Hi0ActivityApp({
-  entries,
-  liveHierarchies = [],
+  entries: entriesProp,
+  liveHierarchies: liveHierarchiesProp,
   recentOutputs,
   initialManagedSessionId = null,
   searchFocusSignal = 0,
@@ -194,6 +200,10 @@ export function Hi0ActivityApp({
   onOpenMcpSettings,
   onOpenAgentSettings,
 }: Hi0ActivityAppProps) {
+  const storeEntries = useActivityEntries();
+  const storeHierarchies = useLiveHierarchies();
+  const entries = entriesProp ?? storeEntries;
+  const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
 
