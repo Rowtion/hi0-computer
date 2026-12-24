@@ -126,6 +126,10 @@ export class GeminiLiveWebRtcClient {
     return this.currentInteractionId;
   }
 
+  get handshakeEpoch(): number {
+    return this.generation;
+  }
+
   get isOpen(): boolean {
     return !this.closed && this.currentAttemptOpened && this.dc?.readyState === 'open';
   }
@@ -162,8 +166,19 @@ export class GeminiLiveWebRtcClient {
   }
 
   /** Applies the `{ answerSdp, interactionId }` returned by Hub `POST /v1beta/interactions/{id}:webrtc`. */
-  async handleAnswer(params: { interactionId: string; answerSdp: string }): Promise<void> {
+  async handleAnswer(params: {
+    interactionId: string;
+    answerSdp: string;
+    handshakeEpoch?: number;
+  }): Promise<void> {
     if (this.closed || !this.pc) return;
+    if (
+      typeof params.handshakeEpoch === 'number' &&
+      Number.isInteger(params.handshakeEpoch) &&
+      params.handshakeEpoch !== this.generation
+    ) {
+      return;
+    }
     const myGen = this.generation;
     const pc = this.pc;
     this.currentInteractionId = params.interactionId || this.currentInteractionId;
@@ -188,8 +203,15 @@ export class GeminiLiveWebRtcClient {
   }
 
   /** Handles Hub signaling failure (`webrtc.error`). */
-  handleSignalingError(error: string): void {
+  handleSignalingError(error: string, handshakeEpoch?: number): void {
     if (this.closed) return;
+    if (
+      typeof handshakeEpoch === 'number' &&
+      Number.isInteger(handshakeEpoch) &&
+      handshakeEpoch !== this.generation
+    ) {
+      return;
+    }
     this.handleAttemptFailure(`signaling_error:${error}`);
   }
 
@@ -628,6 +650,7 @@ export class GeminiLiveWebRtcClient {
       const sent = this.opts.sendSignaling({
         type: 'webrtc.offer',
         offerSdp,
+        handshakeEpoch: myGen,
         ...(params.interactionId ? { interactionId: params.interactionId } : {}),
       });
       if (!sent) {

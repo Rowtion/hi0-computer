@@ -2463,4 +2463,90 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(sentDcPayloads[0]?.event_type, 'input');
     await transport.detach();
   });
+
+  it('aborts in-flight prepareWebRtcInteraction fetch via options.signal and prevents late responses from overwriting WebSocket fallback state', async () => {
+    let fetchSignalAborted = false;
+    let resolveLateFetch: ((res: Response) => void) | null = null;
+
+    const mockWs = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.setup) {
+          peer.sendJson({ setupComplete: {} }, false);
+        }
+      });
+    });
+    after(async () => {
+      await mockWs.close();
+    });
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      preferredMode: 'bidi',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyTestAbortGuardKey',
+        baseUrl: mockWs.baseUrl,
+        model: 'models/gemini-4-live',
+      }),
+      fetchImpl: (async (_url, init) => {
+        const sig = init?.signal;
+        if (sig) {
+          sig.addEventListener(
+            'abort',
+            () => {
+              fetchSignalAborted = true;
+            },
+            { once: true },
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolveLateFetch = resolve;
+        });
+      }) as typeof fetch,
+    });
+
+    let activeEpoch = 1;
+    const abortController = new AbortController();
+    const prepPromise = transport.prepareWebRtcInteraction(
+      {
+        sessionId: 'msess_late_guard',
+        voiceName: 'Aoede',
+        signal: abortController.signal,
+        handshakeEpoch: 1,
+        isEpochCurrent: () => activeEpoch === 1,
+      },
+      () => ({ sessionId: 'msess_late_guard', isRunning: false, recentMessages: [] }),
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(resolveLateFetch, 'prepareWebRtcInteraction fetch should be in flight');
+
+    // Simulate fallback: abort setup, advance epoch, reset WebRTC bridge, and attach WebSocket (bidi mode)
+    activeEpoch = 2;
+    abortController.abort(new Error('webrtc_fallback'));
+    assert.equal(fetchSignalAborted, true, 'aborting options.signal must abort the in-flight REST fetch');
+    transport.resetWebRtcBridgeOnly();
+    await transport.attach(
+      { sessionId: 'msess_late_guard', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_late_guard', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(transport.transportKind, 'websocket');
+    assert.equal(transport.protocolMode, 'bidi');
+    const modelBeforeLateResolve = transport.modelId;
+    const interactionBeforeLateResolve = transport.currentInteractionId;
+
+    // Even if the underlying fetch resolves late after abort, it must reject and NEVER overwrite transport state
+    resolveLateFetch!(
+      new Response(JSON.stringify({ id: 'int_late_overwrite_attempt' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    await assert.rejects(prepPromise, /aborted/i);
+    assert.equal(transport.transportKind, 'websocket');
+    assert.equal(transport.protocolMode, 'bidi');
+    assert.equal(transport.modelId, modelBeforeLateResolve);
+    assert.equal(transport.currentInteractionId, interactionBeforeLateResolve);
+    await transport.detach();
+  });
 });

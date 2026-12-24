@@ -2087,9 +2087,12 @@ export function createManagedLiveWebSocketController(
     };
     activeStageControllers.add(handleStageControlPush);
 
+    let teardownWebRtcSignaling: (() => void) | null = null;
+
     const teardownClient = async (): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
+      teardownWebRtcSignaling?.();
       flushPendingAssistantTranscripts();
       activeClientCleanups.delete(teardownClient);
       activeVoiceSwitchers.delete(applyExternalVoiceSwitch);
@@ -2431,14 +2434,161 @@ export function createManagedLiveWebSocketController(
 
     let webrtcActiveMode = requestedTransport === 'webrtc';
     let webrtcFallbackTriggered = false;
+    let webrtcHandshakeEpoch = 0;
+    let pendingWebRtcPrepEpoch = 0;
+    let pendingWebRtcPrepController: AbortController | null = null;
+    const activeWebRtcOfferControllers = new Set<AbortController>();
     let earlyPreRollSeq = 0;
     let earlyPreRollPromise: Promise<string> | null = null;
+    let pendingFallbackPreRollPromise: Promise<string> | null = null;
     let preRollCommitted = false;
+    let preRollDelivered = false;
+    let fallbackClientPcmHandoff = false;
     let pendingWebRtcPrep: Promise<{
       interactionId: string;
       model: string;
       voice: string;
     }> | null = null;
+
+    const parseHandshakeEpoch = (raw: unknown): number | null =>
+      typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : null;
+
+    const abortPendingWebRtcPrep = (reason = 'webrtc_prep_aborted'): void => {
+      const controller = pendingWebRtcPrepController;
+      pendingWebRtcPrepController = null;
+      pendingWebRtcPrep = null;
+      pendingWebRtcPrepEpoch = 0;
+      if (controller && !controller.signal.aborted) {
+        controller.abort(new Error(reason));
+      }
+    };
+
+    const abortAllWebRtcSignaling = (reason = 'webrtc_signaling_aborted'): void => {
+      abortPendingWebRtcPrep(reason);
+      for (const ctrl of Array.from(activeWebRtcOfferControllers)) {
+        if (!ctrl.signal.aborted) {
+          ctrl.abort(new Error(reason));
+        }
+      }
+      activeWebRtcOfferControllers.clear();
+    };
+
+    teardownWebRtcSignaling = () => {
+      webrtcHandshakeEpoch += 1;
+      abortAllWebRtcSignaling('client_teardown');
+      earlyPreRollPromise = null;
+      pendingFallbackPreRollPromise = null;
+    };
+
+    const startPendingWebRtcPrep = (
+      epoch: number,
+    ): Promise<{
+      interactionId: string;
+      model: string;
+      voice: string;
+    }> => {
+      abortPendingWebRtcPrep('superseded_by_new_prep');
+      const controller = new AbortController();
+      pendingWebRtcPrepController = controller;
+      pendingWebRtcPrepEpoch = epoch;
+      const prepPromise = transport.prepareWebRtcInteraction(
+        {
+          sessionId: activeSessionId,
+          inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+          outputSampleRateHz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
+          ...(voiceName ? { voiceName } : {}),
+          signal: controller.signal,
+          handshakeEpoch: epoch,
+          isEpochCurrent: () =>
+            !cleanedUp && webrtcActiveMode && webrtcHandshakeEpoch === epoch,
+        },
+        () =>
+          deps.host.getLiveExecutionSnapshot(activeSessionId, {
+            includeStageFrame: false,
+          }),
+      );
+      pendingWebRtcPrep = prepPromise;
+      void prepPromise.catch(() => {
+        if (pendingWebRtcPrep === prepPromise) {
+          pendingWebRtcPrep = null;
+        }
+        if (pendingWebRtcPrepController === controller) {
+          pendingWebRtcPrepController = null;
+          pendingWebRtcPrepEpoch = 0;
+        }
+      });
+      return prepPromise;
+    };
+
+    const deliverPreRollTranscriptOnce = (
+      cleanText: string,
+      source: string,
+      startedAt: number,
+    ): boolean => {
+      const trimmed = cleanText.trim();
+      if (cleanedUp || preRollDelivered || fallbackClientPcmHandoff || !trimmed) {
+        return false;
+      }
+      if (webrtcActiveMode) {
+        preRollDelivered = true;
+        pendingFallbackPreRollPromise = null;
+        latestUserSpeechTranscript = trimmed;
+        if (trimmed !== lastPersistedUserTranscript) {
+          lastPersistedUserTranscript = trimmed;
+          try {
+            deps.host.appendLiveMessage?.(activeSessionId, {
+              role: 'user',
+              text: trimmed,
+              titleHint: trimmed.slice(0, 48),
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
+        sendSafeJson(clientWs, {
+          type: 'transcript.input',
+          sessionId: activeSessionId,
+          text: trimmed,
+          final: true,
+          timestamp: Date.now(),
+        });
+        const injected = transport.queueWebRtcAnnouncePrompt(trimmed);
+        console.log(
+          `[hi0-live] preroll_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
+        );
+        return injected;
+      }
+      if (!transport.connected || transport.transportKind !== 'websocket') {
+        return false;
+      }
+      preRollDelivered = true;
+      pendingFallbackPreRollPromise = null;
+      latestUserSpeechTranscript = trimmed;
+      if (trimmed !== lastPersistedUserTranscript) {
+        lastPersistedUserTranscript = trimmed;
+        try {
+          deps.host.appendLiveMessage?.(activeSessionId, {
+            role: 'user',
+            text: trimmed,
+            titleHint: trimmed.slice(0, 48),
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+      sendSafeJson(clientWs, {
+        type: 'transcript.input',
+        sessionId: activeSessionId,
+        text: trimmed,
+        final: true,
+        timestamp: Date.now(),
+      });
+      const injected = transport.notifySystemEvent(trimmed);
+      console.log(
+        `[hi0-live] preroll_fallback_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
+      );
+      return injected;
+    };
 
     // Stream 1 FPS desktop stage frames directly from host ShadowCompositor / HostBrowser (< 44 KiB JPEG)
     const pushLiveStageVisionFrame = async (force = false): Promise<boolean> => {
@@ -2511,6 +2661,17 @@ export function createManagedLiveWebSocketController(
         return;
       }
       startStageVisionLoop();
+      if (!fallbackClientPcmHandoff && !preRollDelivered && pendingFallbackPreRollPromise) {
+        const fallbackPreRoll = pendingFallbackPreRollPromise;
+        const handoffStart = Date.now();
+        void fallbackPreRoll
+          .then((text) => {
+            if (text) {
+              deliverPreRollTranscriptOnce(text, 'fallback_early', handoffStart);
+            }
+          })
+          .catch(() => undefined);
+      }
     };
 
     clientWs.on('message', (data, isBinary) => {
@@ -2576,52 +2737,105 @@ export function createManagedLiveWebSocketController(
       const msgType = typeof parsed.type === 'string' ? parsed.type : '';
       if (msgType === 'webrtc.offer' && typeof parsed.offerSdp === 'string' && parsed.offerSdp) {
         if (!webrtcActiveMode) return;
+        const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+        if (msgEpoch !== null) {
+          if (msgEpoch < webrtcHandshakeEpoch) {
+            return;
+          }
+          if (msgEpoch > webrtcHandshakeEpoch) {
+            webrtcHandshakeEpoch = msgEpoch;
+          }
+        } else if (webrtcHandshakeEpoch === 0) {
+          webrtcHandshakeEpoch = 1;
+        }
+        const activeEpoch = webrtcHandshakeEpoch;
         const offerSdp = parsed.offerSdp;
         const overrideInteractionId =
           typeof parsed.interactionId === 'string' && parsed.interactionId.trim()
             ? parsed.interactionId.trim()
             : undefined;
+        const offerController = new AbortController();
+        activeWebRtcOfferControllers.add(offerController);
         void (async () => {
+          let usedPrep: Promise<{
+            interactionId: string;
+            model: string;
+            voice: string;
+          }> | null = null;
           try {
             let targetInteractionId = overrideInteractionId;
             if (!targetInteractionId) {
-              if (!pendingWebRtcPrep) {
-                pendingWebRtcPrep = transport.prepareWebRtcInteraction(
-                  {
-                    sessionId: activeSessionId,
-                    inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
-                    outputSampleRateHz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
-                    ...(voiceName ? { voiceName } : {}),
-                  },
-                  () =>
-                    deps.host.getLiveExecutionSnapshot(activeSessionId, {
-                      includeStageFrame: false,
-                    }),
-                );
+              if (
+                pendingWebRtcPrep &&
+                pendingWebRtcPrepEpoch === activeEpoch &&
+                !pendingWebRtcPrepController?.signal.aborted
+              ) {
+                usedPrep = pendingWebRtcPrep;
+              } else {
+                usedPrep = startPendingWebRtcPrep(activeEpoch);
               }
-              const prepared = await pendingWebRtcPrep;
+              const prepared = await usedPrep;
               targetInteractionId = prepared.interactionId;
             }
-            if (cleanedUp || !webrtcActiveMode) return;
-            const exchanged = await transport.exchangeWebRtcOffer(offerSdp, targetInteractionId);
-            if (cleanedUp || !webrtcActiveMode) return;
+            if (
+              cleanedUp ||
+              !webrtcActiveMode ||
+              webrtcHandshakeEpoch !== activeEpoch ||
+              offerController.signal.aborted
+            ) {
+              return;
+            }
+            const exchanged = await transport.exchangeWebRtcOffer(
+              offerSdp,
+              targetInteractionId,
+              {
+                signal: offerController.signal,
+                handshakeEpoch: activeEpoch,
+                isEpochCurrent: () =>
+                  !cleanedUp && webrtcActiveMode && webrtcHandshakeEpoch === activeEpoch,
+              },
+            );
+            if (
+              cleanedUp ||
+              !webrtcActiveMode ||
+              webrtcHandshakeEpoch !== activeEpoch ||
+              offerController.signal.aborted
+            ) {
+              return;
+            }
             sendSafeJson(clientWs, {
               type: 'webrtc.answer',
               sessionId: activeSessionId,
+              handshakeEpoch: activeEpoch,
               interactionId: exchanged.interactionId,
               answerSdp: exchanged.answerSdp,
               model: exchanged.model,
               voice: exchanged.voice || voiceName,
             });
           } catch (err) {
-            if (cleanedUp || !webrtcActiveMode) return;
+            if (usedPrep && pendingWebRtcPrep === usedPrep) {
+              pendingWebRtcPrep = null;
+              pendingWebRtcPrepController = null;
+              pendingWebRtcPrepEpoch = 0;
+            }
+            if (
+              cleanedUp ||
+              !webrtcActiveMode ||
+              webrtcHandshakeEpoch !== activeEpoch ||
+              offerController.signal.aborted
+            ) {
+              return;
+            }
             const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
             console.log(`[hi0-live] webrtc_signaling_error session=${activeSessionId} err=${safeErr}`);
             sendSafeJson(clientWs, {
               type: 'webrtc.error',
               sessionId: activeSessionId,
+              handshakeEpoch: activeEpoch,
               error: safeErr,
             });
+          } finally {
+            activeWebRtcOfferControllers.delete(offerController);
           }
         })();
       } else if (msgType === 'webrtc.connected') {
@@ -2673,7 +2887,7 @@ export function createManagedLiveWebSocketController(
         const wavB64 = typeof parsed.audioBase64 === 'string' ? parsed.audioBase64 : '';
         if (mode === 'none') return;
         const commitStart = Date.now();
-        void (async () => {
+        const commitPromise = (async (): Promise<string> => {
           let cleanText = '';
           if (mode === 'use_early' && earlyPreRollPromise) {
             cleanText = await earlyPreRollPromise.catch(() => '');
@@ -2685,32 +2899,15 @@ export function createManagedLiveWebSocketController(
               deps.fetchImpl,
             ).catch(() => '');
           }
-          if (cleanedUp || !webrtcActiveMode || !cleanText) return;
-          latestUserSpeechTranscript = cleanText;
-          if (cleanText !== lastPersistedUserTranscript) {
-            lastPersistedUserTranscript = cleanText;
-            try {
-              deps.host.appendLiveMessage?.(activeSessionId, {
-                role: 'user',
-                text: cleanText,
-                titleHint: cleanText.slice(0, 48),
-              });
-            } catch {
-              // Non-fatal
-            }
-          }
-          sendSafeJson(clientWs, {
-            type: 'transcript.input',
-            sessionId: activeSessionId,
-            text: cleanText,
-            final: true,
-            timestamp: Date.now(),
-          });
-          const injected = transport.queueWebRtcAnnouncePrompt(cleanText);
-          console.log(
-            `[hi0-live] preroll_injected session=${activeSessionId} mode=${mode} waitMs=${Date.now() - commitStart} injected=${injected} text=${JSON.stringify(cleanText.slice(0, 80))}`,
-          );
+          return cleanText.trim();
         })();
+        if (!fallbackClientPcmHandoff && !preRollDelivered) {
+          pendingFallbackPreRollPromise = commitPromise;
+        }
+        void commitPromise.then((cleanText) => {
+          if (cleanedUp || !cleanText) return;
+          deliverPreRollTranscriptOnce(cleanText, mode, commitStart);
+        });
       } else if (
         msgType === 'webrtc.dc_event' &&
         parsed.event &&
@@ -2720,9 +2917,22 @@ export function createManagedLiveWebSocketController(
         if (!webrtcActiveMode || cleanedUp) return;
         transport.handleExternalUpstreamEvent(parsed.event as Record<string, unknown>);
       } else if (msgType === 'webrtc.fallback') {
+        const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+        if (msgEpoch !== null && msgEpoch < webrtcHandshakeEpoch) {
+          return;
+        }
         if (!webrtcActiveMode || webrtcFallbackTriggered || cleanedUp) return;
         webrtcFallbackTriggered = true;
         webrtcActiveMode = false;
+        webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
+        abortAllWebRtcSignaling('webrtc_fallback');
+        if (parsed.prerollHandoff === 'client_pcm') {
+          fallbackClientPcmHandoff = true;
+          pendingFallbackPreRollPromise = null;
+          earlyPreRollPromise = null;
+        } else if (!preRollDelivered && earlyPreRollPromise && !pendingFallbackPreRollPromise) {
+          pendingFallbackPreRollPromise = earlyPreRollPromise;
+        }
         const reason =
           typeof parsed.reason === 'string' && parsed.reason.trim()
             ? redactSecretText(parsed.reason.trim()).slice(0, 140)
@@ -2915,21 +3125,8 @@ export function createManagedLiveWebSocketController(
     if (webrtcActiveMode) {
       // Kick off Google `POST /v1beta/interactions` immediately at t=0ms in parallel with
       // browser microphone acquisition + SDP offer generation so total WebRTC join is ~1 RTT!
-      pendingWebRtcPrep = transport.prepareWebRtcInteraction(
-        {
-          sessionId: activeSessionId,
-          inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
-          outputSampleRateHz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
-          ...(voiceName ? { voiceName } : {}),
-        },
-        () =>
-          deps.host.getLiveExecutionSnapshot(activeSessionId, {
-            includeStageFrame: false,
-          }),
-      );
-      void pendingWebRtcPrep.catch(() => {
-        // Error surfaced cleanly when browser sends `webrtc.offer` (triggering seamless fallback)
-      });
+      webrtcHandshakeEpoch += 1;
+      startPendingWebRtcPrep(webrtcHandshakeEpoch);
       return;
     }
 

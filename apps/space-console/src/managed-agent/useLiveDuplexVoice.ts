@@ -1274,6 +1274,8 @@ export function useLiveDuplexVoice(
         fallbackActivated = true;
         transportModeRef.current = 'websocket';
         setActiveTransport('websocket');
+        const fallbackEpoch = webrtcClientRef.current?.handshakeEpoch;
+        pendingEarlyPreRollWavRef.current = null;
         // Preserve any speech already spoken during WebRTC handshake into WebSocket pre-open buffer
         const preRollChunks = webrtcPreRollBridgeRef.current?.drainCapturedPcm16kChunks() ?? [];
         for (const ab of preRollChunks) {
@@ -1282,7 +1284,17 @@ export function useLiveDuplexVoice(
         teardownWebRtcPrimaryOnly();
 
         if (notifyServer) {
-          sendJsonSafe({ type: 'webrtc.fallback', reason });
+          sendJsonSafe({
+            type: 'webrtc.fallback',
+            reason,
+            ...(typeof fallbackEpoch === 'number' && fallbackEpoch > 0
+              ? { handshakeEpoch: fallbackEpoch }
+              : {}),
+            ...(preRollChunks.length > 0 ? { prerollHandoff: 'client_pcm' } : {}),
+          });
+        }
+        if (wsRef.current?.readyState === WebSocket.OPEN && preOpenMicBufferRef.current.chunkCount > 0) {
+          flushPreOpenMicBuffer();
         }
 
         const stream = mediaStreamRef.current;
@@ -1498,6 +1510,16 @@ export function useLiveDuplexVoice(
         switch (msgType) {
           case 'webrtc.answer': {
             if (transportModeRef.current !== 'webrtc' || !webrtcClientRef.current) return;
+            const handshakeEpoch =
+              typeof msg.handshakeEpoch === 'number' && Number.isInteger(msg.handshakeEpoch)
+                ? msg.handshakeEpoch
+                : undefined;
+            if (
+              handshakeEpoch !== undefined &&
+              handshakeEpoch !== webrtcClientRef.current.handshakeEpoch
+            ) {
+              return;
+            }
             const answerSdp = typeof msg.answerSdp === 'string' ? msg.answerSdp : '';
             const interactionId = typeof msg.interactionId === 'string' ? msg.interactionId : '';
             if (typeof msg.model === 'string') {
@@ -1511,14 +1533,22 @@ export function useLiveDuplexVoice(
               setPreferredLiveVoice(msg.voice.trim());
             }
             if (answerSdp) {
-              void webrtcClientRef.current.handleAnswer({ interactionId, answerSdp });
+              void webrtcClientRef.current.handleAnswer({
+                interactionId,
+                answerSdp,
+                ...(handshakeEpoch !== undefined ? { handshakeEpoch } : {}),
+              });
             }
             return;
           }
           case 'webrtc.error': {
             const errText =
               typeof msg.error === 'string' && msg.error ? msg.error : 'signaling_failed';
-            webrtcClientRef.current?.handleSignalingError(errText);
+            const handshakeEpoch =
+              typeof msg.handshakeEpoch === 'number' && Number.isInteger(msg.handshakeEpoch)
+                ? msg.handshakeEpoch
+                : undefined;
+            webrtcClientRef.current?.handleSignalingError(errText, handshakeEpoch);
             return;
           }
           case 'webrtc.dc_send': {

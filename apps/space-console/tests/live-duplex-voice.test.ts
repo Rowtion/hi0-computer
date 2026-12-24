@@ -1654,3 +1654,225 @@ test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFa
   assert.deepEqual(replacedTracks, [rawTrack], 'replaceTrack must hot-swap raw hardware mic at 0ms');
   bridge.dispose();
 });
+
+test('GeminiLiveWebRtcClient tags webrtc.offer with handshakeEpoch and drops stale answers and errors', async () => {
+  const { GeminiLiveWebRtcClient } = await import(
+    '../src/managed-agent/gemini-live-webrtc-client'
+  );
+  const { WebRtcAudioPlaybackSink } = await import('../src/managed-agent/live-audio-output');
+
+  const signalingOut: Array<Record<string, unknown>> = [];
+  const fallbackReasons: string[] = [];
+  const remoteDescs: Array<RTCSessionDescriptionInit | null> = [];
+
+  const mockPcFactory = () => {
+    const rec = {
+      localDescription: null as RTCSessionDescriptionInit | null,
+      connectionState: 'new',
+      iceConnectionState: 'new',
+      sctp: { maxMessageSize: 65_536 },
+      ontrack: null,
+      ondatachannel: null,
+      onconnectionstatechange: null,
+      oniceconnectionstatechange: null,
+      addTrack: () => ({}),
+      addTransceiver: () => ({}),
+      createDataChannel: (label: string) => ({
+        label,
+        readyState: 'connecting',
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => undefined,
+        close: () => undefined,
+      }),
+      createOffer: async () => ({ type: 'offer' as const, sdp: 'v=0\r\ns=epoch-offer\r\n' }),
+      setLocalDescription: async (desc: RTCSessionDescriptionInit) => {
+        rec.localDescription = desc;
+      },
+      setRemoteDescription: async (desc: RTCSessionDescriptionInit) => {
+        remoteDescs.push(desc);
+      },
+      close: () => undefined,
+    };
+    return rec as unknown as RTCPeerConnection;
+  };
+
+  const client = new GeminiLiveWebRtcClient({
+    mediaStream: { getTracks: () => [{ kind: 'audio', enabled: true }] } as unknown as MediaStream,
+    audioSink: new WebRtcAudioPlaybackSink(0.8),
+    sendSignaling: (msg) => {
+      signalingOut.push(msg);
+      return true;
+    },
+    onFallbackNeeded: (reason) => fallbackReasons.push(reason),
+    peerConnectionFactory: mockPcFactory,
+    connectTimeoutMs: 2_000,
+  });
+
+  await client.start();
+  assert.equal(client.handshakeEpoch, 1);
+  assert.equal(signalingOut[0]?.type, 'webrtc.offer');
+  assert.equal(signalingOut[0]?.handshakeEpoch, 1);
+
+  // Renegotiate advances epoch to 2
+  await client.renegotiate({ interactionId: 'int_epoch_2' });
+  assert.equal(client.handshakeEpoch, 2);
+  assert.equal(signalingOut[1]?.type, 'webrtc.offer');
+  assert.equal(signalingOut[1]?.handshakeEpoch, 2);
+
+  // Stale epoch 1 answer & error must be dropped
+  await client.handleAnswer({
+    interactionId: 'int_epoch_1',
+    answerSdp: 'v=0\r\ns=stale\r\n',
+    handshakeEpoch: 1,
+  });
+  assert.equal(remoteDescs.length, 0, 'stale handshakeEpoch answer must be dropped');
+
+  client.handleSignalingError('stale_err', 1);
+  assert.equal(fallbackReasons.length, 0, 'stale handshakeEpoch error must be dropped');
+
+  // Matching epoch 2 answer is applied
+  await client.handleAnswer({
+    interactionId: 'int_epoch_2',
+    answerSdp: 'v=0\r\ns=fresh\r\n',
+    handshakeEpoch: 2,
+  });
+  assert.equal(remoteDescs.length, 1);
+  client.close();
+});
+
+test('WebRtcPreRollAudioBridge.commitToSender restores raw mic track via safety timeout when AudioContext is suspended and onended stalls', async () => {
+  const { WebRtcPreRollAudioBridge } = await import('../src/managed-agent/live-audio-output');
+
+  const rawTrack = { kind: 'audio', id: 'raw_mic_suspended' };
+  const replacedTracks: unknown[] = [];
+  const fakeSender = {
+    replaceTrack: async (trk: unknown) => {
+      replacedTracks.push(trk);
+    },
+  } as unknown as RTCRtpSender;
+
+  type FakeCaptureCb = (ev: {
+    inputBuffer: { sampleRate: number; getChannelData: () => Float32Array };
+  }) => void;
+  const captureHolder: { fn: FakeCaptureCb | null } = { fn: null };
+  const replaySourceHolder: {
+    current: { onended: (() => void) | null; stopped: boolean } | null;
+  } = { current: null };
+  let resumeCalls = 0;
+
+  const createFakeSuspendedCtx = () =>
+    ({
+      state: 'suspended',
+      resume: async () => {
+        resumeCalls += 1;
+      },
+      createMediaStreamSource: () => ({ connect: () => undefined, disconnect: () => undefined }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        disconnect: () => undefined,
+        getFloatTimeDomainData: () => undefined,
+      }),
+      createGain: () => ({
+        gain: { value: 1 },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createConstantSource: () => ({
+        offset: { value: 0 },
+        connect: () => undefined,
+        start: () => undefined,
+        stop: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createMediaStreamDestination: () => ({
+        stream: { getTracks: () => [{ stop: () => undefined }] },
+      }),
+      createBuffer: (_ch: number, len: number) => {
+        const data = new Float32Array(len);
+        return { getChannelData: () => data };
+      },
+      createBufferSource: () => {
+        const src = {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          stopped: false,
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => {
+            src.stopped = true;
+          },
+          disconnect: () => undefined,
+        };
+        replaySourceHolder.current = src;
+        return src;
+      },
+      createScriptProcessor: () => {
+        const node = {
+          onaudioprocess: null as FakeCaptureCb | null,
+          connect: () => {
+            captureHolder.fn = node.onaudioprocess;
+          },
+          disconnect: () => undefined,
+        };
+        return node;
+      },
+    }) as unknown as AudioContext;
+
+  const bridge = new WebRtcPreRollAudioBridge({
+    audioCtx: createFakeSuspendedCtx(),
+    rawMicStream: { getAudioTracks: () => [rawTrack] } as unknown as MediaStream,
+    replaySafetyTimeoutMs: 60,
+  });
+
+  assert.ok(captureHolder.fn);
+  const voicedFloat = new Float32Array(320).fill(0.2);
+  for (let i = 0; i < 8; i += 1) {
+    captureHolder.fn({ inputBuffer: { sampleRate: 16_000, getChannelData: () => voicedFloat } });
+  }
+
+  const res = bridge.commitToSender(fakeSender);
+  assert.equal(res.replayedSpeech, true);
+  assert.ok(resumeCalls >= 1);
+  assert.equal(replacedTracks.length, 0, 'replaceTrack has not run yet while replay is pending');
+
+  // Wait for bounded safety timeout to fire even though src.onended never ran
+  await new Promise((r) => setTimeout(r, 110));
+  assert.deepEqual(
+    replacedTracks,
+    [rawTrack],
+    'safety timeout must invoke sender.replaceTrack(rawMicTrack) when onended stalls',
+  );
+  assert.equal(
+    replaySourceHolder.current?.stopped,
+    true,
+    'stalled replay source must be stopped on timeout',
+  );
+
+  // Late src.onended must be idempotent (no duplicate replaceTrack)
+  replaySourceHolder.current?.onended?.();
+  assert.equal(replacedTracks.length, 1, 'swapToRawMic must be idempotent');
+  bridge.dispose();
+
+  // Verify dispose() clears the safety timer before it fires
+  const disposedReplaced: unknown[] = [];
+  const bridge2 = new WebRtcPreRollAudioBridge({
+    audioCtx: createFakeSuspendedCtx(),
+    rawMicStream: { getAudioTracks: () => [rawTrack] } as unknown as MediaStream,
+    replaySafetyTimeoutMs: 60,
+  });
+  for (let i = 0; i < 8; i += 1) {
+    captureHolder.fn?.({ inputBuffer: { sampleRate: 16_000, getChannelData: () => voicedFloat } });
+  }
+  bridge2.commitToSender({
+    replaceTrack: async (trk: unknown) => {
+      disposedReplaced.push(trk);
+    },
+  } as unknown as RTCRtpSender);
+  bridge2.dispose();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(disposedReplaced.length, 0, 'dispose() must clear replay safety timer');
+});
