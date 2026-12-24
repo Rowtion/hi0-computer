@@ -34,6 +34,7 @@ import {
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
+import { StatusBadge, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -880,8 +881,12 @@ export function Hi0ActivityApp({
 
       <span className="hi0-act-rail__icon-wrap">
         {opts.icon}
+        {railCollapsed ? <VisuallyHidden>{opts.label}</VisuallyHidden> : null}
         {railCollapsed && opts.live ? (
-          <span className="hi0-act-rail__pip hi0-act-rail__pip--overlay" aria-hidden="true" />
+          <StatusBadge
+            className="hi0-act-rail__pip hi0-act-rail__pip--overlay"
+            label={t('activity.rail.liveStatus')}
+          />
         ) : null}
       </span>
 
@@ -896,7 +901,12 @@ export function Hi0ActivityApp({
             transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
           >
             <span className="hi0-act-rail__label">{opts.label}</span>
-            {opts.live ? <span className="hi0-act-rail__pip" aria-hidden="true" /> : null}
+            {opts.live ? (
+              <StatusBadge
+                className="hi0-act-rail__pip"
+                label={t('activity.rail.liveStatus')}
+              />
+            ) : null}
           </m.span>
         ) : null}
       </AnimatePresence>

@@ -1957,6 +1957,14 @@ export function Hi0Onboarding({
         onPointerDownOutside={(ev) => ev.preventDefault()}
         onInteractOutside={(ev) => ev.preventDefault()}
       >
+      {/* Skip link for keyboard navigation */}
+      <a
+        href="#hi0-onboarding-main"
+        className="hi0-skip-link"
+        onClick={() => document.getElementById('hi0-onboarding-main')?.focus()}
+      >
+        {t('shell.skipToMain')}
+      </a>
       {/* Top native shell drag strip */}
       <div
         className="hi0-os-ob__drag-strip"
@@ -1985,7 +1993,7 @@ export function Hi0Onboarding({
           window.hi0Native?.toggleWindowZoom?.();
         }}
       >
-        <div className="hi0-os-ob__mark" aria-label="Hi0 Computer">
+        <div className="hi0-os-ob__mark">
           <Hi0Wordmark aria-label="Hi0 Computer" />
         </div>
 
@@ -2045,7 +2053,7 @@ export function Hi0Onboarding({
       </header>
 
       {/* Center Stage */}
-      <main className="hi0-os-ob__center">
+      <main id="hi0-onboarding-main" className="hi0-os-ob__center" tabIndex={-1}>
         <h1 className="hi0-os-ob__title">{headingText}</h1>
         <p className="hi0-os-ob__subtitle">{subtitleText}</p>
 
