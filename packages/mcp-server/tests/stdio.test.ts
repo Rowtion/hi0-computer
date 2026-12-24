@@ -809,3 +809,170 @@ test('stdio server aborts in-flight human_takeover on notifications/cancelled an
     await hub.close();
   }
 });
+
+test('MCP stdio and Hub REST discovery return immediately when vm.status() is slow or failing, while resources/read queries live vm.status()', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-stdio-fast-'));
+  let vmStatusCalls = 0;
+  let statusMode: 'fail' | 'live' = 'fail';
+
+  const liveVmStatus = {
+    runtime: 'docker' as const,
+    vmName: 'hi0-computer',
+    image: 'hi0-runtime:v1',
+    guestArch: 'amd64' as const,
+    vmRunning: true,
+    waylandReady: true,
+    firewallActive: true,
+    blockedCidrs: [],
+    resources: {
+      cpuCores: 4,
+      memoryTotalMb: 4096,
+      memoryAvailableMb: 2048,
+      diskTotalGb: 100,
+      diskFreeGb: 50,
+    },
+    workspaceDir: wsDir,
+    linkedFolders: [],
+    apps: [
+      {
+        id: 'foot',
+        title: 'Foot Terminal',
+        kind: 'builtin' as const,
+        installed: true,
+        preinstalled: true,
+        running: true,
+        pid: 42,
+      },
+    ],
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+    vm: {
+      status: async () => {
+        vmStatusCalls += 1;
+        if (statusMode === 'fail') {
+          await new Promise((r) => setTimeout(r, 4_000));
+          throw new Error('simulated guest /health timeout');
+        }
+        return liveVmStatus;
+      },
+      getCachedStatus: () => null,
+      ensureRunning: async () => liveVmStatus,
+      launchApp: async () => ({ ok: true }),
+      reset: async () => liveVmStatus,
+    },
+  });
+  const agentToken = await registerTestAgent(hub, 'stdio-fast', 'Stdio Fast');
+
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', resolve('src/stdio.ts')],
+    {
+      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 2000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    // 1. REST /api/mcp/resources and /api/mcp/connect-info return immediately without calling vm.status()
+    const restStart = Date.now();
+    const restResourcesRes = await fetch(`${hub.url}/api/mcp/resources`, {
+      headers: { Authorization: `Bearer ${agentToken}` },
+    });
+    assert.equal(restResourcesRes.status, 200);
+    const restResourcesJson = (await restResourcesRes.json()) as {
+      ok: boolean;
+      resources: Array<{ uri: string }>;
+      resourceTemplates: unknown[];
+    };
+    assert.equal(restResourcesJson.ok, true);
+    assert.ok(restResourcesJson.resources.some((r) => r.uri === 'hi0://space/overview'));
+    assert.deepEqual(restResourcesJson.resourceTemplates, []);
+
+    const connectInfoRes = await fetch(`${hub.url}/api/mcp/connect-info`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(connectInfoRes.status, 200);
+    const connectInfoJson = (await connectInfoRes.json()) as {
+      ok: boolean;
+      resourceCount: number;
+    };
+    assert.equal(connectInfoJson.ok, true);
+    assert.equal(connectInfoJson.resourceCount, 1);
+    const restElapsedMs = Date.now() - restStart;
+    assert.ok(restElapsedMs < 1000, `REST discovery must return immediately, took ${restElapsedMs}ms`);
+    assert.equal(vmStatusCalls, 0, 'REST discovery must not call vm.status()');
+
+    // 2. Stdio initialize, resources/list, and resources/templates/list return immediately without calling vm.status()
+    const stdioStart = Date.now();
+    const initRes = (await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'stdio-fast' },
+    })) as { result?: { serverInfo?: { name: string } } };
+    assert.equal(initRes.result?.serverInfo?.name, 'hi0-computer');
+
+    const resourcesRes = (await rpc(2, 'resources/list')) as {
+      result?: { resources?: Array<{ uri: string }> };
+    };
+    assert.ok(resourcesRes.result?.resources?.some((r) => r.uri === 'hi0://space/overview'));
+
+    const templatesRes = (await rpc(3, 'resources/templates/list')) as {
+      result?: { resourceTemplates?: unknown[] };
+    };
+    assert.deepEqual(templatesRes.result?.resourceTemplates, []);
+    const stdioElapsedMs = Date.now() - stdioStart;
+    assert.ok(stdioElapsedMs < 1500, `Stdio discovery must return immediately, took ${stdioElapsedMs}ms`);
+    assert.equal(vmStatusCalls, 0, 'Stdio initialize/resources discovery must not call vm.status()');
+
+    // 3. Stdio resources/read for hi0://space/overview still queries live vm.status()
+    statusMode = 'live';
+    const readRes = (await rpc(4, 'resources/read', {
+      uri: 'hi0://space/overview',
+    })) as { result?: { contents?: Array<{ text: string }> } };
+    assert.equal(vmStatusCalls, 1, 'resources/read for hi0://space/overview must query live vm.status()');
+    const overview = JSON.parse(readRes.result?.contents?.[0]?.text ?? '{}') as {
+      vmRunning: boolean;
+      waylandReady: boolean;
+      resources?: { cpuCores?: number; diskFreeGb?: number };
+    };
+    assert.equal(overview.vmRunning, true);
+    assert.equal(overview.waylandReady, true);
+    assert.equal(overview.resources?.cpuCores, 4);
+    assert.equal(overview.resources?.diskFreeGb, 50);
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});

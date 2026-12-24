@@ -192,16 +192,18 @@ export function checkMcpToolRbac(
   return { allowed: true };
 }
 
-export function buildMcpResourcesCatalog(options: {
-  apps: GuestAppInfo[];
-  appResourceDescriptors?: ReadonlyArray<{
-    uri: string;
-    name: string;
-    description: string;
-    mimeType: string;
-    _meta: Record<string, unknown>;
-  }>;
-}) {
+export function buildMcpResourcesCatalog(
+  options: {
+    apps?: GuestAppInfo[];
+    appResourceDescriptors?: ReadonlyArray<{
+      uri: string;
+      name: string;
+      description: string;
+      mimeType: string;
+      _meta: Record<string, unknown>;
+    }>;
+  } = {},
+) {
   const baseResources = listMcpResources(options.apps);
   return {
     resources: options.appResourceDescriptors
