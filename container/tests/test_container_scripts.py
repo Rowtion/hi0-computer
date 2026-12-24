@@ -259,6 +259,37 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("safe_ensure_user_file 0600", text)
         self.assertIn("os.replace(tmp_path, gpu_json)", text)
 
+    def test_launcher_token_isolated_under_hi0launcher_and_unset_before_tini(self) -> None:
+        with open(CONTAINERFILE, "r", encoding="utf-8") as f:
+            cf_text = f.read()
+        self.assertIn("groupadd --gid 1001 hi0launcher", cf_text)
+        self.assertIn("useradd --uid 1001 --gid 1001 --no-create-home --shell /usr/sbin/nologin hi0launcher", cf_text)
+        self.assertIn("/run/hi0-launcher", cf_text)
+        self.assertIn("chown guiuser:hi0launcher /run/hi0-launcher", cf_text)
+        self.assertIn("chmod 2750 /run/hi0-launcher", cf_text)
+
+        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+            ep_text = f.read()
+
+        # Token ingested from read-only host secret file, WSL stdin, or fallback env into 0600 UID 1001 file
+        self.assertIn("/run/hi0-launcher-secrets/token", ep_text)
+        self.assertIn("HI0_LAUNCHER_TOKEN_STDIN", ep_text)
+        self.assertIn("/run/hi0-launcher.token", ep_text)
+        self.assertIn("os.fchown(fd, 1001, 1001)", ep_text)
+        self.assertIn("os.fchmod(fd, 0o600)", ep_text)
+
+        # HI0_LAUNCHER_TOKEN MUST be unset BEFORE launching auth proxy and BEFORE exec setpriv --reuid=1000 tini
+        unset_idx = ep_text.index("unset HI0_LAUNCHER_TOKEN")
+        auth_proxy_idx = ep_text.index("setpriv --reuid=1001 --regid=1001 --clear-groups")
+        tini_idx = ep_text.index("exec setpriv --reuid=1000")
+        self.assertLess(unset_idx, auth_proxy_idx)
+        self.assertLess(unset_idx, tini_idx)
+
+        # Auth proxy drops all caps, loads token from file with unlink, and backend enforces SO_PEERCRED UID 1001
+        self.assertIn("--inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1", ep_text)
+        self.assertIn("--auth-proxy", ep_text)
+        self.assertIn("--unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001", ep_text)
+
     def test_entrypoint_symlink_helpers_refuse_leaf_and_parent_symlinks(self) -> None:
         with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
             text = f.read()

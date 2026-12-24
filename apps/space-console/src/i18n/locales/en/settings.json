@@ -359,7 +359,7 @@
   "settings.connectors.github.summary": "Respond to @mentions, review code, and open PRs",
   "settings.connectors.slack.summary": "Mention @Hi0 in Slack channels to collaborate",
   "settings.connectors.telegram.summary": "Send tasks to Hi0 anytime from Telegram",
-  "settings.mcp.emptyHint": "No AI apps detected yet. Connect Claude Code, Cursor, or any compatible AI app.",
+  "settings.mcp.emptyHint": "No AI apps detected yet. Connect Claude Code, Gemini CLI, Cursor, or any compatible AI app.",
   "settings.agent.statusUnconfTitle": "Built-in Agent Inactive",
   "settings.agent.statusUnconfDesc": "Sign in to Hi0 for instant live duplex voice, frontier models, and web search — or open the step-by-step setup wizard to bring your own subscription, API key, or external agent.",
   "settings.agent.openLoginWizard": "Sign in to Hi0…",
@@ -389,7 +389,7 @@
   "settings.agent.rowAccountInactiveSub": "Sign in or add your own API key to enable built-in models and live voice",
   "settings.agent.voiceReadySub": "Google Gemini Live · Full-duplex Spirit Orb voice ready",
   "settings.externalAgent.title": "External AI App Access",
-  "settings.externalAgent.desc": "Allow Claude Code, Codex, Antigravity, and other local AI apps to connect",
+  "settings.externalAgent.desc": "Allow Claude Code, Codex, Gemini CLI, Antigravity, and other local AI apps to connect",
   "settings.externalAgent.copyEndpointAria": "Copy local connection address {{endpoint}}",
   "settings.externalAgent.copiedEndpointAria": "Local connection address copied",
   "settings.externalAgent.copyEndpointTitle": "Copy connection address: {{endpoint}}",
@@ -399,5 +399,5 @@
   "settings.general.resetContainerDesc": "Start fresh with a clean desktop while keeping your workspace files",
   "settings.general.uninstallDesc": "Remove the desktop runtime, AI app connections, and app data",
   "settings.mcp.noneDetectedRow": "No local clients detected",
-  "settings.mcp.noneDetectedSub": "Supports Claude Code, Codex, Cursor"
+  "settings.mcp.noneDetectedSub": "Supports Claude Code, Codex, Gemini CLI, Cursor"
 }
