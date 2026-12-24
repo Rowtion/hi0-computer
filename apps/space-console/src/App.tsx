@@ -647,6 +647,15 @@ export function App() {
   const [recentMcpClients, setRecentMcpClients] = useState<Array<{ name: string; lastSeenAt: number }>>([]);
   const [blockedNotice, setBlockedNotice] = useState<BlockedAgentNotice | null>(null);
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
+  const [drawerRequestedTab, setDrawerRequestedTab] = useState<{
+    tab: 'stream' | 'outputs' | 'connect';
+    seq: number;
+  } | null>(null);
+  const openDynamicIslandConnect = useCallback(() => {
+    setLauncherOpen(false);
+    setDrawerRequestedTab((prev) => ({ tab: 'connect', seq: (prev?.seq ?? 0) + 1 }));
+    setActivityDrawerOpen(true);
+  }, []);
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const [takeoverReason, setTakeoverReason] = useState<string | null>(null);
@@ -3256,6 +3265,8 @@ export function App() {
             handoffActive={handoffVisible}
             open={activityDrawerOpen}
             onOpenChange={setActivityDrawerOpen}
+            requestedTab={drawerRequestedTab}
+            onOpenMcpSettings={() => openSettingsAt('mcp')}
             controlState={controlState}
             controlLocked={controlLocked}
             agentStageActive={agentStageMode}
@@ -3341,7 +3352,7 @@ export function App() {
           setLauncherOpen(false);
           openNativeApp('activity', null);
         }}
-        onOpenMcpSettings={() => openSettingsAt('mcp')}
+        onOpenMcpSettings={openDynamicIslandConnect}
         onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
         onOpenServiceUrl={(url) => {
           if (hostBrowserOpenRef.current) {
@@ -3777,7 +3788,7 @@ export function App() {
           openQuickLook(relPath, siblings, originRect)
         }
         onOpenHostFileManager={() => void handleOpenSpaceFinder()}
-        onOpenMcpSettings={() => openSettingsAt('mcp')}
+        onOpenMcpSettings={openDynamicIslandConnect}
         onOpenAgentSettings={() => openSettingsAt('agent')}
       />
 

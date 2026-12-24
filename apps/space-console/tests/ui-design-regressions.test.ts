@@ -1193,3 +1193,164 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(macShellSwift, /windowWillEnterFullScreen/);
   assert.match(macShellSwift, /windowDidExitFullScreen/);
 });
+
+test('Unified Dynamic Island quick connect: persistent Agents tab, Skip for now, Manage in Settings, workspace routing, and shared client helper/store', async () => {
+  const { setLocale } = await import('../src/i18n');
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  const {
+    selectDetectedBuiltinClients,
+    resolveBuiltinClientStatus,
+    filterTier1Clients,
+  } = await import('../src/onboarding/ai-agents');
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+  const { DynamicIslandConnectView } = await import(
+    '../src/agent-island/DynamicIslandConnectView'
+  );
+
+  const sampleClients = filterTier1Clients([
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      userId: 'claude-code',
+      transport: 'stdio',
+      detected: true,
+      connected: false,
+      needsUpgrade: true,
+      serverName: 'hi0',
+      configPath: '/tmp/claude-code',
+      endpoint: 'http://127.0.0.1:1108/mcp',
+      manualCommand: '',
+    },
+    {
+      id: 'claude-desktop',
+      name: 'Claude Desktop',
+      userId: 'claude-desktop',
+      transport: 'stdio',
+      detected: true,
+      connected: true,
+      serverName: 'hi0',
+      configPath: '/tmp/claude-desktop',
+      endpoint: 'http://127.0.0.1:1108/mcp',
+      manualCommand: '',
+    },
+    {
+      id: 'antigravity',
+      name: 'Antigravity',
+      userId: 'antigravity',
+      transport: 'http',
+      detected: true,
+      connected: false,
+      serverName: 'hi0',
+      configPath: '/tmp/antigravity',
+      endpoint: 'http://127.0.0.1:1108/mcp',
+      manualCommand: '',
+    },
+  ]);
+
+  // Shared helper preserves canonical Tier-1 order and optional connectedFirst sorting
+  assert.deepEqual(
+    selectDetectedBuiltinClients(sampleClients).map((c) => c.id),
+    ['antigravity', 'claude-desktop', 'claude-code'],
+  );
+  assert.deepEqual(
+    selectDetectedBuiltinClients(sampleClients, { connectedFirst: true }).map((c) => c.id),
+    ['claude-desktop', 'antigravity', 'claude-code'],
+  );
+  assert.equal(resolveBuiltinClientStatus(sampleClients[0]), 'available');
+  assert.equal(resolveBuiltinClientStatus(sampleClients[1]), 'connected');
+  assert.equal(resolveBuiltinClientStatus(sampleClients[2]), 'upgrade');
+
+  // 1) DynamicIslandConnectView with 0 connected agents shows enabled "Skip for now", "Manage in Settings", and upgrade badge
+  const unconnectedClients = sampleClients.map((c) => ({ ...c, connected: false }));
+  const zeroConnHtml = renderToStaticMarkup(
+    React.createElement(DynamicIslandConnectView, {
+      clients: unconnectedClients,
+      customUsers: [],
+      onClose: () => undefined,
+      onManageInSettings: () => undefined,
+    }),
+  );
+  assert.match(zeroConnHtml, /data-variant="skip"[^>]*>Skip for now</);
+  assert.doesNotMatch(zeroConnHtml, /hi0-di-connect__done[^>]*disabled/);
+  assert.match(zeroConnHtml, /hi0-di-connect__manage[^>]*>.*Manage in Settings/);
+  assert.match(zeroConnHtml, /data-upgrade="true"/);
+
+  // 2) DynamicIslandConnectView with >= 1 connected agents shows enabled "Done" and "Manage in Settings"
+  const oneConnHtml = renderToStaticMarkup(
+    React.createElement(DynamicIslandConnectView, {
+      clients: sampleClients,
+      customUsers: [],
+      onClose: () => undefined,
+      onManageInSettings: () => undefined,
+    }),
+  );
+  assert.match(oneConnHtml, /data-variant="done"[^>]*>Done</);
+  assert.match(oneConnHtml, /hi0-di-connect__manage[^>]*>.*Manage in Settings/);
+
+  // 3) AgentActivityDrawer expanded toolbar ALWAYS renders persistent Agents tab with count when connected >= 1
+  const expandedActivityHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: true,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      hostMcpClients: sampleClients,
+      customAgentUsers: [],
+      onOpenMcpSettings: () => undefined,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(expandedActivityHtml, /data-action="open-connect"/);
+  assert.match(expandedActivityHtml, />Agents</);
+  assert.match(expandedActivityHtml, /hi0-di-tab__agent-count[^>]*>1</);
+
+  // 4) AgentActivityDrawer opens directly in connect view when requestedTab.tab === 'connect' even with >= 1 connected agent
+  const requestedConnectHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: true,
+      onOpenChange: () => undefined,
+      requestedTab: { tab: 'connect', seq: 1 },
+      controlState: 'HUMAN_TAKEOVER',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      hostMcpClients: sampleClients,
+      customAgentUsers: [],
+      onOpenMcpSettings: () => undefined,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(requestedConnectHtml, /data-action="open-connect"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-action="open-connect"/);
+  assert.match(requestedConnectHtml, /Connect your AI client/);
+  assert.match(requestedConnectHtml, /Manage in Settings/);
+
+  // 5) Onboarding reads from shared useMcpClientsLease store, and App routes workspace shortcuts to openDynamicIslandConnect
+  const onboardingSrc = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
+    'utf8',
+  );
+  assert.match(onboardingSrc, /useMcpClientsLease\(/);
+  assert.match(onboardingSrc, /selectDetectedBuiltinClients\(/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /const openDynamicIslandConnect = useCallback/);
+  assert.match(appSrc, /requestedTab=\{drawerRequestedTab\}/);
+  assert.match(appSrc, /onOpenMcpSettings=\{\(\) => openSettingsAt\('mcp'\)\}/);
+  assert.match(appSrc, /onOpenMcpSettings=\{openDynamicIslandConnect\}/);
+});
+

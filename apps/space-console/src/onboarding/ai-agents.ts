@@ -112,3 +112,36 @@ export function filterTier1Clients(
   }
   return ordered;
 }
+
+export type BuiltinClientDisplayStatus = 'connected' | 'upgrade' | 'available';
+
+/**
+ * Shared built-in client selection helper used by both Onboarding and the Dynamic Island
+ * so both surfaces display the exact same detected Tier-1 clients and status/upgrade states.
+ */
+export function selectDetectedBuiltinClients(
+  clients: readonly HostMcpClientStatus[],
+  options?: { connectedFirst?: boolean },
+): HostMcpClientStatus[] {
+  const connectedFirst = Boolean(options?.connectedFirst);
+  return filterTier1Clients(clients)
+    .filter((c) => c.detected || c.connected)
+    .sort((a, b) => {
+      if (connectedFirst && a.connected !== b.connected) {
+        return a.connected ? -1 : 1;
+      }
+      const aRank = TIER1_AGENT_IDS.indexOf(a.id);
+      const bRank = TIER1_AGENT_IDS.indexOf(b.id);
+      if (aRank !== bRank) return aRank - bRank;
+      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      return 0;
+    });
+}
+
+export function resolveBuiltinClientStatus(
+  client: Pick<HostMcpClientStatus, 'connected' | 'needsUpgrade'>,
+): BuiltinClientDisplayStatus {
+  if (client.connected) return 'connected';
+  if (client.needsUpgrade) return 'upgrade';
+  return 'available';
+}

@@ -67,7 +67,8 @@ export interface AgentActivityDrawerProps {
   handoffActive?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  requestedTab?: { tab: 'stream' | 'outputs'; seq: number } | null;
+  requestedTab?: { tab: 'stream' | 'outputs' | 'connect'; seq: number } | null;
+  onOpenMcpSettings?: () => void;
   controlState: ControlState;
   controlLocked?: boolean;
   agentStageActive?: boolean;
@@ -230,6 +231,7 @@ export function AgentActivityDrawer({
   open,
   onOpenChange,
   requestedTab,
+  onOpenMcpSettings,
   controlState,
   controlLocked = false,
   agentStageActive = false,
@@ -271,22 +273,26 @@ export function AgentActivityDrawer({
 }: AgentActivityDrawerProps) {
   const { t, tp, locale } = useI18n();
   const egressMode = useHubStatusSelector((s) => s.egressMode);
-  const [activeTab, setActiveTab] = useState<'stream' | 'outputs'>('stream');
-  const [expandedView, setExpandedView] = useState<'activity' | 'connect'>('activity');
-  const [outputsMounted, setOutputsMounted] = useState(false);
+  const [activeTab, setActiveTab] = useState<'stream' | 'outputs'>(() =>
+    requestedTab?.tab === 'outputs' ? 'outputs' : 'stream',
+  );
+  const [expandedView, setExpandedView] = useState<'activity' | 'connect'>(() => {
+    if (requestedTab?.tab === 'connect') return 'connect';
+    if (
+      open &&
+      mcpClientsLoaded &&
+      connectedAgentCount === 0 &&
+      entries.length === 0 &&
+      recentOutputs.length === 0
+    ) {
+      return 'connect';
+    }
+    return 'activity';
+  });
+  const [outputsMounted, setOutputsMounted] = useState(() => requestedTab?.tab === 'outputs');
   const [userFilter, setUserFilter] = useState<string>('all');
   const prevOpenRef = useRef(open);
-
-  useEffect(() => {
-    if (requestedTab) {
-      startTransition(() => {
-        setActiveTab(requestedTab.tab);
-      });
-      if (requestedTab.tab === 'outputs') {
-        setOutputsMounted(true);
-      }
-    }
-  }, [requestedTab]);
+  const lastRequestedTabSeqRef = useRef<number | null>(requestedTab?.seq ?? null);
 
   useEffect(() => {
     if (open && activeTab === 'outputs') {
@@ -510,13 +516,32 @@ export function AgentActivityDrawer({
     !isUnconnectedSystem;
 
   useEffect(() => {
+    const hasNewRequest =
+      Boolean(requestedTab) && requestedTab!.seq !== lastRequestedTabSeqRef.current;
+    if (hasNewRequest && requestedTab) {
+      lastRequestedTabSeqRef.current = requestedTab.seq;
+      if (requestedTab.tab === 'connect') {
+        setExpandedView('connect');
+      } else {
+        setExpandedView('activity');
+        startTransition(() => {
+          setActiveTab(requestedTab.tab === 'outputs' ? 'outputs' : 'stream');
+        });
+        if (requestedTab.tab === 'outputs') {
+          setOutputsMounted(true);
+        }
+      }
+      prevOpenRef.current = open;
+      return;
+    }
+
     if (open && !prevOpenRef.current) {
       setExpandedView(isEmptyUnconnected ? 'connect' : 'activity');
     } else if (!open) {
       setExpandedView('activity');
     }
     prevOpenRef.current = open;
-  }, [open, isEmptyUnconnected]);
+  }, [open, isEmptyUnconnected, requestedTab]);
 
   const islandState:
     | 'blocked'
@@ -778,6 +803,7 @@ export function AgentActivityDrawer({
     <div
       ref={islandRef}
       className="hi0-di-anchor arc-ui"
+      data-open={open ? 'true' : undefined}
       data-handoff-active={handoffActive ? 'true' : undefined}
       role="region"
       aria-label={t('drawer.islandAria')}
@@ -1025,31 +1051,6 @@ export function AgentActivityDrawer({
                     </button>
                   ) : null}
                 </motion.div>
-              ) : expandedView === 'connect' ? (
-                <motion.div
-                  key="mode-expanded-connect"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-expanded"
-                  style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
-                  initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
-                  animate={{
-                    opacity: 1,
-                    scale: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
-                  }}
-                  exit={{
-                    opacity: 0,
-                    scale: reducedMotion ? 1 : 0.97,
-                    transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
-                  }}
-                >
-                  <DynamicIslandConnectView
-                    clients={hostMcpClients}
-                    customUsers={customAgentUsers}
-                    onClose={() => onOpenChange(false)}
-                    onAgentChanged={onAgentChanged}
-                  />
-                </motion.div>
               ) : (
                 <motion.div
                   key="mode-expanded"
@@ -1074,12 +1075,15 @@ export function AgentActivityDrawer({
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={activeTab === 'stream'}
+                          aria-selected={expandedView === 'activity' && activeTab === 'stream'}
                           className="hi0-di-tab"
-                          data-active={activeTab === 'stream'}
-                          onClick={() => startTransition(() => setActiveTab('stream'))}
+                          data-active={expandedView === 'activity' && activeTab === 'stream'}
+                          onClick={() => {
+                            setExpandedView('activity');
+                            startTransition(() => setActiveTab('stream'));
+                          }}
                         >
-                          {activeTab === 'stream' ? (
+                          {expandedView === 'activity' && activeTab === 'stream' ? (
                             <motion.span
                               layoutId="hi0-di-tab-thumb"
                               className="hi0-di-tab__thumb"
@@ -1100,12 +1104,15 @@ export function AgentActivityDrawer({
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={activeTab === 'outputs'}
+                          aria-selected={expandedView === 'activity' && activeTab === 'outputs'}
                           className="hi0-di-tab"
-                          data-active={activeTab === 'outputs'}
-                          onClick={() => startTransition(() => setActiveTab('outputs'))}
+                          data-active={expandedView === 'activity' && activeTab === 'outputs'}
+                          onClick={() => {
+                            setExpandedView('activity');
+                            startTransition(() => setActiveTab('outputs'));
+                          }}
                         >
-                          {activeTab === 'outputs' ? (
+                          {expandedView === 'activity' && activeTab === 'outputs' ? (
                             <motion.span
                               layoutId="hi0-di-tab-thumb"
                               className="hi0-di-tab__thumb"
@@ -1123,11 +1130,44 @@ export function AgentActivityDrawer({
                               : t('drawer.tab.outputs')}
                           </span>
                         </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={expandedView === 'connect'}
+                          className="hi0-di-tab"
+                          data-active={expandedView === 'connect'}
+                          data-action="open-connect"
+                          onClick={() => setExpandedView('connect')}
+                        >
+                          {expandedView === 'connect' ? (
+                            <motion.span
+                              layoutId="hi0-di-tab-thumb"
+                              className="hi0-di-tab__thumb"
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0 }
+                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                              }
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                          <span className="hi0-di-tab__label">
+                            <span>{t('drawer.tab.agents')}</span>
+                            {connectedAgentCount > 0 ? (
+                              <>
+                                <span className="hi0-di-tab__agent-dot" aria-hidden="true" />
+                                <span className="hi0-di-tab__agent-count tabular-nums">
+                                  {connectedAgentCount}
+                                </span>
+                              </>
+                            ) : null}
+                          </span>
+                        </button>
                       </div>
                     </LayoutGroup>
 
                     <div className="hi0-di-expanded__tools">
-                      {isPaused && onResumeAgent ? (
+                      {expandedView === 'activity' && isPaused && onResumeAgent ? (
                         <Tooltip content={t('drawer.action.resume')}>
                           <button
                             type="button"
@@ -1141,7 +1181,7 @@ export function AgentActivityDrawer({
                           </button>
                         </Tooltip>
                       ) : null}
-                      {isVisuallyWorking && !isPaused && stopActionHandler ? (
+                      {expandedView === 'activity' && isVisuallyWorking && !isPaused && stopActionHandler ? (
                         <Tooltip content={t('drawer.action.stop')}>
                           <button
                             type="button"
@@ -1154,7 +1194,7 @@ export function AgentActivityDrawer({
                           </button>
                         </Tooltip>
                       ) : null}
-                      {isAwaitingHuman ? (
+                      {expandedView === 'activity' && isAwaitingHuman ? (
                         <Tooltip content={t('drawer.action.handBack')}>
                           <button
                             type="button"
@@ -1167,7 +1207,7 @@ export function AgentActivityDrawer({
                             <span>{t('drawer.action.handBack')}</span>
                           </button>
                         </Tooltip>
-                      ) : isHumanLocked ? (
+                      ) : expandedView === 'activity' && isHumanLocked ? (
                         <Tooltip content={t('drawer.action.unlock')}>
                           <motion.button
                             key="lock-active"
@@ -1189,7 +1229,7 @@ export function AgentActivityDrawer({
                             <Lock size={11.5} strokeWidth={2.35} aria-hidden="true" />
                           </motion.button>
                         </Tooltip>
-                      ) : !isVisuallyWorking && !isPaused && onLockHuman ? (
+                      ) : expandedView === 'activity' && !isVisuallyWorking && !isPaused && onLockHuman ? (
                         <Tooltip content={t('drawer.action.lockTitle')}>
                           <button
                             type="button"
@@ -1227,6 +1267,18 @@ export function AgentActivityDrawer({
                       </Tooltip>
                     </div>
                   </div>
+
+                  {expandedView === 'connect' ? (
+                    <DynamicIslandConnectView
+                      clients={hostMcpClients}
+                      customUsers={customAgentUsers}
+                      onClose={() => onOpenChange(false)}
+                      onManageInSettings={onOpenMcpSettings}
+                      onAgentChanged={onAgentChanged}
+                      hideHeaderBar
+                    />
+                  ) : (
+                    <>
 
                   <AnimatePresence mode="popLayout" initial={false}>
                     {isLockedMode || isPaused ? (
@@ -1420,6 +1472,8 @@ export function AgentActivityDrawer({
                       </button>
                     </div>
                   ) : null}
+                    </>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>

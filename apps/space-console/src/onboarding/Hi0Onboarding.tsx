@@ -19,12 +19,16 @@ import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { SUPPORTED_LOCALES, useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
-import { applyMcpClientsPayload } from '../stores/mcp-clients-store';
+import {
+  applyMcpClientsPayload,
+  refreshMcpClients,
+  useMcpClientsLease,
+} from '../stores/mcp-clients-store';
 import { Badge } from '../ui';
 import {
   BUILTIN_AGENT_META,
-  filterTier1Clients,
-  TIER1_AGENT_IDS,
+  resolveBuiltinClientStatus,
+  selectDetectedBuiltinClients,
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from './ai-agents';
@@ -311,15 +315,7 @@ const ONBOARDING_PRECHECK_CLIENT_IDS = new Set<BuiltinClientId>([
 export function selectOnboardingClients(
   clients: readonly HostMcpClientStatus[],
 ): HostMcpClientStatus[] {
-  return filterTier1Clients(clients)
-    .filter((c) => c.detected || c.connected)
-    .sort((a, b) => {
-      const aRank = TIER1_AGENT_IDS.indexOf(a.id);
-      const bRank = TIER1_AGENT_IDS.indexOf(b.id);
-      if (aRank !== bRank) return aRank - bRank;
-      if (a.connected !== b.connected) return a.connected ? -1 : 1;
-      return 0;
-    });
+  return selectDetectedBuiltinClients(clients);
 }
 
 export function computeDefaultSelectedClientIds(
@@ -757,7 +753,8 @@ export function Hi0Onboarding({
   const [engineBusy, setEngineBusy] = useState(false);
   const [wslNeedsReboot, setWslNeedsReboot] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
-  const [hostClients, setHostClients] = useState<HostMcpClientStatus[]>([]);
+  const mcpClientsStore = useMcpClientsLease(open && (confirmed || reconfigureMode));
+  const hostClients = mcpClientsStore.clients;
   const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
   const selectionInitializedRef = useRef(false);
   const [showAllConnectClients, setShowAllConnectClients] = useState(false);
@@ -915,31 +912,25 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady]);
 
-  // Prefetch detected host AI clients during setup and refresh when ready so the checklist is instant
+  // Refresh shared MCP client store when onboarding reaches ready state
   useEffect(() => {
-    if (!open || (!confirmed && !reconfigureMode)) return;
-    let cancelled = false;
-    void hubFetch('/api/mcp/clients')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; clients?: HostMcpClientStatus[] } | null) => {
-        if (cancelled || !data?.ok || !Array.isArray(data.clients)) return;
-        applyMcpClientsPayload({ clients: data.clients });
-        setHostClients(data.clients);
-        if (!selectionInitializedRef.current) {
-          selectionInitializedRef.current = true;
-          setSelectedClientIds(computeDefaultSelectedClientIds(data.clients));
-        } else {
-          const connectedSet = new Set(
-            data.clients.filter((c) => c.connected).map((c) => c.id),
-          );
-          setSelectedClientIds((prev) => prev.filter((id) => !connectedSet.has(id)));
-        }
-      })
-      .catch(() => null);
-    return () => {
-      cancelled = true;
-    };
+    if (!open || (!confirmed && !reconfigureMode) || !isReady) return;
+    void refreshMcpClients();
   }, [open, confirmed, isReady, reconfigureMode]);
+
+  // Keep default selection synchronized with shared MCP client store
+  useEffect(() => {
+    if (!open || !mcpClientsStore.loaded) return;
+    if (!selectionInitializedRef.current) {
+      selectionInitializedRef.current = true;
+      setSelectedClientIds(computeDefaultSelectedClientIds(hostClients));
+    } else {
+      const connectedSet = new Set(
+        hostClients.filter((c) => c.connected).map((c) => c.id),
+      );
+      setSelectedClientIds((prev) => prev.filter((id) => !connectedSet.has(id)));
+    }
+  }, [open, mcpClientsStore.loaded, hostClients]);
 
   // Prefetch managed agent status so voice & brain steps reflect existing credentials
   useEffect(() => {
@@ -1579,11 +1570,12 @@ export function Hi0Onboarding({
 
       if (latestClients) {
         applyMcpClientsPayload({ clients: latestClients });
-        setHostClients(latestClients);
       } else if (succeededIds.size > 0) {
-        setHostClients((prev) =>
-          prev.map((c) => (succeededIds.has(c.id) ? { ...c, connected: true } : c)),
-        );
+        applyMcpClientsPayload({
+          clients: hostClients.map((c) =>
+            succeededIds.has(c.id) ? { ...c, connected: true, needsUpgrade: false } : c,
+          ),
+        });
       }
       if (succeededIds.size > 0) {
         setSelectedClientIds((prev) => prev.filter((id) => !succeededIds.has(id)));
@@ -1597,7 +1589,7 @@ export function Hi0Onboarding({
     } finally {
       setConnectingClients(false);
     }
-  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged, pendingSelectedClients, t]);
+  }, [connectingClients, exiting, handleEnterDesktop, hostClients, onAgentChanged, pendingSelectedClients, t]);
 
   if (!open) return null;
 
@@ -2031,12 +2023,14 @@ export function Hi0Onboarding({
                         const meta = BUILTIN_AGENT_META[client.id];
                         const displayName = meta?.name ?? client.name;
                         const isChecked = selectedClientIds.includes(client.id);
-                        const statusTone = client.needsUpgrade
+                        const clientStatus = resolveBuiltinClientStatus(client);
+                        const needsUpgrade = clientStatus === 'upgrade';
+                        const statusTone = needsUpgrade
                           ? 'warn'
                           : isChecked
                             ? 'selected'
                             : 'idle';
-                        const statusLabel = client.needsUpgrade
+                        const statusLabel = needsUpgrade
                           ? t('onboarding.os.connectStatusUpgrade')
                           : isChecked
                             ? t('onboarding.os.connectStatusSelected')
@@ -2050,7 +2044,7 @@ export function Hi0Onboarding({
                             disabled={connectingClients}
                             className="hi0-os-ob__orb-tile"
                             data-selected={isChecked || undefined}
-                            data-upgrade={client.needsUpgrade ? 'true' : undefined}
+                            data-upgrade={needsUpgrade ? 'true' : undefined}
                             onClick={() => toggleClientSelection(client.id)}
                           >
                             <span
