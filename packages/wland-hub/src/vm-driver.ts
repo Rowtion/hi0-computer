@@ -1723,6 +1723,7 @@ export abstract class BaseHttpGuestVmDriver {
         ...(this.runtime === 'wsl2'
           ? {
               wslCgroupPath: DEFAULT_WSL_CGROUP_PATH,
+              guestNoNewPrivs: true,
               displayPort: this.displayPort,
               launcherPort: this.launcherPort,
             }

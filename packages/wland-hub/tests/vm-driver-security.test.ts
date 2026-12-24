@@ -293,19 +293,20 @@ test('P0-4b integration: DevPortProxyManager attaches launcher auth headers to /
   }
 });
 
-test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user commands via root -> env -> setpriv cap-lock (-net_admin,-net_raw,-sys_admin) and WSL enters cgroupv2', () => {
+test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user commands via root -> env -> setpriv --no-new-privs cap-lock (-net_admin,-net_raw,-sys_admin) and WSL enters isolated cgroupv2 + mount namespaces', () => {
   const expectedSetpriv = [
     'setpriv',
     '--reuid=1000',
     '--regid=1000',
     '--init-groups',
+    '--no-new-privs',
     '--inh-caps=-net_admin,-net_raw,-sys_admin',
     '--bounding-set=-net_admin,-net_raw,-sys_admin',
     '--',
   ];
   assert.deepEqual([...GUEST_SETPRIV_ARGS], expectedSetpriv);
 
-  const helperArgv = buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', 'sudo id']);
+  const helperArgv = buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', 'id']);
   assert.deepEqual(helperArgv, [
     '/usr/bin/env',
     '-u',
@@ -316,17 +317,21 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
     ...expectedSetpriv,
     '/bin/bash',
     '-lc',
-    'sudo id',
+    'id',
   ]);
-  assert.equal(helperArgv.includes('--no-new-privs'), false);
+  assert.equal(helperArgv.includes('--no-new-privs'), true);
 
   const wslHelperArgv = buildWslCgroupCapLockedUserExecArgs(['/bin/bash', '-lc', 'id']);
   assert.equal(wslHelperArgv[0], '/bin/sh');
   assert.equal(wslHelperArgv[1], '-c');
+  assert.match(wslHelperArgv[2] ?? '', /unshare --mount --cgroup --propagation slave/);
+  assert.match(wslHelperArgv[2] ?? '', /mount -t cgroup2 -o ro,nosuid,nodev,noexec cgroup2 \/sys\/fs\/cgroup/);
+  assert.match(wslHelperArgv[2] ?? '', /remount,ro \/sys\/fs\/cgroup/);
   assert.equal(wslHelperArgv[3], 'hi0-wsl-exec');
   assert.equal(wslHelperArgv[4], '/sys/fs/cgroup/hi0-computer');
   assert.equal(wslHelperArgv[5], '/sys/fs/cgroup/hi0-computer/cgroup.procs');
   assert.equal(wslHelperArgv[6], '/usr/bin/env');
+  assert.equal(wslHelperArgv.includes('--no-new-privs'), true);
 
   class InspectAppleDriver extends AppleContainerVmDriver {
     exposeShellSpec(cmd: string, cwd: string): GuestExecSpec {
@@ -362,12 +367,18 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
     const uIdx = spec.args.indexOf('-u');
     assert.ok(uIdx >= 0, `${label}: must pass -u root`);
     assert.equal(spec.args[uIdx + 1], 'root', `${label}: must enter as root before setpriv`);
-    assert.equal(spec.args.includes('--no-new-privs'), false, `${label}: must NOT pass --no-new-privs`);
+    assert.equal(spec.args.includes('--no-new-privs'), true, `${label}: must pass --no-new-privs`);
 
     if (expectWslCgroup) {
       assert.ok(
         spec.args.includes('/sys/fs/cgroup/hi0-computer/cgroup.procs'),
         `${label}: WSL user exec must enter cgroupv2 before setpriv`,
+      );
+      const shScript = spec.args.find((a) => a.includes('unshare --mount --cgroup --propagation slave'));
+      assert.ok(shScript, `${label}: WSL user exec must isolate mount and cgroup namespaces via unshare`);
+      assert.ok(
+        shScript.includes('mount -t cgroup2 -o ro,nosuid,nodev,noexec cgroup2 /sys/fs/cgroup'),
+        `${label}: WSL user exec must remount /sys/fs/cgroup read-only inside the namespace`,
       );
     }
 
@@ -383,7 +394,7 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
     assert.deepEqual(
       spec.args.slice(setprivIdx, setprivIdx + expectedSetpriv.length),
       expectedSetpriv,
-      `${label}: must pass exact Plan A setpriv flags`,
+      `${label}: must pass exact setpriv --no-new-privs flags`,
     );
     assert.deepEqual(
       spec.args.slice(setprivIdx + expectedSetpriv.length),

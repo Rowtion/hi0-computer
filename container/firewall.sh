@@ -23,6 +23,8 @@ APT_PROXY_FILE = os.environ.get(
 RESOLV_CONF = os.environ.get("HI0_RESOLV_CONF", "/etc/resolv.conf")
 PROC_NET_ROUTE = os.environ.get("HI0_PROC_NET_ROUTE", "/proc/net/route")
 CGROUP_ROOT = os.environ.get("HI0_CGROUP_ROOT", "/sys/fs/cgroup")
+PROC_ROOT = os.environ.get("HI0_PROC_ROOT", "/proc")
+SUDOERS_FILE = os.environ.get("HI0_SUDOERS_FILE", "/etc/sudoers.d/hi0-guiuser")
 CHAIN_NAME, STAGE_CHAIN_NAME = "HI0_EGRESS", "HI0_EGRESS_STAGE"
 IPV4_BLOCKED = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "198.18.0.0/15", "168.63.129.16/32", "192.0.0.0/24"]
 IPV6_BLOCKED = ["fc00::/7", "fe80::/10", "::ffff:0:0/96", "64:ff9b::/96", "2002::/16"]
@@ -140,12 +142,72 @@ def _run(tool, args, stdin_text=None):
         _WAIT_UNSUPPORTED.add(tool)
     return subprocess.run([tool, *args], input=stdin_text, capture_output=True, text=True, timeout=t)
 
-def _wsl_specs(cg_path):
+def _wsl_gui_uid():
     try:
-        uid = str(pwd.getpwnam("guiuser").pw_uid)
+        return str(pwd.getpwnam("guiuser").pw_uid)
     except KeyError:
-        uid = "1000"
+        return "1000"
+
+def _wsl_specs(cg_path):
+    uid = _wsl_gui_uid()
     return ["OUTPUT", "-m", "cgroup", "--path", cg_path], ["OUTPUT", "-m", "owner", "--uid-owner", uid]
+
+def _resolve_guest_no_new_privs(req):
+    if isinstance(req, dict) and "guestNoNewPrivs" in req:
+        val = req.get("guestNoNewPrivs")
+        if isinstance(val, bool):
+            return val
+        s = str(val).strip().lower()
+        if s in ("1", "true", "yes"):
+            return True
+        if s in ("0", "false", "no"):
+            return False
+    raw = (os.environ.get("HI0_GUEST_NO_NEW_PRIVS") or "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return None
+
+def _verify_uid_fallback_no_new_privs(uid_str, guest_nnp):
+    if guest_nnp is False:
+        return False, "uid-fallback refused: guest --no-new-privs is disabled"
+    if SUDOERS_FILE and os.path.isfile(SUDOERS_FILE):
+        try:
+            with open(SUDOERS_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                if "NOPASSWD: ALL" in f.read():
+                    return False, f"uid-fallback refused: unrestricted NOPASSWD sudoers rule in {SUDOERS_FILE}"
+        except OSError:
+            pass
+    proc_verified = False
+    if PROC_ROOT and os.path.isdir(PROC_ROOT):
+        try:
+            entries = os.listdir(PROC_ROOT)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            status_path = os.path.join(PROC_ROOT, entry, "status")
+            try:
+                with open(status_path, "r", encoding="utf-8", errors="ignore") as f:
+                    uids = []
+                    nnp = None
+                    for line in f:
+                        if line.startswith("Uid:"):
+                            uids = line.split()[1:5]
+                        elif line.startswith("NoNewPrivs:"):
+                            parts = line.split()
+                            nnp = parts[1] if len(parts) >= 2 else None
+                if uid_str in uids:
+                    if nnp != "1":
+                        return False, f"uid-fallback refused: uid {uid_str} process {entry} lacks NoNewPrivs=1"
+                    proc_verified = True
+            except OSError:
+                continue
+    if guest_nnp is True or proc_verified:
+        return True, ""
+    return False, "cgroupv2 confinement unavailable and guest --no-new-privs is not verified; refusing unsafe uid-fallback"
 
 def _ensure_spec(tool, spec, cname):
     if _run(tool, ["-C", *spec, "-j", cname]).returncode == 0:
@@ -153,7 +215,7 @@ def _ensure_spec(tool, spec, cname):
     ins = _run(tool, ["-I", spec[0], "1", *spec[1:], "-j", cname])
     return ins.returncode == 0, ins.stderr.strip() or f"{tool} hook failed"
 
-def ensure_hooks(tool, cname, wsl_mode, cg_path):
+def ensure_hooks(tool, cname, wsl_mode, cg_path, guest_nnp=None):
     if wsl_mode:
         cg_spec, uid_spec = _wsl_specs(cg_path)
         if os.path.isfile(os.path.join(CGROUP_ROOT, "cgroup.controllers")):
@@ -165,6 +227,10 @@ def ensure_hooks(tool, cname, wsl_mode, cg_path):
                     return True, "", "cgroupv2"
             except OSError:
                 pass
+        ok_nnp, err_nnp = _verify_uid_fallback_no_new_privs(_wsl_gui_uid(), guest_nnp)
+        if not ok_nnp:
+            sys.stderr.write(f"[hi0-firewall] {err_nnp}\n")
+            return False, err_nnp, "uid-fallback"
         return (*_ensure_spec(tool, uid_spec, cname), "uid-fallback")
     ok_o, err_o = _ensure_spec(tool, ["OUTPUT"], cname)
     if not ok_o:
@@ -205,13 +271,13 @@ def build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ip
         rules.append(["-j", deny])
     return rules
 
-def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, wsl_mode, cg_path, is_v6):
+def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, wsl_mode, cg_path, is_v6, guest_nnp=None):
     restore = f"{tool}-restore"
     if shutil.which(restore):
         for st, deny in (("conntrack", "REJECT"), ("conntrack", "DROP"), ("state", "REJECT"), ("state", "DROP"), ("none", "REJECT"), ("none", "DROP")):
             lines = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, st, deny, is_v6)]
             if _run(restore, ["--noflush"], "\n".join(["*filter", f":{CHAIN_NAME} - [0:0]", f"-F {CHAIN_NAME}", *lines, "COMMIT", ""])).returncode == 0:
-                ok_h, err_h, conf = ensure_hooks(tool, CHAIN_NAME, wsl_mode, cg_path)
+                ok_h, err_h, conf = ensure_hooks(tool, CHAIN_NAME, wsl_mode, cg_path, guest_nnp)
                 return ok_h, err_h, "restore", conf
 
     def _pop(cname):
@@ -229,14 +295,14 @@ def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ip
         return True, ""
 
     staged = any(hooks_intact(tool, CHAIN_NAME, wsl_mode, cg_path, c) for c in (("cgroupv2", "uid-fallback") if wsl_mode else (None,)))
-    if staged and (not (s := _pop(STAGE_CHAIN_NAME))[0] or not ensure_hooks(tool, STAGE_CHAIN_NAME, wsl_mode, cg_path)[0]):
+    if staged and (not (s := _pop(STAGE_CHAIN_NAME))[0] or not ensure_hooks(tool, STAGE_CHAIN_NAME, wsl_mode, cg_path, guest_nnp)[0]):
         _run(tool, ["-F", STAGE_CHAIN_NAME]); _run(tool, ["-X", STAGE_CHAIN_NAME])
         return False, s[1] or "stage hook failed", "staging", None
     try:
         ok_m, err_m = _pop(CHAIN_NAME)
         if not ok_m:
             return False, err_m, "staging", None
-        ok_h, err_h, conf = ensure_hooks(tool, CHAIN_NAME, wsl_mode, cg_path)
+        ok_h, err_h, conf = ensure_hooks(tool, CHAIN_NAME, wsl_mode, cg_path, guest_nnp)
         return ok_h, err_h, "staging", conf
     finally:
         if staged:
@@ -337,6 +403,7 @@ def _run_locked():
     extra_v4, extra_v6 = _norm_extra_ips(req.get("extraAllowedIps", req.get("extra_allowed_ips", os.environ.get("HI0_EGRESS_EXTRA_ALLOWED_IPS") or saved.get("extraAllowedIps") or [])))
     dp, lp = _port(req.get("displayPort") or os.environ.get("HI0_DISPLAY_PORT"), 48080), _port(req.get("launcherPort") or os.environ.get("HI0_LAUNCHER_PORT"), 48081)
     wsl_mode, cg_path = is_wsl(), _cg_path(req.get("wslCgroupPath") or os.environ.get("HI0_WSL_CGROUP_PATH"))
+    guest_nnp = _resolve_guest_no_new_privs(req)
     if req:
         try:
             atomic_write_json(POLICY_RUN_FILE, {"mode": mode, "allowedDomains": allowed, "egressProxyHost": proxy_host, "egressProxyPort": proxy_port, "extraAllowedIps": extra_v4 + extra_v6})
@@ -348,14 +415,14 @@ def _run_locked():
     v4_ns, v6_ns = (read_nameservers(False), read_nameservers(True)) if mode == "all" else ([], [])
     rhash = hashlib.sha256(json.dumps({"v": 4, "mode": mode, "wsl": wsl_mode, "cg": cg_path, "dp": dp, "lp": lp, "ph": proxy_host, "pp": proxy_port, "v4n": v4_ns, "v6n": v6_ns, "e4": extra_v4, "e6": extra_v6, "b4": IPV4_BLOCKED, "b6": IPV6_BLOCKED}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     has_v6 = bool(shutil.which("ip6tables"))
-    if refresh and (prev := read_json_dict(STATUS_FILE)).get("firewallActive") is True and prev.get("rulesHash") == rhash and hooks_intact("iptables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement")) and (not has_v6 or prev.get("ipv6Active") is not True or hooks_intact("ip6tables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement"))):
+    if refresh and (prev := read_json_dict(STATUS_FILE)).get("firewallActive") is True and prev.get("rulesHash") == rhash and (not wsl_mode or prev.get("wslConfinement") != "uid-fallback" or _verify_uid_fallback_no_new_privs(_wsl_gui_uid(), guest_nnp)[0]) and hooks_intact("iptables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement")) and (not has_v6 or prev.get("ipv6Active") is not True or hooks_intact("ip6tables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement"))):
         return _emit({**prev, "ok": True, "firewallActive": True, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "applyMethod": "unchanged", "unchanged": True})
-    ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
+    ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False, guest_nnp)
     if not ok4:
         return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "ipv6Active": False, "blockedCidrs": [], "error": f"iptables failed: {err4}", **({"wslConfinement": wsl_conf} if wsl_mode and wsl_conf else {})})
     cidrs, v6_ok, v6_err = list(IPV4_BLOCKED), False, None
     if has_v6:
-        ok6, err6, _, _ = apply_chain("ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True)
+        ok6, err6, _, _ = apply_chain("ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True, guest_nnp)
         if ok6:
             v6_ok, cidrs = True, [*cidrs, *IPV6_BLOCKED]
         elif err6:

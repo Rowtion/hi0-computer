@@ -18,15 +18,11 @@ class TestContainerScriptsHardening(unittest.TestCase):
         with open(CONTAINERFILE, "r", encoding="utf-8") as f:
             content = f.read()
 
-        # Plan A: passwordless sudo for guiuser with proxy env_keep, validated with visudo -cf
-        self.assertRegex(content, r"(?m)^\s+sudo\s*\\?$")
+        # Security hardening: Containerfile MUST NOT grant unrestricted NOPASSWD: ALL sudoers to guiuser
         self.assertRegex(content, r"(?m)^\s+tini\s*\\?$")
-        self.assertIn("guiuser ALL=(ALL:ALL) NOPASSWD: ALL", content)
-        self.assertIn("Defaults env_keep +=", content)
-        self.assertIn("/etc/sudoers.d/hi0-guiuser", content)
-        self.assertIn("chmod 0440 /etc/sudoers.d/hi0-guiuser", content)
-        self.assertIn("chown root:root /etc/sudoers.d/hi0-guiuser", content)
-        self.assertIn("visudo -cf /etc/sudoers.d/hi0-guiuser", content)
+        self.assertNotIn("guiuser ALL=(ALL:ALL) NOPASSWD: ALL", content)
+        self.assertNotIn("NOPASSWD: ALL", content)
+        self.assertIn("rm -f /etc/sudoers.d/hi0-guiuser", content)
 
         # Unified unprivileged user guiuser (UID 1000, private primary group guiuser GID 1000)
         self.assertIn("groupadd --gid 1000 guiuser", content)
@@ -234,25 +230,30 @@ class TestContainerScriptsHardening(unittest.TestCase):
         for pvar in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
             self.assertIn(pvar, text)
 
-        # WSL2 cgroupv2 confinement BEFORE exec setpriv
+        # WSL2 cgroupv2 + mount/cgroup namespace confinement BEFORE setpriv --no-new-privs
         self.assertIn("/sys/fs/cgroup/cgroup.controllers", text)
         self.assertIn('HI0_WSL_CGROUP_PATH="${HI0_WSL_CGROUP_PATH:-/hi0-computer}"', text)
-        cg_write_idx = text.index('cgroup.procs')
+        self.assertIn("HI0_GUEST_NO_NEW_PRIVS=1 /usr/local/bin/hi0-firewall.sh", text)
+        self.assertIn("unshare --mount --cgroup --propagation slave", text)
+        self.assertIn("mount -t cgroup2 -o ro,nosuid,nodev,noexec cgroup2 /sys/fs/cgroup", text)
+        cg_write_idx = text.index("cgroup.procs")
         fw_idx = text.index("/usr/local/bin/hi0-firewall.sh")
-        setpriv_idx = text.index("exec setpriv --reuid=1000")
+        unshare_idx = text.index("unshare --mount --cgroup --propagation slave")
+        setpriv_idx = text.index("setpriv --reuid=1000")
         self.assertLess(fw_idx, cg_write_idx)
-        self.assertLess(cg_write_idx, setpriv_idx)
+        self.assertLess(cg_write_idx, unshare_idx)
+        self.assertLess(unshare_idx, setpriv_idx)
 
-        # Plan A: `exec setpriv` drops CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF
-        # WITHOUT `--no-new-privs`, using tini -s (with python fallback only if tini is missing)
+        # `setpriv` drops CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN and enforces `--no-new-privs`
+        # ON PID 1 / session leader ITSELF, using tini -s (with python fallback only if tini is missing)
         expected_setpriv_prefix = (
-            "exec setpriv --reuid=1000 --regid=1000 --init-groups "
+            "_exec_confined setpriv --reuid=1000 --regid=1000 --init-groups "
+            "--no-new-privs "
             "--inh-caps=-net_admin,-net_raw,-sys_admin "
             "--bounding-set=-net_admin,-net_raw,-sys_admin -- "
         )
         self.assertIn(f"{expected_setpriv_prefix}tini -s -- /bin/sh /run/hi0-gui-session.sh", text)
         self.assertIn(f"{expected_setpriv_prefix}python3 -c '", text)
-        self.assertNotIn("--no-new-privs", text)
 
         # Root-on-reboot symlink hardening preserved
         self.assertIn("path_has_no_symlinks()", text)

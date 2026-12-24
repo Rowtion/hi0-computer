@@ -392,8 +392,11 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertFalse(any("--uid-owner" in h for h in hooks))
             self.assertFalse(any(h.startswith(("FORWARD ", "DOCKER-USER ")) for h in hooks))
 
-            # 2. Kernel lacks xt_cgroup match -> graceful uid-fallback + wslConfinement='uid-fallback'
+            # 2. Kernel lacks xt_cgroup match -> uid-fallback FAILS CLOSED without verified --no-new-privs
             os.unlink(state_path)
+            proc_root = os.path.join(tmp, "proc")
+            os.makedirs(proc_root)
+            sudoers_path = os.path.join(tmp, "hi0-guiuser")
             _write_fake_iptables_bin(
                 bin_dir,
                 include_ip6tables=False,
@@ -401,7 +404,28 @@ class TestFirewallHardening(unittest.TestCase):
                 log_path=log_path,
                 state_path=state_path,
             )
-            p2 = subprocess.run([FIREWALL_SH, json.dumps({"mode": "none"})], env=env, capture_output=True, text=True, timeout=15)
+            env_fallback = {
+                **env,
+                "HI0_PROC_ROOT": proc_root,
+                "HI0_SUDOERS_FILE": sudoers_path,
+            }
+            env_fallback.pop("HI0_GUEST_NO_NEW_PRIVS", None)
+
+            p_fail_unverified = subprocess.run([FIREWALL_SH, json.dumps({"mode": "none"})], env=env_fallback, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_fail_unverified.returncode, 0, p_fail_unverified.stderr)
+            st_fail = json.loads(p_fail_unverified.stdout.strip().splitlines()[-1])
+            self.assertFalse(st_fail["ok"])
+            self.assertFalse(st_fail["firewallActive"])
+            self.assertIn("no-new-privs", st_fail["error"])
+
+            # 2b. uid-fallback activates safely when guestNoNewPrivs=True (or HI0_GUEST_NO_NEW_PRIVS=1)
+            p2 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none", "guestNoNewPrivs": True})],
+                env=env_fallback,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(p2.returncode, 0, p2.stderr)
             st2 = json.loads(p2.stdout.strip().splitlines()[-1])
             self.assertTrue(st2["ok"])
@@ -410,6 +434,52 @@ class TestFirewallHardening(unittest.TestCase):
                 hooks2 = json.load(f)["hooks"]["iptables"]
             self.assertTrue(any("--uid-owner 1000 -j HI0_EGRESS" in h for h in hooks2))
             self.assertFalse(any(h.startswith(("FORWARD ", "DOCKER-USER ")) for h in hooks2))
+
+            # 2c. uid-fallback activates when running UID 1000 process in /proc has NoNewPrivs: 1
+            os.unlink(state_path)
+            os.makedirs(os.path.join(proc_root, "4242"), exist_ok=True)
+            with open(os.path.join(proc_root, "4242", "status"), "w", encoding="utf-8") as f:
+                f.write("Name:\tsh\nUid:\t1000\t1000\t1000\t1000\nNoNewPrivs:\t1\n")
+            p2c = subprocess.run([FIREWALL_SH, json.dumps({"mode": "none"})], env=env_fallback, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p2c.returncode, 0, p2c.stderr)
+            st2c = json.loads(p2c.stdout.strip().splitlines()[-1])
+            self.assertTrue(st2c["ok"])
+            self.assertEqual(st2c["wslConfinement"], "uid-fallback")
+
+            # 2d. uid-fallback FAILS CLOSED if any UID 1000 process lacks NoNewPrivs: 1 (even with guestNoNewPrivs=True)
+            os.makedirs(os.path.join(proc_root, "4243"), exist_ok=True)
+            with open(os.path.join(proc_root, "4243", "status"), "w", encoding="utf-8") as f:
+                f.write("Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nNoNewPrivs:\t0\n")
+            p2d = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none", "guestNoNewPrivs": True})],
+                env=env_fallback,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p2d.returncode, 0, p2d.stderr)
+            st2d = json.loads(p2d.stdout.strip().splitlines()[-1])
+            self.assertFalse(st2d["ok"])
+            self.assertFalse(st2d["firewallActive"])
+            self.assertIn("NoNewPrivs=1", st2d["error"])
+
+            # 2e. uid-fallback FAILS CLOSED if unrestricted NOPASSWD: ALL sudoers file is present
+            os.unlink(os.path.join(proc_root, "4243", "status"))
+            os.rmdir(os.path.join(proc_root, "4243"))
+            with open(sudoers_path, "w", encoding="utf-8") as f:
+                f.write("guiuser ALL=(ALL:ALL) NOPASSWD: ALL\n")
+            p2e = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none", "guestNoNewPrivs": True})],
+                env=env_fallback,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p2e.returncode, 0, p2e.stderr)
+            st2e = json.loads(p2e.stdout.strip().splitlines()[-1])
+            self.assertFalse(st2e["ok"])
+            self.assertFalse(st2e["firewallActive"])
+            self.assertIn("NOPASSWD", st2e["error"])
 
     def test_gateway_autodetect_all_mode_dns_and_untrusted_workspace_policy_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

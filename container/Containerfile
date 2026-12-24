@@ -101,9 +101,11 @@ COPY configs/wsl.conf /etc/wsl.conf
 RUN chmod 0644 /etc/wsl.conf
 
 # Unified non-root user: guiuser (UID 1000, private primary group guiuser GID 1000, umask 0022).
-# Plan A: guiuser gets passwordless sudo for self-service package installation (`sudo apt-get install`),
-# while the container desktop session and host-invoked commands permanently drop CAP_NET_ADMIN, CAP_NET_RAW,
-# and CAP_SYS_ADMIN from the kernel bounding set via setpriv so even sudo root cannot modify iptables/routes/mounts/raw sockets.
+# Security hardening: guiuser has NO passwordless sudoers grant.
+# Both the container desktop session and host-invoked guest commands run under `setpriv --no-new-privs`
+# with CAP_NET_ADMIN, CAP_NET_RAW, and CAP_SYS_ADMIN permanently dropped from the bounding set.
+# Approved system package installations must be mediated by the host via root exec outside the
+# guest's no_new_privs boundary.
 RUN groupadd --gid 1000 guiuser \
  && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser \
  && for g in video render; do \
@@ -111,11 +113,7 @@ RUN groupadd --gid 1000 guiuser \
         usermod -aG "$g" guiuser || true; \
       fi; \
     done \
- && printf 'Defaults env_keep += "http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY"\nguiuser ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hi0-guiuser \
- && chown root:root /etc/sudoers.d/hi0-guiuser \
- && chmod 0440 /etc/sudoers.d/hi0-guiuser \
- && visudo -cf /etc/sudoers.d/hi0-guiuser \
- && visudo -c \
+ && rm -f /etc/sudoers.d/hi0-guiuser \
  && mkdir -p \
     /run/hi0-gui \
     /opt/hi0-apps/apt-cache/partial \

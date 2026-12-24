@@ -544,7 +544,7 @@ test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-drive
     assert.equal(GUEST_SETPRIV_ARGS[0], 'setpriv');
     assert.ok(GUEST_SETPRIV_ARGS.includes('--bounding-set=-net_admin,-net_raw,-sys_admin'));
     assert.ok(GUEST_SETPRIV_ARGS.includes('--inh-caps=-net_admin,-net_raw,-sys_admin'));
-    assert.equal(GUEST_SETPRIV_ARGS.includes('--no-new-privs'), false);
+    assert.equal(GUEST_SETPRIV_ARGS.includes('--no-new-privs'), true);
   } finally {
     fakeLauncher.closeAllConnections?.();
     await new Promise<void>((r) => fakeLauncher.close(() => r()));

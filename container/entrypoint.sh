@@ -683,9 +683,11 @@ if [ "${HI0_WSL_MODE:-0}" = "1" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; t
   esac
 fi
 
-# Apply egress LAN/metadata firewall as root before launching guest processes
+# Apply egress LAN/metadata firewall as root before launching guest processes.
+# Export HI0_GUEST_NO_NEW_PRIVS=1 because the guest session below unconditionally
+# enforces `setpriv --no-new-privs`, making uid-fallback safe if xt_cgroup is absent.
 if [ -x /usr/local/bin/hi0-firewall.sh ]; then
-  /usr/local/bin/hi0-firewall.sh || true
+  HI0_GUEST_NO_NEW_PRIVS=1 /usr/local/bin/hi0-firewall.sh || true
 fi
 
 cat >/run/hi0-gui-session.sh <<'HI0_GUI_SESSION_EOF'
@@ -758,21 +760,35 @@ exec dbus-run-session -- sh -c '
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
 
-# On WSL2, move PID 1 into the dedicated cgroupv2 BEFORE exec setpriv so even sudo UID 0
-# processes inherit cgroupv2 firewall confinement without affecting other WSL2 distros.
+# On WSL2, move $$ into the dedicated cgroupv2, then enter a private mount + cgroup
+# namespace (--propagation slave) and remount /sys/fs/cgroup read-only rooted at
+# $_WSL_CGROUP_DIR BEFORE exec setpriv so no guest process can see or write the host
+# root cgroup.procs without affecting other WSL2 distros.
 if [ -n "$_WSL_CGROUP_DIR" ] && [ -w "${_WSL_CGROUP_DIR}/cgroup.procs" ]; then
   printf '%s\n' "$$" > "${_WSL_CGROUP_DIR}/cgroup.procs" 2>/dev/null || true
 fi
 
-# Plan A: Permanently drop CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF (uid/gid 1000)
-# WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process
-# in the container (not even PID 1 or sudo root) retains CAP_NET_ADMIN / CAP_NET_RAW / CAP_SYS_ADMIN.
-# Reap all reparented orphan/zombie processes cleanly as PID 1 via tini.
+_exec_confined() {
+  if [ -n "$_WSL_CGROUP_DIR" ] && command -v unshare >/dev/null 2>&1; then
+    exec unshare --mount --cgroup --propagation slave -- /bin/sh -c '
+      mount -t cgroup2 -o ro,nosuid,nodev,noexec cgroup2 /sys/fs/cgroup 2>/dev/null \
+        || (mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup 2>/dev/null && mount -o remount,ro /sys/fs/cgroup 2>/dev/null) \
+        || mount -o remount,ro /sys/fs/cgroup 2>/dev/null \
+        || true
+      exec "$@"
+    ' hi0-wsl-ns "$@"
+  fi
+  exec "$@"
+}
+
+# Permanently drop CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN and enforce --no-new-privs
+# ON PID 1 / session leader ITSELF (uid/gid 1000) so NO guest process can elevate to UID 0
+# or regain dropped capabilities. Reap all reparented orphan/zombie processes cleanly via tini.
 if command -v tini >/dev/null 2>&1; then
-  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- tini -s -- /bin/sh /run/hi0-gui-session.sh
+  _exec_confined setpriv --reuid=1000 --regid=1000 --init-groups --no-new-privs --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- tini -s -- /bin/sh /run/hi0-gui-session.sh
 fi
 
-exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- python3 -c '
+_exec_confined setpriv --reuid=1000 --regid=1000 --init-groups --no-new-privs --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- python3 -c '
 import os, signal, subprocess, sys
 child = subprocess.Popen(["/bin/sh", "/run/hi0-gui-session.sh"])
 def _forward(sig, _frame):
