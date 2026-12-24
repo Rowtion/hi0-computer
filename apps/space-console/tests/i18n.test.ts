@@ -172,7 +172,7 @@ test('Windows zh-Hans tp() preserves Chinese "访达" -> "文件资源管理器"
 test('formatMcpToolName localizes active MCP tools directly and removed Studio/credential/demo/legacy keys stay pruned', async () => {
   const { formatMcpToolName } = await import('../src/lib/activity-summary');
   assert.equal(formatMcpToolName('hi0_execute', 'zh-Hans'), '代码执行');
-  assert.equal(formatMcpToolName('hi0_execute', 'en'), 'Code Mode');
+  assert.equal(formatMcpToolName('hi0_execute', 'en'), 'Run Code');
   assert.equal(formatMcpToolName('hi0_screenshot', 'zh-Hans'), '视觉截屏');
   assert.equal(formatMcpToolName('hi0_screenshot', 'en'), 'Screenshot');
 

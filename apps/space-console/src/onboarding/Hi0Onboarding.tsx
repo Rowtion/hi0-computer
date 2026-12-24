@@ -16,7 +16,9 @@ import {
 } from 'lucide-react';
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { SUPPORTED_LOCALES, useI18n } from '../i18n';
+import { formatUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
 import { applyMcpClientsPayload } from '../stores/mcp-clients-store';
@@ -1863,11 +1865,24 @@ export function Hi0Onboarding({
                     </div>
                   </div>
 
-                  {isError && bootstrap?.error ? (
-                    <div className="hi0-os-ob__error-bar" role="alert">
-                      {bootstrap.error}
-                    </div>
-                  ) : null}
+                  {isError && bootstrap?.error
+                    ? (() => {
+                        const formattedError = formatUserError(bootstrap.error, {
+                          fallbackMessage: t('onboarding.os.sError'),
+                          locale,
+                          context: 'setup',
+                        });
+                        return (
+                          <div className="hi0-os-ob__error-bar" role="alert">
+                            <div>{formattedError.message}</div>
+                            <TechnicalDetailsDisclosure
+                              compact
+                              details={formattedError.technicalDetail}
+                            />
+                          </div>
+                        );
+                      })()
+                    : null}
                 </div>
               </div>
             ) : setupStep === 'login' ? (

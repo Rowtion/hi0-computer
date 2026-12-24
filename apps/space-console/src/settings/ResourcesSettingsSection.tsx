@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { setHubEgressMode, type NetworkEgressMode } from '../stores/hub-status-store';
 import './settings-macos.css';
@@ -44,7 +46,7 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
   const [egressMode, setEgressMode] = useState<NetworkEgressMode>('all');
   const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
   const [domainDraft, setDomainDraft] = useState('');
-  const [egressError, setEgressError] = useState<string | null>(null);
+  const [egressError, setEgressError] = useState<FormattedUserError | null>(null);
   const [savingNetwork, setSavingNetwork] = useState(false);
 
   const loadPreferences = useCallback(async () => {
@@ -61,12 +63,20 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
             ? data.preferences.network.allowedDomains
             : [],
         );
-        setEgressError(data.egressStatus?.error ?? null);
+        setEgressError(
+          data.egressStatus?.error
+            ? formatUserError(data.egressStatus.error, {
+                fallbackMessage: t('settings.network.applyError'),
+                locale,
+                context: 'networkPolicy',
+              })
+            : null,
+        );
       }
     } catch {
       // Ignore while booting
     }
-  }, []);
+  }, [locale, t]);
 
   useEffect(() => {
     if (!active) return;
@@ -107,12 +117,32 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
             ? data.preferences.network.allowedDomains
             : [],
         );
-        setEgressError(data.egressStatus?.error ?? null);
+        setEgressError(
+          data.egressStatus?.error
+            ? formatUserError(data.egressStatus.error, {
+                fallbackMessage: t('settings.network.applyError'),
+                locale,
+                context: 'networkPolicy',
+              })
+            : null,
+        );
       } else {
-        setEgressError(t('settings.network.applyError'));
+        setEgressError(
+          formatUserError(data.egressStatus?.error || `HTTP ${res.status}`, {
+            fallbackMessage: t('settings.network.applyError'),
+            locale,
+            context: 'networkPolicy',
+          }),
+        );
       }
-    } catch {
-      setEgressError(t('settings.network.applyError'));
+    } catch (err) {
+      setEgressError(
+        formatUserError(err, {
+          fallbackMessage: t('settings.network.applyError'),
+          locale,
+          context: 'networkPolicy',
+        }),
+      );
     } finally {
       setSavingNetwork(false);
     }
@@ -244,8 +274,11 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
         ) : null}
 
         {egressError ? (
-          <div className="hi0-macset__row">
-            <Alert tone="danger" title={egressError} />
+          <div className="hi0-macset__row hi0-macset__row--col">
+            <Alert tone="danger" title={egressError.summary}>
+              {egressError.hint}
+            </Alert>
+            <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
           </div>
         ) : null}
       </div>

@@ -20,8 +20,8 @@ test('formatActivitySummary localizes structured MCP tool summaries across EN an
     {
       summary: 'Inspect UI tree · page',
       summaryI18n: { key: 'activity.tool.observePage' },
-      en: 'Inspect UI tree · page',
-      zh: '观察语义树 · 页面',
+      en: 'Read screen elements · page',
+      zh: '读取界面元素 · 页面',
     },
     {
       summary: 'Canvas draw · 5 strokes',
