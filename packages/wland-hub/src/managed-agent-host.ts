@@ -99,6 +99,10 @@ import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
 import { resolveSafeSpacePath, type LinkedHostFolder, type SpaceState } from './space-config.js';
+import {
+  spillJsonPayloadToWorkspace,
+  TOOL_RESULT_INLINE_MAX_BYTES,
+} from './tool-result-spill.js';
 import type { OsUserManager } from './users.js';
 import type { LaunchAppResult, ShellExecResult, VmStatus } from './vm-driver.js';
 
@@ -675,14 +679,22 @@ const HI0_PRESENT_SCHEMA: McpToolSchemaDescriptor = {
   },
 };
 
+export interface ConvertMcpToolResponseOptions {
+  workspaceDir?: string;
+  spillId?: string;
+}
+
 /**
  * Convert an in-process Hi0 MCP `ToolResponse` (`hi0_screenshot`, `hi0_execute(..., includeScreenshot: true)`, etc.)
  * into either a plain JSON text string or a multimodal `libfx` `FxToolResult` (`{ type: 'libfx.tool-result', text, images }`)
  * so the built-in Managed Agent actually sees desktop/window screenshots in its multimodal context.
+ * Enforces the 48 KiB (`TOOL_RESULT_INLINE_MAX_BYTES`) inline text ceiling by spilling oversized
+ * payloads to `/workspace/.hi0/tool-results/<id>.json` and returning a valid JSON descriptor.
  */
 export function convertMcpToolResponseToFxResult(
   toolName: string,
   rawResult: ToolResponse<unknown>,
+  options?: ConvertMcpToolResponseOptions,
 ): string | FxToolResult {
   const formatted = formatToolCallJsonRpcResult(toolName, rawResult);
   const textParts: string[] = [];
@@ -712,7 +724,39 @@ export function convertMcpToolResponseToFxResult(
     }
   }
 
-  const text = textParts.join('\n') || JSON.stringify(rawResult);
+  let text = textParts.join('\n') || JSON.stringify(rawResult);
+  if (Buffer.byteLength(text, 'utf8') > TOOL_RESULT_INLINE_MAX_BYTES) {
+    const spillId =
+      options?.spillId || `${toolName}_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
+    const descriptor = spillJsonPayloadToWorkspace(text, {
+      workspaceDir: options?.workspaceDir,
+      runId: spillId,
+    });
+    const safeError = rawResult.error
+      ? {
+          code: rawResult.error.code,
+          message:
+            rawResult.error.message.length > 1024
+              ? `${rawResult.error.message.slice(0, 1024)}...`
+              : rawResult.error.message,
+        }
+      : undefined;
+    const spillEnvelope: Record<string, unknown> = {
+      ok: Boolean(rawResult.ok),
+      ...(rawResult.epoch !== undefined ? { epoch: rawResult.epoch } : {}),
+      ...(rawResult.controlState !== undefined ? { controlState: rawResult.controlState } : {}),
+      ...(safeError ? { error: safeError } : {}),
+      data: descriptor,
+      ...(rawResult.disposition !== undefined ? { disposition: rawResult.disposition } : {}),
+    };
+    text = JSON.stringify(spillEnvelope);
+    if (Buffer.byteLength(text, 'utf8') > TOOL_RESULT_INLINE_MAX_BYTES) {
+      text = JSON.stringify({
+        ok: Boolean(rawResult.ok),
+        data: { ...descriptor, preview: descriptor.preview.slice(0, 256) },
+      });
+    }
+  }
   if (images.length > 0) {
     return {
       type: 'libfx.tool-result',
@@ -2680,7 +2724,11 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             trustedInternalAdmin: true,
             signal: context.signal,
           });
-          const converted = convertMcpToolResponseToFxResult(name, rawRes);
+          const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+          const converted = convertMcpToolResponseToFxResult(name, rawRes, {
+            workspaceDir: wsRoot,
+            spillId: `${name}_${context.executionId || randomUUID()}`,
+          });
           if (
             typeof converted === 'object' &&
             converted.type === 'libfx.tool-result' &&

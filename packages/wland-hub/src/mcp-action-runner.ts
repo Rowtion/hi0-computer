@@ -752,12 +752,17 @@ export function createMcpActionRunner(deps: {
           result = appListRes;
         } else {
           const query = typeof effectiveInput.query === 'string' ? effectiveInput.query.trim() : '';
-          const includeSdk = effectiveInput.includeSdk !== false;
-          const recipes = searchCodeModeRecipes(query, 3);
+          const includeSdk =
+            typeof effectiveInput.includeSdk === 'boolean'
+              ? effectiveInput.includeSdk
+              : !isBuiltinToolCall;
+          const includeWindows = effectiveInput.includeWindows === true;
+          const recipes = query ? searchCodeModeRecipes(query, 3) : [];
           const appListData =
             appListRes.data && typeof appListRes.data === 'object' && !Array.isArray(appListRes.data)
               ? (appListRes.data as Record<string, unknown>)
               : {};
+          const { windows: _omittedWindows, ...appListDataWithoutWindows } = appListData;
           const MCP_APP_ENGLISH_TITLES: Record<string, string> = {
             chromium: 'Chromium',
             foot: 'Terminal',
@@ -793,7 +798,7 @@ export function createMcpActionRunner(deps: {
             epoch: snap.epoch,
             controlState: snap.state,
             data: {
-              ...appListData,
+              ...(includeWindows ? appListData : appListDataWithoutWindows),
               apps: compactApps,
               windowsText,
               networkEgress: {
@@ -809,13 +814,17 @@ export function createMcpActionRunner(deps: {
               query: query || null,
               defaultCwd: defaultSessionCwd,
               ...(mountedWorkspaceInfo ? { mountedWorkspace: mountedWorkspaceInfo } : {}),
-              recipes: recipes.map((r) => ({
-                id: r.id,
-                title: r.title,
-                language: r.language,
-                summary: r.summary,
-                example: r.example,
-              })),
+              ...(recipes.length > 0
+                ? {
+                    recipes: recipes.map((r) => ({
+                      id: r.id,
+                      title: r.title,
+                      language: r.language,
+                      summary: r.summary,
+                      example: r.example,
+                    })),
+                  }
+                : {}),
               ...(includeSdk ? { sdkReference: getSdkQuickReference() } : {}),
               ...(recentDeliverables.length > 0 ? { recentDeliverables } : {}),
               ...(sessionTracker
@@ -941,6 +950,7 @@ export function createMcpActionRunner(deps: {
                 language,
                 code,
                 cwd: execCwd,
+                workspaceDir: wsRootLive,
                 timeoutMs,
                 signal: abortCtrl.signal,
                 onOutputChunk: appendOutput,
