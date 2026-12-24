@@ -67,6 +67,10 @@ const STAGE_VISION_SHADOW_TIMEOUT_MS = 1_500;
 const STAGE_VISION_SNAPSHOT_TIMEOUT_MS = 1_500;
 const STAGE_VISION_MIN_LEASE_WATCHDOG_MS = 5_000;
 const MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
+const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 15_000;
+const DEFAULT_WS_HEARTBEAT_MAX_MISSED_PONGS = 2;
+const DEFAULT_WS_BACKPRESSURE_SOFT_BYTES = 256 * 1024;
+const DEFAULT_WS_BACKPRESSURE_HARD_BYTES = 2 * 1024 * 1024;
 const MAX_PREROLL_WAV_BASE64_CHARS = 600_000;
 const GEMINI_PREROLL_TRANSCRIBE_MODEL = 'gemini-transcribe-1';
 /** Rolling 30s @ 16 kHz mono Int16LE in-memory ring buffer (`960,000 bytes`) for on-demand `capture_live_audio_clip` DSP inspection. */
@@ -174,6 +178,14 @@ export interface ManagedLiveWebSocketDeps {
   stageVisionShadowTimeoutMs?: number;
   stageVisionSnapshotTimeoutMs?: number;
   stageVisionLeaseTimeoutMs?: number;
+  /** Protocol WebSocket ping/pong heartbeat interval in ms (0 disables heartbeat; default 15_000). */
+  heartbeatIntervalMs?: number;
+  /** Consecutive missed WS pong intervals before terminating a half-open client (default 2). */
+  heartbeatMaxMissedPongs?: number;
+  /** Soft `bufferedAmount` watermark in bytes above which droppable frames are shed (default 256 KiB). */
+  wsBackpressureSoftBytes?: number;
+  /** Hard `bufferedAmount` limit in bytes above which stalled clients are closed with code 1008 (default 2 MiB). */
+  wsBackpressureHardBytes?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
   /** Optional custom HTTP fetch implementation (used for Gemini Live WebRTC signaling & tests). */
   fetchImpl?: typeof fetch;
@@ -314,12 +326,86 @@ function isSessionBusyStatus(status: ManagedSessionStatus | string | undefined):
   );
 }
 
-function sendSafeJson(ws: WebSocket, payload: Record<string, unknown>): void {
-  if (ws.readyState !== WebSocket.OPEN) return;
+type OutboundFramePriority = 'droppable' | 'critical';
+
+interface ClientBridge {
+  readonly ws: WebSocket;
+  sessionId: string;
+  missedPongs: number;
+  readonly teardown: (closeOptions?: { code: number; reason: string }) => Promise<void>;
+}
+
+function classifyOutboundJsonPriority(payload: Record<string, unknown>): OutboundFramePriority {
+  const type = payload.type;
+  if (type === 'audio.output') {
+    return 'droppable';
+  }
+  if (type === 'live.output' && payload.final !== true) {
+    return 'droppable';
+  }
+  return 'critical';
+}
+
+function sendGuardedWsPayload(
+  ws: WebSocket,
+  data: string | Buffer,
+  options: {
+    binary?: boolean;
+    priority: OutboundFramePriority;
+    softLimitBytes: number;
+    hardLimitBytes: number;
+    sessionId: string;
+    isCleanedUp: () => boolean;
+    onTeardown: () => void;
+  },
+): boolean {
+  if (options.isCleanedUp() || ws.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  const buffered = ws.bufferedAmount ?? 0;
+  if (buffered > options.hardLimitBytes) {
+    console.warn(
+      `[hi0-live] client_stalled session=${options.sessionId} bufferedAmount=${buffered} hardLimit=${options.hardLimitBytes}`,
+    );
+    try {
+      ws.close(1008, 'Client bufferedAmount exceeded backpressure limit');
+    } catch {
+      // Ignore close errors
+    }
+    options.onTeardown();
+    return false;
+  }
+  if (options.priority === 'droppable' && buffered > options.softLimitBytes) {
+    return false;
+  }
+
+  const handleSendError = (err: unknown): void => {
+    if (
+      !options.isCleanedUp() &&
+      ws.readyState !== WebSocket.CLOSING &&
+      ws.readyState !== WebSocket.CLOSED
+    ) {
+      console.warn(
+        `[hi0-live] send_error session=${options.sessionId} err=${redactSecretText(err instanceof Error ? err.message : String(err))}`,
+      );
+      options.onTeardown();
+    }
+  };
+
   try {
-    ws.send(JSON.stringify(payload));
-  } catch {
-    // Ignore transient send errors on closing sockets
+    if (options.binary) {
+      ws.send(data, { binary: true }, (err) => {
+        if (err) handleSendError(err);
+      });
+    } else {
+      ws.send(data, (err) => {
+        if (err) handleSendError(err);
+      });
+    }
+    return true;
+  } catch (err) {
+    handleSendError(err);
+    return false;
   }
 }
 
@@ -345,6 +431,34 @@ export function createManagedLiveWebSocketController(
     operation: 'wss',
   });
 
+  const heartbeatIntervalMs =
+    typeof deps.heartbeatIntervalMs === 'number' &&
+    Number.isFinite(deps.heartbeatIntervalMs) &&
+    deps.heartbeatIntervalMs >= 0
+      ? deps.heartbeatIntervalMs
+      : DEFAULT_WS_HEARTBEAT_INTERVAL_MS;
+  const heartbeatMaxMissedPongs =
+    typeof deps.heartbeatMaxMissedPongs === 'number' &&
+    Number.isFinite(deps.heartbeatMaxMissedPongs) &&
+    deps.heartbeatMaxMissedPongs >= 1
+      ? Math.floor(deps.heartbeatMaxMissedPongs)
+      : DEFAULT_WS_HEARTBEAT_MAX_MISSED_PONGS;
+  const backpressureSoftBytes =
+    typeof deps.wsBackpressureSoftBytes === 'number' &&
+    Number.isFinite(deps.wsBackpressureSoftBytes) &&
+    deps.wsBackpressureSoftBytes >= 0
+      ? deps.wsBackpressureSoftBytes
+      : DEFAULT_WS_BACKPRESSURE_SOFT_BYTES;
+  const rawBackpressureHardBytes =
+    typeof deps.wsBackpressureHardBytes === 'number' &&
+    Number.isFinite(deps.wsBackpressureHardBytes) &&
+    deps.wsBackpressureHardBytes >= 0
+      ? deps.wsBackpressureHardBytes
+      : DEFAULT_WS_BACKPRESSURE_HARD_BYTES;
+  const backpressureHardBytes = Math.max(backpressureSoftBytes, rawBackpressureHardBytes);
+
+  const activeBridges = new Set<ClientBridge>();
+  const activeBridgesBySessionId = new Map<string, ClientBridge>();
   const activeClientCleanups = new Set<() => Promise<void>>();
   const activeVoiceSwitchers = new Set<
     (nextVoice: string, options?: { announce?: boolean }) => Promise<boolean>
@@ -370,6 +484,66 @@ export function createManagedLiveWebSocketController(
     10,
     Math.floor(deps.stageVisionSnapshotTimeoutMs ?? STAGE_VISION_SNAPSHOT_TIMEOUT_MS),
   );
+
+  const bindBridgeToSession = async (
+    bridge: ClientBridge,
+    nextSessionId: string,
+  ): Promise<void> => {
+    const prevSessionId = bridge.sessionId;
+    if (prevSessionId && prevSessionId !== nextSessionId) {
+      if (activeBridgesBySessionId.get(prevSessionId) === bridge) {
+        activeBridgesBySessionId.delete(prevSessionId);
+      }
+    }
+    const existing = activeBridgesBySessionId.get(nextSessionId);
+    bridge.sessionId = nextSessionId;
+    activeBridgesBySessionId.set(nextSessionId, bridge);
+    if (existing && existing !== bridge) {
+      await existing.teardown({
+        code: 4409,
+        reason: 'Superseded by a newer live voice connection for this session',
+      });
+    }
+  };
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  if (heartbeatIntervalMs > 0) {
+    heartbeatTimer = setInterval(() => {
+      if (closed) return;
+      for (const bridge of Array.from(activeBridges)) {
+        if (bridge.ws.readyState !== WebSocket.OPEN) {
+          continue;
+        }
+        if (bridge.missedPongs >= heartbeatMaxMissedPongs) {
+          console.warn(
+            `[hi0-live] heartbeat_timeout session=${bridge.sessionId} missedPongs=${bridge.missedPongs}`,
+          );
+          try {
+            bridge.ws.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+          void bridge.teardown();
+          continue;
+        }
+        bridge.missedPongs += 1;
+        try {
+          bridge.ws.ping();
+        } catch (err) {
+          console.warn(
+            `[hi0-live] heartbeat_ping_error session=${bridge.sessionId} err=${redactSecretText(err instanceof Error ? err.message : String(err))}`,
+          );
+          try {
+            bridge.ws.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+          void bridge.teardown();
+        }
+      }
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+  }
 
   const captureCompactStageJpeg = async (
     sessionId: string,
@@ -672,12 +846,23 @@ export function createManagedLiveWebSocketController(
 
     const creds = deps.host.resolveLiveVoiceCredentials(activeSessionId);
     if (!creds?.apiKey) {
-      sendSafeJson(clientWs, {
-        type: 'live.error',
-        code: 'gemini_api_key_required',
-        error:
-          'Configure a Google Gemini API key in Models & Providers to enable Live Duplex Voice.',
-      });
+      sendGuardedWsPayload(
+        clientWs,
+        JSON.stringify({
+          type: 'live.error',
+          code: 'gemini_api_key_required',
+          error:
+            'Configure a Google Gemini API key in Models & Providers to enable Live Duplex Voice.',
+        }),
+        {
+          priority: 'critical',
+          softLimitBytes: backpressureSoftBytes,
+          hardLimitBytes: backpressureHardBytes,
+          sessionId: activeSessionId,
+          isCleanedUp: () => false,
+          onTeardown: () => undefined,
+        },
+      );
       try {
         clientWs.close(4400, 'Gemini API key required');
       } catch {
@@ -687,6 +872,32 @@ export function createManagedLiveWebSocketController(
     }
 
     let cleanedUp = false;
+    let triggerTeardown: () => void = () => undefined;
+    const sendClientJson = (
+      payload: Record<string, unknown>,
+      priority: OutboundFramePriority = classifyOutboundJsonPriority(payload),
+    ): boolean =>
+      sendGuardedWsPayload(clientWs, JSON.stringify(payload), {
+        priority,
+        softLimitBytes: backpressureSoftBytes,
+        hardLimitBytes: backpressureHardBytes,
+        sessionId: activeSessionId,
+        isCleanedUp: () => cleanedUp,
+        onTeardown: () => triggerTeardown(),
+      });
+    const sendClientBinary = (
+      bytes: Buffer,
+      priority: OutboundFramePriority = 'droppable',
+    ): boolean =>
+      sendGuardedWsPayload(clientWs, bytes, {
+        binary: true,
+        priority,
+        softLimitBytes: backpressureSoftBytes,
+        hardLimitBytes: backpressureHardBytes,
+        sessionId: activeSessionId,
+        isCleanedUp: () => cleanedUp,
+        onTeardown: () => triggerTeardown(),
+      });
     const connectedAtMs = Date.now();
     let firstMicFrameMs = -1;
     let firstNonZeroMicMs = -1;
@@ -838,7 +1049,7 @@ export function createManagedLiveWebSocketController(
       extra?: { activeUrls?: readonly string[]; activeTabIds?: readonly string[] },
     ): void => {
       if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
-      sendSafeJson(clientWs, {
+      sendClientJson({
         type: 'live.activity',
         sessionId: activeSessionId,
         phase,
@@ -967,7 +1178,7 @@ export function createManagedLiveWebSocketController(
       const pruned = await pruneSourcesAgainstLiveTabs();
       const visibleSources = listEffectiveVisibleSources();
       if ((changed || pruned) && visibleSources.length >= 1) {
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.sources',
           sessionId: activeSessionId,
           sources: visibleSources,
@@ -1069,7 +1280,7 @@ export function createManagedLiveWebSocketController(
           );
           const visibleSources = listEffectiveVisibleSources();
           if ((newlyHydrated || pruned) && visibleSources.length >= 1) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.sources',
               sessionId: activeSessionId,
               sources: visibleSources,
@@ -1105,7 +1316,7 @@ export function createManagedLiveWebSocketController(
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       onWebRtcRenegotiate: (payload) => {
         if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'webrtc.renegotiate',
           sessionId: activeSessionId,
           interactionId: payload.interactionId,
@@ -1163,7 +1374,7 @@ export function createManagedLiveWebSocketController(
         console.log(
           `[hi0-live] tool_call session=${activeSessionId || telemetry.sessionId} name=${telemetry.name} status=${telemetry.status}${telemetry.durationMs !== undefined ? ` ms=${telemetry.durationMs}` : ''}${cleanDetail ? ` detail=${JSON.stringify(cleanDetail)}` : ''}`,
         );
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'tool.call',
           sessionId: activeSessionId || telemetry.sessionId,
           callId: telemetry.callId,
@@ -1240,7 +1451,7 @@ export function createManagedLiveWebSocketController(
           const sysRes = deps.executeSystemControl
             ? await deps.executeSystemControl({ subtitles: patch }, transport.currentVoiceName)
             : null;
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.subtitles.style',
             sessionId: activeSessionId,
             patch,
@@ -1335,7 +1546,7 @@ export function createManagedLiveWebSocketController(
                 ...(filteredPatch.subtitles ? { subtitles: filteredPatch.subtitles } : {}),
               };
           if (filteredPatch.subtitles) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.subtitles.style',
               sessionId: activeSessionId,
               patch: filteredPatch.subtitles,
@@ -1349,7 +1560,7 @@ export function createManagedLiveWebSocketController(
               : filteredPatch.voice;
           let voiceSwitched = false;
           if (nextVoice) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.voice.changed',
               sessionId: activeSessionId,
               voice: nextVoice,
@@ -1448,7 +1659,7 @@ export function createManagedLiveWebSocketController(
           });
 
           // Immediately announce synthesizing skeleton card on the Spatial Canvas (< 5ms)
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.output',
             sessionId: synthesisSessionId,
             outputId,
@@ -1545,7 +1756,7 @@ export function createManagedLiveWebSocketController(
               }));
 
             if (synthMode === 'dashboard' && cardSources.length > 0 && clientWs.readyState === WebSocket.OPEN) {
-              sendSafeJson(clientWs, {
+              sendClientJson({
                 type: 'live.sources',
                 sessionId: synthesisSessionId,
                 sources: cardSources,
@@ -1671,7 +1882,7 @@ export function createManagedLiveWebSocketController(
                   emitLiveActivity('idle');
                 }
 
-                sendSafeJson(clientWs, {
+                sendClientJson({
                   type: 'live.output',
                   sessionId: synthesisSessionId,
                   outputId,
@@ -1722,7 +1933,7 @@ export function createManagedLiveWebSocketController(
                       : fenced;
                     lastFencedText = fenced;
                     streamedOutputState = { id: outputId, emittedText: fenced };
-                    sendSafeJson(clientWs, {
+                    sendClientJson({
                       type: 'live.output',
                       sessionId: synthesisSessionId,
                       outputId,
@@ -1730,7 +1941,6 @@ export function createManagedLiveWebSocketController(
                       ...(cleanTitle ? { title: cleanTitle } : {}),
                       status: 'streaming',
                       delta: deltaChunk,
-                      text: fenced,
                       ...(cardSources.length > 0 ? { sources: cardSources } : {}),
                       final: false,
                       timestamp: Date.now(),
@@ -1812,7 +2022,7 @@ export function createManagedLiveWebSocketController(
               emitLiveActivity('idle');
             }
 
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.output',
               sessionId: synthesisSessionId,
               outputId,
@@ -1901,7 +2111,7 @@ export function createManagedLiveWebSocketController(
 
           if (chunks.length === 0) {
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.output',
               sessionId: activeSessionId,
               outputId: output.id,
@@ -1917,7 +2127,7 @@ export function createManagedLiveWebSocketController(
 
           if (chunks.length === 1 || outputIntervalMs <= 0) {
             streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.output',
               sessionId: activeSessionId,
               outputId: output.id,
@@ -1945,13 +2155,13 @@ export function createManagedLiveWebSocketController(
             if (isFinal) {
               clearOutputStreamTimer();
             }
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.output',
               sessionId: activeSessionId,
               outputId: output.id,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               delta,
-              text: accumulated,
+              ...(isFinal ? { text: accumulated } : {}),
               final: isFinal,
               ...(isFinal && savedPath ? { savedOutputPath: savedPath } : {}),
               timestamp: Date.now(),
@@ -1972,7 +2182,8 @@ export function createManagedLiveWebSocketController(
           if (!currentSession) {
             currentSession = deps.host.createSession({ title: 'Live Voice' });
             activeSessionId = currentSession.id;
-            sendSafeJson(clientWs, {
+            void bindBridgeToSession(clientBridge, activeSessionId);
+            sendClientJson({
               type: 'session.switched',
               sessionId: activeSessionId,
             });
@@ -2016,7 +2227,8 @@ export function createManagedLiveWebSocketController(
                 try {
                   const fresh = deps.host.createSession({ title: 'Live Voice' });
                   activeSessionId = fresh.id;
-                  sendSafeJson(clientWs, {
+                  void bindBridgeToSession(clientBridge, activeSessionId);
+                  sendClientJson({
                     type: 'session.switched',
                     sessionId: activeSessionId,
                   });
@@ -2135,7 +2347,7 @@ export function createManagedLiveWebSocketController(
       const resolved =
         normalizeExactHi0VoiceId(requestedVoice) ?? resolveHi0VoiceSelection(requestedVoice, prev);
       if (!resolved) return false;
-      sendSafeJson(clientWs, {
+      sendClientJson({
         type: 'live.voice.changed',
         sessionId: activeSessionId,
         voice: resolved,
@@ -2166,7 +2378,7 @@ export function createManagedLiveWebSocketController(
       if (targetSessionId && activeSessionId && targetSessionId !== activeSessionId) {
         return false;
       }
-      sendSafeJson(clientWs, {
+      sendClientJson({
         type: 'live.stage_control',
         sessionId: activeSessionId,
         ...payload,
@@ -2175,10 +2387,20 @@ export function createManagedLiveWebSocketController(
     };
     activeStageControllers.add(handleStageControlPush);
 
-    const teardownClient = async (): Promise<void> => {
+    const teardownClient = async (closeOptions?: {
+      code: number;
+      reason: string;
+    }): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
       flushPendingAssistantTranscripts();
+      activeBridges.delete(clientBridge);
+      if (
+        clientBridge.sessionId &&
+        activeBridgesBySessionId.get(clientBridge.sessionId) === clientBridge
+      ) {
+        activeBridgesBySessionId.delete(clientBridge.sessionId);
+      }
       activeClientCleanups.delete(teardownClient);
       activeVoiceSwitchers.delete(applyExternalVoiceSwitch);
       activeSessionNotifiers.delete(notifySessionSystemText);
@@ -2204,6 +2426,17 @@ export function createManagedLiveWebSocketController(
       rollingOutputByQuery.clear();
       rollingMicChunks.length = 0;
       rollingMicBytes = 0;
+      if (
+        closeOptions &&
+        (clientWs.readyState === WebSocket.OPEN ||
+          clientWs.readyState === WebSocket.CONNECTING)
+      ) {
+        try {
+          clientWs.close(closeOptions.code, closeOptions.reason);
+        } catch {
+          // Ignore close error
+        }
+      }
       await transport.detach().catch(() => undefined);
       if (
         clientWs.readyState === WebSocket.OPEN ||
@@ -2216,8 +2449,21 @@ export function createManagedLiveWebSocketController(
         }
       }
     };
+    const clientBridge: ClientBridge = {
+      ws: clientWs,
+      sessionId: '',
+      missedPongs: 0,
+      teardown: teardownClient,
+    };
+    triggerTeardown = () => {
+      void teardownClient();
+    };
+    activeBridges.add(clientBridge);
     activeClientCleanups.add(teardownClient);
 
+    clientWs.on('pong', () => {
+      clientBridge.missedPongs = 0;
+    });
     clientWs.on('close', () => {
       void teardownClient();
     });
@@ -2236,7 +2482,7 @@ export function createManagedLiveWebSocketController(
               `[hi0-live] ready session=${activeSessionId} transport=${transport.transportKind} model=${transport.modelId} mode=${transport.protocolMode} voice=${transport.currentVoiceName ?? voiceName} readyMs=${Date.now() - connectedAtMs} preReadyMicBytes=${preReadyMicBytes} firstMicMs=${firstMicFrameMs} firstVoiceMs=${firstNonZeroMicMs}`,
             );
           }
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.ready',
             sessionId: activeSessionId,
             transportId: ev.transportId,
@@ -2266,11 +2512,7 @@ export function createManagedLiveWebSocketController(
                 `[hi0-live] first_audio_out session=${activeSessionId} bytes=${bytes.byteLength} rate=${ev.frame.sampleRateHz} binary=true`,
               );
             }
-            try {
-              clientWs.send(bytes, { binary: true });
-            } catch {
-              // Ignore close race
-            }
+            sendClientBinary(bytes, 'droppable');
           } else {
             const b64 =
               typeof ev.frame.pcm16 === 'string'
@@ -2286,13 +2528,16 @@ export function createManagedLiveWebSocketController(
                 `[hi0-live] first_audio_out session=${activeSessionId} b64Len=${b64.length} rate=${ev.frame.sampleRateHz} binary=false`,
               );
             }
-            sendSafeJson(clientWs, {
-              type: 'audio.output',
-              sessionId: activeSessionId,
-              data: b64,
-              sampleRateHz: ev.frame.sampleRateHz,
-              timestamp: ev.frame.timestamp,
-            });
+            sendClientJson(
+              {
+                type: 'audio.output',
+                sessionId: activeSessionId,
+                data: b64,
+                sampleRateHz: ev.frame.sampleRateHz,
+                timestamp: ev.frame.timestamp,
+              },
+              'droppable',
+            );
           }
           return;
         }
@@ -2336,7 +2581,7 @@ export function createManagedLiveWebSocketController(
                     result: sysRes,
                   });
                   if (instantMatch.patch.subtitles) {
-                    sendSafeJson(clientWs, {
+                    sendClientJson({
                       type: 'live.subtitles.style',
                       sessionId: activeSessionId,
                       patch: instantMatch.patch.subtitles,
@@ -2349,7 +2594,7 @@ export function createManagedLiveWebSocketController(
                       ? sysRes.voice.trim()
                       : instantMatch.patch.voice;
                   if (nextVoice) {
-                    sendSafeJson(clientWs, {
+                    sendClientJson({
                       type: 'live.voice.changed',
                       sessionId: activeSessionId,
                       voice: nextVoice,
@@ -2387,7 +2632,7 @@ export function createManagedLiveWebSocketController(
           if (!trimmedTranscript && !ev.final) {
             return;
           }
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'transcript.input',
             sessionId: activeSessionId,
             text: cleanTranscript,
@@ -2421,7 +2666,7 @@ export function createManagedLiveWebSocketController(
           if (!cleanDelta && !cleanFull && !ev.final) {
             return;
           }
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'transcript.output',
             sessionId: activeSessionId,
             queryId: qid,
@@ -2437,7 +2682,7 @@ export function createManagedLiveWebSocketController(
           console.log(
             `[hi0-live] barge_in session=${activeSessionId} transport=${transport.transportKind} model=${transport.modelId}`,
           );
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'audio.barge_in',
             sessionId: activeSessionId,
             timestamp: ev.timestamp,
@@ -2445,7 +2690,7 @@ export function createManagedLiveWebSocketController(
           return;
         }
         case 'audio.error': {
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.error',
             code: 'upstream_error',
             error: redactSecretText(ev.error),
@@ -2454,7 +2699,7 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.closed': {
           if (!cleanedUp) {
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'live.closed',
               sessionId: activeSessionId,
               reason: redactSecretText(ev.reason ?? 'closed'),
@@ -2477,7 +2722,7 @@ export function createManagedLiveWebSocketController(
           summary,
           timestamp: ev.timestamp,
         });
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.milestone',
           sessionId: activeSessionId,
           kind: 'turn.completed',
@@ -2493,7 +2738,7 @@ export function createManagedLiveWebSocketController(
           summary,
           timestamp: ev.timestamp,
         });
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.milestone',
           sessionId: activeSessionId,
           kind: 'question.asked',
@@ -2508,7 +2753,7 @@ export function createManagedLiveWebSocketController(
           summary,
           timestamp: ev.timestamp,
         });
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'live.milestone',
           sessionId: activeSessionId,
           kind: 'turn.failed',
@@ -2592,7 +2837,7 @@ export function createManagedLiveWebSocketController(
         );
       } catch (err) {
         if (!cleanedUp) {
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'live.error',
             code: 'attach_failed',
             error: redactSecretText(err instanceof Error ? err.message : String(err)),
@@ -2611,6 +2856,7 @@ export function createManagedLiveWebSocketController(
 
     clientWs.on('message', (data, isBinary) => {
       if (cleanedUp) return;
+      clientBridge.missedPongs = 0;
 
       if (isBinary) {
         if (webrtcActiveMode) return;
@@ -2701,7 +2947,7 @@ export function createManagedLiveWebSocketController(
             if (cleanedUp || !webrtcActiveMode) return;
             const exchanged = await transport.exchangeWebRtcOffer(offerSdp, targetInteractionId);
             if (cleanedUp || !webrtcActiveMode) return;
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'webrtc.answer',
               sessionId: activeSessionId,
               interactionId: exchanged.interactionId,
@@ -2713,7 +2959,7 @@ export function createManagedLiveWebSocketController(
             if (cleanedUp || !webrtcActiveMode) return;
             const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
             console.log(`[hi0-live] webrtc_signaling_error session=${activeSessionId} err=${safeErr}`);
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'webrtc.error',
               sessionId: activeSessionId,
               error: safeErr,
@@ -2728,7 +2974,7 @@ export function createManagedLiveWebSocketController(
             if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || !webrtcActiveMode) {
               return false;
             }
-            sendSafeJson(clientWs, {
+            sendClientJson({
               type: 'webrtc.dc_send',
               sessionId: activeSessionId,
               payload,
@@ -2795,7 +3041,7 @@ export function createManagedLiveWebSocketController(
               // Non-fatal
             }
           }
-          sendSafeJson(clientWs, {
+          sendClientJson({
             type: 'transcript.input',
             sessionId: activeSessionId,
             text: cleanText,
@@ -2862,7 +3108,8 @@ export function createManagedLiveWebSocketController(
             abortAllUiSyntheses();
           }
           activeSessionId = candidateId;
-          sendSafeJson(clientWs, {
+          void bindBridgeToSession(clientBridge, activeSessionId);
+          sendClientJson({
             type: 'session.switched',
             sessionId: activeSessionId,
           });
@@ -2983,7 +3230,7 @@ export function createManagedLiveWebSocketController(
           `[hi0-live] client_audio session=${activeSessionId} stage=${stage} ctx=${ctxState} rate=${sampleRate} t=${t} enq=${enq} sched=${sched} gain=${gain} spkRms=${spkRms} micRms=${micRms} amb=${amb} bargeIn=${bargeIn}${extra}`,
         );
       } else if (msgType === 'ping') {
-        sendSafeJson(clientWs, {
+        sendClientJson({
           type: 'pong',
           timestamp: Date.now(),
         });
@@ -3006,6 +3253,11 @@ export function createManagedLiveWebSocketController(
           }
         })();
       }
+    }
+
+    await bindBridgeToSession(clientBridge, activeSessionId);
+    if (cleanedUp) {
+      return;
     }
 
     if (webrtcActiveMode) {
@@ -3113,9 +3365,15 @@ export function createManagedLiveWebSocketController(
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       const cleanups = Array.from(activeClientCleanups);
       activeClientCleanups.clear();
       await Promise.allSettled(cleanups.map((fn) => fn()));
+      activeBridges.clear();
+      activeBridgesBySessionId.clear();
       await new Promise<void>((resolveClose) => {
         wss.close(() => resolveClose());
       });
