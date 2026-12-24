@@ -351,16 +351,22 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
   assert.equal(wslHelperArgv[6], '/usr/bin/env');
 
   class InspectAppleDriver extends AppleContainerVmDriver {
-    exposeShellSpec(cmd: string, cwd: string): GuestExecSpec {
-      return this.buildShellExecSpec(cmd, cwd);
+    exposeShellSpec(cmd: string, cwd: string, execToken?: string): GuestExecSpec {
+      return this.buildShellExecSpec(cmd, cwd, execToken);
+    }
+    exposeShellKillSpec(execToken: string): GuestExecSpec {
+      return this.buildShellKillExecSpec(execToken);
     }
     exposePythonExecSpec(py: string, arg: string): GuestExecSpec {
       return this.buildGuestPythonExecSpec(py, arg);
     }
   }
   class InspectDockerDriver extends DockerVmDriver {
-    exposeShellSpec(cmd: string, cwd: string): GuestExecSpec {
-      return this.buildShellExecSpec(cmd, cwd);
+    exposeShellSpec(cmd: string, cwd: string, execToken?: string): GuestExecSpec {
+      return this.buildShellExecSpec(cmd, cwd, execToken);
+    }
+    exposeShellKillSpec(execToken: string): GuestExecSpec {
+      return this.buildShellKillExecSpec(execToken);
     }
     exposePythonExecSpec(py: string, arg: string): GuestExecSpec {
       return this.buildGuestPythonExecSpec(py, arg);
@@ -446,6 +452,35 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
     const dockerRunArgs = (drivers[1].d as InspectDockerDriver).buildContainerRunArgs();
     assert.ok(dockerRunArgs.includes('HI0_EGRESS_MODE=allowlist'));
     assert.ok(dockerRunArgs.includes('HI0_EGRESS_ALLOWED_DOMAINS=pypi.org'));
+
+    // Tracked OCI shell exec & out-of-band PGID kill specs preserve Plan A capability-locked execution
+    const sampleToken = '0123456789abcdef01234567';
+    const expectedPgidFile = `/run/hi0-gui/shell-pgids/${sampleToken}.pgid`;
+    for (const oci of [
+      { name: 'apple', d: drivers[0].d as InspectAppleDriver },
+      { name: 'docker', d: drivers[1].d as InspectDockerDriver },
+    ]) {
+      const trackedSpec = oci.d.exposeShellSpec('sudo apt-get update', '/workspace/sub', sampleToken);
+      const trackedSetprivIdx = trackedSpec.args.indexOf('setpriv');
+      assert.ok(trackedSetprivIdx > 0, `${oci.name}:trackedShell must invoke setpriv`);
+      const trackedTail = trackedSpec.args.slice(trackedSetprivIdx + expectedSetpriv.length);
+      assertCapLockedUserSpec(trackedSpec, `${oci.name}:trackedShell`, trackedTail, false);
+      assert.equal(trackedTail[0], 'setsid', `${oci.name}:trackedShell must start new session via setsid`);
+      assert.equal(trackedTail[1], '-w', `${oci.name}:trackedShell must wait on setsid child`);
+      assert.ok(trackedTail.includes(expectedPgidFile), `${oci.name}:trackedShell must target per-execution PGID file`);
+      assert.equal(trackedTail[trackedTail.length - 1], 'sudo apt-get update');
+      assert.ok(trackedSpec.args.includes('/workspace/sub'), `${oci.name}:trackedShell must preserve cwd`);
+
+      const killSpec = oci.d.exposeShellKillSpec(sampleToken);
+      const killSetprivIdx = killSpec.args.indexOf('setpriv');
+      assert.ok(killSetprivIdx > 0, `${oci.name}:shellKill must invoke setpriv`);
+      const killTail = killSpec.args.slice(killSetprivIdx + expectedSetpriv.length);
+      assertCapLockedUserSpec(killSpec, `${oci.name}:shellKill`, killTail, false);
+      assert.equal(killTail[0], '/bin/sh');
+      assert.equal(killTail[1], '-c');
+      assert.equal(killTail[3], 'hi0-shell-kill');
+      assert.equal(killTail[4], expectedPgidFile);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

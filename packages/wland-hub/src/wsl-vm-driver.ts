@@ -1517,6 +1517,10 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this._activeInstallDir = this.baseWslInstallDir;
   }
 
+  protected override canUsePersistentShellDispatcher(): boolean {
+    return this.buildShellExecSpec === WslVmDriver.prototype.buildShellExecSpec;
+  }
+
   protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
     return {
       command: this.activeWslBin(),

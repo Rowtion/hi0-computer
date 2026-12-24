@@ -32,6 +32,8 @@ import {
 } from './network-egress.js';
 import {
   buildGuestCapLockedUserExecArgs,
+  buildGuestShellKillArgv,
+  buildGuestTrackedShellArgv,
   DEFAULT_WSL_CGROUP_PATH,
   GUEST_SETPRIV_ARGS,
   GUEST_USER_HOME,
@@ -797,7 +799,18 @@ export abstract class BaseHttpGuestVmDriver {
   protected abstract restartGuestUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
   protected abstract removeStoppedGuestUnlocked(): Promise<void>;
-  protected abstract buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec;
+  protected abstract buildShellExecSpec(
+    command: string,
+    resolvedCwd: string,
+    execToken?: string,
+  ): GuestExecSpec;
+  protected buildShellKillExecSpec(_execToken: string): GuestExecSpec | null {
+    return null;
+  }
+  protected canUsePersistentShellDispatcher(): boolean {
+    return false;
+  }
+  protected shellPostKillGraceMs = 2_000;
   protected abstract buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec;
   abstract buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
@@ -1473,7 +1486,7 @@ export abstract class BaseHttpGuestVmDriver {
         ? Math.min(64 * 1024 * 1024, Math.floor(options.maxBytes))
         : 4 * 1024 * 1024;
 
-    if (!this.localMode) {
+    if (!this.localMode && this.canUsePersistentShellDispatcher()) {
       try {
         return await this.getOrCreateShellDispatcher().execute(command, {
           cwd: resolvedCwd,
@@ -1499,6 +1512,7 @@ export abstract class BaseHttpGuestVmDriver {
       'pipe',
     ];
     const usePosixProcessGroup = this.localMode && process.platform !== 'win32';
+    const execToken = this.localMode ? null : randomBytes(12).toString('hex');
 
     return new Promise<ShellExecResult>((resolveResult) => {
       const child = this.localMode
@@ -1545,7 +1559,7 @@ export abstract class BaseHttpGuestVmDriver {
             });
           })()
         : (() => {
-            const spec = this.buildShellExecSpec(command, resolvedCwd);
+            const spec = this.buildShellExecSpec(command, resolvedCwd, execToken ?? undefined);
             return spawn(spec.command, spec.args, {
               env: spec.env ?? this.env(),
               stdio: stdioMode,
@@ -1564,8 +1578,101 @@ export abstract class BaseHttpGuestVmDriver {
       let timedOut = false;
       let cancelled = false;
       let settled = false;
+      let killStarted = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let postKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const decodeCollected = () => {
+        if (outDecoder) {
+          const rem = outDecoder.end();
+          if (rem) options.onChunk?.('stdout', rem);
+        }
+        if (errDecoder) {
+          const rem = errDecoder.end();
+          if (rem) options.onChunk?.('stderr', rem);
+        }
+        const rawOut = Buffer.concat(outChunks);
+        const rawErr = Buffer.concat(errChunks);
+        const safeOut = stdoutTruncated ? trimIncompleteUtf8Tail(rawOut) : rawOut;
+        const safeErr = stderrTruncated ? trimIncompleteUtf8Tail(rawErr) : rawErr;
+        return {
+          stdout: safeOut.toString('utf8'),
+          stderr: safeErr.toString('utf8'),
+        };
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (postKillTimer) {
+          clearTimeout(postKillTimer);
+          postKillTimer = null;
+        }
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const settleClosed = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const { stdout, stderr } = decodeCollected();
+        resolveResult({
+          exitCode: cancelled ? 130 : timedOut ? 124 : typeof code === 'number' ? code : 1,
+          stdout,
+          stderr: cancelled
+            ? `${stderr}${stderr ? '\n' : ''}Job cancelled`
+            : timedOut
+              ? `${stderr}${stderr ? '\n' : ''}Command timed out after ${timeoutMs}ms`
+              : stderr,
+          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
+          ...(stderrTruncated ? { stderrTruncated: true } : {}),
+          cwd: resolvedCwd,
+          user: 'guiuser',
+        });
+      };
+
+      const spawnGuestGroupKill = () => {
+        if (this.localMode || !execToken) return;
+        let killSpec: GuestExecSpec | null = null;
+        try {
+          killSpec = this.buildShellKillExecSpec(execToken);
+        } catch {
+          return;
+        }
+        if (!killSpec) return;
+        try {
+          const killer = spawn(killSpec.command, killSpec.args, {
+            env: killSpec.env ?? this.env(),
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => {
+            // Ignore missing binary or transient container exec errors during best-effort cleanup
+          });
+          const killerTimeout = setTimeout(() => {
+            try {
+              killer.kill('SIGKILL');
+            } catch {
+              // Ignore
+            }
+          }, 5_000);
+          killerTimeout.unref();
+          killer.on('exit', () => {
+            clearTimeout(killerTimeout);
+          });
+          killer.unref();
+        } catch {
+          // Best-effort guest PGID cleanup
+        }
+      };
 
       const killChild = () => {
+        if (killStarted) return;
+        killStarted = true;
         if (usePosixProcessGroup && child.pid) {
           const pgid = -child.pid;
           try {
@@ -1582,8 +1689,36 @@ export abstract class BaseHttpGuestVmDriver {
               }
             }
           }, 400).unref();
+        } else {
+          spawnGuestGroupKill();
         }
         killProcessTree(child);
+
+        const graceMs = Math.max(50, this.shellPostKillGraceMs);
+        postKillTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore already exited child
+          }
+          try {
+            child.stdin?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            child.stdout?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            child.stderr?.destroy();
+          } catch {
+            // Ignore
+          }
+          settleClosed(null);
+        }, graceMs);
       };
 
       const onAbort = () => {
@@ -1598,17 +1733,10 @@ export abstract class BaseHttpGuestVmDriver {
         }
       }
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         timedOut = true;
         killChild();
       }, timeoutMs);
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        if (options.signal) {
-          options.signal.removeEventListener('abort', onAbort);
-        }
-      };
 
       if (hasStdin && child.stdin) {
         child.stdin.on('error', () => {
@@ -1663,25 +1791,6 @@ export abstract class BaseHttpGuestVmDriver {
         }
       });
 
-      const decodeCollected = () => {
-        if (outDecoder) {
-          const rem = outDecoder.end();
-          if (rem) options.onChunk?.('stdout', rem);
-        }
-        if (errDecoder) {
-          const rem = errDecoder.end();
-          if (rem) options.onChunk?.('stderr', rem);
-        }
-        const rawOut = Buffer.concat(outChunks);
-        const rawErr = Buffer.concat(errChunks);
-        const safeOut = stdoutTruncated ? trimIncompleteUtf8Tail(rawOut) : rawOut;
-        const safeErr = stderrTruncated ? trimIncompleteUtf8Tail(rawErr) : rawErr;
-        return {
-          stdout: safeOut.toString('utf8'),
-          stderr: safeErr.toString('utf8'),
-        };
-      };
-
       child.on('error', (err) => {
         if (settled) return;
         settled = true;
@@ -1699,23 +1808,7 @@ export abstract class BaseHttpGuestVmDriver {
       });
 
       child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const { stdout, stderr } = decodeCollected();
-        resolveResult({
-          exitCode: cancelled ? 130 : timedOut ? 124 : typeof code === 'number' ? code : 1,
-          stdout,
-          stderr: cancelled
-            ? `${stderr}${stderr ? '\n' : ''}Job cancelled`
-            : timedOut
-              ? `${stderr}${stderr ? '\n' : ''}Command timed out after ${timeoutMs}ms`
-              : stderr,
-          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
-          ...(stderrTruncated ? { stderrTruncated: true } : {}),
-          cwd: resolvedCwd,
-          user: 'guiuser',
-        });
+        settleClosed(code);
       });
     });
   }
@@ -2257,7 +2350,18 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     await this.removeContainerUnlocked();
   }
 
-  protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
+  protected override canUsePersistentShellDispatcher(): boolean {
+    return this.buildShellExecSpec === BaseOciContainerVmDriver.prototype.buildShellExecSpec;
+  }
+
+  protected buildShellExecSpec(
+    command: string,
+    resolvedCwd: string,
+    execToken?: string,
+  ): GuestExecSpec {
+    const shellArgv = execToken
+      ? buildGuestTrackedShellArgv(command, execToken)
+      : ['/bin/bash', '-lc', command];
     return {
       command: this.getContainerCliBin(),
       args: [
@@ -2267,7 +2371,21 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         '-w',
         resolvedCwd,
         this.vmName,
-        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
+        ...buildGuestCapLockedUserExecArgs(shellArgv),
+      ],
+      env: this.env(),
+    };
+  }
+
+  protected override buildShellKillExecSpec(execToken: string): GuestExecSpec {
+    return {
+      command: this.getContainerCliBin(),
+      args: [
+        'exec',
+        '-u',
+        'root',
+        this.vmName,
+        ...buildGuestCapLockedUserExecArgs(buildGuestShellKillArgv(execToken)),
       ],
       env: this.env(),
     };
