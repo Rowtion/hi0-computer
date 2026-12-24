@@ -742,4 +742,235 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
       await agent.close();
     }
   });
+
+  it('keeps the event loop responsive to timers during parallel read_file, glob_files, and grep_files batches', async () => {
+    const ws = makeTempDir('async-event-loop');
+    const readDir = join(ws, 'reads');
+    mkdirSync(readDir, { recursive: true });
+    const bigText = 'export const line = "async sandbox kernel tool benchmark payload";\n'.repeat(2_000);
+    for (let i = 0; i < 16; i += 1) {
+      writeFileSync(join(readDir, `doc_${String(i).padStart(2, '0')}.txt`), bigText, 'utf8');
+    }
+
+    const treeDir = join(ws, 'tree');
+    const mediumText = 'const payload = "searchable text content for async grep";\n'.repeat(120);
+    for (let d = 0; d < 16; d += 1) {
+      const sub = join(treeDir, `pkg_${String(d).padStart(2, '0')}`);
+      mkdirSync(sub, { recursive: true });
+      for (let f = 0; f < 16; f += 1) {
+        const marker = f === 0 ? `\n// ASYNC_MARKER_${d}\n` : '';
+        writeFileSync(join(sub, `file_${String(f).padStart(2, '0')}.ts`), mediumText + marker, 'utf8');
+      }
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+
+    const runWithTimerCheck = async (work: () => Promise<void>): Promise<number> => {
+      let ticks = 0;
+      const timer = setInterval(() => {
+        ticks += 1;
+      }, 1);
+      try {
+        await work();
+      } finally {
+        clearInterval(timer);
+      }
+      return ticks;
+    };
+
+    const readTicks = await runWithTimerCheck(async () => {
+      const results = await Promise.all(
+        Array.from({ length: 16 }, (_, i) =>
+          tools.read_file!.execute(
+            { path: `reads/doc_${String(i).padStart(2, '0')}.txt`, start_line: 1, line_count: 20 },
+            makeToolContext(),
+          ),
+        ),
+      );
+      for (const res of results) {
+        assert.equal(isErrorResult(res), false);
+        assert.match(asText(res), /1\| export const line/);
+      }
+    });
+    assert.ok(readTicks >= 1, `Expected event-loop timer ticks during 16x read_file, got ${readTicks}`);
+
+    const globAndGrepTicks = await runWithTimerCheck(async () => {
+      const [globRes, grepRes] = await Promise.all([
+        tools.glob_files!.execute({ pattern: '**/*.ts', path: 'tree', mode: 'count' }, makeToolContext()),
+        tools.grep_files!.execute({ pattern: 'ASYNC_MARKER_', path: 'tree', mode: 'count' }, makeToolContext()),
+      ]);
+      assert.match(asText(globRes), /256 matching files/);
+      assert.match(asText(grepRes), /Total: 16 matches across 16 files/);
+    });
+    assert.ok(
+      globAndGrepTicks >= 1,
+      `Expected event-loop timer ticks during parallel glob_files + grep_files, got ${globAndGrepTicks}`,
+    );
+  });
+
+  it('honors AbortSignal mid-scan in glob_files and grep_files without stalling', async () => {
+    const ws = makeTempDir('async-abort');
+    const body = 'const line = "hello world";\n'.repeat(200) + 'TARGET_HIT\n';
+    for (let d = 0; d < 24; d += 1) {
+      const sub = join(ws, `dir_${String(d).padStart(2, '0')}`);
+      mkdirSync(sub, { recursive: true });
+      for (let f = 0; f < 16; f += 1) {
+        writeFileSync(join(sub, `f_${String(f).padStart(2, '0')}.ts`), body, 'utf8');
+      }
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+
+    // 1. Pre-aborted signal returns immediately with 0 matches
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preGlob = asText(
+      await tools.glob_files!.execute(
+        { pattern: '**/*.ts', mode: 'count' },
+        makeToolContext(preAborted.signal),
+      ),
+    );
+    assert.match(preGlob, /0 matching files/);
+
+    const preGrep = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'TARGET_HIT', mode: 'count' },
+        makeToolContext(preAborted.signal),
+      ),
+    );
+    assert.match(preGrep, /No matches found/);
+
+    // 2. Mid-scan abort fired from timer cancels in-flight grep_files cleanly
+    const midAbort = new AbortController();
+    const abortTimer = setTimeout(() => midAbort.abort(), 2);
+    try {
+      const midGrep = await tools.grep_files!.execute(
+        { pattern: 'TARGET_HIT', mode: 'count' },
+        makeToolContext(midAbort.signal),
+      );
+      assert.equal(isErrorResult(midGrep), false);
+      const text = asText(midGrep);
+      // Should either report no matches or fewer than all 384 files (or complete cleanly if ultra-fast)
+      assert.ok(
+        /No matches found/.test(text) || /Total: \d+ matches across \d+ files/.test(text),
+        `Unexpected aborted grep output: ${text}`,
+      );
+    } finally {
+      clearTimeout(abortTimer);
+    }
+  });
+
+  it('produces deterministic relPosixPath ordering in glob_files and grep_files under concurrency', async () => {
+    const ws = makeTempDir('deterministic-order');
+    const paths = [
+      'z/last.ts',
+      'a/first.ts',
+      'a/nested/deep.ts',
+      'm/mid_2.ts',
+      'm/mid_1.ts',
+      'b/item.ts',
+    ];
+    for (const rel of paths) {
+      const full = join(ws, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, `// file ${rel}\nexport const token = "DETERMINISTIC_MATCH";\n`, 'utf8');
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+
+    const globRuns = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        tools.glob_files!.execute({ pattern: '**/*.ts' }, makeToolContext()),
+      ),
+    );
+    const expectedGlobOrder = [
+      '/workspace/a/first.ts',
+      '/workspace/a/nested/deep.ts',
+      '/workspace/b/item.ts',
+      '/workspace/m/mid_1.ts',
+      '/workspace/m/mid_2.ts',
+      '/workspace/z/last.ts',
+    ];
+    for (const res of globRuns) {
+      const listed = asText(res)
+        .split('\n')
+        .filter((l) => l.startsWith('/workspace/'));
+      assert.deepEqual(listed, expectedGlobOrder);
+    }
+
+    const grepRuns = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        tools.grep_files!.execute(
+          { pattern: 'DETERMINISTIC_MATCH', mode: 'files_with_matches' },
+          makeToolContext(),
+        ),
+      ),
+    );
+    for (const res of grepRuns) {
+      const listed = asText(res)
+        .split('\n')
+        .filter((l) => l.startsWith('/workspace/'));
+      assert.deepEqual(listed, expectedGlobOrder);
+    }
+  });
+
+  it('handles single-open read_file edge cases: directories, short/empty files, and internal vs escaping symlinks', async () => {
+    const ws = makeTempDir('single-open-edge');
+    const outside = makeTempDir('single-open-outside');
+    mkdirSync(join(ws, 'subdir'), { recursive: true });
+    writeFileSync(join(ws, 'empty.txt'), '', 'utf8');
+    writeFileSync(join(ws, 'short.txt'), 'hi!', 'utf8');
+    writeFileSync(join(ws, 'subdir', 'target.txt'), 'internal symlink target\n', 'utf8');
+    symlinkSync(join(ws, 'subdir', 'target.txt'), join(ws, 'internal_link.txt'));
+    writeFileSync(join(outside, 'secret.txt'), 'outside secret\n', 'utf8');
+    symlinkSync(join(outside, 'secret.txt'), join(ws, 'outside_link.txt'));
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // Directory maps to IS_DIRECTORY
+    const dirRes = await tools.read_file!.execute({ path: 'subdir' }, ctx);
+    assert.equal(isErrorResult(dirRes), true);
+    assert.match(asText(dirRes), /IS_DIRECTORY/);
+
+    // Empty file
+    const emptyRes = await tools.read_file!.execute({ path: 'empty.txt' }, ctx);
+    assert.equal(isErrorResult(emptyRes), false);
+    assert.match(asText(emptyRes), /empty file, 0 lines/);
+
+    // Short file (< 32 bytes header)
+    const shortRes = await tools.read_file!.execute({ path: 'short.txt' }, ctx);
+    assert.equal(isErrorResult(shortRes), false);
+    assert.match(asText(shortRes), /1\| hi!/);
+
+    // Valid internal symlink succeeds
+    const internalRes = await tools.read_file!.execute({ path: 'internal_link.txt' }, ctx);
+    assert.equal(isErrorResult(internalRes), false);
+    assert.match(asText(internalRes), /1\| internal symlink target/);
+
+    // Escaping symlink fails closed
+    const escapeRes = await tools.read_file!.execute({ path: 'outside_link.txt' }, ctx);
+    assert.equal(isErrorResult(escapeRes), true);
+    assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
+  });
 });

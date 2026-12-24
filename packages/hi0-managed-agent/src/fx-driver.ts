@@ -32,6 +32,10 @@ import {
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
+import {
+  ensureResilientFetch,
+  type ResilientFetchOptions,
+} from './resilient-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
 import {
   buildCustomProviderModelsMap,
@@ -41,6 +45,7 @@ import {
   isNativeGoogleGeminiUrl,
 } from './providers.js';
 import type {
+  ManagedDriverEvent,
   ManagedInputImage,
   ManagedInputMode,
   ManagedOAuthCredentials,
@@ -51,7 +56,6 @@ import type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedResolvedProviderConfig,
-  ManagedSessionEvent,
   ManagedSessionEventPayload,
   ManagedTurnHeartbeatPhase,
   ManagedTurnUsage,
@@ -198,8 +202,10 @@ export interface ManagedFxDriverOptions {
         providerId: ManagedProviderId;
         model: string;
       }) => string | Promise<string>);
-  /** Optional custom `fetch` (for tests or proxies); wrapped automatically with `createAnthropicMessagesFetch` for Anthropic. */
+  /** Optional custom `fetch` (for tests or proxies); wrapped automatically with resilient timeouts/retries and `createAnthropicMessagesFetch` for Anthropic. */
   fetchImpl?: typeof fetch | FxFetch;
+  /** Optional resilient fetch overrides (timeouts, retry limits, deterministic clock/sleep, diagnostics). */
+  resilientFetch?: ResilientFetchOptions;
   /** Optional shared `AdaptiveEffortPolicy` instance. */
   effortPolicy?: AdaptiveEffortPolicy;
   /** Optional shared `GeminiDecisionRouter` instance for Official Google auto-routing. */
@@ -208,9 +214,9 @@ export interface ManagedFxDriverOptions {
   emitEvent?: (
     sessionId: string,
     payload: ManagedSessionEventPayload,
-  ) => ManagedSessionEvent | void | Promise<ManagedSessionEvent | void>;
+  ) => ManagedDriverEvent | void | Promise<ManagedDriverEvent | void>;
   /** Direct synchronous event observer. */
-  onEvent?: (event: ManagedSessionEvent) => void;
+  onEvent?: (event: ManagedDriverEvent) => void;
   /** Optional persisted `sessionId -> fxSessionId` lookup (for `wrun_...` durable world IDs across restarts). */
   resolveFxSessionId?: (
     sessionId: string,
@@ -380,7 +386,7 @@ export class ManagedFxDriver {
     string,
     { model: string; startedAt: number }
   >();
-  private readonly listeners = new Set<(event: ManagedSessionEvent) => void>();
+  private readonly listeners = new Set<(event: ManagedDriverEvent) => void>();
   private localSeq = 0;
 
   constructor(options: ManagedFxDriverOptions) {
@@ -424,7 +430,7 @@ export class ManagedFxDriver {
     return this.effortPolicy;
   }
 
-  subscribe(listener: (event: ManagedSessionEvent) => void): () => void {
+  subscribe(listener: (event: ManagedDriverEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -502,8 +508,8 @@ export class ManagedFxDriver {
   private async emit(
     sessionId: string,
     payload: ManagedSessionEventPayload,
-  ): Promise<ManagedSessionEvent> {
-    let fullEvent: ManagedSessionEvent | undefined;
+  ): Promise<ManagedDriverEvent> {
+    let fullEvent: ManagedDriverEvent | undefined;
     if (this.options.emitEvent) {
       const maybe = await this.options.emitEvent(sessionId, payload);
       if (maybe && typeof maybe === 'object' && typeof maybe.seq === 'number') {
@@ -781,9 +787,10 @@ export class ManagedFxDriver {
     const preset = getManagedProviderPreset(config.providerId);
     const model = config.model.trim() || preset.defaultModel;
     const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-    const upstreamFetch: FxFetch = this.options.fetchImpl
-      ? (input, init) => (this.options.fetchImpl as FxFetch)(input, init)
-      : (input, init) => globalThis.fetch(input, init);
+    const upstreamFetch: FxFetch = ensureResilientFetch(
+      this.options.fetchImpl,
+      this.options.resilientFetch,
+    );
 
     const toolKey = tools.map((t) => `${t.name}:${t.idempotent ? '1' : '0'}`).join(',');
 

@@ -11,6 +11,10 @@ import {
   resolveAnthropicThinkingBudget,
   supportsAnthropicExtendedThinking,
 } from '../src/anthropic-messages-fetch.js';
+import {
+  LlmFetchTimeoutError,
+  type ResilientFetchDiagnosticEvent,
+} from '../src/resilient-fetch.js';
 import { buildCustomProviderModelsMap } from '../src/providers.js';
 
 const TINY_PNG_BASE64 =
@@ -578,5 +582,172 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     } finally {
       await agent.close();
     }
+  });
+
+  it('errors cleanly with LlmFetchTimeoutError when translateAnthropicSseStream stalls past streamIdleTimeoutMs', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    let upstreamCancelled = false;
+    const encoder = new TextEncoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      streamIdleTimeoutMs: 40,
+      resilientFetch: {
+        streamIdleTimeoutMs: 0, // exercise translateAnthropicSseStream's own idle watchdog directly
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const stalledBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: message_start\ndata: ${JSON.stringify({
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_stall_1',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-sonnet-5-5',
+                    content: [],
+                    stop_reason: null,
+                    usage: { input_tokens: 5, output_tokens: 1 },
+                  },
+                })}\n\n`,
+              ),
+            );
+            // Stall indefinitely without sending content_block_delta or message_stop.
+          },
+          cancel() {
+            upstreamCancelled = true;
+          },
+        });
+        return new Response(stalledBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+
+    const keepAlive = setInterval(() => {}, 50);
+    try {
+      await assert.rejects(
+        () => reader.read(),
+        (err: unknown) => {
+          assert.ok(err instanceof LlmFetchTimeoutError);
+          assert.equal(err.kind, 'stream_idle');
+          assert.equal(err.code, 'LLM_FETCH_STREAM_IDLE_TIMEOUT');
+          return true;
+        },
+      );
+    } finally {
+      clearInterval(keepAlive);
+    }
+
+    assert.equal(upstreamCancelled, true);
+    assert.equal(
+      diagnostics.some((d) => d.type === 'stream_idle_timeout'),
+      true,
+    );
+  });
+
+  it('returns a structured HTTP 502 JSON error when non-streaming Anthropic response body is malformed JSON', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () =>
+        new Response('{"id":"msg_truncated","content":[{"type":"text"', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    });
+
+    assert.equal(res.status, 502);
+    const payload = (await res.json()) as {
+      error?: { type?: string; code?: string; upstream_status?: number; message?: string };
+    };
+    assert.equal(payload.error?.type, 'upstream_invalid_json');
+    assert.equal(payload.error?.code, 'anthropic_invalid_json');
+    assert.equal(payload.error?.upstream_status, 200);
+    assert.match(payload.error?.message ?? '', /Invalid JSON/i);
+    assert.equal(
+      diagnostics.some((d) => d.type === 'json_parse_error' && d.status === 200),
+      true,
+    );
+  });
+
+  it('retries transient HTTP 503 via the resilient wrapper before returning translated JSON response', async () => {
+    let attempts = 0;
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        maxRetries: 2,
+        sleep: async () => {},
+      },
+      upstreamFetch: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response('temporary overload', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'msg_recovered',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'recovered-anthropic' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 4, output_tokens: 2 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(attempts, 2);
+    const body = (await res.json()) as { choices: Array<{ message: { content: string } }> };
+    assert.equal(body.choices[0]?.message.content, 'recovered-anthropic');
   });
 });

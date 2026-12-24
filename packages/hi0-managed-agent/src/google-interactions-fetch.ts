@@ -1,4 +1,8 @@
 import type { FxFetch, FxToolImage } from 'libfx';
+import {
+  ensureResilientFetch,
+  type ResilientFetchOptions,
+} from './resilient-fetch.js';
 
 export interface StoredGoogleToolImage {
   mimeType: string;
@@ -171,6 +175,8 @@ export interface GoogleInteractionsFetchOptions {
    * `libfx`'s lightweight title calls targeting `gemini-3.5-flash-lite` / `gemini-flash-lite-latest`).
    */
   resolveRequestedModel?: () => string | undefined;
+  /** Optional resilient fetch overrides (applied when `upstreamFetch` is omitted or not already resilient). */
+  resilientFetch?: ResilientFetchOptions;
 }
 
 /**
@@ -180,9 +186,10 @@ export interface GoogleInteractionsFetchOptions {
  * supplies `init.body` as a `Uint8Array`).
  */
 export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOptions): FxFetch {
-  const upstream: FxFetch = options.upstreamFetch
-    ? (input, init) => (options.upstreamFetch as FxFetch)(input, init)
-    : (input, init) => globalThis.fetch(input, init);
+  const upstream: FxFetch = ensureResilientFetch(
+    options.upstreamFetch,
+    options.resilientFetch,
+  );
   const maxInline = Math.max(1, options.maxInlineToolResults ?? DEFAULT_MAX_INLINE_TOOL_RESULTS);
 
   return async (input: string, init: RequestInit): Promise<Response> => {

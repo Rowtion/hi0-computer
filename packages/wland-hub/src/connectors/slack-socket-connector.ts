@@ -1,6 +1,11 @@
 import WebSocket from 'ws';
 import { redactSecretText } from '../redaction.js';
 import type { ConnectorToolDefinition } from './connector-broker.js';
+import {
+  ConnectorHttpError,
+  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
+  fetchWithConnectorTimeout,
+} from './connector-http.js';
 import type {
   ConnectorApprovalPolicy,
   HostConnectorVault,
@@ -10,6 +15,26 @@ import type {
 export const DEFAULT_SLACK_API_BASE = 'https://slack.com/api';
 export const DEFAULT_SLACK_APPS_NEW_BASE = 'https://api.slack.com/apps';
 const MAX_DEDUP_KEYS = 512;
+const DEFAULT_SLACK_WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_SLACK_RECONNECT_MAX_DELAY_MS = 60_000;
+const DEFAULT_SLACK_RECONNECT_JITTER_RATIO = 0.2;
+const PERMANENT_SLACK_AUTH_ERRORS = [
+  'invalid_auth',
+  'token_revoked',
+  'token_expired',
+  'account_inactive',
+  'not_authed',
+  'missing_scope',
+];
+
+function isPermanentSlackAuthError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const typed = err as { code?: unknown; message?: unknown };
+  if (typed.code === 'SLACK_NOT_CONNECTED') return true;
+  const msg = typeof typed.message === 'string' ? typed.message.toLowerCase() : '';
+  if (!msg) return false;
+  return PERMANENT_SLACK_AUTH_ERRORS.some((token) => msg.includes(token));
+}
 
 export interface BuildSlackManifestOptions {
   appName?: string;
@@ -112,6 +137,12 @@ export interface SlackSocketConnectorOptions {
   onInboundTask?: SlackInboundTaskHandler;
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  reconnectJitterRatio?: number;
+  httpTimeoutMs?: number;
+  wsHandshakeTimeoutMs?: number;
+  randomFn?: () => number;
+  createWebSocket?: (url: string) => WebSocket;
 }
 
 function addBoundedKey(set: Set<string>, key: string): boolean {
@@ -142,9 +173,18 @@ export class SlackSocketConnector {
   private onInboundTask?: SlackInboundTaskHandler;
   private readonly autoReconnect: boolean;
   private readonly reconnectDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly reconnectJitterRatio: number;
+  private readonly httpTimeoutMs: number;
+  private readonly wsHandshakeTimeoutMs: number;
+  private readonly randomFn: () => number;
+  private readonly createWebSocket: (url: string) => WebSocket;
 
   private ws: WebSocket | null = null;
+  private connectingSocket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private connectionGeneration = 0;
   private closing = false;
   private readonly seenEnvelopeIds = new Set<string>();
   private readonly seenEventKeys = new Set<string>();
@@ -156,7 +196,25 @@ export class SlackSocketConnector {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.onInboundTask = options.onInboundTask;
     this.autoReconnect = options.autoReconnect ?? false;
-    this.reconnectDelayMs = Math.max(250, options.reconnectDelayMs ?? 2_000);
+    this.reconnectDelayMs = Math.max(10, Math.floor(options.reconnectDelayMs ?? 2_000));
+    this.reconnectMaxDelayMs = Math.max(
+      this.reconnectDelayMs,
+      Math.floor(options.reconnectMaxDelayMs ?? DEFAULT_SLACK_RECONNECT_MAX_DELAY_MS),
+    );
+    const rawJitter = options.reconnectJitterRatio ?? DEFAULT_SLACK_RECONNECT_JITTER_RATIO;
+    this.reconnectJitterRatio = Number.isFinite(rawJitter)
+      ? Math.max(0, Math.min(1, rawJitter))
+      : DEFAULT_SLACK_RECONNECT_JITTER_RATIO;
+    this.httpTimeoutMs = Math.max(
+      1,
+      Math.floor(options.httpTimeoutMs ?? DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS),
+    );
+    this.wsHandshakeTimeoutMs = Math.max(
+      1,
+      Math.floor(options.wsHandshakeTimeoutMs ?? DEFAULT_SLACK_WS_HANDSHAKE_TIMEOUT_MS),
+    );
+    this.randomFn = options.randomFn ?? Math.random;
+    this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url));
   }
 
   setEndpoints(endpoints: { slackApiBase?: string }): void {
@@ -199,7 +257,7 @@ export class SlackSocketConnector {
     return this.invitedChannels.has(clean);
   }
 
-  async verifyBotIdentity(): Promise<{
+  async verifyBotIdentity(signal?: AbortSignal): Promise<{
     ok: boolean;
     botUserId: string | null;
     teamName: string | null;
@@ -207,13 +265,23 @@ export class SlackSocketConnector {
     error?: string;
   }> {
     const { xoxbToken } = this.requireSecrets();
-    const res = await this.fetchImpl(`${this.slackApiBase}/auth.test`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${xoxbToken}`,
-        'Content-Type': 'application/json; charset=utf-8',
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      `${this.slackApiBase}/auth.test`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${xoxbToken}`,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
       },
-    });
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal,
+        label: 'Slack auth.test',
+        errorCode: 'SLACK_HTTP_TIMEOUT',
+      },
+    );
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || data.ok === false) {
       const errStr =
@@ -252,24 +320,55 @@ export class SlackSocketConnector {
   /**
    * Opens outbound zero-public-IP Slack Socket Mode WebSocket via `POST apps.connections.open`.
    */
-  async connectSocketMode(): Promise<{ ok: true; url: string; status: SlackConnectorPublicStatus }> {
+  async connectSocketMode(
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; url: string; status: SlackConnectorPublicStatus }> {
     const { xappToken } = this.requireSecrets();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.closing = false;
-    await this.disconnectSocket();
-    this.closing = false;
+    this.connectionGeneration += 1;
+    const myGen = this.connectionGeneration;
+    await this.teardownActiveSockets();
+    if (this.closing || this.connectionGeneration !== myGen) {
+      throw new ConnectorHttpError(
+        'SLACK_SOCKET_ABORTED',
+        499,
+        'Slack Socket Mode connection cancelled.',
+      );
+    }
 
     // Best-effort auth.test so we know our own botUserId for self-message filtering
     if (!this.vault.getPublicSnapshot().slack.botUserId) {
-      await this.verifyBotIdentity().catch(() => undefined);
+      await this.verifyBotIdentity(signal).catch(() => undefined);
+    }
+    if (this.closing || this.connectionGeneration !== myGen) {
+      throw new ConnectorHttpError(
+        'SLACK_SOCKET_ABORTED',
+        499,
+        'Slack Socket Mode connection cancelled.',
+      );
     }
 
-    const res = await this.fetchImpl(`${this.slackApiBase}/apps.connections.open`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${xappToken}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      `${this.slackApiBase}/apps.connections.open`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${xappToken}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
       },
-    });
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal,
+        label: 'Slack apps.connections.open',
+        errorCode: 'SLACK_HTTP_TIMEOUT',
+      },
+    );
     const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || payload.ok === false || typeof payload.url !== 'string' || !payload.url) {
       const reason =
@@ -285,28 +384,103 @@ export class SlackSocketConnector {
       throw err;
     }
 
+    if (this.closing || this.connectionGeneration !== myGen) {
+      throw new ConnectorHttpError(
+        'SLACK_SOCKET_ABORTED',
+        499,
+        'Slack Socket Mode connection cancelled.',
+      );
+    }
+
     const wsUrl = payload.url;
     await new Promise<void>((resolve, reject) => {
-      const socket = new WebSocket(wsUrl);
+      const socket = this.createWebSocket(wsUrl);
+      this.connectingSocket = socket;
       let settled = false;
 
-      const onOpen = () => {
+      const clearHandshakeTimer = () => {
+        if (handshakeTimer !== null) {
+          clearTimeout(handshakeTimer);
+          handshakeTimer = null;
+        }
+      };
+
+      let handshakeTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        if (settled) return;
         settled = true;
+        handshakeTimer = null;
+        if (this.connectingSocket === socket) {
+          this.connectingSocket = null;
+        }
+        this.vault.setRuntimeSlackSocketConnected(false);
+        try {
+          socket.terminate();
+        } catch {
+          // Ignore terminate error on stalled handshake
+        }
+        const timeoutErr = new ConnectorHttpError(
+          'SLACK_WS_HANDSHAKE_TIMEOUT',
+          504,
+          redactSecretText(
+            `Slack Socket Mode WebSocket handshake timed out after ${this.wsHandshakeTimeoutMs}ms.`,
+          ),
+        );
+        if (!this.closing && this.autoReconnect && this.vault.getPublicSnapshot().slack.connected) {
+          this.scheduleReconnect(timeoutErr);
+        }
+        reject(timeoutErr);
+      }, this.wsHandshakeTimeoutMs);
+
+      const onOpen = () => {
+        if (settled) return;
+        settled = true;
+        clearHandshakeTimer();
+        if (this.connectingSocket === socket) {
+          this.connectingSocket = null;
+        }
+        if (this.closing || this.connectionGeneration !== myGen) {
+          try {
+            socket.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+          reject(
+            new ConnectorHttpError(
+              'SLACK_SOCKET_ABORTED',
+              499,
+              'Slack Socket Mode connection cancelled.',
+            ),
+          );
+          return;
+        }
         this.ws = socket;
+        this.reconnectAttempts = 0;
         this.vault.setRuntimeSlackSocketConnected(true);
         resolve();
       };
 
       const onError = (err: Error) => {
+        const redactedErr = new Error(
+          redactSecretText(err instanceof Error ? err.message : String(err)),
+        );
         if (!settled) {
           settled = true;
+          clearHandshakeTimer();
+          if (this.connectingSocket === socket) {
+            this.connectingSocket = null;
+          }
           this.vault.setRuntimeSlackSocketConnected(false);
-          reject(err);
+          reject(redactedErr);
+          return;
+        }
+        // Post-open socket error: keep listener persistent so Node never throws an uncaught error event.
+        if (this.ws === socket && socket.readyState !== WebSocket.OPEN) {
+          this.vault.setRuntimeSlackSocketConnected(false);
         }
       };
 
       socket.once('open', onOpen);
-      socket.once('error', onError);
+      socket.on('error', onError);
 
       socket.on('message', (rawBuf) => {
         const text =
@@ -319,6 +493,21 @@ export class SlackSocketConnector {
       });
 
       socket.on('close', () => {
+        clearHandshakeTimer();
+        if (this.connectingSocket === socket) {
+          this.connectingSocket = null;
+        }
+        if (!settled) {
+          settled = true;
+          this.vault.setRuntimeSlackSocketConnected(false);
+          reject(
+            new ConnectorHttpError(
+              'SLACK_WS_CLOSED',
+              502,
+              'Slack Socket Mode WebSocket closed before handshake completed.',
+            ),
+          );
+        }
         if (this.ws === socket) {
           this.ws = null;
           this.vault.setRuntimeSlackSocketConnected(false);
@@ -336,13 +525,35 @@ export class SlackSocketConnector {
     };
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer || this.closing) return;
+  private computeReconnectDelayMs(attempt: number): number {
+    const exp = Math.min(attempt, 16);
+    const baseDelay = Math.min(this.reconnectMaxDelayMs, this.reconnectDelayMs * 2 ** exp);
+    if (this.reconnectJitterRatio <= 0) {
+      return Math.max(1, Math.round(baseDelay));
+    }
+    const jitterSpan = baseDelay * this.reconnectJitterRatio;
+    const sample = Math.max(0, Math.min(1, this.randomFn()));
+    const jitterOffset = (sample * 2 - 1) * jitterSpan;
+    return Math.max(1, Math.min(this.reconnectMaxDelayMs, Math.round(baseDelay + jitterOffset)));
+  }
+
+  scheduleReconnect(err?: unknown): void {
+    if (this.reconnectTimer || this.closing || !this.autoReconnect) return;
+    if (!this.vault.getPublicSnapshot().slack.connected) return;
+    if (err !== undefined && isPermanentSlackAuthError(err)) return;
+
+    const delayMs = this.computeReconnectDelayMs(this.reconnectAttempts);
+    this.reconnectAttempts += 1;
+
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.closing || !this.vault.getPublicSnapshot().slack.connected) return;
-      void this.connectSocketMode().catch(() => undefined);
-    }, this.reconnectDelayMs);
+      if (this.closing || !this.autoReconnect || !this.vault.getPublicSnapshot().slack.connected) {
+        return;
+      }
+      void this.connectSocketMode().catch((connectErr) => {
+        this.scheduleReconnect(connectErr);
+      });
+    }, delayMs);
     this.reconnectTimer.unref?.();
   }
 
@@ -500,6 +711,7 @@ export class SlackSocketConnector {
     channel: string;
     text: string;
     threadTs?: string;
+    signal?: AbortSignal;
   }): Promise<{ ok: true; channel: string; ts: string }> {
     const { xoxbToken } = this.requireSecrets();
     const channel = input.channel.trim().replace(/^#/, '');
@@ -514,18 +726,28 @@ export class SlackSocketConnector {
       throw err;
     }
 
-    const res = await this.fetchImpl(`${this.slackApiBase}/chat.postMessage`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${xoxbToken}`,
-        'Content-Type': 'application/json; charset=utf-8',
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      `${this.slackApiBase}/chat.postMessage`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${xoxbToken}`,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify({
+          channel,
+          text,
+          ...(input.threadTs && input.threadTs.trim() ? { thread_ts: input.threadTs.trim() } : {}),
+        }),
       },
-      body: JSON.stringify({
-        channel,
-        text,
-        ...(input.threadTs && input.threadTs.trim() ? { thread_ts: input.threadTs.trim() } : {}),
-      }),
-    });
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal: input.signal,
+        label: 'Slack chat.postMessage',
+        errorCode: 'SLACK_HTTP_TIMEOUT',
+      },
+    );
 
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || data.ok === false) {
@@ -553,6 +775,7 @@ export class SlackSocketConnector {
     channel: string;
     threadTs: string;
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<Array<{ user: string | null; text: string; ts: string }>> {
     const { xoxbToken } = this.requireSecrets();
     const channel = input.channel.trim().replace(/^#/, '');
@@ -580,12 +803,22 @@ export class SlackSocketConnector {
     }
 
     const url = `${this.slackApiBase}/conversations.replies?channel=${encodeURIComponent(channel)}&ts=${encodeURIComponent(threadTs)}&limit=${limit}`;
-    const res = await this.fetchImpl(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${xoxbToken}`,
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      url,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${xoxbToken}`,
+        },
       },
-    });
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal: input.signal,
+        label: 'Slack conversations.replies',
+        errorCode: 'SLACK_HTTP_TIMEOUT',
+      },
+    );
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || data.ok === false) {
       const reason =
@@ -680,11 +913,12 @@ export class SlackSocketConnector {
           required: ['channel', 'threadTs'],
           additionalProperties: false,
         },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
           return await this.readThreadMessages({
             channel: typeof args.channel === 'string' ? args.channel : '',
             threadTs: typeof args.threadTs === 'string' ? args.threadTs : '',
             ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+            signal: ctx.signal,
           });
         },
       },
@@ -716,11 +950,12 @@ export class SlackSocketConnector {
           required: ['channel', 'text'],
           additionalProperties: false,
         },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
           return await this.postThreadReply({
             channel: typeof args.channel === 'string' ? args.channel : '',
             text: typeof args.text === 'string' ? args.text : '',
             ...(typeof args.threadTs === 'string' ? { threadTs: args.threadTs } : {}),
+            signal: ctx.signal,
           });
         },
       },
@@ -745,23 +980,29 @@ export class SlackSocketConnector {
           required: ['channel', 'text'],
           additionalProperties: false,
         },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
           return await this.postThreadReply({
             channel: typeof args.channel === 'string' ? args.channel : '',
             text: typeof args.text === 'string' ? args.text : '',
             ...(typeof args.threadTs === 'string' ? { threadTs: args.threadTs } : {}),
+            signal: ctx.signal,
           });
         },
       },
     ];
   }
 
-  async disconnectSocket(): Promise<void> {
-    this.closing = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+  private async teardownActiveSockets(): Promise<void> {
+    const connecting = this.connectingSocket;
+    this.connectingSocket = null;
+    if (connecting && connecting !== this.ws) {
+      try {
+        connecting.terminate();
+      } catch {
+        // Ignore terminate error
+      }
     }
+
     const socket = this.ws;
     this.ws = null;
     this.vault.setRuntimeSlackSocketConnected(false);
@@ -794,6 +1035,17 @@ export class SlackSocketConnector {
         done();
       }
     });
+  }
+
+  async disconnectSocket(): Promise<void> {
+    this.closing = true;
+    this.connectionGeneration += 1;
+    this.reconnectAttempts = 0;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    await this.teardownActiveSockets();
   }
 
   async disconnect(): Promise<SlackConnectorPublicStatus> {
