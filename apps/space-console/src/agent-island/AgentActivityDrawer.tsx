@@ -749,14 +749,7 @@ export function AgentActivityDrawer({
   }, [rawCompactTitle, compactTitle, isVisuallyWorking, runningCodeModeEntry?.phaseTitle, latestPhaseTitle]);
 
   const compactBadge =
-    managedStepBadge ??
-    (runningEntry?.planStepIndex && runningEntry?.planTotalSteps
-      ? `${runningEntry.planStepIndex}/${runningEntry.planTotalSteps}`
-      : liveHierarchies[0]?.plan
-        ? `${liveHierarchies[0].plan.currentStepIndex}/${liveHierarchies[0].plan.totalSteps}`
-        : entries.length > 0
-          ? String(entries.length)
-          : null);
+    managedStepBadge ?? (entries.length > 0 ? String(entries.length) : null);
 
   const stopActionHandler =
     managedRunning && onStopManaged ? onStopManaged : onPauseAgent;

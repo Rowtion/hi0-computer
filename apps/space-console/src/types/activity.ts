@@ -41,18 +41,6 @@ export type LiveTracePhaseKind =
   | 'takeover'
   | 'custom';
 
-export interface LiveTracePlanStep {
-  index: number;
-  title: string;
-  status: 'pending' | 'active' | 'done' | 'error';
-}
-
-export interface LiveTracePlan {
-  steps: LiveTracePlanStep[];
-  currentStepIndex: number;
-  totalSteps: number;
-}
-
 export interface LiveTracePhase {
   id: string;
   index: number;
@@ -88,7 +76,6 @@ export interface LiveActivityHierarchy {
   turnStartedAt: number;
   turnElapsedMs: number;
   turnStatus: 'running' | 'ok' | 'error' | 'blocked';
-  plan?: LiveTracePlan;
   phases: LiveTracePhase[];
   activePhaseId?: string;
   stepCount: number;
@@ -111,8 +98,6 @@ export interface LiveActivityEntry {
   phaseTitle?: string;
   phaseStepCount?: number;
   phaseElapsedMs?: number;
-  planStepIndex?: number;
-  planTotalSteps?: number;
   tier: ActionTier;
   tool: string;
   summary: string;
