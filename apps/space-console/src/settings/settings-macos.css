@@ -1559,6 +1559,44 @@
   line-height: 1.4;
 }
 
+.hi0-macset__uninstall-error-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hi0-macset__uninstall-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hi0-macset__error-details {
+  font-size: 11px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__error-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.hi0-macset__error-details pre {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--hi0-canvas);
+  border: 1px solid var(--hi0-border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow: auto;
+}
+
 .hi0-macset__uninstall-done {
   font-size: 12px;
   font-weight: 520;

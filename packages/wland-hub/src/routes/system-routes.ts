@@ -12,6 +12,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join } from 'node:path';
 import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
+import { sendApiError } from '../api-error.js';
 import type { MacAppUpdater } from '../app-updater.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
 import type { HostEgressProxy } from '../egress-proxy.js';
@@ -834,9 +835,10 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'POST' && url.pathname === '/api/system/update-apply') {
       if (!deps.appUpdater.canSelfUpdate()) {
-        deps.sendJson(res, 400, {
-          ok: false,
+        sendApiError(deps.sendJson, res, 400, {
+          errorCode: 'UPDATE_UNSUPPORTED_RUNTIME',
           error: 'In-app self-update is only supported in an installed Hi0 Computer app',
+          retryable: false,
         });
         return true;
       }
@@ -844,9 +846,16 @@ export function createSystemRouteHandler(deps: {
         const updater = deps.appUpdater.applyUpdateAndRestart();
         deps.sendJson(res, 200, { ok: true, updater });
       } catch (err) {
-        deps.sendJson(res, 400, {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
+        const notReady =
+          err instanceof Error && /no verified staged update/i.test(err.message);
+        sendApiError(deps.sendJson, res, notReady ? 400 : 500, {
+          errorCode: notReady ? 'UPDATE_NOT_READY' : 'UPDATE_APPLY_FAILED',
+          error: notReady
+            ? 'No verified update is ready to apply'
+            : 'Failed to apply the staged update',
+          retryable: !notReady,
+          cause: err,
+          context: 'POST /api/system/update-apply',
         });
       }
       return true;
@@ -857,9 +866,12 @@ export function createSystemRouteHandler(deps: {
         const plan = await inspectUninstallPlan(deps.buildUninstallerDeps());
         deps.sendJson(res, 200, { ok: true, plan });
       } catch (err) {
-        deps.sendJson(res, 500, {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
+        sendApiError(deps.sendJson, res, 500, {
+          errorCode: 'UNINSTALL_PLAN_FAILED',
+          error: 'Failed to inspect local uninstall plan',
+          retryable: true,
+          cause: err,
+          context: 'GET /api/system/uninstall-plan',
         });
       }
       return true;
@@ -867,14 +879,19 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'POST' && url.pathname === '/api/system/uninstall') {
       if (uninstallInFlight) {
-        deps.sendJson(res, 409, { ok: false, error: 'Uninstall is already in progress' });
+        sendApiError(deps.sendJson, res, 409, {
+          errorCode: 'UNINSTALL_IN_PROGRESS',
+          error: 'Uninstall is already in progress',
+          retryable: true,
+        });
         return true;
       }
       const body = await deps.readJsonBody(req);
       if (body.confirm !== true) {
-        deps.sendJson(res, 400, {
-          ok: false,
+        sendApiError(deps.sendJson, res, 400, {
+          errorCode: 'UNINSTALL_CONFIRM_REQUIRED',
           error: 'Explicit confirm: true is required to uninstall Hi0 Computer',
+          retryable: false,
         });
         return true;
       }
@@ -912,15 +929,28 @@ export function createSystemRouteHandler(deps: {
             deps.setCurrentSpaceState(deps.spaceConfig.getState());
           }
         }
-        deps.sendJson(res, result.ok ? 200 : 500, {
-          ok: result.ok,
-          result,
-          ...(result.errors.length > 0 ? { error: result.errors.join('; ') } : {}),
-        });
+        if (result.ok) {
+          deps.sendJson(res, 200, {
+            ok: true,
+            result,
+          });
+        } else {
+          sendApiError(deps.sendJson, res, 500, {
+            errorCode: 'UNINSTALL_PARTIAL_FAILURE',
+            error: 'Some components could not be removed',
+            retryable: true,
+            cause: result.errors.join('; ') || 'Uninstall returned ok=false',
+            context: 'POST /api/system/uninstall',
+            extra: { result },
+          });
+        }
       } catch (err) {
-        deps.sendJson(res, 500, {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
+        sendApiError(deps.sendJson, res, 500, {
+          errorCode: 'UNINSTALL_FAILED',
+          error: 'Failed to execute uninstall',
+          retryable: true,
+          cause: err,
+          context: 'POST /api/system/uninstall',
         });
       } finally {
         uninstallInFlight = false;

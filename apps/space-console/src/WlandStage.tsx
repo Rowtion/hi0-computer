@@ -14,6 +14,7 @@ import wasmUrl from 'wland/wland.wasm?url';
 import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
+import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
 import {
   findMatchingWindows,
@@ -3511,7 +3512,13 @@ export function WlandStage({
       containerReady &&
       containerRef.current
         ? createPortal(
-            <Hi0BrowserWindow
+            <SurfaceErrorBoundary
+              surfaceName={t('errorBoundary.surfaceBrowser')}
+              presentation="overlay"
+              resetKey={browserActiveTabId ?? ''}
+              onClose={() => closeHostBrowser()}
+            >
+              <Hi0BrowserWindow
               tabs={hasBrowserWindow && !browserMinimized ? apiBrowserTabs : []}
               activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
               rect={browserRect}
@@ -3598,7 +3605,8 @@ export function WlandStage({
                 wlandRef.current?.input.blur();
               }}
               onWaylandProjectionChange={applyWaylandCanvasProjection}
-            />,
+            />
+            </SurfaceErrorBoundary>,
             containerRef.current,
           )
         : null}

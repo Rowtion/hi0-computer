@@ -686,7 +686,7 @@ export function SettingsModal({
                                 : upPhase === 'applying'
                                   ? t('settings.update.restarting')
                                   : upPhase === 'error'
-                                    ? t('settings.update.failed')
+                                    ? inAppUpdater?.error || t('settings.update.failed')
                                     : updateInfo?.updateAvailable && updateInfo.latestVersion
                                       ? t('settings.update.availableVersion', {
                                           version: updateInfo.latestVersion,
@@ -725,6 +725,22 @@ export function SettingsModal({
                                     onClick={() => void applyInAppUpdate()}
                                   >
                                     {t('settings.update.restartAction')}
+                                  </Button>
+                                ) : canSelf && upPhase === 'error' && inAppUpdater?.retryable ? (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => {
+                                      if (inAppUpdater.stagedAppPath) {
+                                        void applyInAppUpdate();
+                                      } else if (updateInfo) {
+                                        void startInAppUpdate(updateInfo);
+                                      } else {
+                                        void handleCheckUpdate(true);
+                                      }
+                                    }}
+                                  >
+                                    {t('errorBoundary.retry')}
                                   </Button>
                                 ) : hasAvail && updateInfo ? (
                                   canSelf ? (
@@ -800,6 +816,12 @@ export function SettingsModal({
                                 )}
                               </div>
                             </div>
+                            {upPhase === 'error' && inAppUpdater?.errorDetail ? (
+                              <details className="hi0-macset__error-details">
+                                <summary>{t('errorBoundary.detailsShow')}</summary>
+                                <pre>{inAppUpdater.errorDetail}</pre>
+                              </details>
+                            ) : null}
                             {hasAvail && updateInfo?.notes ? (
                               <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
                             ) : null}
