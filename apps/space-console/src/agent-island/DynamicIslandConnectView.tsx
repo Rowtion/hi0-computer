@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
+import { Button } from '../ui';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
@@ -438,8 +439,10 @@ export function DynamicIslandConnectView({
               <span>{t('drawer.connect.customDiscard')}</span>
             </button>
           ) : onManageInSettings ? (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
               className="hi0-di-connect__manage"
               onClick={() => {
                 onClose();
@@ -448,7 +451,7 @@ export function DynamicIslandConnectView({
             >
               <Settings size={13.5} aria-hidden="true" />
               <span>{t('drawer.connect.manageInSettings')}</span>
-            </button>
+            </Button>
           ) : (
             <span />
           )}
@@ -673,8 +676,10 @@ export function DynamicIslandConnectView({
 
       <div className="hi0-di-connect__foot">
         {onManageInSettings ? (
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             className="hi0-di-connect__manage"
             onClick={() => {
               onClose();
@@ -683,7 +688,7 @@ export function DynamicIslandConnectView({
           >
             <Settings size={13.5} aria-hidden="true" />
             <span>{t('drawer.connect.manageInSettings')}</span>
-          </button>
+          </Button>
         ) : (
           <span />
         )}

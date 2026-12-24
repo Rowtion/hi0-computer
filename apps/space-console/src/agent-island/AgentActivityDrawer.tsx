@@ -25,6 +25,7 @@ import { OutputFileIcon } from '../components/OutputFileIcon';
 import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { formatByteSize } from '../native-apps/activity-helpers';
@@ -41,7 +42,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Tooltip } from '../ui';
+import { Button, Tooltip } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import {
   DynamicIslandConnectView,
@@ -67,6 +68,8 @@ export interface AgentActivityDrawerProps {
   /** When true, keeps the top area clean during normal idle & built-in Agent runs; surfaces only on Needs You / Blocked / Paused / Locked / Toast / Open. */
   ambientHidden?: boolean;
   handoffActive?: boolean;
+  /** When true, a fullscreen workspace panel (Activity / Outputs / Quick Look) is open beneath the island. */
+  fullscreenOverlayActive?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   requestedTab?: { tab: 'stream' | 'outputs' | 'connect'; seq: number } | null;
@@ -117,13 +120,6 @@ export interface AgentActivityDrawerProps {
   onOpenOutput: (path: string) => void;
   onViewOutputs?: () => void;
   onExpandWindow?: (initialView?: 'stream' | 'gallery') => void;
-  toasts?: ReadonlyArray<{
-    id: string;
-    title: string;
-    body?: string;
-    tone: 'info' | 'success' | 'warning';
-  }>;
-  onDismissToast?: (id: string) => void;
 }
 
 const DRAWER_FILE_PREVIEW_LIMIT = 12;
@@ -232,6 +228,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   embedMode = false,
   ambientHidden = false,
   handoffActive = false,
+  fullscreenOverlayActive = false,
   open,
   onOpenChange,
   requestedTab,
@@ -273,8 +270,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   onViewOutputs,
   onExpandWindow,
   liveHierarchies: liveHierarchiesProp,
-  toasts = [],
-  onDismissToast,
 }: AgentActivityDrawerProps) {
   const { t, tp, locale } = useI18n();
   const { notifyWarning } = useActionFeedback();
@@ -577,6 +572,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                 ? 'unconnected'
                 : 'ready';
 
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => onOpenChange(false));
+
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -584,14 +581,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
       if (islandRef.current && target && islandRef.current.contains(target)) return;
       onOpenChange(false);
     };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') onOpenChange(false);
-    };
     window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open, onOpenChange]);
 
@@ -797,7 +789,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     isBlocked,
     isPaused,
     isLockedMode,
-    toastCount: toasts.length,
+    toastCount: 0,
   });
 
   if (!shouldRenderIsland) {
@@ -810,6 +802,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
       className="hi0-di-anchor arc-ui"
       data-open={open ? 'true' : undefined}
       data-handoff-active={handoffActive ? 'true' : undefined}
+      data-fullscreen-overlay={fullscreenOverlayActive ? 'true' : undefined}
       role="region"
       aria-label={t('drawer.islandAria')}
       onWheel={(ev) => ev.stopPropagation()}
@@ -819,6 +812,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
           <m.div
             layout={!reducedMotion}
             className="hi0-di-shell"
+            data-hi0-scope="dark-obsidian"
             data-state={islandState}
             data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
             data-serene={isSereneIdle ? 'true' : undefined}
@@ -828,7 +822,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
               width: targetWidth,
               height: targetHeight,
               borderRadius: targetRadius,
-              maxWidth: 'calc(100vw - 28px)',
+              maxWidth:
+                fullscreenOverlayActive && !open
+                  ? 'min(340px, calc(100vw - 28px))'
+                  : 'calc(100vw - 28px)',
             }}
             transition={{ layout: diSpring }}
           >
@@ -1262,14 +1259,17 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                         </Tooltip>
                       ) : null}
                       <Tooltip content={t('common.close')}>
-                        <button
+                        <Button
                           type="button"
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
                           className="hi0-di-micro-btn"
                           aria-label={t('common.close')}
                           onClick={() => onOpenChange(false)}
                         >
                           <X size={12.5} aria-hidden="true" />
-                        </button>
+                        </Button>
                       </Tooltip>
                     </div>
                   </div>
@@ -1525,43 +1525,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                 )}
               </m.button>
             ) : null}
-          </AnimatePresence>
-        </div>
-
-        <div className="hi0-di-toast-tray" aria-live="polite" aria-label={t('desktop.notifications.aria')}>
-          <AnimatePresence initial={false}>
-            {toasts.map((toast) => (
-              <m.div
-                key={toast.id}
-                layout={reducedMotion ? false : 'position'}
-                className="hi0-di-toast"
-                data-tone={toast.tone}
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -12, scale: 0.94 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -10, scale: 0.92 }}
-                transition={
-                  reducedMotion
-                    ? { duration: 0.1 }
-                    : { type: 'spring', stiffness: 380, damping: 30, mass: 0.78 }
-                }
-              >
-                <span className="hi0-di-toast__dot" data-tone={toast.tone} aria-hidden="true" />
-                <div className="hi0-di-toast__copy">
-                  <strong className="hi0-di-toast__title">{toast.title}</strong>
-                  {toast.body ? <span className="hi0-di-toast__body">{toast.body}</span> : null}
-                </div>
-                {onDismissToast ? (
-                  <button
-                    type="button"
-                    className="hi0-di-micro-btn"
-                    aria-label={t('notifications.closeAria')}
-                    onClick={() => onDismissToast(toast.id)}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                ) : null}
-              </m.div>
-            ))}
           </AnimatePresence>
         </div>
       </div>

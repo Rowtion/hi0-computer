@@ -5,7 +5,7 @@
   top: 18px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 4250;
+  z-index: var(--hi0-z-dynamic-island, var(--z-island, 4340));
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -18,7 +18,8 @@
   z-index: 4380;
 }
 
-.hi0-di-anchor[data-handoff-active='true'] {
+.hi0-di-anchor[data-handoff-active='true'],
+.hi0-di-anchor[data-fullscreen-overlay='true'] {
   top: 64px;
 }
 
@@ -26,8 +27,18 @@
   top: calc(var(--hi0-win-caption-height) + 6px);
 }
 
+:root[data-hi0-shell='windows'] .hi0-di-anchor[data-fullscreen-overlay='true'] {
+  top: calc(var(--hi0-win-caption-height) + 48px);
+}
+
 :root[data-hi0-shell='windows'] .hi0-di-anchor[data-handoff-active='true'] {
   top: calc(var(--hi0-win-caption-height) + 58px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-di-anchor {
+    transition: none;
+  }
 }
 
 .hi0-di-cluster {
@@ -47,7 +58,7 @@
   pointer-events: none;
 }
 
-/* Foreground crisp obsidian Dynamic Island Shell */
+/* Foreground crisp obsidian Dynamic Island Shell (tokens scoped via [data-hi0-scope="dark-obsidian"] in generated-tokens.css) */
 .hi0-di-shell {
   position: relative;
   z-index: 2;
@@ -55,38 +66,11 @@
   pointer-events: auto;
   overflow: hidden;
   border: none;
-  background:
-    radial-gradient(75% 85% at 50% -18%, rgb(196 226 248 / 5.5%), transparent 70%),
-    linear-gradient(180deg, #0e1219 0%, #090b0f 100%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 12%),
-    inset 0 0 0 1px rgb(255 255 255 / 7%),
-    0 0 0 0.5px rgb(0 0 0 / 78%),
-    0 12px 32px rgb(0 0 0 / 48%),
-    0 28px 68px rgb(0 0 0 / 44%);
-  color: #eef3f9;
+  background: var(--hi0-obsidian-bg);
+  box-shadow: var(--hi0-obsidian-shadow);
+  color: var(--hi0-obsidian-ink);
   will-change: transform;
   transition: background-color 240ms ease, box-shadow 260ms ease, color 220ms ease;
-
-  /* Scope dark-obsidian Abyss v2.2 tokens (WCAG AA >= 4.5:1) so ActivityTimeline & Outputs inside look crisp in both Light & Dark OS themes */
-  --hi0-card: #0b0e13;
-  --hi0-overlay: #11161d;
-  --hi0-sunken: rgba(255, 255, 255, 0.06);
-  --hi0-control-hover: rgba(255, 255, 255, 0.1);
-  --hi0-ink: #eaf0f7;
-  --hi0-ink-strong: #ffffff;
-  --hi0-ink-secondary: #a1b0c2;
-  --hi0-ink-tertiary: #8596aa;
-  --hi0-border-subtle: rgba(196, 226, 248, 0.06);
-  --hi0-border: rgba(196, 226, 248, 0.11);
-  --hi0-border-strong: rgba(196, 226, 248, 0.18);
-  --hi0-accent: #2474db;
-  --hi0-accent-text: #58a0f8;
-  --hi0-accent-soft: rgba(36, 116, 219, 0.16);
-  --hi0-danger: #f06060;
-  --hi0-danger-soft: rgba(240, 96, 96, 0.14);
-  --hi0-warning: #eca032;
-  --hi0-success: #2ea86a;
 }
 
 .hi0-di-shell svg,
@@ -555,13 +539,13 @@
 .hi0-di-tab__agent-dot {
   width: 6px;
   height: 6px;
-  border-radius: 999px;
-  background: #34d399;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-success);
   flex-shrink: 0;
 }
 
 .hi0-di-tab__agent-count {
-  color: #34d399;
+  color: var(--hi0-success);
   font-size: 11px;
   font-weight: 600;
 }
@@ -655,13 +639,28 @@
   white-space: nowrap;
 }
 
-/* Unified Dynamic Island Toast Capsules (birthed smoothly beneath the island) */
+/* Dedicated Top-Level Desktop Toast Layer (always visible above overlays & dialogs) */
 .hi0-di-toast-tray {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-toast, 5500);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
   pointer-events: none;
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+  transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hi0-di-toast-tray[data-offset='island'] {
+  top: 66px;
+}
+
+.hi0-di-toast-tray[data-offset='handoff'] {
+  top: 72px;
 }
 
 .hi0-di-toast {
@@ -1368,21 +1367,21 @@
 }
 
 .hi0-di-orb-badge--upgrade {
-  background: #f59e0b;
-  color: #1c1204;
+  background: var(--hi0-warning);
+  color: var(--hi0-canvas);
 }
 
 .hi0-di-orb-item[data-upgrade='true'] .hi0-di-orb-circle {
   box-shadow:
-    0 0 0 2px #f59e0b,
-    0 8px 20px rgb(245 158 11 / 24%);
+    0 0 0 2px var(--hi0-warning),
+    0 8px 20px var(--hi0-warning-soft);
 }
 
 .hi0-di-orb-upgrade-tag {
   font-size: 10px;
   font-weight: 560;
   line-height: 1.2;
-  color: #fbbf24;
+  color: var(--hi0-warning);
   margin-top: -3px;
 }
 
@@ -1448,7 +1447,7 @@
   background: transparent;
   padding: 4px 6px;
   margin-left: -6px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--hi0-ink-secondary);
   font-family: inherit;
   font-size: 12px;
@@ -1489,14 +1488,14 @@
 }
 
 .hi0-di-connect__done[data-variant='skip'] {
-  background: rgba(255, 255, 255, 0.1);
-  color: #e2e8f0;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--hi0-control);
+  color: var(--hi0-ink);
+  border: 1px solid var(--hi0-border-subtle);
 }
 
 .hi0-di-connect__done[data-variant='skip']:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.16);
-  color: #ffffff;
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
 }
 
 .hi0-di-connect__done:hover:not(:disabled) {
@@ -1749,29 +1748,6 @@
 
 :root[data-theme='light'] .hi0-di-connect__done:hover:not(:disabled) {
   background: #242933;
-}
-
-:root[data-theme='light'] .hi0-di-connect__done[data-variant='skip'] {
-  background: #efeff2;
-  color: #1c1f26;
-  border-color: rgba(17, 19, 24, 0.12);
-}
-
-:root[data-theme='light'] .hi0-di-connect__done[data-variant='skip']:hover:not(:disabled) {
-  background: #e4e5ea;
-  color: #111318;
-}
-
-:root[data-theme='light'] .hi0-di-tab__agent-dot {
-  background: #16803f;
-}
-
-:root[data-theme='light'] .hi0-di-tab__agent-count {
-  color: #16803f;
-}
-
-:root[data-theme='light'] .hi0-di-orb-upgrade-tag {
-  color: #b45309;
 }
 
 :root[data-theme='light'] .hi0-di-custom__code {

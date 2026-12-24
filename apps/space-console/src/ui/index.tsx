@@ -17,6 +17,7 @@ import {
   type SelectProps,
 } from "../components/arc/select/select";
 import { Switch as BaseSwitch } from "../components/arc/switch/switch";
+import { Checkbox as BaseCheckbox } from "../components/arc/checkbox/checkbox";
 import { EmptyState as BaseEmptyState } from "../components/arc/empty-state/empty-state";
 import BaseSegmentedControl from "../components/arc/segmented-control/segmented-control";
 import {
@@ -97,6 +98,10 @@ export function Switch(props: ComponentProps<typeof BaseSwitch>) {
       <BaseSwitch {...props} />
     </div>
   );
+}
+
+export function Checkbox({ className, ...props }: ComponentProps<typeof BaseCheckbox>) {
+  return <BaseCheckbox {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
 }
 
 export function SegmentedControl(props: ComponentProps<typeof BaseSegmentedControl>) {

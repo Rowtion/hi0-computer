@@ -3,12 +3,8 @@
 .hi0-macset-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 4450;
-  display: grid;
-  place-items: center;
-  padding: 58px 18px 88px;
+  z-index: 5000;
   background: rgb(15 26 38 / 0.24);
-  animation: hi0-macset-fade 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -22,20 +18,18 @@
 }
 
 .hi0-macset-shell {
-  position: relative;
   width: min(588px, calc(100vw - 28px));
   height: auto;
   max-height: min(740px, calc(100vh - 64px));
   padding: 0;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background: var(--hi0-canvas, #f9f9fa);
+  background: var(--hi0-canvas);
   border: 1px solid var(--hi0-border-strong);
   box-shadow: var(--hi0-shadow-float);
   color: var(--hi0-ink);
-  animation: hi0-macset-rise 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
   /* Bridge shared onboarding flow-step tokens (--ob-*) inside Settings (Cloud & Abyss) */
   --ob-surface: var(--hi0-sunken);
   --ob-card-bg: var(--hi0-card);
