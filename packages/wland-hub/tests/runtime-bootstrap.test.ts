@@ -299,6 +299,316 @@ test('Hub server exposes GET /api/system/bootstrap and POST /api/system/bootstra
   }
 });
 
+test('RuntimeBootstrapManager transitions to error phase when getEngineDiagnostics throws and recovers on retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-diag-err-'));
+  let attempt = 0;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    async getEngineDiagnostics() {
+      attempt += 1;
+      if (attempt === 1) {
+        throw 'diagnostics daemon crashed';
+      }
+      return { available: true };
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({ driver, cacheDir: dir });
+    const failed = await mgr.start();
+    assert.equal(failed.phase, 'error');
+    assert.equal(failed.ready, false);
+    assert.equal(failed.canRetry, true);
+    assert.equal(failed.errorCode, 'ENGINE_START_FAILED');
+    assert.equal(failed.speedBps, 0);
+    assert.equal(failed.etaSec, null);
+    assert.ok(failed.error?.includes('diagnostics daemon crashed'));
+
+    const recovered = await mgr.start({ forceRetry: true });
+    assert.equal(recovered.phase, 'ready');
+    assert.equal(recovered.ready, true);
+    assert.equal(recovered.error, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager transitions to error phase when checkContainerCli throws and recovers on retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-cli-err-'));
+  let attempt = 0;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error('EACCES spawning container cli');
+      }
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({ driver, cacheDir: dir });
+    const failed = await mgr.start();
+    assert.equal(failed.phase, 'error');
+    assert.equal(failed.ready, false);
+    assert.equal(failed.canRetry, true);
+    assert.equal(failed.errorCode, 'ENGINE_START_FAILED');
+    assert.equal(failed.speedBps, 0);
+    assert.equal(failed.etaSec, null);
+    assert.ok(failed.error?.includes('EACCES spawning container cli'));
+
+    const recovered = await mgr.start({ forceRetry: true });
+    assert.equal(recovered.phase, 'ready');
+    assert.equal(recovered.ready, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager transitions to error phase when hasImage throws and recovers on retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-hasimg-err-'));
+  let attempt = 0;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error('image store locked');
+      }
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({ driver, cacheDir: dir });
+    const failed = await mgr.start();
+    assert.equal(failed.phase, 'error');
+    assert.equal(failed.ready, false);
+    assert.equal(failed.canRetry, true);
+    assert.equal(failed.errorCode, 'ENGINE_START_FAILED');
+    assert.equal(failed.speedBps, 0);
+    assert.equal(failed.etaSec, null);
+    assert.ok(failed.error?.includes('image store locked'));
+
+    const recovered = await mgr.start({ forceRetry: true });
+    assert.equal(recovered.phase, 'ready');
+    assert.equal(recovered.ready, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager transitions to error phase when mkdirSync fails for cacheDir', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-mkdir-err-'));
+  const blockerFile = join(dir, 'not-a-directory');
+  writeFileSync(blockerFile, 'blocker');
+  const blockedCacheDir = join(blockerFile, 'cache');
+
+  const payload = Buffer.from('hi0-mkdir-test-payload', 'utf8');
+  const fixture = await startFixtureServer(payload);
+
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return false;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: blockedCacheDir,
+      manifestUrl: `${fixture.baseUrl}/manifest.json`,
+    });
+    const failed = await mgr.start();
+    assert.equal(failed.phase, 'error');
+    assert.equal(failed.ready, false);
+    assert.equal(failed.canRetry, true);
+    assert.equal(failed.errorCode, 'DOWNLOAD_FAILED');
+    assert.equal(failed.speedBps, 0);
+    assert.equal(failed.etaSec, null);
+    assert.ok(failed.error && !failed.error.includes('undefined'));
+  } finally {
+    await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager transitions to error phase when computeFileSha256 throws and recovers on retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-sha-err-'));
+  const payload = Buffer.from('hi0-sha256-throw-payload-'.repeat(256), 'utf8');
+  const fixture = await startFixtureServer(payload);
+  const partPath = join(dir, 'hi0-runtime_v1-arm64.tar.part');
+  let sabotaged = false;
+
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return false;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl: `${fixture.baseUrl}/manifest.json`,
+      onChange(snap) {
+        if (snap.phase === 'verifying' && !sabotaged) {
+          sabotaged = true;
+          rmSync(partPath, { force: true });
+        }
+      },
+    });
+    const failed = await mgr.start();
+    assert.equal(failed.phase, 'error');
+    assert.equal(failed.ready, false);
+    assert.equal(failed.canRetry, true);
+    assert.equal(failed.errorCode, 'CHECKSUM_MISMATCH');
+    assert.equal(failed.speedBps, 0);
+    assert.equal(failed.etaSec, null);
+    assert.ok(failed.error && !failed.error.includes('undefined'));
+
+    const recovered = await mgr.start({ forceRetry: true });
+    assert.equal(recovered.phase, 'ready');
+    assert.equal(recovered.ready, true);
+  } finally {
+    await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager ignores late rejection after cancel() and resetToIdle()', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-stale-err-'));
+  let rejectDiag!: (reason?: unknown) => void;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    getEngineDiagnostics() {
+      return new Promise((_, reject) => {
+        rejectDiag = reject;
+      });
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({ driver, cacheDir: dir });
+    const runPromise = mgr.start();
+    assert.equal(mgr.getSnapshot().phase, 'checking');
+
+    // Cancel and reject while stale: state must not transition to 'error'
+    mgr.cancel();
+    rejectDiag(new Error('late diagnostics error'));
+    await runPromise;
+    assert.equal(mgr.getSnapshot().phase, 'checking');
+    assert.equal(mgr.getSnapshot().error, null);
+
+    // Also verify resetToIdle() prevents stale rejection from overwriting 'idle'
+    const runPromise2 = mgr.start();
+    mgr.resetToIdle();
+    rejectDiag(new Error('late error after reset'));
+    await runPromise2;
+    assert.equal(mgr.getSnapshot().phase, 'idle');
+    assert.equal(mgr.getSnapshot().error, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager top-level fallback catches unexpected non-Error exceptions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-fallback-err-'));
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    async getEngineDiagnostics() {
+      return {
+        get available(): boolean {
+          throw undefined;
+        },
+      };
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({ driver, cacheDir: dir });
+    const failed = await mgr.start();
+    assert.equal(failed.phase, 'error');
+    assert.equal(failed.ready, false);
+    assert.equal(failed.canRetry, true);
+    assert.equal(failed.errorCode, 'ENGINE_START_FAILED');
+    assert.equal(failed.speedBps, 0);
+    assert.equal(failed.etaSec, null);
+    assert.ok(failed.error?.includes('意外错误'));
+    assert.ok(!failed.error?.includes('undefined'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('RuntimeBootstrapManager reuses verified cached archive with zero archive fetches on retry after IMPORT_FAILED (fresh install and upgrade)', async () => {
   for (const mode of ['fresh', 'upgrade'] as const) {
     const dir = mkdtempSync(join(tmpdir(), `hi0-bs-retry-${mode}-`));
