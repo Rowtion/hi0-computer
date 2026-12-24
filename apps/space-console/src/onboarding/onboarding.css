@@ -1427,6 +1427,81 @@
   pointer-events: none;
 }
 
+.hi0-os-ob__bg-btn {
+  height: 44px;
+  min-width: 210px;
+  padding: 0 24px;
+  border-radius: 999px;
+  border: 1px solid var(--ob-hairline);
+  background: var(--ob-card-bg);
+  color: var(--ob-ink-strong);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 520;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.hi0-os-ob__bg-btn:hover:not(:disabled) {
+  background: var(--ob-ghost-hover);
+}
+
+.hi0-os-ob__bg-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.hi0-os-ob__bg-btn:focus-visible {
+  outline: 2px solid var(--hi0-accent, #1868c4);
+  outline-offset: 2px;
+}
+
+.hi0-os-ob__bg-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.hi0-os-ob__inline-connect {
+  margin-top: 8px;
+  padding: 16px 26px 20px;
+  border-top: 1px solid var(--ob-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hi0-os-ob__inline-connect-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hi0-os-ob__inline-connect-title {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--ob-ink-muted);
+}
+
+.hi0-os-ob__orb-grid--inline {
+  gap: 12px 10px;
+  padding: 2px 0;
+}
+
+.hi0-os-ob__orb-grid--inline .hi0-os-ob__orb-tile {
+  width: 120px;
+  min-block-size: 92px;
+  padding: 4px 2px;
+}
+
+.hi0-os-ob__orb-grid--inline .hi0-os-ob__orb {
+  width: 52px;
+  height: 52px;
+}
+
 .hi0-os-ob__ws {
   font-size: 13.5px;
   color: var(--ob-ink-faint);

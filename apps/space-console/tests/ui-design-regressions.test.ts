@@ -219,9 +219,115 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
         bootstrap: { phase: 'downloading', imagePresent: true },
       },
     }),
-    'open',
-    'Upgrading an existing image during downloading/verifying/importing must keep onboarding progress card open',
+    'recover',
+    'Initialized spaces during downloading/verifying/importing must route to non-blocking desktop recovery',
   );
+  assert.equal(
+    resolveOnboardingFromServer({
+      space: { ok: true, initialized: true },
+      status: {
+        ok: true,
+        vm: { waylandReady: false, vmRunning: false },
+        bootstrap: { phase: 'error', imagePresent: false },
+      },
+    }),
+    'recover',
+    'Initialized spaces with failed bootstrap must route to desktop recovery instead of full-screen onboarding',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      space: { ok: true, initialized: true },
+      status: {
+        ok: true,
+        vm: { waylandReady: false, vmRunning: false },
+        bootstrap: { phase: 'unknown', imagePresent: false },
+      },
+    }),
+    'recover',
+    'Initialized spaces with missing runtime image must route to desktop recovery',
+  );
+
+  // RuntimeRecoveryBanner renders progress, Retry, Open Settings, and error alert with zero blur
+  const { RuntimeRecoveryBanner } = await import('../src/onboarding/RuntimeRecoveryBanner');
+  const recoveryProgressHtml = renderToStaticMarkup(
+    React.createElement(RuntimeRecoveryBanner, {
+      active: true,
+      initialSnapshot: {
+        phase: 'downloading',
+        ready: false,
+        downloadedBytes: 332 * 1024 * 1024,
+        totalBytes: 520 * 1024 * 1024,
+        percent: 64,
+        error: null,
+      },
+      onOpenSettings: () => undefined,
+      onReady: () => undefined,
+    }),
+  );
+  assert.match(recoveryProgressHtml, /data-testid="runtime-recovery-banner"/);
+  assert.match(recoveryProgressHtml, /64%/);
+  assert.match(recoveryProgressHtml, /332 MB \/ 520 MB/);
+  assert.match(recoveryProgressHtml, /data-action="recovery-retry"/);
+  assert.match(recoveryProgressHtml, /data-action="recovery-open-settings"/);
+
+  const recoveryErrorHtml = renderToStaticMarkup(
+    React.createElement(RuntimeRecoveryBanner, {
+      active: true,
+      initialSnapshot: {
+        phase: 'error',
+        ready: false,
+        downloadedBytes: 0,
+        totalBytes: 520 * 1024 * 1024,
+        percent: 0,
+        error: 'Network timeout while fetching image',
+      },
+      onOpenSettings: () => undefined,
+      onReady: () => undefined,
+    }),
+  );
+  assert.match(recoveryErrorHtml, /data-error="true"/);
+  assert.match(recoveryErrorHtml, /role="alert"/);
+  assert.match(recoveryErrorHtml, /Network timeout while fetching image/);
+
+  const recoveryResetHtml = renderToStaticMarkup(
+    React.createElement(RuntimeRecoveryBanner, {
+      active: true,
+      resetting: true,
+      initialSnapshot: {
+        phase: 'downloading',
+        ready: false,
+        downloadedBytes: 100 * 1024 * 1024,
+        totalBytes: 520 * 1024 * 1024,
+        percent: 20,
+        error: null,
+      },
+      onOpenSettings: () => undefined,
+      onReady: () => undefined,
+    }),
+  );
+  assert.equal(recoveryResetHtml, '', 'RuntimeRecoveryBanner must unmount and stop polling during VM reset');
+
+  const recoveryBannerCss = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/runtime-recovery-banner.css'),
+    'utf8',
+  );
+  assert.doesNotMatch(recoveryBannerCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
+
+  // Hi0Onboarding exposes Close button in first-run mode whenever onClose is provided
+  const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
+  const firstRunHtml = renderToStaticMarkup(
+    React.createElement(Hi0Onboarding, {
+      open: true,
+      workspaceDir: '/tmp/hi0',
+      spaceInitialized: false,
+      onSpaceInitialized: () => undefined,
+      onComplete: () => undefined,
+      onClose: () => undefined,
+      onOpenSettings: () => undefined,
+    }),
+  );
+  assert.match(firstRunHtml, /data-action="close-onboarding"/);
+  assert.match(firstRunHtml, /data-action="onboarding-open-settings"/);
 
   // Onboarding CSS preserves Switch-2 circular orb toggles with >= 44px hit targets, :focus-visible ring,
   // top-safe flex centering (no top clipping), and zero blur / inner scrollbars
@@ -252,6 +358,9 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   assert.match(onboardingSrc, /role="radiogroup"/);
   assert.match(onboardingSrc, /connectConnectedSummary/);
   assert.match(onboardingSrc, /\/api\/managed\/providers\/config/);
+  assert.match(onboardingSrc, /data-action="continue-in-background"/);
+  assert.match(onboardingSrc, /data-testid="onboarding-inline-connect"/);
+  assert.match(onboardingSrc, /autoEnterTriggeredRef/);
 
   // Empty Activity state shows clean text without the legacy green bullseye beacon icon,
   // and Settings tabs (McpSettingsSection / ResourcesSettingsSection) no longer live inside Activity
@@ -266,6 +375,9 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /hi0-hub-offline/);
   assert.match(appSrc, /hi0-mcp-hub-offline/);
+  assert.match(appSrc, /decision === 'recover'/);
+  assert.match(appSrc, /<RuntimeRecoveryBanner/);
+  assert.match(appSrc, /async function handleResetVm\(\) \{\s*setRecoveryBannerActive\(false\);/);
 });
 
 test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no redundant Manual pill), and Blocked egress domain quick-allow', async () => {

@@ -30,8 +30,11 @@ import {
 } from './ai-agents';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
+import { resolveDownloadPercent } from './onboarding-gate';
 import '../settings/agent-models.css';
 import './onboarding.css';
+
+export { resolveDownloadPercent };
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 
@@ -98,6 +101,7 @@ export interface Hi0OnboardingProps {
   onAgentChanged?: () => void;
   onComplete: () => void;
   onClose?: () => void;
+  onOpenSettings?: () => void;
 }
 
 const WAVE_VS_SRC = `
@@ -332,26 +336,6 @@ export function computeDefaultSelectedClientIds(
         (Boolean(c.needsUpgrade) || ONBOARDING_PRECHECK_CLIENT_IDS.has(c.id)),
     )
     .map((c) => c.id);
-}
-
-export function resolveDownloadPercent(
-  snap: Pick<
-    RuntimeBootstrapSnapshot,
-    'phase' | 'ready' | 'downloadedBytes' | 'totalBytes' | 'percent'
-  > | null,
-  confirmed: boolean,
-): number | null {
-  if (!confirmed || !snap || snap.ready || snap.phase !== 'downloading') {
-    return null;
-  }
-  const hasRealBytes =
-    (Number.isFinite(snap.totalBytes) && snap.totalBytes > 0) ||
-    (Number.isFinite(snap.downloadedBytes) && snap.downloadedBytes > 0) ||
-    (Number.isFinite(snap.percent) && snap.percent > 0);
-  if (!hasRealBytes) {
-    return null;
-  }
-  return Math.max(0, Math.min(100, Math.round(snap.percent)));
 }
 
 function resolveWaveStepRatio(snap: RuntimeBootstrapSnapshot | null, confirmed: boolean): number {
@@ -680,6 +664,7 @@ export function Hi0Onboarding({
   onAgentChanged,
   onComplete,
   onClose,
+  onOpenSettings,
 }: Hi0OnboardingProps) {
   const { t, locale, setLocale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
@@ -763,6 +748,7 @@ export function Hi0Onboarding({
   const [showAllConnectClients, setShowAllConnectClients] = useState(false);
   const [connectingClients, setConnectingClients] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const autoEnterTriggeredRef = useRef(false);
 
   const [setupStep, setSetupStep] = useState<OnboardingSetupStep>(initialStep);
   const [emailDraft, setEmailDraft] = useState('');
@@ -819,18 +805,27 @@ export function Hi0Onboarding({
   }, [exiting, onClose, onComplete, reducedMotion]);
 
   useEffect(() => {
-    if (!open || !reconfigureMode || langMenuOpen) return;
+    if (!open || !onClose || langMenuOpen || editingDir) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         const activeEl = document.activeElement as HTMLElement | null;
-        if (activeEl?.closest('.hi0-mpick__popover')) return;
+        if (
+          activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'SELECT' ||
+            activeEl.isContentEditable ||
+            activeEl.closest('.hi0-mpick__popover, [role="listbox"], [role="menu"]'))
+        ) {
+          return;
+        }
         ev.preventDefault();
         handleCloseToDesktop();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, reconfigureMode, langMenuOpen, handleCloseToDesktop]);
+  }, [open, onClose, langMenuOpen, editingDir, handleCloseToDesktop]);
 
   // On mount, inspect current bootstrap snapshot & live VM status WITHOUT triggering download.
   useEffect(() => {
@@ -1358,43 +1353,47 @@ export function Hi0Onboarding({
 
   const headingText = !confirmed && !reconfigureMode
     ? t('onboarding.os.hIdle')
-    : isReady
-      ? setupStep === 'login'
-        ? t('onboarding.os.loginTitle')
-        : setupStep === 'choose'
-          ? t('onboarding.os.chooseTitle')
-          : setupStep === 'byo-agent'
-            ? t('onboarding.os.connectTitle')
-            : setupStep === 'byok-brain'
-              ? t('onboarding.os.brainTitle')
-              : setupStep === 'byok-models'
-                ? t('onboarding.os.modelSysTitle')
-                : t('onboarding.os.voiceStepTitle')
-      : isNeedEngine
-        ? t('onboarding.os.hNeedEngine')
-        : isError
-          ? t('onboarding.os.hError')
-          : t('onboarding.os.hRun');
+    : isReady && !reconfigureMode
+      ? t('onboarding.os.hDone')
+      : isReady
+        ? setupStep === 'login'
+          ? t('onboarding.os.loginTitle')
+          : setupStep === 'choose'
+            ? t('onboarding.os.chooseTitle')
+            : setupStep === 'byo-agent'
+              ? t('onboarding.os.connectTitle')
+              : setupStep === 'byok-brain'
+                ? t('onboarding.os.brainTitle')
+                : setupStep === 'byok-models'
+                  ? t('onboarding.os.modelSysTitle')
+                  : t('onboarding.os.voiceStepTitle')
+        : isNeedEngine
+          ? t('onboarding.os.hNeedEngine')
+          : isError
+            ? t('onboarding.os.hError')
+            : t('onboarding.os.hRun');
 
   const subtitleText = !confirmed && !reconfigureMode
     ? t('onboarding.os.sIdle')
-    : isReady
-      ? setupStep === 'login'
-        ? t('onboarding.os.loginSubtitle')
-        : setupStep === 'choose'
-          ? t('onboarding.os.chooseSubtitle')
-          : setupStep === 'byo-agent'
-            ? t('onboarding.os.sDoneConnect')
-            : setupStep === 'byok-brain'
-              ? t('onboarding.os.brainSubtitle')
-              : setupStep === 'byok-models'
-                ? t('onboarding.os.modelSysSubtitle')
-                : t('onboarding.os.voiceStepSubtitle')
-      : isNeedEngine
-        ? t('onboarding.os.sNeedEngine')
-        : isError
-          ? t('onboarding.os.sError')
-          : t('onboarding.os.sRun');
+    : isReady && !reconfigureMode
+      ? t('onboarding.os.sDone')
+      : isReady
+        ? setupStep === 'login'
+          ? t('onboarding.os.loginSubtitle')
+          : setupStep === 'choose'
+            ? t('onboarding.os.chooseSubtitle')
+            : setupStep === 'byo-agent'
+              ? t('onboarding.os.sDoneConnect')
+              : setupStep === 'byok-brain'
+                ? t('onboarding.os.brainSubtitle')
+                : setupStep === 'byok-models'
+                  ? t('onboarding.os.modelSysSubtitle')
+                  : t('onboarding.os.voiceStepSubtitle')
+        : isNeedEngine
+          ? t('onboarding.os.sNeedEngine')
+          : isError
+            ? t('onboarding.os.sError')
+            : t('onboarding.os.sRun');
 
   const appleBtnText =
     appleInstaller?.phase === 'downloading'
@@ -1435,6 +1434,7 @@ export function Hi0Onboarding({
       setVoiceKeyError(null);
       setCloudSoonNotice(false);
       selectionInitializedRef.current = false;
+      autoEnterTriggeredRef.current = false;
       if (exitTimerRef.current !== null) {
         window.clearTimeout(exitTimerRef.current);
         exitTimerRef.current = null;
@@ -1599,13 +1599,38 @@ export function Hi0Onboarding({
     }
   }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged, pendingSelectedClients, t]);
 
+  // First-run setup auto-enters desktop once bootstrap reaches ready (connecting any selected AI apps)
+  useEffect(() => {
+    if (!open || reconfigureMode || !confirmed || !isReady || exiting || connectingClients) return;
+    if (autoEnterTriggeredRef.current) return;
+    autoEnterTriggeredRef.current = true;
+    if (pendingSelectedClients.length > 0) {
+      void handleConnectAgentsContinue();
+    } else {
+      handleEnterDesktop();
+    }
+  }, [
+    open,
+    reconfigureMode,
+    confirmed,
+    isReady,
+    exiting,
+    connectingClients,
+    pendingSelectedClients.length,
+    handleConnectAgentsContinue,
+    handleEnterDesktop,
+  ]);
+
   if (!open) return null;
 
   const geminiVoiceAlreadyReady = Boolean(managedProbe?.geminiConfigured) && !editingVoiceKey;
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
+  const showContinueInBackground =
+    !reconfigureMode && confirmed && !isReady && !isError && Boolean(onClose);
   const hidePrimaryFooterCta =
     (confirmed && !isReady && !isError) ||
-    (isReady && setupStep !== 'byo-agent');
+    (isReady && !reconfigureMode && !connectError) ||
+    (isReady && reconfigureMode && setupStep !== 'byo-agent');
 
   const primaryCtaLabel = isReady
     ? connectingClients
@@ -1702,15 +1727,27 @@ export function Hi0Onboarding({
             ) : null}
           </div>
 
-          {reconfigureMode && onClose ? (
+          {onOpenSettings && !reconfigureMode ? (
+            <button
+              type="button"
+              className="hi0-os-ob__close-btn"
+              data-action="onboarding-open-settings"
+              onClick={onOpenSettings}
+            >
+              <span>{t('onboarding.os.openSettings')}</span>
+            </button>
+          ) : null}
+
+          {onClose ? (
             <button
               type="button"
               className="hi0-os-ob__close-btn"
               data-action="close-onboarding"
+              aria-label={t('common.close')}
               onClick={handleCloseToDesktop}
             >
               <X size={14} strokeWidth={2} aria-hidden="true" />
-              <span>{t('onboarding.os.closeToDesktop')}</span>
+              <span>{reconfigureMode ? t('onboarding.os.closeToDesktop') : t('common.close')}</span>
             </button>
           ) : null}
         </div>
@@ -1724,10 +1761,10 @@ export function Hi0Onboarding({
         <div
           className="hi0-os-ob__mount"
           data-shown={confirmed || reconfigureMode}
-          data-connect-mode={isReady || undefined}
+          data-connect-mode={(isReady && reconfigureMode) || undefined}
         >
           <div className="hi0-os-ob__mount-inner">
-            {!isReady ? (
+            {!isReady || !reconfigureMode ? (
               <div className="hi0-os-ob__card">
                 {confirmed ? (
                   <WaveBackgroundCanvas
@@ -1866,6 +1903,115 @@ export function Hi0Onboarding({
                   {isError && bootstrap?.error ? (
                     <div className="hi0-os-ob__error-bar" role="alert">
                       {bootstrap.error}
+                    </div>
+                  ) : null}
+
+                  {!reconfigureMode &&
+                  confirmed &&
+                  (visibleConnectClients.length > 0 || alreadyConnectedSummary) ? (
+                    <div
+                      className="hi0-os-ob__inline-connect"
+                      data-testid="onboarding-inline-connect"
+                    >
+                      <div className="hi0-os-ob__inline-connect-head">
+                        <span className="hi0-os-ob__inline-connect-title">
+                          {t('onboarding.os.inlineConnectTitle')}
+                        </span>
+                        {pendingSelectedClients.length > 0 ? (
+                          <Badge size="sm" tone="info">
+                            {t('onboarding.os.connectSelectedCount', {
+                              count: pendingSelectedClients.length,
+                            })}
+                          </Badge>
+                        ) : null}
+                      </div>
+
+                      {visibleConnectClients.length > 0 ? (
+                        <div
+                          className="hi0-os-ob__orb-grid hi0-os-ob__orb-grid--inline"
+                          data-dense={visibleConnectClients.length > 4 || undefined}
+                        >
+                          {visibleConnectClients.map((client) => {
+                            const meta = BUILTIN_AGENT_META[client.id];
+                            const displayName = meta?.name ?? client.name;
+                            const isChecked = selectedClientIds.includes(client.id);
+                            const statusTone = client.needsUpgrade
+                              ? 'warn'
+                              : isChecked
+                                ? 'selected'
+                                : 'idle';
+                            const statusLabel = client.needsUpgrade
+                              ? t('onboarding.os.connectStatusUpgrade')
+                              : isChecked
+                                ? t('onboarding.os.connectStatusSelected')
+                                : t('onboarding.os.connectStatusAvailable');
+                            return (
+                              <button
+                                key={client.id}
+                                type="button"
+                                role="checkbox"
+                                aria-checked={isChecked}
+                                disabled={connectingClients}
+                                className="hi0-os-ob__orb-tile"
+                                data-selected={isChecked || undefined}
+                                data-upgrade={client.needsUpgrade ? 'true' : undefined}
+                                onClick={() => toggleClientSelection(client.id)}
+                              >
+                                <span
+                                  className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
+                                  aria-hidden="true"
+                                >
+                                  {meta ? (
+                                    <img
+                                      src={meta.iconUrl}
+                                      alt=""
+                                      className={
+                                        meta.invertIcon
+                                          ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
+                                          : 'hi0-os-ob__orb-icon'
+                                      }
+                                    />
+                                  ) : null}
+                                  <span className="hi0-os-ob__orb-check">
+                                    <Check size={12} strokeWidth={3} />
+                                  </span>
+                                </span>
+                                <span className="hi0-os-ob__orb-name">{displayName}</span>
+                                <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
+                                  {statusLabel}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+
+                      {hiddenConnectCount > 0 ? (
+                        <button
+                          type="button"
+                          className="hi0-os-ob__orb-more"
+                          onClick={() => setShowAllConnectClients(true)}
+                        >
+                          {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
+                        </button>
+                      ) : null}
+
+                      {connectError ? (
+                        <div className="hi0-os-ob__connect-err" role="alert">
+                          {connectError}
+                        </div>
+                      ) : null}
+
+                      {alreadyConnectedSummary ? (
+                        <div className="hi0-os-ob__connected-note">
+                          <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                          <span>
+                            {t('onboarding.os.connectConnectedSummary', {
+                              names: alreadyConnectedSummary,
+                            })}
+                          </span>
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -2333,27 +2479,50 @@ export function Hi0Onboarding({
 
       {/* Bottom Anchored Primary Action + Quiet Secondary Line */}
       <footer className="hi0-os-ob__bottom">
-        <button
-          type="button"
-          className="hi0-os-ob__cta"
-          data-hidden={hidePrimaryFooterCta || undefined}
-          disabled={startingAction || exiting || connectingClients}
-          onClick={() => {
-            if (isReady) {
-              if (setupStep === 'byo-agent') {
-                void handleConnectAgentsContinue();
+        {showContinueInBackground ? (
+          <button
+            type="button"
+            className="hi0-os-ob__bg-btn"
+            data-action="continue-in-background"
+            disabled={exiting}
+            onClick={handleCloseToDesktop}
+          >
+            {t('onboarding.os.continueInBackground')}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="hi0-os-ob__cta"
+            data-hidden={hidePrimaryFooterCta || undefined}
+            disabled={startingAction || exiting || connectingClients}
+            onClick={() => {
+              if (isReady) {
+                if (setupStep === 'byo-agent' || !reconfigureMode) {
+                  void handleConnectAgentsContinue();
+                }
+              } else if (isError) {
+                void triggerBootstrapStart();
+              } else {
+                void handleStartConfirm();
               }
-            } else if (isError) {
-              void triggerBootstrapStart();
-            } else {
-              void handleStartConfirm();
-            }
-          }}
-        >
-          {primaryCtaLabel}
-        </button>
+            }}
+          >
+            {primaryCtaLabel}
+          </button>
+        )}
 
-        {isReady && setupStep === 'login' && !reconfigureMode ? (
+        {isReady && !reconfigureMode && connectError ? (
+          <div className="hi0-os-ob__skip-wrap">
+            <button
+              type="button"
+              className="hi0-os-ob__skip-btn"
+              disabled={connectingClients || exiting}
+              onClick={handleEnterDesktop}
+            >
+              {t('onboarding.os.ctaSkipConnect')}
+            </button>
+          </div>
+        ) : isReady && reconfigureMode && setupStep === 'login' ? (
           <div className="hi0-os-ob__skip-wrap">
             <button
               type="button"

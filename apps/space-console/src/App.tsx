@@ -98,6 +98,7 @@ import {
   resolveOnboardingFromServer,
   type OnboardingGateState,
 } from './onboarding/onboarding-gate';
+import { RuntimeRecoveryBanner } from './onboarding/RuntimeRecoveryBanner';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientId,
@@ -346,7 +347,12 @@ export function App() {
       return 'done';
     }
   });
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [recoveryBannerActive, setRecoveryBannerActive] = useState(false);
   const setOsOnboardingOpen = useCallback((open: boolean) => {
+    if (open) {
+      setOnboardingDismissed(false);
+    }
     setOnboardingGate(open ? 'open' : 'done');
   }, []);
   const osOnboardingOpen = onboardingGate === 'open';
@@ -406,6 +412,16 @@ export function App() {
           } catch {
             // Ignore storage errors
           }
+          setOnboardingGate('done');
+          return;
+        }
+        if (decision === 'recover') {
+          try {
+            localStorage.setItem('hi0.onboarding.v1.done', 'true');
+          } catch {
+            // Ignore storage errors
+          }
+          setRecoveryBannerActive(true);
           setOnboardingGate('done');
           return;
         }
@@ -1522,7 +1538,7 @@ export function App() {
       if (
         controlState === 'AGENT_CONTROL' ||
         controlState === 'AWAITING_HUMAN' ||
-        (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen))
+        (!embedMode && !onboardingDismissed && (onboardingDefaultDir !== null || osOnboardingOpen))
       ) {
         return;
       }
@@ -1536,7 +1552,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [controlState, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingDefaultDir]);
+  }, [controlState, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingDefaultDir, onboardingDismissed]);
 
   useEffect(() => {
     if (controlState !== 'AGENT_CONTROL') return;
@@ -2052,6 +2068,7 @@ export function App() {
   }
 
   async function handleResetVm() {
+    setRecoveryBannerActive(false);
     setResetting(true);
     try {
       const res = await hubFetch('/api/session/reset', { method: 'POST' });
@@ -2601,7 +2618,25 @@ export function App() {
   );
   const latestActivityEntry = runningActivityEntry ?? activityEntries[0] ?? null;
   const agentWorking = agentActive;
-  const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
+  const setupModalOpen =
+    !embedMode && !onboardingDismissed && (osOnboardingOpen || onboardingDefaultDir !== null);
+
+  // Surface non-blocking recovery banner whenever an initialized returning space enters a recovery phase
+  useEffect(() => {
+    if (embedMode || setupModalOpen || resetting || onboardingGate !== 'done') return;
+    const phase = hubStatus.bootstrapPhase;
+    if (
+      phase === 'downloading' ||
+      phase === 'verifying' ||
+      phase === 'importing' ||
+      phase === 'need_container_cli' ||
+      phase === 'error'
+    ) {
+      setRecoveryBannerActive(true);
+    } else if (phase === 'ready' || waylandReady) {
+      setRecoveryBannerActive(false);
+    }
+  }, [embedMode, hubStatus.bootstrapPhase, onboardingGate, resetting, setupModalOpen, waylandReady]);
   // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
   // unlocks pointer/keyboard interaction in-place without switching back to classic desktop.
   const agentStageMode =
@@ -3238,6 +3273,19 @@ export function App() {
           onContextMenu={(ev) => {
             ev.preventDefault();
             ev.stopPropagation();
+          }}
+        />
+      ) : null}
+
+      {/* Non-blocking desktop Runtime Recovery Banner for returning spaces or background setup */}
+      {!embedMode && !setupModalOpen ? (
+        <RuntimeRecoveryBanner
+          active={recoveryBannerActive}
+          resetting={resetting}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onReady={() => {
+            setRecoveryBannerActive(false);
+            void refreshStatus();
           }}
         />
       ) : null}
@@ -3911,10 +3959,20 @@ export function App() {
               void managedAgent.refreshStatus();
             }}
             onClose={() => {
+              setOnboardingDismissed(true);
               setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
               setOsOnboardingOpen(false);
+              if (onboardingDefaultDir === null && !waylandReady) {
+                setRecoveryBannerActive(true);
+              }
               void refreshStatus();
               void managedAgent.refreshStatus();
+            }}
+            onOpenSettings={() => {
+              setOnboardingDismissed(true);
+              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+              setOsOnboardingOpen(false);
+              setSettingsOpen(true);
             }}
           />
         </Suspense>
