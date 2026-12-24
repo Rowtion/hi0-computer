@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { forwardRef, memo, useEffect, useMemo, useRef, useState } from 'react';
+import { m, useReducedMotion, type HTMLMotionProps } from 'motion/react';
 import {
   Check,
   ChevronLeft,
@@ -18,7 +18,7 @@ import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import {
   BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
@@ -40,7 +40,7 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent, Tabs } from '../ui';
+import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
@@ -286,25 +286,54 @@ function stripDuplicateDeliverableTitleHeading(source: string, metaTitle: string
 export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
   props: SpaceQuickLookOverlayProps,
 ) {
+  const { t } = useI18n();
   const normRel = props.filePath ? normalizeWorkspaceRel(props.filePath) : null;
+  const dialogLabel = useMemo(() => {
+    if (!normRel) return t('quickLook.closeAria');
+    const matched = props.recentOutputs?.find((o) => normalizeWorkspaceRel(o.path) === normRel);
+    return matched?.title || normRel.split('/').pop() || normRel;
+  }, [normRel, props.recentOutputs, t]);
+
   return (
-    <AnimatePresence>
+    <OverlayDialog
+      open={Boolean(normRel)}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) props.onClose();
+      }}
+      aria-label={dialogLabel}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.QUICK_LOOK)) {
+          ev.preventDefault();
+        }
+      }}
+      asChild
+    >
       {normRel ? (
         <SpaceQuickLookOverlayBody key="hi0-quick-look" {...props} normRel={normRel} />
       ) : null}
-    </AnimatePresence>
+    </OverlayDialog>
   );
 });
 
-function SpaceQuickLookOverlayBody({
-  normRel,
-  recentOutputs = [],
-  originRect = null,
-  canvasBackdrop = false,
-  onClose,
-  onSelectPath,
-  onOutputDeleted,
-}: SpaceQuickLookOverlayProps & { normRel: string }) {
+type SpaceQuickLookOverlayBodyProps = SpaceQuickLookOverlayProps & {
+  normRel: string;
+} & Omit<HTMLMotionProps<'div'>, keyof SpaceQuickLookOverlayProps | 'normRel' | 'children'>;
+
+const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverlayBodyProps>(
+  function SpaceQuickLookOverlayBody(
+    {
+      normRel,
+      recentOutputs = [],
+      originRect = null,
+      canvasBackdrop = false,
+      onClose,
+      onSelectPath,
+      onOutputDeleted,
+      filePath: _filePath,
+      ...dialogProps
+    },
+    ref,
+  ) {
   const { t } = useI18n();
   const { notifyWarning } = useActionFeedback();
   const hostOs = detectClientHostOs();
@@ -368,9 +397,7 @@ function SpaceQuickLookOverlayBody({
     status: 'loading',
   });
   const mediaImgRef = useRef<HTMLImageElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const browsableList = useMemo(
     () =>
@@ -609,61 +636,13 @@ function SpaceQuickLookOverlayBody({
   const canStepNext =
     currentIdx >= 0 && currentIdx < browsableList.length - 1 && Boolean(onSelectPath);
 
-  const isOpen = Boolean(activeMeta);
-
-  // Focus management: focus dialog on open and restore previous focus on close
-  useEffect(() => {
-    if (!isOpen) return;
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const rafId = window.requestAnimationFrame(() => {
-      const container = dialogRef.current;
-      if (container && !container.contains(document.activeElement)) {
-        container.focus({ preventScroll: true });
-      }
-    });
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      const prev = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (prev && prev.isConnected) {
-        prev.focus({ preventScroll: true });
-      }
-    };
-  }, [isOpen]);
-
   useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, onClose);
 
-  // Keyboard shortcuts: Tab focus containment, Left/Right arrows to flip through deliverables
+  // Keyboard shortcuts: Left/Right arrows flip through deliverables (Esc & Tab containment handled by OverlayDialog)
   useEffect(() => {
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (deleteConfirmOpen) return;
-      if (ev.key === 'Tab') {
-        const container = dialogRef.current;
-        if (container) {
-          const focusables = Array.from(
-            container.querySelectorAll<HTMLElement>(
-              'button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
-            ),
-          ).filter((el) => el.offsetParent !== null);
-          if (focusables.length > 0) {
-            const first = focusables[0];
-            const last = focusables[focusables.length - 1];
-            const current = document.activeElement as HTMLElement | null;
-            if (ev.shiftKey) {
-              if (!current || current === first || !container.contains(current)) {
-                ev.preventDefault();
-                last.focus();
-              }
-            } else if (!current || current === last || !container.contains(current)) {
-              ev.preventDefault();
-              first.focus();
-            }
-          }
-        }
-        return;
-      }
       const target = ev.target as HTMLElement | null;
       const inTablist = Boolean(
         target?.closest('[role="tablist"]') ||
@@ -837,23 +816,95 @@ function SpaceQuickLookOverlayBody({
       ? activeXlsxSheets[Math.min(activeSheetIdx, activeXlsxSheets.length - 1)]
       : null;
 
+  const { announce } = useLiveAnnouncer();
+  const isDocKind = Boolean(
+    activeMeta &&
+      activeMeta.kind !== 'image' &&
+      activeMeta.kind !== 'pdf' &&
+      activeMeta.kind !== 'html' &&
+      activeMeta.kind !== 'spreadsheet',
+  );
+  const isPreviewLoading = Boolean(
+    activeMeta &&
+      ((activeMeta.kind === 'html' && htmlPreview.loading && htmlPreview.path === activeMeta.rel) ||
+        (activeMeta.kind === 'spreadsheet' && sheetState.loading && sheetState.path === activeMeta.rel) ||
+        (isDocKind && docState.loading && docState.path === activeMeta.rel)),
+  );
+  const previewErrorMessage = !activeMeta
+    ? null
+    : activeMeta.kind === 'html' &&
+        htmlPreview.path === activeMeta.rel &&
+        !htmlPreview.loading &&
+        !isolatedHtmlUrl &&
+        htmlPreview.fallbackText === null
+      ? htmlPreview.error || t('quickLook.loadFailed')
+      : activeMeta.kind === 'spreadsheet' &&
+          sheetState.path === activeMeta.rel &&
+          !sheetState.loading &&
+          sheetState.error
+        ? sheetState.error
+        : isDocKind && docState.path === activeMeta.rel && !docState.loading && docState.error
+          ? docState.error
+          : null;
+  const isPreviewEmpty = Boolean(
+    activeMeta &&
+      !isPreviewLoading &&
+      !previewErrorMessage &&
+      ((activeMeta.kind === 'spreadsheet' &&
+        sheetState.path === activeMeta.rel &&
+        (!activeSheet || activeSheet.rows.length === 0)) ||
+        (isDocKind && docState.path === activeMeta.rel && docState.text === '')),
+  );
+
+  const lastQuickLookAnnouncementRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeMeta) {
+      lastQuickLookAnnouncementRef.current = null;
+      return;
+    }
+    if (previewErrorMessage) {
+      const key = `error:${activeMeta.rel}:${previewErrorMessage}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(previewErrorMessage, { politeness: 'assertive', dedupeKey: key });
+      }
+      return;
+    }
+    if (isPreviewLoading) {
+      const key = `loading:${activeMeta.rel}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(t('quickLook.loading'), { politeness: 'polite', dedupeKey: key });
+      }
+      return;
+    }
+    if (isPreviewEmpty) {
+      const key = `empty:${activeMeta.rel}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(t('quickLook.emptyFile'), { politeness: 'polite', dedupeKey: key });
+      }
+      return;
+    }
+    lastQuickLookAnnouncementRef.current = null;
+  }, [activeMeta, announce, isPreviewEmpty, isPreviewLoading, previewErrorMessage, t]);
+
   if (!activeMeta) return null;
 
   return (
     <m.div
-      ref={dialogRef}
+      ref={ref}
+      {...dialogProps}
       key="hi0-quick-look"
       className="hi0-ql-backdrop"
       data-canvas-backdrop={canvasBackdrop || undefined}
-      role="dialog"
-      aria-modal="true"
-      aria-label={activeMeta.title}
       tabIndex={-1}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
       onClick={(ev) => {
+        dialogProps.onClick?.(ev);
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
@@ -1388,7 +1439,13 @@ function SpaceQuickLookOverlayBody({
             <button
               type="button"
               className="hi0-ql-tool-btn"
-              onClick={() => void copyPath(activeMeta.displayPath)}
+              onClick={() => {
+                void copyPath(activeMeta.displayPath).then((ok) => {
+                  if (ok) {
+                    announce(t('common.copied'), { politeness: 'polite' });
+                  }
+                });
+              }}
             >
               {copiedPath ? (
                 <Check size={13} aria-hidden="true" />
@@ -1537,4 +1594,4 @@ function SpaceQuickLookOverlayBody({
           </Dialog>
     </m.div>
   );
-}
+});

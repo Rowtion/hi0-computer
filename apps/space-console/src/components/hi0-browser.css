@@ -575,8 +575,10 @@
 }
 
 .hi0-browser-nav-error__close {
-  width: 20px;
-  height: 20px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs, 6px);
@@ -1280,8 +1282,10 @@
 }
 
 .hi0-browser-download-toast__close {
-  width: 20px;
-  height: 20px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
   padding: 0;
   border: 0;
   border-radius: 999px;

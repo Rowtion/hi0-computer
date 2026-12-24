@@ -4,8 +4,7 @@
   "files": {
     "apps/space-console/src/App.tsx": {
       "rawButtons": 10,
-      "rawInputs": 1,
-      "rawDialogs": 1
+      "rawInputs": 1
     },
     "apps/space-console/src/WlandStage.tsx": {
       "rawButtons": 6
@@ -14,7 +13,7 @@
       "rawButtons": 8
     },
     "apps/space-console/src/agent-island/AgentActivityDrawer.tsx": {
-      "rawButtons": 16
+      "rawButtons": 11
     },
     "apps/space-console/src/agent-island/DynamicIslandConnectView.tsx": {
       "rawButtons": 11
@@ -27,8 +26,8 @@
       "pixelRadii": 19
     },
     "apps/space-console/src/agent-island/dynamic-island-morph.css": {
-      "hardcodedColors": 358,
-      "pixelRadii": 29
+      "hardcodedColors": 301,
+      "pixelRadii": 24
     },
     "apps/space-console/src/agent-island/motion-primitives.css": {
       "hardcodedColors": 5
@@ -47,11 +46,10 @@
       "rawButtons": 3
     },
     "apps/space-console/src/components/SpaceIdleHome.tsx": {
-      "rawButtons": 9
+      "rawButtons": 4
     },
     "apps/space-console/src/components/SpaceQuickLookOverlay.tsx": {
-      "rawButtons": 8,
-      "rawDialogs": 1
+      "rawButtons": 8
     },
     "apps/space-console/src/components/SpatialDeliverableCard.tsx": {
       "rawButtons": 22
@@ -73,8 +71,8 @@
       "pixelRadii": 56
     },
     "apps/space-console/src/components/space-idle-home.css": {
-      "hardcodedColors": 51,
-      "pixelRadii": 8
+      "hardcodedColors": 25,
+      "pixelRadii": 4
     },
     "apps/space-console/src/components/space-quick-look.css": {
       "hardcodedColors": 94,
@@ -134,8 +132,7 @@
     },
     "apps/space-console/src/native-apps/NativeAppManager.tsx": {
       "rawButtons": 3,
-      "rawInputs": 1,
-      "rawDialogs": 1
+      "rawInputs": 1
     },
     "apps/space-console/src/native-apps/OutputsGalleryView.tsx": {
       "rawButtons": 7,
@@ -185,7 +182,7 @@
       "rawButtons": 10
     },
     "apps/space-console/src/settings/WallpaperSettingsSection.tsx": {
-      "rawButtons": 6,
+      "rawButtons": 4,
       "rawInputs": 1
     },
     "apps/space-console/src/settings/agent-models.css": {

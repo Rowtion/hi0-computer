@@ -63,6 +63,7 @@ function renderThemeVars(t, mode) {
     `  --hi0-accent-text: ${t.accent.text || t.accent.base};`,
     `  --hi0-accent-soft: ${t.accent.soft};`,
     `  --hi0-accent-on: ${t.accent.on};`,
+    `  --hi0-focus-ring: ${t.focus.ring};`,
     `  --hi0-success: ${t.signal.success};`,
     `  --hi0-success-soft: ${t.signal.successSoft};`,
     `  --hi0-warning: ${t.signal.warning};`,
@@ -124,7 +125,8 @@ function renderArcBridgeVars(t, mode) {
     `  --border: ${t.border.default};`,
     `  --border-subtle: ${t.border.subtle};`,
     `  --border-strong: ${t.border.strong};`,
-    `  --focus-ring: ${t.accent.base};`,
+    `  --focus-ring: var(--hi0-focus-ring, ${t.focus.ring});`,
+    `  --focus-outline: var(--hi0-focus-ring, ${t.focus.ring});`,
     `  --font-display: var(--hi0-font-display);`,
     `  --font-body: var(--font-ui);`,
     `  --danger: ${t.signal.danger};`,
@@ -185,7 +187,7 @@ function renderDarkObsidianScopeVars(darkTheme, obsidian) {
 }
 
 function buildConsoleTokensCss() {
-  const { typography, space, radius, control, layout, motion, signature, themes, scopes } = tokens;
+  const { typography, space, radius, control, layout, motion, signature, focus, themes, scopes } = tokens;
   const localeBlocks = Object.entries(typography.locales || {})
     .map(
       ([lang, fonts]) => `:root:lang(${lang}) {
@@ -242,6 +244,7 @@ function buildConsoleTokensCss() {
   --radius-xl: ${radius.xl};
   --radius-pill: ${radius.pill};
 
+  --hi0-target-min: ${control.targetMin};
   --hi0-control-h-sm: ${control.height.sm};
   --hi0-control-h-md: ${control.height.md};
   --hi0-control-h-lg: ${control.height.lg};
@@ -262,6 +265,9 @@ function buildConsoleTokensCss() {
 
   --hi0-iridescent: ${signature.iridescentGradient};
   --hi0-glass-blur: ${signature.glassBlur};
+
+  --hi0-focus-ring-width: ${focus.ringWidth};
+  --hi0-focus-ring-offset: ${focus.ringOffset};
 
 ${renderThemeVars(themes.light, 'light')}
 }

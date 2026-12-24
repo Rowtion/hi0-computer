@@ -2,7 +2,7 @@
 
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
-import type { ComponentPropsWithoutRef, ReactNode } from "react";
+import type { ComponentPropsWithoutRef, ReactNode, RefObject } from "react";
 import { AnimatePresence, m, useReducedMotion } from "motion/react";
 import type { Transition } from "motion/react";
 import { X } from "lucide-react";
@@ -46,7 +46,7 @@ const leave: Transition = { duration: motionTokens.duration.fast, ease: [...moti
 function SwapText({ text }: { text: string }) {
   const reduced = useReducedMotion();
   return <AnimatePresence mode="popLayout" initial={false}>
-    <m.span key={text} className={styles.swap} initial={reduced ? false : { opacity: 0, y: "0.3em", filter: `blur(${motionTokens.blur.soft}px)` }} animate={{ opacity: 1, y: 0, filter: "blur(0px)" }} exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, y: "-0.3em", filter: `blur(${motionTokens.blur.subtle}px)`, transition: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } }} transition={{ duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}>{text}</m.span>
+    <m.span key={text} className={styles.swap} initial={reduced ? false : { opacity: 0, y: "0.3em", filter: `blur(${motionTokens.blur.soft}px)` }} animate={{ opacity: 1, y: 0, filter: "blur(0px)" }} exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, y: "-0.3em", filter: `blur(${motionTokens.blur.subtle}px)`, transition: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } }} transition={reduced ? { duration: 0 } : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}>{text}</m.span>
   </AnimatePresence>;
 }
 
@@ -136,3 +136,107 @@ export function DialogContent({
     )}
   </AnimatePresence>;
 }
+
+export interface OverlayDialogProps
+  extends Omit<ComponentPropsWithoutRef<typeof DialogPrimitive.Content>, "children"> {
+  open: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /** Whether the dialog traps focus and marks background siblings inert via aria-hidden. Defaults to true. */
+  modal?: boolean;
+  /** Optional portal mount container (defaults to document.body). */
+  container?: HTMLElement | null;
+  /** Optional fallback ref to restore focus to when closing (used if opener unmounts or is explicitly specified). */
+  returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Keep content mounted during AnimatePresence exit transitions. Defaults to true. */
+  forceMount?: true;
+  children: ReactNode;
+}
+
+/**
+ * Headless modal overlay primitive built on Radix UI Dialog.
+ * Handles focus placement, Tab/Shift+Tab trapping (including iframe/select/textarea),
+ * stacked modal Escape scoping, background aria-hidden isolation, and focus restoration
+ * while allowing full-screen or custom-styled motion/react surfaces via `asChild` + `forceMount`.
+ */
+export function OverlayDialog({
+  open,
+  onOpenChange,
+  modal = true,
+  container,
+  returnFocusRef,
+  asChild = false,
+  forceMount = true,
+  onOpenAutoFocus,
+  onCloseAutoFocus,
+  onPointerDownOutside,
+  children,
+  ...props
+}: OverlayDialogProps) {
+  const change = useRef({ open, at: 0 });
+  const wasOpenRef = useRef(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    change.current = { open, at: performance.now() };
+    if (open && !wasOpenRef.current) {
+      previousFocusRef.current =
+        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+    }
+    wasOpenRef.current = open;
+  }, [open]);
+
+  const handlePointerDownOutside: OverlayDialogProps["onPointerDownOutside"] = (event) => {
+    onPointerDownOutside?.(event);
+    if (!change.current.open || event.detail.originalEvent.timeStamp < change.current.at) {
+      event.preventDefault();
+    }
+  };
+
+  const handleCloseAutoFocus: OverlayDialogProps["onCloseAutoFocus"] = (event) => {
+    onCloseAutoFocus?.(event);
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    const target =
+      (previousFocusRef.current && previousFocusRef.current.isConnected
+        ? previousFocusRef.current
+        : null) ??
+      (returnFocusRef?.current && returnFocusRef.current.isConnected
+        ? returnFocusRef.current
+        : null);
+    previousFocusRef.current = null;
+    target?.focus({ preventScroll: true });
+  };
+
+  const content = (
+    <DialogPrimitive.Content
+      {...props}
+      aria-modal={modal ? true : undefined}
+      onOpenAutoFocus={onOpenAutoFocus}
+      onCloseAutoFocus={handleCloseAutoFocus}
+      onPointerDownOutside={handlePointerDownOutside}
+      asChild={asChild}
+      forceMount={forceMount}
+    >
+      {children}
+    </DialogPrimitive.Content>
+  );
+
+  return (
+    <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={modal}>
+      <AnimatePresence>
+        {open ? (
+          typeof document === "undefined" ? (
+            content
+          ) : (
+            <DialogPrimitive.Portal key="overlay-dialog" container={container} forceMount={forceMount}>
+              {content}
+            </DialogPrimitive.Portal>
+          )
+        ) : null}
+      </AnimatePresence>
+    </DialogPrimitive.Root>
+  );
+}
+
