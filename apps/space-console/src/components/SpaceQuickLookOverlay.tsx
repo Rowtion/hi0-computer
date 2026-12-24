@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import {
   Check,
   ChevronLeft,
@@ -40,14 +40,13 @@ import {
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button, Dialog, DialogContent } from '../ui';
+import {
+  isIsolatedPreviewOriginUrl,
+  type QuickLookOriginRect,
+} from './quick-look-helpers';
 import './space-quick-look.css';
 
-export interface QuickLookOriginRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
+export { isIsolatedPreviewOriginUrl, type QuickLookOriginRect };
 
 export interface SpaceQuickLookOverlayProps {
   /** Workspace-relative path (e.g. `out/chart.png`), or null when closed */
@@ -133,24 +132,6 @@ function isNumericCell(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
   return /^[+-]?[$¥€£]?\s?\d[\d,]*(?:\.\d+)?%?$/.test(trimmed);
-}
-
-/**
- * Validates that an HTML preview URL returned by Hub's `POST /api/space/preview-url`
- * is strictly an isolated separate-origin http(s) URL (NEVER same-origin).
- */
-export function isIsolatedPreviewOriginUrl(rawUrl: string, currentOrigin?: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const origin =
-      currentOrigin ??
-      (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
-    if (origin && parsed.origin === origin) return false;
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function isMcpEmbedWindow(search?: string): boolean {
@@ -801,7 +782,7 @@ function SpaceQuickLookOverlayBody({
   if (!activeMeta) return null;
 
   return (
-    <motion.div
+    <m.div
       ref={dialogRef}
       key="hi0-quick-look"
       className="hi0-ql-backdrop"
@@ -865,7 +846,7 @@ function SpaceQuickLookOverlayBody({
             }}
           >
             {/* Unified Top Floating File Info Card */}
-            <motion.div
+            <m.div
               key={`meta-${activeMeta.rel}`}
               className="hi0-ql-meta-card"
               initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
@@ -892,7 +873,7 @@ function SpaceQuickLookOverlayBody({
                 {resolvedSize > 0 ? <span>{formatByteSize(resolvedSize)}</span> : null}
                 {resolvedMtimeMs > 0 ? <span>{formatFullTimestamp(resolvedMtimeMs)}</span> : null}
               </div>
-            </motion.div>
+            </m.div>
 
             {/* Standalone Content Stage (zero embedded file header bar) */}
             <div
@@ -902,7 +883,7 @@ function SpaceQuickLookOverlayBody({
               }}
             >
               {activeMeta.kind === 'image' ? (
-                <motion.img
+                <m.img
                   key={activeMeta.rel}
                   src={fileUrl}
                   alt={activeMeta.name}
@@ -914,7 +895,7 @@ function SpaceQuickLookOverlayBody({
                   onClick={(ev) => ev.stopPropagation()}
                 />
               ) : activeMeta.kind === 'pdf' ? (
-                <motion.div
+                <m.div
                   key={activeMeta.rel}
                   className="hi0-ql-card hi0-ql-card--frame"
                   initial={stageInitial}
@@ -924,9 +905,9 @@ function SpaceQuickLookOverlayBody({
                   onClick={(ev) => ev.stopPropagation()}
                 >
                   <iframe src={fileUrl} title={activeMeta.name} className="hi0-ql-iframe" />
-                </motion.div>
+                </m.div>
               ) : activeMeta.kind === 'html' ? (
-                <motion.div
+                <m.div
                   key={activeMeta.rel}
                   className="hi0-ql-card hi0-ql-card--frame"
                   initial={stageInitial}
@@ -975,9 +956,9 @@ function SpaceQuickLookOverlayBody({
                       </div>
                     </div>
                   )}
-                </motion.div>
+                </m.div>
               ) : activeMeta.kind === 'spreadsheet' ? (
-                <motion.div
+                <m.div
                   key={activeMeta.rel}
                   className="hi0-ql-card hi0-ql-card--sheet"
                   initial={stageInitial}
@@ -1056,9 +1037,9 @@ function SpaceQuickLookOverlayBody({
                   ) : (
                     <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
                   )}
-                </motion.div>
+                </m.div>
               ) : (
-                <motion.article
+                <m.article
                   key={activeMeta.rel}
                   className={
                     activeMeta.kind === 'data'
@@ -1117,13 +1098,13 @@ function SpaceQuickLookOverlayBody({
                       )}
                     </div>
                   )}
-                </motion.article>
+                </m.article>
               )}
             </div>
           </div>
 
           {/* Floating Bottom Action Pill */}
-          <motion.div
+          <m.div
             className="hi0-ql-toolbar"
             initial={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 14, x: '-50%' }}
             animate={{ opacity: 1, y: 0, x: '-50%' }}
@@ -1251,7 +1232,7 @@ function SpaceQuickLookOverlayBody({
               <Trash2 size={13} aria-hidden="true" />
               <span>{t('quickLook.delete')}</span>
             </button>
-          </motion.div>
+          </m.div>
           <Dialog
             open={deleteConfirmOpen}
             onOpenChange={(nextOpen) => {
@@ -1356,6 +1337,6 @@ function SpaceQuickLookOverlayBody({
               </div>
             </DialogContent>
           </Dialog>
-    </motion.div>
+    </m.div>
   );
 }

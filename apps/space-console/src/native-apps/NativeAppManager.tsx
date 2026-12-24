@@ -1,7 +1,7 @@
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
-import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';
@@ -143,7 +143,7 @@ export const NativeAppManager = memo(function NativeAppManager({
   return (
     <AnimatePresence>
       {isOpen ? (
-        <motion.div
+        <m.div
           key="hi0-activity-fullscreen"
           className="hi0-act-fullscreen"
           role="dialog"
@@ -252,7 +252,7 @@ export const NativeAppManager = memo(function NativeAppManager({
               </Suspense>
             </SurfaceErrorBoundary>
           </div>
-        </motion.div>
+        </m.div>
       ) : null}
     </AnimatePresence>
   );

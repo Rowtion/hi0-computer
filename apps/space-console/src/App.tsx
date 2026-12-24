@@ -49,10 +49,7 @@ import {
 } from './managed-agent/spatial-deliverable-store';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import { useManagedAgent } from './managed-agent/useManagedAgent';
-import {
-  SpaceQuickLookOverlay,
-  type QuickLookOriginRect,
-} from './components/SpaceQuickLookOverlay';
+import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
@@ -112,6 +109,9 @@ const SettingsModal = lazyWithReload(() =>
 );
 const Hi0Onboarding = lazyWithReload(() =>
   import('./onboarding/Hi0Onboarding').then((m) => ({ default: m.Hi0Onboarding })),
+);
+const SpaceQuickLookOverlay = lazyWithReload(() =>
+  import('./components/SpaceQuickLookOverlay').then((m) => ({ default: m.SpaceQuickLookOverlay })),
 );
 import type { Hi0UpdateInfo } from './lib/use-in-app-updater';
 import {
@@ -519,9 +519,14 @@ export function App() {
     });
   }, []);
   const [quickLookPath, setQuickLookPath] = useState<string | null>(null);
+  const [quickLookMounted, setQuickLookMounted] = useState(false);
   const [quickLookSiblings, setQuickLookSiblings] = useState<LiveWorkspaceOutput[] | null>(null);
   const [quickLookOriginRect, setQuickLookOriginRect] = useState<QuickLookOriginRect | null>(null);
   const quickLookAutoOpenedRef = useRef(false);
+
+  useEffect(() => {
+    if (quickLookPath) setQuickLookMounted(true);
+  }, [quickLookPath]);
 
   const openQuickLook = useCallback(
     (
@@ -4099,14 +4104,18 @@ export function App() {
         resetKey={quickLookPath ?? ''}
         onClose={handleQuickLookClose}
       >
-        <SpaceQuickLookOverlay
-          filePath={quickLookPath}
-          recentOutputs={quickLookSiblings ?? recentOutputs}
-          originRect={quickLookOriginRect}
-          canvasBackdrop={activityFullscreenOpen}
-          onClose={handleQuickLookClose}
-          onSelectPath={handleQuickLookSelectPath}
-        />
+        {quickLookMounted || Boolean(quickLookPath) ? (
+          <Suspense fallback={null}>
+            <SpaceQuickLookOverlay
+              filePath={quickLookPath}
+              recentOutputs={quickLookSiblings ?? recentOutputs}
+              originRect={quickLookOriginRect}
+              canvasBackdrop={activityFullscreenOpen}
+              onClose={handleQuickLookClose}
+              onSelectPath={handleQuickLookSelectPath}
+            />
+          </Suspense>
+        ) : null}
       </SurfaceErrorBoundary>
 
       {/* System Settings Window (General + Appearance & Wallpaper + AI Apps + Resources & Network) */}

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, LayoutGroup, m, useReducedMotion } from 'motion/react';
 import {
   ArrowUpRight,
   Check,
@@ -190,7 +190,7 @@ export function SpamSafeCopyButton({
     >
       <AnimatePresence mode="wait" initial={false}>
         {copied ? (
-          <motion.span
+          <m.span
             key="copied"
             className="hi0-act-copy-btn__glyph"
             initial={reducedMotion ? false : { scale: 0.72, opacity: 0 }}
@@ -200,7 +200,7 @@ export function SpamSafeCopyButton({
             aria-hidden="true"
           >
             <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
-              <motion.path
+              <m.path
                 d="M2.9 7.3L5.6 10L11.1 4.2"
                 stroke="currentColor"
                 strokeWidth="1.85"
@@ -211,9 +211,9 @@ export function SpamSafeCopyButton({
                 transition={reducedMotion ? { duration: 0 } : { duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               />
             </svg>
-          </motion.span>
+          </m.span>
         ) : (
-          <motion.span
+          <m.span
             key="idle"
             className="hi0-act-copy-btn__glyph"
             initial={reducedMotion ? false : { scale: 0.85, opacity: 0 }}
@@ -231,7 +231,7 @@ export function SpamSafeCopyButton({
                 strokeLinecap="round"
               />
             </svg>
-          </motion.span>
+          </m.span>
         )}
       </AnimatePresence>
       {label ? <span>{label}</span> : null}
@@ -465,7 +465,7 @@ function CompactActivityTimeline({
             const phaseSteps = stepsByPhase.get(phase.id) ?? [];
             const phaseRunning = phase.status === 'running';
             return (
-              <motion.li
+              <m.li
                 key={phase.id}
                 layout={reducedMotion ? false : 'position'}
                 transition={{ type: 'spring', stiffness: 380, damping: 34, mass: 0.8 }}
@@ -513,7 +513,7 @@ function CompactActivityTimeline({
 
                 <AnimatePresence initial={false}>
                   {isExp ? (
-                    <motion.div
+                    <m.div
                       key={`l4-${phase.id}`}
                       className="hi0-hier__l4-wrap"
                       initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
@@ -531,7 +531,7 @@ function CompactActivityTimeline({
                       <div className="hi0-hier__l4">
                         {phaseSteps.length > 0 ? (
                           phaseSteps.map((step, idx) => (
-                            <motion.div
+                            <m.div
                               key={step.actionId}
                               className="hi0-hier__l4-row"
                               initial={reducedMotion ? false : { opacity: 0, y: -4 }}
@@ -600,7 +600,7 @@ function CompactActivityTimeline({
                                   })}
                                 </div>
                               ) : null}
-                            </motion.div>
+                            </m.div>
                           ))
                         ) : (
                           <div className="hi0-hier__l4-row">
@@ -612,10 +612,10 @@ function CompactActivityTimeline({
                           </div>
                         )}
                       </div>
-                    </motion.div>
+                    </m.div>
                   ) : null}
                 </AnimatePresence>
-              </motion.li>
+              </m.li>
             );
           })}
         </ul>
@@ -780,7 +780,7 @@ const FullActivityStepNode = memo(function FullActivityStepNode({
 
       <AnimatePresence initial={false}>
         {drawerOpen ? (
-          <motion.div
+          <m.div
             key={`console-${step.actionId}`}
             className="hi0-act-console-wrap"
             initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
@@ -822,7 +822,7 @@ const FullActivityStepNode = memo(function FullActivityStepNode({
                             }}
                           >
                             {selected ? (
-                              <motion.span
+                              <m.span
                                 layoutId={`console-pill-${step.actionId}`}
                                 className="hi0-act-console__tab-pill"
                                 transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
@@ -891,7 +891,7 @@ const FullActivityStepNode = memo(function FullActivityStepNode({
                 </div>
               )}
             </div>
-          </motion.div>
+          </m.div>
         ) : null}
       </AnimatePresence>
     </div>
@@ -1041,7 +1041,7 @@ function FullActivityTimeline({
 
                 <AnimatePresence initial={false}>
                   {open ? (
-                    <motion.div
+                    <m.div
                       key={`track-${phase.id}`}
                       className="hi0-act-phase__expand"
                       initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
@@ -1067,7 +1067,7 @@ function FullActivityTimeline({
                           </div>
                         )}
                       </div>
-                    </motion.div>
+                    </m.div>
                   ) : null}
                 </AnimatePresence>
               </div>

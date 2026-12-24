@@ -1,4 +1,4 @@
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Check, FolderGit2, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { motionTokens, Tooltip } from '../ui';
@@ -69,7 +69,7 @@ export function HostFolderApprovalBanner({
   return (
     <AnimatePresence>
       {current ? (
-        <motion.div
+        <m.div
           key={current.id}
           className="hi0-handoff-cluster arc-ui"
           role="alertdialog"
@@ -126,7 +126,7 @@ export function HostFolderApprovalBanner({
           </div>
 
           <Tooltip content={denyLabel} side="bottom">
-            <motion.button
+            <m.button
               key="hi0-folder-deny-orb"
               type="button"
               className="hi0-handoff-orb hi0-handoff-orb--secondary"
@@ -148,11 +148,11 @@ export function HostFolderApprovalBanner({
               }}
             >
               <X size={14} strokeWidth={2.3} aria-hidden="true" />
-            </motion.button>
+            </m.button>
           </Tooltip>
 
           <Tooltip content={allowLabel} side="bottom">
-            <motion.button
+            <m.button
               key="hi0-folder-allow-orb"
               type="button"
               className="hi0-handoff-orb"
@@ -178,9 +178,9 @@ export function HostFolderApprovalBanner({
               ) : (
                 <Check size={15} strokeWidth={2.4} aria-hidden="true" />
               )}
-            </motion.button>
+            </m.button>
           </Tooltip>
-        </motion.div>
+        </m.div>
       ) : null}
     </AnimatePresence>
   );
