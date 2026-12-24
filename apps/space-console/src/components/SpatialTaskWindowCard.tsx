@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useReducedMotion } from 'motion/react';
 import type { ControlState } from '@hi0/protocol';
 import {
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { classifyWorkspaceFile } from '../lib/file-types';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
@@ -146,17 +147,7 @@ export function SpatialTaskWindowCard({
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [copiedKeys, setCopiedKeys] = useState<Record<string, boolean>>({});
-  const copyTimersRef = useRef<Record<string, number>>({});
-
-  useEffect(() => {
-    const timers = copyTimersRef.current;
-    return () => {
-      for (const timerId of Object.values(timers)) {
-        window.clearTimeout(timerId);
-      }
-    };
-  }, []);
+  const { copiedKeys, copyKey } = useKeyedCopyFeedback(1600);
 
   useEffect(() => {
     if (!task.running || typeof window === 'undefined') return;
@@ -169,15 +160,7 @@ export function SpatialTaskWindowCard({
 
   const triggerCopy = (key: string, text: string) => {
     if (!text) return;
-    void navigator.clipboard?.writeText(text).catch(() => undefined);
-    setCopiedKeys((prev) => ({ ...prev, [key]: true }));
-    if (copyTimersRef.current[key]) {
-      window.clearTimeout(copyTimersRef.current[key]);
-    }
-    copyTimersRef.current[key] = window.setTimeout(() => {
-      setCopiedKeys((prev) => ({ ...prev, [key]: false }));
-      delete copyTimersRef.current[key];
-    }, 1_600);
+    void copyKey(key, text);
   };
 
   // Build the exact same full-window RunStory structure as Hi0ActivityApp's `renderPrimaryRun`

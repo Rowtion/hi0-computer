@@ -1,5 +1,6 @@
 import type { ManagedSessionDetail, ManagedSessionSummary, ManagedToolTrace } from '../managed-agent/types';
 import type { LiveWorkspaceOutput } from '../types/activity';
+import { normalizeLocale, t } from '../i18n';
 import { extractFileExtension } from './file-types';
 import { deliverableBoardKind, isImageOutputItem, normalizeWorkspaceRel } from './outputs-model';
 
@@ -205,10 +206,10 @@ function firstMeaningfulLine(text: string, maxLen = 78): string {
 }
 
 function humanizeToolAction(toolName: string, locale: string): string {
-  const isZh = locale.startsWith('zh');
+  const resolvedLocale = normalizeLocale(locale) ?? undefined;
   const lower = toolName.trim().toLowerCase();
   if (lower === 'shell' || lower === 'shell_exec' || lower === 'bash' || lower === 'run_command') {
-    return isZh ? '运行命令' : 'Run command';
+    return t('taskHistory.action.runCommand', undefined, resolvedLocale);
   }
   if (
     lower.includes('deliver') ||
@@ -217,28 +218,28 @@ function humanizeToolAction(toolName: string, locale: string): string {
     lower === 'hi0_present' ||
     lower.includes('present')
   ) {
-    return isZh ? '发布产出' : 'Publish output';
+    return t('taskHistory.action.publishOutput', undefined, resolvedLocale);
   }
   if (lower.includes('synthesize_intelligent_ui') || lower.includes('intelligent_ui')) {
-    return isZh ? '生成交互报告' : 'Generate report';
+    return t('taskHistory.action.generateReport', undefined, resolvedLocale);
   }
   if (lower.includes('search') || lower.includes('web_fetch') || lower.includes('fetch')) {
-    return isZh ? '联网检索' : 'Web search';
+    return t('taskHistory.action.webSearch', undefined, resolvedLocale);
   }
   if (lower.includes('read') || lower.includes('write') || lower.includes('edit') || lower.includes('file')) {
-    return isZh ? '读写文件' : 'Workspace files';
+    return t('taskHistory.action.workspaceFiles', undefined, resolvedLocale);
   }
   if (lower.includes('browser') || lower.includes('open_url') || lower.includes('navigate')) {
-    return isZh ? '浏览器操作' : 'Browser';
+    return t('taskHistory.action.browser', undefined, resolvedLocale);
   }
   if (lower.includes('screenshot') || lower.includes('observe') || lower.includes('desktop') || lower.includes('ui_')) {
-    return isZh ? '桌面操作' : 'Desktop UI';
+    return t('taskHistory.action.desktopUi', undefined, resolvedLocale);
   }
   if (lower.includes('wallpaper') || lower.includes('theme') || lower.includes('desktop_custom')) {
-    return isZh ? '桌面外观' : 'Desktop appearance';
+    return t('taskHistory.action.desktopAppearance', undefined, resolvedLocale);
   }
   if (lower.includes('dispatch') || lower.includes('worker') || lower.includes('steer')) {
-    return isZh ? '派发执行' : 'Dispatch task';
+    return t('taskHistory.action.dispatchTask', undefined, resolvedLocale);
   }
   return toolName.replace(/_/g, ' ');
 }

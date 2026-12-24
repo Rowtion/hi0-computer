@@ -17,10 +17,11 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Badge, Button, SegmentedControl } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { RollingNumber } from '../agent-island';
+import { useActionFeedback } from '../lib/action-feedback';
 import { hubFetch } from '../lib/hub-auth';
 import {
   formatUpdateSpeed,
@@ -240,6 +241,7 @@ export function SettingsModal({
   onUninstalled,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const [route, setRoute] = useState<Exclude<SettingsRouteId, 'resources'>>(() =>
     resolveVisibleRoute(requestedRoute?.route),
   );
@@ -288,14 +290,18 @@ export function SettingsModal({
           const data = (await res.json()) as Hi0UpdateInfo;
           setUpdateInfo(data);
           onUpdateInfoChange?.(data);
+        } else if (force) {
+          notifyWarning(t('feedback.updateCheckFailed'), t('desktop.error.serviceUnavailable'));
         }
       } catch {
-        // Ignore offline errors
+        if (force) {
+          notifyWarning(t('feedback.updateCheckFailed'), t('desktop.error.serviceUnavailable'));
+        }
       } finally {
         setCheckingUpdate(false);
       }
     },
-    [onUpdateInfoChange],
+    [notifyWarning, onUpdateInfoChange, t],
   );
 
   useEffect(() => {
@@ -376,14 +382,26 @@ export function SettingsModal({
   };
 
   const handleSelectLanguage = async (nextLocale: LocaleId) => {
+    const prevLocale = locale;
     setSavingLang(true);
     try {
       await setLocale(nextLocale, { persist: false });
-      await hubFetch('/api/system/preferences', {
+      const res = await hubFetch('/api/system/preferences', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language: nextLocale }),
-      }).catch(() => undefined);
+      });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || data?.ok === false) {
+        await setLocale(prevLocale, { persist: false });
+        notifyWarning(
+          t('feedback.languageSaveFailed'),
+          data?.error ?? t('desktop.error.serviceUnavailable'),
+        );
+      }
+    } catch {
+      await setLocale(prevLocale, { persist: false });
+      notifyWarning(t('feedback.languageSaveFailed'), t('desktop.error.serviceUnavailable'));
     } finally {
       setSavingLang(false);
     }
@@ -668,7 +686,7 @@ export function SettingsModal({
                                 : upPhase === 'applying'
                                   ? t('settings.update.restarting')
                                   : upPhase === 'error'
-                                    ? t('settings.update.failed')
+                                    ? inAppUpdater?.error || t('settings.update.failed')
                                     : updateInfo?.updateAvailable && updateInfo.latestVersion
                                       ? t('settings.update.availableVersion', {
                                           version: updateInfo.latestVersion,
@@ -708,6 +726,22 @@ export function SettingsModal({
                                   >
                                     {t('settings.update.restartAction')}
                                   </Button>
+                                ) : canSelf && upPhase === 'error' && inAppUpdater?.retryable ? (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => {
+                                      if (inAppUpdater.stagedAppPath) {
+                                        void applyInAppUpdate();
+                                      } else if (updateInfo) {
+                                        void startInAppUpdate(updateInfo);
+                                      } else {
+                                        void handleCheckUpdate(true);
+                                      }
+                                    }}
+                                  >
+                                    {t('errorBoundary.retry')}
+                                  </Button>
                                 ) : hasAvail && updateInfo ? (
                                   canSelf ? (
                                     <button
@@ -718,7 +752,7 @@ export function SettingsModal({
                                       onClick={() => void startInAppUpdate(updateInfo)}
                                     >
                                       {upBusy ? (
-                                        <motion.span
+                                        <m.span
                                           className="hi0-update-progress-btn__fill"
                                           initial={false}
                                           animate={{
@@ -746,10 +780,22 @@ export function SettingsModal({
                                         }
                                       >
                                         {upPhase === 'downloading' ? (
-                                          <>
-                                            {t('settings.update.updatingPrefix')}
-                                            <RollingNumber value={`${inAppUpdater?.percent ?? 0}%`} />
-                                          </>
+                                          (() => {
+                                            const slot = '__HI0_PERCENT__';
+                                            const [prefix, suffix = ''] = t(
+                                              'settings.update.updatingProgress',
+                                              { percent: slot },
+                                            ).split(slot);
+                                            return (
+                                              <>
+                                                {prefix}
+                                                <RollingNumber
+                                                  value={`${inAppUpdater?.percent ?? 0}%`}
+                                                />
+                                                {suffix}
+                                              </>
+                                            );
+                                          })()
                                         ) : upBusy ? (
                                           t('settings.update.verifying')
                                         ) : (
@@ -782,6 +828,12 @@ export function SettingsModal({
                                 )}
                               </div>
                             </div>
+                            {upPhase === 'error' && inAppUpdater?.errorDetail ? (
+                              <details className="hi0-macset__error-details">
+                                <summary>{t('errorBoundary.detailsShow')}</summary>
+                                <pre>{inAppUpdater.errorDetail}</pre>
+                              </details>
+                            ) : null}
                             {hasAvail && updateInfo?.notes ? (
                               <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
                             ) : null}
@@ -906,7 +958,7 @@ export function SettingsModal({
 
                       <AnimatePresence initial={false}>
                         {clearBrowserConfirmOpen ? (
-                          <motion.div
+                          <m.div
                             key="inline-clear-browser-confirm"
                             className="hi0-macset__inline-confirm-wrap"
                             role="alertdialog"
@@ -964,7 +1016,7 @@ export function SettingsModal({
                                 </Button>
                               </div>
                             </div>
-                          </motion.div>
+                          </m.div>
                         ) : null}
                       </AnimatePresence>
 
@@ -1026,7 +1078,7 @@ export function SettingsModal({
 
                       <AnimatePresence initial={false}>
                         {resetConfirmOpen ? (
-                          <motion.div
+                          <m.div
                             key="inline-reset-confirm"
                             className="hi0-macset__inline-confirm-wrap"
                             role="alertdialog"
@@ -1087,7 +1139,7 @@ export function SettingsModal({
                                 </Button>
                               </div>
                             </div>
-                          </motion.div>
+                          </m.div>
                         ) : null}
                       </AnimatePresence>
 

@@ -1,5 +1,5 @@
 import type { LiveActivityEntry, LiveWorkspaceOutput } from '../types/activity';
-import { t } from '../i18n';
+import { formatDate, formatTime, t, type LocaleId } from '../i18n';
 import {
   classifyWorkspaceFile,
   extractFileExtension,
@@ -112,17 +112,19 @@ export function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
-}
-
-export function formatClockTime(ts?: number, withSeconds = false, nowMs = Date.now()): string {
+export function formatClockTime(
+  ts?: number,
+  withSeconds = false,
+  nowMs = Date.now(),
+  localeOverride?: LocaleId,
+): string {
   if (!ts || !Number.isFinite(ts)) return '';
   const d = new Date(ts);
   const now = new Date(nowMs);
-  const hm = withSeconds
-    ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
-    : `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const timeOpts: Intl.DateTimeFormatOptions = withSeconds
+    ? { hour: '2-digit', minute: '2-digit', second: '2-digit' }
+    : { hour: '2-digit', minute: '2-digit' };
+  const hm = formatTime(d, timeOpts, localeOverride);
 
   const sameDay =
     d.getFullYear() === now.getFullYear() &&
@@ -136,18 +138,36 @@ export function formatClockTime(ts?: number, withSeconds = false, nowMs = Date.n
     d.getFullYear() === yesterday.getFullYear() &&
     d.getMonth() === yesterday.getMonth() &&
     d.getDate() === yesterday.getDate();
-  if (isYesterday) return t('activity.time.yesterday', { time: hm });
+  if (isYesterday) return t('activity.time.yesterday', { time: hm }, localeOverride);
 
   if (d.getFullYear() === now.getFullYear()) {
-    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
+    return formatDate(
+      d,
+      { month: 'short', day: 'numeric', ...timeOpts },
+      localeOverride,
+    );
   }
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
+  return formatDate(
+    d,
+    { year: 'numeric', month: 'short', day: 'numeric', ...timeOpts },
+    localeOverride,
+  );
 }
 
-export function formatFullTimestamp(ts?: number): string {
+export function formatFullTimestamp(ts?: number, localeOverride?: LocaleId): string {
   if (!ts || !Number.isFinite(ts)) return '';
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  return formatDate(
+    ts,
+    {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    },
+    localeOverride,
+  );
 }
 
 export function galleryCategoryOf(name: string): GalleryCategory {

@@ -1,11 +1,13 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { LazyMotion } from 'motion/react';
 import './styles/global.css';
 import './console.css';
 import './security/handoff.css';
 import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { getLocale, I18nProvider } from './i18n';
+import { ActionFeedbackProvider } from './lib/action-feedback';
 import { initHubAuth } from './lib/hub-auth';
 import { requestAppReload } from './lib/lazy-with-reload';
 
@@ -43,11 +45,18 @@ if (typeof document !== 'undefined' && typeof navigator !== 'undefined' && /Wind
 initHubAuth();
 applyInitialTheme();
 
+const loadMotionFeatures = () =>
+  import('./lib/motion-features').then((mod) => mod.default);
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <AppErrorBoundary>
       <I18nProvider>
-        <App />
+        <LazyMotion features={loadMotionFeatures}>
+          <ActionFeedbackProvider>
+            <App />
+          </ActionFeedbackProvider>
+        </LazyMotion>
       </I18nProvider>
     </AppErrorBoundary>
   </StrictMode>,

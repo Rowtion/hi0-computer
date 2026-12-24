@@ -106,36 +106,3 @@ export function formatDoctorReportText(report: DoctorReport): string {
 
   return lines.join('\n');
 }
-
-/**
- * Safely writes text to the system clipboard with an execCommand fallback.
- * Never throws, even in restricted or non-secure browser contexts.
- */
-export async function copyTextSafely(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to legacy textarea copy
-  }
-  try {
-    if (typeof document === 'undefined' || !document.body) return false;
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.top = '-9999px';
-    textarea.style.left = '-9999px';
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(textarea);
-    return ok;
-  } catch {
-    return false;
-  }
-}

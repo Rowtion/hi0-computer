@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -21,6 +21,7 @@ import {
   Switch,
 } from '../ui';
 import { useI18n } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 
@@ -223,8 +224,7 @@ export function ConnectorsSettingsSection({
     code: string;
     expiresAt: number;
   } | null>(null);
-  const [tgPairCopied, setTgPairCopied] = useState(false);
-  const copyResetTimerRef = useRef<number | null>(null);
+  const { copied: tgPairCopied, copy: copyTgPairCommand } = useCopyFeedback(1800);
 
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [expandedConnector, setExpandedConnector] = useState<
@@ -234,14 +234,6 @@ export function ConnectorsSettingsSection({
   const toggleConnector = (id: 'github' | 'slack' | 'telegram') => {
     setExpandedConnector((prev) => (prev === id ? null : id));
   };
-
-  useEffect(() => {
-    return () => {
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-      }
-    };
-  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -628,19 +620,7 @@ export function ConnectorsSettingsSection({
   };
 
   const handleCopyPairingCommand = async (code: string) => {
-    try {
-      await navigator.clipboard?.writeText(`/pair ${code}`);
-      setTgPairCopied(true);
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-      }
-      copyResetTimerRef.current = window.setTimeout(() => {
-        setTgPairCopied(false);
-        copyResetTimerRef.current = null;
-      }, 1800);
-    } catch {
-      // Clipboard API unavailable
-    }
+    await copyTgPairCommand(`/pair ${code}`);
   };
 
   const updateTelegramAllowlist = async (nextChatIds: string[]) => {

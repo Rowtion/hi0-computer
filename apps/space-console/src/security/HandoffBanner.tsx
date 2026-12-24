@@ -1,5 +1,5 @@
 import type { ControlState } from '@hi0/protocol';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Check, Clock, Hand, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { motionTokens } from '../ui';
@@ -161,7 +161,7 @@ export function HandoffBanner({
   return (
     <AnimatePresence>
       {visible ? (
-        <motion.div
+        <m.div
           key="hi0-handoff-cluster"
           className="hi0-handoff-cluster arc-ui"
           role="status"
@@ -216,7 +216,7 @@ export function HandoffBanner({
           </div>
 
           <div className="hi0-handoff-actions">
-            <motion.button
+            <m.button
               key="hi0-handoff-cancel"
               type="button"
               className="hi0-handoff-action hi0-handoff-action--secondary"
@@ -242,9 +242,9 @@ export function HandoffBanner({
                 <X size={13.5} strokeWidth={2.25} aria-hidden="true" />
               )}
               <span>{cancelLabel}</span>
-            </motion.button>
+            </m.button>
 
-            <motion.button
+            <m.button
               key="hi0-handoff-done"
               type="button"
               className="hi0-handoff-action hi0-handoff-action--primary"
@@ -270,9 +270,9 @@ export function HandoffBanner({
                 <Check size={14} strokeWidth={2.35} aria-hidden="true" />
               )}
               <span>{ctaLabel}</span>
-            </motion.button>
+            </m.button>
           </div>
-        </motion.div>
+        </m.div>
       ) : null}
     </AnimatePresence>
   );
