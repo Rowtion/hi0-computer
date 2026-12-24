@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { FxAgentHostTool } from '@hi0/managed-agent';
-import { redactSecretText } from '../redaction.js';
+import { REDACTED_VALUE, redactSecretText, redactStructuredValue } from '../redaction.js';
 import type {
   ConnectorApprovalPolicy,
   ConnectorId,
@@ -196,32 +196,7 @@ export function computeConnectorApprovalHash(
   return createHash('sha256').update(payload, 'utf8').digest('hex');
 }
 
-function redactArgsPreview(value: unknown, depth = 0): unknown {
-  if (depth > 4) return '[truncated]';
-  if (typeof value === 'string') {
-    const scrubbed = redactSecretText(value);
-    return scrubbed.length > 240 ? `${scrubbed.slice(0, 237)}...` : scrubbed;
-  }
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 12).map((item) => redactArgsPreview(item, depth + 1));
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 20)) {
-      if (v === undefined) continue;
-      if (/secret|token|password|pem|private[_-]?key/i.test(k)) {
-        out[k] = '[redacted]';
-      } else {
-        out[k] = redactArgsPreview(v, depth + 1);
-      }
-    }
-    return out;
-  }
-  return String(value);
-}
+const SENSITIVE_ARG_KEY_RE = /secret|token|password|pem|private[_-]?key/i;
 
 export function tokenizeForBm25(raw: string): string[] {
   if (!raw) return [];
@@ -411,7 +386,17 @@ export class ConnectorApprovalLedger {
 
     // 4. Create new pending approval item
     const id = `cappr_${randomBytes(8).toString('hex')}`;
-    const preview = redactArgsPreview(input.args);
+    const preview = redactStructuredValue(input.args, {
+      maxDepth: 4,
+      depthExceededValue: '[truncated]',
+      maxArrayLength: 12,
+      maxObjectKeys: 20,
+      maxStringLength: 240,
+      sensitiveKeyPattern: SENSITIVE_ARG_KEY_RE,
+      sensitiveKeyPlaceholder: REDACTED_VALUE,
+      omitUndefinedObjectValues: true,
+      stringifyUnknownPrimitives: true,
+    });
     const safeArgsObj =
       preview && typeof preview === 'object' && !Array.isArray(preview)
         ? (preview as Record<string, unknown>)

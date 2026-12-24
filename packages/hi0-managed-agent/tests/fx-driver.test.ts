@@ -668,4 +668,239 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     const cancelledOutcome = await subCancel.completion;
     assert.equal(cancelledOutcome.stopReason, 'cancelled');
   });
+
+  it('uses the resilient fetch wrapper in ManagedFxDriver to recover from transient HTTP 503 before first byte', async () => {
+    let attempts = 0;
+    const server = createServer(async (req, res) => {
+      await readJsonBody(req);
+      attempts += 1;
+      if (attempts <= 2) {
+        res.writeHead(attempts === 1 ? 429 : 503, {
+          'content-type': 'application/json',
+          ...(attempts === 1 ? { 'retry-after': '0' } : {}),
+        });
+        res.end(JSON.stringify({ error: 'transient_upstream_error' }));
+        return;
+      }
+      sendOpenAiSse(res, { content: 'Recovered after transient upstream failure.' });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const driver = new ManagedFxDriver({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        effortMode: 'low',
+        apiKey: 'sk-test-resilient',
+      }),
+      resilientFetch: {
+        maxRetries: 3,
+        sleep: async () => {},
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    const sub = await driver.submitInput('sess_resilient_driver', 'Say hello');
+    const completion = await sub.completion;
+    assert.equal(completion.stopReason, 'end_turn');
+    assert.equal(completion.text, 'Recovered after transient upstream failure.');
+    assert.equal(attempts, 3);
+  });
+
+  it('overlaps pre-turn setup branches (config/tools, agent/session, instructions, and decision router) faster than serial sum', async () => {
+    const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const timestamps: Record<string, { start: number; end: number }> = {};
+    const t0 = Date.now();
+    const markStart = (k: string) => {
+      timestamps[k] = { start: Date.now() - t0, end: -1 };
+    };
+    const markEnd = (k: string) => {
+      if (timestamps[k]) timestamps[k].end = Date.now() - t0;
+    };
+
+    const makeSse = (text: string) => {
+      const events = [
+        { event_type: 'interaction.created', interaction: { id: 'inter_par', status: 'in_progress' } },
+        { event_type: 'step.start', index: 0, step: { type: 'model_output', content: [] } },
+        { event_type: 'step.delta', index: 0, delta: { type: 'text', text } },
+        { event_type: 'step.stop', index: 0 },
+        {
+          event_type: 'interaction.completed',
+          interaction: {
+            id: 'inter_par',
+            status: 'completed',
+            usage: { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 },
+          },
+        },
+      ];
+      return new Response(
+        events.map((ev) => `event: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`).join(''),
+        { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } },
+      );
+    };
+
+    const driver = new ManagedFxDriver({
+      agentName: 'test-driver-parallel-setup',
+      resolveProviderConfig: async () => {
+        markStart('config');
+        await delay(80);
+        markEnd('config');
+        return {
+          providerId: 'gemini',
+          model: 'auto',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          effortMode: 'auto_fast',
+          routingMode: 'official_google',
+          apiKey: 'test-official-key',
+        };
+      },
+      tools: async () => {
+        markStart('tools');
+        await delay(100);
+        markEnd('tools');
+        return [];
+      },
+      instructions: async () => {
+        markStart('instructions');
+        await delay(100);
+        markEnd('instructions');
+        return 'You are a concise assistant.';
+      },
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/v1beta/decisions')) {
+          markStart('router');
+          await delay(100);
+          markEnd('router');
+          return new Response(
+            JSON.stringify({
+              answers: {
+                needs_frontier_model: { type: 'noul', noul: 0.05, confidence: 0.94 },
+                needs_deep_thinking_effort: { type: 'noul', noul: 0.04, confidence: 0.95 },
+                explicit_deep_or_audit_intent: { type: 'noul', noul: 0.02, confidence: 0.96 },
+                user_correction_or_retry_signal: { type: 'noul', noul: 0.02, confidence: 0.96 },
+              },
+              usage: { total_input_tokens: 64 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return makeSse('Parallel ok');
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    const startTurn = Date.now();
+    const completion = await (await driver.submitInput('sess_par', 'Hi there')).completion;
+    const totalMs = Date.now() - startTurn;
+
+    assert.equal(completion.stopReason, 'end_turn');
+    assert.equal(completion.text, 'Parallel ok');
+    // Serial sum of delays is 80 + 100 + 100 + 100 = 380ms; parallel critical path is ~180ms
+    assert.ok(
+      totalMs < 320,
+      `Expected parallel pre-turn setup to complete well under serial sum (380ms), got ${totalMs}ms`,
+    );
+    assert.ok(
+      timestamps.tools.start < timestamps.config.end,
+      `Expected resolveTools to start before resolveProviderConfig finished`,
+    );
+    assert.ok(
+      timestamps.router.start < timestamps.instructions.end &&
+        timestamps.instructions.start < timestamps.router.end,
+      `Expected resolveInstructions and routeTurn to overlap`,
+    );
+  });
+
+  it('aborts in-flight /v1beta/decisions request and emits turn.failed cleanly when resolveInstructions or ensureFxAgent throws', async () => {
+    const runFailureCase = async (failingStep: 'instructions' | 'agent') => {
+      let decisionSignalAborted = false;
+      let decisionStartedResolve!: () => void;
+      const decisionStarted = new Promise<void>((r) => {
+        decisionStartedResolve = r;
+      });
+      const events: ManagedDriverEvent[] = [];
+
+      const driver = new ManagedFxDriver({
+        agentName: `test-driver-fail-${failingStep}`,
+        resolveProviderConfig: async () => ({
+          providerId: 'gemini',
+          model: 'auto',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          effortMode: 'auto_fast',
+          routingMode: 'official_google',
+          apiKey: 'test-official-key',
+        }),
+        instructions: async () => {
+          if (failingStep === 'instructions') {
+            await decisionStarted;
+            throw new Error('instructions load failed');
+          }
+          return 'Valid instructions';
+        },
+        ...(failingStep === 'agent'
+          ? {
+              tools: async () => {
+                await decisionStarted;
+                return [];
+              },
+              createAgent: () => {
+                throw new Error('agent creation failed');
+              },
+            }
+          : {}),
+        onEvent: (ev) => events.push(ev),
+        fetchImpl: async (input, init) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.endsWith('/v1beta/decisions')) {
+            decisionStartedResolve();
+            await new Promise<void>((_resolve, reject) => {
+              if (init?.signal?.aborted) {
+                decisionSignalAborted = true;
+                reject(new Error('Aborted'));
+                return;
+              }
+              init?.signal?.addEventListener(
+                'abort',
+                () => {
+                  decisionSignalAborted = true;
+                  reject(new Error('Aborted'));
+                },
+                { once: true },
+              );
+            });
+          }
+          return new Response('{}', { status: 200 });
+        },
+      });
+      cleanups.push(() => driver.close());
+
+      const completion = await (await driver.submitInput(`sess_fail_${failingStep}`, 'Hello')).completion;
+      assert.equal(completion.stopReason, 'error');
+      assert.match(
+        completion.error ?? '',
+        failingStep === 'instructions' ? /instructions load failed/ : /agent creation failed/,
+      );
+      assert.equal(
+        decisionSignalAborted,
+        true,
+        `In-flight /v1beta/decisions request must be aborted when ${failingStep} fails`,
+      );
+      assert.equal(
+        events.some((e) => e.type === 'turn.failed'),
+        true,
+      );
+      assert.equal(
+        events.some((e) => e.type === 'session.updated' && e.status === 'error'),
+        true,
+      );
+    };
+
+    await runFailureCase('instructions');
+    await runFailureCase('agent');
+  });
 });

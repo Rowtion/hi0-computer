@@ -4407,6 +4407,25 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('close', () => {
       activityClients.delete(ws);
     });
+    ws.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString('utf8')) as { type?: unknown; ts?: unknown };
+        if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'pong',
+                ...(typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+                  ? { ts: parsed.ts }
+                  : {}),
+              }),
+            );
+          }
+        }
+      } catch {
+        // Ignore malformed frames on activity stream
+      }
+    });
     activityClients.add(ws);
     const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
     void listOutputsWithOwners(wsRoot)
@@ -4454,6 +4473,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.send(JSON.stringify(initialControlState));
 
     ws.on('message', async (raw) => {
+      let rawObj: unknown;
+      try {
+        rawObj = JSON.parse(raw.toString('utf8'));
+      } catch (err) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              message: (err as Error).message,
+            }),
+          );
+        }
+        return;
+      }
+      if (rawObj && typeof rawObj === 'object' && (rawObj as { type?: unknown }).type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          const ts = (rawObj as { ts?: unknown }).ts;
+          ws.send(
+            JSON.stringify({
+              type: 'pong',
+              ...(typeof ts === 'number' && Number.isFinite(ts) ? { ts } : {}),
+            }),
+          );
+        }
+        return;
+      }
       const socketAuth = controlSocketAuth.get(ws);
       if (socketAuth?.kind === 'viewer' && !socketAuth.canControl) {
         if (ws.readyState === WebSocket.OPEN) {
@@ -4467,7 +4512,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       try {
-        const parsed = HubClientCommandSchema.parse(JSON.parse(raw.toString('utf8')));
+        const parsed = HubClientCommandSchema.parse(rawObj);
         if (socketAuth?.kind !== 'session' && !VIEWER_ALLOWED_CONTROL_COMMANDS.has(parsed.type)) {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(

@@ -18,6 +18,7 @@ import {
   isNativeGoogleGeminiUrl,
   isValidManagedProviderId as isValidManagedProviderIdCore,
   MANAGED_PROVIDER_PRESETS,
+  maskSecretToken,
   MAX_IMAGE_FILE_BYTES,
   mintCustomProfileId,
   normalizeRelayProtocol,
@@ -96,7 +97,7 @@ import {
   verifyDeliverableFileBeforePresent,
   type OffscreenPageVerificationResult,
 } from './deliverable-quality-gate.js';
-import { redactSecretText } from './redaction.js';
+import { redactSecretText, redactStructuredValue } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
 import { resolveSafeSpacePath, type LinkedHostFolder, type SpaceState } from './space-config.js';
@@ -136,12 +137,16 @@ export function isValidManagedProviderId(value: unknown): value is ManagedProvid
 }
 
 export function maskSecretKey(rawKey: string): string {
-  const trimmed = rawKey.trim();
-  if (!trimmed) return '';
-  if (trimmed.length <= 8) {
-    return `${trimmed.slice(0, 2)}••••`;
-  }
-  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+  return (
+    maskSecretToken(rawKey, {
+      prefixLength: 4,
+      suffixLength: 4,
+      minRevealLength: 9,
+      mask: '••••',
+      emptyValue: '',
+      shortFallback: (trimmed) => `${trimmed.slice(0, 2)}••••`,
+    }) ?? ''
+  );
 }
 
 export type ManagedOAuthProviderId = 'codex' | 'grok';
@@ -249,7 +254,7 @@ export interface ManagedSubmitInputOptions {
 export interface ManagedSubmitInputResult {
   accepted: true;
   mode: 'prompt' | 'steer' | 'followup' | 'ask';
-  session: ManagedSessionSummary;
+  session: ManagedSessionDetail | ManagedSessionSummary;
   queryId?: string;
   question?: string;
   answer?: string;
@@ -893,24 +898,10 @@ function createDefaultInMemoryBackend(
     return out;
   }
 
-  function scrubInMemoryStructured<T>(val: T, parentKey?: string): T {
-    if (val === null || val === undefined) return val;
-    if (typeof val === 'string') {
-      if (parentKey && STRUCTURAL_KEYS.has(parentKey)) return val;
-      return scrubInMemoryText(val) as unknown as T;
-    }
-    if (Array.isArray(val)) {
-      return val.map((item) => scrubInMemoryStructured(item)) as unknown as T;
-    }
-    if (typeof val === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-        out[k] = scrubInMemoryStructured(v, k);
-      }
-      return out as T;
-    }
-    return val;
-  }
+  const scrubStructuredOptions = {
+    skipKeys: STRUCTURAL_KEYS,
+    scrubString: scrubInMemoryText,
+  } as const;
 
   function resolvePresetSafe(id: ManagedProviderId): ManagedProviderPreset {
     return presetMap.get(id) ?? getManagedProviderPreset(id);
@@ -1025,7 +1016,7 @@ function createDefaultInMemoryBackend(
         ? { lastMessagePreview: scrubInMemoryText(rec.lastMessagePreview) }
         : {}),
       pendingQuestion: rec.pendingQuestion
-        ? scrubInMemoryStructured(structuredClone(rec.pendingQuestion))
+        ? redactStructuredValue(structuredClone(rec.pendingQuestion), scrubStructuredOptions)
         : null,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
@@ -1040,7 +1031,11 @@ function createDefaultInMemoryBackend(
         text: scrubInMemoryText(m.text),
         ...(m.thought ? { thought: scrubInMemoryText(m.thought) } : {}),
         ...(m.toolTraces
-          ? { toolTraces: m.toolTraces.map((t) => scrubInMemoryStructured({ ...t })) }
+          ? {
+              toolTraces: m.toolTraces.map((t) =>
+                redactStructuredValue({ ...t }, scrubStructuredOptions),
+              ),
+            }
           : {}),
       })),
     };
@@ -1055,7 +1050,7 @@ function createDefaultInMemoryBackend(
 
   function emitEvent(draft: EventDraft): ManagedSessionEvent {
     eventSeq += 1;
-    const scrubbedDraft = scrubInMemoryStructured(draft);
+    const scrubbedDraft = redactStructuredValue(draft, scrubStructuredOptions);
     const ev = {
       ...scrubbedDraft,
       seq: eventSeq,
@@ -1889,7 +1884,7 @@ function createDefaultInMemoryBackend(
         question: cleanQuestion,
         answer,
         durationMs,
-        session: toSummary(rec),
+        session: toDetail(rec),
       };
     },
     async submitInput(sessionId, text, options) {
@@ -1952,7 +1947,7 @@ function createDefaultInMemoryBackend(
           return {
             accepted: true,
             mode: 'followup',
-            session: toSummary(rec),
+            session: toDetail(rec),
           };
         }
 
@@ -1986,7 +1981,7 @@ function createDefaultInMemoryBackend(
         return {
           accepted: true,
           mode: 'steer',
-          session: toSummary(rec),
+          session: toDetail(rec),
         };
       }
 
@@ -2011,7 +2006,7 @@ function createDefaultInMemoryBackend(
       return {
         accepted: true,
         mode: 'prompt',
-        session: toSummary(rec),
+        session: toDetail(rec),
       };
     },
     async steerSession(sessionId, text) {
