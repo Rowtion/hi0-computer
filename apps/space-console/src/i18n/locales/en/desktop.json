@@ -96,6 +96,7 @@
   "stage.status.retry": "Retry",
   "stage.status.takenOver": "Display is open in another tab",
   "stage.status.disconnected": "Display disconnected",
+  "stage.status.connecting": "Connecting display…",
   "stage.status.reconnect": "Reconnect Display",
   "stage.status.reconnecting": "Reconnecting display…",
   "hub.offline.title": "Hi0 Computer is not running",

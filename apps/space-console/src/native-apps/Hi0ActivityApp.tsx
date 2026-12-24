@@ -11,7 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Tooltip } from '../ui';
+import { Button, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
@@ -33,6 +33,7 @@ import {
   formatDurationMs,
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
+import { OutputThumbnail } from '../components/OutputThumbnail';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -615,10 +616,10 @@ export function Hi0ActivityApp({
           >
             {item.isImage ? (
               <span className="hi0-act-deliverable__thumb">
-                <img
+                <OutputThumbnail
                   src={buildOutputThumbUrl(item.relPath, item.mtimeMs, 160)}
-                  alt=""
-                  loading="lazy"
+                  name={item.name}
+                  iconSize={14.5}
                 />
               </span>
             ) : (
@@ -636,8 +637,10 @@ export function Hi0ActivityApp({
           </button>
         ))}
         {hiddenDeliverablesCount > 0 ? (
-          <button
+          <Button
             type="button"
+            variant="chip"
+            size="sm"
             className="hi0-act-deliverable hi0-act-deliverable--overflow"
             data-action="deliverables-overflow"
             onClick={() => {
@@ -652,7 +655,7 @@ export function Hi0ActivityApp({
               {tp('activity.run.moreDeliverables', hiddenDeliverablesCount)}
             </span>
             <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
-          </button>
+          </Button>
         ) : null}
       </div>
     );
