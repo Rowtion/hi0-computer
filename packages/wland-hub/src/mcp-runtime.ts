@@ -43,6 +43,7 @@ import {
   CDP_WAIT_CONDITION_EXPRESSION,
   KEY_CODE_MAP,
   OBSERVE_EXPRESSION,
+  OBSERVE_HELPER_KEY,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
   validateWaitSelector,
@@ -1012,13 +1013,23 @@ export function createMcpRuntime(options: {
   async function ensureIsolatedWorld(
     targetId?: string,
     cdpPort?: number,
-  ): Promise<{ contextId: number; targetId?: string | null; worldKey: string } | null> {
+  ): Promise<{
+    contextId: number;
+    targetId?: string | null;
+    worldKey: string;
+    installedHelpers: Set<string>;
+  } | null> {
     const epoch = arbiter.getSnapshot().epoch;
     const portTag = cdpPort === undefined ? 'pipe' : String(cdpPort);
     const initialKey = `${portTag}:${targetId ?? 'default'}`;
     const cached = isolatedWorlds.get(initialKey);
     if (cached && cached.epoch === epoch) {
-      return { contextId: cached.contextId, targetId, worldKey: initialKey };
+      return {
+        contextId: cached.contextId,
+        targetId,
+        worldKey: initialKey,
+        installedHelpers: cached.installedHelpers,
+      };
     }
     if (cached) {
       isolatedWorlds.delete(initialKey);
@@ -1047,11 +1058,12 @@ export function createMcpRuntime(options: {
     }
     const finalTid = iw?.targetId ?? resolvedTid;
     const finalKey = `${portTag}:${finalTid ?? 'default'}`;
-    recordIsolatedWorld(finalKey, { contextId, epoch });
+    const installedHelpers = new Set<string>();
+    recordIsolatedWorld(finalKey, { contextId, epoch, installedHelpers });
     if (finalKey !== initialKey && targetId === undefined) {
-      recordIsolatedWorld(initialKey, { contextId, epoch });
+      recordIsolatedWorld(initialKey, { contextId, epoch, installedHelpers });
     }
-    return { contextId, targetId: finalTid, worldKey: finalKey };
+    return { contextId, targetId: finalTid, worldKey: finalKey, installedHelpers };
   }
 
   async function evalPage<T>(
@@ -1090,6 +1102,88 @@ export function createMcpRuntime(options: {
         throw new Error(res.result.exceptionDetails.text ?? 'Page evaluation exception');
       }
       return { targetId: res.targetId ?? evalTargetId, value: res.result?.result?.value as T };
+    }
+    throw new Error('CDP Runtime.evaluate failed after isolated world retry');
+  }
+
+  const MISSING_HELPER_SENTINEL_KEY = '__hi0MissingHelper';
+  const JS_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+  function isMissingHelperSentinel(value: unknown): boolean {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      (value as Record<string, unknown>)[MISSING_HELPER_SENTINEL_KEY] === true
+    );
+  }
+
+  function formatGlobalHelperAccess(helperKey: string): string {
+    return JS_IDENTIFIER_RE.test(helperKey)
+      ? `globalThis.${helperKey}`
+      : `globalThis[${JSON.stringify(helperKey)}]`;
+  }
+
+  async function evalPageHelper<T>(
+    helperKey: string,
+    helperExpression: string,
+    args: readonly unknown[],
+    targetId?: string,
+    cdpPort?: number,
+  ): Promise<{ targetId?: string | null; value: T }> {
+    const cdp = await requireCdp();
+    const serializedArgs = args
+      .map((arg) => (arg === undefined ? 'undefined' : JSON.stringify(arg)))
+      .join(', ');
+    const helperAccess = formatGlobalHelperAccess(helperKey);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const world = await ensureIsolatedWorld(targetId, cdpPort);
+      const evalTargetId = world?.targetId ?? targetId;
+      const useWarmHelper = Boolean(world && world.installedHelpers.has(helperKey));
+      const expression = !world
+        ? `(${helperExpression})(${serializedArgs})`
+        : useWarmHelper
+          ? `(f=>typeof f==='function'?f(${serializedArgs}):{${MISSING_HELPER_SENTINEL_KEY}:true})(${helperAccess})`
+          : `(${helperAccess}=(${helperExpression}))(${serializedArgs})`;
+
+      const res = await cdp<{ result?: { value?: T }; exceptionDetails?: { text?: string } }>(
+        'Runtime.evaluate',
+        {
+          expression,
+          ...(world ? { contextId: world.contextId } : {}),
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        evalTargetId ?? undefined,
+        cdpPort,
+      );
+      if (!res.ok) {
+        const errMsg = res.error ?? 'CDP Runtime.evaluate failed';
+        if (
+          world &&
+          attempt === 0 &&
+          /cannot find context|execution context was destroyed|context with specified id/i.test(errMsg)
+        ) {
+          invalidateIsolatedWorlds(evalTargetId ?? targetId, cdpPort);
+          continue;
+        }
+        throw new Error(errMsg);
+      }
+      if (res.result?.exceptionDetails) {
+        throw new Error(res.result.exceptionDetails.text ?? 'Page evaluation exception');
+      }
+      const value = res.result?.result?.value as T;
+      if (useWarmHelper && isMissingHelperSentinel(value)) {
+        if (attempt === 0) {
+          invalidateIsolatedWorlds(evalTargetId ?? targetId, cdpPort);
+          continue;
+        }
+        throw new Error('CDP Runtime.evaluate helper missing after isolated world retry');
+      }
+      if (world && !useWarmHelper) {
+        world.installedHelpers.add(helperKey);
+      }
+      return { targetId: res.targetId ?? evalTargetId, value };
     }
     throw new Error('CDP Runtime.evaluate failed after isolated world retry');
   }
@@ -2613,8 +2707,10 @@ export function createMcpRuntime(options: {
               app: reqApp,
               win: matchedWin,
             });
-            evaluated = await evalPage(
-              `(${OBSERVE_EXPRESSION})(${JSON.stringify(snapId)}, ${Math.round(maxNodes)}, ${JSON.stringify(reqQuery ?? '')}, ${reqFormat !== 'compact'})`,
+            evaluated = await evalPageHelper(
+              OBSERVE_HELPER_KEY,
+              OBSERVE_EXPRESSION,
+              [snapId, Math.round(maxNodes), reqQuery ?? '', reqFormat !== 'compact'],
               effectiveTargetId,
               effectiveCdpPort,
             );

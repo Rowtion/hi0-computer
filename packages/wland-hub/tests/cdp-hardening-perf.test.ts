@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
+import { createContext, runInContext } from 'node:vm';
 import { HostBrowserManager } from '../src/host-browser-manager.js';
 import {
   createHostBrowserRouteController,
@@ -14,7 +15,13 @@ import {
   validateWaitSelector,
   type McpVmController,
 } from '../src/mcp-runtime.js';
-import { OBSERVE_EXPRESSION, SCROLL_REF_INTO_VIEW_EXPRESSION } from '../src/runtime/cdp-dom-engine.js';
+import {
+  buildObserveHelperKey,
+  OBSERVE_EXPRESSION,
+  OBSERVE_HELPER_KEY,
+  SCROLL_REF_INTO_VIEW_EXPRESSION,
+} from '../src/runtime/cdp-dom-engine.js';
+import { createGuiSnapshotStore } from '../src/runtime/gui-snapshot-store.js';
 import { AppleContainerVmDriver, type CdpBatchCommand } from '../src/vm-driver.js';
 
 function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
@@ -114,7 +121,7 @@ test('evalPage executes inside cached CDP Isolated JS World, evicts on navigate/
           };
         }
         const expr = String(params?.expression ?? '');
-        if (expr.includes('window.__hi0Refs')) {
+        if (expr.includes('window.__hi0Refs') || expr.includes(OBSERVE_HELPER_KEY)) {
           return {
             ok: true,
             targetId: targetId ?? 'tab-1',
@@ -1548,4 +1555,188 @@ test('OBSERVE_EXPRESSION matches multi-word queries across <br>/inline children 
   assert.equal(capDoc.starQueryCount, 1);
   assert.equal(capRes.nodes.length, 12);
   assert.equal(beyondCapInnerTextReads, 0);
+});
+
+test('buildObserveHelperKey is deterministic and versions on expression changes', () => {
+  assert.match(OBSERVE_HELPER_KEY, /^__hi0Observe_[0-9a-f]{12}$/);
+  assert.equal(buildObserveHelperKey(OBSERVE_EXPRESSION), OBSERVE_HELPER_KEY);
+  const nextKey = buildObserveHelperKey(`${OBSERVE_EXPRESSION}\n// v2`);
+  assert.match(nextKey, /^__hi0Observe_[0-9a-f]{12}$/);
+  assert.notEqual(nextKey, OBSERVE_HELPER_KEY);
+});
+
+test('gui-snapshot-store tracks installedHelpers per isolated world and clears on invalidation', () => {
+  const arbiter = new InputArbiter();
+  const store = createGuiSnapshotStore({ arbiter, getShadowWindowKeys: () => [] });
+  const helpers = new Set<string>();
+  store.recordIsolatedWorld('pipe:tab-1', { contextId: 101, epoch: 1, installedHelpers: helpers });
+  store.recordIsolatedWorld('pipe:default', { contextId: 101, epoch: 1, installedHelpers: helpers });
+
+  helpers.add(OBSERVE_HELPER_KEY);
+  assert.equal(store.isolatedWorlds.get('pipe:tab-1')?.installedHelpers.has(OBSERVE_HELPER_KEY), true);
+  assert.equal(store.isolatedWorlds.get('pipe:default')?.installedHelpers.has(OBSERVE_HELPER_KEY), true);
+
+  store.invalidateIsolatedWorlds('tab-1');
+  assert.equal(store.isolatedWorlds.has('pipe:tab-1'), false);
+  assert.equal(store.isolatedWorlds.has('pipe:default'), false);
+});
+
+test('ui_observe caches versioned helper lazily per isolated world, recovers on missing helper or destroyed context, and never pollutes main world', async () => {
+  const arbiter = new InputArbiter();
+  let createWorldCalls = 0;
+  let nextContextId = 200;
+  let failStaleContextOnce = false;
+  let failCreateWorld = false;
+  const evalLog: Array<{ contextId?: number; expression: string }> = [];
+  const worldContexts = new Map<number, Record<string, unknown>>();
+
+  const makeObserveSandbox = () => {
+    const fakeBtn = {
+      tagName: 'BUTTON',
+      id: 'btn-ok',
+      innerText: 'Continue',
+      textContent: 'Continue',
+      children: [],
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 110, bottom: 42, width: 100, height: 32 }),
+      closest: () => null,
+      getRootNode: () => fakeDoc,
+      ownerDocument: null as unknown,
+      contains: () => false,
+    };
+    const fakeDoc: Record<string, unknown> = {
+      title: 'Cached Helper Test',
+      body: { innerText: 'Continue' },
+      querySelectorAll: (sel: string) => (sel === '*' ? [fakeBtn] : [fakeBtn]),
+      querySelector: () => null,
+      getElementById: () => null,
+      elementFromPoint: () => fakeBtn,
+    };
+    fakeBtn.ownerDocument = fakeDoc;
+    const fakeWin: Record<string, unknown> = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ visibility: 'visible', display: 'inline-block', opacity: '1', pointerEvents: 'auto' }),
+    };
+    fakeDoc.defaultView = fakeWin;
+    const sandbox: Record<string, unknown> = {
+      window: fakeWin,
+      document: fakeDoc,
+      location: { href: 'https://example.com/app' },
+      CSS: { escape: (s: string) => s },
+    };
+    createContext(sandbox);
+    return sandbox;
+  };
+
+  const mainWorldSandbox = makeObserveSandbox();
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-cache', type: 'page', title: 'Cached Helper Test', url: 'https://example.com/app', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-cache',
+          result: { frameTree: { frame: { id: 'frame-1' } } } as T,
+        };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        if (failCreateWorld) {
+          return { ok: false, targetId: targetId ?? 'tab-cache', error: 'Isolated world unavailable' };
+        }
+        createWorldCalls += 1;
+        nextContextId += 1;
+        worldContexts.set(nextContextId, makeObserveSandbox());
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-cache',
+          result: { executionContextId: nextContextId } as T,
+        };
+      }
+      if (method === 'Runtime.evaluate') {
+        const ctxId = typeof params?.contextId === 'number' ? params.contextId : undefined;
+        const expression = String(params?.expression ?? '');
+        evalLog.push({ contextId: ctxId, expression });
+        if (failStaleContextOnce) {
+          failStaleContextOnce = false;
+          return {
+            ok: false,
+            targetId: targetId ?? 'tab-cache',
+            error: 'Execution context was destroyed.',
+          };
+        }
+        const sandbox = ctxId !== undefined ? worldContexts.get(ctxId) : mainWorldSandbox;
+        assert.ok(sandbox, `Expected sandbox for contextId=${String(ctxId)}`);
+        const value = runInContext(expression, sandbox);
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-cache',
+          result: { result: { value } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-cache', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // 1. Cold call installs helper and executes in a single Runtime.evaluate
+  const r1 = await runtime.executeTool('ui_observe', {});
+  assert.equal(r1.ok, true);
+  assert.equal(createWorldCalls, 1);
+  assert.equal(evalLog.length, 1);
+  assert.equal(evalLog[0].contextId, 201);
+  assert.ok(evalLog[0].expression.includes(OBSERVE_HELPER_KEY));
+  assert.ok(evalLog[0].expression.includes('window.__hi0Refs'));
+  assert.equal(typeof worldContexts.get(201)?.[OBSERVE_HELPER_KEY], 'function');
+  assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
+
+  // 2. Warm call (even with omitted targetId using default alias) sends compact invocation (< 120 bytes)
+  const r2 = await runtime.executeTool('ui_observe', {});
+  assert.equal(r2.ok, true);
+  assert.equal(createWorldCalls, 1);
+  assert.equal(evalLog.length, 2);
+  assert.equal(evalLog[1].contextId, 201);
+  assert.ok(evalLog[1].expression.includes(OBSERVE_HELPER_KEY));
+  assert.equal(evalLog[1].expression.includes('deepQueryAllWithOffsets'), false);
+  assert.ok(
+    Buffer.byteLength(evalLog[1].expression, 'utf8') < 120,
+    `Expected warm payload < 120 bytes, got ${Buffer.byteLength(evalLog[1].expression, 'utf8')}: ${evalLog[1].expression}`,
+  );
+  // Only the latest snapshot key remains in window.__hi0Refs
+  const refsAfterR2 = (worldContexts.get(201)?.window as { __hi0Refs?: Record<string, unknown> })?.__hi0Refs ?? {};
+  assert.deepEqual(Object.keys(refsAfterR2), ['s2']);
+
+  // 3. Deleting globalThis[OBSERVE_HELPER_KEY] triggers missing-helper sentinel -> invalidates world & reinstalls
+  runInContext(`delete globalThis.${OBSERVE_HELPER_KEY}`, worldContexts.get(201)!);
+  const r3 = await runtime.executeTool('ui_observe', { targetId: 'tab-cache' });
+  assert.equal(r3.ok, true);
+  assert.equal(createWorldCalls, 2);
+  assert.equal(evalLog.length, 4);
+  assert.equal(evalLog[2].contextId, 201); // warm attempt returned sentinel
+  assert.equal(evalLog[3].contextId, 202); // cold reinstall on fresh world
+  assert.ok(evalLog[3].expression.includes('window.__hi0Refs'));
+  assert.equal(typeof worldContexts.get(202)?.[OBSERVE_HELPER_KEY], 'function');
+
+  // 4. Destroyed execution context on warm call invalidates world, reinstalls helper, and succeeds
+  failStaleContextOnce = true;
+  const r4 = await runtime.executeTool('ui_observe', { targetId: 'tab-cache' });
+  assert.equal(r4.ok, true);
+  assert.equal(createWorldCalls, 3);
+  assert.equal(evalLog.length, 6);
+  assert.equal(evalLog[4].contextId, 202); // warm attempt hit destroyed context
+  assert.equal(evalLog[5].contextId, 203); // cold reinstall on fresh world
+
+  // 5. Main-world fallback (no isolated world) must NOT pollute globalThis
+  arbiter.takeover('human-fallback-check');
+  arbiter.handback('human-fallback-check');
+  failCreateWorld = true;
+  const r5 = await runtime.executeTool('ui_observe', { targetId: 'tab-cache' });
+  assert.equal(r5.ok, true);
+  assert.equal(evalLog[evalLog.length - 1].contextId, undefined);
+  assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
 });
