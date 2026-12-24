@@ -613,17 +613,24 @@ export function safeReadFileNoFollow(
   }
 }
 
-function isMacOsSystemRootSymlink(absPath: string): boolean {
-  if (process.platform !== 'darwin') return false;
-  const norm = normalizeComparablePath(absPath, 'darwin');
-  return norm === '/var' || norm === '/tmp' || norm === '/etc';
+const DARWIN_SYSTEM_ROOT_SYMLINKS = new Set(['/var', '/tmp', '/etc']);
+const LINUX_SYSTEM_ROOT_SYMLINKS = new Set(['/home', '/var/home', '/var/run', '/var/tmp', '/tmp']);
+
+function isPlatformSystemRootSymlink(absPath: string): boolean {
+  if (process.platform === 'darwin') {
+    return DARWIN_SYSTEM_ROOT_SYMLINKS.has(normalizeComparablePath(absPath, 'darwin'));
+  }
+  if (process.platform === 'linux') {
+    return LINUX_SYSTEM_ROOT_SYMLINKS.has(normalizeComparablePath(absPath, 'linux'));
+  }
+  return false;
 }
 
 function assertNoSymlinkAncestors(absDir: string): void {
   let cur = resolve(absDir);
   for (let i = 0; i < 64; i += 1) {
     const lst = lstatSync(cur);
-    if (lst.isSymbolicLink() && !isMacOsSystemRootSymlink(cur)) {
+    if (lst.isSymbolicLink() && !isPlatformSystemRootSymlink(cur)) {
       throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), {
         code: 'ELOOP',
       });
@@ -762,7 +769,7 @@ export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void 
     try {
       const lst = lstatSync(cur);
       if (lst.isSymbolicLink()) {
-        if (!isMacOsSystemRootSymlink(cur)) {
+        if (!isPlatformSystemRootSymlink(cur)) {
           throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), {
             code: 'ELOOP',
           });
