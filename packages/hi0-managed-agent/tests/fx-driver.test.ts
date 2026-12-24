@@ -6,8 +6,8 @@ import { AdaptiveEffortPolicy } from '../src/adaptive-effort.js';
 import { ManagedFxDriver } from '../src/fx-driver.js';
 import { composeManagedAgentInstructions } from '../src/prompts.js';
 import type {
+  ManagedDriverEvent,
   ManagedResolvedProviderConfig,
-  ManagedSessionEvent,
 } from '../src/types.js';
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -313,7 +313,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       apiKey: 'test-openai-key',
     };
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const effortPolicy = new AdaptiveEffortPolicy();
 
     const driver = new ManagedFxDriver({
@@ -476,7 +476,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
     const port = (server.address() as AddressInfo).port;
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const driver = new ManagedFxDriver({
       agentName: 'test-driver-steer-followup',
       resolveProviderConfig: () => ({
@@ -610,7 +610,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       questionAskedResolver = r;
     });
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const driver = new ManagedFxDriver({
       agentName: 'test-driver-questions',
       resolveProviderConfig: () => ({
@@ -667,6 +667,48 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
 
     const cancelledOutcome = await subCancel.completion;
     assert.equal(cancelledOutcome.stopReason, 'cancelled');
+  });
+
+  it('uses the resilient fetch wrapper in ManagedFxDriver to recover from transient HTTP 503 before first byte', async () => {
+    let attempts = 0;
+    const server = createServer(async (req, res) => {
+      await readJsonBody(req);
+      attempts += 1;
+      if (attempts <= 2) {
+        res.writeHead(attempts === 1 ? 429 : 503, {
+          'content-type': 'application/json',
+          ...(attempts === 1 ? { 'retry-after': '0' } : {}),
+        });
+        res.end(JSON.stringify({ error: 'transient_upstream_error' }));
+        return;
+      }
+      sendOpenAiSse(res, { content: 'Recovered after transient upstream failure.' });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const driver = new ManagedFxDriver({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        effortMode: 'low',
+        apiKey: 'sk-test-resilient',
+      }),
+      resilientFetch: {
+        maxRetries: 3,
+        sleep: async () => {},
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    const sub = await driver.submitInput('sess_resilient_driver', 'Say hello');
+    const completion = await sub.completion;
+    assert.equal(completion.stopReason, 'end_turn');
+    assert.equal(completion.text, 'Recovered after transient upstream failure.');
+    assert.equal(attempts, 3);
   });
 
   it('overlaps pre-turn setup branches (config/tools, agent/session, instructions, and decision router) faster than serial sum', async () => {
@@ -781,7 +823,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       const decisionStarted = new Promise<void>((r) => {
         decisionStartedResolve = r;
       });
-      const events: ManagedSessionEvent[] = [];
+      const events: ManagedDriverEvent[] = [];
 
       const driver = new ManagedFxDriver({
         agentName: `test-driver-fail-${failingStep}`,

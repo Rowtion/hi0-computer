@@ -117,8 +117,8 @@ export function formatToolCallJsonRpcResult(
 }
 
 /**
- * Classifies MCP JSON-RPC requests that are safe to execute concurrently once prior
- * mutating writes settle, keeping GUI-driving and filesystem-mutating calls serialized.
+ * Classifies MCP JSON-RPC requests that are safe to execute concurrently with in-flight
+ * mutating writes, keeping GUI-driving and filesystem-mutating calls serialized.
  */
 export function isConcurrentReadOnlyMcpRequest(msg: {
   method?: string;
@@ -192,16 +192,18 @@ export function checkMcpToolRbac(
   return { allowed: true };
 }
 
-export function buildMcpResourcesCatalog(options: {
-  apps: GuestAppInfo[];
-  appResourceDescriptors?: ReadonlyArray<{
-    uri: string;
-    name: string;
-    description: string;
-    mimeType: string;
-    _meta: Record<string, unknown>;
-  }>;
-}) {
+export function buildMcpResourcesCatalog(
+  options: {
+    apps?: GuestAppInfo[];
+    appResourceDescriptors?: ReadonlyArray<{
+      uri: string;
+      name: string;
+      description: string;
+      mimeType: string;
+      _meta: Record<string, unknown>;
+    }>;
+  } = {},
+) {
   const baseResources = listMcpResources(options.apps);
   return {
     resources: options.appResourceDescriptors

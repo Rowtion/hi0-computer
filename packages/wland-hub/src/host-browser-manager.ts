@@ -335,6 +335,22 @@ export function validateHostBrowserCdpCommand(
   return { ok: true };
 }
 
+function writeHostBrowserFrameHeader(
+  target: Buffer,
+  width: number,
+  height: number,
+  seq: number,
+): void {
+  const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
+  const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
+  const s = Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0;
+  target[0] = HOST_BROWSER_FRAME_MAGIC;
+  target[1] = HOST_BROWSER_FRAME_CODEC_JPEG;
+  target.writeUInt16BE(w, 2);
+  target.writeUInt16BE(h, 4);
+  target.writeUInt32BE(s, 6);
+}
+
 /**
  * Encode a JPEG screencast frame into the frozen `/ws/host-browser` binary wire packet:
  * Byte 0: 0x48 ('H')
@@ -350,18 +366,11 @@ export function encodeHostBrowserFrame(
   seq: number,
   jpegBuf: Buffer | Uint8Array,
 ): Buffer {
-  const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
-  const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
-  const s = (Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0);
   const body = Buffer.isBuffer(jpegBuf)
     ? jpegBuf
     : Buffer.from(jpegBuf.buffer, jpegBuf.byteOffset, jpegBuf.byteLength);
   const out = Buffer.allocUnsafe(HOST_BROWSER_FRAME_HEADER_BYTES + body.length);
-  out[0] = HOST_BROWSER_FRAME_MAGIC;
-  out[1] = HOST_BROWSER_FRAME_CODEC_JPEG;
-  out.writeUInt16BE(w, 2);
-  out.writeUInt16BE(h, 4);
-  out.writeUInt32BE(s, 6);
+  writeHostBrowserFrameHeader(out, width, height, seq);
   body.copy(out, HOST_BROWSER_FRAME_HEADER_BYTES);
   return out;
 }
@@ -2072,9 +2081,11 @@ export class HostBrowserManager {
       const text =
         typeof raw === 'string'
           ? raw
-          : Array.isArray(raw)
-            ? Buffer.concat(raw).toString('utf8')
-            : Buffer.from(raw as Buffer).toString('utf8');
+          : Buffer.isBuffer(raw)
+            ? raw.toString('utf8')
+            : Array.isArray(raw)
+              ? Buffer.concat(raw).toString('utf8')
+              : Buffer.from(raw).toString('utf8');
       msg = JSON.parse(text);
     } catch {
       return;
@@ -2555,68 +2566,82 @@ export class HostBrowserManager {
     waitingForDebugger: boolean,
   ): Promise<void> {
     try {
+      const setupCalls: Promise<unknown>[] = [];
+
       // Layer 1: Block forbidden local/internal URL schemes on EVERY target (pages, iframes, workers)
-      await this.sendRaw(
-        'Fetch.enable',
-        { patterns: HOST_BROWSER_BLOCKED_FETCH_PATTERNS as unknown as Record<string, unknown>[] },
-        sessionId,
-      ).catch(() => undefined);
+      setupCalls.push(
+        this.sendRaw(
+          'Fetch.enable',
+          { patterns: HOST_BROWSER_BLOCKED_FETCH_PATTERNS as unknown as Record<string, unknown>[] },
+          sessionId,
+        ).catch(() => undefined),
+      );
 
       // Layer 1b: Normalize `HeadlessChrome/` -> `Chrome/` UA with full UA-CH metadata so Sec-CH-UA stays intact
       if (this.normalizedUaOverride) {
-        await this.sendRaw(
-          'Emulation.setUserAgentOverride',
-          this.normalizedUaOverride as unknown as Record<string, unknown>,
-          sessionId,
-          5_000,
-        ).catch(() => undefined);
+        setupCalls.push(
+          this.sendRaw(
+            'Emulation.setUserAgentOverride',
+            this.normalizedUaOverride as unknown as Record<string, unknown>,
+            sessionId,
+            5_000,
+          ).catch(() => undefined),
+        );
       }
 
       if (info.type === 'page') {
         // Layer 2: Auto-attach child OOPIFs & dedicated workers paused so they inherit Fetch fence
-        await this.sendRaw(
-          'Target.setAutoAttach',
-          { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
-          sessionId,
-        ).catch(() => undefined);
+        setupCalls.push(
+          this.sendRaw(
+            'Target.setAutoAttach',
+            { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+            sessionId,
+          ).catch(() => undefined),
+        );
 
         // Layer 3: Enable Page, Runtime, and Network domains & intercept native OS file chooser dialogs
-        await this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined);
-        await this.sendRaw('Runtime.enable', {}, sessionId).catch(() => undefined);
-        await this.sendRaw('Network.enable', { maxPostDataSize: 0 }, sessionId).catch(
-          () => undefined,
+        setupCalls.push(this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined));
+        setupCalls.push(this.sendRaw('Runtime.enable', {}, sessionId).catch(() => undefined));
+        setupCalls.push(
+          this.sendRaw('Network.enable', { maxPostDataSize: 0 }, sessionId).catch(() => undefined),
         );
-        await this.sendRaw(
-          'Page.setInterceptFileChooserDialog',
-          { enabled: true },
-          sessionId,
-        ).catch(() => undefined);
+        setupCalls.push(
+          this.sendRaw('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId).catch(
+            () => undefined,
+          ),
+        );
 
         // Layer 4: Align viewport metrics & preferred color scheme immediately
         const vpSig = this.currentViewportSig();
-        await this.sendRaw(
-          'Emulation.setDeviceMetricsOverride',
-          {
-            width: this.viewport.width,
-            height: this.viewport.height,
-            deviceScaleFactor: this.viewport.dpr,
-            mobile: false,
-          },
-          sessionId,
-        )
-          .then(() => {
-            this.tabViewportSig.set(info.targetId, vpSig);
-          })
-          .catch(() => undefined);
-        if (this.colorScheme) {
-          await this.sendRaw(
-            'Emulation.setEmulatedMedia',
-            { features: [{ name: 'prefers-color-scheme', value: this.colorScheme }] },
+        setupCalls.push(
+          this.sendRaw(
+            'Emulation.setDeviceMetricsOverride',
+            {
+              width: this.viewport.width,
+              height: this.viewport.height,
+              deviceScaleFactor: this.viewport.dpr,
+              mobile: false,
+            },
             sessionId,
-            5_000,
-          ).catch(() => undefined);
+          )
+            .then(() => {
+              this.tabViewportSig.set(info.targetId, vpSig);
+            })
+            .catch(() => undefined),
+        );
+        if (this.colorScheme) {
+          setupCalls.push(
+            this.sendRaw(
+              'Emulation.setEmulatedMedia',
+              { features: [{ name: 'prefers-color-scheme', value: this.colorScheme }] },
+              sessionId,
+              5_000,
+            ).catch(() => undefined),
+          );
         }
       }
+
+      await Promise.all(setupCalls);
     } finally {
       if (waitingForDebugger) {
         await this.sendRaw('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
@@ -2772,6 +2797,20 @@ export class HostBrowserManager {
   }
 
   /**
+   * Synchronously check whether a CDP targetId is currently tracked by this running host browser.
+   * Excludes closing targets and internal offscreen probe targets.
+   */
+  hasTrackedTarget(targetId: string): boolean {
+    if (!this.isRunning() || !targetId) {
+      return false;
+    }
+    if (this.closingTargets.has(targetId) || this.offscreenProbeTargets.has(targetId)) {
+      return false;
+    }
+    return this.tabs.has(targetId) || this.targetToSession.has(targetId);
+  }
+
+  /**
    * List live CDP page targets. Does NOT lazy-start Chrome when idle (0 MB when idle).
    */
   async cdpTargets(): Promise<CdpTarget[]> {
@@ -2841,12 +2880,25 @@ export class HostBrowserManager {
       await this.ensureStarted();
       this.touchActivity();
       const resolved = await this.resolveActiveOrTargetSession(targetId);
-      const results: unknown[] = [];
-      for (const cmd of commands) {
-        const sessionForCmd =
-          !targetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId;
-        const res = await this.sendRaw(cmd.method, cmd.params, sessionForCmd);
-        results.push(res);
+      const planned = commands.map((cmd) => ({
+        cmd,
+        sessionForCmd:
+          !targetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId,
+      }));
+      const hasMixedSessions =
+        planned.length > 1 &&
+        planned.some((item) => item.sessionForCmd !== planned[0]!.sessionForCmd);
+      let results: unknown[];
+      if (hasMixedSessions) {
+        results = [];
+        for (const { cmd, sessionForCmd } of planned) {
+          results.push(await this.sendRaw(cmd.method, cmd.params, sessionForCmd));
+        }
+      } else {
+        const pending = planned.map(({ cmd, sessionForCmd }) =>
+          this.sendRaw(cmd.method, cmd.params, sessionForCmd),
+        );
+        results = await Promise.all(pending);
       }
       return {
         ok: true,
@@ -3572,6 +3624,24 @@ export class HostBrowserManager {
     }
   }
 
+  /**
+   * Wake a deferred CDP `Page.screencastFrameAck` immediately when a frame subscriber
+   * clears backpressure (e.g. WebSocket send completes or frame client attaches/detaches),
+   * avoiding the 35 ms polling delay while keeping the fallback timer intact.
+   */
+  notifyFrameSubscriberReady(): void {
+    const entry = this.deferredAck;
+    if (!entry) return;
+    if (!this.isRunning() || this.screencastSessionId !== entry.sessionId) {
+      this.clearDeferredScreencastAck();
+      return;
+    }
+    if (!this.areAllFrameSubscribersBackpressured()) {
+      this.clearDeferredScreencastAck();
+      this.sendScreencastAck(entry.ackId, entry.sessionId);
+    }
+  }
+
   private areAllFrameSubscribersBackpressured(): boolean {
     if (this.frameSubscribers.size === 0) return false;
     for (const opts of this.frameSubscribers.values()) {
@@ -3759,8 +3829,16 @@ export class HostBrowserManager {
       0xffff,
       this.viewport.height,
     );
-    const jpeg = Buffer.from(dataB64, 'base64');
-    if (jpeg.length === 0) return;
+    const estimatedJpegBytes = Buffer.byteLength(dataB64, 'base64');
+    if (estimatedJpegBytes === 0) return;
+    const rawPacket = Buffer.allocUnsafe(HOST_BROWSER_FRAME_HEADER_BYTES + estimatedJpegBytes);
+    const jpegBytes = rawPacket.write(dataB64, HOST_BROWSER_FRAME_HEADER_BYTES, 'base64');
+    if (jpegBytes === 0) return;
+    const packet =
+      jpegBytes === estimatedJpegBytes
+        ? rawPacket
+        : rawPacket.subarray(0, HOST_BROWSER_FRAME_HEADER_BYTES + jpegBytes);
+    const jpeg = packet.subarray(HOST_BROWSER_FRAME_HEADER_BYTES);
 
     // Guard against Chromium headless screencast frames whose JPEG aspect ratio drifts from
     // `this.viewport` (e.g. clipped height after rapid tab/renderer transitions): report the
@@ -3785,11 +3863,11 @@ export class HostBrowserManager {
     }
 
     const seq = ++this.frameSeq;
+    writeHostBrowserFrameHeader(packet, frameWidth, frameHeight, seq);
     const targetId = this.screencastTargetId ?? this.activeTabId ?? '';
     if (targetId) {
       this.recordTabSnapshot(targetId, jpeg);
     }
-    const packet = encodeHostBrowserFrame(frameWidth, frameHeight, seq, jpeg);
     const event: HostBrowserFrameEvent = {
       targetId,
       width: frameWidth,
