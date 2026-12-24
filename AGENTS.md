@@ -60,3 +60,16 @@ pnpm test
 pnpm design:check
 pnpm deadcode:check
 ```
+
+### Dead-Code Ratchet (`pnpm deadcode:check`)
+
+`pnpm deadcode:check` runs two Knip gates:
+
+1. `files,dependencies,unlisted,binaries,cycles,duplicates` with `--max-issues 0` (must always stay at `0`).
+2. `exports,types` with `--max-issues <N>` capped at the current monorepo baseline in `package.json`.
+
+When auditing a package to remove unused exports or types:
+
+1. Delete the dead exports/types in that package and verify `pnpm build`, `pnpm typecheck`, and `pnpm test`.
+2. Re-measure the remaining `exports,types` count (e.g. `pnpm exec knip --include exports,types`).
+3. Lower `--max-issues` in `package.json`'s `deadcode:check` script to the new lower count in the same PR so the cap ratchets down toward `0` and never regresses.

@@ -1,5 +1,5 @@
 import { ArrowUpRight, Check, Pin, Search } from 'lucide-react';
-import React, {
+import {
   createContext,
   useCallback,
   useContext,

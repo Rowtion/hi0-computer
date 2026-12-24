@@ -22,7 +22,7 @@ import {
   type NetworkEgressPolicy,
 } from '../src/network-egress.js';
 import { createHubServer, type VmController } from '../src/server.js';
-import { AppleContainerVmDriver, type GuestExecSpec } from '../src/vm-driver.js';
+import { AppleContainerVmDriver } from '../src/vm-driver.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 import {
   canonicalizeReleaseManifest,

@@ -25,7 +25,6 @@ import {
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
 import { ChromeButton } from '../ui';
-import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
 import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';

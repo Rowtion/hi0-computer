@@ -1191,7 +1191,7 @@ export function buildGroundedFallbackHi0UiDocument(
   const sources = request.stageSources ?? [];
 
   if (sources.length > 0) {
-    const cards: Hi0UiCardNode[] = sources.slice(0, 6).map((src, idx) => {
+    const cards: Hi0UiCardNode[] = sources.slice(0, 6).map((src) => {
       const topLines = [
         ...(src.topItems ?? []).slice(0, 3),
         ...(src.headings ?? []).slice(0, 2),

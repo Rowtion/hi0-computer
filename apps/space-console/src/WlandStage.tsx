@@ -27,7 +27,6 @@ import {
   computeSnapRect,
   computeWaylandDragFrame,
   createRafCoalescer,
-  LAYOUT_INSETS,
   type AgentStageWindowInput,
   type DragSnapZone,
   type SnapSide,
