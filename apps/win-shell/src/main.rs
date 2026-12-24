@@ -19,7 +19,7 @@ use serde::Deserialize;
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::WindowBuilder;
+use tao::window::{Theme as WindowTheme, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use wry::{WebContext, WebViewBuilder};
@@ -31,11 +31,12 @@ use crate::i18n::ShellStrings;
 use crate::runtime::{
     attach_hub_stdout_bridge, build_hub_auth_url, clear_pending_update_handoff,
     consume_pending_update_handoff, consume_show_window_once_marker, is_local_port_available,
-    log_shell, open_logs_folder, open_url_in_browser, pick_free_local_port,
-    prepare_staged_updater_runner, probe_hub_status, probe_hub_status_detailed,
-    resolve_hub_session_token, resolve_runtime_paths, spawn_detached_updater_runner,
-    spawn_hub_process, terminate_stale_hub_on_port, webview_data_dir, HubProbeResult,
-    ShellWakeCommand,
+    load_persisted_theme_preference, log_shell, open_logs_folder, open_url_in_browser,
+    pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
+    probe_hub_status_detailed, resolve_hub_session_token, resolve_runtime_paths,
+    save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
+    terminate_stale_hub_on_port, webview_data_dir, HubProbeResult, ShellWakeCommand,
+    ThemePreference,
 };
 #[cfg(windows)]
 use crate::win32::{
@@ -43,9 +44,8 @@ use crate::win32::{
     request_window_attention, set_window_dark_mode, show_window_no_activate,
 };
 use crate::win32::{
-    detect_system_locale, show_error_yes_no_dialog, EndSessionReason, JobObjectGuard,
-    MonitorWorkArea,
-    SingleInstanceGuard,
+    detect_system_dark_mode, detect_system_locale, show_error_yes_no_dialog, EndSessionReason,
+    JobObjectGuard, MonitorWorkArea, SingleInstanceGuard,
 };
 
 const WINDOW_TITLE: &str = "Hi0 Computer";
@@ -377,9 +377,32 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
     requestAttention: function() { post({ type: 'requestAttention' }); },
     openLogsFolder: function() { post({ type: 'openLogsFolder' }); }
   };
+  var earlyResolvedTheme = null;
+  function applyEarlyTheme() {
+    if (
+      document.documentElement &&
+      (earlyResolvedTheme === 'light' || earlyResolvedTheme === 'dark')
+    ) {
+      document.documentElement.dataset.theme = earlyResolvedTheme;
+      document.documentElement.dataset.hi0Theme = earlyResolvedTheme;
+      document.documentElement.style.colorScheme = earlyResolvedTheme;
+    }
+  }
   try {
-    var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    post({ type: 'setTheme', theme: sysDark ? 'dark' : 'light' });
+    var proto = window.location && window.location.protocol;
+    if (proto === 'http:' || proto === 'https:') {
+      var pref = 'system';
+      try {
+        var saved = window.localStorage.getItem('hi0.theme');
+        if (saved === 'light' || saved === 'dark' || saved === 'system') {
+          pref = saved;
+        }
+      } catch (_) {}
+      var sysDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      earlyResolvedTheme = pref === 'system' ? (sysDark ? 'dark' : 'light') : pref;
+      applyEarlyTheme();
+      post({ type: 'setTheme', theme: pref });
+    }
   } catch (_) {}
   var origErr = console.error;
   console.error = function() {
@@ -396,6 +419,7 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
     if (document.documentElement) {
       document.documentElement.dataset.hi0Shell = 'windows';
     }
+    applyEarlyTheme();
   };
   markShell();
   document.addEventListener('DOMContentLoaded', markShell, { once: true });
@@ -768,19 +792,21 @@ fn frameless_topbar_html(s: &ShellStrings) -> String {
     )
 }
 
-fn boot_html(locale: &str) -> String {
+fn boot_html(locale: &str, is_dark: bool) -> String {
     let s = ShellStrings::for_locale(locale);
     let starting = escape_html(s.boot_starting);
     let topbar = frameless_topbar_html(&s);
+    let theme_attr = if is_dark { "dark" } else { "light" };
+    let initial_bg = if is_dark { "#05070A" } else { "#F9F9FA" };
     format!(
         r#"<!doctype html>
-<html lang="{locale}">
+<html lang="{locale}" data-theme="{theme_attr}" style="color-scheme:{theme_attr};background:{initial_bg};">
 <head>
 <meta charset="utf-8" />
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
   :root {{
-    color-scheme: light dark;
+    color-scheme: light;
     --bg: #F9F9FA;
     --card: #FFFFFF;
     --ink-strong: #111318;
@@ -794,21 +820,20 @@ fn boot_html(locale: &str) -> String {
     --accent-focus: #1868C4;
     --spinner-track: #D8D8DF;
   }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: #05070A;
-      --card: #0B0E13;
-      --ink-strong: #FFFFFF;
-      --ink: #EAF0F7;
-      --sub: #92A2B4;
-      --muted: #77879A;
-      --border: rgba(196, 226, 248, 0.08);
-      --rim: rgba(196, 226, 248, 0.14);
-      --ctrl-hover: #181F2B;
-      --accent: #3888F0;
-      --accent-focus: #58A0F8;
-      --spinner-track: #222936;
-    }}
+  :root[data-theme="dark"] {{
+    color-scheme: dark;
+    --bg: #05070A;
+    --card: #0B0E13;
+    --ink-strong: #FFFFFF;
+    --ink: #EAF0F7;
+    --sub: #92A2B4;
+    --muted: #77879A;
+    --border: rgba(196, 226, 248, 0.08);
+    --rim: rgba(196, 226, 248, 0.14);
+    --ctrl-hover: #181F2B;
+    --accent: #3888F0;
+    --accent-focus: #58A0F8;
+    --spinner-track: #222936;
   }}
   html, body {{
     height: 100%; margin: 0; display: grid; place-items: center;
@@ -871,20 +896,22 @@ fn escape_html(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn startup_error_html(locale: &str, title: &str, detail: &str) -> String {
+fn startup_error_html(locale: &str, is_dark: bool, title: &str, detail: &str) -> String {
     let s = ShellStrings::for_locale(locale);
     let safe_title = escape_html(title);
     let safe_detail = escape_html(detail);
     let topbar = frameless_topbar_html(&s);
+    let theme_attr = if is_dark { "dark" } else { "light" };
+    let initial_bg = if is_dark { "#05070A" } else { "#F9F9FA" };
     format!(
         r#"<!doctype html>
-<html lang="{locale}">
+<html lang="{locale}" data-theme="{theme_attr}" style="color-scheme:{theme_attr};background:{initial_bg};">
 <head>
 <meta charset="utf-8" />
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
   :root {{
-    color-scheme: light dark;
+    color-scheme: light;
     --bg: #F9F9FA;
     --card: #FFFFFF;
     --ink-strong: #111318;
@@ -898,21 +925,20 @@ fn startup_error_html(locale: &str, title: &str, detail: &str) -> String {
     --accent-hover: #1459AC;
     --accent-focus: #1868C4;
   }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: #05070A;
-      --card: #0B0E13;
-      --ink-strong: #FFFFFF;
-      --ink: #EAF0F7;
-      --sub: #92A2B4;
-      --muted: #77879A;
-      --border: rgba(196, 226, 248, 0.08);
-      --rim: rgba(196, 226, 248, 0.14);
-      --ctrl-hover: #181F2B;
-      --accent: #2474DB;
-      --accent-hover: #3888F0;
-      --accent-focus: #58A0F8;
-    }}
+  :root[data-theme="dark"] {{
+    color-scheme: dark;
+    --bg: #05070A;
+    --card: #0B0E13;
+    --ink-strong: #FFFFFF;
+    --ink: #EAF0F7;
+    --sub: #92A2B4;
+    --muted: #77879A;
+    --border: rgba(196, 226, 248, 0.08);
+    --rim: rgba(196, 226, 248, 0.14);
+    --ctrl-hover: #181F2B;
+    --accent: #2474DB;
+    --accent-hover: #3888F0;
+    --accent-focus: #58A0F8;
   }}
   html, body {{
     height: 100%; margin: 0; display: grid; place-items: center;
@@ -926,10 +952,8 @@ fn startup_error_html(locale: &str, title: &str, detail: &str) -> String {
     text-align: center;
     box-shadow: inset 0 1px 0 var(--rim), 0 3px 8px rgba(17, 19, 24, 0.04), 0 22px 56px rgba(17, 19, 24, 0.068);
   }}
-  @media (prefers-color-scheme: dark) {{
-    .card {{
-      box-shadow: inset 0 1px 0 var(--rim), 0 12px 34px rgba(0, 0, 0, 0.84);
-    }}
+  :root[data-theme="dark"] .card {{
+    box-shadow: inset 0 1px 0 var(--rim), 0 12px 34px rgba(0, 0, 0, 0.84);
   }}
   h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; color: var(--ink-strong); }}
   .detail {{ margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: var(--sub); word-break: break-word; }}
@@ -1414,6 +1438,18 @@ fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
     }
 }
 
+fn apply_native_theme(window: &Window, webview: &wry::WebView, is_dark: bool) {
+    #[cfg(windows)]
+    {
+        set_window_dark_mode(window.hwnd(), is_dark);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+    let _ = webview.set_background_color(ThemePreference::webview_background_rgba(is_dark));
+}
+
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
 
@@ -1481,6 +1517,11 @@ fn main() {
         _ => {}
     }));
 
+    let mut persisted_theme_pref = load_persisted_theme_preference();
+    let mut theme_preference = persisted_theme_pref.unwrap_or(ThemePreference::System);
+    let mut system_dark = detect_system_dark_mode();
+    let initial_is_dark = theme_preference.resolve_is_dark(system_dark);
+
     let window = WindowBuilder::new()
         .with_title(WINDOW_TITLE)
         .with_inner_size(LogicalSize::new(
@@ -1527,7 +1568,7 @@ fn main() {
 
     #[cfg(windows)]
     {
-        apply_window_chrome(window.hwnd(), false);
+        apply_window_chrome(window.hwnd(), initial_is_dark);
         let end_session_proxy = proxy.clone();
         if !install_end_session_handler(window.hwnd(), move |reason| {
             let _ = end_session_proxy.send_event(UserEvent::EndSession(reason));
@@ -1546,7 +1587,8 @@ fn main() {
     let popup_hub_state = Arc::clone(&hub_state);
     let mut web_context = WebContext::new(Some(webview_data_dir()));
     let webview = match WebViewBuilder::with_web_context(&mut web_context)
-        .with_html(boot_html(initial_locale))
+        .with_background_color(ThemePreference::webview_background_rgba(initial_is_dark))
+        .with_html(boot_html(initial_locale, initial_is_dark))
         .with_initialization_script_for_main_only(NATIVE_BRIDGE_INIT_SCRIPT, true)
         .with_devtools(cfg!(debug_assertions))
         .with_navigation_handler(move |uri| {
@@ -1710,6 +1752,21 @@ fn main() {
                 });
             }
             Event::WindowEvent {
+                event: WindowEvent::ThemeChanged(new_theme),
+                ..
+            } => {
+                system_dark = matches!(new_theme, WindowTheme::Dark);
+                let is_dark = theme_preference.resolve_is_dark(system_dark);
+                if theme_preference == ThemePreference::System {
+                    apply_native_theme(&window, &webview, is_dark);
+                } else {
+                    #[cfg(windows)]
+                    {
+                        set_window_dark_mode(window.hwnd(), is_dark);
+                    }
+                }
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
@@ -1782,7 +1839,10 @@ fn main() {
                             webview_loaded_hub = true;
                             let _ = webview.load_url(url);
                         } else {
-                            let _ = webview.load_html(&boot_html(loc));
+                            let _ = webview.load_html(&boot_html(
+                                loc,
+                                theme_preference.resolve_is_dark(system_dark),
+                            ));
                         }
                     }
                     if cmd.focus {
@@ -1833,7 +1893,10 @@ fn main() {
                     let s = ShellStrings::for_locale(loc);
                     item_runtime.set_text(s.runtime_starting);
                     if is_window_visible {
-                        let _ = webview.load_html(&boot_html(loc));
+                        let _ = webview.load_html(&boot_html(
+                            loc,
+                            theme_preference.resolve_is_dark(system_dark),
+                        ));
                     }
                     log_shell(&format!("shell switched to boot view for hi0-hub restart attempt={attempt}"));
                 }
@@ -1866,7 +1929,12 @@ fn main() {
                                 ),
                             )
                         };
-                        let _ = webview.load_html(&startup_error_html(loc, &title, &detail));
+                        let _ = webview.load_html(&startup_error_html(
+                            loc,
+                            theme_preference.resolve_is_dark(system_dark),
+                            &title,
+                            &detail,
+                        ));
                         return;
                     }
                     let hub_loaded = hub_state.lock().unwrap().loaded;
@@ -1879,7 +1947,10 @@ fn main() {
                         }
                     }
                     webview_loaded_hub = false;
-                    let _ = webview.load_html(&boot_html(loc));
+                    let _ = webview.load_html(&boot_html(
+                        loc,
+                        theme_preference.resolve_is_dark(system_dark),
+                    ));
                     kick_hub_bootstrap(
                         proxy.clone(),
                         Arc::clone(&hub_state),
@@ -1893,7 +1964,12 @@ fn main() {
                     webview_loaded_hub = false;
                     hub_url = None;
                     let loc = *locale_ref.lock().unwrap();
-                    let _ = webview.load_html(&startup_error_html(loc, &title, &detail));
+                    let _ = webview.load_html(&startup_error_html(
+                        loc,
+                        theme_preference.resolve_is_dark(system_dark),
+                        &title,
+                        &detail,
+                    ));
                     window.set_minimized(false);
                     window.set_visible(true);
                     window.set_focus();
@@ -1979,14 +2055,17 @@ fn main() {
                         }
                     }
                     IpcMessage::SetTheme { theme } => {
-                        let is_dark = theme.trim().eq_ignore_ascii_case("dark");
-                        #[cfg(windows)]
-                        {
-                            set_window_dark_mode(window.hwnd(), is_dark);
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            let _ = is_dark;
+                        if let Some(next_pref) = ThemePreference::parse(&theme) {
+                            theme_preference = next_pref;
+                            if persisted_theme_pref != Some(next_pref) {
+                                save_theme_preference(next_pref);
+                                persisted_theme_pref = Some(next_pref);
+                            }
+                            if theme_preference == ThemePreference::System {
+                                system_dark = detect_system_dark_mode();
+                            }
+                            let is_dark = theme_preference.resolve_is_dark(system_dark);
+                            apply_native_theme(&window, &webview, is_dark);
                         }
                     }
                     IpcMessage::RequestAttention => {
@@ -2010,7 +2089,10 @@ fn main() {
                         webview_loaded_hub = false;
                         hub_url = None;
                         let loc = *locale_ref.lock().unwrap();
-                        let _ = webview.load_html(&boot_html(loc));
+                        let _ = webview.load_html(&boot_html(
+                            loc,
+                            theme_preference.resolve_is_dark(system_dark),
+                        ));
                         kick_hub_bootstrap(
                             proxy.clone(),
                             Arc::clone(&hub_state),
@@ -2064,7 +2146,10 @@ fn main() {
                             webview_loaded_hub = true;
                             let _ = webview.load_url(url);
                         } else {
-                            let _ = webview.load_html(&boot_html(loc));
+                            let _ = webview.load_html(&boot_html(
+                                loc,
+                                theme_preference.resolve_is_dark(system_dark),
+                            ));
                         }
                     }
                     window.set_minimized(false);
@@ -2099,7 +2184,10 @@ fn main() {
                                     webview_loaded_hub = true;
                                     let _ = webview.load_url(url);
                                 } else {
-                                    let _ = webview.load_html(&boot_html(loc));
+                                    let _ = webview.load_html(&boot_html(
+                                        loc,
+                                        theme_preference.resolve_is_dark(system_dark),
+                                    ));
                                 }
                             }
                             window.set_minimized(false);
@@ -2147,7 +2235,10 @@ fn main() {
                                 g.restart_attempts = 0;
                                 g.hub_generation = g.hub_generation.wrapping_add(1);
                             }
-                            let _ = webview.load_html(&boot_html(loc));
+                            let _ = webview.load_html(&boot_html(
+                                loc,
+                                theme_preference.resolve_is_dark(system_dark),
+                            ));
                             kick_hub_bootstrap(
                                 proxy.clone(),
                                 Arc::clone(&hub_state),
@@ -2212,11 +2303,12 @@ mod tests {
     use crate::win32::MonitorWorkArea;
     use crate::runtime::{
         build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
-        generate_hub_session_token, parse_hub_status_probe, parse_shell_wake_command,
+        generate_hub_session_token, load_persisted_theme_preference_from,
+        load_theme_preference_from, parse_hub_status_probe, parse_shell_wake_command,
         prepare_staged_updater_runner_from, resolve_hub_session_token, resolve_space_config_path,
-        resolve_updates_root_dir, system32_exe, system_powershell_exe,
+        resolve_updates_root_dir, save_theme_preference_to, system32_exe, system_powershell_exe,
         validate_pending_update_handoff, HubProbeResult, HubStatusProbe, ShellWakeCommand,
-        HI0_SHELL_CMD_PREFIX,
+        ThemePreference, HI0_SHELL_CMD_PREFIX,
     };
 
     #[test]
@@ -2612,8 +2704,9 @@ mod tests {
 
     #[test]
     fn boot_and_error_surfaces_use_cloud_abyss_tokens_and_frameless_controls() {
-        let boot = boot_html("zh-Hans");
+        let boot = boot_html("zh-Hans", false);
         assert!(boot.contains("#F9F9FA") && boot.contains("#05070A"));
+        assert!(boot.contains(r#"data-theme="light""#));
         assert!(!boot.contains("#000000"));
         assert!(!boot.contains("backdrop-filter"));
         assert!(boot.contains("Hi0 Computer"));
@@ -2622,18 +2715,72 @@ mod tests {
         assert!(boot.contains("hi0-win-close"));
         assert!(boot.contains("正在启动本地服务"));
 
-        let err = startup_error_html("en", "Err", "Detail");
+        let boot_dark = boot_html("en", true);
+        assert!(boot_dark.contains(r#"data-theme="dark""#));
+        assert!(boot_dark.contains("color-scheme:dark;background:#05070A;"));
+
+        let err = startup_error_html("en", false, "Err", "Detail");
         assert!(err.contains("#F9F9FA") && err.contains("#0B0E13"));
+        assert!(err.contains(r#"data-theme="light""#));
         assert!(!err.contains("#F2F5F9") && !err.contains("#0F1A26"));
         assert!(err.contains("hi0-shell-topbar"));
         assert!(err.contains("hi0-win-min"));
         assert!(err.contains("hi0-win-close"));
 
-        // Bridge parity assertions
+        let err_dark = startup_error_html("en", true, "Err", "Detail");
+        assert!(err_dark.contains(r#"data-theme="dark""#));
+        assert!(err_dark.contains("color-scheme:dark;background:#05070A;"));
+
+        // Bridge parity & early theme bootstrap assertions
         assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("platform: 'windows'"));
         assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("requestAttention:"));
         assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("minimizeWindow:"));
         assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("closeWindow:"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("localStorage.getItem('hi0.theme')"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("dataset.theme"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("dataset.hi0Theme"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("style.colorScheme"));
+    }
+
+    #[test]
+    fn persists_and_resolves_theme_preference_and_webview_canvas_colors() {
+        assert_eq!(ThemePreference::parse("light"), Some(ThemePreference::Light));
+        assert_eq!(ThemePreference::parse(" DARK \n"), Some(ThemePreference::Dark));
+        assert_eq!(ThemePreference::parse("System"), Some(ThemePreference::System));
+        assert_eq!(ThemePreference::parse("invalid"), None);
+        assert_eq!(ThemePreference::parse(""), None);
+
+        assert!(!ThemePreference::Light.resolve_is_dark(true));
+        assert!(!ThemePreference::Light.resolve_is_dark(false));
+        assert!(ThemePreference::Dark.resolve_is_dark(false));
+        assert!(ThemePreference::Dark.resolve_is_dark(true));
+        assert!(ThemePreference::System.resolve_is_dark(true));
+        assert!(!ThemePreference::System.resolve_is_dark(false));
+
+        assert_eq!(ThemePreference::webview_background_rgba(true), (0x05, 0x07, 0x0A, 0xFF));
+        assert_eq!(ThemePreference::webview_background_rgba(false), (0xF9, 0xF9, 0xFA, 0xFF));
+
+        let base = std::env::temp_dir().join(format!("hi0-theme-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pref_path = base.join("theme-preference");
+
+        // Missing file safely falls back to System
+        assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
+        assert_eq!(load_theme_preference_from(&pref_path), ThemePreference::System);
+
+        // Save and reload each preference
+        for pref in [ThemePreference::Dark, ThemePreference::Light, ThemePreference::System] {
+            save_theme_preference_to(&pref_path, pref).unwrap();
+            assert_eq!(load_persisted_theme_preference_from(&pref_path), Some(pref));
+            assert_eq!(load_theme_preference_from(&pref_path), pref);
+        }
+
+        // Corrupt file safely falls back to System
+        std::fs::write(&pref_path, "corrupt-value").unwrap();
+        assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
+        assert_eq!(load_theme_preference_from(&pref_path), ThemePreference::System);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -144,6 +144,88 @@ pub fn webview_data_dir() -> PathBuf {
     dir
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreference {
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemePreference {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("light") {
+            Some(Self::Light)
+        } else if trimmed.eq_ignore_ascii_case("dark") {
+            Some(Self::Dark)
+        } else if trimmed.eq_ignore_ascii_case("system") {
+            Some(Self::System)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
+    pub fn resolve_is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::Light => false,
+            Self::Dark => true,
+            Self::System => system_dark,
+        }
+    }
+
+    /// Canonical Hi0 canvas surface RGBA (`#05070A` dark, `#F9F9FA` light).
+    pub fn webview_background_rgba(is_dark: bool) -> (u8, u8, u8, u8) {
+        if is_dark {
+            (0x05, 0x07, 0x0A, 0xFF)
+        } else {
+            (0xF9, 0xF9, 0xFA, 0xFF)
+        }
+    }
+}
+
+pub fn theme_preference_path() -> PathBuf {
+    app_data_dir().join("theme-preference")
+}
+
+pub fn load_persisted_theme_preference_from(path: &Path) -> Option<ThemePreference> {
+    let raw = fs::read_to_string(path).ok()?;
+    ThemePreference::parse(&raw)
+}
+
+#[allow(dead_code)]
+pub fn load_theme_preference_from(path: &Path) -> ThemePreference {
+    load_persisted_theme_preference_from(path).unwrap_or(ThemePreference::System)
+}
+
+pub fn load_persisted_theme_preference() -> Option<ThemePreference> {
+    load_persisted_theme_preference_from(&theme_preference_path())
+}
+
+pub fn save_theme_preference_to(path: &Path, pref: ThemePreference) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, pref.as_str())
+}
+
+pub fn save_theme_preference(pref: ThemePreference) {
+    let path = theme_preference_path();
+    if let Err(err) = save_theme_preference_to(&path, pref) {
+        log_shell(&format!(
+            "failed to persist theme preference to {}: {err}",
+            path.display()
+        ));
+    }
+}
+
 pub fn log_shell(message: &str) {
     let dir = log_dir();
     let _ = fs::create_dir_all(&dir);
