@@ -399,7 +399,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     assert.equal(transport.connected, true);
     assert.equal(transport.protocolMode, 'interactions_live');
-    assert.equal(transport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
+    assert.equal(transport.modelId, GEMINI_LIVE_MULTILINGUAL_MODEL);
     assert.equal(transport.currentInteractionId, 'v1_live_test_001');
     assert.equal(events[0]?.type, 'audio.ready');
 
@@ -407,7 +407,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const createWire = receivedWireMessages[0]!;
     assert.match(createWire.url, /^\/v1beta\/interactions\/live\?key=/);
     assert.equal(createWire.msg.event_type, 'interaction.create');
-    assert.equal(createWire.msg.model, 'gemini-live-duplex-1');
+    assert.equal(createWire.msg.model, 'gemini-live-1');
     assert.equal(createWire.msg.store, false);
     const sysInst = String(createWire.msg.system_instruction ?? '');
     assert.equal(
@@ -1950,7 +1950,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     }));
     assert.equal(transport.currentVoiceName, 'Aoede');
     assert.deepEqual(createPayloads[0]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.match(String(createPayloads[0]?.system_instruction), /current_voice: Aoede/);
@@ -1972,7 +1972,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.currentVoiceName, 'Puck');
     assert.equal(createPayloads.length, 2);
     assert.deepEqual(createPayloads[1]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Puck' }],
     });
     assert.match(String(createPayloads[1]?.system_instruction), /current_voice: Puck/);
@@ -2462,5 +2462,571 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(sentDcPayloads.length, 1);
     assert.equal(sentDcPayloads[0]?.event_type, 'input');
     await transport.detach();
+  });
+
+  it('overlaps WebSocket dialing with parallel lightweight metadata in attach, reconnect, and voice switch, and delivers legacy stageFrame asynchronously', async () => {
+    const peers: MockWsPeer[] = [];
+    const createPayloads: Record<string, unknown>[] = [];
+    const videoPayloads: Record<string, unknown>[] = [];
+    const snapshotOptsSeen: Array<{ includeStageFrame?: boolean } | undefined> = [];
+    let captureStageFrameCalls = 0;
+    let dialStartedBeforeMetadataSettled = false;
+    let metadataResolved = false;
+    let snapshotStartedAt = 0;
+    let extrasStartedAt = 0;
+    let maxParallelOverlapMs = 0;
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      peers.push(peer);
+      if (!metadataResolved) {
+        dialStartedBeforeMetadataSettled = true;
+      }
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          createPayloads.push(msg);
+          peer.sendJson({
+            interaction_id: `int_overlap_${createPayloads.length}`,
+            event_type: 'interaction.created',
+          });
+        } else if (msg.event_type === 'input.video.append') {
+          videoPayloads.push(msg);
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyOverlapMetadataTest_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({
+          stopped: true,
+          sessionId,
+          status: 'cancelled',
+        }),
+        getStageExtras: async () => {
+          extrasStartedAt = Date.now();
+          await new Promise((r) => setTimeout(r, 60));
+          return {
+            openWindows: [{ appId: 'browser', title: 'Docs', active: true }],
+            userContextBlock: 'User prefers concise technical answers.',
+            approximateLocation: 'San Francisco, CA',
+          };
+        },
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    const getSnapshot = async (opts?: { includeStageFrame?: boolean }) => {
+      snapshotOptsSeen.push(opts);
+      snapshotStartedAt = Date.now();
+      if (opts?.includeStageFrame !== false) {
+        captureStageFrameCalls += 1;
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      metadataResolved = true;
+      if (extrasStartedAt > 0 && snapshotStartedAt > 0) {
+        maxParallelOverlapMs = Math.max(
+          maxParallelOverlapMs,
+          Math.abs(extrasStartedAt - snapshotStartedAt),
+        );
+      }
+      return {
+        sessionId: 'msess_overlap',
+        isRunning: true,
+        recentMessages: [],
+        activeTurn: {
+          turnId: 't_1',
+          phase: 'executing',
+          startedAt: Date.now() - 1_000,
+          activeTool: { toolName: 'shell', startedAt: Date.now() - 500 },
+        },
+      } as ManagedLiveExecutionSnapshot;
+    };
+
+    // 1. Cold attach: WS dial overlaps metadata, zero screenshot captures, full grounding preserved
+    await transport.attach({ sessionId: 'msess_overlap', voiceName: 'Aoede' }, getSnapshot);
+    assert.equal(captureStageFrameCalls, 0, 'attach must never trigger captureStageFrame');
+    assert.deepEqual(snapshotOptsSeen[0], { includeStageFrame: false });
+    assert.equal(
+      dialStartedBeforeMetadataSettled,
+      true,
+      'WebSocket dial must begin concurrently before metadata settles',
+    );
+    assert.ok(
+      maxParallelOverlapMs < 40,
+      `getSnapshot and getStageExtras must start in parallel (delta=${maxParallelOverlapMs}ms)`,
+    );
+
+    const sysInst = String(createPayloads[0]?.system_instruction ?? '');
+    assert.match(sysInst, /worker_running: true/);
+    assert.match(sysInst, /active_tool: shell/);
+    assert.match(sysInst, /open_windows_count: 1/);
+    assert.match(sysInst, /User prefers concise technical answers\./);
+    assert.match(sysInst, /approximate_location: San Francisco, CA/);
+
+    // 2. handleRequiresReconnection: parallel metadata + { includeStageFrame: false }
+    snapshotStartedAt = 0;
+    extrasStartedAt = 0;
+    const reconnectStart = Date.now();
+    peers[0]!.sendJson({ event_type: 'interaction.requires_reconnection' });
+    await waitForCondition(() => createPayloads.length >= 2, 1_500, 'reconnect interaction.create');
+    const reconnectElapsed = Date.now() - reconnectStart;
+    assert.equal(captureStageFrameCalls, 0, 'reconnect must never trigger captureStageFrame');
+    assert.deepEqual(snapshotOptsSeen[1], { includeStageFrame: false });
+    assert.ok(
+      Math.abs(extrasStartedAt - snapshotStartedAt) < 40,
+      'handleRequiresReconnection must invoke getSnapshot and getStageExtras in parallel',
+    );
+    assert.ok(
+      reconnectElapsed < 500,
+      `reconnect should complete quickly with parallel metadata (took ${reconnectElapsed}ms)`,
+    );
+
+    // 3. Voice switch: parallel metadata + { includeStageFrame: false }
+    snapshotStartedAt = 0;
+    extrasStartedAt = 0;
+    const switched = await transport.switchVoice('Puck', { announce: false });
+    assert.equal(switched, true);
+    assert.equal(captureStageFrameCalls, 0, 'voice switch must never trigger captureStageFrame');
+    assert.deepEqual(snapshotOptsSeen[2], { includeStageFrame: false });
+    assert.ok(
+      Math.abs(extrasStartedAt - snapshotStartedAt) < 40,
+      'switchVoice must invoke getSnapshot and getStageExtras in parallel',
+    );
+    await transport.detach();
+
+    // 4. Backward compatibility: custom getSnapshot ignoring options and returning stageFrame
+    // delivers stageFrame asynchronously via sendVideoFrame(frame, { force: true }) after handshake
+    const legacyTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyLegacyStageFrameTest_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => legacyTransport.detach());
+
+    const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    await legacyTransport.attach({ sessionId: 'msess_legacy_frame' }, () => ({
+      sessionId: 'msess_legacy_frame',
+      isRunning: false,
+      recentMessages: [],
+      stageFrame: { mimeType: 'image/jpeg', data: tinyJpegB64 },
+    }));
+    await waitForCondition(
+      () => videoPayloads.length >= 1,
+      500,
+      'async delivery of legacy stageFrame via sendVideoFrame',
+    );
+    assert.equal(videoPayloads[0]?.data, tinyJpegB64);
+    await legacyTransport.detach();
+  });
+
+  it('staggers Happy Eyeballs fallback probes when primary stalls, cleans up every losing mock socket with close(1000), and emits zero duplicate events', async () => {
+    interface TrackedMockSocket {
+      url: string;
+      readyState: number;
+      binaryType?: string;
+      activeListeners: Map<string, Set<(ev: unknown) => void>>;
+      addedCount: number;
+      removedCount: number;
+      closeCalls: Array<{ code?: number; reason?: string }>;
+      sent: string[];
+      addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      send(data: string | Uint8Array | ArrayBuffer): void;
+      close(code?: number, reason?: string): void;
+      emitEvent(type: 'open' | 'message' | 'close' | 'error', ev: unknown): void;
+    }
+
+    const createdSockets: TrackedMockSocket[] = [];
+    const createdAt: number[] = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      handshakeTimeoutMs: 2_000,
+      probeStaggerMs: 80,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyStaggerCleanupMock_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: (url) => {
+        const sock: TrackedMockSocket = {
+          url,
+          readyState: 0,
+          activeListeners: new Map(),
+          addedCount: 0,
+          removedCount: 0,
+          closeCalls: [],
+          sent: [],
+          addEventListener(type, fn) {
+            if (!this.activeListeners.has(type)) {
+              this.activeListeners.set(type, new Set());
+            }
+            this.activeListeners.get(type)!.add(fn);
+            this.addedCount += 1;
+          },
+          removeEventListener(type, fn) {
+            if (this.activeListeners.get(type)?.delete(fn)) {
+              this.removedCount += 1;
+            }
+          },
+          send(data) {
+            this.sent.push(String(data));
+            // Candidate 0 (interactions_live) stalls forever; candidate 1 (bidi) replies in 25ms
+            if (this.url.includes('BidiGenerateContent')) {
+              setTimeout(() => {
+                if (this.readyState === 1) {
+                  this.emitEvent('message', { data: JSON.stringify({ setupComplete: {} }) });
+                }
+              }, 25);
+            }
+          },
+          close(code, reason) {
+            this.closeCalls.push({ code, reason });
+            this.readyState = 3;
+          },
+          emitEvent(type, ev) {
+            for (const fn of [...(this.activeListeners.get(type) ?? [])]) {
+              fn(ev);
+            }
+          },
+        };
+
+        createdSockets.push(sock);
+        createdAt.push(Date.now());
+        setTimeout(() => {
+          if (sock.readyState === 0) {
+            sock.readyState = 1;
+            sock.emitEvent('open', {});
+          }
+        }, 5);
+        return sock;
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    const startedAt = Date.now();
+    await transport.attach({ sessionId: 'msess_stagger_mock' }, () => ({
+      sessionId: 'msess_stagger_mock',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(transport.connected, true);
+    assert.equal(transport.protocolMode, 'bidi');
+    assert.equal(transport.modelId, GEMINI_BIDI_FALLBACK_MODELS[0]);
+    assert.equal(createdSockets.length, 2, 'Candidate 2 must never be launched once Candidate 1 wins');
+    assert.ok(
+      elapsedMs < 600,
+      `Staggered fallback must settle near staggerMs + handshake (~110ms), not timeout (2000ms); got ${elapsedMs}ms`,
+    );
+    assert.ok(
+      createdAt[1]! - createdAt[0]! >= 60,
+      `Candidate 1 must launch after stagger delay (~80ms), delta=${createdAt[1]! - createdAt[0]!}ms`,
+    );
+
+    // Verify losing Candidate 0 socket had all listeners removed and close(1000) called
+    const loser = createdSockets[0]!;
+    assert.equal(loser.closeCalls.length, 1);
+    assert.equal(loser.closeCalls[0]?.code, 1000);
+    assert.equal(loser.addedCount, 4);
+    assert.equal(loser.removedCount, 4);
+    for (const set of loser.activeListeners.values()) {
+      assert.equal(set.size, 0, 'Every listener on losing probe socket must be removed');
+    }
+
+    // Even if losing socket tries to emit late close/error events, zero duplicate events occur
+    loser.emitEvent('error', { message: 'late error from loser' });
+    loser.emitEvent('close', { code: 1006, reason: 'late close from loser' });
+    assert.equal(events.filter((e) => e.type === 'audio.ready').length, 1);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+    assert.equal(events.filter((e) => e.type === 'audio.error').length, 0);
+
+    await transport.detach();
+  });
+
+  it('defaults to gemini-live-1 with 0ms pre-roll burst flush while preserving 16ms paced flushing for explicit gemini-live-duplex-1', async () => {
+    const createModels: string[] = [];
+    const flushTimestampsByConn: number[][] = [];
+    const audioChunksByConn: string[][] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      const connIdx = flushTimestampsByConn.length;
+      flushTimestampsByConn.push([]);
+      audioChunksByConn.push([]);
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          createModels.push(String(msg.model ?? ''));
+          peer.sendJson({
+            interaction_id: `int_preroll_mode_${connIdx}`,
+            event_type: 'interaction.created',
+          });
+        } else if (msg.event_type === 'input.audio.append' && typeof msg.data === 'string') {
+          flushTimestampsByConn[connIdx]!.push(Date.now());
+          audioChunksByConn[connIdx]!.push(msg.data);
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    // Build 12,800 bytes (400 ms > 6,400 B paced threshold) of pre-roll speech
+    const makePreRollFrames = () => {
+      const frames: Buffer[] = [];
+      for (let i = 0; i < 20; i += 1) {
+        frames.push(Buffer.alloc(640, (i % 90) + 5));
+      }
+      return frames;
+    };
+
+    // 1. Default transport (no explicit model) -> selects gemini-live-1 & bursts in 0ms
+    const defaultTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyDefaultModelBurst_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => defaultTransport.detach());
+
+    const defaultFrames = makePreRollFrames();
+    for (let i = 0; i < defaultFrames.length; i += 1) {
+      defaultTransport.sendAudioFrame({
+        pcm16: new Uint8Array(defaultFrames[i]!),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + i * 20,
+      });
+    }
+
+    await defaultTransport.attach({ sessionId: 'msess_default_burst' }, () => ({
+      sessionId: 'msess_default_burst',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    // Live frame right after attach must stay strictly after buffered pre-roll
+    const liveFrame = Buffer.alloc(640, 0x7e);
+    defaultTransport.sendAudioFrame({
+      pcm16: new Uint8Array(liveFrame),
+      sampleRateHz: 16_000,
+      channels: 1,
+      timestamp: Date.now() + 500,
+    });
+
+    await waitForCondition(
+      () => audioChunksByConn[0]!.length >= 19,
+      500,
+      '8 VAD prime + 10 burst pre-roll + 1 live frame on default gemini-live-1',
+    );
+    assert.equal(defaultTransport.modelId, GEMINI_LIVE_MULTILINGUAL_MODEL);
+    assert.equal(createModels[0], 'gemini-live-1');
+    for (let i = 0; i < 8; i += 1) {
+      assert.equal(audioChunksByConn[0]![i], GEMINI_LIVE_VAD_PRIME_40MS_BASE64);
+    }
+    const defaultSpeechOut = Buffer.concat(
+      audioChunksByConn[0]!.slice(8, 19).map((b64) => Buffer.from(b64, 'base64')),
+    );
+    assert.equal(
+      Buffer.compare(defaultSpeechOut, Buffer.concat([...defaultFrames, liveFrame])),
+      0,
+      'Default gemini-live-1 must flush VAD prime -> pre-roll FIFO -> live frame bit-for-bit',
+    );
+    const defaultSpanMs = flushTimestampsByConn[0]![17]! - flushTimestampsByConn[0]![8]!;
+    assert.ok(
+      defaultSpanMs < 100,
+      `Default gemini-live-1 pre-roll flush must burst immediately (span=${defaultSpanMs}ms)`,
+    );
+    await defaultTransport.detach();
+
+    // 2. Explicit gemini-live-duplex-1 transport -> retains 16 ms paced flushing
+    const duplexTransport = new GeminiLiveDuplexTransport({
+      model: GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyExplicitDuplexPaced_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => duplexTransport.detach());
+
+    const duplexFrames = makePreRollFrames();
+    for (let i = 0; i < duplexFrames.length; i += 1) {
+      duplexTransport.sendAudioFrame({
+        pcm16: new Uint8Array(duplexFrames[i]!),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + i * 20,
+      });
+    }
+
+    await duplexTransport.attach({ sessionId: 'msess_duplex_paced' }, () => ({
+      sessionId: 'msess_duplex_paced',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    await waitForCondition(
+      () => audioChunksByConn[1]!.length >= 18,
+      1_500,
+      '8 VAD prime + 10 paced pre-roll frames on explicit gemini-live-duplex-1',
+    );
+    assert.equal(duplexTransport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
+    assert.equal(createModels[1], 'gemini-live-duplex-1');
+    const duplexSpanMs = flushTimestampsByConn[1]![17]! - flushTimestampsByConn[1]![8]!;
+    assert.ok(
+      duplexSpanMs >= 100,
+      `Explicit gemini-live-duplex-1 must retain 16ms paced flushing (span=${duplexSpanMs}ms)`,
+    );
+    await duplexTransport.detach();
+  });
+
+  it('benchmark: confirms staggered cold-start stall reduction and 3-second pre-roll flush speedup', async () => {
+    // Part 1: Cold-start stall reduction (primary stalls forever, fallback responds in 40ms)
+    // Production defaults: handshakeTimeoutMs = 3,800ms, probeStaggerMs = 900ms
+    const stallServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          // Intentionally stall primary candidate (never reply)
+          return;
+        }
+        if ('setup' in msg) {
+          setTimeout(() => {
+            peer.sendJson({ setupComplete: {} });
+          }, 40);
+        }
+      });
+    });
+    cleanups.push(() => stallServer.close());
+
+    const staggeredTransport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBenchStaggerCold_01',
+        baseUrl: stallServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => staggeredTransport.detach());
+
+    const coldStartMs = Date.now();
+    await staggeredTransport.attach({ sessionId: 'msess_bench_cold' }, () => ({
+      sessionId: 'msess_bench_cold',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    const staggeredConnectMs = Date.now() - coldStartMs;
+    assert.equal(staggeredTransport.protocolMode, 'bidi');
+    // Serial probing would wait 3,800ms + 40ms = 3,840ms; staggered finishes around 940ms
+    assert.ok(
+      staggeredConnectMs < 1_800,
+      `Staggered cold start must beat 3,800ms serial timeout window cleanly (took ${staggeredConnectMs}ms)`,
+    );
+    await staggeredTransport.detach();
+
+    // Part 2: 3-second pre-roll buffer (96,000 bytes @ 16 kHz Int16LE = 75 x 1,280B chunks)
+    // Compare default gemini-live-1 (0ms burst) vs legacy gemini-live-duplex-1 (16ms pacing)
+    const receivedBytesByConn: number[] = [];
+    const prerollServer = await startMockWsServer((peer, hooks) => {
+      const idx = receivedBytesByConn.length;
+      receivedBytesByConn.push(0);
+      let vadPrimeSeen = 0;
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            interaction_id: `int_bench_preroll_${idx}`,
+            event_type: 'interaction.created',
+          });
+        } else if (msg.event_type === 'input.audio.append' && typeof msg.data === 'string') {
+          if (vadPrimeSeen < 8) {
+            vadPrimeSeen += 1;
+            return;
+          }
+          receivedBytesByConn[idx] =
+            (receivedBytesByConn[idx] ?? 0) + Buffer.from(msg.data, 'base64').byteLength;
+        }
+      });
+    });
+    cleanups.push(() => prerollServer.close());
+
+    const threeSecBytes = 3 * 16_000 * 2; // 96,000 bytes (150 x 640B 20ms frames)
+    const enqueueThreeSecPreRoll = (t: GeminiLiveDuplexTransport) => {
+      for (let i = 0; i < 150; i += 1) {
+        t.sendAudioFrame({
+          pcm16: new Uint8Array(Buffer.alloc(640, (i % 120) + 1)),
+          sampleRateHz: 16_000,
+          channels: 1,
+          timestamp: Date.now() + i * 20,
+        });
+      }
+    };
+
+    // Before: explicit gemini-live-duplex-1 with 16ms paced flush
+    const beforeTransport = new GeminiLiveDuplexTransport({
+      model: GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBenchPreRollBefore_01',
+        baseUrl: prerollServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => beforeTransport.detach());
+    enqueueThreeSecPreRoll(beforeTransport);
+    const beforeStart = Date.now();
+    await beforeTransport.attach({ sessionId: 'msess_bench_before' }, () => ({
+      sessionId: 'msess_bench_before',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    await waitForCondition(
+      () => (receivedBytesByConn[0] ?? 0) >= threeSecBytes,
+      3_500,
+      '3-second pre-roll paced flush on gemini-live-duplex-1',
+    );
+    const beforeFlushMs = Date.now() - beforeStart;
+    await beforeTransport.detach();
+
+    // After: default gemini-live-1 with 0ms burst flush
+    const afterTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBenchPreRollAfter_01',
+        baseUrl: prerollServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => afterTransport.detach());
+    enqueueThreeSecPreRoll(afterTransport);
+    const afterStart = Date.now();
+    await afterTransport.attach({ sessionId: 'msess_bench_after' }, () => ({
+      sessionId: 'msess_bench_after',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    await waitForCondition(
+      () => (receivedBytesByConn[1] ?? 0) >= threeSecBytes,
+      1_000,
+      '3-second pre-roll immediate flush on default gemini-live-1',
+    );
+    const afterFlushMs = Date.now() - afterStart;
+    await afterTransport.detach();
+
+    const flushSpeedupMs = beforeFlushMs - afterFlushMs;
+    assert.ok(
+      afterFlushMs < 200,
+      `Default gemini-live-1 must flush 3s pre-roll immediately (took ${afterFlushMs}ms)`,
+    );
+    assert.ok(
+      flushSpeedupMs >= 1_000,
+      `Expected >=1,000ms pre-roll flush speedup for 3s buffer (before=${beforeFlushMs}ms, after=${afterFlushMs}ms, speedup=${flushSpeedupMs}ms)`,
+    );
   });
 });
