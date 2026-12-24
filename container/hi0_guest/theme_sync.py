@@ -26,13 +26,27 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
         lines.insert(0, "[Settings]")
     val = "1" if prefer_dark else "0"
     adwaita_icons_present = os.path.isdir("/usr/share/icons/Adwaita")
-    replaced = False
+    replaced_dark = False
+    replaced_animations = False
+    replaced_cursor_blink = False
     out_lines: list[str] = []
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("gtk-application-prefer-dark-theme"):
-            out_lines.append(f"gtk-application-prefer-dark-theme={val}")
-            replaced = True
+        key = stripped.split("=", 1)[0].strip().lower() if "=" in stripped else ""
+        if key == "gtk-application-prefer-dark-theme":
+            if not replaced_dark:
+                out_lines.append(f"gtk-application-prefer-dark-theme={val}")
+                replaced_dark = True
+        elif key == "gtk-enable-animations":
+            if not replaced_animations:
+                out_lines.append("gtk-enable-animations=0")
+                replaced_animations = True
+        elif key == "gtk-cursor-blink":
+            if not replaced_cursor_blink:
+                out_lines.append("gtk-cursor-blink=0")
+                replaced_cursor_blink = True
+        elif key == "gtk-cursor-blink-time":
+            continue
         elif (
             not adwaita_icons_present
             and stripped.lower() == "gtk-icon-theme-name=adwaita"
@@ -40,8 +54,12 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
             out_lines.append("gtk-icon-theme-name=hicolor")
         else:
             out_lines.append(line)
-    if not replaced:
+    if not replaced_dark:
         out_lines.append(f"gtk-application-prefer-dark-theme={val}")
+    if not replaced_animations:
+        out_lines.append("gtk-enable-animations=0")
+    if not replaced_cursor_blink:
+        out_lines.append("gtk-cursor-blink=0")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out_lines) + "\n")
 

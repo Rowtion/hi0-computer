@@ -5,8 +5,11 @@ import {
   computeAgentStageWindowFits,
   computeAutoTileRects,
   computeSnapRect,
+  computeWaylandDragFrame,
+  createRafCoalescer,
   LAYOUT_INSETS,
   type AgentStageWindowFit,
+  type RafScheduler,
   type WindowRect,
 } from '../src/window-layout';
 
@@ -211,4 +214,207 @@ test('computeAgentStageWindowFits preserves 3-window L+TR+BR tiled layout and sk
     }).size,
     0,
   );
+});
+
+function createManualRafScheduler() {
+  let nextId = 1;
+  const queued = new Map<number, FrameRequestCallback>();
+  let scheduledCount = 0;
+  let canceledCount = 0;
+
+  const scheduler: RafScheduler = {
+    requestAnimationFrame(cb) {
+      const id = nextId++;
+      scheduledCount += 1;
+      queued.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      if (queued.delete(id)) {
+        canceledCount += 1;
+      }
+    },
+  };
+
+  const stepFrame = (timestamp = 16.67) => {
+    const callbacks = Array.from(queued.entries());
+    queued.clear();
+    for (const [, cb] of callbacks) {
+      cb(timestamp);
+    }
+  };
+
+  return {
+    scheduler,
+    stepFrame,
+    get pendingCount() {
+      return queued.size;
+    },
+    get scheduledCount() {
+      return scheduledCount;
+    },
+    get canceledCount() {
+      return canceledCount;
+    },
+  };
+}
+
+test('createRafCoalescer batches pointermove bursts to one callback per frame with latest coordinates', () => {
+  const raf = createManualRafScheduler();
+  const applied: Array<{ x: number; y: number }> = [];
+  const coalescer = createRafCoalescer<{ x: number; y: number }>((pt) => {
+    applied.push(pt);
+  }, raf.scheduler);
+
+  coalescer.schedule({ x: 10, y: 20 });
+  coalescer.schedule({ x: 25, y: 40 });
+  coalescer.schedule({ x: 50, y: 80 });
+
+  assert.equal(applied.length, 0);
+  assert.equal(raf.scheduledCount, 1);
+  assert.equal(raf.pendingCount, 1);
+
+  raf.stepFrame(16.67);
+  assert.deepEqual(applied, [{ x: 50, y: 80 }]);
+  assert.equal(raf.pendingCount, 0);
+
+  // Subsequent burst schedules a fresh frame
+  coalescer.schedule({ x: 60, y: 90 });
+  coalescer.schedule({ x: 75, y: 110 });
+  assert.equal(raf.scheduledCount, 2);
+  raf.stepFrame(33.33);
+  assert.deepEqual(applied, [
+    { x: 50, y: 80 },
+    { x: 75, y: 110 },
+  ]);
+});
+
+test('createRafCoalescer flushes trailing coordinates synchronously on pointerup and cancels pending frame', () => {
+  const raf = createManualRafScheduler();
+  const applied: Array<{ x: number; y: number }> = [];
+  const coalescer = createRafCoalescer<{ x: number; y: number }>((pt) => {
+    applied.push(pt);
+  }, raf.scheduler);
+
+  coalescer.schedule({ x: 100, y: 120 });
+  coalescer.schedule({ x: 145, y: 190 });
+
+  assert.equal(coalescer.flush(), true);
+  assert.deepEqual(applied, [{ x: 145, y: 190 }]);
+  assert.equal(raf.canceledCount, 1);
+  assert.equal(raf.pendingCount, 0);
+
+  // Second flush with no pending input is a no-op
+  assert.equal(coalescer.flush(), false);
+  raf.stepFrame(16.67);
+  assert.equal(applied.length, 1);
+});
+
+test('createRafCoalescer drops pending work cleanly on pointercancel without invoking callback', () => {
+  const raf = createManualRafScheduler();
+  const applied: Array<{ x: number; y: number }> = [];
+  const coalescer = createRafCoalescer<{ x: number; y: number }>((pt) => {
+    applied.push(pt);
+  }, raf.scheduler);
+
+  coalescer.schedule({ x: 200, y: 240 });
+  coalescer.schedule({ x: 260, y: 300 });
+  coalescer.cancel();
+
+  assert.equal(raf.canceledCount, 1);
+  assert.equal(raf.pendingCount, 0);
+  raf.stepFrame(16.67);
+  assert.equal(applied.length, 0);
+  assert.equal(coalescer.flush(), false);
+});
+
+test('createRafCoalescer reduces 1000 Hz pointermove burst to display refresh rate (60 Hz)', () => {
+  const raf = createManualRafScheduler();
+  const totalEvents = 1000;
+  const frameIntervalMs = 1000 / 60;
+
+  let unbatchedCalls = 0;
+  let batchedCalls = 0;
+  let lastBatchedX = -1;
+
+  const coalescer = createRafCoalescer<number>((x) => {
+    batchedCalls += 1;
+    lastBatchedX = x;
+  }, raf.scheduler);
+
+  let nextFrameTime = frameIntervalMs;
+  for (let ms = 1; ms <= totalEvents; ms++) {
+    unbatchedCalls += 1;
+    coalescer.schedule(ms);
+    if (ms >= nextFrameTime) {
+      raf.stepFrame(ms);
+      nextFrameTime += frameIntervalMs;
+    }
+  }
+  coalescer.flush();
+
+  assert.equal(unbatchedCalls, 1000);
+  assert.ok(
+    batchedCalls <= 61 && batchedCalls >= 59,
+    `expected ~60 frame callbacks for 1s @ 60 Hz, got ${batchedCalls}`,
+  );
+  assert.equal(lastBatchedX, totalEvents);
+});
+
+test('computeWaylandDragFrame clamps window bounds and resolves left, right, maximize, and null snap zones', () => {
+  const snapshot = {
+    startX: 400,
+    startY: 200,
+    startLeft: 300,
+    startTop: 150,
+    elWidth: 600,
+    hostWidth: 1280,
+    hostHeight: 800,
+    viewportWidth: 1280,
+    minContentTop: 94,
+  };
+
+  // Normal interior drag
+  const mid = computeWaylandDragFrame(snapshot, 520, 260);
+  assert.equal(mid.left, 420);
+  assert.equal(mid.top, 210);
+  assert.equal(mid.translateX, 120);
+  assert.equal(mid.translateY, 60);
+  assert.equal(mid.snapZone, null);
+
+  // Left edge snap + left clamping (80 - elWidth = -520)
+  const leftEdge = computeWaylandDragFrame(snapshot, 10, 260);
+  assert.equal(leftEdge.snapZone, 'left');
+  assert.equal(leftEdge.left, -90);
+  const farLeft = computeWaylandDragFrame(snapshot, -900, 260);
+  assert.equal(farLeft.left, 80 - snapshot.elWidth);
+  assert.equal(farLeft.snapZone, 'left');
+
+  // Right edge snap + right clamping (hostWidth - 80 = 1200)
+  const rightEdge = computeWaylandDragFrame(snapshot, 1270, 260);
+  assert.equal(rightEdge.snapZone, 'right');
+  assert.equal(rightEdge.left, 1170);
+  const farRight = computeWaylandDragFrame(snapshot, 1800, 260);
+  assert.equal(farRight.left, 1200);
+  assert.equal(farRight.snapZone, 'right');
+
+  // Top edge maximize snap + minContentTop clamping
+  const topEdge = computeWaylandDragFrame(snapshot, 500, 10);
+  assert.equal(topEdge.snapZone, 'maximize');
+  assert.equal(topEdge.top, snapshot.minContentTop);
+
+  // Bottom clamping (hostHeight - 40 = 760)
+  const farBottom = computeWaylandDragFrame(snapshot, 500, 1400);
+  assert.equal(farBottom.top, 760);
+  assert.equal(farBottom.snapZone, null);
+
+  // Null host falls back to unclamped maxLeft/maxTop while still clamping min bounds
+  const noHost = computeWaylandDragFrame(
+    { ...snapshot, hostWidth: null, hostHeight: null },
+    2000,
+    1500,
+  );
+  assert.equal(noHost.left, 1900);
+  assert.equal(noHost.top, 1450);
+  assert.equal(noHost.snapZone, 'right');
 });

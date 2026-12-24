@@ -514,7 +514,7 @@ export function DesktopEntryLayer({
 
   // Re-capture WebGL2 Liquid Glass backdrop whenever wallpaper or theme changes
   useEffect(() => {
-    if (!visible || typeof window === 'undefined') return;
+    if (!visible || receded || typeof window === 'undefined') return;
     const raf = window.requestAnimationFrame(() => pingCardGlass());
     const t1 = window.setTimeout(() => pingCardGlass(), 220);
     const t2 = window.setTimeout(() => pingCardGlass(), 720);
@@ -523,7 +523,7 @@ export function DesktopEntryLayer({
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [visible, wallpaperTone, wallpaperKey, pingCardGlass]);
+  }, [visible, receded, wallpaperTone, wallpaperKey, pingCardGlass]);
 
   // Guarantee Tasks & Apps cards never overlap (including after migrating shorter saved layouts
   // from localStorage or when the Historical Tasks card grows as new tasks arrive).
@@ -780,6 +780,7 @@ export function DesktopEntryLayer({
         <GlassCard
           tint={glassTint}
           blur={1.6}
+          disabled={receded}
           optics={glassOptics}
           className="hi0-dcard hi0-dcard--tasks"
           data-entry="tasks"
@@ -940,6 +941,7 @@ export function DesktopEntryLayer({
         <GlassCard
           tint={glassTint}
           blur={1.6}
+          disabled={receded}
           optics={glassOptics}
           className="hi0-dcard hi0-dcard--apps"
           data-entry="apps"
