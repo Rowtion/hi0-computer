@@ -154,11 +154,27 @@ jobs:
           if-no-files-found: error
 
   test-container:
-    name: Container Python Unit Tests
+    name: Container Python Lint, Typecheck & Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.15"
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Lint container Python (Ruff)
+        run: uvx ruff==0.17.6 check container
+
+      - name: Check container Python formatting (Ruff)
+        run: uvx ruff==0.17.6 format --check container
+
+      - name: Typecheck container Python (mypy)
+        run: uvx mypy==2.4.1 container
 
       - name: Run container Python unit tests
         env:

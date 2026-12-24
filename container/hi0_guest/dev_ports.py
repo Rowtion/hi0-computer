@@ -13,7 +13,9 @@ import time
 from . import launcher_attr
 
 PROC_NET_TCP_PATHS: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")
-DEV_TUNNEL_IDLE_TIMEOUT_SEC = float(os.environ.get("HI0_TUNNEL_IDLE_TIMEOUT_SEC", "300.0") or "300.0")
+DEV_TUNNEL_IDLE_TIMEOUT_SEC = float(
+    os.environ.get("HI0_TUNNEL_IDLE_TIMEOUT_SEC", "300.0") or "300.0"
+)
 
 _DEV_PORT_RESERVED = {
     48080,
@@ -129,13 +131,23 @@ def _map_inodes_to_processes(target_inodes: set[int]) -> dict[int, dict]:
         cmdline = ""
         cwd_name = ""
         try:
-            with open(os.path.join(proc_root, pid_str, "comm"), "r", encoding="utf-8", errors="ignore") as f:
+            with open(
+                os.path.join(proc_root, pid_str, "comm"),
+                "r",
+                encoding="utf-8",
+                errors="ignore",
+            ) as f:
                 comm = f.read().strip()
         except OSError:
             pass
         try:
             with open(os.path.join(proc_root, pid_str, "cmdline"), "rb") as f:
-                cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()[:200]
+                cmdline = (
+                    f.read()
+                    .replace(b"\x00", b" ")
+                    .decode("utf-8", errors="ignore")
+                    .strip()[:200]
+                )
         except OSError:
             pass
         try:
@@ -191,7 +203,11 @@ def discover_dev_ports() -> list[dict]:
             if fw in lower_cmd:
                 framework = fw
                 break
-        raw_alias = _slugify_dev_alias(cwd_name) or _slugify_dev_alias(framework) or _slugify_dev_alias(process)
+        raw_alias = (
+            _slugify_dev_alias(cwd_name)
+            or _slugify_dev_alias(framework)
+            or _slugify_dev_alias(process)
+        )
         if not raw_alias or raw_alias.isdigit() or raw_alias in used_names:
             raw_alias = f"app-{e['port']}"
         used_names.add(raw_alias)
@@ -220,7 +236,9 @@ def _relay_bidirectional_sockets(
     eff_timeout = (
         float(idle_timeout)
         if idle_timeout is not None
-        else float(launcher_attr("DEV_TUNNEL_IDLE_TIMEOUT_SEC", DEV_TUNNEL_IDLE_TIMEOUT_SEC))
+        else float(
+            launcher_attr("DEV_TUNNEL_IDLE_TIMEOUT_SEC", DEV_TUNNEL_IDLE_TIMEOUT_SEC)
+        )
     )
     eff_timeout = max(0.01, eff_timeout)
 
@@ -273,7 +291,9 @@ def _relay_bidirectional_sockets(
 
             wait_sec = min(30.0, max(0.001, eff_timeout - elapsed))
             try:
-                readable, writable, exceptional = select.select(rlist, wlist, [sock_a, sock_b], wait_sec)
+                readable, writable, exceptional = select.select(
+                    rlist, wlist, [sock_a, sock_b], wait_sec
+                )
             except InterruptedError:
                 continue
             if exceptional:

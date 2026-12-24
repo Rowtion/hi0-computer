@@ -80,7 +80,23 @@ jobs:
       - name: Check dead code, cycles & duplicates
         run: pnpm deadcode:check
 
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.15"
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Lint container Python (Ruff)
+        run: uvx ruff==0.17.6 check container
+
+      - name: Check container Python formatting (Ruff)
+        run: uvx ruff==0.17.6 format --check container
+
+      - name: Typecheck container Python (mypy)
+        run: uvx mypy==2.4.1 container
+
       - name: Run container launcher tests
         env:
           PYTHONDONTWRITEBYTECODE: '1'
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests -v

@@ -21,10 +21,10 @@ def set_launcher_attr(name: str, value: Any) -> None:
         setattr(mod, name, value)
 
 
-from .atspi_bridge import (  # noqa: E402
-    AtspiBridge,
+from .atspi_bridge import (
     _ATSPI_ALIAS_GROUPS,
     _ATSPI_REVERSE_DNS_TLDS,
+    AtspiBridge,
     _atspi_app_matches,
     _atspi_candidate_tokens,
     _atspi_title_matches,
@@ -32,10 +32,10 @@ from .atspi_bridge import (  # noqa: E402
     _normalize_atspi_token,
     _strip_atspi_suffixes,
 )
-from .dev_ports import (  # noqa: E402
+from .dev_ports import (
+    _DEV_PORT_RESERVED,
     DEV_TUNNEL_IDLE_TIMEOUT_SEC,
     PROC_NET_TCP_PATHS,
-    _DEV_PORT_RESERVED,
     _is_allowed_dev_port,
     _map_inodes_to_processes,
     _parse_proc_net_bind_ip,
@@ -44,7 +44,7 @@ from .dev_ports import (  # noqa: E402
     _slugify_dev_alias,
     discover_dev_ports,
 )
-from .theme_sync import (  # noqa: E402
+from .theme_sync import (
     DEFAULT_THEMES_DIR,
     LOCAL_THEMES_DIR,
     _copy_theme_asset,
@@ -57,7 +57,6 @@ from .theme_sync import (  # noqa: E402
 )
 
 __all__ = [
-    "AtspiBridge",
     "DEFAULT_THEMES_DIR",
     "DEV_TUNNEL_IDLE_TIMEOUT_SEC",
     "LOCAL_THEMES_DIR",
@@ -65,6 +64,7 @@ __all__ = [
     "_ATSPI_ALIAS_GROUPS",
     "_ATSPI_REVERSE_DNS_TLDS",
     "_DEV_PORT_RESERVED",
+    "AtspiBridge",
     "_atspi_app_matches",
     "_atspi_candidate_tokens",
     "_atspi_title_matches",
