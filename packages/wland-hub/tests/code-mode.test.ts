@@ -1159,3 +1159,99 @@ print(json.dumps({"dropResults": drop_results, "after": after}))
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('CodeModeDispatcher warmup() swallows startup errors and os.killpg aborts entire process group for Python zygote and Node standby', async () => {
+  // 1. warmup() never throws when spawn fails
+  const brokenDispatcher = new CodeModeDispatcher(() => ({
+    command: 'nonexistent-hi0-binary-xyz',
+    args: [],
+  }));
+  try {
+    await assert.doesNotReject(async () => {
+      await brokenDispatcher.warmup();
+    });
+    assert.equal(brokenDispatcher.stats().alive, false);
+  } finally {
+    brokenDispatcher.close();
+  }
+
+  // 2. os.killpg abort cleans up both Python zygote child + grandchild and Node standby process, leaving dispatcher healthy
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-killpg-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+
+    // Abort a Python zygote run that spawns a sleeping grandchild process in the same process group
+    const pidFile = join(tmp, 'grandchild.pid');
+    const pyAc = new AbortController();
+    setTimeout(() => pyAc.abort(), 250);
+    const pyAbortRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: pyAc.signal,
+      code: `
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open(${JSON.stringify(pidFile)}, "w", encoding="utf-8") as f:
+    f.write(str(p.pid))
+time.sleep(30)
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(pyAbortRes.ok, false);
+    assert.equal(pyAbortRes.aborted, true);
+    assert.equal(pyAbortRes.error?.code, 'HUMAN_IN_CONTROL');
+
+    // Verify grandchild process in the same process group was also killed by os.killpg
+    const { existsSync: hasPidFile, readFileSync } = await import('node:fs');
+    if (hasPidFile(pidFile)) {
+      const grandPid = Number(readFileSync(pidFile, 'utf8').trim());
+      if (Number.isInteger(grandPid) && grandPid > 0) {
+        let alive = true;
+        for (let i = 0; i < 10; i += 1) {
+          try {
+            process.kill(grandPid, 0);
+            await new Promise((r) => setTimeout(r, 30));
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        assert.equal(alive, false, `Expected grandchild PID ${grandPid} to be killed by os.killpg`);
+      }
+    }
+
+    // Abort a Node standby run mid-flight
+    await new Promise((r) => setTimeout(r, 150));
+    const jsAc = new AbortController();
+    setTimeout(() => jsAc.abort(), 250);
+    const jsAbortRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: jsAc.signal,
+      code: `await new Promise((r) => setTimeout(r, 30000));`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(jsAbortRes.ok, false);
+    assert.equal(jsAbortRes.aborted, true);
+    assert.equal(jsAbortRes.error?.code, 'HUMAN_IN_CONTROL');
+
+    // Dispatcher and zygote remain alive and healthy after both aborts (spawns === 1)
+    const afterRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `hi0.result({"ok": True})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(afterRes.ok, true, afterRes.stderrTail);
+    assert.deepEqual(afterRes.result, { ok: true });
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+

@@ -2077,6 +2077,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const healGuestRelaysAfterVmRestart = () => {
     codeModeDispatcher?.reset();
+    void getOrCreateCodeModeDispatcher()?.warmup();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -4646,6 +4647,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
     }
   }
+
+  void getOrCreateCodeModeDispatcher()?.warmup();
 
   return {
     host,
