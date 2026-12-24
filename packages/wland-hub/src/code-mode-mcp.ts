@@ -208,7 +208,3 @@ export function buildMcpServerInstructions(ctx: McpInstructionsContext = {}): st
 
   return parts.join(' ');
 }
-
-export function getCodeModeInstructions(): string {
-  return buildMcpServerInstructions();
-}
