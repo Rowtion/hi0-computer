@@ -20,6 +20,11 @@ import { redactSecretText } from '../redaction.js';
 import { resolveSafeSpacePath } from '../space-config.js';
 import type { ConnectorToolDefinition } from './connector-broker.js';
 import {
+  ConnectorHttpError,
+  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
+  fetchWithConnectorTimeout,
+} from './connector-http.js';
+import {
   buildBotGitAuthor,
   normalizeAllowlistRepos,
   type BotGitAuthor,
@@ -33,17 +38,7 @@ const MANIFEST_FLOW_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_FLOWS = 64;
 const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
 
-export class ConnectorHttpError extends Error {
-  readonly code: string;
-  readonly statusCode: number;
-
-  constructor(code: string, statusCode: number, message: string) {
-    super(message);
-    this.name = 'ConnectorHttpError';
-    this.code = code;
-    this.statusCode = statusCode;
-  }
-}
+export { ConnectorHttpError };
 
 export interface GitHubAppManifest {
   name: string;
@@ -362,6 +357,7 @@ export interface GitHubAppConnectorOptions {
   githubWebBase?: string;
   gitRemoteBase?: string;
   fetchImpl?: typeof fetch;
+  httpTimeoutMs?: number;
   gitExecImpl?: GitPushExecFn;
   getWorkspaceDir?: () => string | undefined;
   onInboundNotifications?: (items: GitHubNotificationPollResult['items']) => void;
@@ -373,6 +369,7 @@ export class GitHubAppConnector {
   private githubWebBase: string;
   private gitRemoteBase: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly httpTimeoutMs: number;
   private readonly gitExecImpl: GitPushExecFn;
   private readonly getWorkspaceDir?: () => string | undefined;
   private readonly onInboundNotifications?: (items: GitHubNotificationPollResult['items']) => void;
@@ -386,6 +383,8 @@ export class GitHubAppConnector {
     (items: GitHubNotificationPollResult['items']) => void
   >();
   private pollerTimer: ReturnType<typeof setInterval> | null = null;
+  private pollerAbortController: AbortController | null = null;
+  private pollerInFlight = false;
 
   constructor(options: GitHubAppConnectorOptions) {
     this.vault = options.vault;
@@ -393,6 +392,10 @@ export class GitHubAppConnector {
     this.githubWebBase = (options.githubWebBase ?? DEFAULT_GITHUB_WEB_BASE).replace(/\/+$/g, '');
     this.gitRemoteBase = (options.gitRemoteBase ?? this.githubWebBase).replace(/\/+$/g, '');
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.httpTimeoutMs = Math.max(
+      1,
+      Math.floor(options.httpTimeoutMs ?? DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS),
+    );
     this.gitExecImpl = options.gitExecImpl ?? defaultGitExec;
     this.getWorkspaceDir = options.getWorkspaceDir;
     this.onInboundNotifications = options.onInboundNotifications;
@@ -583,7 +586,8 @@ export class GitHubAppConnector {
       );
     }
 
-    const res = await this.fetchImpl(
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
       `${this.githubApiBase}/app-manifests/${encodeURIComponent(code)}/conversions`,
       {
         method: 'POST',
@@ -592,6 +596,11 @@ export class GitHubAppConnector {
           'X-GitHub-Api-Version': '2022-11-28',
           'User-Agent': 'Hi0-Agent-Connector/0.4',
         },
+      },
+      {
+        timeoutMs: this.httpTimeoutMs,
+        label: 'GitHub manifest conversion',
+        errorCode: 'GITHUB_HTTP_TIMEOUT',
       },
     );
 
@@ -685,17 +694,27 @@ export class GitHubAppConnector {
     return parsed;
   }
 
-  async listInstallations(): Promise<GitHubInstallationSummary[]> {
+  async listInstallations(signal?: AbortSignal): Promise<GitHubInstallationSummary[]> {
     const { jwt } = this.requireAppJwt();
-    const res = await this.fetchImpl(`${this.githubApiBase}/app/installations`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${jwt}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'Hi0-Agent-Connector/0.4',
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      `${this.githubApiBase}/app/installations`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'Hi0-Agent-Connector/0.4',
+        },
       },
-    });
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal,
+        label: 'GitHub list installations',
+        errorCode: 'GITHUB_HTTP_TIMEOUT',
+      },
+    );
     const payload = (await res.json().catch(() => [])) as unknown;
     if (!res.ok) {
       const msg =
@@ -723,13 +742,17 @@ export class GitHubAppConnector {
       .filter((inst) => Number.isInteger(inst.id) && inst.id > 0);
   }
 
-  private async resolveInstallationIdForOwner(owner: string, jwt: string): Promise<number> {
+  private async resolveInstallationIdForOwner(
+    owner: string,
+    jwt: string,
+    signal?: AbortSignal,
+  ): Promise<number> {
     const cur = this.vault.getPublicSnapshot().github;
     if (cur.installationId && cur.installationId > 0) {
       return cur.installationId;
     }
 
-    const installations = await this.listInstallations();
+    const installations = await this.listInstallations(signal);
     const matched =
       installations.find(
         (inst) => inst.accountLogin && inst.accountLogin.toLowerCase() === owner.toLowerCase(),
@@ -746,7 +769,8 @@ export class GitHubAppConnector {
     );
     const sampleRepo = allowed ? allowed.split('/')[1]! : '';
     if (sampleRepo && sampleRepo !== '*') {
-      const res = await this.fetchImpl(
+      const res = await fetchWithConnectorTimeout(
+        this.fetchImpl,
         `${this.githubApiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(sampleRepo)}/installation`,
         {
           method: 'GET',
@@ -756,6 +780,12 @@ export class GitHubAppConnector {
             'X-GitHub-Api-Version': '2022-11-28',
             'User-Agent': 'Hi0-Agent-Connector/0.4',
           },
+        },
+        {
+          timeoutMs: this.httpTimeoutMs,
+          signal,
+          label: 'GitHub repo installation lookup',
+          errorCode: 'GITHUB_HTTP_TIMEOUT',
         },
       );
       if (res.ok) {
@@ -782,6 +812,7 @@ export class GitHubAppConnector {
    */
   async mintInstallationToken(
     targetRepos: string | readonly string[],
+    options?: { signal?: AbortSignal },
   ): Promise<{ token: string; expiresAt: string; repositories: string[]; installationId: number }> {
     const repoList = typeof targetRepos === 'string' ? [targetRepos] : Array.from(targetRepos);
     if (repoList.length === 0) {
@@ -818,9 +849,10 @@ export class GitHubAppConnector {
     }
 
     const { jwt } = this.requireAppJwt();
-    const installationId = await this.resolveInstallationIdForOwner(owner, jwt);
+    const installationId = await this.resolveInstallationIdForOwner(owner, jwt, options?.signal);
 
-    const res = await this.fetchImpl(
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
       `${this.githubApiBase}/app/installations/${installationId}/access_tokens`,
       {
         method: 'POST',
@@ -834,6 +866,12 @@ export class GitHubAppConnector {
         body: JSON.stringify({
           repositories: shortRepoNames,
         }),
+      },
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal: options?.signal,
+        label: 'GitHub mint installation token',
+        errorCode: 'GITHUB_HTTP_TIMEOUT',
       },
     );
 
@@ -874,20 +912,29 @@ export class GitHubAppConnector {
     init: { method?: string; body?: Record<string, unknown>; signal?: AbortSignal } = {},
   ): Promise<{ owner: string; repo: string; data: unknown; status: number }> {
     const { owner, repo, fullName } = this.assertRepoAllowlisted(repoFullName);
-    const { token } = await this.mintInstallationToken(fullName);
+    const { token } = await this.mintInstallationToken(fullName, { signal: init.signal });
     const url = `${this.githubApiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}${subpath}`;
-    const res = await this.fetchImpl(url, {
-      method: init.method ?? 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'Hi0-Agent-Connector/0.4',
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      url,
+      {
+        method: init.method ?? 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'Hi0-Agent-Connector/0.4',
+        },
+        ...(init.body ? { body: JSON.stringify(init.body) } : {}),
       },
-      ...(init.body ? { body: JSON.stringify(init.body) } : {}),
-      ...(init.signal ? { signal: init.signal } : {}),
-    });
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal: init.signal,
+        label: `GitHub API ${init.method ?? 'GET'} ${subpath}`,
+        errorCode: 'GITHUB_HTTP_TIMEOUT',
+      },
+    );
     const data = (await res.json().catch(() => ({}))) as unknown;
     if (!res.ok) {
       const msg =
@@ -911,15 +958,24 @@ export class GitHubAppConnector {
     const started = Date.now();
     try {
       const { jwt, status } = this.requireAppJwt();
-      const appRes = await this.fetchImpl(`${this.githubApiBase}/app`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${jwt}`,
-          Accept: 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'Hi0-Agent-Connector/0.4',
+      const appRes = await fetchWithConnectorTimeout(
+        this.fetchImpl,
+        `${this.githubApiBase}/app`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${jwt}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'Hi0-Agent-Connector/0.4',
+          },
         },
-      });
+        {
+          timeoutMs: this.httpTimeoutMs,
+          label: 'GitHub /app probe',
+          errorCode: 'GITHUB_HTTP_TIMEOUT',
+        },
+      );
       const appData = (await appRes.json().catch(() => ({}))) as Record<string, unknown>;
       if (!appRes.ok) {
         const msg =
@@ -971,13 +1027,16 @@ export class GitHubAppConnector {
   async pollNotificationsOnce(options?: {
     repo?: string;
     endpointPath?: string;
+    signal?: AbortSignal;
   }): Promise<GitHubNotificationPollResult> {
     let authToken: string;
     let endpointPath: string;
 
     if (options?.repo) {
       const parsed = this.assertRepoAllowlisted(options.repo);
-      const minted = await this.mintInstallationToken(parsed.fullName);
+      const minted = await this.mintInstallationToken(parsed.fullName, {
+        signal: options.signal,
+      });
       authToken = minted.token;
       endpointPath =
         options.endpointPath ??
@@ -986,9 +1045,14 @@ export class GitHubAppConnector {
       const snap = this.vault.getPublicSnapshot().github;
       if (snap.allowedRepos.length > 0) {
         try {
-          const minted = await this.mintInstallationToken(snap.allowedRepos[0]!);
+          const minted = await this.mintInstallationToken(snap.allowedRepos[0]!, {
+            signal: options?.signal,
+          });
           authToken = minted.token;
-        } catch {
+        } catch (err) {
+          if (options?.signal?.aborted) {
+            throw err;
+          }
           authToken = this.requireAppJwt().jwt;
         }
       } else {
@@ -1013,10 +1077,20 @@ export class GitHubAppConnector {
       headers['If-None-Match'] = prevEtag;
     }
 
-    const res = await this.fetchImpl(`${this.githubApiBase}${endpointPath}`, {
-      method: 'GET',
-      headers,
-    });
+    const res = await fetchWithConnectorTimeout(
+      this.fetchImpl,
+      `${this.githubApiBase}${endpointPath}`,
+      {
+        method: 'GET',
+        headers,
+      },
+      {
+        timeoutMs: this.httpTimeoutMs,
+        signal: options?.signal,
+        label: `GitHub notifications poll (${endpointPath})`,
+        errorCode: 'GITHUB_HTTP_TIMEOUT',
+      },
+    );
 
     if (res.status === 304) {
       return {
@@ -1121,10 +1195,21 @@ export class GitHubAppConnector {
 
   startPoller(intervalMs = 15_000): void {
     this.stopPoller();
-    const safeInterval = Math.max(2_000, intervalMs);
+    const safeInterval = Math.max(10, Math.floor(intervalMs));
+    const ac = new AbortController();
+    this.pollerAbortController = ac;
+    this.pollerInFlight = false;
     this.pollerTimer = setInterval(() => {
+      if (ac.signal.aborted || this.pollerInFlight) return;
       if (!this.vault.getPublicSnapshot().github.connected) return;
-      void this.pollNotificationsOnce().catch(() => undefined);
+      this.pollerInFlight = true;
+      void this.pollNotificationsOnce({ signal: ac.signal })
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.pollerAbortController === ac) {
+            this.pollerInFlight = false;
+          }
+        });
     }, safeInterval);
     this.pollerTimer.unref?.();
   }
@@ -1134,6 +1219,11 @@ export class GitHubAppConnector {
       clearInterval(this.pollerTimer);
       this.pollerTimer = null;
     }
+    if (this.pollerAbortController) {
+      this.pollerAbortController.abort();
+      this.pollerAbortController = null;
+    }
+    this.pollerInFlight = false;
   }
 
   /**

@@ -38,6 +38,16 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// Win32 `ERROR_CANCELLED` (1223): returned by `ShellExecuteExW` when the user cancels UAC.
 pub const WIN32_ERROR_CANCELLED: u32 = 1223;
+/// Maximum time (5 minutes) `hi0-updater.exe` waits for the silent Inno Setup installer before
+/// timing out and relaunching the previous `Hi0.exe`.
+pub const INSTALLER_WAIT_TIMEOUT_MS: u32 = 300_000;
+/// Win32 `WAIT_OBJECT_0` (0x00000000): waited process exited before timeout.
+pub const WIN32_WAIT_OBJECT_0: u32 = 0x0000_0000;
+/// Win32 `WAIT_TIMEOUT` (0x00000102): waited process did not exit within timeout.
+pub const WIN32_WAIT_TIMEOUT: u32 = 0x0000_0102;
+/// Win32 `WAIT_FAILED` (0xFFFFFFFF): `WaitForSingleObject` failed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const WIN32_WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +68,7 @@ pub enum InstallerOutcome {
     LaunchFailed { win32_error: u32 },
     MissingInstaller,
     NonZeroExit { exit_code: u32 },
+    TimedOut { timeout_ms: u32 },
 }
 
 impl InstallerOutcome {
@@ -87,7 +98,35 @@ impl InstallerOutcome {
                 "Update installer exited with non-zero code {exit_code} for {}; relaunching previous Hi0.exe",
                 staged_exe.display()
             ),
+            InstallerOutcome::TimedOut { timeout_ms } => format!(
+                "Update installer timed out after {}s ({timeout_ms}ms) for {}; relaunching previous Hi0.exe",
+                timeout_ms / 1000,
+                staged_exe.display()
+            ),
         }
+    }
+}
+
+pub fn classify_installer_wait_result(
+    wait_result: u32,
+    exit_code: Option<u32>,
+    last_error: u32,
+    timeout_ms: u32,
+) -> InstallerOutcome {
+    if wait_result == WIN32_WAIT_TIMEOUT {
+        return InstallerOutcome::TimedOut { timeout_ms };
+    }
+    if wait_result != WIN32_WAIT_OBJECT_0 {
+        return InstallerOutcome::LaunchFailed {
+            win32_error: last_error,
+        };
+    }
+    match exit_code {
+        Some(0) => InstallerOutcome::Succeeded,
+        Some(code) => InstallerOutcome::NonZeroExit { exit_code: code },
+        None => InstallerOutcome::LaunchFailed {
+            win32_error: last_error,
+        },
     }
 }
 
@@ -249,11 +288,10 @@ fn run_staged_installer(
     target_install_dir: &str,
 ) -> InstallerOutcome {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE,
-    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
@@ -297,22 +335,29 @@ fn run_staged_installer(
         return InstallerOutcome::LaunchFailed { win32_error: 0 };
     }
 
-    let mut exit_code: u32 = 1;
-    let got_code = unsafe {
-        let _ = WaitForSingleObject(sei.hProcess, INFINITE);
-        let rc = GetExitCodeProcess(sei.hProcess, &mut exit_code);
-        CloseHandle(sei.hProcess);
-        rc
-    };
-    if got_code == 0 {
-        let err = unsafe { GetLastError() };
-        return InstallerOutcome::LaunchFailed { win32_error: err };
-    }
-    if exit_code == 0 {
-        InstallerOutcome::Succeeded
+    let wait_result = unsafe { WaitForSingleObject(sei.hProcess, INSTALLER_WAIT_TIMEOUT_MS) };
+    let (exit_code_opt, last_error) = if wait_result == WAIT_OBJECT_0 {
+        let mut exit_code: u32 = 1;
+        let got_code = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+        if got_code == 0 {
+            (None, unsafe { GetLastError() })
+        } else {
+            (Some(exit_code), 0)
+        }
+    } else if wait_result == WAIT_TIMEOUT {
+        (None, 0)
     } else {
-        InstallerOutcome::NonZeroExit { exit_code }
+        (None, unsafe { GetLastError() })
+    };
+    unsafe {
+        CloseHandle(sei.hProcess);
     }
+    classify_installer_wait_result(
+        wait_result,
+        exit_code_opt,
+        last_error,
+        INSTALLER_WAIT_TIMEOUT_MS,
+    )
 }
 
 #[cfg(not(windows))]
@@ -528,6 +573,53 @@ mod tests {
         let msg = non_zero.format_log_message(exe);
         assert!(msg.contains("non-zero code 5"));
         assert!(msg.contains("relaunching previous Hi0.exe"));
+
+        let timed_out = InstallerOutcome::TimedOut {
+            timeout_ms: INSTALLER_WAIT_TIMEOUT_MS,
+        };
+        assert_eq!(INSTALLER_WAIT_TIMEOUT_MS, 300_000);
+        assert!(timed_out.needs_recovery_relaunch());
+        let timeout_msg = timed_out.format_log_message(exe);
+        assert!(timeout_msg.contains("timed out after 300s (300000ms)"));
+        assert!(timeout_msg.contains("relaunching previous Hi0.exe"));
+
+        assert_eq!(
+            classify_installer_wait_result(WIN32_WAIT_TIMEOUT, None, 0, INSTALLER_WAIT_TIMEOUT_MS,),
+            InstallerOutcome::TimedOut {
+                timeout_ms: INSTALLER_WAIT_TIMEOUT_MS,
+            }
+        );
+        assert_eq!(
+            classify_installer_wait_result(
+                WIN32_WAIT_OBJECT_0,
+                Some(0),
+                0,
+                INSTALLER_WAIT_TIMEOUT_MS,
+            ),
+            InstallerOutcome::Succeeded
+        );
+        assert_eq!(
+            classify_installer_wait_result(
+                WIN32_WAIT_OBJECT_0,
+                Some(5),
+                0,
+                INSTALLER_WAIT_TIMEOUT_MS,
+            ),
+            InstallerOutcome::NonZeroExit { exit_code: 5 }
+        );
+        assert_eq!(
+            classify_installer_wait_result(
+                WIN32_WAIT_OBJECT_0,
+                None,
+                42,
+                INSTALLER_WAIT_TIMEOUT_MS,
+            ),
+            InstallerOutcome::LaunchFailed { win32_error: 42 }
+        );
+        assert_eq!(
+            classify_installer_wait_result(WIN32_WAIT_FAILED, None, 6, INSTALLER_WAIT_TIMEOUT_MS,),
+            InstallerOutcome::LaunchFailed { win32_error: 6 }
+        );
 
         assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");

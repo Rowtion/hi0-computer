@@ -1,7 +1,7 @@
 "use client";
 
-import { forwardRef, useCallback, useEffect, useId, useRef } from "react";
-import type { ChangeEvent, TextareaHTMLAttributes } from "react";
+import { useCallback, useEffect, useId, useRef } from "react";
+import type { ChangeEvent, Ref, TextareaHTMLAttributes } from "react";
 import styles from "./textarea.module.css";
 
 export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
@@ -11,24 +11,23 @@ export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
   error?: string;
   autoGrow?: boolean;
   maxHeightPx?: number;
+  ref?: Ref<HTMLTextAreaElement>;
 }
 
-export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function Textarea(
-  {
-    label,
-    hideLabel = false,
-    description,
-    error,
-    autoGrow = false,
-    maxHeightPx = 168,
-    id,
-    className,
-    value,
-    onChange,
-    ...props
-  },
+export function Textarea({
+  label,
+  hideLabel = false,
+  description,
+  error,
+  autoGrow = false,
+  maxHeightPx = 168,
+  id,
+  className,
+  value,
+  onChange,
   ref,
-) {
+  ...props
+}: TextareaProps) {
   const generatedId = useId();
   const controlId = id ?? generatedId;
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -100,6 +99,4 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
       ) : null}
     </div>
   );
-});
-
-Textarea.displayName = "Textarea";
+}

@@ -15,6 +15,7 @@ import {
   Link2,
   Lock,
   Maximize2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCw,
@@ -23,11 +24,20 @@ import {
   X,
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
+import { ChromeButton } from '../ui';
 import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
+import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import {
+  buildWindowActionMenuItems,
+  computeNudgedWindowRect,
+  computeResizedWindowRect,
+} from '../lib/window-actions';
+import type { ContextMenuState } from '../SystemContextMenu';
+import { computeSnapRect, type SnapSide } from '../window-layout';
 import {
   buildBrowserTabSnapshotUrl,
   isNewTabBrowserUrl,
@@ -135,10 +145,12 @@ export interface Hi0BrowserWindowProps {
   maximized: boolean;
   focused: boolean;
   agentControlActive?: boolean;
+  awaitingHuman?: boolean;
   zIndex: number;
   lastDownload?: HostBrowserDownloadNotice | null;
   contextMenu?: BrowserContextMenuState | null;
   onDismissContextMenu?: () => void;
+  onOpenContextMenu?: (menu: ContextMenuState) => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
   viewportSlot?: React.ReactNode;
   viewportOverlay?: React.ReactNode;
@@ -536,10 +548,12 @@ export function Hi0BrowserWindow({
   maximized,
   focused,
   agentControlActive = false,
+  awaitingHuman = false,
   zIndex,
   lastDownload = null,
   contextMenu = null,
   onDismissContextMenu,
+  onOpenContextMenu,
   viewportRef,
   viewportSlot,
   viewportOverlay,
@@ -1768,11 +1782,21 @@ export function Hi0BrowserWindow({
   // and 2D Panorama Overview cards) via uniform GPU `translate3d` + `scale` in lockstep with `.hi0-browser-canvas-world`.
   const onWaylandProjectionChangeRef = useRef(onWaylandProjectionChange);
   onWaylandProjectionChangeRef.current = onWaylandProjectionChange;
+  const computeWaylandProjectionRef = useRef<(() => void) | null>(null);
+  const hasWaylandProjectionObserver =
+    Boolean(onWaylandProjectionChange) &&
+    waylandCards.length > 0 &&
+    !showInstallGuide &&
+    !focusedDeliverable;
 
   useLayoutEffect(() => {
     const emit = onWaylandProjectionChangeRef.current;
-    if (!emit) return;
+    if (!emit) {
+      computeWaylandProjectionRef.current = null;
+      return;
+    }
     if (waylandCards.length === 0 || showInstallGuide || focusedDeliverable) {
+      computeWaylandProjectionRef.current = null;
       prevProjectedWaylandKeysRef.current = new Set();
       prevProjectedCameraRef.current = activeCamera;
       emit({ mode: 'hidden' });
@@ -1842,12 +1866,8 @@ export function Hi0BrowserWindow({
       });
     };
 
+    computeWaylandProjectionRef.current = computeAndEmit;
     computeAndEmit();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(computeAndEmit);
-    if (winRef.current) ro.observe(winRef.current);
-    if (stageTrackRef.current) ro.observe(stageTrackRef.current);
-    return () => ro.disconnect();
   }, [
     activeCamera,
     effectiveLayout,
@@ -1864,6 +1884,16 @@ export function Hi0BrowserWindow({
     totalCanvasCards,
     waylandCards,
   ]);
+
+  useEffect(() => {
+    if (!hasWaylandProjectionObserver || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      computeWaylandProjectionRef.current?.();
+    });
+    if (winRef.current) ro.observe(winRef.current);
+    if (stageTrackRef.current) ro.observe(stageTrackRef.current);
+    return () => ro.disconnect();
+  }, [hasWaylandProjectionObserver]);
 
   const handleCanvasPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     const target = ev.target as HTMLElement | null;
@@ -1928,14 +1958,9 @@ export function Hi0BrowserWindow({
     const originCam = activeCameraRef.current;
     let moved = false;
 
-    const onMove = (mv: PointerEvent) => {
-      const dx = mv.clientX - startX;
-      const dy = mv.clientY - startY;
-      if (!moved && Math.hypot(dx, dy) < 5) return;
-      if (!moved) {
-        moved = true;
-        setIsCanvasPanning(true);
-      }
+    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
+      const dx = clientX - startX;
+      const dy = clientY - startY;
       const layout = spatialLayoutRef.current;
       const stageSize = effectiveStageSizeRef.current;
       setManualCamera(
@@ -1946,9 +1971,21 @@ export function Hi0BrowserWindow({
           viewportHeight: stageSize.height,
         }),
       );
+    });
+
+    const onMove = (mv: PointerEvent) => {
+      const dx = mv.clientX - startX;
+      const dy = mv.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 5) return;
+      if (!moved) {
+        moved = true;
+        setIsCanvasPanning(true);
+      }
+      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
     };
 
     const cleanup = () => {
+      rafBatch.cancel();
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', cleanup);
@@ -1960,6 +1997,9 @@ export function Hi0BrowserWindow({
 
     const onUp = () => {
       const didMove = moved;
+      if (didMove) {
+        rafBatch.flush();
+      }
       cleanup();
       if (!didMove && isBackgroundDrag) {
         setManualCamera(null);
@@ -1985,23 +2025,35 @@ export function Hi0BrowserWindow({
     const startY = ev.clientY;
     const origX = rect.x;
     const origY = rect.y;
+    const origWidth = rect.width;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+
+    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
+      const nextX = Math.max(80 - origWidth, Math.min(viewportWidth - 120, origX + (clientX - startX)));
+      const nextY = Math.max(60, Math.min(viewportHeight - 120, origY + (clientY - startY)));
+      onRectChange({ ...rect, x: nextX, y: nextY });
+    });
 
     const onMove = (mv: PointerEvent) => {
-      const nextX = Math.max(80 - rect.width, Math.min(window.innerWidth - 120, origX + (mv.clientX - startX)));
-      const nextY = Math.max(60, Math.min(window.innerHeight - 120, origY + (mv.clientY - startY)));
-      onRectChange({ ...rect, x: nextX, y: nextY });
+      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
     };
     const cleanup = () => {
+      rafBatch.cancel();
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', cleanup);
       if (activePointerCleanupRef.current === cleanup) {
         activePointerCleanupRef.current = null;
       }
     };
+    const onUp = () => {
+      rafBatch.flush();
+      cleanup();
+    };
     activePointerCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', cleanup);
   };
 
@@ -2014,13 +2066,15 @@ export function Hi0BrowserWindow({
     const startX = ev.clientX;
     const startY = ev.clientY;
     const orig = { ...rect };
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
 
-    const onMove = (mv: PointerEvent) => {
-      const dx = mv.clientX - startX;
-      const dy = mv.clientY - startY;
+    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
+      const dx = clientX - startX;
+      const dy = clientY - startY;
       let { x, y, width, height } = orig;
       if (edges.includes('e')) {
-        width = Math.max(320, Math.min(window.innerWidth - x - 8, orig.width + dx));
+        width = Math.max(320, Math.min(viewportWidth - x - 8, orig.width + dx));
       }
       if (edges.includes('w')) {
         const nextW = Math.max(320, orig.width - dx);
@@ -2028,25 +2082,34 @@ export function Hi0BrowserWindow({
         width = nextW;
       }
       if (edges.includes('s')) {
-        height = Math.max(300, Math.min(window.innerHeight - y - 96, orig.height + dy));
+        height = Math.max(300, Math.min(viewportHeight - y - 96, orig.height + dy));
       }
       onRectChange({ x, y, width, height });
+    });
+
+    const onMove = (mv: PointerEvent) => {
+      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
     };
     const cleanup = () => {
+      rafBatch.cancel();
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', cleanup);
       if (activePointerCleanupRef.current === cleanup) {
         activePointerCleanupRef.current = null;
       }
     };
+    const onUp = () => {
+      rafBatch.flush();
+      cleanup();
+    };
     activePointerCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', cleanup);
   };
 
-  const handleSubmitUrl = (ev: React.FormEvent) => {
+  const handleSubmitUrl = (ev: React.SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const trimmed = draftUrl.trim();
     setEditingUrl(false);
@@ -2055,7 +2118,7 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const handleSubmitNewTabSearch = (ev: React.FormEvent) => {
+  const handleSubmitNewTabSearch = (ev: React.SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const trimmed = newTabQuery.trim();
     if (!trimmed || !activeTab) return;
@@ -2110,6 +2173,70 @@ export function Hi0BrowserWindow({
     return { left, top };
   })();
 
+  const windowActionsDisabled = agentControlActive || awaitingHuman;
+  const windowMenuBtnRef = useRef<HTMLButtonElement>(null);
+
+  const openWindowActionMenu = (anchor: { x: number; y: number }, triggerEl: HTMLElement | null) => {
+    if (windowActionsDisabled || !onOpenContextMenu) return;
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    const snapBrowser = (side: SnapSide) => {
+      onFocus();
+      if (maximized) {
+        onToggleMaximize();
+      }
+      const snap = computeSnapRect(side, viewport);
+      const topShift = Math.min(34, Math.max(0, snap.y - 60));
+      onRectChange({
+        x: snap.x,
+        y: snap.y - topShift,
+        width: snap.width,
+        height: snap.height + topShift,
+      });
+    };
+    const nudgeBrowser = (dx: number, dy: number) => {
+      if (maximized) return;
+      onFocus();
+      onRectChange(
+        computeNudgedWindowRect(rect, dx, dy, viewport, {
+          minTop: 60,
+          minWidth: 320,
+          minHeight: 300,
+          bottomInset: 120,
+        }),
+      );
+    };
+    const resizeBrowser = (dw: number, dh: number) => {
+      if (maximized) return;
+      onFocus();
+      onRectChange(
+        computeResizedWindowRect(rect, dw, dh, viewport, {
+          minTop: 60,
+          minWidth: 320,
+          minHeight: 300,
+          bottomInset: 96,
+          sideInset: 8,
+        }),
+      );
+    };
+
+    onOpenContextMenu({
+      x: anchor.x,
+      y: anchor.y,
+      triggerEl,
+      ariaLabel: t('stage.window.actionsMenuAria'),
+      items: buildWindowActionMenuItems({
+        maximized,
+        t: (key) => t(key as Parameters<typeof t>[0]),
+        onSnap: snapBrowser,
+        onNudge: nudgeBrowser,
+        onResize: resizeBrowser,
+        onToggleMaximize,
+        onMinimize,
+        onClose: onCloseAll,
+      }),
+    });
+  };
+
   return (
     <div
       ref={winRef}
@@ -2136,6 +2263,20 @@ export function Hi0BrowserWindow({
           onDoubleClick={(ev) => {
             if ((ev.target as HTMLElement).closest('button, input, form')) return;
             onToggleMaximize();
+          }}
+          onKeyDown={(ev) => {
+            if (windowActionsDisabled || !onOpenContextMenu) return;
+            if (!((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu')) return;
+            const target = ev.target as HTMLElement | null;
+            if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const anchorEl = target ?? windowMenuBtnRef.current ?? ev.currentTarget;
+            const bounds = anchorEl.getBoundingClientRect();
+            openWindowActionMenu(
+              { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+              target ?? windowMenuBtnRef.current,
+            );
           }}
         >
           {showInstallGuide ? (
@@ -2350,6 +2491,27 @@ export function Hi0BrowserWindow({
             ) : null}
 
             <div className="hi0-win-controls">
+              {onOpenContextMenu ? (
+                <ChromeButton
+                  ref={windowMenuBtnRef}
+                  className="hi0-win-ghost hi0-win-ghost--menu"
+                  aria-label={t('stage.window.actionsMenuAria')}
+                  aria-haspopup="menu"
+                  title={t('stage.window.actionsMenuAria')}
+                  disabled={windowActionsDisabled}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    const bounds = ev.currentTarget.getBoundingClientRect();
+                    openWindowActionMenu(
+                      { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+                      ev.currentTarget,
+                    );
+                  }}
+                >
+                  <MoreHorizontal size={13} strokeWidth={2} aria-hidden="true" />
+                </ChromeButton>
+              ) : null}
               {!spatialStageMode ? (
                 <button
                   type="button"

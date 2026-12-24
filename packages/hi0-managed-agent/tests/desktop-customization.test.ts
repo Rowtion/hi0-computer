@@ -32,6 +32,10 @@ test('DesktopCustomizationStore starts clean on Day 0, persists orb_appearance &
     assert.equal(store.getState().orbStyle.preset, 'nebula');
     assert.equal(store.getState().orbStyle.silhouette, 'nebula');
 
+    // Legacy persisted `'spirit'` silhouette normalizes cleanly to `'sphere'` even from `'nebula'`
+    store.updateOrbStyle({ silhouette: 'spirit' });
+    assert.equal(store.getState().orbStyle.silhouette, 'sphere');
+
     await orbTool.execute(
       { action: 'set', preset: 'cobalt', eyeStyle: 'capsule', mistSoftness: 0.7 },
       DUMMY_CTX,
