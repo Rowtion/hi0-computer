@@ -159,15 +159,24 @@ class TestContainerScriptsHardening(unittest.TestCase):
             content,
         )
 
-        # Required runtime files still copied & hi0-app linked
-        self.assertIn(
-            "COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py", content
-        )
-        self.assertIn("COPY hi0_guest /usr/local/lib/hi0/hi0_guest", content)
-        self.assertIn("COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py", content)
+        # Required runtime files still copied, hi0-app linked, and bytecode precompiled
+        copy_launcher = "COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py"
+        copy_pkg = "COPY hi0_guest /usr/local/lib/hi0/hi0_guest"
+        copy_app = "COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py"
+        compile_cmd = "python3 -m compileall -q /usr/local/lib/hi0"
+        self.assertIn(copy_launcher, content)
+        self.assertIn(copy_pkg, content)
+        self.assertIn(copy_app, content)
         self.assertIn(
             "ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app", content
         )
+        self.assertIn(compile_cmd, content)
+        compile_idx = content.index(compile_cmd)
+        self.assertGreater(compile_idx, content.index(copy_launcher))
+        self.assertGreater(compile_idx, content.index(copy_pkg))
+        self.assertGreater(compile_idx, content.index(copy_app))
+        self.assertNotIn("chown -R guiuser:guiuser /usr/local/lib/hi0", content)
+        self.assertNotIn("chown -R hi0launcher", content)
 
         # Deleted files must not exist on disk
         for deleted_rel in (
