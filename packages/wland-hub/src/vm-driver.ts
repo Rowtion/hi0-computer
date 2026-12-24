@@ -871,7 +871,7 @@ export abstract class BaseHttpGuestVmDriver {
   abstract loadImageArchive(tarPath: string): Promise<void>;
   abstract isVmRunning(): Promise<boolean>;
   abstract inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null>;
-  protected abstract ensureGuestStartedUnlocked(): Promise<void>;
+  protected abstract ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
   protected abstract restartGuestUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
   protected abstract removeStoppedGuestUnlocked(): Promise<void>;
@@ -1207,9 +1207,11 @@ export abstract class BaseHttpGuestVmDriver {
       this.shellPromptApplied = false;
       this.ensureHostDirs();
       await this.ensureSystemStarted();
-      await this.ensureGuestStartedUnlocked();
-      this.appliedCpus = this.cpus;
-      this.appliedMemory = this.memory;
+      const { recreated } = await this.ensureGuestStartedUnlocked();
+      if (recreated) {
+        this.appliedCpus = this.cpus;
+        this.appliedMemory = this.memory;
+      }
     }
 
     return this.waitForGuestReadyUnlocked();
@@ -1217,49 +1219,55 @@ export abstract class BaseHttpGuestVmDriver {
 
   protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
     const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      const health = await this.fetchGuestHealth();
-      if (health?.waylandReady) {
-        if (!this.localMode) {
-          this.cleanupLauncherSecretFile();
-        }
-        let firewallActive = health.firewallActive;
-        let blockedCidrs = health.blockedCidrs;
-        if (!this.localMode) {
-          // Host-authoritative firewall push: always stream Hub's trusted HI0_EGRESS_FIREWALL_APPLY_PY
-          // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
-          const fwStatus = await this.applyNetworkEgressPolicy(
-            this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
-          );
-          if (fwStatus.ok) {
-            firewallActive = fwStatus.firewallActive;
-            if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
-              blockedCidrs = fwStatus.blockedCidrs;
-            }
-          } else {
-            firewallActive = false;
-            if (fwStatus.error) {
-              console.warn(`[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error}`);
+    try {
+      while (Date.now() < deadline) {
+        const health = await this.fetchGuestHealth();
+        if (health?.waylandReady) {
+          if (!this.localMode) {
+            this.cleanupLauncherSecretFile();
+          }
+          let firewallActive = health.firewallActive;
+          let blockedCidrs = health.blockedCidrs;
+          if (!this.localMode) {
+            // Host-authoritative firewall push: always stream Hub's trusted HI0_EGRESS_FIREWALL_APPLY_PY
+            // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
+            const fwStatus = await this.applyNetworkEgressPolicy(
+              this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
+            );
+            if (fwStatus.ok) {
+              firewallActive = fwStatus.firewallActive;
+              if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
+                blockedCidrs = fwStatus.blockedCidrs;
+              }
+            } else {
+              firewallActive = false;
+              if (fwStatus.error) {
+                console.warn(`[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error}`);
+              }
             }
           }
+          return this.recordCachedStatus({
+            runtime: this.runtime,
+            vmName: this.vmName,
+            image: this.image,
+            guestArch: this.guestArch,
+            vmRunning: true,
+            waylandReady: true,
+            firewallActive,
+            blockedCidrs,
+            ...(health.resources ? { resources: health.resources } : {}),
+            ...(health.gpu ? { gpu: health.gpu } : {}),
+            workspaceDir: this.workspaceDir,
+            linkedFolders: this.linkedFolders,
+            apps: health.apps,
+          });
         }
-        return this.recordCachedStatus({
-          runtime: this.runtime,
-          vmName: this.vmName,
-          image: this.image,
-          guestArch: this.guestArch,
-          vmRunning: true,
-          waylandReady: true,
-          firewallActive,
-          blockedCidrs,
-          ...(health.resources ? { resources: health.resources } : {}),
-          ...(health.gpu ? { gpu: health.gpu } : {}),
-          workspaceDir: this.workspaceDir,
-          linkedFolders: this.linkedFolders,
-          apps: health.apps,
-        });
+        await new Promise((r) => setTimeout(r, 250));
       }
-      await new Promise((r) => setTimeout(r, 250));
+    } finally {
+      if (!this.localMode) {
+        this.cleanupLauncherSecretFile();
+      }
     }
 
     return this.status();
@@ -2122,6 +2130,41 @@ export abstract class BaseHttpGuestVmDriver {
   }
 }
 
+function extractContainerCliErrorText(err: unknown): string {
+  if (!err || typeof err !== 'object') {
+    return String(err ?? '');
+  }
+  const record = err as { message?: unknown; stderr?: unknown; stdout?: unknown };
+  const parts: string[] = [];
+  if (typeof record.message === 'string' && record.message.trim()) {
+    parts.push(record.message.trim());
+  }
+  if (typeof record.stderr === 'string' && record.stderr.trim()) {
+    parts.push(record.stderr.trim());
+  } else if (Buffer.isBuffer(record.stderr) && record.stderr.length > 0) {
+    parts.push(record.stderr.toString('utf8').trim());
+  }
+  if (typeof record.stdout === 'string' && record.stdout.trim()) {
+    parts.push(record.stdout.trim());
+  } else if (Buffer.isBuffer(record.stdout) && record.stdout.length > 0) {
+    parts.push(record.stdout.toString('utf8').trim());
+  }
+  return parts.join('\n') || String(err);
+}
+
+function isContainerNotFoundError(err: unknown): boolean {
+  if (err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT') {
+    return false;
+  }
+  const text = extractContainerCliErrorText(err);
+  if (/\b(?:command not found|executable file not found|no such file or directory)\b/i.test(text)) {
+    return false;
+  }
+  return /\b(?:no such container|not\s*found|does not exist|no container with name or id|cannot find|could(?:n't| not) find)\b/i.test(
+    text,
+  );
+}
+
 /**
  * Shared intermediate base class for OCI container CLI drivers
  * (`AppleContainerVmDriver` and `DockerVmDriver`).
@@ -2189,7 +2232,22 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
-  protected async ensureGuestStartedUnlocked(): Promise<void> {
+  protected async removeContainerUnlocked(): Promise<void> {
+    try {
+      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
+    } catch (err) {
+      if (isContainerNotFoundError(err)) {
+        return;
+      }
+      const detail = extractContainerCliErrorText(err);
+      throw new Error(
+        `Failed to remove ${this.runtime} container "${this.vmName}" (${this.getContainerCliBin()} ${this.removeCommandArgs.join(' ')}): ${detail}`,
+        { cause: err },
+      );
+    }
+  }
+
+  protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
     const wasRunning = await this.isVmRunning();
     let already = wasRunning;
     if (already) {
@@ -2218,7 +2276,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         }
       }
     }
-    if (already && !this.hasPersistedLauncherToken) {
+    if (already) {
       const existingHealth = await this.fetchGuestHealth();
       if (existingHealth === null) {
         already = false;
@@ -2228,15 +2286,11 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       try {
         await this.execContainerCli([...this.stopCommandArgs, this.vmName], 15_000);
       } catch {
-        // Ignore stop errors before forced remove
+        // Proceed to forced remove even if stop fails on a wedged or already-stopped container
       }
     }
     if (!already) {
-      try {
-        await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
-      } catch {
-        // Ignore if not found
-      }
+      await this.removeContainerUnlocked();
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
       await this.refreshEgressProxyEndpoint();
@@ -2246,7 +2300,9 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         this.cleanupLauncherSecretFile();
         throw err;
       }
+      return { recreated: true };
     }
+    return { recreated: false };
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
@@ -2278,23 +2334,15 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
     } catch {
-      // Ignore if already stopped
+      // Proceed to forced remove even if stop fails on a wedged or already-stopped container
     }
-    try {
-      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
-    } catch {
-      // Ignore if already removed
-    }
+    await this.removeContainerUnlocked();
   }
 
   protected async removeStoppedGuestUnlocked(): Promise<void> {
     this.invalidateStatusCache();
     this.resetShellDispatcher();
-    try {
-      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
-    } catch {
-      // Ignore if container does not exist yet
-    }
+    await this.removeContainerUnlocked();
   }
 
   protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
@@ -2360,8 +2408,8 @@ export interface AppleContainerVmDriverOptions extends VmDriverOptions {
 
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
-  protected readonly stopCommandArgs = ['stop'] as const;
-  protected readonly removeCommandArgs = ['delete'] as const;
+  protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
+  protected readonly removeCommandArgs = ['delete', '--force'] as const;
   private readonly execContainerFn: AppleContainerExecFn;
 
   constructor(options: AppleContainerVmDriverOptions = {}) {

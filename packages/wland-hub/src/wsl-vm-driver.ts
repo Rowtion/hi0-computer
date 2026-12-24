@@ -1374,12 +1374,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     ];
   }
 
-  protected async ensureGuestStartedUnlocked(): Promise<void> {
+  protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
     const health = await this.fetchGuestHealth();
     if (health?.waylandReady) {
       this.activeMappedPorts = { displayPort: this.displayPort, launcherPort: this.launcherPort };
       this.writePersistedPorts(this.displayPort, this.launcherPort);
-      return;
+      return { recreated: false };
     }
 
     // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
@@ -1430,6 +1430,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         );
       }
     });
+    return { recreated: true };
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
