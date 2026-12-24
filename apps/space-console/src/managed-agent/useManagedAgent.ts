@@ -367,7 +367,18 @@ function upsertSessionSummary(
   list: readonly ManagedSessionSummary[],
   summary: ManagedSessionSummary,
 ): ManagedSessionSummary[] {
-  const filtered = list.filter((s) => s.id !== summary.id);
+  const existingIdx = list.findIndex((s) => s.id === summary.id);
+  if (existingIdx >= 0) {
+    const prevOk = existingIdx === 0 || list[existingIdx - 1]!.updatedAt >= summary.updatedAt;
+    const nextOk =
+      existingIdx === list.length - 1 || summary.updatedAt >= list[existingIdx + 1]!.updatedAt;
+    if (prevOk && nextOk) {
+      const next = list.slice();
+      next[existingIdx] = summary;
+      return next;
+    }
+  }
+  const filtered = existingIdx >= 0 ? list.filter((s) => s.id !== summary.id) : list;
   const next = [summary, ...filtered];
   return next.sort((a, b) => b.updatedAt - a.updatedAt);
 }
@@ -440,7 +451,10 @@ export function applyManagedEventToSnapshot(
     heartbeatsBySession = nextHb;
   };
 
-  const patchSummary = (patch: Partial<ManagedSessionSummary>) => {
+  const patchSummary = (
+    patch: Partial<ManagedSessionSummary>,
+    options?: { skipDetailClone?: boolean },
+  ) => {
     const updated: ManagedSessionSummary = {
       ...baseSummary,
       ...patch,
@@ -451,7 +465,7 @@ export function applyManagedEventToSnapshot(
       activeSession = updated;
     }
     const existingDetail = sessionDetails[sid];
-    if (existingDetail) {
+    if (existingDetail && !(options?.skipDetailClone && existingDetail.status === updated.status)) {
       sessionDetails = {
         ...sessionDetails,
         [sid]: {
@@ -551,10 +565,13 @@ export function applyManagedEventToSnapshot(
           ...streamingBySession,
           [sid]: { ...cur, text: nextText },
         };
-        patchSummary({
-          status: baseSummary.status === 'waiting_question' ? 'waiting_question' : 'running',
-          lastMessagePreview: nextText.slice(-160),
-        });
+        patchSummary(
+          {
+            status: baseSummary.status === 'waiting_question' ? 'waiting_question' : 'running',
+            lastMessagePreview: nextText.slice(-160),
+          },
+          { skipDetailClone: true },
+        );
       }
       break;
     }
@@ -848,6 +865,7 @@ let snapshot: ManagedAgentSnapshot = INITIAL_SNAPSHOT;
 const listeners = new Set<() => void>();
 let activeLeases = 0;
 let sseAbortController: AbortController | null = null;
+let activeSseEventBatcher: ManagedSseEventBatcher | null = null;
 let sseReconnectTimer: number | null = null;
 let sseWatchdogTimer: number | null = null;
 let sseReconnectAttempt = 0;
@@ -2168,6 +2186,136 @@ export function reopenManagedStageSession(sessionId?: string | null): void {
 // Streaming SSE Connection Manager (`/api/managed/events`)
 // ============================================================================
 
+export interface ManagedSseEventBatcherScheduler {
+  requestAnimationFrame?: (cb: () => void) => number;
+  cancelAnimationFrame?: (id: number) => void;
+  setTimeout?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout?: (id: ReturnType<typeof setTimeout>) => void;
+  isDocumentHidden?: () => boolean;
+  fallbackDelayMs?: number;
+  hiddenDelayMs?: number;
+}
+
+export interface ManagedSseEventBatcher {
+  push: (events: readonly ManagedSessionEvent[]) => void;
+  flush: () => void;
+  dispose: () => void;
+  pendingCount: () => number;
+}
+
+function isCoalesceableSseDelta(ev: ManagedSessionEvent): boolean {
+  return ev.type === 'text.delta' || ev.type === 'thought.delta';
+}
+
+export function createManagedSseEventBatcher(
+  onFlush: (events: readonly ManagedSessionEvent[]) => void,
+  scheduler: ManagedSseEventBatcherScheduler = {},
+): ManagedSseEventBatcher {
+  const pendingDeltas: ManagedSessionEvent[] = [];
+  let rafId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const rafFn =
+    scheduler.requestAnimationFrame ??
+    (typeof globalThis.requestAnimationFrame === 'function'
+      ? (cb: () => void) => globalThis.requestAnimationFrame(cb)
+      : undefined);
+  const cancelRafFn =
+    scheduler.cancelAnimationFrame ??
+    (typeof globalThis.cancelAnimationFrame === 'function'
+      ? (id: number) => globalThis.cancelAnimationFrame(id)
+      : undefined);
+  const setTimeoutFn =
+    scheduler.setTimeout ?? ((cb: () => void, ms: number) => globalThis.setTimeout(cb, ms));
+  const clearTimeoutFn =
+    scheduler.clearTimeout ??
+    ((id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id));
+  const isHiddenFn =
+    scheduler.isDocumentHidden ??
+    (() => typeof document !== 'undefined' && Boolean(document.hidden));
+  const fallbackDelayMs = scheduler.fallbackDelayMs ?? 50;
+  const hiddenDelayMs = scheduler.hiddenDelayMs ?? 16;
+
+  const cancelScheduled = () => {
+    if (rafId !== null) {
+      cancelRafFn?.(rafId);
+      rafId = null;
+    }
+    if (timerId !== null) {
+      clearTimeoutFn(timerId);
+      timerId = null;
+    }
+  };
+
+  const flush = () => {
+    cancelScheduled();
+    if (pendingDeltas.length === 0) return;
+    const batch = pendingDeltas.splice(0, pendingDeltas.length);
+    onFlush(batch);
+  };
+
+  const scheduleFlush = () => {
+    if (disposed || rafId !== null || timerId !== null) return;
+    const hidden = isHiddenFn();
+    if (rafFn && !hidden) {
+      rafId = rafFn(() => {
+        rafId = null;
+        flush();
+      });
+      timerId = setTimeoutFn(() => {
+        timerId = null;
+        flush();
+      }, fallbackDelayMs);
+    } else {
+      timerId = setTimeoutFn(() => {
+        timerId = null;
+        flush();
+      }, hiddenDelayMs);
+    }
+  };
+
+  const push = (events: readonly ManagedSessionEvent[]) => {
+    if (disposed || events.length === 0) return;
+    const immediate: ManagedSessionEvent[] = [];
+    for (const ev of events) {
+      if (isCoalesceableSseDelta(ev)) {
+        pendingDeltas.push(ev);
+      } else {
+        if (pendingDeltas.length > 0) {
+          immediate.push(...pendingDeltas);
+          pendingDeltas.length = 0;
+        }
+        immediate.push(ev);
+      }
+    }
+
+    if (immediate.length > 0) {
+      if (pendingDeltas.length === 0) {
+        cancelScheduled();
+      }
+      onFlush(immediate);
+    }
+
+    if (pendingDeltas.length > 0) {
+      scheduleFlush();
+    }
+  };
+
+  const dispose = () => {
+    disposed = true;
+    cancelScheduled();
+    pendingDeltas.length = 0;
+  };
+
+  return {
+    push,
+    flush,
+    dispose,
+    pendingCount: () => pendingDeltas.length,
+  };
+}
+
 function scheduleSseReconnect(): void {
   if (activeLeases <= 0 || sseReconnectTimer !== null || typeof window === 'undefined') return;
   const delayMs = Math.min(8_000, 1_200 * Math.pow(1.6, sseReconnectAttempt));
@@ -2205,6 +2353,16 @@ function startManagedSseStream(): void {
   const run = async () => {
     const query = snapshot.lastSeq > 0 ? `?afterSeq=${snapshot.lastSeq}` : '';
     const url = appendViewerTokenToUrl(`/api/managed/events${query}`);
+    const eventBatcher = createManagedSseEventBatcher((events) => {
+      setSnapshot((prev) => {
+        let cur = prev;
+        for (const ev of events) {
+          cur = applyManagedEventToSnapshot(cur, ev);
+        }
+        return cur;
+      });
+    });
+    activeSseEventBatcher = eventBatcher;
     try {
       const res = await hubFetch(url, {
         headers: { Accept: 'text/event-stream' },
@@ -2242,13 +2400,7 @@ function startManagedSseStream(): void {
           for (const ev of batch.events) {
             lastSseEventAtBySession.set(ev.sessionId, evNow);
           }
-          setSnapshot((prev) => {
-            let cur = prev;
-            for (const ev of batch.events) {
-              cur = applyManagedEventToSnapshot(cur, ev);
-            }
-            return cur;
-          });
+          eventBatcher.push(batch.events);
           // If a turn completed and we haven't hydrated full server detail for that session yet, refresh it quietly
           for (const ev of batch.events) {
             if (ev.type === 'turn.completed' || ev.type === 'turn.failed') {
@@ -2263,6 +2415,11 @@ function startManagedSseStream(): void {
     } catch {
       // Stream aborted or disconnected
     } finally {
+      eventBatcher.flush();
+      eventBatcher.dispose();
+      if (activeSseEventBatcher === eventBatcher) {
+        activeSseEventBatcher = null;
+      }
       if (sseAbortController === controller) {
         sseAbortController = null;
         if (sseWatchdogTimer !== null) {
@@ -2280,6 +2437,11 @@ function startManagedSseStream(): void {
 }
 
 function stopManagedSseStream(): void {
+  if (activeSseEventBatcher) {
+    activeSseEventBatcher.flush();
+    activeSseEventBatcher.dispose();
+    activeSseEventBatcher = null;
+  }
   if (sseReconnectTimer !== null && typeof window !== 'undefined') {
     window.clearTimeout(sseReconnectTimer);
     sseReconnectTimer = null;
