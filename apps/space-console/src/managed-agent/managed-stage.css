@@ -1527,9 +1527,6 @@
   color: var(--hi0-danger);
 }
 
-/* Legacy v0.3 left-edge sidebar styles removed; Top-Edge Morphing Notch & Centered Bento
-   Dashboard styles are owned exclusively by desktop-sidebar.css to prevent cascade overrides. */
-
 /* ── Wallpaper-Level Desktop Widget Layer (z-index: 2, below Wayland windows) ── */
 
 .hi0-dwidget-layer {
