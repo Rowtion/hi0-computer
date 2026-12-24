@@ -2693,3 +2693,222 @@ test('2-stage BYOK auth -> model system flow filters non-chat models, fixes pass
   assert.match(consoleCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
   assert.match(onboardingCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
 });
+
+test('ZeroSpiritOrb pauses settled dormant loops, throttles sleep/calm idle, wakes immediately on hover/voice/gaze/state, and coalesces pointermove reads', async () => {
+  const {
+    ZeroSpiritOrb,
+    isDormantOrbSettled,
+    isOrbGazeIgnoredState,
+    resolveOrbScheduleDecision,
+  } = await import('../src/managed-agent/ZeroSpiritOrb');
+
+  const settledDormantState = {
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    yawV: 0,
+    pitchV: 0,
+    rollV: 0,
+    energy: 0,
+    dormantMix: 1,
+    errorMix: 0,
+    prismMix: 0,
+    scanMix: 0,
+    actMix: 0,
+    needsYouMix: 0,
+    composeMix: 0,
+    speakMix: 0,
+    sleepMix: 0,
+    nebulaMix: 0,
+    voiceMix: 0,
+    curBody: [0.1, 0.2, 0.3] as const,
+    targetBody: [0.1, 0.2, 0.3] as const,
+    curAccent: [0.4, 0.5, 0.6] as const,
+    targetAccent: [0.4, 0.5, 0.6] as const,
+    curMist: 0.06,
+    targetMist: 0.06,
+    curAura: 0.5,
+    targetAura: 0.5,
+  };
+
+  assert.equal(isDormantOrbSettled(settledDormantState), true);
+  assert.equal(isDormantOrbSettled({ ...settledDormantState, yaw: 0.05 }), false);
+  assert.equal(isDormantOrbSettled({ ...settledDormantState, dormantMix: 0.8 }), false);
+  assert.equal(isDormantOrbSettled({ ...settledDormantState, energy: 0.1 }), false);
+
+  const baseSchedule = {
+    visualState: 'idle' as const,
+    reducedMotion: false,
+    documentHidden: false,
+    hovered: false,
+    liveVoiceActive: false,
+    voiceLevel: 0,
+    voiceMix: 0,
+    blinking: false,
+    pointerGazeActive: false,
+    backdropOccluded: false,
+    dormantSettled: false,
+  };
+
+  // 1. Dormant runs rAF until springs settle, then pauses completely
+  assert.deepEqual(
+    resolveOrbScheduleDecision({
+      ...baseSchedule,
+      visualState: 'dormant',
+      dormantSettled: false,
+    }),
+    { mode: 'raf', intervalMs: 0 },
+  );
+  assert.deepEqual(
+    resolveOrbScheduleDecision({
+      ...baseSchedule,
+      visualState: 'dormant',
+      dormantSettled: true,
+    }),
+    { mode: 'paused', intervalMs: 0 },
+  );
+
+  // 2. Calm idle and sleep throttle via cancellable timer intervals
+  const calmIdle = resolveOrbScheduleDecision({
+    ...baseSchedule,
+    visualState: 'idle',
+    backdropOccluded: false,
+  });
+  assert.equal(calmIdle.mode, 'throttled');
+  assert.ok(
+    calmIdle.intervalMs >= 50 && calmIdle.intervalMs <= 67,
+    `Expected unoccluded calm idle interval in 15-20 fps range (50-67ms), got ${calmIdle.intervalMs}ms`,
+  );
+
+  const occludedIdle = resolveOrbScheduleDecision({
+    ...baseSchedule,
+    visualState: 'idle',
+    backdropOccluded: true,
+  });
+  assert.equal(occludedIdle.mode, 'throttled');
+  assert.ok(
+    occludedIdle.intervalMs >= 67 && occludedIdle.intervalMs <= 85,
+    `Expected occluded idle interval in 12-15 fps range (67-85ms), got ${occludedIdle.intervalMs}ms`,
+  );
+  assert.ok(occludedIdle.intervalMs > calmIdle.intervalMs);
+
+  const sleepDecision = resolveOrbScheduleDecision({
+    ...baseSchedule,
+    visualState: 'sleep',
+    backdropOccluded: false,
+  });
+  assert.equal(sleepDecision.mode, 'throttled');
+  assert.ok(
+    sleepDecision.intervalMs >= 67 && sleepDecision.intervalMs <= 85,
+    `Expected sleep interval in 12-15 fps range (67-85ms), got ${sleepDecision.intervalMs}ms`,
+  );
+
+  // 3. Immediate native rAF wake on hover, voice, blink, pointer gaze, or active states
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', hovered: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'sleep', hovered: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', liveVoiceActive: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', voiceLevel: 0.25 }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', blinking: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', pointerGazeActive: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'sleep', pointerGazeActive: true }).mode,
+    'throttled',
+  );
+  for (const activeState of [
+    'composing',
+    'speaking',
+    'thinking',
+    'scanning',
+    'acting',
+    'needs_you',
+    'error',
+  ] as const) {
+    assert.equal(
+      resolveOrbScheduleDecision({ ...baseSchedule, visualState: activeState }).mode,
+      'raf',
+      `Active state ${activeState} must use native rAF`,
+    );
+  }
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'thinking', reducedMotion: true }).mode,
+    'paused',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'thinking', documentHidden: true }).mode,
+    'paused',
+  );
+
+  // 4. Gaze-ignored states skip pointermove work
+  for (const ignored of ['dormant', 'sleep', 'error', 'scanning', 'acting', 'thinking'] as const) {
+    assert.equal(isOrbGazeIgnoredState(ignored), true);
+  }
+  for (const gazeActive of ['idle', 'composing', 'speaking', 'needs_you'] as const) {
+    assert.equal(isOrbGazeIgnoredState(gazeActive), false);
+  }
+
+  // 5. SSR render supports backdropOccluded prop cleanly
+  const occludedHtml = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'idle',
+      backdropOccluded: true,
+      interactive: false,
+    }),
+  );
+  assert.match(occludedHtml, /data-visual="idle"/);
+
+  // 6. Structural invariants: pointermove coalescing, theme ref caching, timer+rAF cleanup, and occlusion forwarding
+  const orbSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'),
+    'utf8',
+  );
+  const pointerEffectStart = orbSrc.indexOf("window.addEventListener('pointermove'");
+  const pointerBlock = orbSrc.slice(Math.max(0, pointerEffectStart - 450), pointerEffectStart + 120);
+  assert.doesNotMatch(
+    pointerBlock,
+    /getBoundingClientRect/,
+    'pointermove handler must coalesce coordinates without synchronous getBoundingClientRect calls',
+  );
+  assert.match(pointerBlock, /isOrbGazeIgnoredState/);
+  assert.match(pointerBlock, /rawPointerRef\.current\.dirty\s*=\s*true/);
+
+  const stepFrameStart = orbSrc.indexOf('const stepFrame =');
+  const stepFrameEnd = orbSrc.indexOf('const scheduleNext =', stepFrameStart);
+  const stepFrameBody = orbSrc.slice(stepFrameStart, stepFrameEnd);
+  assert.doesNotMatch(
+    stepFrameBody,
+    /getAttribute\(['"]data-theme['"]\)/,
+    'stepFrame must use docThemeRef instead of reading data-theme from documentElement every frame',
+  );
+  assert.match(stepFrameBody, /docThemeRef\.current === 'dark'/);
+  assert.match(orbSrc, /window\.clearTimeout\(timerId\)/);
+  assert.match(orbSrc, /window\.cancelAnimationFrame\(rafId\)/);
+
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.match(
+    dockSrc,
+    /<ZeroSpiritOrb[\s\S]*?backdropOccluded=\{effectiveBackdropOccluded\}/,
+    'SpiritOrbDock must forward effectiveBackdropOccluded to ZeroSpiritOrb',
+  );
+});
+
