@@ -666,13 +666,18 @@ export async function inspectUninstallPlan(
         .split(/\r?\n/)
         .map((s) => s.replace(/^\uFEFF/, '').trim())
         .filter(Boolean);
-      containers = distros.filter(
-        (d) =>
-          d.toLowerCase() === vmName.toLowerCase() ||
-          d.toLowerCase() === 'hi0-computer' ||
-          d.toLowerCase() === 'hi0computer' ||
-          d.toLowerCase() === 'hi0-space',
-      );
+      const vmLower = vmName.toLowerCase();
+      containers = distros.filter((d) => {
+        const lower = d.toLowerCase();
+        return (
+          lower === vmLower ||
+          lower.startsWith(`${vmLower}-`) ||
+          lower === 'hi0-computer' ||
+          lower === 'hi0computer' ||
+          lower.startsWith('hi0computer-') ||
+          lower === 'hi0-space'
+        );
+      });
     }
   } else {
     const bin = runtimeKind === 'podman' ? 'podman' : 'docker';

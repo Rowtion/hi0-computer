@@ -144,8 +144,29 @@ export async function downloadSingleStream(
   if (resume) {
     const parallelMetaPath = `${options.destPath}.chunks.json`;
     if (existsSync(parallelMetaPath)) {
+      let preserveCompletedFile = false;
+      try {
+        const saved = JSON.parse(readFileSync(parallelMetaPath, 'utf8')) as {
+          completed?: boolean;
+          totalBytes?: number;
+        };
+        if (
+          saved.completed === true &&
+          existsSync(options.destPath) &&
+          typeof saved.totalBytes === 'number' &&
+          saved.totalBytes > 0 &&
+          statSync(options.destPath).size === saved.totalBytes &&
+          (expectedSize === 0 || expectedSize === saved.totalBytes)
+        ) {
+          preserveCompletedFile = true;
+        }
+      } catch {
+        // Treat unreadable metadata as incomplete
+      }
       rmSync(parallelMetaPath, { force: true });
-      rmSync(options.destPath, { force: true });
+      if (!preserveCompletedFile) {
+        rmSync(options.destPath, { force: true });
+      }
     }
     if (existsSync(options.destPath)) {
       const st = statSync(options.destPath);
@@ -411,18 +432,24 @@ export async function downloadParallelRanges(
         totalBytes?: number;
         chunkSize?: number;
         done?: number[];
+        completed?: boolean;
       };
       const urlOk = !matchUrlInMeta || !saved.url || saved.url === options.url;
       if (
         urlOk &&
         saved.totalBytes === totalBytes &&
         saved.chunkSize === chunkSize &&
-        Array.isArray(saved.done) &&
         statSync(options.destPath).size === totalBytes
       ) {
-        for (const idx of saved.done) {
-          if (Number.isInteger(idx) && idx >= 0 && idx < totalChunks) {
-            completedSet.add(idx);
+        if (saved.completed === true) {
+          for (let i = 0; i < totalChunks; i += 1) {
+            completedSet.add(i);
+          }
+        } else if (Array.isArray(saved.done)) {
+          for (const idx of saved.done) {
+            if (Number.isInteger(idx) && idx >= 0 && idx < totalChunks) {
+              completedSet.add(idx);
+            }
           }
         }
       }
@@ -431,11 +458,17 @@ export async function downloadParallelRanges(
     }
   }
 
-  const saveMeta = () => {
+  const saveMeta = (completed = false) => {
     try {
       writeFileSync(
         metaPath,
-        JSON.stringify({ url: options.url, totalBytes, chunkSize, done: [...completedSet] }),
+        JSON.stringify({
+          url: options.url,
+          totalBytes,
+          chunkSize,
+          done: [...completedSet],
+          ...(completed ? { completed: true } : {}),
+        }),
         'utf8',
       );
     } catch {
@@ -459,7 +492,7 @@ export async function downloadParallelRanges(
     existsSync(options.destPath) &&
     statSync(options.destPath).size === totalBytes
   ) {
-    rmSync(metaPath, { force: true });
+    saveMeta(true);
     options.onProgress?.({
       downloadedBytes: totalBytes,
       totalBytes,
@@ -626,8 +659,8 @@ export async function downloadParallelRanges(
     }
 
     await fh.sync().catch(() => undefined);
+    saveMeta(true);
     emitProgress(true);
-    rmSync(metaPath, { force: true });
     return true;
   } finally {
     await fh.close().catch(() => undefined);
