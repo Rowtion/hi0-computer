@@ -29,7 +29,8 @@ _RPC_SOCK = None
 _READER_THREAD = None
 _PENDING = {}
 _MAX_RPC_FRAME_BYTES = 3_984_588  # 3.8 MiB pre-check below host 4 MiB NDJSON line cap
-_MAX_RESULT_CHARS = 512 * 1024
+_MAX_RESULT_BYTES = 48 * 1024
+_MAX_SPILL_PREVIEW_CHARS = 2000
 
 
 class Hi0RpcError(RuntimeError):
@@ -582,14 +583,42 @@ def deliver(path, title):
     return _rpc("__hi0_deliver__", {"path": str(path), "title": str(title)})
 
 
+def _spill_result_locally(raw_json, total_bytes):
+    run_id = os.environ.get("HI0_RUN_ID", "").strip() or f"py_{os.getpid()}_{int(time.time() * 1000)}"
+    safe_id = "".join(c if (c.isalnum() or c in "._-") else "_" for c in run_id).strip("._-")[:96] or f"py_{os.getpid()}"
+    file_name = f"{safe_id}.json"
+    if os.path.isdir("/workspace"):
+        spill_dir = "/workspace/.hi0/tool-results"
+        spilled_to = f"/workspace/.hi0/tool-results/{file_name}"
+    else:
+        spill_dir = os.path.join(os.getcwd(), ".hi0", "tool-results")
+        spilled_to = f"/workspace/.hi0/tool-results/{file_name}"
+    os.makedirs(spill_dir, exist_ok=True)
+    target = os.path.join(spill_dir, file_name)
+    tmp_path = os.path.join(spill_dir, f".{file_name}.{os.getpid()}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(raw_json)
+    os.replace(tmp_path, target)
+    preview = raw_json if len(raw_json) <= _MAX_SPILL_PREVIEW_CHARS else raw_json[:_MAX_SPILL_PREVIEW_CHARS] + "..."
+    return {
+        "truncated": True,
+        "spilledTo": spilled_to,
+        "totalBytes": total_bytes,
+        "preview": preview,
+        "hint": f"Full unmodified JSON payload ({total_bytes} bytes) saved to {spilled_to}. Read slices with read_file or inspect with hi0_execute.",
+    }
+
+
 def result(value):
     """Set the concise structured return payload for hi0_execute."""
     try:
         raw = json.dumps(value, ensure_ascii=False, default=str)
-        if len(raw.encode("utf-8")) > _MAX_RESULT_CHARS:
-            value = raw[:_MAX_RESULT_CHARS] + "... [truncated]"
     except Exception:
-        value = str(value)[:_MAX_RESULT_CHARS]
+        value = str(value)
+        raw = json.dumps(value, ensure_ascii=False)
+    total_bytes = len(raw.encode("utf-8"))
+    if total_bytes > _MAX_RESULT_BYTES and total_bytes > (_MAX_RPC_FRAME_BYTES - 65536):
+        value = _spill_result_locally(raw, total_bytes)
     return _rpc("__hi0_result__", {"value": value})
 
 
@@ -619,7 +648,8 @@ import net from 'node:net';
 import path from 'node:path';
 
 const MAX_RPC_FRAME_BYTES = 3_984_588; // 3.8 MiB pre-check below host 4 MiB NDJSON line cap
-const MAX_RESULT_CHARS = 512 * 1024;
+const MAX_RESULT_BYTES = 48 * 1024;
+const MAX_SPILL_PREVIEW_CHARS = 2000;
 let nextId = 0;
 let sharedSock = null;
 let sharedBuf = '';
@@ -883,13 +913,35 @@ const hi0 = {
   deliver: (path, title) => rpc('__hi0_deliver__', { path: String(path), title: String(title) }),
   result: (value) => {
     let safeValue = value;
+    let raw;
     try {
-      const raw = JSON.stringify(value ?? null);
-      if (raw && Buffer.byteLength(raw, 'utf8') > MAX_RESULT_CHARS) {
-        safeValue = raw.slice(0, MAX_RESULT_CHARS) + '... [truncated]';
-      }
+      raw = JSON.stringify(value ?? null);
     } catch {
-      safeValue = String(value).slice(0, MAX_RESULT_CHARS);
+      safeValue = String(value);
+      raw = JSON.stringify(safeValue);
+    }
+    const totalBytes = raw ? Buffer.byteLength(raw, 'utf8') : 0;
+    if (totalBytes > MAX_RESULT_BYTES && totalBytes > MAX_RPC_FRAME_BYTES - 65536) {
+      const rawRunId = (process.env.HI0_RUN_ID || '').trim() || ('js_' + process.pid + '_' + Date.now());
+      const safeId = rawRunId.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '').slice(0, 96) || ('js_' + process.pid);
+      const fileName = safeId + '.json';
+      const spillDir = fs.existsSync('/workspace')
+        ? '/workspace/.hi0/tool-results'
+        : path.join(process.cwd(), '.hi0', 'tool-results');
+      const spilledTo = '/workspace/.hi0/tool-results/' + fileName;
+      fs.mkdirSync(spillDir, { recursive: true });
+      const targetPath = path.join(spillDir, fileName);
+      const tmpPath = path.join(spillDir, '.' + fileName + '.' + process.pid + '.tmp');
+      fs.writeFileSync(tmpPath, raw, 'utf8');
+      fs.renameSync(tmpPath, targetPath);
+      const preview = raw.length <= MAX_SPILL_PREVIEW_CHARS ? raw : raw.slice(0, MAX_SPILL_PREVIEW_CHARS) + '...';
+      safeValue = {
+        truncated: true,
+        spilledTo,
+        totalBytes,
+        preview,
+        hint: 'Full unmodified JSON payload (' + totalBytes + ' bytes) saved to ' + spilledTo + '. Read slices with read_file or inspect with hi0_execute.',
+      };
     }
     return rpc('__hi0_result__', { value: safeValue });
   },
@@ -1756,6 +1808,7 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
                 if isinstance(ek, str) and isinstance(ev, str) and ek:
                     env[ek] = ev
         env["HI0_RPC_SOCK"] = rpc_endpoint
+        env["HI0_RUN_ID"] = run_id
 
         work_cwd = cwd if os.path.isdir(cwd) else "/workspace" if os.path.isdir("/workspace") else run_dir
 
