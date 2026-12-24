@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AnimatePresence,
-  motion,
+  m,
   useReducedMotion,
 } from 'motion/react';
 import type { ControlState } from '@hi0/protocol';
@@ -20,6 +20,7 @@ import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { hubFetch } from '../lib/hub-auth';
+import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
 import {
   BUILTIN_AGENT_META,
@@ -63,8 +64,8 @@ export interface AgentActivityDrawerProps {
   controlState: ControlState;
   controlLocked?: boolean;
   agentStageActive?: boolean;
-  entries: LiveActivityEntry[];
-  liveHierarchies?: LiveActivityHierarchy[];
+  entries?: readonly LiveActivityEntry[];
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   recentOutputs: LiveWorkspaceOutput[];
   recentClientCount: number;
   mcpClientsLoaded?: boolean;
@@ -213,7 +214,7 @@ function AgentPillIcon({
   );
 }
 
-export function AgentActivityDrawer({
+export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   embedMode = false,
   ambientHidden = false,
   handoffActive = false,
@@ -222,7 +223,7 @@ export function AgentActivityDrawer({
   controlState,
   controlLocked = false,
   agentStageActive = false,
-  entries,
+  entries: entriesProp,
   recentOutputs,
   recentClientCount,
   mcpClientsLoaded = false,
@@ -253,12 +254,16 @@ export function AgentActivityDrawer({
   onResumeAgent,
   onOpenOutput,
   onExpandWindow,
-  liveHierarchies = [],
+  liveHierarchies: liveHierarchiesProp,
   toasts = [],
   onDismissToast,
 }: AgentActivityDrawerProps) {
   const { t, locale } = useI18n();
   const { notifyWarning } = useActionFeedback();
+  const storeEntries = useActivityEntries();
+  const storeHierarchies = useLiveHierarchies();
+  const entries = entriesProp ?? storeEntries;
+  const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const egressMode = useHubStatusSelector((s) => s.egressMode);
   const [expandedView, setExpandedView] = useState<'activity' | 'connect'>('activity');
   const [userFilter, setUserFilter] = useState<string>('all');
@@ -725,7 +730,7 @@ export function AgentActivityDrawer({
     >
       <div className="hi0-di-cluster">
         <div className="hi0-di-row">
-          <motion.div
+          <m.div
             layout={!reducedMotion}
             className="hi0-di-shell"
             data-state={islandState}
@@ -745,7 +750,7 @@ export function AgentActivityDrawer({
 
             <AnimatePresence mode="popLayout" initial={false}>
               {morphMode === 'needs-you' ? (
-                <motion.div
+                <m.div
                   key="mode-needs-you"
                   layout={reducedMotion ? false : 'position'}
                   className="hi0-di-needs-you-wrap"
@@ -787,9 +792,9 @@ export function AgentActivityDrawer({
                     onDecideApproval={handleDecideApproval}
                     onCollapse={() => setCollapsedDecisionSig(decisionSig)}
                   />
-                </motion.div>
+                </m.div>
               ) : morphMode === 'needs-you-pill' ? (
-                <motion.button
+                <m.button
                   key="mode-needs-you-pill"
                   layout={reducedMotion ? false : 'position'}
                   type="button"
@@ -818,9 +823,9 @@ export function AgentActivityDrawer({
                   <span className="hi0-di-lock-pill__badge">
                     <RollingNumber value={String(needsYouCount)} />
                   </span>
-                </motion.button>
+                </m.button>
               ) : morphMode === 'paused' ? (
-                <motion.div
+                <m.div
                   key="mode-paused"
                   layout={reducedMotion ? false : 'position'}
                   className="hi0-di-pill-row"
@@ -854,9 +859,9 @@ export function AgentActivityDrawer({
                       <span>{t('drawer.action.resume')}</span>
                     </button>
                   ) : null}
-                </motion.div>
+                </m.div>
               ) : morphMode === 'idle' || morphMode === 'locked' || morphMode === 'unconnected' ? (
-                <motion.button
+                <m.button
                   key="mode-status-pill"
                   layout={reducedMotion ? false : 'position'}
                   type="button"
@@ -910,9 +915,9 @@ export function AgentActivityDrawer({
                   ) : (
                     <ChevronDown size={12} style={{ opacity: 0.55, flexShrink: 0 }} aria-hidden="true" />
                   )}
-                </motion.button>
+                </m.button>
               ) : morphMode === 'compact' ? (
-                <motion.div
+                <m.div
                   key="mode-compact"
                   layout={reducedMotion ? false : 'position'}
                   className="hi0-di-pill-row"
@@ -965,9 +970,9 @@ export function AgentActivityDrawer({
                       <span>{t('drawer.action.stop')}</span>
                     </button>
                   ) : null}
-                </motion.div>
+                </m.div>
               ) : expandedView === 'connect' ? (
-                <motion.div
+                <m.div
                   key="mode-expanded-connect"
                   layout={reducedMotion ? false : 'position'}
                   className="hi0-di-expanded"
@@ -990,9 +995,9 @@ export function AgentActivityDrawer({
                     onClose={() => onOpenChange(false)}
                     onAgentChanged={onAgentChanged}
                   />
-                </motion.div>
+                </m.div>
               ) : (
-                <motion.div
+                <m.div
                   key="mode-expanded"
                   layout={reducedMotion ? false : 'position'}
                   className="hi0-di-expanded"
@@ -1077,7 +1082,7 @@ export function AgentActivityDrawer({
                         </Tooltip>
                       ) : isHumanLocked ? (
                         <Tooltip content={t('drawer.action.unlock')}>
-                          <motion.button
+                          <m.button
                             key="lock-active"
                             type="button"
                             className="hi0-di-lock-toggle"
@@ -1095,7 +1100,7 @@ export function AgentActivityDrawer({
                             }
                           >
                             <Lock size={11.5} strokeWidth={2.35} aria-hidden="true" />
-                          </motion.button>
+                          </m.button>
                         </Tooltip>
                       ) : !isVisuallyWorking && !isPaused && onLockHuman ? (
                         <Tooltip content={t('drawer.action.lockTitle')}>
@@ -1139,7 +1144,7 @@ export function AgentActivityDrawer({
 
                   <AnimatePresence mode="popLayout" initial={false}>
                     {isLockedMode || isPaused ? (
-                      <motion.div
+                      <m.div
                         key={isPaused ? 'paused-sync-banner' : 'locked-sync-banner'}
                         layout={reducedMotion ? false : 'position'}
                         className="hi0-di-lock-banner-wrap"
@@ -1162,7 +1167,7 @@ export function AgentActivityDrawer({
                                 : t('drawer.state.lockedBanner')}
                           </span>
                         </div>
-                      </motion.div>
+                      </m.div>
                     ) : null}
                   </AnimatePresence>
 
@@ -1228,14 +1233,14 @@ export function AgentActivityDrawer({
                       </button>
                     </div>
                   ) : null}
-                </motion.div>
+                </m.div>
               )}
             </AnimatePresence>
-          </motion.div>
+          </m.div>
 
           <AnimatePresence initial={false}>
             {morphMode === 'locked' ? (
-              <motion.button
+              <m.button
                 key="unlock-orb"
                 type="button"
                 className="hi0-di-lock-orb"
@@ -1262,7 +1267,7 @@ export function AgentActivityDrawer({
                 ) : (
                   <LockOpen size={14} strokeWidth={2.1} aria-hidden="true" />
                 )}
-              </motion.button>
+              </m.button>
             ) : null}
           </AnimatePresence>
         </div>
@@ -1270,7 +1275,7 @@ export function AgentActivityDrawer({
         <div className="hi0-di-toast-tray" aria-live="polite" aria-label={t('desktop.notifications.aria')}>
           <AnimatePresence initial={false}>
             {toasts.map((toast) => (
-              <motion.div
+              <m.div
                 key={toast.id}
                 layout={reducedMotion ? false : 'position'}
                 className="hi0-di-toast"
@@ -1299,11 +1304,11 @@ export function AgentActivityDrawer({
                     <X size={12} aria-hidden="true" />
                   </button>
                 ) : null}
-              </motion.div>
+              </m.div>
             ))}
           </AnimatePresence>
         </div>
       </div>
     </div>
   );
-}
+});

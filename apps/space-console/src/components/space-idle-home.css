@@ -103,12 +103,12 @@
 }
 
 .hi0-idle-home__chip--cta {
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
   border-color: rgba(24, 104, 196, 0.24);
 }
 
 :root[data-theme='dark'] .hi0-idle-home__chip--cta {
-  color: var(--hi0-accent, #3888f0);
+  color: var(--hi0-accent-text, #58a0f8);
   border-color: rgba(56, 136, 240, 0.28);
 }
 
@@ -155,7 +155,7 @@
   background: transparent;
   padding: 2px 4px;
   border-radius: 6px;
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
   font-family: inherit;
   font-size: 12px;
   font-weight: 550;
@@ -170,7 +170,7 @@
 }
 
 :root[data-theme='dark'] .hi0-idle-home__activity-link {
-  color: var(--hi0-accent, #3888f0);
+  color: var(--hi0-accent-text, #58a0f8);
 }
 
 .hi0-idle-home__chip:focus-visible,

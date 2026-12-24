@@ -300,7 +300,7 @@
   padding: 0 5px;
   border-radius: 999px;
   background: var(--hi0-accent-soft);
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
   font-size: 11px;
   font-weight: 620;
   font-variant-numeric: tabular-nums;
@@ -1182,7 +1182,7 @@
 }
 
 .hi0-browser-newtab__form:focus-within .hi0-browser-newtab__icon {
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
 }
 
 .hi0-browser-newtab__input {
@@ -1329,7 +1329,7 @@
   height: 44px;
   border-radius: 12px;
   background: var(--hi0-accent-soft);
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
   display: inline-grid;
   place-items: center;
 }
@@ -1545,7 +1545,7 @@
   width: 18px;
   height: 18px;
   flex-shrink: 0;
-  color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
 }
 
 .hi0-spatial-task-window__done-icon {

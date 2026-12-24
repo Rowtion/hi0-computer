@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom';
 import {
   AnimatePresence,
   animate,
-  motion,
+  m,
   useMotionValue,
   useMotionValueEvent,
   useReducedMotion,
@@ -165,7 +165,7 @@ function Panel({
   }, [height, reduced]);
   // Reduced motion skips the unfold: the panel is its content's height from the first frame and only fades.
   return (
-    <motion.div
+    <m.div
       ref={panelRef}
       className={styles.panel}
       style={{ width, height: reduced ? 'auto' : height }}
@@ -182,7 +182,7 @@ function Panel({
       <div ref={bodyRef} className={styles.body}>
         {children}
       </div>
-    </motion.div>
+    </m.div>
   );
 }
 
@@ -266,7 +266,7 @@ function Listbox({
         {groups.map((group) => {
           const headingId = `${id}-${group.name || 'results'}`.replace(/\s+/g, '-');
           return (
-            <motion.div
+            <m.div
               key={group.name}
               role="group"
               aria-labelledby={group.name ? headingId : undefined}
@@ -291,7 +291,7 @@ function Listbox({
                   const position = flat.indexOf(item);
                   const active = position === activeIndex;
                   return (
-                    <motion.div
+                    <m.div
                       key={item.id}
                       id={optionId(item)}
                       role="option"
@@ -317,7 +317,7 @@ function Listbox({
                       onClick={() => onChoose(item)}
                     >
                       {active && (
-                        <motion.span
+                        <m.span
                           className={styles.highlight}
                           style={{ y: travel, opacity: fade }}
                           aria-hidden="true"
@@ -334,11 +334,11 @@ function Listbox({
                         </span>
                         {item.meta && <span className={styles.optionMeta}>{item.meta}</span>}
                       </span>
-                    </motion.div>
+                    </m.div>
                   );
                 })}
               </AnimatePresence>
-            </motion.div>
+            </m.div>
           );
         })}
       </AnimatePresence>
@@ -537,7 +537,7 @@ export function ExpandingSearch({
       className={[styles.root, className].filter(Boolean).join(' ')}
       data-anchor={anchor}
     >
-      <motion.div
+      <m.div
         ref={shellRef}
         className={styles.shell}
         data-expanded={expanded || undefined}
@@ -553,7 +553,7 @@ export function ExpandingSearch({
         />
         <Search className={styles.icon} width={16} height={16} strokeWidth={1.85} aria-hidden="true" />
         {/* The placeholder waits for the shape to start moving, then fades in; on close it leaves first. */}
-        <motion.input
+        <m.input
           ref={inputRef}
           className={styles.input}
           type="text"
@@ -594,7 +594,7 @@ export function ExpandingSearch({
         />
         <AnimatePresence initial={false}>
           {expanded && query && (
-            <motion.button
+            <m.button
               key="clear"
               type="button"
               tabIndex={-1}
@@ -626,15 +626,15 @@ export function ExpandingSearch({
               }
             >
               <X width={14} height={14} strokeWidth={1.85} aria-hidden="true" />
-            </motion.button>
+            </m.button>
           )}
         </AnimatePresence>
-      </motion.div>
+      </m.div>
       <AnimatePresence>
         {panelOpen && (
           <Panel key="panel" width={width} reduced={reduced}>
             <AnimatePresence mode="popLayout" initial={false}>
-              <motion.div
+              <m.div
                 key={mode}
                 className={styles.view}
                 initial={
@@ -673,7 +673,7 @@ export function ExpandingSearch({
                     onChoose={choose}
                   />
                 )}
-              </motion.div>
+              </m.div>
             </AnimatePresence>
           </Panel>
         )}

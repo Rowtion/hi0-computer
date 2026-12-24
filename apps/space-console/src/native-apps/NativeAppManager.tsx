@@ -1,7 +1,7 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
-import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';
@@ -44,8 +44,8 @@ export interface NativeAppManagerProps {
   windows: Record<NativeAppId, NativeAppWindowState>;
   focusedId: NativeAppId | null;
   recentOutputs: LiveWorkspaceOutput[];
-  activityEntries?: LiveActivityEntry[];
-  liveHierarchies?: LiveActivityHierarchy[];
+  activityEntries?: readonly LiveActivityEntry[];
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   agentControlActive?: boolean;
   /** True when Quick Look or Settings modal sits above the panel (prevents Esc stealing). */
   overlayAboveActive?: boolean;
@@ -63,11 +63,11 @@ export interface NativeAppManagerProps {
   onOpenAgentSettings?: () => void;
 }
 
-export function NativeAppManager({
+export const NativeAppManager = memo(function NativeAppManager({
   windows,
   recentOutputs,
-  activityEntries = [],
-  liveHierarchies = [],
+  activityEntries,
+  liveHierarchies,
   overlayAboveActive = false,
   onClose,
   onOpenQuickLook,
@@ -143,7 +143,7 @@ export function NativeAppManager({
   return (
     <AnimatePresence>
       {isOpen ? (
-        <motion.div
+        <m.div
           key="hi0-activity-fullscreen"
           className="hi0-act-fullscreen"
           role="dialog"
@@ -252,8 +252,8 @@ export function NativeAppManager({
               </Suspense>
             </SurfaceErrorBoundary>
           </div>
-        </motion.div>
+        </m.div>
       ) : null}
     </AnimatePresence>
   );
-}
+});
