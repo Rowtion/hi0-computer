@@ -366,7 +366,8 @@ Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('-e', $EsmVerifyScri
 Write-Host "Bundled self-contained runtime ($NodeVerOut) into $StageDir"
 
 # 6. Build Portable ZIP archive (prefer Windows built-in bsdtar for fast, junction-safe zipping)
-$PortableZip = Join-Path $RootDir "dist\Hi0-$Version-win-$Arch-portable.zip"
+$DistDir = Join-Path $RootDir 'dist'
+$PortableZip = Join-Path $DistDir "Hi0-$Version-win-$Arch-portable.zip"
 if (Test-Path $PortableZip) {
   Remove-Item -Force $PortableZip
 }
@@ -377,6 +378,7 @@ if ($TarExe -and $TarExe.Source) {
   Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $PortableZip -CompressionLevel Optimal
 }
 Write-Host "Built portable archive: $PortableZip"
+$ProducedArtifacts = @($PortableZip)
 
 # 7. Build standard bilingual Inno Setup 6 installer (Hi0-<ver>-win-<arch>-setup.exe)
 #    Produces a standard Authenticode-compatible installer & unins000.exe uninstaller.
@@ -418,7 +420,6 @@ if (-not $SkipInstaller) {
     $FileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$rev"
   }
 
-  $DistDir = Join-Path $RootDir 'dist'
   $IssFile = Join-Path $RootDir 'apps\win-installer\hi0-setup.iss'
   if (-not (Test-Path $IssFile)) {
     throw "Inno Setup script not found at $IssFile"
@@ -447,4 +448,16 @@ if (-not $SkipInstaller) {
 
   $setupMb = [math]::Round((Get-Item $SetupOut).Length / 1MB, 1)
   Write-Host "Built Inno Setup installer: $SetupOut (${setupMb} MB)"
+  $ProducedArtifacts += $SetupOut
 }
+
+# 8. Generate SHA256SUMS.txt in lowercase two-space GNU format for produced artifacts
+$ChecksumPath = Join-Path $DistDir 'SHA256SUMS.txt'
+$ChecksumLines = foreach ($artifact in $ProducedArtifacts) {
+  $hash = (Get-FileHash -Path $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+  $fileName = [System.IO.Path]::GetFileName($artifact)
+  "$hash  $fileName"
+}
+$ChecksumContent = ($ChecksumLines -join "`n") + "`n"
+[System.IO.File]::WriteAllText($ChecksumPath, $ChecksumContent, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "Wrote SHA-256 checksums: $ChecksumPath"

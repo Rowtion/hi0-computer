@@ -63,6 +63,10 @@ jobs:
     name: Build Hi0 Windows x64 Installer
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -120,6 +124,16 @@ jobs:
         shell: pwsh
         run: pwsh -File scripts/e2e-win-smoke.ps1
 
+      - name: Attest Windows x64 installer and portable ZIP provenance
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/Hi0-*-win-x64-setup.exe
+            dist/Hi0-*-win-x64-portable.zip
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -127,6 +141,7 @@ jobs:
           path: |
             dist/Hi0-*-win-x64-setup.exe
             dist/Hi0-*-win-x64-portable.zip
+            dist/SHA256SUMS.txt
           retention-days: 3
           if-no-files-found: error
 
@@ -227,6 +242,41 @@ jobs:
           PY
           cat dist/release/runtime/v1/manifest.json
 
+      - name: Verify runtime checksums and manifest digests
+        run: |
+          (
+            cd dist/release/runtime/v1
+            sha256sum -c hi0-runtime-v1-amd64.tar.sha256 hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
+          )
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          out_dir = Path("dist/release/runtime/v1")
+          manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+          platforms = manifest.get("platforms") or {}
+
+          expected = [
+              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar"),
+              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.gz"),
+          ]
+
+          for platform_key, filename in expected:
+              sidecar_path = out_dir / f"{filename}.sha256"
+              sidecar_line = sidecar_path.read_text(encoding="utf-8").strip()
+              parts = sidecar_line.split()
+              assert len(parts) == 2, f"Unexpected sidecar format in {sidecar_path}: {sidecar_line!r}"
+              sidecar_sha, sidecar_name = parts
+              assert sidecar_name == filename, f"Sidecar filename mismatch in {sidecar_path}: {sidecar_name!r} != {filename!r}"
+              manifest_sha = (platforms.get(platform_key) or {}).get("sha256")
+              assert manifest_sha, f"Missing sha256 for {platform_key} in manifest.json"
+              assert sidecar_sha == manifest_sha, (
+                  f"Digest mismatch for {filename} ({platform_key}): "
+                  f"sidecar={sidecar_sha} != manifest={manifest_sha}"
+              )
+              print(f"Verified {filename} ({platform_key}): {sidecar_sha}")
+          PY
+
       - name: Upload linux/amd64 runtime release assets artifact
         if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
         uses: actions/upload-artifact@v4
@@ -234,7 +284,9 @@ jobs:
           name: hi0-runtime-linux-amd64-release-assets
           path: |
             dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz
+            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
             dist/release/runtime/v1/hi0-runtime-v1-amd64.tar
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.sha256
             dist/release/runtime/v1/manifest.json
           retention-days: 1
           if-no-files-found: error
@@ -254,6 +306,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download linux/amd64 runtime release assets
         uses: actions/download-artifact@v4
@@ -303,6 +357,13 @@ jobs:
               print(f"Verified {filename} ({platform_key}): sha256={actual_sha}")
           PY
 
+      - name: Attest Linux amd64 runtime build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/hi0-runtime-v1-amd64.tar
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz
+
       - name: Publish amd64 runtime mirror to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -310,6 +371,8 @@ jobs:
           gh release upload runtime-v1-amd64 \
             --repo "${GITHUB_REPOSITORY}" \
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz \
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256 \
             release-assets/hi0-runtime-v1-amd64.tar \
+            release-assets/hi0-runtime-v1-amd64.tar.sha256 \
             release-assets/manifest.json \
             --clobber
