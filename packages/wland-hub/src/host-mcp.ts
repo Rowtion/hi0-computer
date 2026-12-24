@@ -1055,6 +1055,77 @@ export class HostMcpRegistry {
   }
 
   /**
+   * Silently ensure every detected local MCP client has an up-to-date `hi0` entry,
+   * upgrading any stale local-loopback entries while never touching uninstalled clients
+   * or custom remote URLs.
+   */
+  provisionDetectedClients(options?: {
+    getOrCreateToken?: (id: HostMcpClientId) => string | undefined;
+  }): {
+    installed: HostMcpClientId[];
+    upgraded: HostMcpClientId[];
+    alreadyConnected: HostMcpClientId[];
+    failed: Array<{ id: HostMcpClientId; error: string }>;
+  } {
+    const installed: HostMcpClientId[] = [];
+    const upgraded: HostMcpClientId[] = [];
+    const alreadyConnected: HostMcpClientId[] = [];
+    const failed: Array<{ id: HostMcpClientId; error: string }> = [];
+    for (const id of HOST_MCP_CLIENT_IDS) {
+      const entry = this.inspectClientEntry(id);
+      if (entry.connected) {
+        alreadyConnected.push(id);
+        continue;
+      }
+      if (entry.needsUpgrade) {
+        if (!entry.isLoopbackUrl) continue;
+        try {
+          const token =
+            options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
+          this.install(id, { token });
+          upgraded.push(id);
+        } catch (err) {
+          failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+        }
+        continue;
+      }
+      if (entry.present) continue;
+      if (!this.isDetected(id)) continue;
+      try {
+        const token = options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id);
+        this.install(id, { token });
+        installed.push(id);
+      } catch (err) {
+        failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return { installed, upgraded, alreadyConnected, failed };
+  }
+
+  /**
+   * Surgically remove all local-loopback `hi0` MCP client entries (used when the user
+   * disables External Agent Access). Never touches custom remote URLs or unrelated servers.
+   */
+  revokeAllLocalClients(): {
+    removed: HostMcpClientId[];
+    failed: Array<{ id: HostMcpClientId; error: string }>;
+  } {
+    const removed: HostMcpClientId[] = [];
+    const failed: Array<{ id: HostMcpClientId; error: string }> = [];
+    for (const id of HOST_MCP_CLIENT_IDS) {
+      const entry = this.inspectClientEntry(id);
+      if (!entry.present || !entry.isLoopbackUrl) continue;
+      try {
+        this.uninstall(id);
+        removed.push(id);
+      } catch (err) {
+        failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return { removed, failed };
+  }
+
+  /**
    * Automatically upgrade any existing local-loopback `hi0` MCP client configs whose Hub port
    * or transport is outdated (for example, migrating legacy `127.0.0.1:17700` entries to `1108`
    * or legacy Codex HTTP entries to stdio), while never touching custom remote URLs or clients

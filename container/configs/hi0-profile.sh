@@ -11,6 +11,7 @@ export BUN_INSTALL="$HI0_USER_APPS_DIR/bun"
 export PYTHONUSERBASE="$HI0_USER_APPS_DIR/python"
 export PIP_USER=1
 export PIP_BREAK_SYSTEM_PACKAGES=1
+export UV_BREAK_SYSTEM_PACKAGES=1
 export R_LIBS_USER="${R_LIBS_USER:-$HI0_USER_APPS_DIR/R/library}"
 export CARGO_HOME="$HI0_USER_APPS_DIR/cargo"
 export RUSTUP_HOME="$HI0_USER_APPS_DIR/rustup"
@@ -75,4 +76,42 @@ if [ -c /dev/dxg ] && [ -d /usr/lib/wsl/lib ]; then
       *) export LD_LIBRARY_PATH="/usr/lib/wsl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
     esac
   fi
+fi
+
+# Minimal Pure/Starship-style interactive Bash prompt (~ ❯) & color aliases for Foot
+if [ -n "${PS1-}" ] && [ -n "${BASH_VERSION-}" ]; then
+  alias ls='ls --color=auto'
+  alias ll='ls -alF --color=auto'
+  alias la='ls -A --color=auto'
+  alias grep='grep --color=auto'
+
+  __hi0_update_ps1() {
+    __hi0_ec=$?
+    if [ "$PWD" = "/workspace" ] || [ "$PWD" = "${HOME-}" ]; then
+      __hi0_dir="~"
+    else
+      __hi0_dir='\W'
+    fi
+    __hi0_git=""
+    if command -v git >/dev/null 2>&1; then
+      __hi0_br=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || true)
+      case "$__hi0_br" in
+        ""|*[!A-Za-z0-9._/-]*) ;;
+        *) __hi0_git=" \[\033[90m\]${__hi0_br}\[\033[0m\]" ;;
+      esac
+      unset __hi0_br
+    fi
+    if [ "$__hi0_ec" -ne 0 ]; then
+      __hi0_arr='\[\033[31m\]'
+    else
+      __hi0_arr='\[\033[35m\]'
+    fi
+    PS1="\[\033[36m\]${__hi0_dir}\[\033[0m\]${__hi0_git} ${__hi0_arr}❯\[\033[0m\] "
+    unset __hi0_ec __hi0_dir __hi0_git __hi0_arr
+  }
+
+  case ";${PROMPT_COMMAND-};" in
+    *";__hi0_update_ps1;"*) ;;
+    *) PROMPT_COMMAND="__hi0_update_ps1${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+  esac
 fi

@@ -7,6 +7,14 @@ export {
   type AgentActivityDrawerProps,
 } from './AgentActivityDrawer';
 export {
+  NeedsYouTray,
+  countNeedsYouDecisions,
+  isTrustedPhysicalEvent,
+  type NeedsYouApprovalItem,
+  type NeedsYouCountInput,
+  type NeedsYouTrayProps,
+} from './NeedsYouTray';
+export {
   ActivityTimeline,
   SpamSafeCopyButton,
   computeRingSegments,

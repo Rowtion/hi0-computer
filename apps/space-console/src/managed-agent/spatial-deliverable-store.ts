@@ -1,0 +1,666 @@
+import { useSyncExternalStore } from 'react';
+import {
+  compileStreamingHi0Ui,
+  resolveInlineHi0UiScopeKey,
+  type Hi0UiDocument,
+} from './intelligent-ui-compiler';
+import type { LiveVoiceStageSource } from './useLiveDuplexVoice';
+
+const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
+const MAX_SPATIAL_DELIVERABLES = 6;
+
+export function makeSpatialDeliverableCardId(outputId: string): string {
+  return `${SPATIAL_DELIVERABLE_CARD_ID}:${outputId}`;
+}
+
+export interface SpatialDeliverableItem {
+  outputId: string;
+  scopeKey: string;
+  kind: 'hi0-ui' | 'html' | 'image';
+  title?: string;
+  rawText: string;
+  rawHi0UiCode: string;
+  document: Hi0UiDocument | null;
+  html?: string;
+  previewUrl?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  synthesizing: boolean;
+  streaming: boolean;
+  final: boolean;
+  sessionId: string | null;
+  savedOutputPath?: string;
+  sources: readonly LiveVoiceStageSource[];
+  startedAt: number;
+  updatedAt: number;
+}
+
+const HI0_UI_FENCE_RE = /```(?:hi0-ui|hi0ui)[ \t]*\r?\n([\s\S]*?)(?:```|$)/i;
+
+export function extractHi0UiCodeFromDeliverableText(rawText: string): {
+  foundFence: boolean;
+  rawCode: string;
+  fenceClosed: boolean;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { foundFence: false, rawCode: '', fenceClosed: false };
+  }
+
+  const fenceMatch = HI0_UI_FENCE_RE.exec(trimmed);
+  if (fenceMatch) {
+    const fullMatch = fenceMatch[0] ?? '';
+    const inner = (fenceMatch[1] ?? '').trim();
+    const fenceClosed = /```\s*$/.test(fullMatch) && fullMatch.length > 12;
+    return {
+      foundFence: true,
+      rawCode: inner,
+      fenceClosed,
+    };
+  }
+
+  if (trimmed.startsWith('{')) {
+    return {
+      foundFence: true,
+      rawCode: trimmed,
+      fenceClosed: trimmed.endsWith('}'),
+    };
+  }
+
+  return { foundFence: false, rawCode: '', fenceClosed: false };
+}
+
+export interface LiveCanvasActivityState {
+  phase: 'idle' | 'browsing' | 'synthesizing';
+  activeUrls: readonly string[];
+  activeTabIds: readonly string[];
+  updatedAt: number;
+}
+
+const IDLE_LIVE_ACTIVITY: LiveCanvasActivityState = {
+  phase: 'idle',
+  activeUrls: [],
+  activeTabIds: [],
+  updatedAt: 0,
+};
+
+let activeDeliverables: readonly SpatialDeliverableItem[] = [];
+let lastStashedDeliverable: SpatialDeliverableItem | null = null;
+let stashPulseSeq = 0;
+let cachedStageSources: readonly LiveVoiceStageSource[] = [];
+let liveCanvasActivity: LiveCanvasActivityState = IDLE_LIVE_ACTIVITY;
+const dismissedOutputIds = new Set<string>();
+const listeners = new Set<() => void>();
+const activityListeners = new Set<() => void>();
+const stashListeners = new Set<() => void>();
+
+export interface SpatialAppEvent {
+  outputId: string;
+  title: string;
+  summary: string;
+  important?: boolean;
+  timestamp: number;
+}
+
+const appEventListeners = new Set<(ev: SpatialAppEvent) => void>();
+const cancelListeners = new Set<(outputId: string) => void>();
+
+export function requestCancelSpatialDeliverable(outputId: string): void {
+  const cleanId = outputId.trim();
+  if (!cleanId) return;
+  for (const listener of cancelListeners) {
+    listener(cleanId);
+  }
+}
+
+export function subscribeSpatialDeliverableCancel(
+  listener: (outputId: string) => void,
+): () => void {
+  cancelListeners.add(listener);
+  return () => {
+    cancelListeners.delete(listener);
+  };
+}
+
+export function publishSpatialAppEvent(event: Omit<SpatialAppEvent, 'timestamp'>): void {
+  const cleanSummary = event.summary.replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (!cleanSummary) return;
+  const payload: SpatialAppEvent = {
+    outputId: event.outputId,
+    title: event.title.trim().slice(0, 80) || 'Interactive App',
+    summary: cleanSummary,
+    ...(event.important ? { important: true } : {}),
+    timestamp: Date.now(),
+  };
+  for (const listener of appEventListeners) {
+    listener(payload);
+  }
+}
+
+export function subscribeSpatialAppEvents(
+  listener: (ev: SpatialAppEvent) => void,
+): () => void {
+  appEventListeners.add(listener);
+  return () => {
+    appEventListeners.delete(listener);
+  };
+}
+
+function emitChange(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function emitActivityChange(): void {
+  for (const listener of activityListeners) {
+    listener();
+  }
+}
+
+function emitStashChange(): void {
+  for (const listener of stashListeners) {
+    listener();
+  }
+}
+
+export function getLiveCanvasActivity(): LiveCanvasActivityState {
+  return liveCanvasActivity;
+}
+
+export function setLiveCanvasActivity(next: {
+  phase: 'idle' | 'browsing' | 'synthesizing';
+  activeUrls?: readonly string[];
+  activeTabIds?: readonly string[];
+  updatedAt?: number;
+}): void {
+  const urls = next.activeUrls ? Array.from(new Set(next.activeUrls)) : [];
+  const tabIds = next.activeTabIds ? Array.from(new Set(next.activeTabIds)) : [];
+  if (
+    next.phase === 'idle' &&
+    liveCanvasActivity.phase === 'idle' &&
+    liveCanvasActivity.activeUrls.length === 0 &&
+    liveCanvasActivity.activeTabIds.length === 0
+  ) {
+    return;
+  }
+  liveCanvasActivity = {
+    phase: next.phase,
+    activeUrls: next.phase === 'idle' ? [] : urls,
+    activeTabIds: next.phase === 'idle' ? [] : tabIds,
+    updatedAt: next.updatedAt ?? Date.now(),
+  };
+  emitActivityChange();
+}
+
+export function subscribeLiveCanvasActivity(listener: () => void): () => void {
+  activityListeners.add(listener);
+  return () => {
+    activityListeners.delete(listener);
+  };
+}
+
+export function useLiveCanvasActivity(): LiveCanvasActivityState {
+  return useSyncExternalStore(
+    subscribeLiveCanvasActivity,
+    getLiveCanvasActivity,
+    getLiveCanvasActivity,
+  );
+}
+
+export interface StashedDeliverableSnapshot {
+  item: SpatialDeliverableItem | null;
+  pulseSeq: number;
+}
+
+let stashedSnapshot: StashedDeliverableSnapshot = { item: null, pulseSeq: 0 };
+
+function updateStashedSnapshot(nextItem: SpatialDeliverableItem | null, bumpPulse = false): void {
+  lastStashedDeliverable = nextItem;
+  if (bumpPulse) {
+    stashPulseSeq += 1;
+  }
+  stashedSnapshot = {
+    item: lastStashedDeliverable,
+    pulseSeq: stashPulseSeq,
+  };
+  emitStashChange();
+}
+
+export function getStashedDeliverableSnapshot(): StashedDeliverableSnapshot {
+  return stashedSnapshot;
+}
+
+export function subscribeStashedDeliverable(listener: () => void): () => void {
+  stashListeners.add(listener);
+  return () => {
+    stashListeners.delete(listener);
+  };
+}
+
+export function useStashedDeliverable(): StashedDeliverableSnapshot {
+  return useSyncExternalStore(
+    subscribeStashedDeliverable,
+    getStashedDeliverableSnapshot,
+    getStashedDeliverableSnapshot,
+  );
+}
+
+export function restoreStashedDeliverable(): SpatialDeliverableItem | null {
+  if (!lastStashedDeliverable) return null;
+  const restored = lastStashedDeliverable;
+  dismissedOutputIds.delete(restored.outputId);
+  const exists = activeDeliverables.some((item) => item.outputId === restored.outputId);
+  if (!exists) {
+    const next = [...activeDeliverables, restored];
+    if (next.length > MAX_SPATIAL_DELIVERABLES) {
+      next.splice(0, next.length - MAX_SPATIAL_DELIVERABLES);
+    }
+    activeDeliverables = next;
+  }
+  updateStashedSnapshot(null, false);
+  emitChange();
+  return restored;
+}
+
+export function getSpatialDeliverables(): readonly SpatialDeliverableItem[] {
+  return activeDeliverables;
+}
+
+export function getSpatialDeliverable(): SpatialDeliverableItem | null {
+  return activeDeliverables.length > 0
+    ? (activeDeliverables[activeDeliverables.length - 1] ?? null)
+    : null;
+}
+
+export function updateSpatialDeliverableSources(
+  sources: readonly LiveVoiceStageSource[],
+): void {
+  cachedStageSources = sources;
+  if (activeDeliverables.length === 0) return;
+  let changed = false;
+  const next = activeDeliverables.map((item) => {
+    // Only backfill sources onto the latest active hi0-ui card if it is still streaming or has no explicit sources yet
+    if (
+      item.kind === 'hi0-ui' &&
+      (item.streaming || item.synthesizing || item.sources.length === 0)
+    ) {
+      changed = true;
+      return { ...item, sources };
+    }
+    return item;
+  });
+  if (changed) {
+    activeDeliverables = next;
+    emitChange();
+  }
+}
+
+export function updateSpatialDeliverableIntrinsicSize(
+  outputId: string,
+  naturalWidth: number,
+  naturalHeight: number,
+): void {
+  if (
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(naturalHeight) ||
+    naturalWidth <= 0 ||
+    naturalHeight <= 0
+  ) {
+    return;
+  }
+  const w = Math.round(naturalWidth);
+  const h = Math.round(naturalHeight);
+  let changed = false;
+  const next = activeDeliverables.map((item) => {
+    if (item.outputId !== outputId) return item;
+    if (item.naturalWidth === w && item.naturalHeight === h) return item;
+    changed = true;
+    return { ...item, naturalWidth: w, naturalHeight: h };
+  });
+  if (changed) {
+    activeDeliverables = next;
+    emitChange();
+  }
+}
+
+export interface UpsertLiveDeliverableInput {
+  outputId: string;
+  kind?: 'hi0-ui' | 'html' | 'image';
+  title?: string;
+  text?: string;
+  delta?: string;
+  html?: string;
+  previewUrl?: string;
+  status?: string;
+  final: boolean;
+  sessionId?: string | null;
+  savedOutputPath?: string;
+  sources?: readonly LiveVoiceStageSource[];
+  updatedAt?: number;
+}
+
+function buildUpdatedDeliverable(
+  input: UpsertLiveDeliverableInput,
+  outputId: string,
+  prevForId: SpatialDeliverableItem | null,
+): SpatialDeliverableItem | null {
+  const now = input.updatedAt ?? Date.now();
+  // Reset elapsed timer when a completed card begins an in-place refinement (`status: 'synthesizing'`)
+  const startedAt =
+    input.status === 'synthesizing' && (!prevForId || prevForId.final)
+      ? now
+      : (prevForId?.startedAt ?? now);
+  const trimmedHtml = typeof input.html === 'string' && input.html.trim() ? input.html : '';
+  const trimmedPreviewUrl =
+    typeof input.previewUrl === 'string' && input.previewUrl.trim() ? input.previewUrl.trim() : '';
+  const resolvedKind: 'hi0-ui' | 'html' | 'image' =
+    input.kind === 'image'
+      ? 'image'
+      : input.kind === 'html' || trimmedHtml.length > 0 || trimmedPreviewUrl.length > 0
+        ? 'html'
+        : input.kind === 'hi0-ui'
+          ? 'hi0-ui'
+          : (prevForId?.kind ?? 'hi0-ui');
+
+  if (resolvedKind === 'image') {
+    const resolvedPreviewUrl = trimmedPreviewUrl || prevForId?.previewUrl || '';
+    if (!resolvedPreviewUrl) return null;
+    const resolvedTitle = input.title?.trim() || prevForId?.title;
+    const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+    return {
+      outputId,
+      scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
+      kind: 'image',
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      rawText: '',
+      rawHi0UiCode: '',
+      document: null,
+      previewUrl: resolvedPreviewUrl,
+      ...(prevForId?.naturalWidth ? { naturalWidth: prevForId.naturalWidth } : {}),
+      ...(prevForId?.naturalHeight ? { naturalHeight: prevForId.naturalHeight } : {}),
+      synthesizing: false,
+      streaming: false,
+      final: true,
+      sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
+      ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
+      sources: [],
+      startedAt,
+      updatedAt: now,
+    };
+  }
+
+  if (resolvedKind === 'html') {
+    const resolvedHtml = trimmedHtml || prevForId?.html || '';
+    const resolvedPreviewUrl = trimmedPreviewUrl || prevForId?.previewUrl || '';
+    const hasReadyHtml = Boolean(resolvedHtml || resolvedPreviewUrl);
+    const isSynthesizingHtml =
+      input.status === 'synthesizing' || (!input.final && !hasReadyHtml);
+    if (!isSynthesizingHtml && !hasReadyHtml) {
+      return null;
+    }
+    const resolvedTitle = input.title?.trim() || prevForId?.title;
+    const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+    return {
+      outputId,
+      scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
+      kind: 'html',
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      rawText: resolvedHtml,
+      rawHi0UiCode: '',
+      document: null,
+      ...(resolvedHtml ? { html: resolvedHtml } : {}),
+      ...(resolvedPreviewUrl ? { previewUrl: resolvedPreviewUrl } : {}),
+      synthesizing: Boolean(!hasReadyHtml && !input.final),
+      streaming: !input.final,
+      final: input.final,
+      sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
+      ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
+      sources: [],
+      startedAt,
+      updatedAt: now,
+    };
+  }
+
+  const combinedText =
+    typeof input.text === 'string' && input.text.length > 0
+      ? input.text
+      : prevForId
+        ? `${prevForId.rawText}${input.delta ?? ''}`
+        : (input.delta ?? '');
+
+  const isSynthesizingStatus =
+    input.status === 'synthesizing' ||
+    (!input.final && !combinedText.trim() && Boolean(input.title || prevForId?.synthesizing));
+
+  const extracted = extractHi0UiCodeFromDeliverableText(combinedText);
+
+  // Guardrail: reject plain-markdown chat snippets that contain neither `synthesizing` status nor `hi0-ui` spec
+  if (!isSynthesizingStatus && !extracted.foundFence && !prevForId?.document) {
+    return null;
+  }
+
+  let compiledDoc: Hi0UiDocument | null = prevForId?.document ?? null;
+  let isStreaming = !input.final;
+
+  if (extracted.rawCode) {
+    const compiled = compileStreamingHi0Ui(extracted.rawCode, {
+      fenceClosed: input.final || extracted.fenceClosed,
+    });
+    if (compiled.ok && compiled.document) {
+      compiledDoc = compiled.document;
+      isStreaming = !input.final || compiled.streaming;
+    }
+  }
+
+  const resolvedTitle =
+    input.title?.trim() ||
+    compiledDoc?.title?.trim() ||
+    prevForId?.title;
+
+  const scopeKey = compiledDoc
+    ? resolveInlineHi0UiScopeKey(compiledDoc, `spatial:${outputId}`)
+    : (prevForId?.scopeKey ?? `spatial:${outputId}`);
+
+  const resolvedSources =
+    input.sources && input.sources.length > 0
+      ? input.sources
+      : prevForId && prevForId.sources.length > 0
+        ? prevForId.sources
+        : cachedStageSources;
+
+  const resolvedSavedPath =
+    input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+
+  return {
+    outputId,
+    scopeKey,
+    kind: 'hi0-ui',
+    ...(resolvedTitle ? { title: resolvedTitle } : {}),
+    rawText: combinedText,
+    rawHi0UiCode: extracted.rawCode || prevForId?.rawHi0UiCode || '',
+    document: compiledDoc,
+    synthesizing: Boolean(!compiledDoc && !input.final),
+    streaming: isStreaming,
+    final: input.final,
+    sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
+    ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
+    sources: resolvedSources,
+    startedAt,
+    updatedAt: now,
+  };
+}
+
+export function upsertSpatialDeliverableFromLiveOutput(
+  input: UpsertLiveDeliverableInput,
+): SpatialDeliverableItem | null {
+  const outputId = input.outputId.trim();
+  if (!outputId) return getSpatialDeliverable();
+
+  // If the user stashed a synthesizing card to work on something else, keep updating the
+  // stashed snapshot silently in the background so restoring it opens the completed deliverable!
+  if (dismissedOutputIds.has(outputId)) {
+    if (lastStashedDeliverable && lastStashedDeliverable.outputId === outputId) {
+      const updatedStashed = buildUpdatedDeliverable(input, outputId, lastStashedDeliverable);
+      if (updatedStashed) {
+        updateStashedSnapshot(updatedStashed, input.final && !lastStashedDeliverable.final);
+      }
+    }
+    return getSpatialDeliverable();
+  }
+
+  const existingIdx = activeDeliverables.findIndex((item) => item.outputId === outputId);
+  const prevForId = existingIdx >= 0 ? (activeDeliverables[existingIdx] ?? null) : null;
+  const nextDeliverable = buildUpdatedDeliverable(input, outputId, prevForId);
+  if (!nextDeliverable) {
+    return getSpatialDeliverable();
+  }
+
+  if (existingIdx >= 0) {
+    const next = activeDeliverables.slice();
+    next[existingIdx] = nextDeliverable;
+    activeDeliverables = next;
+  } else {
+    const next = [...activeDeliverables, nextDeliverable];
+    if (next.length > MAX_SPATIAL_DELIVERABLES) {
+      // Evict oldest completed card first so in-progress parallel builds are never dropped
+      const evictIdx = next.findIndex((item) => item.final && !item.synthesizing);
+      next.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+    }
+    activeDeliverables = next;
+  }
+
+  emitChange();
+  return nextDeliverable;
+}
+
+/**
+ * Surfaces any structured ```hi0-ui deliverable emitted by a text prompt turn (`⌘K`) onto the Spatial Canvas,
+ * while ignoring plain conversational markdown messages.
+ */
+export function upsertSpatialDeliverableFromTurnText(input: {
+  turnKey: string;
+  sessionId: string | null;
+  markdown: string;
+  final: boolean;
+}): SpatialDeliverableItem | null {
+  const extracted = extractHi0UiCodeFromDeliverableText(input.markdown);
+  if (!extracted.foundFence) {
+    return getSpatialDeliverable();
+  }
+  const outputId = `turn_iui_${input.turnKey}`;
+  if (dismissedOutputIds.has(outputId)) {
+    return getSpatialDeliverable();
+  }
+  return upsertSpatialDeliverableFromLiveOutput({
+    outputId,
+    text: input.markdown,
+    final: input.final,
+    sessionId: input.sessionId,
+  });
+}
+
+export function markSpatialDeliverableSaved(outputId: string, savedOutputPath: string): void {
+  const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
+  if (idx < 0) return;
+  const next = activeDeliverables.slice();
+  next[idx] = {
+    ...next[idx]!,
+    savedOutputPath,
+  };
+  activeDeliverables = next;
+  emitChange();
+}
+
+function isUnfinishedSynthesizingDeliverable(item: SpatialDeliverableItem | null): boolean {
+  if (!item) return false;
+  return Boolean(
+    item.synthesizing && !item.final && !item.document && !item.html && !item.previewUrl,
+  );
+}
+
+/**
+ * Cleanly removes unfinished synthesizing skeletons (for a specific `outputId` on cancel,
+ * or all unfinished items when Live Voice turns off) while preserving completed deliverables untouched.
+ */
+export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
+  let changed = false;
+  const remaining: SpatialDeliverableItem[] = [];
+  for (const item of activeDeliverables) {
+    if ((!outputId || item.outputId === outputId) && isUnfinishedSynthesizingDeliverable(item)) {
+      dismissedOutputIds.add(item.outputId);
+      changed = true;
+    } else {
+      remaining.push(item);
+    }
+  }
+  if (changed) {
+    activeDeliverables = remaining;
+    emitChange();
+  }
+
+  if (
+    lastStashedDeliverable &&
+    (!outputId || lastStashedDeliverable.outputId === outputId) &&
+    isUnfinishedSynthesizingDeliverable(lastStashedDeliverable)
+  ) {
+    dismissedOutputIds.add(lastStashedDeliverable.outputId);
+    updateStashedSnapshot(null, false);
+    changed = true;
+  }
+
+  const stillSynthesizing = activeDeliverables.some((item) => item.synthesizing || item.streaming);
+  if (changed && !stillSynthesizing && liveCanvasActivity.phase === 'synthesizing') {
+    setLiveCanvasActivity({ phase: 'idle' });
+  }
+  return changed;
+}
+
+export function dismissSpatialDeliverable(outputId?: string): void {
+  if (outputId) {
+    dismissedOutputIds.add(outputId);
+    const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
+    if (idx < 0) return;
+    const stashed = activeDeliverables[idx]!;
+    activeDeliverables = activeDeliverables.filter((item) => item.outputId !== outputId);
+    updateStashedSnapshot(stashed, true);
+    emitChange();
+    return;
+  }
+  if (activeDeliverables.length === 0) return;
+  const last = activeDeliverables[activeDeliverables.length - 1] ?? null;
+  for (const item of activeDeliverables) {
+    dismissedOutputIds.add(item.outputId);
+  }
+  activeDeliverables = [];
+  if (last) {
+    updateStashedSnapshot(last, true);
+  }
+  emitChange();
+}
+
+export function resetSpatialDeliverableForTest(): void {
+  activeDeliverables = [];
+  cachedStageSources = [];
+  liveCanvasActivity = IDLE_LIVE_ACTIVITY;
+  dismissedOutputIds.clear();
+  stashPulseSeq = 0;
+  updateStashedSnapshot(null, false);
+  emitActivityChange();
+  emitChange();
+}
+
+export function subscribeSpatialDeliverable(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useSpatialDeliverables(): readonly SpatialDeliverableItem[] {
+  return useSyncExternalStore(
+    subscribeSpatialDeliverable,
+    getSpatialDeliverables,
+    getSpatialDeliverables,
+  );
+}

@@ -14,6 +14,7 @@ import {
   photoUrl,
   pickRandomPhoto,
   resolveTone,
+  resolveWallpaperAmbientAccent,
   sampleRegionLuma,
   selectCacheEvictions,
   selectionKey,
@@ -168,7 +169,38 @@ test('selectCacheEvictions evicts oldest entries while protecting pinned & activ
 
 test('offline presets cover both dark and light themes with zero network assets', () => {
   assert.equal(defaultOfflinePreset('light').id, 'paper-morning');
-  assert.equal(defaultOfflinePreset('dark').id, 'abyss-sea');
+  assert.equal(defaultOfflinePreset('dark').id, 'alpine-mist');
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'light'));
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'dark'));
+});
+
+test('resolveWallpaperAmbientAccent harmonizes preset and photo accents across dark and light modes', () => {
+  assert.equal(resolveWallpaperAmbientAccent(null, 'dark'), '#3888f0');
+  assert.equal(resolveWallpaperAmbientAccent(null, 'light'), '#1868c4');
+
+  assert.equal(
+    resolveWallpaperAmbientAccent({ key: 'preset:amber-dusk', kind: 'preset' }, 'dark'),
+    '#e68a3e',
+  );
+  assert.equal(
+    resolveWallpaperAmbientAccent({ key: 'preset:forest-veil', kind: 'preset' }, 'dark'),
+    '#3fb98c',
+  );
+  assert.equal(
+    resolveWallpaperAmbientAccent({ key: 'preset:alpine-mist', kind: 'preset' }, 'light'),
+    '#25689e',
+  );
+
+  // Neutral grey photo falls back to studio blue
+  assert.equal(
+    resolveWallpaperAmbientAccent({ key: 'photo:1', kind: 'photo', color: '#787a7c' }, 'dark'),
+    '#3888f0',
+  );
+  // Warm terracotta photo derives a distinct warm hex accent
+  const warmDark = resolveWallpaperAmbientAccent(
+    { key: 'photo:2', kind: 'photo', color: '#a84b24' },
+    'dark',
+  );
+  assert.match(warmDark, /^#[0-9a-f]{6}$/);
+  assert.notEqual(warmDark, '#3888f0');
 });

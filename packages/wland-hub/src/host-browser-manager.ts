@@ -3,7 +3,9 @@ import { BlockList, isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import type { CftInstallerLike, CftInstallSnapshot } from './cft-installer.js';
+import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type { HostEgressProxy } from './egress-proxy.js';
+import { redactSecretText } from './redaction.js';
 import {
   HostBrowserDiagnosticsStore,
   type HostBrowserConsoleEntry,
@@ -507,6 +509,8 @@ export interface HostBrowserTabItem {
   canGoBack: boolean;
   canGoForward: boolean;
   loading?: boolean;
+  /** Monotonic preview revision incremented whenever a fresh JPEG column snapshot is cached. */
+  snapshotSeq?: number;
 }
 
 export interface HostBrowserDownloadNotice {
@@ -927,6 +931,7 @@ interface TrackedTab {
   loading?: boolean;
   mainFrameId?: string;
   loadingTimer?: ReturnType<typeof setTimeout>;
+  snapshotSeq?: number;
 }
 
 const BROWSER_SCOPE_PREFIXES = ['Browser.', 'SystemInfo.'];
@@ -1031,6 +1036,16 @@ export class HostBrowserManager {
   private readonly sessionToTarget = new Map<string, string>();
   private readonly sessionReady = new Map<string, Promise<void>>();
   private readonly tabViewportSig = new Map<string, string>();
+  private readonly tabSnapshots = new Map<
+    string,
+    { buffer: Buffer; updatedAt: number; url: string; seq: number }
+  >();
+  private readonly tabSnapshotInFlight = new Map<
+    string,
+    Promise<{ buffer: Buffer; seq: number } | null>
+  >();
+  private readonly tabSnapshotSettleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private nextSnapshotSeq = 1;
   private activeTabId: string | null = null;
 
   private readonly frameSubscribers = new Map<
@@ -1040,6 +1055,7 @@ export class HostBrowserManager {
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
   private readonly closingTargets = new Set<string>();
+  private readonly offscreenProbeTargets = new Set<string>();
   private readonly diagnostics = new HostBrowserDiagnosticsStore();
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
@@ -1386,9 +1402,122 @@ export class HostBrowserManager {
         canGoBack: tab.canGoBack,
         canGoForward: tab.canGoForward,
         loading: Boolean(tab.loading),
+        ...(typeof tab.snapshotSeq === 'number' && tab.snapshotSeq > 0
+          ? { snapshotSeq: tab.snapshotSeq }
+          : {}),
       });
     }
     return out;
+  }
+
+  private clearTabSnapshotSettleTimer(targetId: string): void {
+    const existing = this.tabSnapshotSettleTimers.get(targetId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.tabSnapshotSettleTimers.delete(targetId);
+    }
+  }
+
+  private scheduleBackgroundLoadSnapshot(targetId: string): void {
+    void this.getTabSnapshot(targetId, {
+      forceRefresh: !this.tabSnapshots.has(targetId),
+      maxAgeMs: 450,
+    }).catch(() => undefined);
+
+    if (targetId === this.screencastTargetId) return;
+    this.clearTabSnapshotSettleTimer(targetId);
+    const timer = setTimeout(() => {
+      this.tabSnapshotSettleTimers.delete(targetId);
+      if (!this.isRunning() || targetId === this.screencastTargetId) return;
+      const cur = this.tabs.get(targetId);
+      if (!cur || !cur.url || cur.url === 'about:blank') return;
+      void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
+      // Second late-hydration settle pass (~2.2s post-load) so slower SPAs render full cards on Spatial Canvas
+      const lateTimer = setTimeout(() => {
+        if (this.tabSnapshotSettleTimers.get(targetId) === lateTimer) {
+          this.tabSnapshotSettleTimers.delete(targetId);
+        }
+        if (!this.isRunning() || targetId === this.screencastTargetId) return;
+        const latest = this.tabs.get(targetId);
+        if (!latest || !latest.url || latest.url === 'about:blank') return;
+        void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
+      }, 1_450);
+      lateTimer.unref?.();
+      this.tabSnapshotSettleTimers.set(targetId, lateTimer);
+    }, 750);
+    timer.unref?.();
+    this.tabSnapshotSettleTimers.set(targetId, timer);
+  }
+
+  private recordTabSnapshot(
+    targetId: string,
+    jpegBuf: Buffer,
+    options?: { emitIfBackground?: boolean },
+  ): { buffer: Buffer; seq: number } | null {
+    const tab = this.tabs.get(targetId);
+    if (!tab || !jpegBuf || jpegBuf.length === 0) return null;
+    const prev = this.tabSnapshots.get(targetId);
+    const urlChanged = !prev || prev.url !== tab.url;
+    const seq = ++this.nextSnapshotSeq;
+    tab.snapshotSeq = seq;
+    this.tabSnapshots.set(targetId, {
+      buffer: jpegBuf,
+      updatedAt: Date.now(),
+      url: tab.url,
+      seq,
+    });
+    if (options?.emitIfBackground && (targetId !== this.activeTabId || urlChanged)) {
+      this.emitState();
+    } else if (urlChanged && prev === undefined) {
+      this.emitState();
+    }
+    return { buffer: jpegBuf, seq };
+  }
+
+  async getTabSnapshot(
+    targetId: string,
+    options?: { forceRefresh?: boolean; maxAgeMs?: number },
+  ): Promise<{ buffer: Buffer; seq: number } | null> {
+    if (!this.isRunning()) return null;
+    const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
+    if (!cleanId) return null;
+    if (!this.tabs.has(cleanId)) {
+      await this.listTabs().catch(() => undefined);
+    }
+    const tab = this.tabs.get(cleanId);
+    if (!tab) return null;
+
+    const maxAgeMs = Math.max(0, options?.maxAgeMs ?? 2_200);
+    const cached = this.tabSnapshots.get(cleanId);
+    if (
+      cached &&
+      !options?.forceRefresh &&
+      cached.url === tab.url &&
+      Date.now() - cached.updatedAt <= maxAgeMs
+    ) {
+      return { buffer: cached.buffer, seq: cached.seq };
+    }
+
+    const inflight = this.tabSnapshotInFlight.get(cleanId);
+    if (inflight) return inflight;
+
+    const capturePromise = (async () => {
+      const shot = await this.captureScreenshot(cleanId, {
+        format: 'jpeg',
+        quality: 74,
+      }).catch(() => null);
+      if (!shot?.ok || !shot.buffer || shot.buffer.length === 0) {
+        return cached ? { buffer: cached.buffer, seq: cached.seq } : null;
+      }
+      return this.recordTabSnapshot(cleanId, shot.buffer, {
+        emitIfBackground: cleanId !== this.activeTabId,
+      });
+    })().finally(() => {
+      this.tabSnapshotInFlight.delete(cleanId);
+    });
+
+    this.tabSnapshotInFlight.set(cleanId, capturePromise);
+    return capturePromise;
   }
 
   private emitState(): void {
@@ -1595,7 +1724,10 @@ export class HostBrowserManager {
     const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
     for (const info of infos) {
       if (info.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
-        if (!this.tabs.has(info.targetId)) {
+        const isOffscreenProbe =
+          this.offscreenProbeTargets.has(info.targetId) ||
+          Boolean(info.url?.includes('__hi0_offscreen_probe=1'));
+        if (!isOffscreenProbe && !this.tabs.has(info.targetId)) {
           this.tabs.set(info.targetId, {
             targetId: info.targetId,
             title: info.title ?? '',
@@ -1648,8 +1780,15 @@ export class HostBrowserManager {
     this.sessionToTarget.clear();
     this.sessionReady.clear();
     this.tabViewportSig.clear();
+    this.tabSnapshots.clear();
+    this.tabSnapshotInFlight.clear();
+    for (const timer of this.tabSnapshotSettleTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.tabSnapshotSettleTimers.clear();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
+    this.offscreenProbeTargets.clear();
     this.diagnostics.clearAll();
     this.activeTabId = null;
 
@@ -1686,6 +1825,161 @@ export class HostBrowserManager {
 
   setDialogPolicy(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy {
     return this.diagnostics.setDialogPolicy(policy);
+  }
+
+  /**
+   * Renders a preview URL inside a hidden background CDP target excluded from `this.tabs`
+   * (zero UI tab flash or focus change), captures uncaught JS exceptions and post-paint DOM
+   * health, and tears down the probe target immediately.
+   */
+  async verifyOffscreenPageUrl(
+    rawUrl: string,
+    options?: { timeoutMs?: number },
+  ): Promise<OffscreenPageVerificationResult> {
+    const urlCheck = validateHostBrowserNavigationUrl(rawUrl, {
+      isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+    });
+    if (!urlCheck.ok) {
+      return {
+        ok: false,
+        exceptions: [],
+        visibleTextLength: 0,
+        visualElementCount: 0,
+        bodyHeight: 0,
+        reason: urlCheck.error,
+      };
+    }
+
+    await this.ensureStarted();
+    const probeUrl = urlCheck.url.includes('#')
+      ? `${urlCheck.url}&__hi0_offscreen_probe=1`
+      : `${urlCheck.url}#__hi0_offscreen_probe=1`;
+
+    interface OffscreenDomMetrics {
+      readyState: string;
+      visibleTextLength: number;
+      visualElementCount: number;
+      bodyHeight: number;
+    }
+
+    let targetId = '';
+    try {
+      const created = (await this.sendRaw('Target.createTarget', {
+        url: probeUrl,
+        background: true,
+      })) as { targetId?: string };
+      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
+      if (!targetId) {
+        return {
+          ok: true,
+          exceptions: [],
+          visibleTextLength: 1,
+          visualElementCount: 1,
+          bodyHeight: 1,
+        };
+      }
+      this.offscreenProbeTargets.add(targetId);
+      const sessionId = await this.waitForTargetSession(targetId, 2_500);
+      const timeoutMs = Math.max(250, Math.min(4_000, Math.round(options?.timeoutMs ?? 900)));
+      const deadline = Date.now() + timeoutMs;
+
+      let metrics: OffscreenDomMetrics | null = null;
+
+      while (Date.now() < deadline) {
+        const evalRes = (await this.sendRaw(
+          'Runtime.evaluate',
+          {
+            expression: `(() => new Promise((resolve) => {
+              const sample = () => {
+                const body = document.body;
+                const txt = String(body ? (body.innerText || body.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+                const visuals = document.querySelectorAll('canvas, svg, img, video, iframe, table, button, input, select').length;
+                const rect = body && typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect() : { height: 0 };
+                resolve({
+                  readyState: document.readyState || 'loading',
+                  visibleTextLength: txt.length,
+                  visualElementCount: visuals,
+                  bodyHeight: Math.round(Math.max(rect.height || 0, document.documentElement?.scrollHeight || 0)),
+                });
+              };
+              if (document.readyState === 'complete') {
+                requestAnimationFrame(() => sample());
+              } else {
+                sample();
+              }
+            }))()`,
+            returnByValue: true,
+            awaitPromise: true,
+          },
+          sessionId,
+          1_500,
+        ).catch(() => null)) as { result?: { value?: OffscreenDomMetrics } } | null;
+
+        const nextVal = evalRes?.result?.value;
+        if (nextVal) {
+          metrics = nextVal;
+          if (
+            nextVal.readyState === 'complete' &&
+            (nextVal.visibleTextLength > 0 || nextVal.visualElementCount > 0 || Date.now() + 90 >= deadline)
+          ) {
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 60));
+      }
+
+      // Let microtasks / rAF uncaught exceptions settle briefly
+      await new Promise((r) => setTimeout(r, 45));
+
+      const diag = this.diagnostics.getConsoleLogs(targetId, { limit: 20 });
+      const exceptions = diag.entries
+        .filter((e) => e.level === 'exception')
+        .map((e) => redactSecretText(e.text).slice(0, 220))
+        .filter(Boolean);
+
+      const visibleTextLength = metrics?.visibleTextLength ?? 0;
+      const visualElementCount = metrics?.visualElementCount ?? 0;
+      const bodyHeight = metrics?.bodyHeight ?? 0;
+
+      if (exceptions.length > 0) {
+        return {
+          ok: false,
+          exceptions,
+          visibleTextLength,
+          visualElementCount,
+          bodyHeight,
+          reason: `Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`,
+        };
+      }
+      if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
+        return {
+          ok: false,
+          exceptions: [],
+          visibleTextLength: 0,
+          visualElementCount: 0,
+          bodyHeight,
+          reason: 'Page rendered completely blank (0 visible text and 0 visual elements after load).',
+        };
+      }
+
+      return {
+        ok: true,
+        exceptions: [],
+        visibleTextLength,
+        visualElementCount,
+        bodyHeight,
+      };
+    } finally {
+      if (targetId) {
+        this.closingTargets.add(targetId);
+        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
+          () => undefined,
+        );
+        this.diagnostics.deleteTarget(targetId);
+        this.offscreenProbeTargets.delete(targetId);
+        this.closingTargets.delete(targetId);
+      }
+    }
   }
 
   async stop(graceMs?: number): Promise<void> {
@@ -1888,7 +2182,14 @@ export class HostBrowserManager {
       case 'Target.targetCreated': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
-          if (this.closingTargets.has(info.targetId)) {
+          if (
+            this.closingTargets.has(info.targetId) ||
+            this.offscreenProbeTargets.has(info.targetId) ||
+            info.url?.includes('__hi0_offscreen_probe=1')
+          ) {
+            if (info.url?.includes('__hi0_offscreen_probe=1')) {
+              this.offscreenProbeTargets.add(info.targetId);
+            }
             return;
           }
           if (isForbiddenHostBrowserTargetUrl(info.url)) {
@@ -1914,7 +2215,14 @@ export class HostBrowserManager {
       case 'Target.targetInfoChanged': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
-          if (this.closingTargets.has(info.targetId)) {
+          if (
+            this.closingTargets.has(info.targetId) ||
+            this.offscreenProbeTargets.has(info.targetId) ||
+            info.url?.includes('__hi0_offscreen_probe=1')
+          ) {
+            if (info.url?.includes('__hi0_offscreen_probe=1')) {
+              this.offscreenProbeTargets.add(info.targetId);
+            }
             return;
           }
           if (isForbiddenHostBrowserTargetUrl(info.url)) {
@@ -1946,6 +2254,7 @@ export class HostBrowserManager {
         const tid = typeof params.targetId === 'string' ? params.targetId : undefined;
         if (tid) {
           this.closingTargets.delete(tid);
+          this.offscreenProbeTargets.delete(tid);
         }
         if (tid && this.tabs.has(tid)) {
           const doomed = this.tabs.get(tid);
@@ -1955,6 +2264,9 @@ export class HostBrowserManager {
           }
           this.tabs.delete(tid);
           this.tabViewportSig.delete(tid);
+          this.tabSnapshots.delete(tid);
+          this.tabSnapshotInFlight.delete(tid);
+          this.clearTabSnapshotSettleTimer(tid);
           this.diagnostics.deleteTarget(tid);
           const sid = this.targetToSession.get(tid);
           if (sid) {
@@ -1999,6 +2311,9 @@ export class HostBrowserManager {
           if (!tab.mainFrameId && frameId) {
             tab.mainFrameId = frameId;
           }
+          if (tid) {
+            this.clearTabSnapshotSettleTimer(tid);
+          }
           if (this.setTabLoading(tab, true)) {
             this.emitState();
           }
@@ -2011,9 +2326,16 @@ export class HostBrowserManager {
         const tid = this.sessionToTarget.get(sessionId);
         const frameId = typeof params.frameId === 'string' ? params.frameId : undefined;
         const tab = tid ? this.tabs.get(tid) : undefined;
-        if (tab && (!frameId || !tab.mainFrameId || frameId === tab.mainFrameId)) {
+        if (tid && tab && (!frameId || !tab.mainFrameId || frameId === tab.mainFrameId)) {
           if (this.setTabLoading(tab, false)) {
             this.emitState();
+          }
+          if (
+            tab.url &&
+            tab.url !== 'about:blank' &&
+            (tid !== this.screencastTargetId || !this.tabSnapshots.has(tid))
+          ) {
+            this.scheduleBackgroundLoadSnapshot(tid);
           }
         }
         return;
@@ -2175,20 +2497,28 @@ export class HostBrowserManager {
     }
 
     const targetId = info.targetId;
+    const isOffscreenProbe =
+      this.offscreenProbeTargets.has(targetId) ||
+      Boolean(info.url?.includes('__hi0_offscreen_probe=1'));
+    if (isOffscreenProbe) {
+      this.offscreenProbeTargets.add(targetId);
+    }
     this.sessionToTarget.set(sessionId, targetId);
     if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
       this.targetToSession.set(targetId, sessionId);
-      if (!this.tabs.has(targetId)) {
-        this.tabs.set(targetId, {
-          targetId,
-          title: info.title ?? '',
-          url: info.url ?? 'about:blank',
-          canGoBack: false,
-          canGoForward: false,
-        });
-      }
-      if (!this.activeTabId) {
-        this.activeTabId = targetId;
+      if (!isOffscreenProbe) {
+        if (!this.tabs.has(targetId)) {
+          this.tabs.set(targetId, {
+            targetId,
+            title: info.title ?? '',
+            url: info.url ?? 'about:blank',
+            canGoBack: false,
+            canGoForward: false,
+          });
+        }
+        if (!this.activeTabId) {
+          this.activeTabId = targetId;
+        }
       }
     }
 
@@ -2369,9 +2699,19 @@ export class HostBrowserManager {
       };
       const idx = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
       const entries = Array.isArray(hist.entries) ? hist.entries : [];
-      tab.canGoBack = idx > 0;
-      tab.canGoForward = idx >= 0 && idx < entries.length - 1;
       const current = entries[idx];
+      const currentUrl = (current?.url ?? tab.url ?? '').trim().toLowerCase();
+      const isCurrentBlankOrNewTab =
+        !currentUrl || currentUrl === 'about:blank' || currentUrl.includes('/new-tab');
+      tab.canGoBack =
+        idx > 0 &&
+        entries.slice(0, idx).some((entry) => {
+          const u = (entry?.url ?? '').trim().toLowerCase();
+          if (!u || u === 'about:blank') return false;
+          if (isCurrentBlankOrNewTab && u.includes('/new-tab')) return false;
+          return true;
+        });
+      tab.canGoForward = idx >= 0 && idx < entries.length - 1;
       if (current?.url && !tab.url) tab.url = current.url;
       if (current?.title && !tab.title) tab.title = current.title;
     } catch {
@@ -2396,6 +2736,12 @@ export class HostBrowserManager {
       for (const info of infos) {
         if (info.type !== 'page' || !info.targetId) continue;
         if (info.url?.startsWith('devtools://')) continue;
+        if (
+          this.offscreenProbeTargets.has(info.targetId) ||
+          info.url?.includes('__hi0_offscreen_probe=1')
+        ) {
+          continue;
+        }
         const tab = this.tabs.get(info.targetId);
         if (tab) {
           tab.title = info.title ?? tab.title;
@@ -2576,7 +2922,10 @@ export class HostBrowserManager {
     };
   }
 
-  async newTab(url?: string): Promise<HostBrowserTabsResponse> {
+  async newTab(
+    url?: string,
+    options?: { background?: boolean },
+  ): Promise<HostBrowserTabsResponse> {
     let targetUrl = 'about:blank';
     if (url !== undefined && url.trim() !== '') {
       const checked = validateHostBrowserNavigationUrl(url, {
@@ -2624,6 +2973,11 @@ export class HostBrowserManager {
         const only = this.tabs.values().next().value as TrackedTab | undefined;
         return only && (!only.url || only.url === 'about:blank');
       })();
+    const openInBackground =
+      options?.background === true &&
+      !onlyInitialTab &&
+      this.activeTabId !== null &&
+      this.tabs.has(this.activeTabId);
 
     if (onlyInitialTab) {
       targetId = this.tabs.keys().next().value as string;
@@ -2634,7 +2988,17 @@ export class HostBrowserManager {
         if (tab) tab.url = targetUrl;
       }
     } else {
-      const created = (await this.sendRaw('Target.createTarget', { url: targetUrl })) as {
+      // Always spawn new tabs at about:blank first so installTargetSecurityFence attaches and
+      // applies Fetch.enable + Emulation.setUserAgentOverride (stripping HeadlessChrome/ + UA-CH)
+      // BEFORE the initial document HTTP request is sent via Page.navigate.
+      const createParams: Record<string, unknown> = openInBackground
+        ? { url: 'about:blank', background: true }
+        : { url: 'about:blank' };
+      const created = (await this.sendRaw('Target.createTarget', createParams).catch(async () =>
+        openInBackground
+          ? this.sendRaw('Target.createTarget', { url: 'about:blank' })
+          : Promise.reject(new Error('Target.createTarget failed')),
+      )) as {
         targetId: string;
       };
       targetId = created.targetId;
@@ -2647,18 +3011,25 @@ export class HostBrowserManager {
           canGoForward: false,
         });
       }
-      await this.waitForTargetSession(targetId);
+      const sessionId = await this.waitForTargetSession(targetId);
+      if (targetUrl !== 'about:blank') {
+        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
+        const tab = this.tabs.get(targetId);
+        if (tab) tab.url = targetUrl;
+      }
     }
 
-    this.activeTabId = targetId;
-    await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
-    const sid = this.targetToSession.get(targetId);
-    if (sid) {
-      await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
-    }
+    if (!openInBackground) {
+      this.activeTabId = targetId;
+      await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
+      const sid = this.targetToSession.get(targetId);
+      if (sid) {
+        await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
+      }
 
-    if (this.frameSubscribers.size > 0) {
-      await this.syncScreencast();
+      if (this.frameSubscribers.size > 0) {
+        await this.syncScreencast();
+      }
     }
 
     const list = await this.listTabs();
@@ -2757,6 +3128,9 @@ export class HostBrowserManager {
     await this.sendRaw('Target.closeTarget', { targetId }).catch(() => undefined);
     this.tabs.delete(targetId);
     this.tabViewportSig.delete(targetId);
+    this.tabSnapshots.delete(targetId);
+    this.tabSnapshotInFlight.delete(targetId);
+    this.clearTabSnapshotSettleTimer(targetId);
 
     const closedSid = this.targetToSession.get(targetId);
     if (closedSid) {
@@ -3411,9 +3785,13 @@ export class HostBrowserManager {
     }
 
     const seq = ++this.frameSeq;
+    const targetId = this.screencastTargetId ?? this.activeTabId ?? '';
+    if (targetId) {
+      this.recordTabSnapshot(targetId, jpeg);
+    }
     const packet = encodeHostBrowserFrame(frameWidth, frameHeight, seq, jpeg);
     const event: HostBrowserFrameEvent = {
-      targetId: this.screencastTargetId ?? this.activeTabId ?? '',
+      targetId,
       width: frameWidth,
       height: frameHeight,
       seq,

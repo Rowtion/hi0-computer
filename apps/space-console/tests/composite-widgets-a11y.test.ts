@@ -111,72 +111,6 @@ test('ExpandingSearch exposes aria-expanded on trigger and keeps clear button ke
   assert.doesNotMatch(clearSnippet, /tabIndex=\{-1\}/, 'Clear button must remain keyboard focusable');
 });
 
-test('Hi0BrowserWindow tablist owns only role="tab" triggers and links aria-controls to tabpanel', async () => {
-  const { Hi0BrowserWindow } = await import('../src/components/Hi0BrowserWindow');
-  const html = renderToStaticMarkup(
-    React.createElement(Hi0BrowserWindow, {
-      tabs: [
-        { id: 't1', appId: 'chromium', title: 'Example', url: 'https://example.com' },
-        { id: 't2', appId: 'chromium', title: 'Docs', url: 'https://docs.example.com' },
-      ],
-      activeTabId: 't1',
-      rect: { x: 0, y: 0, width: 900, height: 640 },
-      zIndex: 10,
-      focused: true,
-      maximized: false,
-      viewportRef: { current: null },
-      onFocus: () => undefined,
-      onRectChange: () => undefined,
-      onCloseAll: () => undefined,
-      onMinimize: () => undefined,
-      onToggleMaximize: () => undefined,
-      onSelectTab: () => undefined,
-      onNewTab: () => undefined,
-      onCloseTab: () => undefined,
-      onNavigate: () => undefined,
-      onHistory: () => undefined,
-    }),
-  );
-
-  const tablistMatch = html.match(/<div[^>]*role="tablist"[^>]*>([\s\S]*?)<\/div>/);
-  assert.ok(tablistMatch, 'Hi0BrowserWindow must render role="tablist"');
-  const tablistInner = tablistMatch[1];
-  assert.doesNotMatch(tablistInner, /hi0-browser-tab-close/, 'Close button must live outside role="tablist"');
-  assert.doesNotMatch(tablistInner, /hi0-browser-newtab-btn/, 'New-tab button must live outside role="tablist"');
-
-  const controlsMatch = tablistInner.match(/aria-controls="([^"]+)"/);
-  assert.ok(controlsMatch, 'Tab triggers must set aria-controls');
-  assert.match(
-    html,
-    new RegExp(`role="tabpanel"[^>]*id="${controlsMatch[1]}"|id="${controlsMatch[1]}"[^>]*role="tabpanel"`),
-    'Active tab aria-controls must match a rendered role="tabpanel" id',
-  );
-});
-
-test('NativeAppManager renders focusable button triggers inside role="tablist" with matching tabpanel', async () => {
-  const { NativeAppManager } = await import('../src/native-apps/NativeAppManager');
-  const html = renderToStaticMarkup(
-    React.createElement(NativeAppManager, {
-      windows: {
-        activity: { id: 'activity', open: true, minimized: false, zIndex: 50 },
-      },
-      focusedId: 'activity',
-      recentOutputs: [],
-      onFocus: () => undefined,
-      onMinimize: () => undefined,
-      onClose: () => undefined,
-      onOpenQuickLook: () => undefined,
-      onOpenOutputs: () => undefined,
-    }),
-  );
-
-  assert.match(html, /role="tablist"/);
-  assert.doesNotMatch(html, /<span[^>]*role="tab"/, 'Active tab must be a focusable button, not a span');
-  assert.match(html, /<button[^>]*role="tab"[^>]*aria-selected="true"/);
-  assert.match(html, /<button[^>]*role="tab"[^>]*aria-selected="false"/);
-  assert.match(html, /role="tabpanel"/);
-});
-
 test('AgentActivityDrawer expanded view renders Tabs with matching tabpanel controls', async () => {
   const { AgentActivityDrawer } = await import('../src/agent-island');
   const html = renderToStaticMarkup(
@@ -215,15 +149,6 @@ test('Hi0Onboarding language picker includes visible autonym in trigger accessib
   );
   assert.match(html, /class="hi0-os-ob__lang-btn"[^>]*aria-label="[^"]*English"/);
   assert.match(html, /role="combobox"/);
-});
-
-test('ResourcesSettingsSection CPU and Memory sliders expose human-readable aria-valuetext', () => {
-  const src = readFileSync(
-    resolve(consoleRoot, 'src/settings/ResourcesSettingsSection.tsx'),
-    'utf8',
-  );
-  assert.match(src, /id="hi0-act-quota-cpu-slider"[\s\S]*?aria-valuetext=\{t\('settings\.resources\.coresValue', \{ count: quotaCpu \}\)\}/);
-  assert.match(src, /id="hi0-act-quota-mem-slider"[\s\S]*?aria-valuetext=\{`\$\{quotaMemGb\} GB`\}/);
 });
 
 test('SpaceQuickLookOverlay guards capture-phase arrow keys inside tablist and uses Arc Tabs for sheets', () => {

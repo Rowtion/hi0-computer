@@ -11,8 +11,8 @@
 <h1 align="center">Hi0 Computer</h1>
 
 <p align="center">
-  <strong>让任何 AI 都能用上电脑。<em>就跑在你的电脑里。</em></strong><br />
-  像普通软件一样打开的虚拟电脑 · 免费、开源、本地优先。
+  <strong>一台能听、会画、会动手的 AI 电脑。<em>就跑在你的电脑里。</em></strong><br />
+  实时全双工语音 · 现场生成交互应用 · 隔离本地 Linux 桌面 · 免费、开源、本地优先。
 </p>
 
 <p align="center">
@@ -27,81 +27,75 @@
 
 ---
 
-https://github.com/user-attachments/assets/174c1cb1-09a3-4b25-90b0-3f0a1eb49930
+**Hi0 Computer v0.4** 是一台运行在你 Mac、Windows 或 Linux 本机内的本地优先 AI 桌面环境。点击桌面悬浮的**灵球（Spirit Orb）**直接开口说话——Hi0 支持实时全双工语音与自然打断，会联网检索真实信源、现场生成高颜值交互卡片与可玩沙箱应用，还能在独立隔离的 Linux 微虚拟机中直接操作真实桌面软件（Chromium、VS Code、LibreOffice、Inkscape、GIMP 等），全程透明可见、随时一键接管。
 
-<p align="center">
-  <sub>AI 在独立 Chromium 窗口中操作 Excalidraw 绘制架构图，语义节点与指针全程可见（1.75× 倍速，已剪辑模型思考过程）。</sub>
-</p>
+如果你同时在使用 **Claude Code、Codex、Antigravity、Grok Build 或自定义 MCP 客户端**，Hi0 同样完整保留了 4 工具 Code Mode MCP 接口，让任意外部 Agent 共享同一台实时桌面电脑。
 
-市面上大多数 AI Agent 并没有自带电脑操控（Computer Use）能力，或者只能直接抢占你本机的鼠标键盘。**Hi0 Computer** 让任何支持 MCP 的 Agent（Claude Code、Codex、Grok Build、Antigravity、Windsurf、OpenCode、OpenClaw、Gemini CLI、DeepSeek Harness 或你自己的客户端）立刻拥有一台独立隔离的本地 Linux 图形电脑。
+## Hi0 v0.4 核心特性
 
-Agent 不必在无头脚本里盲跑，也不用消耗几十轮大模型调用逐像素乱点——它通过精简的 4 工具 Code Mode MCP 直接操作真实桌面软件（Chromium、VS Code、LibreOffice、Inkscape、GIMP 等），你可以实时看到每一个窗口，遇到敏感操作时一键接管。
-
-## 核心特点
-
-- **让任何支持 MCP 的 AI 获得 Computer Use。** 原本没有桌面操控能力的 Agent，只要支持 MCP 就能直接接进 Hi0 Computer 用上完整电脑——无需绑定特定模型，无需租用云主机；自动探测本机 AI 客户端，一键即可接入。
-- **密码自动去敏，AI 什么都看不到。** 所有密码默认自动去敏。遇到输入密码、登录、二次验证等高危行为时，基于 `epoch` 的 `InputArbiter` 会自动触发人类接管——整个过程 AI 什么都看不到，你输完点击 `✓` 无缝交回，打断前的旧元素引用自动失效。
-- **每一步操作可见，每一份产物留存。** 通过顶部灵动岛与活动面板，实时追踪每一次点击、命令、截图与生成文件。
-- **纯 Wayland 按窗口直出，告别 VNC。** 窗口由无头 Wayland 合成器（`wland`，STREAM v2，最高 120 FPS）按独立 Surface 流式呈现，不依赖整屏 VNC 帧缓冲。
-- **Code Mode MCP（4 工具，轮次减少 10–40 倍）。** Agent 在隔离容器内运行预导入 `hi0` SDK 的 Python / JavaScript 脚本：先经私有 CDP 读取 Chromium / Electron DOM、经 AT-SPI2 读取原生 GTK / Qt 控件，再用原生库（`openpyxl`、`matplotlib`、`Pillow`、`python-docx`、`soffice`）高效交付，把 GUI 循环留在容器本地执行。
-- **纵深本地隔离。** 微虚拟机内物理分离 `guiuser`（uid 1000）与 `shelluser`（uid 1001），内置出站防火墙阻断 RFC1918 / 链路本地 / ULA 私网段，挂载新的宿主机目录（`/host/<name>`）前须经人类显式批准，全链路严格校验同端口 Origin / CSRF。
-
-## 实机演示
-
-### 每一步操作，实时可见 — 灵动岛实时流
-
-通过顶部灵动岛实时追踪每一次点击、命令与当前阶段，多 Agent 工作进度一目了然。
-
-https://github.com/user-attachments/assets/800af56c-4572-480b-af8f-7feb99df0bfb
-
-### 每一份产物，自动留存 — 产物白板
-
-无论来自 Grok Build、Antigravity、Codex 还是任意 MCP 客户端，仪表盘、图表、架构图、表格与简报都会自动汇聚到统一产物画廊，按时间、Agent 或文件类型随时预览与定位。
-
-https://github.com/user-attachments/assets/55a094ad-7f95-411e-8754-187b4071bdf3
-
-### 密码自动去敏，AI 什么都看不到 — 即时人类接管
-
-所有密码均自动去敏。遇到输入密码、登录、二次验证等高危行为时，系统会自动触发人类接管——整个过程 AI 什么都看不到，完成后点 `✓` 即可无缝交回。
-
-https://github.com/user-attachments/assets/b7ac810e-4ff0-4343-82fa-98ceada8f025
+- **灵球与实时全双工语音（Gemini Live）。** 点击灵球即可开启实时语音，支持流式双语字幕、随时插话打断、回声门控、8 种精选音色与 `<5ms` 本地系统反射（动嘴即可放大字幕、切换音色、切换明暗主题）。不方便说话时按 `⌘K` 唤出极简输入框，单轮回复清爽呈现、不堆砌冗长聊天记录。
+- **现场生成交互应用与视觉卡片。** 不再只吐一大段纯文字——Hi0 会带着真实网页信源流式渲染画报级视觉卡片，并在后台现场合成可玩的 HTML5 交互小应用（如棋盘、计算器、看板等）；生成期间你可以继续说话或切去浏览网页，完成后直接交互或收入产物画廊。
+- **无栏空间桌面与 Niri 式横向平铺。** 遵循克制哑光质感（*Cloud & Abyss*）：顶部居中刘海（Notch）一键展开居中 Bento 工作台，闲置壁纸可轻柔停靠可自隐退的桌面卡片（时钟、系统状态、快捷启动、自定义卡片），真实网页与 Linux 桌面窗口沿横向平铺带丝滑排布。
+- **纯 Wayland 按窗口直出（最高 120 FPS）。** 窗口由无头 Wayland 合成器（`wland`，STREAM v2）按独立 Surface 实时流式呈现，告别整屏 VNC 糊画质。
+- **同时兼容任意外部 MCP Agent。** 通过 Streamable HTTP（`http://127.0.0.1:1108/mcp`）或 stdio（`@hi0/mcp-server`）暴露精简的 4 工具 Code Mode 接口（`hi0_search`、`hi0_execute`、`hi0_screenshot`、`human_takeover`），一键接入 Claude Code、Codex、Antigravity、Grok Build 等客户端。
+- **本地纵深安全隔离。** 长期记忆与个性化配置存放于宿主机私有目录（与容器可写 `/workspace` 彻底隔离），禁止 Agent 读取宿主机剪贴板，生成的 HTML 应用在零权限 `node --permission` 子进程中预检，密码自动去敏并由基于 `epoch` 的 `InputArbiter` 自动触发人类接管，容器内物理分离 `guiuser`/`shelluser`，默认启用 RFC1918 出站防火墙，挂载宿主机目录（`/host/<name>`）与 GitHub 推送均需人类显式审批。
 
 ## 快速开始
 
 ### 1. 安装 Hi0 Computer
 
-- **macOS（Apple Silicon · macOS 15+）：** 从 **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** 下载已通过 Apple 公证的 `.dmg`，将 `Hi0.app` 拖入 `/Applications` 并打开。首次引导会按需协助安装 [Apple `container`](https://github.com/apple/container)，经你确认后下载 ARM64 Linux 运行时并进入桌面。
-- **Windows（Windows 11 x64）：** 从 **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** 下载安装版 `.exe` 或便携版 `.zip` 并启动。首次引导会检测并配置 WSL 2，导入 Linux amd64 运行时（支持 `/dev/dxg` DirectX 12 GPU 加速）并进入桌面。
+- **macOS（Apple Silicon · macOS 15+）：** 从 **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** 下载 `.dmg`，将 `Hi0.app` 拖入 `/Applications` 并打开。首次引导会按需协助安装 [Apple `container`](https://github.com/apple/container)，经你确认后下载 ARM64 Linux 运行时。
+- **Windows（Windows 11 x64）：** 从 **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** 下载安装版 `.exe` 或便携版 `.zip` 并启动。首次引导会检测并开启 WSL 2，导入 Linux amd64 运行时（支持 `/dev/dxg` DirectX 12 GPU 加速）。
 - **Linux：** 直接从源码配合 Docker 或 Podman 启动（`HI0_VM_RUNTIME=docker` 或 `podman`，见下方[从源码构建](#从源码构建)）。
 
-### 2. 接入任意 MCP Agent
+### 2. 30 秒唤醒 Hi0
 
-任选以下方式接入：
+桌面运行环境就绪后，首启界面直接引导完成一步轻量配置：
 
-1. **应用内一键接入（推荐）：** 点击顶部**灵动岛**（或打开 **设置 → AI 用户与连接**），自动发现本机已安装的 AI 客户端并一键接入，也支持直接生成自定义 MCP 客户端连接令牌。
-2. **命令行接入 + 官方 Agent Skill：**
-   ```bash
-   pnpm hi0 init        # 自动配置已检测到的 MCP 客户端并安装 hi0-computer Skill
-   pnpm hi0 doctor      # 一键诊断 Node.js、VM 运行时、Hub 状态、客户端与 Skill
-   ```
-   也可以单独安装 Code Mode Skill：
-   ```bash
-   npx skills add Rowtion/hi0-computer
-   ```
-3. **手动配置 Streamable HTTP MCP：**
-   ```json
-   {
-     "mcpServers": {
-       "hi0": {
-         "url": "http://127.0.0.1:1108/mcp"
-       }
-     }
-   }
-   ```
+1. **填入 Gemini API Key（推荐）：** 从 [Google AI Studio](https://aistudio.google.com/apikey) 获取一个 Key，即可同时解锁 **实时全双工语音 + 桌面 Agent + 现场生成交互应用**。
+2. **使用其他模型：** 也支持直接填入 **OpenAI、Anthropic、OpenRouter、DeepSeek、Qwen、Moonshot、Ollama、LM Studio 或自定义中转站**（可在首启或 **设置 → Agent 与模型** 中随时切换，并可随时补充 Gemini Key 开启实时语音）。
+3. **可选 — 接入外部 AI 应用：** 点击首启卡片底部的「接入外部 AI 应用」（或进入 **设置 → AI 用户与 MCP**），一键接入本机已安装的 Claude Code、Codex、Antigravity、Grok Build 等客户端。
 
-## Code Mode MCP 工具面
+### 3. 上手先试这 3 件事
 
-通过 Streamable HTTP（`http://127.0.0.1:1108/mcp`）或 stdio（`@hi0/mcp-server`）暴露精简的 4 工具 Code Mode 接口：
+- **点灵球直接开口问：** 「东京今天天气怎么样？」或「帮我查英伟达最新财报，我要看真实数据和来源」。
+- **让它现场做一个交互应用：** 「陪我下盘中国象棋 / 五子棋」——后台合成过程中你可以继续聊天，生成后直接落子对弈。
+- **动嘴操控桌面与系统：** 「把字幕调大一点」「换个更温和的声音」，或者点击顶部刘海往壁纸固定常用桌面卡片、把本机文件直接拖到灵球上让它处理。
+
+## 桌面与 MCP 能力演示
+
+https://github.com/user-attachments/assets/174c1cb1-09a3-4b25-90b0-3f0a1eb49930
+
+<p align="center">
+  <sub>AI 在独立 Chromium 窗口中操作 Excalidraw 绘制架构图，语义节点与指针全程可见（1.75× 倍速）。</sub>
+</p>
+
+### 每一份产物，自动留存 — 产物白板
+
+无论是现场生成的交互应用、画报简报、图表、表格还是截图，都会自动汇聚到统一产物画廊，按时间或类型随时在沙箱 Quick Look 中预览与回溯。
+
+https://github.com/user-attachments/assets/55a094ad-7f95-411e-8754-187b4071bdf3
+
+### 密码自动去敏，AI 什么都看不到 — 即时人类接管
+
+所有密码均自动去敏。遇到输入密码、登录、二次验证等高危行为时，`InputArbiter` 会自动触发人类接管——整个过程 AI 什么都看不到，完成后点 `✓` 即可无缝交回。
+
+https://github.com/user-attachments/assets/b7ac810e-4ff0-4343-82fa-98ceada8f025
+
+## Code Mode MCP 工具面（可选：接入外部 Agent）
+
+除内置的语音与托管 Agent 外，外部客户端也可通过 Streamable HTTP（`http://127.0.0.1:1108/mcp`）、stdio（`@hi0/mcp-server`）或命令行一键接入：
+
+```bash
+pnpm hi0 init        # 自动配置已检测到的 MCP 客户端并安装 hi0-computer Skill
+pnpm hi0 doctor      # 一键诊断 Node.js、VM 运行时、Hub 状态、客户端与 Skill
+```
+
+也可以单独安装官方 Skill：
+
+```bash
+npx skills add Rowtion/hi0-computer
+```
 
 | 工具 | 作用 |
 | :--- | :--- |
@@ -110,41 +104,25 @@ https://github.com/user-attachments/assets/b7ac810e-4ff0-4343-82fa-98ceada8f025
 | `hi0_screenshot` | 按需截取桌面、单窗口或指定逻辑区域截图。 |
 | `human_takeover` | 遇到密码、登录、2FA、验证码、支付或人工确认时暂停并交出控制权。 |
 
-单轮 `hi0_execute` 示例（生成文件 → 真实桌面展示验收 → 发布交付物）：
-
-```python
-import os, openpyxl
-
-hi0.phase("生成 Q3 收入模型")
-out_dir = os.getcwd() if os.getcwd().startswith("/host/") else "/workspace/out"
-os.makedirs(out_dir, exist_ok=True)
-out = os.path.join(out_dir, "q3_revenue.xlsx")
-
-wb = openpyxl.Workbook()
-ws = wb.active
-ws.append(["Channel", "Q1", "Q2", "Q3", "Total"])
-ws.append(["Self-Serve", 120000, 148000, 185000, "=SUM(B2:D2)"])
-wb.save(out)
-
-hi0.phase("在 LibreOffice Calc 中展示验收")
-hi0.app.launch("libreoffice-calc", args=[out], layout="maximize")
-hi0.deliver(out, "Q3 收入模型")
-hi0.result({"file": out})
-```
-
 ## 架构概览
 
 ```text
-任意 MCP 客户端 (Claude Code, Codex, Grok Build, Antigravity, OpenClaw, 自定义客户端, ...)
-        │  Streamable HTTP (http://127.0.0.1:1108/mcp) 或 stdio (@hi0/mcp-server)
-        ▼
-  Hi0 Hub (packages/wland-hub)
+  Hi0 桌面控制台 (apps/space-console · 原生 macOS WKWebView / Windows WebView2)
+    ├── 灵球与实时全双工语音      WebSocket 音频流 + 流式字幕 + 自然打断
+    ├── 空间舞台与顶部刘海工作台  Niri 式横向平铺带 + 产物白板 + 桌面卡片
+    └── 生成式交互 UI 渲染器      声明式视觉卡片 + 独立预览源隔离 HTML5 应用
+            │                                            ▲
+            ▼                                            │ 外部 MCP Agent（可选）
+  Hi0 Hub (packages/wland-hub) ◄─── Streamable HTTP / stdio (@hi0/mcp-server)
+    ├── 托管 Agent 内核 (packages/hi0-managed-agent)
+    │     ├── 实时双工语音桥接 (Gemini Live) + <5ms 本地系统反射
+    │     ├── 多模型引擎 (libfx) + 宿主机私有 .hi0/ 长期记忆与 SQLite FTS5
+    │     └── 隔离 HTML5 应用合成器 (零权限 Node --permission 预检沙箱)
     ├── InputArbiter         基于 epoch 的人机控制权仲裁 + 密码去敏 + 高危自动接管
     ├── DisplayMux           按独立窗口将 Wayland 画面分发到桌面控制台
-    ├── Code Mode 桥接       容器内预导入 `hi0` SDK 的 Python / JS 执行引擎
-    └── HostFS 中继          经人类审批的 `/host/<project>` 宿主机目录挂载
-        │
-        ▼  Apple container (macOS) · WSL 2 (Windows) · Docker / Podman (Linux)
+    └── HostFS 中继          经人类审批的 /host/<project> 宿主机目录挂载
+            │
+            ▼  Apple container (macOS) · WSL 2 (Windows) · Docker / Podman (Linux)
   隔离 Linux 微虚拟机 (container/)
     ├── wland                纯 Wayland 合成器 (STREAM v2，最高 120 FPS)
     ├── guiuser (uid 1000)   Chromium, VS Code, LibreOffice, Inkscape, GIMP, Foot, Nautilus
@@ -155,9 +133,10 @@ hi0.result({"file": out})
 ## 当前状态与已知局限
 
 > [!NOTE]
-> Hi0 Computer 处于早期实验与高速迭代阶段，请勿在沙箱内长期存放不可替代的重要生产数据。
+> Hi0 Computer `0.4.0` 处于快速迭代的早期公开版本阶段，请勿在沙箱内长期存放不可替代的重要生产数据。
 
-- **macOS 暂不支持硬件 GPU 直通。** Apple `container` 尚未开放 VirtIO-GPU，macOS 下 Chromium WebGL 与重度 3D 渲染走软件光栅化（Windows 11 x64 走 WSL 2 `/dev/dxg` DirectX 12 GPU 加速）。
+- **自带 API Key（BYOK）。** 实时全双工语音需要 Gemini API Key（所有凭据仅加密保存在你本机密钥链/私有保险库，Hi0 不设云端代理或遥测）；文本与桌面操控支持 Gemini、OpenAI、Anthropic、OpenRouter、Ollama、LM Studio 及兼容中转站。
+- **macOS 暂不支持硬件 GPU 直通。** Apple `container` 尚未开放 VirtIO-GPU，macOS 下虚拟机内 Chromium WebGL 走软件光栅化（Windows 11 x64 走 WSL 2 `/dev/dxg` DirectX 12 GPU 加速）。
 - **纯 Wayland，不含 XWayland。** 仅支持 X11 的旧 Linux GUI 应用无法运行，请优先使用 Wayland 原生应用（Chromium、VS Code、LibreOffice、Inkscape、GIMP、Obsidian、Foot、Nautilus）或 Web 应用。
 - **Linux 宿主目前需从源码运行。** 预构建安装包当前提供 macOS（Apple Silicon）与 Windows 11（x64）。
 
@@ -177,13 +156,13 @@ pnpm hub:start                        # http://127.0.0.1:1108
 
 ```bash
 HI0_BUNDLE_RUNTIME=1 pnpm mac:build   # dist/Hi0.app
-pnpm mac:dmg                          # dist/Hi0-*.dmg
+pnpm mac:dmg                          # dist/Hi0-0.4.0.dmg
 ```
 
-运行类型检查、单元测试与设计系统校验：
+运行类型检查、单元测试、设计系统、死代码及发版契约校验：
 
 ```bash
-pnpm typecheck && pnpm test && pnpm design:check
+pnpm typecheck && pnpm test && pnpm design:check && pnpm deadcode:check && pnpm verify:release -- --offline
 ```
 
 ## 彻底卸载

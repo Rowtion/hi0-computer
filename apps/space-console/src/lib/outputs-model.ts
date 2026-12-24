@@ -215,6 +215,115 @@ export function getSnippetCacheSizeForTest(): number {
   return SNIPPET_CACHE.size;
 }
 
+const HI0_UI_SNIPPET_FENCE_RE = /```(?:hi0-ui|hi0_ui|hi0ui)[ \t]*\r?\n([\s\S]*?)(?:```|$)/i;
+
+function collectHi0UiPreviewLines(rawNode: unknown, out: string[], maxLines = 8): void {
+  if (!rawNode || typeof rawNode !== 'object' || out.length >= maxLines) return;
+  const node = rawNode as Record<string, unknown>;
+  const type = typeof node.type === 'string' ? node.type : '';
+
+  if (type === 'tabs' && Array.isArray(node.tabs)) {
+    const labels = node.tabs
+      .map((t) =>
+        t && typeof t === 'object' && typeof (t as Record<string, unknown>).label === 'string'
+          ? ((t as Record<string, unknown>).label as string).trim()
+          : '',
+      )
+      .filter(Boolean);
+    if (labels.length > 0) out.push(labels.join(' · '));
+    for (const tab of node.tabs) {
+      if (out.length >= maxLines) break;
+      if (tab && typeof tab === 'object' && Array.isArray((tab as Record<string, unknown>).children)) {
+        for (const child of (tab as Record<string, unknown>).children as unknown[]) {
+          collectHi0UiPreviewLines(child, out, maxLines);
+        }
+      }
+    }
+    return;
+  }
+
+  if (type === 'metric' && typeof node.label === 'string' && node.label.trim()) {
+    const val =
+      node.value !== undefined && node.value !== null ? String(node.value).trim() : '';
+    const unit = typeof node.unit === 'string' ? node.unit.trim() : '';
+    out.push(val ? `${node.label.trim()}: ${val}${unit ? ` ${unit}` : ''}` : node.label.trim());
+  } else if (
+    (type === 'slider' || type === 'toggle' || type === 'segmented' || type === 'select') &&
+    typeof node.label === 'string' &&
+    node.label.trim()
+  ) {
+    out.push(node.label.trim());
+  } else if (type === 'card' && typeof node.title === 'string' && node.title.trim()) {
+    out.push(node.title.trim());
+  } else if (type === 'table' && Array.isArray(node.columns)) {
+    const cols = node.columns
+      .map((c) =>
+        typeof c === 'string'
+          ? c.trim()
+          : c && typeof c === 'object' && typeof (c as Record<string, unknown>).label === 'string'
+            ? ((c as Record<string, unknown>).label as string).trim()
+            : '',
+      )
+      .filter(Boolean);
+    if (cols.length > 0) out.push(cols.join(' · '));
+  } else if (type === 'checklist' && Array.isArray(node.items)) {
+    for (const item of node.items) {
+      if (out.length >= maxLines) break;
+      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).label === 'string') {
+        const lbl = ((item as Record<string, unknown>).label as string).trim();
+        if (lbl) out.push(`• ${lbl}`);
+      }
+    }
+  } else if (type === 'text' && typeof node.content === 'string' && node.content.trim()) {
+    out.push(node.content.trim());
+  }
+
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (out.length >= maxLines) break;
+      collectHi0UiPreviewLines(child, out, maxLines);
+    }
+  }
+}
+
+/**
+ * Extracts a clean, human-readable text preview from saved deliverable files,
+ * converting ```hi0-ui declarative component JSON into readable summary lines
+ * so Outputs moodboard cards and sidebar thumbnails never leak raw JSON code syntax.
+ */
+export function formatOutputPreviewSnippet(rawContent: string, maxChars = 360): string {
+  if (!rawContent) return '';
+  const match = HI0_UI_SNIPPET_FENCE_RE.exec(rawContent);
+  if (!match) {
+    return rawContent.slice(0, maxChars);
+  }
+  const beforeFence = rawContent
+    .slice(0, match.index)
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^#+\s*/, '').trim())
+    .filter(Boolean);
+  const lines: string[] = [];
+  const jsonText = (match[1] ?? '').trim();
+  try {
+    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    if (typeof parsed.subtitle === 'string' && parsed.subtitle.trim()) {
+      lines.push(parsed.subtitle.trim());
+    }
+    if (parsed.root) {
+      collectHi0UiPreviewLines(parsed.root, lines, 8);
+    } else {
+      collectHi0UiPreviewLines(parsed, lines, 8);
+    }
+  } catch {
+    for (const m of jsonText.matchAll(/"(?:title|label|subtitle|content)"\s*:\s*"([^"\r\n]{2,120})"/g)) {
+      if (m[1]) lines.push(m[1].trim());
+      if (lines.length >= 6) break;
+    }
+  }
+  const merged = lines.length > 0 ? lines : beforeFence;
+  return merged.join('\n').slice(0, maxChars);
+}
+
 /**
  * Fetches text snippets for candidate outputs with bounded concurrency (max 4 in-flight).
  */
@@ -235,7 +344,10 @@ export async function fetchOutputSnippetsConcurrently(
         const res = await hubFetch(`/api/space/text?path=${encodeURIComponent(rel)}`);
         if (!res.ok || signal?.cancelled) continue;
         const body = (await res.json().catch(() => null)) as { ok?: boolean; content?: string } | null;
-        const text = body?.ok && typeof body.content === 'string' ? body.content.slice(0, 360) : '';
+        const text =
+          body?.ok && typeof body.content === 'string'
+            ? formatOutputPreviewSnippet(body.content, 360)
+            : '';
         setCachedSnippet(rel, cur.mtimeMs, text);
         if (!signal?.cancelled && text) {
           onSnippet(key, rel, text);

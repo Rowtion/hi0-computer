@@ -975,14 +975,36 @@ export function createWorkspacePreviewController(
     const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-    const cspHeader =
-      extraAncestors.length > 0
-        ? `frame-ancestors ${["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ')}`
+    const frameAncestorsList = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
+    const isHtmlResponse = resolved.mimeType.startsWith('text/html');
+    const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
+    // Security Gate (P1-S5): Confine HTML previews strictly to the isolated preview origin
+    // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes).
+    const cspHeader = isHtmlResponse
+      ? `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`
+      : extraAncestors.length > 0
+        ? `frame-ancestors ${frameAncestorsList}`
         : null;
+
+    const injectQuickLookEscapeBridge =
+      method === 'GET' &&
+      url.searchParams.get('hi0_ql') === '1' &&
+      resolved.mimeType.startsWith('text/html') &&
+      file.body !== undefined;
+    const responseBody = injectQuickLookEscapeBridge
+      ? Buffer.concat([
+          file.body!,
+          Buffer.from(
+            '\n<script>(function(){window.addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&window.parent&&window.parent!==window){try{window.parent.postMessage({type:"hi0-quicklook-escape"},"*")}catch(_){}}},false);})();</script>',
+            'utf8',
+          ),
+        ])
+      : file.body;
+    const responseLength = responseBody ? responseBody.byteLength : file.size;
 
     res.writeHead(200, {
       'Content-Type': resolved.mimeType,
-      'Content-Length': String(file.size),
+      'Content-Length': String(responseLength),
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
@@ -995,7 +1017,7 @@ export function createWorkspacePreviewController(
     if (method === 'HEAD') {
       res.end();
     } else {
-      res.end(file.body);
+      res.end(responseBody);
     }
     return true;
   };

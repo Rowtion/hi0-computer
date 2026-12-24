@@ -1559,7 +1559,8 @@ Exec={plain_bin} --foo %U
                         )
                         t_cli_send.start()
                         tun.settimeout(5.0)
-                        cli_received = bytearray()
+                        _, _, initial_body = head.partition(b"\r\n\r\n")
+                        cli_received = bytearray(initial_body)
                         while True:
                             part = tun.recv(65536)
                             if not part:

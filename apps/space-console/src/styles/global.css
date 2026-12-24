@@ -49,6 +49,24 @@ body,
   overscroll-behavior: none;
 }
 
+:root {
+  --hi0-macos-titlebar-inset: 0px;
+}
+
+:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) {
+  --hi0-macos-titlebar-inset: 28px;
+}
+
+:root[data-hi0-fullscreen='true'] {
+  --hi0-macos-titlebar-inset: 0px;
+}
+
+@media (display-mode: fullscreen) {
+  :root {
+    --hi0-macos-titlebar-inset: 0px;
+  }
+}
+
 body {
   position: fixed;
   inset: 0;

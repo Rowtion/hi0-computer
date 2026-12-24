@@ -14,7 +14,9 @@
  */
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
 import {
   existsSync,
   lstatSync,
@@ -83,6 +85,7 @@ const version = String(pkg.version || '').trim();
 await runCheck('Workspace dist artifacts present', async () => {
   const required = [
     'packages/protocol/dist/index.js',
+    'packages/hi0-managed-agent/dist/index.js',
     'packages/wland-hub/dist/index.js',
     'packages/wland-hub/dist/server.js',
     'packages/wland-hub/dist/workspace-preview.js',
@@ -114,6 +117,11 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
       `Info.plist CFBundleShortVersionString does not match ${version}`,
     );
 
+    assert.ok(
+      plist.includes('<key>NSMicrophoneUsageDescription</key>'),
+      'Info.plist missing NSMicrophoneUsageDescription for Live Duplex Voice',
+    );
+
     const bundledIndex = join(
       appBundleDir,
       'Contents/Resources/runtime/apps/space-console/dist/index.html',
@@ -122,8 +130,16 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
       appBundleDir,
       'Contents/Resources/runtime/packages/wland-hub/dist/firewall.sh',
     );
+    const bundledManagedAgent = join(
+      appBundleDir,
+      'Contents/Resources/runtime/packages/wland-hub/node_modules/@hi0/managed-agent/dist/index.js',
+    );
     assert.ok(existsSync(bundledIndex), 'Missing bundled space-console/dist/index.html inside Hi0.app');
     assert.ok(existsSync(bundledFw), 'Missing bundled firewall.sh inside Hi0.app');
+    assert.ok(
+      existsSync(bundledManagedAgent),
+      'Missing bundled @hi0/managed-agent/dist/index.js inside Hi0.app',
+    );
 
     assert.equal(
       sha256File(bundledIndex),
@@ -135,6 +151,11 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
       sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.sh')),
       'dist/Hi0.app contains stale firewall.sh — rerun pnpm mac:dmg',
     );
+    assert.equal(
+      sha256File(bundledManagedAgent),
+      sha256File(join(ROOT, 'packages/hi0-managed-agent/dist/index.js')),
+      'dist/Hi0.app contains stale @hi0/managed-agent build — rerun pnpm mac:dmg',
+    );
 
     const dangling = findDanglingSymlinks(join(appBundleDir, 'Contents/Resources/runtime'));
     assert.equal(dangling.length, 0, `Dangling symlinks in Hi0.app runtime: ${dangling.slice(0, 3).join(', ')}`);
@@ -142,6 +163,116 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
     const dmgStat = lstatSync(dmgPath);
     const sizeMb = (dmgStat.size / (1024 * 1024)).toFixed(1);
     return `${sizeMb} MB, 0 stale assets, 0 dangling symlinks`;
+  });
+
+  await runCheck('Bundled Hi0.app cli.js real boot under embedded Node', async () => {
+    const rtDir = join(appBundleDir, 'Contents/Resources/runtime');
+    const bundledNode = join(rtDir, 'node');
+    const bundledCli = join(rtDir, 'packages/wland-hub/dist/cli.js');
+    const bundledConsoleDist = join(rtDir, 'apps/space-console/dist');
+    assert.ok(existsSync(bundledNode), `Missing bundled node at ${bundledNode}`);
+    assert.ok(existsSync(bundledCli), `Missing bundled cli.js at ${bundledCli}`);
+
+    const port = await new Promise((resolvePort, rejectPort) => {
+      const s = createServer();
+      s.listen(0, '127.0.0.1', () => {
+        const addr = s.address();
+        const p = typeof addr === 'object' && addr ? addr.port : 0;
+        s.close(() => resolvePort(p));
+      });
+      s.on('error', rejectPort);
+    });
+    assert.ok(port > 0, 'Failed to allocate ephemeral port');
+
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'hi0-release-cli-boot-'));
+    const dataDir = join(tmpRoot, 'data');
+    const wsDir = join(tmpRoot, 'workspace');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+    const sessionToken = 'release-verify-session-token-0123456789abcdef';
+
+    const child = spawn(bundledNode, [bundledCli], {
+      env: {
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        HOME: tmpRoot,
+        HI0_HUB_PORT: String(port),
+        HI0_DATA_DIR: dataDir,
+        HI0_WORKSPACE_DIR: wsDir,
+        HI0_CONSOLE_DIST: bundledConsoleDist,
+        HI0_HUB_SESSION_TOKEN: sessionToken,
+        HI0_DISABLE_UPDATE_CHECK: '1',
+        HI0_NO_VM: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (d) => {
+      stdout += d.toString();
+    });
+    child.stderr?.on('data', (d) => {
+      stderr += d.toString();
+    });
+
+    try {
+      const deadline = Date.now() + 12_000;
+      let ready = false;
+      while (Date.now() < deadline) {
+        if (child.exitCode !== null) {
+          throw new Error(
+            `Bundled cli.js exited early (code=${child.exitCode})\nstdout=${stdout}\nstderr=${stderr}`,
+          );
+        }
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/api/health`);
+          if (r.ok) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // Retry until ready
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(ready, `Bundled cli.js timed out waiting for /api/health\nstdout=${stdout}\nstderr=${stderr}`);
+
+      const auth = { 'X-Hi0-Session-Token': sessionToken };
+      for (const [ep, needsAuth] of [
+        ['/', false],
+        ['/api/health', false],
+        ['/api/status', true],
+        ['/api/managed/status', true],
+        ['/api/managed/providers', true],
+        ['/api/system/bootstrap', true],
+        ['/api/space', true],
+        ['/api/desktop/customization', true],
+      ]) {
+        const res = await fetch(`http://127.0.0.1:${port}${ep}`, {
+          headers: needsAuth ? auth : {},
+        });
+        assert.equal(res.status, 200, `GET ${ep} failed with HTTP ${res.status}`);
+      }
+
+      const sessRes = await fetch(`http://127.0.0.1:${port}/api/managed/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ title: 'Release CLI Smoke' }),
+      });
+      assert.ok(
+        sessRes.status === 200 || sessRes.status === 201,
+        `POST /api/managed/sessions failed with HTTP ${sessRes.status}`,
+      );
+      const sessBody = await sessRes.json();
+      assert.ok(sessBody?.ok && sessBody?.session?.id, 'Expected created session ID');
+
+      return `port=${port}, 9 endpoints + SQLite session create verified`;
+    } finally {
+      child.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 250));
+      if (child.exitCode === null) child.kill('SIGKILL');
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 }
 
@@ -280,7 +411,14 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
       const r = await fetch(targetUrl, { headers: { Origin: 'null' } });
       assert.equal(r.status, 200, `Expected 200 for ${targetUrl} with Origin: null`);
       assert.equal(r.headers.get('cross-origin-resource-policy'), 'cross-origin');
-      assert.equal(r.headers.get('content-security-policy'), null);
+      const csp = r.headers.get('content-security-policy');
+      if (targetUrl === htmlUrl) {
+        assert.ok(csp && csp.includes(`connect-src ${st.previewOrigin}`), `Expected hardened preview CSP on HTML, got: ${csp}`);
+        assert.ok(csp.includes("form-action 'none'") && csp.includes("object-src 'none'"), `Expected form-action/object-src lockdown on HTML CSP: ${csp}`);
+        assert.match(csp, /frame-ancestors 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
+      } else {
+        assert.equal(csp, null);
+      }
     }
     const evilRes = await fetch(htmlUrl, { headers: { Origin: 'https://evil.example' } });
     assert.equal(evilRes.status, 403, 'Untrusted cross-origin must be 403');

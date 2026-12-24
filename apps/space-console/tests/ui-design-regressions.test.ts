@@ -210,6 +210,18 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
     }),
     'retry',
   );
+  assert.equal(
+    resolveOnboardingFromServer({
+      space: { ok: true, initialized: true },
+      status: {
+        ok: true,
+        vm: { waylandReady: false, vmRunning: false },
+        bootstrap: { phase: 'downloading', imagePresent: true },
+      },
+    }),
+    'open',
+    'Upgrading an existing image during downloading/verifying/importing must keep onboarding progress card open',
+  );
 
   // Onboarding CSS preserves Switch-2 circular orb toggles with >= 44px hit targets, :focus-visible ring,
   // top-safe flex centering (no top clipping), and zero blur / inner scrollbars
@@ -219,16 +231,27 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   assert.doesNotMatch(onboardingCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
   assert.doesNotMatch(onboardingCss, /\.hi0-os-ob__orb-grid\s*\{[^}]*overflow-y:\s*auto/i);
 
-  // Ready-state orb picker retires progress card, uses accessible role="checkbox" orb toggles,
-  // stops 450ms bootstrap poll on isReady, and preserves the 60fps WebGL liquid wave shader
-  const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+  // Ready-state v0.4 voice/brain card leads with Gemini Live Voice + optional secondary MCP app picker,
+  // preserves accessible role="checkbox" orb toggles, stops 450ms bootstrap poll on isReady, and keeps WebGL wave shader
+  const { ONBOARDING_QUICK_PROVIDERS } = await import('../src/onboarding/Hi0Onboarding');
+  assert.equal(ONBOARDING_QUICK_PROVIDERS[0]?.id, 'gemini');
+  assert.equal(ONBOARDING_QUICK_PROVIDERS[0]?.supportsLiveVoice, true);
+  assert.ok(ONBOARDING_QUICK_PROVIDERS.some((p) => p.id === 'openai'));
+  assert.ok(ONBOARDING_QUICK_PROVIDERS.some((p) => p.id === 'anthropic'));
+  assert.ok(ONBOARDING_QUICK_PROVIDERS.some((p) => p.id === 'openrouter'));
+  const onboardingSrc =
+    readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8') +
+    '\n' +
+    readFileSync(resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'), 'utf8');
   assert.doesNotMatch(onboardingSrc, /MCP Apps/);
   assert.doesNotMatch(onboardingSrc, /disabled=\{client\.connected/);
   assert.match(onboardingSrc, /WAVE_FS_SRC/);
   assert.match(onboardingSrc, /WaveBackgroundCanvas/);
   assert.match(onboardingSrc, /if \(!open \|\| !confirmed \|\| isReady\) return;/);
   assert.match(onboardingSrc, /role="checkbox"/);
+  assert.match(onboardingSrc, /role="radiogroup"/);
   assert.match(onboardingSrc, /connectConnectedSummary/);
+  assert.match(onboardingSrc, /\/api\/managed\/providers\/config/);
 
   // Empty Activity state shows clean text without the legacy green bullseye beacon icon,
   // and Settings tabs (McpSettingsSection / ResourcesSettingsSection) no longer live inside Activity
@@ -608,6 +631,30 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
     /frame-src\s+'self'\s+http:\/\/127\.0\.0\.1:\*\s+http:\/\/localhost:\*\s+http:\/\/hi0\.localhost:\*\s+http:\/\/\*\.hi0\.localhost:\*;/,
     'index.html CSP must allow local loopback and hi0.localhost Studio iframes',
   );
+  assert.match(
+    indexHtml,
+    /img-src[^;]*https:\/\/picsum\.photos\s+https:\/\/fastly\.picsum\.photos/,
+    'index.html CSP img-src must allow curated wallpapers from picsum.photos / fastly.picsum.photos',
+  );
+  assert.match(
+    indexHtml,
+    /connect-src[^;]*https:\/\/picsum\.photos\s+https:\/\/fastly\.picsum\.photos/,
+    'index.html CSP connect-src must allow curated wallpaper fetches from picsum.photos / fastly.picsum.photos',
+  );
+
+  const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  assert.match(
+    browserCss,
+    /\.hi0-browser-newtab__input:focus-visible\s*\{[^}]*outline:\s*none/,
+    'New Tab search input must suppress rectangular :focus-visible outline inside rounded pill',
+  );
+
+  const wlandStageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  assert.match(
+    wlandStageSrc,
+    /onSinkBeforeInputCapture/,
+    'WlandStage must deduplicate synthetic keydown + beforeinput insertText on wland IME sink',
+  );
 
   const qlSrc = readFileSync(
     resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
@@ -793,6 +840,7 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
   const narrowMedia = settingsCss.match(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
   assert.ok(narrowMedia, 'settings-macos.css must define @media (max-width: 720px)');
+  assert.match(narrowMedia[0], /\.hi0-macset__account-card\s*\{[^}]*width:\s*auto;/s);
   assert.match(narrowMedia[0], /\.hi0-macset__nav-item\s*\{[^}]*width:\s*auto;/s);
   assert.match(narrowMedia[0], /\.hi0-macset__main\s*\{[^}]*margin:\s*0 8px 8px;/s);
 
@@ -819,9 +867,30 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   const tickBody = motionSrc.slice(motionSrc.indexOf('const tick ='));
   assert.doesNotMatch(tickBody, /getComputedStyle/, 'MotionPrimitives must not call getComputedStyle inside rAF loop');
 
+  const orbSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
+  const ambientSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/LiveVoiceAmbientOverlay.tsx'), 'utf8');
+  assert.doesNotMatch(
+    orbSrc,
+    /WEBGL_lose_context|loseContext\(/,
+    'ZeroSpiritOrb must not call WEBGL_lose_context.loseContext() in useEffect cleanup (breaks React StrictMode remount)',
+  );
+  assert.doesNotMatch(
+    ambientSrc,
+    /WEBGL_lose_context|loseContext\(/,
+    'LiveVoiceAmbientOverlay must not call WEBGL_lose_context.loseContext() in useEffect cleanup (breaks React StrictMode remount)',
+  );
+
   const settingsModalSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
-  assert.match(settingsModalSrc, /<McpSettingsSection\b/);
+  assert.match(settingsModalSrc, /<ExternalAgentAccessRow\b/);
+  assert.doesNotMatch(
+    settingsModalSrc,
+    /<McpSettingsSection\b|settings\.section\.clients/,
+    'Settings must replace per-brand external client switchboard with single-row External Agent Access toggle',
+  );
   assert.match(settingsModalSrc, /<ResourcesSettingsSection\b/);
+  assert.doesNotMatch(settingsModalSrc, /settings\.cat\.resources/, 'Separate Compute & Network sidebar item is retired in favor of automatic dynamic VM ceiling');
+  const resourcesSectionSrc = readFileSync(resolve(consoleRoot, 'src/settings/ResourcesSettingsSection.tsx'), 'utf8');
+  assert.doesNotMatch(resourcesSectionSrc, /resourceQuota|workspaceDisk|memoryUsage|containerVcpu/, 'Manual CPU/RAM/disk quota UI is retired');
 
   const { shallowEqualApps } = await import('../src/stores/hub-status-store');
   const appA = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: false, pid: null }];
@@ -886,10 +955,14 @@ test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) i
   assert.match(nativeMgrSrc, /hi0-act-fullscreen/, 'Activity must open as a pure full-screen matte canvas');
 });
 
-test('Connected custom agents hide onboarding connect prompt box in Settings and Dynamic Island', () => {
-  const mcpSrc = readFileSync(resolve(consoleRoot, 'src/settings/McpSettingsSection.tsx'), 'utf8');
-  assert.match(mcpSrc, /const showConnectPrompt = !user\.lastSeenAt;/);
-  assert.match(mcpSrc, /\{showConnectPrompt \? \(\s*<div className="hi0-macset__group">\s*<div className="hi0-mcp-prompt-box">/);
+test('Connected custom agents hide onboarding connect prompt box in Dynamic Island and Settings uses single-row External Agent Access toggle', () => {
+  const extRowSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
+    'utf8',
+  );
+  assert.match(extRowSrc, /\/api\/system\/external-agent-access/);
+  assert.match(extRowSrc, /data-control="external-agent-access-switch"/);
+  assert.doesNotMatch(extRowSrc, /BUILTIN_AGENT_META|Claude Code.*Codex.*Grok/s);
 
   const connectViewSrc = readFileSync(
     resolve(consoleRoot, 'src/agent-island/DynamicIslandConnectView.tsx'),
@@ -901,9 +974,9 @@ test('Connected custom agents hide onboarding connect prompt box in Settings and
   );
 });
 
-test('Settings polish: no sidebar search, no duplicate firewall row, no brew uninstall hint, no MCP JSON card/actionCount badge, full workspace path, unified danger buttons, clean wallpaper/auto-theme preview', () => {
+test('Settings polish: no sidebar search, no duplicate firewall row, no brew uninstall hint, zero left icon boxes on preference rows, full workspace path, unified danger buttons, clean wallpaper/auto-theme preview', () => {
   const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
-  const mcpSrc = readFileSync(resolve(consoleRoot, 'src/settings/McpSettingsSection.tsx'), 'utf8');
+  const agentModelsSrc = readFileSync(resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'), 'utf8');
   const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
   const wpSrc = readFileSync(resolve(consoleRoot, 'src/settings/WallpaperSettingsSection.tsx'), 'utf8');
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
@@ -911,11 +984,12 @@ test('Settings polish: no sidebar search, no duplicate firewall row, no brew uni
   assert.doesNotMatch(settingsSrc, /SEARCH_INDEX|hi0-macset__search/);
   assert.doesNotMatch(settingsSrc, /settings\.security\.outboundFirewall/);
   assert.doesNotMatch(settingsSrc, /maxWidth:\s*220/);
+  assert.doesNotMatch(settingsSrc, /hi0-macset__cat-icon/, 'Linear preference rows must omit redundant left icon boxes');
+  assert.doesNotMatch(agentModelsSrc, /hi0-macset__cat-icon/, 'Account & Models rows must omit redundant left icon boxes');
   assert.match(settingsSrc, /variant=\{browserClearStatus === 'done' \? 'secondary' : 'danger'\}/);
   assert.match(settingsSrc, /hi0-macset__theme-half--light/);
   assert.match(settingsSrc, /hi0-macset__theme-half--dark/);
 
-  assert.doesNotMatch(mcpSrc, /standardConfigTitle|otherSupportedSection|settings\.mcp\.actionCount/);
   assert.doesNotMatch(uninstallSrc, /appleContainerUninstallCommand|uninstallEngineHint/);
   assert.match(wpSrc, /CURATED_PHOTOS/);
 
@@ -925,66 +999,7 @@ test('Settings polish: no sidebar search, no duplicate firewall row, no brew uni
   assert.match(settingsCss, /\.hi0-macset__theme-half--dark[\s\S]*clip-path:\s*inset\(0 0 0 50%\)/);
 });
 
-test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, UIArc ExpandingSearch, and Launcher tile menu gating', async () => {
-  const { computeMoodboardOverviewLayout, computeMoodboardFolderLayout } = await import(
-    '../src/lib/outputs-moodboard-layout'
-  );
-  const { t } = await import('../src/i18n');
-
-  const now = Date.now();
-  const sampleOutputs = [
-    {
-      path: 'out/model.xlsx',
-      name: 'model.xlsx',
-      title: 'Q1-Q4 SaaS Revenue Model',
-      area: 'out' as const,
-      size: 5600,
-      mtimeMs: now - 1000,
-      isDirectory: false,
-      ownerDisplayName: 'Antigravity',
-      ownerColor: '#10b981',
-    },
-    {
-      path: 'out/chart.png',
-      name: 'chart.png',
-      title: 'Tech Trends Chart',
-      area: 'out' as const,
-      size: 181_000,
-      mtimeMs: now - 2000,
-      isDirectory: false,
-      ownerDisplayName: 'Antigravity',
-      ownerColor: '#10b981',
-    },
-    {
-      path: 'out/report.md',
-      name: 'report.md',
-      title: 'Daily Tech Brief',
-      area: 'out' as const,
-      size: 4200,
-      mtimeMs: now - 3000,
-      isDirectory: false,
-    },
-    {
-      path: 'out/dashboard.html',
-      name: 'dashboard.html',
-      title: 'Interactive Board',
-      area: 'out' as const,
-      size: 14_000,
-      mtimeMs: now - 4000,
-      isDirectory: false,
-    },
-  ];
-
-  const overview = computeMoodboardOverviewLayout(sampleOutputs, t);
-  assert.equal(overview.recentCards.length, 4);
-  assert.equal(overview.folders.length, 4);
-  const maxRecentRight = Math.max(...overview.recentCards.map((c) => c.x + c.width));
-  const minFolderLeft = Math.min(...overview.folders.map((f) => f.x));
-  assert.ok(minFolderLeft > maxRecentRight, 'Category folders must sit to the right of recent output cards');
-
-  const folderLayout = computeMoodboardFolderLayout(sampleOutputs);
-  assert.equal(folderLayout.cards.length, 4);
-
+test('Unified Task History panel, Quick Look metadata card, XLSX preview, and Launcher tile menu gating', async () => {
   // Unified Quick Look metadata card above standalone content + XLSX endpoint + zero embedded card headers
   const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
   assert.match(qlSrc, /\/api\/space\/spreadsheet/);
@@ -992,20 +1007,13 @@ test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, 
   assert.match(qlSrc, /hi0-ql-meta-ext/);
   assert.doesNotMatch(qlSrc, /hi0-ql-card__hdr/);
 
-  // UIArc ExpandingSearch exported from src/ui and used inside full-screen SpaceOutputsBoard
-  const uiIndexSrc = readFileSync(resolve(consoleRoot, 'src/ui/index.tsx'), 'utf8');
-  assert.match(uiIndexSrc, /export function ExpandingSearch\b/);
-
-  const boardSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceOutputsBoard.tsx'), 'utf8');
-  assert.match(boardSrc, /<ExpandingSearch\b/);
-  assert.match(boardSrc, /hi0-mb-fullscreen/);
-  assert.match(boardSrc, /hi0-mb-folder__flap/);
-  assert.match(boardSrc, /hi0-mb-center-dock/);
-  assert.match(boardSrc, /\/api\/space\/preview-url/);
-  assert.match(boardSrc, /hi0-mb-card__web-iframe/);
-  assert.match(boardSrc, /sandbox="allow-scripts"/);
-  assert.doesNotMatch(boardSrc, /hi0-mb-title-pill|hi0-mb-card__actions/);
-  assert.doesNotMatch(boardSrc, /color-palette|swatch/i);
+  // Unified full-screen Historical Tasks panel replaces the old Outputs Moodboard and links task outputs to Quick Look
+  const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
+  assert.match(nativeMgrSrc, /hi0-act-fullscreen__brand/);
+  assert.doesNotMatch(nativeMgrSrc, /hi0-act-fullscreen__switcher/);
+  const detailSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'), 'utf8');
+  assert.match(detailSrc, /hi0-msess__deliverables/);
+  assert.match(detailSrc, /parseManagedToolTrace/);
 
   const esCss = readFileSync(
     resolve(consoleRoot, 'src/components/arc/expanding-search/expanding-search.module.css'),

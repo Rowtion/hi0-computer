@@ -1,3 +1,4 @@
+import AVFoundation
 import Cocoa
 import Darwin
 import WebKit
@@ -18,23 +19,32 @@ private struct ShellStrings {
     let copy: String
     let paste: String
     let selectAll: String
+    let viewMenu: String
+    let enterFullScreen: String
+    let windowMenu: String
+    let minimize: String
+    let zoom: String
     let quitConfirmTitle: String
     let quitConfirmMessage: String
     let quitConfirmAction: String
     let cancel: String
 
-    static func forLocale(_ locale: String) -> ShellStrings {
+    static func forLocale(
+        _ locale: String,
+        appName: String = "Hi0 Computer",
+        isExternalHub: Bool = false
+    ) -> ShellStrings {
         switch locale {
         case "zh-Hans":
             return ShellStrings(
                 openSpace: "打开 Hi0 窗口",
                 hideWindow: "隐藏 Hi0 窗口",
-                runtimeRunning: "后台运行中",
-                runtimeStarting: "正在启动后台服务…",
-                bootStarting: "正在启动本地服务…",
+                runtimeRunning: isExternalHub ? "已连接外部预览服务" : "后台运行中",
+                runtimeStarting: isExternalHub ? "正在连接预览服务…" : "正在启动后台服务…",
+                bootStarting: isExternalHub ? "正在连接预览服务…" : "正在启动本地服务…",
                 openInBrowser: "在浏览器中打开",
                 reload: "重新加载",
-                quitHi0: "退出 Hi0 Computer",
+                quitHi0: "退出 \(appName)",
                 editMenu: "编辑",
                 undo: "撤销",
                 redo: "重做",
@@ -42,8 +52,15 @@ private struct ShellStrings {
                 copy: "拷贝",
                 paste: "粘贴",
                 selectAll: "全选",
-                quitConfirmTitle: "确定退出 Hi0 Computer 吗？",
-                quitConfirmMessage: "后台容器和任务将会停止。",
+                viewMenu: "显示",
+                enterFullScreen: "进入全屏幕",
+                windowMenu: "窗口",
+                minimize: "最小化",
+                zoom: "缩放",
+                quitConfirmTitle: "确定退出 \(appName) 吗？",
+                quitConfirmMessage: isExternalHub
+                    ? "预览窗口将关闭，外部预览服务将继续保持运行。"
+                    : "后台容器和任务将会停止。",
                 quitConfirmAction: "退出",
                 cancel: "取消"
             )
@@ -51,12 +68,12 @@ private struct ShellStrings {
             return ShellStrings(
                 openSpace: "Open Hi0 Window",
                 hideWindow: "Hide Hi0 Window",
-                runtimeRunning: "Running in Background",
-                runtimeStarting: "Starting Background Service…",
-                bootStarting: "Starting local service…",
+                runtimeRunning: isExternalHub ? "Attached to External Preview" : "Running in Background",
+                runtimeStarting: isExternalHub ? "Connecting to Preview Service…" : "Starting Background Service…",
+                bootStarting: isExternalHub ? "Connecting to preview service…" : "Starting local service…",
                 openInBrowser: "Open in Browser",
                 reload: "Reload",
-                quitHi0: "Quit Hi0 Computer",
+                quitHi0: "Quit \(appName)",
                 editMenu: "Edit",
                 undo: "Undo",
                 redo: "Redo",
@@ -64,8 +81,15 @@ private struct ShellStrings {
                 copy: "Copy",
                 paste: "Paste",
                 selectAll: "Select All",
-                quitConfirmTitle: "Quit Hi0 Computer?",
-                quitConfirmMessage: "Active background tasks and container session will stop.",
+                viewMenu: "View",
+                enterFullScreen: "Enter Full Screen",
+                windowMenu: "Window",
+                minimize: "Minimize",
+                zoom: "Zoom",
+                quitConfirmTitle: "Quit \(appName)?",
+                quitConfirmMessage: isExternalHub
+                    ? "The preview window will close while the external preview service keeps running."
+                    : "Active background tasks and container session will stop.",
                 quitConfirmAction: "Quit",
                 cancel: "Cancel"
             )
@@ -85,14 +109,85 @@ private let hi0MarkSVG = #"""
 <svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="132 132 760 760" fill="none" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M 452.5 184.1 A 27.0 27.0 0 0 1 472.4 181.9 L 753.9 259.7 A 26.0 26.0 0 0 1 773.0 284.8 L 773.0 304.6 A 6.0 6.0 0 0 0 777.2 310.3 L 800.0 317.6 A 20.0 20.0 0 0 1 814.0 336.6 L 814.0 524.6 A 22.0 22.0 0 0 1 804.7 542.6 L 772.1 565.5 A 5.0 5.0 0 0 0 770.0 569.6 L 770.0 573.3 A 5.0 5.0 0 0 0 773.6 578.1 L 799.7 585.8 A 20.0 20.0 0 0 1 814.0 604.9 L 814.0 664.4 A 22.0 22.0 0 0 1 804.4 682.5 L 576.2 838.0 A 26.0 26.0 0 0 1 554.1 841.4 L 227.1 743.1 A 24.0 24.0 0 0 1 210.0 720.2 L 210.0 695.0 A 22.0 22.0 0 0 1 216.3 679.6 L 296.7 597.4 A 22.0 22.0 0 0 1 316.6 591.2 L 351.1 597.9 A 5.0 5.0 0 0 0 357.0 592.9 L 357.0 584.7 A 5.0 5.0 0 0 0 353.5 579.9 L 320.5 569.5 A 25.0 25.0 0 0 1 303.0 545.7 L 303.0 278.4 A 24.0 24.0 0 0 1 315.7 257.2 Z M 374.5 322.8 C 420.2 328.0 526.8 360.0 572.5 382.2 C 589.9 387.4 600.5 401.2 600.5 418.6 C 606.0 453.7 606.0 542.8 600.5 574.6 C 600.5 592.0 589.9 599.4 572.5 594.2 C 526.8 589.0 420.2 557.0 374.5 534.8 C 357.1 529.6 346.5 515.8 346.5 498.4 C 341.0 463.3 341.0 374.2 346.5 342.4 C 346.5 325.0 357.1 317.6 374.5 322.8 Z M 318.3 689.3 A 7.5 7.5 0 0 1 325.9 687.3 L 465.1 729.1 A 6.6 6.6 0 0 1 467.9 740.0 L 462.2 745.9 A 7.5 7.5 0 0 1 454.6 747.9 L 315.4 706.1 A 6.6 6.6 0 0 1 312.6 695.2 Z M 559.2 694.9 A 5.5 5.5 0 0 1 564.7 693.5 L 586.8 700.1 A 5.5 5.5 0 0 1 589.2 709.2 L 576.8 721.9 A 5.5 5.5 0 0 1 571.3 723.3 L 549.2 716.7 A 5.5 5.5 0 0 1 546.8 707.6 Z M 432.0 425.8 L 432.0 464.8 C 432.0 475.2 423.5 481.2 413.0 478.1 C 402.5 474.9 394.0 463.8 394.0 453.3 L 394.0 414.3 C 394.0 403.9 402.5 397.9 413.0 401.1 C 423.5 404.2 432.0 415.3 432.0 425.8 Z M 544.5 459.5 L 544.5 498.5 C 544.5 509.0 536.0 514.9 525.5 511.8 C 515.0 508.7 506.5 497.6 506.5 487.1 L 506.5 448.1 C 506.5 437.6 515.0 431.7 525.5 434.8 C 536.0 437.9 544.5 449.0 544.5 459.5 Z" /></svg>
 """#
 
-private func resolveHi0DataDir() -> URL {
+private func resolveAppBundleId() -> String {
+    let raw = (Bundle.main.bundleIdentifier ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return raw.isEmpty ? "app.hi0.space" : raw
+}
+
+private func resolveAppDisplayName() -> String {
+    for key in ["CFBundleDisplayName", "CFBundleName"] {
+        if let val = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !val.isEmpty {
+            return val
+        }
+    }
+    return "Hi0 Computer"
+}
+
+private func isLSUIElementBundle() -> Bool {
+    if let b = Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool {
+        return b
+    }
+    if let n = Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? NSNumber {
+        return n.boolValue
+    }
+    if let s = (Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased(),
+       !s.isEmpty {
+        return s != "false" && s != "0" && s != "no"
+    }
+    return true
+}
+
+private struct ResolvedHi0DataDir {
+    let url: URL
+    let isCustomOverride: Bool
+}
+
+private func resolveHi0DataDirInfo() -> ResolvedHi0DataDir {
+    let defaultURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Hi0")
+        .standardizedFileURL
     if let envDataDir = ProcessInfo.processInfo.environment["HI0_DATA_DIR"]?
         .trimmingCharacters(in: .whitespacesAndNewlines),
        !envDataDir.isEmpty {
-        return URL(fileURLWithPath: envDataDir)
+        let expanded = (envDataDir as NSString).expandingTildeInPath
+        let resolved = URL(fileURLWithPath: expanded).standardizedFileURL
+        return ResolvedHi0DataDir(url: resolved, isCustomOverride: resolved.path != defaultURL.path)
+    }
+    if let plistDataDir = (Bundle.main.object(forInfoDictionaryKey: "HI0DataDir") as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+       !plistDataDir.isEmpty {
+        let expanded = (plistDataDir as NSString).expandingTildeInPath
+        let resolved = URL(fileURLWithPath: expanded).standardizedFileURL
+        return ResolvedHi0DataDir(url: resolved, isCustomOverride: resolved.path != defaultURL.path)
+    }
+    return ResolvedHi0DataDir(url: defaultURL, isCustomOverride: false)
+}
+
+private func resolveHi0DataDir() -> URL {
+    resolveHi0DataDirInfo().url
+}
+
+private func resolveHi0LogDir() -> URL {
+    let info = resolveHi0DataDirInfo()
+    if info.isCustomOverride {
+        return info.url.appendingPathComponent("logs")
     }
     return FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Hi0")
+        .appendingPathComponent("Library/Logs/Hi0")
+}
+
+private func formatPathForUserDisplay(_ url: URL) -> String {
+    let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+    let targetPath = url.standardizedFileURL.path
+    if targetPath.hasPrefix(homePath + "/") {
+        return "~" + String(targetPath.dropFirst(homePath.count))
+    }
+    return targetPath
 }
 
 @_silgen_name("flock")
@@ -102,7 +197,9 @@ private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 /// Prevents a second launch from SIGTERM/SIGKILLing the first instance's Hub; instead notifies
 /// and focuses the running instance and exits cleanly.
 final class SingleInstanceLock {
-    static let activateNotificationName = Notification.Name("app.hi0.space.activateInstance")
+    static var activateNotificationName: Notification.Name {
+        Notification.Name("\(resolveAppBundleId()).activateInstance")
+    }
 
     private var fd: Int32
     let lockPath: String
@@ -182,7 +279,7 @@ final class SingleInstanceLock {
             running.activate(options: [.activateAllWindows])
             return
         }
-        let bundleId = Bundle.main.bundleIdentifier ?? "app.hi0.space"
+        let bundleId = resolveAppBundleId()
         for running in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
             where running.processIdentifier != selfPid {
             running.activate(options: [.activateAllWindows])
@@ -194,7 +291,7 @@ final class SingleInstanceLock {
 /// Asynchronous size-rotating shell logger backed by a serial background queue and cached
 /// ISO-8601 formatter (never blocks the AppKit main thread on disk I/O).
 private final class RotatingFileLogger: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "app.hi0.shell.logger", qos: .utility)
+    private let queue: DispatchQueue
     private let formatter: ISO8601DateFormatter
     private let logDir: URL
     private let logFile: URL
@@ -204,9 +301,9 @@ private final class RotatingFileLogger: @unchecked Sendable {
     private var currentSize: UInt64 = 0
 
     init(fileName: String = "hi0-shell.log", maxBytes: UInt64 = 5 * 1024 * 1024) {
+        self.queue = DispatchQueue(label: "\(resolveAppBundleId()).shell.logger", qos: .utility)
         self.formatter = ISO8601DateFormatter()
-        self.logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Hi0")
+        self.logDir = resolveHi0LogDir()
         self.logFile = logDir.appendingPathComponent(fileName)
         self.backupFile = logDir.appendingPathComponent("\(fileName).1")
         self.maxBytes = maxBytes
@@ -302,14 +399,109 @@ private struct ShellWakeCommand: Decodable {
     let sessionKey: String?
 }
 
+private final class FullBleedWindow: NSWindow {
+    var isTransitioningOrInFullScreen = false
+
+    override var contentLayoutRect: NSRect {
+        if isTransitioningOrInFullScreen || styleMask.contains(.fullScreen) {
+            return NSRect(origin: .zero, size: frame.size)
+        }
+        return super.contentLayoutRect
+    }
+
+    override func contentRect(forFrameRect frameRect: NSRect) -> NSRect {
+        if isTransitioningOrInFullScreen || styleMask.contains(.fullScreen) {
+            return NSRect(origin: .zero, size: frameRect.size)
+        }
+        return super.contentRect(forFrameRect: frameRect)
+    }
+}
+
+private final class FullBleedWebView: WKWebView {
+    override var safeAreaInsets: NSEdgeInsets {
+        NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    }
+
+    override var safeAreaRect: NSRect {
+        bounds
+    }
+}
+
+private final class FullBleedContainerView: NSView {
+    weak var hostedWebView: WKWebView?
+    var onEffectiveAppearanceChanged: (() -> Void)?
+
+    override var safeAreaInsets: NSEdgeInsets {
+        NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    }
+
+    override var safeAreaRect: NSRect {
+        bounds
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChanged?()
+    }
+
+    override func layout() {
+        super.layout()
+        if let webView = hostedWebView, webView.frame != bounds {
+            webView.frame = bounds
+        }
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        hostedWebView?.frame = bounds
+    }
+}
+
+private struct ExternalHubConfig {
+    let baseURL: URL
+    let host: String
+    let port: Int
+    let inlineSessionToken: String?
+    let inlineViewerToken: String?
+}
+
+private enum ExternalHubAuthKind {
+    case noAuth
+    case sessionToken(String)
+    case inlineViewerToken(String)
+    case mintedViewerToken(token: String, mcpSessionId: String?, bearerToken: String, userId: String)
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private static let cloudCanvasColor = NSColor(
+        srgbRed: 249.0 / 255.0,
+        green: 249.0 / 255.0,
+        blue: 250.0 / 255.0,
+        alpha: 1.0
+    )
+    private static let abyssCanvasColor = NSColor(
+        srgbRed: 5.0 / 255.0,
+        green: 7.0 / 255.0,
+        blue: 10.0 / 255.0,
+        alpha: 1.0
+    )
+    private static let dynamicShellBgColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? AppDelegate.abyssCanvasColor
+            : AppDelegate.cloudCanvasColor
+    }
+
     private let singleInstanceLock: SingleInstanceLock
     private let logger = RotatingFileLogger()
+    private let appDisplayName: String = resolveAppDisplayName()
+    private let isAccessoryUIElement: Bool = isLSUIElementBundle()
+    private let dataDirInfo: ResolvedHi0DataDir = resolveHi0DataDirInfo()
     private var activateObserver: NSObjectProtocol?
     private var isShowingQuitAlert = false
-    private var window: NSWindow!
+    private var window: FullBleedWindow!
+    private var containerView: FullBleedContainerView!
     private var unifiedToolbar: NSToolbar?
-    private var webView: WKWebView!
+    private var webView: FullBleedWebView!
     private var hubProcess: Process?
     private var hubStdinPipe: Pipe?
     private var hubStdoutPipe: Pipe?
@@ -324,13 +516,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusBrowserItem: NSMenuItem?
     private var statusReloadItem: NSMenuItem?
     private var statusQuitItem: NSMenuItem?
-    private var hubPort: Int = Int(ProcessInfo.processInfo.environment["HI0_HUB_PORT"] ?? "") ?? 1108
-    private var hubURL: URL { URL(string: "http://127.0.0.1:\(hubPort)")! }
+    private let externalHubConfig: ExternalHubConfig?
+    private let invalidExternalHubReason: String?
+    private let isExternalHubMode: Bool
+    private var externalHubAuth: ExternalHubAuthKind?
+    private var isResolvingExternalHubAuth = false
+    private var hubHost: String
+    private var hubPort: Int
+    private var hubURL: URL { URL(string: "http://\(hubHost):\(hubPort)")! }
     private var hubAuthURL: URL {
-        URL(string: "http://127.0.0.1:\(hubPort)/?sessionToken=\(hubSessionToken)") ?? hubURL
+        if isExternalHubMode {
+            return buildExternalHubEntryURL(for: externalHubAuth ?? .noAuth)
+        }
+        var comps = URLComponents(url: hubURL, resolvingAgainstBaseURL: false)
+        comps?.path = "/"
+        comps?.queryItems = [URLQueryItem(name: "sessionToken", value: hubSessionToken)]
+        return comps?.url ?? hubURL
     }
     private var hubBrowserAuthURL: URL {
-        URL(string: "http://127.0.0.1:\(hubPort)/?sessionToken=\(hubSessionToken)") ?? hubURL
+        hubAuthURL
     }
     private let hubSessionToken: String
     private let hasExternalSessionToken: Bool
@@ -345,9 +549,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let hideUnloadGraceSeconds: TimeInterval = 60.0
     private var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first)
 
+    private var shellStrings: ShellStrings {
+        ShellStrings.forLocale(currentLocale, appName: appDisplayName, isExternalHub: isExternalHubMode)
+    }
+
+    private var isIsolatedPreviewInstance: Bool {
+        dataDirInfo.isCustomOverride || resolveAppBundleId() != "app.hi0.space"
+    }
+
     init(singleInstanceLock: SingleInstanceLock) {
         self.singleInstanceLock = singleInstanceLock
-        if let envToken = ProcessInfo.processInfo.environment["HI0_HUB_SESSION_TOKEN"]?
+        let env = ProcessInfo.processInfo.environment
+        if let envToken = env["HI0_HUB_SESSION_TOKEN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !envToken.isEmpty {
             self.hubSessionToken = envToken
@@ -356,7 +569,185 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.hubSessionToken = AppDelegate.generateHubSessionToken()
             self.hasExternalSessionToken = false
         }
+
+        let resolvedExternal = AppDelegate.resolveExternalHubSetting(environment: env)
+        self.externalHubConfig = resolvedExternal.config
+        self.invalidExternalHubReason = resolvedExternal.invalidReason
+        self.isExternalHubMode = resolvedExternal.config != nil || resolvedExternal.invalidReason != nil
+
+        if let ext = resolvedExternal.config {
+            self.hubHost = ext.host
+            self.hubPort = ext.port
+        } else {
+            self.hubHost = "127.0.0.1"
+            let dataInfo = resolveHi0DataDirInfo()
+            let isolatedPreview = dataInfo.isCustomOverride || resolveAppBundleId() != "app.hi0.space"
+            self.hubPort = AppDelegate.resolveStandaloneHubPort(
+                environment: env,
+                isolatedPreview: isolatedPreview
+            )
+        }
         super.init()
+    }
+
+    private static func resolveExternalHubSetting(
+        environment: [String: String]
+    ) -> (config: ExternalHubConfig?, invalidReason: String?) {
+        let rawCandidate: String?
+        if let envRaw = environment["HI0_EXTERNAL_HUB_URL"] {
+            let trimmed = envRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if trimmed.isEmpty || lower == "0" || lower == "false" || lower == "none" {
+                return (nil, nil)
+            }
+            rawCandidate = trimmed
+        } else if let envPort = (environment["HI0_PORT"] ?? environment["HI0_HUB_PORT"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !envPort.isEmpty {
+            // Explicit HI0_PORT / HI0_HUB_PORT without HI0_EXTERNAL_HUB_URL forces standalone mode
+            return (nil, nil)
+        } else if let plistRaw = (Bundle.main.object(forInfoDictionaryKey: "HI0ExternalHubURL") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !plistRaw.isEmpty {
+            rawCandidate = plistRaw
+        } else {
+            rawCandidate = nil
+        }
+
+        guard let raw = rawCandidate else {
+            return (nil, nil)
+        }
+        guard let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http",
+              let rawHost = comps.host?.lowercased(),
+              rawHost == "127.0.0.1" || rawHost == "localhost" else {
+            return (
+                nil,
+                "External preview Hub URL must use http://127.0.0.1:<port> or http://localhost:<port>."
+            )
+        }
+        let port = comps.port ?? 80
+        guard (1...65535).contains(port), port != 17700 else {
+            return (
+                nil,
+                "External preview Hub port must be a valid loopback port and must never use protected production port 17700."
+            )
+        }
+        let inlineSession = comps.queryItems?
+            .first(where: { $0.name == "sessionToken" })?
+            .value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let inlineViewer = (
+            comps.queryItems?.first(where: { $0.name == "viewerToken" })?.value
+            ?? comps.queryItems?.first(where: { $0.name == "token" })?.value
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var baseComps = URLComponents()
+        baseComps.scheme = "http"
+        baseComps.host = rawHost
+        baseComps.port = port
+        guard let baseURL = baseComps.url else {
+            return (nil, "Malformed external preview Hub URL.")
+        }
+        return (
+            ExternalHubConfig(
+                baseURL: baseURL,
+                host: rawHost,
+                port: port,
+                inlineSessionToken: (inlineSession?.isEmpty == false) ? inlineSession : nil,
+                inlineViewerToken: (inlineViewer?.isEmpty == false) ? inlineViewer : nil
+            ),
+            nil
+        )
+    }
+
+    private static func resolveStandaloneHubPort(
+        environment: [String: String],
+        isolatedPreview: Bool
+    ) -> Int {
+        var requestedPort: Int?
+        if let rawPort = environment["HI0_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPort.isEmpty,
+           let parsed = Int(rawPort) {
+            requestedPort = parsed
+        } else if let rawHubPort = environment["HI0_HUB_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawHubPort.isEmpty,
+                  let parsed = Int(rawHubPort) {
+            requestedPort = parsed
+        } else if let plistNum = Bundle.main.object(forInfoDictionaryKey: "HI0Port") as? NSNumber {
+            requestedPort = plistNum.intValue
+        } else if let plistStr = (Bundle.main.object(forInfoDictionaryKey: "HI0Port") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !plistStr.isEmpty,
+                  let parsed = Int(plistStr) {
+            requestedPort = parsed
+        }
+
+        if let port = requestedPort {
+            if (1...65535).contains(port) && port != 17700 && (!isolatedPreview || port != 1108) {
+                return port
+            }
+            return pickIsolatedFreeLocalPort() ?? 17789
+        }
+        if isolatedPreview {
+            return pickIsolatedFreeLocalPort() ?? 17789
+        }
+        return 1108
+    }
+
+    private static func pickIsolatedFreeLocalPort() -> Int? {
+        for _ in 0..<8 {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0 else { continue }
+            var boundAddr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &len)
+                }
+            }
+            guard nameRes == 0 else { continue }
+            let candidate = Int(UInt16(bigEndian: boundAddr.sin_port))
+            if candidate > 0 && candidate != 17700 && candidate != 1108 {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func buildExternalHubEntryURL(for auth: ExternalHubAuthKind) -> URL {
+        var comps = URLComponents(url: hubURL, resolvingAgainstBaseURL: false)
+        comps?.path = "/"
+        switch auth {
+        case .noAuth:
+            comps?.queryItems = nil
+        case .sessionToken(let tok):
+            comps?.queryItems = [URLQueryItem(name: "sessionToken", value: tok)]
+        case .inlineViewerToken(let tok):
+            comps?.queryItems = [
+                URLQueryItem(name: "mcp", value: "1"),
+                URLQueryItem(name: "token", value: tok)
+            ]
+        case .mintedViewerToken(let tok, _, _, _):
+            comps?.queryItems = [
+                URLQueryItem(name: "mcp", value: "1"),
+                URLQueryItem(name: "token", value: tok)
+            ]
+        }
+        return comps?.url ?? hubURL
     }
 
     static func generateHubSessionToken() -> String {
@@ -415,6 +806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         setupStatusItem()
 
         let config = WKWebViewConfiguration()
+        config.mediaTypesRequiringUserActionForPlayback = []
         #if DEBUG
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         #else
@@ -508,8 +900,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
           };
           var markShell = function() {
-            if (document.documentElement) {
-              document.documentElement.dataset.hi0Shell = 'macos';
+            var root = document.documentElement;
+            if (root) {
+              root.dataset.hi0Shell = 'macos';
+              if (!root.dataset.hi0Fullscreen) {
+                root.dataset.hi0Fullscreen = 'false';
+                root.style.setProperty('--hi0-macos-titlebar-inset', '28px');
+              }
             }
           };
           markShell();
@@ -533,26 +930,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         )
         config.userContentController = userContent
 
-        webView = WKWebView(frame: .zero, configuration: config)
+        let initialRect = NSRect(x: 0, y: 0, width: 1360, height: 880)
+        webView = FullBleedWebView(frame: initialRect, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = false
+        webView.autoresizingMask = [.width, .height]
+        webView.wantsLayer = true
         webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
 
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 880),
+        containerView = FullBleedContainerView(frame: initialRect)
+        containerView.wantsLayer = true
+        containerView.autoresizingMask = [.width, .height]
+        containerView.hostedWebView = webView
+        containerView.onEffectiveAppearanceChanged = { [weak self] in
+            self?.syncShellBackgroundLayers()
+        }
+        containerView.addSubview(webView)
+
+        window = FullBleedWindow(
+            contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.delegate = self
         window.isReleasedWhenClosed = false
-        window.backgroundColor = NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(srgbRed: 5.0 / 255.0, green: 7.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
-                : NSColor(srgbRed: 249.0 / 255.0, green: 249.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
-        }
-        window.title = "Hi0 Computer"
+        window.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
+        window.backgroundColor = AppDelegate.dynamicShellBgColor
+        window.title = appDisplayName
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
@@ -562,12 +969,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.toolbarStyle = .unified
         window.minSize = NSSize(width: 960, height: 640)
         window.center()
-        window.contentView = webView
+        window.contentView = containerView
+        syncShellBackgroundLayers()
 
         if showWindowOnLaunch {
             showMainWindow()
         }
         ensureHubAndLoad()
+    }
+
+    private func resolvedCanvasColor() -> NSColor {
+        let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? AppDelegate.abyssCanvasColor
+            : AppDelegate.cloudCanvasColor
+    }
+
+    private func syncShellBackgroundLayers() {
+        let solid = resolvedCanvasColor()
+        window?.backgroundColor = AppDelegate.dynamicShellBgColor
+        webView?.underPageBackgroundColor = solid
+        var resolvedCG: CGColor = solid.cgColor
+        let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        appearance.performAsCurrentDrawingAppearance {
+            resolvedCG = solid.cgColor
+        }
+        containerView?.layer?.backgroundColor = resolvedCG
+        webView?.layer?.backgroundColor = resolvedCG
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -584,24 +1012,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return false
     }
 
+    private func syncFullScreenStateToDOM(_ isFullScreen: Bool) {
+        let fsLiteral = isFullScreen ? "true" : "false"
+        let insetLiteral = isFullScreen ? "0px" : "28px"
+        let js = """
+        (function() {
+          var r = document.documentElement;
+          if (!r) return;
+          r.dataset.hi0Fullscreen = '\(fsLiteral)';
+          r.style.setProperty('--hi0-macos-titlebar-inset', '\(insetLiteral)');
+        })();
+        """
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func enforceFullBleedChrome(fullScreen: Bool) {
+        window.isTransitioningOrInFullScreen = fullScreen
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        syncShellBackgroundLayers()
+        if let container = containerView {
+            let targetBounds = window.contentView?.superview?.bounds ?? NSRect(origin: .zero, size: window.frame.size)
+            if fullScreen && container.frame != targetBounds {
+                container.frame = targetBounds
+            }
+            webView.frame = container.bounds
+            container.needsLayout = true
+            webView.needsLayout = true
+        }
+        syncFullScreenStateToDOM(fullScreen)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let window, window.isTransitioningOrInFullScreen || window.styleMask.contains(.fullScreen) else {
+            return
+        }
+        if let container = containerView {
+            let targetBounds = window.contentView?.superview?.bounds ?? NSRect(origin: .zero, size: window.frame.size)
+            if container.frame != targetBounds {
+                container.frame = targetBounds
+            }
+            if webView.frame != container.bounds {
+                webView.frame = container.bounds
+            }
+        }
+    }
+
     func window(
         _ window: NSWindow,
         willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
     ) -> NSApplication.PresentationOptions {
-        [.fullScreen, .autoHideMenuBar, .autoHideToolbar]
+        // Detach the empty unified NSToolbar BEFORE AppKit constructs NSToolbarFullScreenWindow so
+        // native macOS fullscreen never allocates a reserved 38–52pt white toolbar/titlebar strip.
+        self.window.isTransitioningOrInFullScreen = true
+        if self.window.toolbar != nil {
+            self.window.toolbar?.isVisible = false
+            self.window.toolbar = nil
+        }
+        enforceFullBleedChrome(fullScreen: true)
+        return [.fullScreen, .autoHideMenuBar]
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
-        window.toolbar?.isVisible = false
-        window.toolbar = nil
+        if window.toolbar != nil {
+            window.toolbar?.isVisible = false
+            window.toolbar = nil
+        }
+        enforceFullBleedChrome(fullScreen: true)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        enforceFullBleedChrome(fullScreen: true)
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        window.isTransitioningOrInFullScreen = false
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        syncShellBackgroundLayers()
+        syncFullScreenStateToDOM(false)
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        window.isTransitioningOrInFullScreen = false
         if window.toolbar == nil, let toolbar = unifiedToolbar {
             window.toolbar = toolbar
             window.toolbarStyle = .unified
         }
         window.toolbar?.isVisible = true
+        enforceFullBleedChrome(fullScreen: false)
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        self.window.isTransitioningOrInFullScreen = false
+        if self.window.toolbar == nil, let toolbar = unifiedToolbar {
+            self.window.toolbar = toolbar
+            self.window.toolbarStyle = .unified
+        }
+        self.window.toolbar?.isVisible = true
+        enforceFullBleedChrome(fullScreen: false)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -612,12 +1129,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DistributedNotificationCenter.default().removeObserver(observer)
             activateObserver = nil
         }
+        revokeMintedExternalMcpSessionSync()
         if let pipe = hubStdinPipe {
             try? pipe.fileHandleForWriting.close()
             hubStdinPipe = nil
         }
         cleanupHubStdoutBridge()
-        if let proc = hubProcess, proc.isRunning {
+        if shellOwnsHub, !isExternalHubMode, let proc = hubProcess, proc.isRunning {
             let pid = proc.processIdentifier
             proc.terminate()
             let deadline = Date().addingTimeInterval(2.5)
@@ -780,6 +1298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 default:
                     self.window.appearance = nil
                 }
+                self.syncShellBackgroundLayers()
             }
             return
         }
@@ -940,6 +1459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         logShell("didFinish url=\(redactedURLForLog(webView.url))")
+        syncFullScreenStateToDOM(window.isTransitioningOrInFullScreen || window.styleMask.contains(.fullScreen))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -959,8 +1479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return
             }
             if self.hubReady {
-                self.webViewLoadedHub = true
-                self.webView.load(URLRequest(url: self.hubAuthURL))
+                self.reloadActiveHubEntry()
             } else {
                 self.loadingStarted = false
                 self.ensureHubAndLoad()
@@ -995,6 +1514,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func webView(
         _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        guard isTrustedHubFrame(frame), type == .microphone else {
+            logShell("blocked media capture type=\(type.rawValue) for untrusted or non-microphone request")
+            decisionHandler(.deny)
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            decisionHandler(.grant)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    self?.logShell("microphone TCC authorization granted=\(granted)")
+                    decisionHandler(granted ? .grant : .deny)
+                }
+            }
+        case .denied, .restricted:
+            logShell("microphone TCC authorization denied or restricted")
+            decisionHandler(.deny)
+        @unknown default:
+            decisionHandler(.prompt)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
         runOpenPanelWith parameters: WKOpenPanelParameters,
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping ([URL]?) -> Void
@@ -1022,13 +1571,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let button = item.button {
             button.image = makeHi0MenuBarImage()
             button.imagePosition = .imageOnly
-            button.toolTip = "Hi0"
+            button.toolTip = appDisplayName == "Hi0 Computer" ? "Hi0" : appDisplayName
         }
 
         let menu = NSMenu()
         menu.delegate = self
 
-        let s = ShellStrings.forLocale(currentLocale)
+        let s = shellStrings
         let toggleItem = NSMenuItem(title: s.openSpace, action: #selector(toggleMainWindow), keyEquivalent: "")
         toggleItem.target = self
         statusToggleWindowItem = toggleItem
@@ -1181,7 +1730,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func refreshStatusMenuTitles() {
-        let s = ShellStrings.forLocale(currentLocale)
+        let s = shellStrings
         let visible = window?.isVisible == true && window?.isMiniaturized == false
         statusToggleWindowItem?.title = visible ? s.hideWindow : s.openSpace
         statusRuntimeItem?.title = hubReady ? s.runtimeRunning : s.runtimeStarting
@@ -1333,7 +1882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func setupMenu() {
-        let s = ShellStrings.forLocale(currentLocale)
+        let s = shellStrings
         let mainMenu = NSMenu()
 
         let appItem = NSMenuItem()
@@ -1377,10 +1926,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         editMenu.addItem(withTitle: s.selectAll, action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
 
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
+        let viewMenu = NSMenu(title: s.viewMenu)
+        let fullScreenItem = NSMenuItem(
+            title: s.enterFullScreen,
+            action: #selector(NSWindow.toggleFullScreen(_:)),
+            keyEquivalent: "f"
+        )
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(fullScreenItem)
+        viewItem.submenu = viewMenu
+
+        let windowItem = NSMenuItem()
+        mainMenu.addItem(windowItem)
+        let windowMenu = NSMenu(title: s.windowMenu)
+        windowMenu.addItem(
+            withTitle: s.minimize,
+            action: #selector(NSWindow.performMiniaturize(_:)),
+            keyEquivalent: "m"
+        )
+        windowMenu.addItem(
+            withTitle: s.zoom,
+            action: #selector(NSWindow.performZoom(_:)),
+            keyEquivalent: ""
+        )
+        windowItem.submenu = windowMenu
+
         NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
     }
 
     @objc private func hideMainWindow() {
+        if window.styleMask.contains(.fullScreen) || window.isTransitioningOrInFullScreen {
+            window.toggleFullScreen(nil)
+            return
+        }
         userHidWindow = true
         dismissedWakeSessionKey = lastWakeSessionKey
         cancelPendingHideUnload()
@@ -1404,7 +1985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             hideUnloadWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + hideUnloadGraceSeconds, execute: work)
         }
-        if NSApp.activationPolicy() != .accessory {
+        if isAccessoryUIElement && NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
         }
         refreshStatusMenuTitles()
@@ -1415,7 +1996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         isShowingQuitAlert = true
         defer { isShowingQuitAlert = false }
 
-        let s = ShellStrings.forLocale(currentLocale)
+        let s = shellStrings
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = s.quitConfirmTitle
@@ -1438,7 +2019,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.terminate(nil)
     }
 
+    private func reloadActiveHubEntry() {
+        if isExternalHubMode, case .mintedViewerToken = externalHubAuth {
+            // Re-mint a fresh viewer token in case the prior 10-minute viewer grant expired
+            resolveExternalHubAuthAsync { [weak self] resolved in
+                guard let self, !self.isTerminating else { return }
+                if let resolved {
+                    self.externalHubAuth = resolved
+                }
+                self.webViewLoadedHub = true
+                self.webView.load(URLRequest(url: self.hubAuthURL))
+            }
+            return
+        }
+        webViewLoadedHub = true
+        webView.load(URLRequest(url: hubAuthURL))
+    }
+
     @objc private func openInBrowser() {
+        if isExternalHubMode, case .mintedViewerToken = externalHubAuth {
+            resolveExternalHubAuthAsync { [weak self] resolved in
+                guard let self, !self.isTerminating else { return }
+                if let resolved {
+                    self.externalHubAuth = resolved
+                }
+                NSWorkspace.shared.open(self.hubBrowserAuthURL)
+            }
+            return
+        }
         NSWorkspace.shared.open(hubBrowserAuthURL)
     }
 
@@ -1449,8 +2057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 webViewLoadedHub = false
                 showMainWindow()
             } else {
-                webViewLoadedHub = true
-                webView.load(URLRequest(url: hubAuthURL))
+                reloadActiveHubEntry()
             }
         } else {
             loadingStarted = false
@@ -1467,8 +2074,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showBootPage() {
-        let s = ShellStrings.forLocale(currentLocale)
+        let s = shellStrings
         let starting = escapeHTML(s.bootStarting)
+        let titleText = escapeHTML(appDisplayName)
         let html = """
         <!doctype html>
         <html lang="\(currentLocale)">
@@ -1545,7 +2153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
           <div class="drag-strip" id="hi0-drag-strip"></div>
           <main class="boot" role="status" aria-live="polite">
             <div class="mark">\(hi0MarkSVG)</div>
-            <h1 class="title">Hi0 Computer</h1>
+            <h1 class="title">\(titleText)</h1>
             <div class="status">
               <span class="spinner" aria-hidden="true"></span>
               <span>\(starting)</span>
@@ -1880,15 +2488,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func pickNonReservedFreeLocalPort() -> Int? {
+        if isIsolatedPreviewInstance {
+            return AppDelegate.pickIsolatedFreeLocalPort()
+        }
+        for _ in 0..<8 {
+            if let port = pickFreeLocalPort(), port != 17700 {
+                return port
+            }
+        }
+        return nil
+    }
+
     private func reclaimPortAndStartHub(reason: String) {
+        guard !isExternalHubMode else { return }
         let targetPort = self.hubPort
+        if isIsolatedPreviewInstance || targetPort == 17700 {
+            if let freePort = pickNonReservedFreeLocalPort() {
+                logShell("\(reason) on port \(targetPort); isolated preview switching to free port \(freePort)")
+                self.hubPort = freePort
+            }
+            if !startHubProcess() {
+                return
+            }
+            waitForHubAndLoad(attemptsRemaining: 80)
+            return
+        }
         logShell("\(reason) on port \(targetPort); reclaiming port to launch shell-owned Hub")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             self.terminateStaleHubOnPort(targetPort)
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isTerminating else { return }
-                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickFreeLocalPort() {
+                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickNonReservedFreeLocalPort() {
                     self.logShell("port \(self.hubPort) still occupied after Hub cleanup; switching to \(freePort)")
                     self.hubPort = freePort
                 }
@@ -1901,6 +2533,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func ensureHubAndLoad() {
+        if let invalidReason = invalidExternalHubReason {
+            logShell("invalid external Hub configuration: \(invalidReason)")
+            showStartupErrorPage(
+                title: currentLocale.hasPrefix("en") ? "Invalid Preview Hub Configuration" : "外部预览服务配置无效",
+                detail: invalidReason
+            )
+            return
+        }
+        if isExternalHubMode {
+            waitForHubAndLoad(attemptsRemaining: 80)
+            return
+        }
         checkStatus { [weak self] probe in
             guard let self else { return }
             switch probe {
@@ -1915,7 +2559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.reclaimPortAndStartHub(reason: "stale Hi0 Hub (version=\(foundVersion), expected=\(expected)) holds port")
             case .unavailable:
                 // If default port is occupied by an unrelated non-Hi0 process, pick a free port automatically
-                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickFreeLocalPort() {
+                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickNonReservedFreeLocalPort() {
                     self.logShell("port \(self.hubPort) occupied by non-Hi0 service; switching to \(freePort)")
                     self.hubPort = freePort
                 }
@@ -1927,16 +2571,285 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func readTrimmedTokenFile(_ url: URL) -> String? {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let firstLine = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? raw
+        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func sendSyncJSONPost(
+        session: URLSession,
+        url: URL,
+        headers: [String: String],
+        body: [String: Any]
+    ) -> (statusCode: Int, responseHeaders: [AnyHashable: Any], data: Data)? {
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 2.5
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        req.httpBody = payload
+
+        let sem = DispatchSemaphore(value: 0)
+        var captured: (Int, [AnyHashable: Any], Data)?
+        session.dataTask(with: req) { data, response, _ in
+            if let http = response as? HTTPURLResponse {
+                captured = (http.statusCode, http.allHeaderFields, data ?? Data())
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 3.0)
+        return captured
+    }
+
+    private func decodeJSONOrSSEObject(_ data: Data) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("data:") {
+                let slice = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if let lineData = slice.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                    return obj
+                }
+            }
+        }
+        return nil
+    }
+
+    private func revokeMintedExternalMcpSessionSync() {
+        guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
+              !sid.isEmpty else {
+            return
+        }
+        var comps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "user", value: userId)]
+        guard let mcpURL = comps?.url else { return }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.0
+        cfg.timeoutIntervalForResource = 1.0
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: mcpURL)
+        req.httpMethod = "DELETE"
+        req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id")
+        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
+        let sem = DispatchSemaphore(value: 0)
+        session.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+        _ = sem.wait(timeout: .now() + 1.0)
+    }
+
+    private func resolveExternalHubAuthSynchronously() -> ExternalHubAuthKind? {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.timeoutIntervalForResource = 3.0
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        let env = ProcessInfo.processInfo.environment
+        let dataDir = dataDirInfo.url
+        var candidateSessionTokens: [String] = []
+        let rawSessionCandidates: [String?] = [
+            env["HI0_HUB_SESSION_TOKEN"],
+            env["HI0_SESSION_TOKEN"],
+            env["HI0_PREVIEW_TOKEN"],
+            externalHubConfig?.inlineSessionToken,
+            Bundle.main.object(forInfoDictionaryKey: "HI0HubSessionToken") as? String,
+            readTrimmedTokenFile(dataDir.appendingPathComponent(".hub-session-token")),
+            readTrimmedTokenFile(dataDir.appendingPathComponent(".session-token")),
+            readTrimmedTokenFile(dataDir.appendingPathComponent(".launcher-token"))
+        ]
+        for raw in rawSessionCandidates {
+            if let tok = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !tok.isEmpty,
+               !candidateSessionTokens.contains(tok) {
+                candidateSessionTokens.append(tok)
+            }
+        }
+
+        let authSessionURL = hubURL.appendingPathComponent("api/auth/session")
+        for candidate in candidateSessionTokens {
+            if let res = sendSyncJSONPost(
+                session: session,
+                url: authSessionURL,
+                headers: [:],
+                body: ["token": candidate]
+            ), res.statusCode == 200 {
+                logShell("attached to external Hub via verified session token")
+                return .sessionToken(candidate)
+            }
+        }
+
+        if let inlineViewer = externalHubConfig?.inlineViewerToken, !inlineViewer.isEmpty {
+            logShell("attached to external Hub via inline viewer token")
+            return .inlineViewerToken(inlineViewer)
+        }
+
+        let usersURL = dataDir.appendingPathComponent("users.json")
+        if let usersData = try? Data(contentsOf: usersURL),
+           let root = try? JSONSerialization.jsonObject(with: usersData) as? [String: Any],
+           let rawUsers = root["users"] as? [[String: Any]] {
+            struct CandidateMcpUser {
+                let id: String
+                let token: String
+                let priority: Int
+            }
+            let preferredIds = ["fx-qa", "antigravity", "codex", "custom-agent", "admin"]
+            var candidates: [CandidateMcpUser] = []
+            for u in rawUsers {
+                let enabled = (u["enabled"] as? Bool) ?? true
+                let readonly = (u["readonly"] as? Bool) ?? false
+                guard enabled && !readonly,
+                      let id = (u["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty,
+                      let tok = (u["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !tok.isEmpty else {
+                    continue
+                }
+                let role = (u["role"] as? String)?.lowercased() ?? ""
+                let rank: Int
+                if role == "admin" {
+                    rank = 0
+                } else if let idx = preferredIds.firstIndex(of: id) {
+                    rank = 1 + idx
+                } else {
+                    rank = 100
+                }
+                candidates.append(CandidateMcpUser(id: id, token: tok, priority: rank))
+            }
+            candidates.sort { $0.priority < $1.priority }
+
+            for user in candidates.prefix(3) {
+                var mcpComps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
+                mcpComps?.queryItems = [URLQueryItem(name: "user", value: user.id)]
+                guard let mcpURL = mcpComps?.url else { continue }
+
+                let initHeaders = [
+                    "Authorization": "Bearer \(user.token)",
+                    "Accept": "application/json, text/event-stream"
+                ]
+                let initBody: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": [
+                        "protocolVersion": "2025-03-26",
+                        "clientInfo": ["name": "antigravity", "version": "0.4.0"],
+                        "capabilities": [
+                            "extensions": [
+                                "io.modelcontextprotocol/ui": [
+                                    "mimeTypes": ["text/html;profile=mcp-app"]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+                guard let initRes = sendSyncJSONPost(
+                    session: session,
+                    url: mcpURL,
+                    headers: initHeaders,
+                    body: initBody
+                ), initRes.statusCode == 200 else {
+                    continue
+                }
+
+                var mcpSessionId: String?
+                for (k, v) in initRes.responseHeaders where String(describing: k).lowercased() == "mcp-session-id" {
+                    let s = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty {
+                        mcpSessionId = s
+                        break
+                    }
+                }
+                guard let sid = mcpSessionId else { continue }
+
+                var callHeaders = initHeaders
+                callHeaders["Mcp-Session-Id"] = sid
+                let callBody: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": [
+                        "name": "hi0_execute",
+                        "arguments": [String: Any]()
+                    ]
+                ]
+                guard let callRes = sendSyncJSONPost(
+                    session: session,
+                    url: mcpURL,
+                    headers: callHeaders,
+                    body: callBody
+                ), callRes.statusCode == 200,
+                      let rpcObj = decodeJSONOrSSEObject(callRes.data),
+                      let resultObj = rpcObj["result"] as? [String: Any],
+                      let metaObj = resultObj["_meta"] as? [String: Any],
+                      let viewerObj = metaObj["hi0/viewer"] as? [String: Any],
+                      let viewerToken = (viewerObj["token"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !viewerToken.isEmpty else {
+                    continue
+                }
+
+                logShell("minted scoped viewer session for external Hub via MCP user=\(user.id)")
+                return .mintedViewerToken(
+                    token: viewerToken,
+                    mcpSessionId: sid,
+                    bearerToken: user.token,
+                    userId: user.id
+                )
+            }
+        }
+        return nil
+    }
+
+    private func resolveExternalHubAuthAsync(_ completion: @escaping (ExternalHubAuthKind?) -> Void) {
+        let priorAuth = externalHubAuth
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let next = self.resolveExternalHubAuthSynchronously()
+            if next != nil,
+               case .mintedViewerToken(_, let oldSid?, let oldBearer, let oldUser) = priorAuth,
+               !oldSid.isEmpty {
+                var comps = URLComponents(url: self.hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
+                comps?.queryItems = [URLQueryItem(name: "user", value: oldUser)]
+                if let mcpURL = comps?.url {
+                    var req = URLRequest(url: mcpURL)
+                    req.httpMethod = "DELETE"
+                    req.timeoutInterval = 1.5
+                    req.setValue("Bearer \(oldBearer)", forHTTPHeaderField: "Authorization")
+                    req.setValue(oldSid, forHTTPHeaderField: "Mcp-Session-Id")
+                    req.setValue(self.hubURL.absoluteString, forHTTPHeaderField: "Origin")
+                    URLSession.shared.dataTask(with: req).resume()
+                }
+            }
+            DispatchQueue.main.async {
+                completion(next)
+            }
+        }
+    }
+
     @discardableResult
     private func startHubProcess() -> Bool {
+        guard !isExternalHubMode else { return false }
         if let proc = hubProcess, proc.isRunning { return true }
         guard let runtime = resolveRuntimePaths() else {
             logShell("runtime or node executable missing")
             showStartupErrorPage(
-                title: currentLocale.hasPrefix("en") ? "Hi0 Computer Runtime Missing" : "未找到 Hi0 Computer 运行组件",
+                title: currentLocale.hasPrefix("en") ? "\(appDisplayName) Runtime Missing" : "未找到 \(appDisplayName) 运行组件",
                 detail: currentLocale.hasPrefix("en")
-                    ? "The bundled Hi0 Computer runtime or Node.js (>=22.12) executable could not be found. Reinstall Hi0.app or install Node.js and retry."
-                    : "未检测到内置运行组件或 Node.js（>=22.12）。请重新安装完整版 Hi0.app，或安装 Node.js 后点击重试。"
+                    ? "The bundled \(appDisplayName) runtime or Node.js (>=22.12) executable could not be found. Reinstall the app or install Node.js and retry."
+                    : "未检测到内置运行组件或 Node.js（>=22.12）。请重新安装完整版应用，或安装 Node.js 后点击重试。"
             )
             return false
         }
@@ -1954,6 +2867,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         env["HI0_PARENT_STDIN_WATCH"] = "1"
         env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
         env["HI0_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        if dataDirInfo.isCustomOverride {
+            env["HI0_DATA_DIR"] = dataDirInfo.url.path
+            env["HI0_DISABLE_MCP_AUTOSYNC"] = "1"
+            if (env["HI0_VM_NAME"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                env["HI0_VM_NAME"] = "hi0-v04-preview"
+            }
+        }
         if let appVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
            !appVer.isEmpty {
             env["HI0_APP_VERSION"] = appVer
@@ -1971,8 +2891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hubStdinPipe = stdinPipe
 
         cleanupHubStdoutBridge()
-        let logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Hi0")
+        let logDir = resolveHi0LogDir()
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logFile = logDir.appendingPathComponent("hi0-hub.log")
         FileManager.default.createFile(atPath: logFile.path, contents: nil)
@@ -2009,6 +2928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
 
+        let displayHubLogPath = formatPathForUserDisplay(logFile)
         proc.terminationHandler = { [weak self] terminated in
             DispatchQueue.main.async {
                 guard let self, !self.isTerminating else { return }
@@ -2032,10 +2952,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.webViewLoadedHub = false
                     self.loadingStarted = false
                     self.showStartupErrorPage(
-                        title: self.currentLocale.hasPrefix("en") ? "Hi0 Computer Service Stopped" : "Hi0 Computer 本地服务意外停止",
+                        title: self.currentLocale.hasPrefix("en") ? "\(self.appDisplayName) Service Stopped" : "\(self.appDisplayName) 本地服务意外停止",
                         detail: self.currentLocale.hasPrefix("en")
-                            ? "Local runtime exited (code \(terminated.terminationStatus)). Check ~/Library/Logs/Hi0/hi0-hub.log and click Retry."
-                            : "本地服务异常退出（退出码 \(terminated.terminationStatus)）。可查看 ~/Library/Logs/Hi0/hi0-hub.log 并点击重试。"
+                            ? "Local runtime exited (code \(terminated.terminationStatus)). Check \(displayHubLogPath) and click Retry."
+                            : "本地服务异常退出（退出码 \(terminated.terminationStatus)）。可查看 \(displayHubLogPath) 并点击重试。"
                     )
                 }
             }
@@ -2050,7 +2970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } catch {
             logShell("failed to start hi0-hub: \(error.localizedDescription)")
             showStartupErrorPage(
-                title: currentLocale.hasPrefix("en") ? "Failed to Launch Hi0 Computer" : "无法启动 Hi0 Computer 服务",
+                title: currentLocale.hasPrefix("en") ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
                 detail: error.localizedDescription
             )
             return false
@@ -2059,7 +2979,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func checkStatus(_ completion: @escaping (HubStatusProbeResult) -> Void) {
         let statusURL = hubURL.appendingPathComponent("api/status")
-        let expectedVersion = expectedAppVersion
+        let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
         var req = URLRequest(url: statusURL)
         req.timeoutInterval = 1.0
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -2083,9 +3003,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     } else {
                         spaceUninitialized = self?.isFirstRunUninitialized() ?? false
                     }
+                    let vmObj = json["vm"] as? [String: Any]
+                    let vmWaylandReady = (vmObj?["waylandReady"] as? Bool) ?? false
                     if spaceUninitialized {
                         needsOnboarding = true
-                    } else if let bootstrap = json["bootstrap"] as? [String: Any],
+                    } else if !vmWaylandReady,
+                              let bootstrap = json["bootstrap"] as? [String: Any],
                               let ready = bootstrap["ready"] as? Bool,
                               !ready {
                         let phase = (bootstrap["phase"] as? String ?? "").lowercased()
@@ -2105,10 +3028,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func waitForHubAndLoad(attemptsRemaining: Int) {
-        if hubReady || loadingStarted { return }
+        if hubReady || loadingStarted || isResolvingExternalHubAuth { return }
         checkStatus { [weak self] probe in
             guard let self else { return }
-            if case .ready(let needsOnboarding, _) = probe {
+            if case .ready(let needsOnboarding, let authRequired) = probe {
+                if self.isExternalHubMode {
+                    guard !self.hubReady && !self.loadingStarted && !self.isResolvingExternalHubAuth else { return }
+                    if !authRequired {
+                        self.externalHubAuth = .noAuth
+                        self.loadingStarted = true
+                        self.hubReady = true
+                        self.hubRestartAttempts = 0
+                        self.logShell("external hub ready url=\(self.hubURL.absoluteString) authRequired=false")
+                        self.refreshStatusMenuTitles()
+                        if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
+                            self.showMainWindow()
+                        }
+                        return
+                    }
+                    self.isResolvingExternalHubAuth = true
+                    self.resolveExternalHubAuthAsync { [weak self] resolvedAuth in
+                        guard let self, !self.isTerminating else { return }
+                        self.isResolvingExternalHubAuth = false
+                        guard let resolvedAuth else {
+                            self.logShell("external hub auth resolution failed for \(self.hubURL.absoluteString)")
+                            let dataPath = formatPathForUserDisplay(self.dataDirInfo.url)
+                            self.showStartupErrorPage(
+                                title: self.currentLocale.hasPrefix("en")
+                                    ? "Preview Hub Authentication Required"
+                                    : "外部预览服务需要身份认证",
+                                detail: self.currentLocale.hasPrefix("en")
+                                    ? "Connected to \(self.hubURL.absoluteString), but no valid session or MCP token was found in \(dataPath). Pass HI0_HUB_SESSION_TOKEN or ensure \(dataPath)/users.json is initialized, then click Retry."
+                                    : "已检测到 \(self.hubURL.absoluteString)，但在 \(dataPath) 中未找到有效的会话令牌或 MCP 用户令牌。请传入 HI0_HUB_SESSION_TOKEN 或确认 \(dataPath)/users.json 已初始化后点击重试。"
+                            )
+                            return
+                        }
+                        self.externalHubAuth = resolvedAuth
+                        self.loadingStarted = true
+                        self.hubReady = true
+                        self.hubRestartAttempts = 0
+                        self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
+                        self.refreshStatusMenuTitles()
+                        if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
+                            self.showMainWindow()
+                        }
+                    }
+                    return
+                }
                 if !self.hubReady && !self.loadingStarted {
                     self.loadingStarted = true
                     self.hubReady = true
@@ -2123,12 +3089,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             if attemptsRemaining <= 0 {
                 self.logShell("hub readiness timed out")
-                self.showStartupErrorPage(
-                    title: self.currentLocale.hasPrefix("en") ? "Hi0 Computer Startup Timed Out" : "Hi0 Computer 服务启动超时",
-                    detail: self.currentLocale.hasPrefix("en")
-                        ? "Could not connect to local service at 127.0.0.1:\(self.hubPort). Check ~/Library/Logs/Hi0/hi0-hub.log and click Retry."
-                        : "无法连接到本地服务 127.0.0.1:\(self.hubPort)。请检查 ~/Library/Logs/Hi0/hi0-hub.log 后点击重试。"
-                )
+                if self.isExternalHubMode {
+                    self.showStartupErrorPage(
+                        title: self.currentLocale.hasPrefix("en")
+                            ? "\(self.appDisplayName) Preview Service Offline"
+                            : "\(self.appDisplayName) 外部预览服务未启动",
+                        detail: self.currentLocale.hasPrefix("en")
+                            ? "Could not connect to external preview Hub at \(self.hubURL.absoluteString). Start the isolated preview Hub first and click Retry."
+                            : "无法连接到外部预览服务 \(self.hubURL.absoluteString)。请先启动隔离预览服务后点击重试。"
+                    )
+                } else {
+                    let displayHubLogPath = formatPathForUserDisplay(
+                        resolveHi0LogDir().appendingPathComponent("hi0-hub.log")
+                    )
+                    self.showStartupErrorPage(
+                        title: self.currentLocale.hasPrefix("en")
+                            ? "\(self.appDisplayName) Startup Timed Out"
+                            : "\(self.appDisplayName) 服务启动超时",
+                        detail: self.currentLocale.hasPrefix("en")
+                            ? "Could not connect to local service at \(self.hubHost):\(self.hubPort). Check \(displayHubLogPath) and click Retry."
+                            : "无法连接到本地服务 \(self.hubHost):\(self.hubPort)。请检查 \(displayHubLogPath) 后点击重试。"
+                    )
+                }
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -2144,6 +3126,6 @@ guard let singleInstanceLock = SingleInstanceLock.acquireOrFocusExisting() else 
 
 let app = NSApplication.shared
 let delegate = AppDelegate(singleInstanceLock: singleInstanceLock)
-app.setActivationPolicy(delegate.showWindowOnLaunch ? .regular : .accessory)
+app.setActivationPolicy((!isLSUIElementBundle() || delegate.showWindowOnLaunch) ? .regular : .accessory)
 app.delegate = delegate
 app.run()

@@ -1,0 +1,988 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  mintCustomProfileId,
+  normalizeRelayProtocol,
+  type DesktopCustomizationPatch,
+} from '@hi0/managed-agent';
+import type {
+  ManagedEffortMode,
+  ManagedInputMode,
+  ManagedProviderId,
+  ManagedRelayProtocol,
+  ManagedSessionEvent,
+} from '@hi0/protocol';
+import {
+  isValidManagedEffortMode,
+  isValidManagedProviderId,
+  type ManagedAgentHost,
+  type ManagedOAuthProviderId,
+  type ManagedPromptImageInput,
+} from '../managed-agent-host.js';
+
+export const DEFAULT_MANAGED_SSE_HEARTBEAT_MS = 15_000;
+
+const VALID_INPUT_MODES = new Set<ManagedInputMode>([
+  'auto',
+  'prompt',
+  'steer',
+  'followup',
+  'ask',
+]);
+
+export interface ManagedAgentRouteDeps {
+  host: ManagedAgentHost;
+  readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
+  sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
+  sseHeartbeatMs?: number;
+}
+
+export interface ManagedAgentRouteController {
+  handleRequest: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>;
+  activeSseClientCount: () => number;
+  close: () => void;
+}
+
+function parseOAuthProvider(body: Record<string, unknown>): ManagedOAuthProviderId | null {
+  const raw =
+    typeof body.provider === 'string'
+      ? body.provider.trim()
+      : typeof body.providerId === 'string'
+        ? body.providerId.trim()
+        : '';
+  if (raw === 'codex' || raw === 'grok') return raw;
+  return null;
+}
+
+function parseImagesInput(raw: unknown): ManagedPromptImageInput[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const parsed: ManagedPromptImageInput[] = [];
+  for (const item of raw.slice(0, 8)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const data = typeof obj.data === 'string' ? obj.data.trim() : '';
+    const mimeRaw =
+      typeof obj.mimeType === 'string'
+        ? obj.mimeType.trim()
+        : typeof obj.mediaType === 'string'
+          ? obj.mediaType.trim()
+          : 'image/png';
+    if (!data || !mimeRaw.startsWith('image/')) continue;
+    parsed.push({ mimeType: mimeRaw, data });
+  }
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+function parseAnswersRecord(raw: unknown): Record<string, string | string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, string | string[]> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof val === 'string') {
+      result[key] = val;
+    } else if (Array.isArray(val)) {
+      result[key] = val.filter((v): v is string => typeof v === 'string');
+    }
+  }
+  return result;
+}
+
+function parseOptionalRelayProtocol(raw: unknown): ManagedRelayProtocol | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const low = raw.trim().toLowerCase();
+  if (low === 'anthropic-messages' || low === 'anthropic' || low === 'messages') {
+    return 'anthropic-messages';
+  }
+  if (
+    low === 'openai-chat-completions' ||
+    low === 'openai' ||
+    low === 'chat-completions'
+  ) {
+    return 'openai-chat-completions';
+  }
+  return undefined;
+}
+
+function sendErrorFromException(
+  sendJson: ManagedAgentRouteDeps['sendJson'],
+  res: ServerResponse,
+  err: unknown,
+): void {
+  const statusObj = err as { statusCode?: number; message?: string };
+  const status =
+    typeof statusObj?.statusCode === 'number' &&
+    statusObj.statusCode >= 400 &&
+    statusObj.statusCode < 600
+      ? statusObj.statusCode
+      : 400;
+  const message = err instanceof Error ? err.message : String(err);
+  sendJson(res, status, { ok: false, error: message });
+}
+
+export function createManagedAgentRouteController(
+  deps: ManagedAgentRouteDeps,
+): ManagedAgentRouteController {
+  const { host, readJsonBody, sendJson } = deps;
+  const heartbeatMs = Math.max(100, deps.sseHeartbeatMs ?? DEFAULT_MANAGED_SSE_HEARTBEAT_MS);
+  const activeSseCleanups = new Set<() => void>();
+
+  async function handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<boolean> {
+    const pathname = url.pathname;
+    if (!pathname.startsWith('/api/managed/') && pathname !== '/api/managed') {
+      return false;
+    }
+
+    const method = (req.method ?? 'GET').toUpperCase();
+
+    // GET /api/managed/status
+    if (method === 'GET' && pathname === '/api/managed/status') {
+      sendJson(res, 200, host.getStatus());
+      return true;
+    }
+
+    // GET /api/managed/desktop
+    if (method === 'GET' && pathname === '/api/managed/desktop') {
+      sendJson(res, 200, { ok: true, state: host.getDesktopCustomization() });
+      return true;
+    }
+
+    // PUT / POST /api/managed/desktop
+    if ((method === 'PUT' || method === 'POST') && pathname === '/api/managed/desktop') {
+      try {
+        const body = await readJsonBody(req);
+        const state = host.updateDesktopCustomization(body as DesktopCustomizationPatch);
+        sendJson(res, 200, { ok: true, state });
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb & wallpaper widget blooms)
+    if (method === 'GET' && pathname === '/api/managed/desktop/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      let closed = false;
+      const pushState = (state: unknown) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        res.write(`data: ${JSON.stringify({ type: 'desktop.updated', state })}\n\n`);
+      };
+      pushState(host.getDesktopCustomization());
+      const unsub = host.subscribeDesktopCustomization((nextState) => {
+        pushState(nextState);
+      });
+      const heartbeat = setInterval(() => {
+        if (closed || res.writableEnded || res.destroyed) {
+          cleanupDesktopSse();
+          return;
+        }
+        res.write(': ping\n\n');
+      }, heartbeatMs);
+      heartbeat.unref?.();
+      const cleanupDesktopSse = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        unsub();
+        activeSseCleanups.delete(cleanupDesktopSse);
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      };
+      activeSseCleanups.add(cleanupDesktopSse);
+      req.on('close', cleanupDesktopSse);
+      res.on('close', cleanupDesktopSse);
+      return true;
+    }
+
+    // GET / POST /api/managed/catalog (and /api/managed/catalog/refresh)
+    if (
+      (method === 'GET' && pathname === '/api/managed/catalog') ||
+      (method === 'POST' &&
+        (pathname === '/api/managed/catalog' || pathname === '/api/managed/catalog/refresh'))
+    ) {
+      try {
+        const refresh =
+          method === 'POST' ||
+          url.searchParams.get('refresh') === '1' ||
+          url.searchParams.get('refresh') === 'true';
+        const catalog = await host.getCatalog({ refresh });
+        sendJson(res, 200, catalog);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET /api/managed/providers
+    if (method === 'GET' && pathname === '/api/managed/providers') {
+      sendJson(res, 200, host.getProviders());
+      return true;
+    }
+
+    // PUT / POST /api/managed/providers/config
+    if ((method === 'PUT' || method === 'POST') && pathname === '/api/managed/providers/config') {
+      try {
+        const body = await readJsonBody(req);
+        const rawProvider = body.provider ?? body.providerId ?? body.activeProvider;
+        const hasProfileId = typeof body.profileId === 'string' && body.profileId.trim().length > 0;
+        if (!hasProfileId && rawProvider !== undefined && !isValidManagedProviderId(rawProvider)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_PROVIDER',
+            error: `Unsupported provider: ${String(rawProvider)}`,
+          });
+          return true;
+        }
+        if (body.effortMode !== undefined && !isValidManagedEffortMode(body.effortMode)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_EFFORT_MODE',
+            error: `Invalid effortMode: ${String(body.effortMode)}`,
+          });
+          return true;
+        }
+        const parsedProtocol = parseOptionalRelayProtocol(body.protocol);
+        const rawLabel =
+          typeof body.label === 'string'
+            ? body.label
+            : typeof body.name === 'string'
+              ? body.name
+              : undefined;
+        const resolvedProvider = isValidManagedProviderId(body.provider)
+          ? (body.provider as ManagedProviderId)
+          : isValidManagedProviderId(body.providerId)
+            ? (body.providerId as ManagedProviderId)
+            : undefined;
+        const updated = await host.updateProviderConfig({
+          ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+          ...(isValidManagedProviderId(body.activeProvider)
+            ? { activeProvider: body.activeProvider as ManagedProviderId }
+            : {}),
+          ...(hasProfileId ? { profileId: (body.profileId as string).trim() } : {}),
+          ...(rawLabel !== undefined ? { label: rawLabel } : {}),
+          ...(parsedProtocol ? { protocol: parsedProtocol } : {}),
+          ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
+          ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+          ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
+          ...(isValidManagedEffortMode(body.effortMode)
+            ? { effortMode: body.effortMode as ManagedEffortMode }
+            : {}),
+          ...(typeof body.setActive === 'boolean' ? { setActive: body.setActive } : {}),
+        });
+        sendJson(res, 200, updated);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // POST / GET /api/managed/providers/models (Live upstream model list discovery)
+    if (
+      (method === 'POST' || method === 'GET') &&
+      pathname === '/api/managed/providers/models'
+    ) {
+      try {
+        const body =
+          method === 'POST'
+            ? await readJsonBody(req)
+            : {
+                provider:
+                  url.searchParams.get('provider') ??
+                  url.searchParams.get('providerId') ??
+                  undefined,
+                protocol: url.searchParams.get('protocol') ?? undefined,
+                baseUrl: url.searchParams.get('baseUrl') ?? undefined,
+              };
+        const rawProvider = body.provider ?? body.providerId ?? body.activeProvider;
+        if (rawProvider !== undefined && !isValidManagedProviderId(rawProvider)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_PROVIDER',
+            error: `Unsupported provider: ${String(rawProvider)}`,
+          });
+          return true;
+        }
+        const parsedProtocol = parseOptionalRelayProtocol(body.protocol);
+        const modelsRes = await host.fetchProviderModels({
+          ...(isValidManagedProviderId(body.provider)
+            ? { provider: body.provider as ManagedProviderId }
+            : {}),
+          ...(isValidManagedProviderId(body.providerId)
+            ? { providerId: body.providerId as ManagedProviderId }
+            : {}),
+          ...(isValidManagedProviderId(body.activeProvider)
+            ? { activeProvider: body.activeProvider as ManagedProviderId }
+            : {}),
+          ...(parsedProtocol ? { protocol: parsedProtocol } : {}),
+          ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
+          ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+        });
+        sendJson(res, 200, modelsRes);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // POST /api/managed/providers/test (True 2-stage /models + 1-token inference test)
+    if (method === 'POST' && pathname === '/api/managed/providers/test') {
+      try {
+        const body = await readJsonBody(req);
+        const rawProvider = body.provider ?? body.providerId ?? body.activeProvider;
+        if (rawProvider !== undefined && !isValidManagedProviderId(rawProvider)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_PROVIDER',
+            error: `Unsupported provider: ${String(rawProvider)}`,
+          });
+          return true;
+        }
+        const parsedProtocol = parseOptionalRelayProtocol(body.protocol);
+        const result = await host.testProviderConnection({
+          ...(isValidManagedProviderId(body.provider)
+            ? { provider: body.provider as ManagedProviderId }
+            : {}),
+          ...(isValidManagedProviderId(body.providerId)
+            ? { providerId: body.providerId as ManagedProviderId }
+            : {}),
+          ...(isValidManagedProviderId(body.activeProvider)
+            ? { activeProvider: body.activeProvider as ManagedProviderId }
+            : {}),
+          ...(parsedProtocol ? { protocol: parsedProtocol } : {}),
+          ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
+          ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+          ...(typeof body.verifyInference === 'boolean'
+            ? { verifyInference: body.verifyInference }
+            : {}),
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET / POST / PUT /api/managed/providers/profiles (CC Switch Multi-Relay Profiles)
+    if (pathname === '/api/managed/providers/profiles') {
+      if (method === 'GET') {
+        const snap = host.getProviders();
+        sendJson(res, 200, {
+          ok: true,
+          profiles: snap.customProfiles,
+          customProfiles: snap.customProfiles,
+          configured: snap.configured,
+          config: snap.config,
+        });
+        return true;
+      }
+
+      if (method === 'POST' || method === 'PUT') {
+        try {
+          const body = await readJsonBody(req);
+          const label =
+            typeof body.label === 'string' && body.label.trim()
+              ? body.label.trim()
+              : typeof body.name === 'string' && body.name.trim()
+                ? body.name.trim()
+                : '';
+          const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+          if (!label || !baseUrl) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_CUSTOM_PROFILE',
+              error: 'Both label and baseUrl are required for a custom relay profile.',
+            });
+            return true;
+          }
+          const protocol = normalizeRelayProtocol(body.protocol);
+          const upserted = await host.upsertCustomProfile({
+            ...(typeof body.id === 'string' ? { id: body.id } : {}),
+            ...(typeof body.profileId === 'string' ? { profileId: body.profileId } : {}),
+            label,
+            protocol,
+            baseUrl,
+            ...(typeof body.model === 'string' ? { model: body.model } : {}),
+            ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+            ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
+            ...(isValidManagedEffortMode(body.effortMode)
+              ? { effortMode: body.effortMode as ManagedEffortMode }
+              : {}),
+            ...(typeof body.setActive === 'boolean' ? { setActive: body.setActive } : {}),
+          });
+          sendJson(res, 200, upserted);
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // PUT / PATCH / DELETE /api/managed/providers/profiles/:id
+    const profileItemMatch = pathname.match(/^\/api\/managed\/providers\/profiles\/([^/]+)$/);
+    if (profileItemMatch) {
+      let rawProfileId: string;
+      try {
+        rawProfileId = decodeURIComponent(profileItemMatch[1]!).trim();
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed custom profile ID.' });
+        return true;
+      }
+      const profileId = isValidManagedProviderId(rawProfileId)
+        ? rawProfileId
+        : mintCustomProfileId(rawProfileId, rawProfileId);
+
+      if (method === 'DELETE') {
+        try {
+          const deleted = await host.deleteProvider(profileId);
+          sendJson(res, 200, {
+            ...deleted,
+            id: profileId,
+            profiles: deleted.customProfiles,
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (method === 'PUT' || method === 'PATCH') {
+        try {
+          const body = await readJsonBody(req);
+          const existing = host
+            .getProviders()
+            .customProfiles.find((p) => p.id === profileId);
+          const label =
+            typeof body.label === 'string' && body.label.trim()
+              ? body.label.trim()
+              : typeof body.name === 'string' && body.name.trim()
+                ? body.name.trim()
+                : existing?.label ?? profileId.slice('custom:'.length);
+          const baseUrl =
+            typeof body.baseUrl === 'string' && body.baseUrl.trim()
+              ? body.baseUrl.trim()
+              : existing?.baseUrl ?? '';
+          if (!baseUrl) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_CUSTOM_PROFILE',
+              error: 'baseUrl is required.',
+            });
+            return true;
+          }
+          const protocol =
+            parseOptionalRelayProtocol(body.protocol) ??
+            existing?.protocol ??
+            'openai-chat-completions';
+          const upserted = await host.upsertCustomProfile({
+            id: profileId,
+            profileId,
+            label,
+            protocol,
+            baseUrl,
+            ...(typeof body.model === 'string'
+              ? { model: body.model }
+              : existing?.model
+                ? { model: existing.model }
+                : {}),
+            ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+            ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
+            ...(isValidManagedEffortMode(body.effortMode)
+              ? { effortMode: body.effortMode as ManagedEffortMode }
+              : {}),
+            ...(typeof body.setActive === 'boolean' ? { setActive: body.setActive } : {}),
+          });
+          sendJson(res, 200, upserted);
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // DELETE /api/managed/providers/:id (Disconnect / remove API-key provider or custom relay profile)
+    const deleteProviderMatch = pathname.match(/^\/api\/managed\/providers\/([^/]+)$/);
+    if (deleteProviderMatch && method === 'DELETE') {
+      let targetId: string;
+      try {
+        targetId = decodeURIComponent(deleteProviderMatch[1]!).trim();
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed provider ID.' });
+        return true;
+      }
+      if (!isValidManagedProviderId(targetId)) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_PROVIDER',
+          error: `Unsupported provider: ${targetId}`,
+        });
+        return true;
+      }
+      try {
+        const deleted = await host.deleteProvider(targetId);
+        sendJson(res, 200, deleted);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // POST /api/managed/oauth/start
+    if (method === 'POST' && pathname === '/api/managed/oauth/start') {
+      try {
+        const body = await readJsonBody(req);
+        const providerId = parseOAuthProvider(body);
+        if (!providerId) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_OAUTH_PROVIDER',
+            error: 'provider must be "codex" or "grok".',
+          });
+          return true;
+        }
+        const mode =
+          body.mode === 'pkce' || body.mode === 'device' ? body.mode : undefined;
+        const started = await host.startOAuth(providerId, mode);
+        sendJson(res, 200, started);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // POST /api/managed/oauth/complete
+    if (method === 'POST' && pathname === '/api/managed/oauth/complete') {
+      try {
+        const body = await readJsonBody(req);
+        const flowId = typeof body.flowId === 'string' ? body.flowId.trim() : '';
+        if (!flowId) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'MISSING_FLOW_ID',
+            error: 'flowId is required.',
+          });
+          return true;
+        }
+        const callbackUrl =
+          typeof body.callbackUrl === 'string'
+            ? body.callbackUrl.trim()
+            : typeof body.callbackAddress === 'string'
+              ? body.callbackAddress.trim()
+              : typeof body.code === 'string'
+                ? body.code.trim()
+                : undefined;
+        const providerId = parseOAuthProvider(body) ?? undefined;
+        const completed = await host.completeOAuth({
+          flowId,
+          ...(callbackUrl ? { callbackUrl } : {}),
+          ...(providerId ? { providerId } : {}),
+        });
+        sendJson(res, 200, completed);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // POST /api/managed/oauth/logout
+    if (method === 'POST' && pathname === '/api/managed/oauth/logout') {
+      try {
+        const body = await readJsonBody(req);
+        const providerId = parseOAuthProvider(body);
+        if (!providerId) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_OAUTH_PROVIDER',
+            error: 'provider must be "codex" or "grok".',
+          });
+          return true;
+        }
+        const loggedOut = await host.logoutOAuth(providerId);
+        sendJson(res, 200, loggedOut);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET /api/managed/sessions
+    if (method === 'GET' && pathname === '/api/managed/sessions') {
+      const rawLimit = Number(url.searchParams.get('limit'));
+      const limit =
+        Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : undefined;
+      sendJson(res, 200, host.listSessions(limit));
+      return true;
+    }
+
+    // POST /api/managed/sessions
+    if (method === 'POST' && pathname === '/api/managed/sessions') {
+      try {
+        const body = await readJsonBody(req);
+        if (body.provider !== undefined && !isValidManagedProviderId(body.provider)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_PROVIDER',
+            error: `Unsupported provider: ${String(body.provider)}`,
+          });
+          return true;
+        }
+        const session = host.createSession({
+          ...(typeof body.title === 'string' ? { title: body.title } : {}),
+          ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
+          ...(isValidManagedProviderId(body.provider) ? { provider: body.provider } : {}),
+          ...(typeof body.model === 'string' ? { model: body.model } : {}),
+        });
+        sendJson(res, 201, { ok: true, session });
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET /api/managed/events (SSE stream ?sessionId=...&afterSeq=...)
+    if (method === 'GET' && pathname === '/api/managed/events') {
+      const filterSessionId = url.searchParams.get('sessionId')?.trim() || undefined;
+      const rawAfterSeq =
+        url.searchParams.get('afterSeq') ??
+        (typeof req.headers['last-event-id'] === 'string'
+          ? req.headers['last-event-id']
+          : null);
+      const parsedAfterSeq = rawAfterSeq !== null ? Number(rawAfterSeq) : NaN;
+      const afterSeq =
+        Number.isFinite(parsedAfterSeq) && parsedAfterSeq >= 0
+          ? Math.floor(parsedAfterSeq)
+          : null;
+      const namedEvents = url.searchParams.get('namedEvents') === '1';
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      // 2 KB comment prelude forces WebKit / WKWebView / HTTP proxies out of initial response buffering
+      res.write(`: connected ${' '.repeat(2048)}\n\n`);
+
+      let closed = false;
+      let replaying = afterSeq !== null;
+      let lastSentSeq = afterSeq ?? -1;
+      const bufferedDuringReplay: ManagedSessionEvent[] = [];
+
+      const writeEventFrame = (ev: ManagedSessionEvent) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        if (filterSessionId && ev.sessionId !== filterSessionId) return;
+        if (ev.seq <= lastSentSeq) return;
+        lastSentSeq = ev.seq;
+        const prefix = namedEvents ? `id: ${ev.seq}\nevent: ${ev.type}\n` : `id: ${ev.seq}\n`;
+        res.write(`${prefix}data: ${JSON.stringify(ev)}\n\n`);
+      };
+
+      const unsubscribe = host.subscribeEvents((ev) => {
+        if (closed) return;
+        if (replaying) {
+          bufferedDuringReplay.push(ev);
+          return;
+        }
+        writeEventFrame(ev);
+      });
+
+      if (afterSeq !== null) {
+        const missed = host.listEventsAfter(afterSeq, filterSessionId);
+        for (const ev of missed) {
+          writeEventFrame(ev);
+        }
+        replaying = false;
+        for (const ev of bufferedDuringReplay) {
+          writeEventFrame(ev);
+        }
+        bufferedDuringReplay.length = 0;
+      }
+
+      const heartbeatTimer = setInterval(() => {
+        if (closed || res.writableEnded || res.destroyed) {
+          cleanup();
+          return;
+        }
+        res.write(': ping\n\n');
+      }, heartbeatMs);
+      heartbeatTimer.unref?.();
+
+      const cleanup = (endResponse = false) => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeatTimer);
+        unsubscribe();
+        activeSseCleanups.delete(closeFromServer);
+        req.off('close', onDisconnect);
+        req.off('aborted', onDisconnect);
+        res.off('close', onDisconnect);
+        if (endResponse && !res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      };
+      const onDisconnect = () => cleanup(false);
+      const closeFromServer = () => cleanup(true);
+
+      activeSseCleanups.add(closeFromServer);
+      req.once('close', onDisconnect);
+      req.once('aborted', onDisconnect);
+      res.once('close', onDisconnect);
+      return true;
+    }
+
+    // Session item & sub-resource routes: /api/managed/sessions/:id(/...)
+    const sessionMatch = pathname.match(
+      /^\/api\/managed\/sessions\/([^/]+)(?:\/(prompt|steer|ask|cancel|answer))?$/,
+    );
+    if (sessionMatch) {
+      let sessionId: string;
+      try {
+        sessionId = decodeURIComponent(sessionMatch[1]!);
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed session ID' });
+        return true;
+      }
+      const subAction = sessionMatch[2];
+
+      if (!subAction) {
+        if (method === 'GET') {
+          const detail = host.getSession(sessionId);
+          if (!detail) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Managed session not found: ${sessionId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, session: detail });
+          return true;
+        }
+
+        if (method === 'PATCH') {
+          try {
+            const body = await readJsonBody(req);
+            const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+            if (!rawTitle) {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'INVALID_TITLE',
+                error: 'Non-empty title is required.',
+              });
+              return true;
+            }
+            const renamed = host.renameSession(sessionId, rawTitle);
+            if (!renamed) {
+              sendJson(res, 404, {
+                ok: false,
+                code: 'NOT_FOUND',
+                error: `Managed session not found: ${sessionId}`,
+              });
+              return true;
+            }
+            sendJson(res, 200, { ok: true, session: renamed });
+          } catch (err) {
+            sendErrorFromException(sendJson, res, err);
+          }
+          return true;
+        }
+
+        if (method === 'DELETE') {
+          const deleted = await host.deleteSession(sessionId);
+          if (!deleted) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Managed session not found: ${sessionId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, deleted: true, id: sessionId });
+          return true;
+        }
+      }
+
+      if (subAction === 'ask' && method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const rawQuestion =
+            typeof body.text === 'string' && body.text.trim()
+              ? body.text
+              : typeof body.question === 'string'
+                ? body.question
+                : '';
+          if (!rawQuestion.trim()) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_QUESTION',
+              error: 'Non-empty text or question is required for ask.',
+            });
+            return true;
+          }
+          const images = parseImagesInput(body.images);
+          const includeStageFrame =
+            typeof body.includeStageFrame === 'boolean' ? body.includeStageFrame : undefined;
+          const asked = await host.askSession(sessionId, rawQuestion, {
+            ...(images ? { images } : {}),
+            ...(includeStageFrame !== undefined ? { includeStageFrame } : {}),
+          });
+          sendJson(res, 200, asked);
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (subAction === 'prompt' && method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const text = typeof body.text === 'string' ? body.text : '';
+          const images = parseImagesInput(body.images);
+          if (!text.trim() && !images) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_PROMPT',
+              error: 'text or images is required.',
+            });
+            return true;
+          }
+          const rawMode = body.mode;
+          if (
+            rawMode !== undefined &&
+            (typeof rawMode !== 'string' || !VALID_INPUT_MODES.has(rawMode as ManagedInputMode))
+          ) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_INPUT_MODE',
+              error: 'mode must be one of "auto", "prompt", "steer", "followup", or "ask".',
+            });
+            return true;
+          }
+          const submitted = await host.submitInput(sessionId, text, {
+            mode: (rawMode as ManagedInputMode | undefined) ?? 'auto',
+            ...(images ? { images } : {}),
+            ...(body.autoRouteAsk === true ? { autoRouteAsk: true } : {}),
+            ...(typeof body.includeStageFrame === 'boolean'
+              ? { includeStageFrame: body.includeStageFrame }
+              : {}),
+          });
+          sendJson(res, 200, { ok: true, ...submitted });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (subAction === 'steer' && method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const text = typeof body.text === 'string' ? body.text : '';
+          if (!text.trim()) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_STEER',
+              error: 'Non-empty text is required for steer.',
+            });
+            return true;
+          }
+          const steered = await host.steerSession(sessionId, text);
+          sendJson(res, 200, { ok: true, ...steered });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (subAction === 'cancel' && method === 'POST') {
+        const cancelled = await host.cancelSession(sessionId);
+        if (!cancelled) {
+          sendJson(res, 404, {
+            ok: false,
+            code: 'NOT_FOUND',
+            error: `Managed session not found: ${sessionId}`,
+          });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, cancelled: true, session: cancelled });
+        return true;
+      }
+
+      if (subAction === 'answer' && method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+          if (!requestId) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'MISSING_REQUEST_ID',
+              error: 'requestId is required.',
+            });
+            return true;
+          }
+          const action: 'answered' | 'declined' =
+            body.action === 'declined' ? 'declined' : 'answered';
+          const answers = parseAnswersRecord(body.answers);
+          const outcome = await host.answerQuestion(sessionId, {
+            requestId,
+            action,
+            answers,
+          });
+          if (!outcome.session) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Managed session not found: ${sessionId}`,
+            });
+            return true;
+          }
+          if (!outcome.resolved) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'NO_PENDING_QUESTION',
+              error: `No matching pending question "${requestId}" on session ${sessionId}.`,
+            });
+            return true;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            resolved: true,
+            session: outcome.session,
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    sendJson(res, 404, {
+      ok: false,
+      code: 'NOT_FOUND',
+      error: `Unknown managed agent endpoint: ${method} ${pathname}`,
+    });
+    return true;
+  }
+
+  function close(): void {
+    for (const closeClient of [...activeSseCleanups]) {
+      closeClient();
+    }
+    activeSseCleanups.clear();
+  }
+
+  return {
+    handleRequest,
+    activeSseClientCount: () => activeSseCleanups.size,
+    close,
+  };
+}

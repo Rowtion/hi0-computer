@@ -8,6 +8,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -309,6 +310,40 @@ export function installHi0Skill(options: {
     }
   }
   return results;
+}
+
+export function removeHi0Skills(homeDir: string): {
+  removed: string[];
+  errors: Array<{ targetDir: string; error: string }>;
+} {
+  const candidates = [
+    join(homeDir, '.agents', 'skills', 'hi0-computer'),
+    join(homeDir, '.claude', 'skills', 'hi0-computer'),
+    join(homeDir, '.codex', 'skills', 'hi0-computer'),
+  ];
+  const removed: string[] = [];
+  const errors: Array<{ targetDir: string; error: string }> = [];
+  for (const targetDir of candidates) {
+    let st;
+    try {
+      st = lstatSync(targetDir);
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'ENOENT') continue;
+      errors.push({ targetDir, error: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
+    try {
+      assertAncestorsNotSymlink(homeDir, targetDir);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to remove symlinked skill directory: ${targetDir}`);
+      }
+      rmSync(targetDir, { recursive: true, force: true });
+      removed.push(targetDir);
+    } catch (err) {
+      errors.push({ targetDir, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { removed, errors };
 }
 
 async function checkVmRuntime(

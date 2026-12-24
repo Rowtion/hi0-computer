@@ -128,9 +128,23 @@ function buildSecretPatterns(
       pattern: /\bAIza[0-9A-Za-z_-]{20,}\b/g,
       replace: placeholder,
     },
-    // 7. Slack tokens
+    // 7. Slack bot, user, & Socket Mode app-level tokens (xoxb-, xapp-, etc.)
     {
-      pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+      pattern: /\b(?:xox[baprs]|xapp)-[0-9A-Za-z-]{10,}\b/g,
+      replace: placeholder,
+    },
+    // 7b. Telegram BotFather tokens (in api.telegram.org/bot<token> URLs and standalone <botId>:<secret>)
+    {
+      pattern:
+        /(api\.telegram\.org\/(?:file\/)?bot)(?!\[redacted\]|\[REDACTED\])(\d{5,16}:[A-Za-z0-9_-]{20,})/gi,
+      replace: `$1${placeholder}`,
+    },
+    {
+      pattern: /\b\d{5,16}:AA[A-Za-z0-9_-]{22,}\b/g,
+      replace: placeholder,
+    },
+    {
+      pattern: /\b\d{7,16}:[A-Za-z0-9_-]{32,}\b/g,
       replace: placeholder,
     },
     // 8. AWS permanent (AKIA) & temporary STS (ASIA) access key IDs
@@ -146,7 +160,7 @@ function buildSecretPatterns(
     // 10. High-confidence env & generic CLI/config secret assignments
     {
       pattern:
-        /(\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|AWS_SECRET_ACCESS_KEY|STRIPE_SECRET_KEY|PGPASSWORD|MYSQL_PWD|REDIS_PASSWORD|SECRET_KEY|API_SECRET|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD)\s*=\s*['"]?)(?!\[redacted|\[REDACTED)([^\s'"`\r\n]{6,})/g,
+        /(\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|SLACK_BOT_TOKEN|SLACK_APP_TOKEN|TELEGRAM_BOT_TOKEN|HI0_VAULT_MASTER_KEY|AWS_SECRET_ACCESS_KEY|STRIPE_SECRET_KEY|PGPASSWORD|MYSQL_PWD|REDIS_PASSWORD|SECRET_KEY|API_SECRET|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD)\s*=\s*['"]?)(?!\[redacted|\[REDACTED)([^\s'"`\r\n]{6,})/g,
       replace: `$1${placeholder}`,
     },
     {

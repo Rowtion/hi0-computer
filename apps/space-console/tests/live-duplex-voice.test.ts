@@ -1,0 +1,1653 @@
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+(globalThis as { React?: unknown }).React = React;
+
+const cssStubLoader = `
+export async function load(url, context, nextLoad) {
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default {};',
+    };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(cssStubLoader, 'utf8').toString('base64')}`);
+
+test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz PCM16 decode, vocal RMS smoothing, and binary=1 WS URL builder', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    buildManagedLiveWebSocketUrl,
+    computeRmsEnergy,
+    decodePcm16ToFloat32,
+    downsampleFloat32ToInt16Pcm,
+    mapAndSmoothVocalLevel,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  // 1. WebSocket URL builder defaults to binary=1 (zero-base64 downstream 24kHz PCM) + viewerToken + model
+  setMcpViewerTokenForTest(null);
+  assert.equal(
+    buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', { sessionId: 'msess_42' }),
+    'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42&binary=1',
+  );
+  assert.equal(
+    buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+      sessionId: 'msess_42',
+      model: 'gemini-live-1',
+    }),
+    'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42&model=gemini-live-1&binary=1',
+  );
+  assert.equal(
+    buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+      sessionId: 'msess_42',
+      binary: false,
+    }),
+    'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42',
+  );
+  setMcpViewerTokenForTest('vtok_test_live_1');
+  assert.equal(
+    buildManagedLiveWebSocketUrl('https://localhost:17788', { sessionId: 'msess_42' }),
+    'wss://localhost:17788/api/managed/live?sessionId=msess_42&binary=1&viewerToken=vtok_test_live_1',
+  );
+  setMcpViewerTokenForTest(null);
+
+  // 2. 48kHz -> 16kHz anti-aliased 3:1 downsampling into signed Int16LE
+  const input48k = new Float32Array(960);
+  for (let i = 0; i < input48k.length; i += 1) {
+    input48k[i] = Math.sin((2 * Math.PI * 440 * i) / 48_000) * 0.5;
+  }
+  const pcm16k = downsampleFloat32ToInt16Pcm(input48k, 48_000, 16_000);
+  assert.equal(pcm16k.length, 320); // 20ms @ 16kHz = 320 samples (640 bytes)
+  assert.equal(pcm16k.byteLength, 640);
+
+  // 3. Round-trip base64 & binary 24kHz PCM16 -> Float32 decode
+  const rawBytes = new Uint8Array(pcm16k.buffer, pcm16k.byteOffset, pcm16k.byteLength);
+  const b64 = Buffer.from(rawBytes).toString('base64');
+  const decodedFromB64 = decodePcm16ToFloat32(b64);
+  const decodedFromBuf = decodePcm16ToFloat32(rawBytes.slice().buffer);
+  assert.equal(decodedFromB64.length, 320);
+  assert.equal(decodedFromBuf.length, 320);
+  for (let i = 0; i < 16; i += 1) {
+    assert.ok(Math.abs((decodedFromB64[i] ?? 0) - (decodedFromBuf[i] ?? 0)) < 1e-6);
+  }
+
+  // 4. Vocal RMS energy & attack/release envelope
+  const speechRms = computeRmsEnergy(decodedFromB64);
+  assert.ok(speechRms > 0.3 && speechRms < 0.4);
+  const attacked = mapAndSmoothVocalLevel(0, speechRms);
+  assert.ok(attacked > 0.25 && attacked <= 1);
+  const released = mapAndSmoothVocalLevel(attacked, 0);
+  assert.ok(released < attacked && released >= 0);
+
+  // 5. PreOpenMicAudioBuffer preserves every 20ms Int16LE speech frame captured before ws.onopen
+  //    in strict FIFO order, aligns to 2-byte PCM sample boundaries, and ring-evicts oldest beyond cap
+  const {
+    LIVE_MIC_AUDIO_CONSTRAINTS,
+    MAX_PREOPEN_MIC_BUFFER_BYTES,
+    PreOpenMicAudioBuffer,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  assert.deepEqual(LIVE_MIC_AUDIO_CONSTRAINTS, {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  });
+  assert.equal(
+    buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+      sessionId: 'msess_42',
+      voice: 'Aoede',
+      transport: 'webrtc',
+    }),
+    'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42&voice=Aoede&binary=1&transport=webrtc',
+  );
+  assert.equal(MAX_PREOPEN_MIC_BUFFER_BYTES, 384_000);
+  const preOpen = new PreOpenMicAudioBuffer(1_920); // 3 * 640B cap for ring-eviction test
+  for (let i = 1; i <= 4; i += 1) {
+    const chunk = new Uint8Array(641).fill(i); // odd 641B -> aligned to 640B Int16LE
+    preOpen.push(chunk.buffer);
+  }
+  assert.equal(preOpen.chunkCount, 3);
+  assert.equal(preOpen.bufferedBytes, 1_920);
+  const drained: Uint8Array[] = [];
+  let acceptLimit = 2;
+  const firstDrainBytes = preOpen.drainTo((ab) => {
+    if (drained.length >= acceptLimit) return false;
+    drained.push(new Uint8Array(ab));
+    return true;
+  });
+  assert.equal(firstDrainBytes, 1_280);
+  assert.equal(preOpen.chunkCount, 1);
+  acceptLimit = 10;
+  preOpen.drainTo((ab) => {
+    drained.push(new Uint8Array(ab));
+    return true;
+  });
+  assert.equal(preOpen.chunkCount, 0);
+  assert.equal(preOpen.bufferedBytes, 0);
+  assert.deepEqual(
+    drained.map((u) => [u.byteLength, u[0]]),
+    [
+      [640, 2],
+      [640, 3],
+      [640, 4],
+    ],
+  );
+});
+
+test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChannel, binds <audio> sink, supports renegotiation, and triggers automatic fallback on failure', async () => {
+  const {
+    decodeWebRtcDataChannelFrame,
+    GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL,
+    GeminiLiveWebRtcClient,
+  } = await import('../src/managed-agent/gemini-live-webrtc-client');
+  const { WebRtcAudioPlaybackSink } = await import('../src/managed-agent/live-audio-output');
+
+  // 1. Verify single & batched DataChannel JSON frame decoding
+  assert.deepEqual(
+    decodeWebRtcDataChannelFrame(JSON.stringify({ event_type: 'output.interrupted' })),
+    [{ event_type: 'output.interrupted' }],
+  );
+  assert.deepEqual(
+    decodeWebRtcDataChannelFrame(
+      JSON.stringify({
+        events: [
+          { event_type: 'output.transcript.start', transcript_id: 'tr_1' },
+          { event_type: 'output.transcript.delta', transcript_id: 'tr_1', text: '你好' },
+        ],
+      }),
+    ),
+    [
+      { event_type: 'output.transcript.start', transcript_id: 'tr_1' },
+      { event_type: 'output.transcript.delta', transcript_id: 'tr_1', text: '你好' },
+    ],
+  );
+  assert.deepEqual(decodeWebRtcDataChannelFrame('not-json'), []);
+
+  // 2. Full mock RTCPeerConnection negotiation matching Google's official _interactions_webrtc.ts order
+  const orderLog: string[] = [];
+  const signalingOut: Array<Record<string, unknown>> = [];
+  const dcSent: string[] = [];
+  const attachedRemoteStreams: unknown[] = [];
+
+  class MockDataChannel {
+    label: string;
+    readyState = 'connecting';
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(label: string) {
+      this.label = label;
+    }
+    send(data: string) {
+      dcSent.push(data);
+    }
+    close() {
+      this.readyState = 'closed';
+    }
+    simulateOpen() {
+      this.readyState = 'open';
+      this.onopen?.();
+    }
+    simulateMessage(payload: unknown) {
+      this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+  }
+
+  const createdPcs: Array<{
+    dc: MockDataChannel | null;
+    remoteDesc: RTCSessionDescriptionInit | null;
+    connectionState: string;
+    iceConnectionState: string;
+    ontrack: ((ev: RTCTrackEvent) => void) | null;
+    onconnectionstatechange: (() => void) | null;
+    oniceconnectionstatechange: (() => void) | null;
+    closed: boolean;
+  }> = [];
+
+  const mockPcFactory = () => {
+    const rec = {
+      dc: null as MockDataChannel | null,
+      remoteDesc: null as RTCSessionDescriptionInit | null,
+      localDescription: null as RTCSessionDescriptionInit | null,
+      connectionState: 'new',
+      iceConnectionState: 'new',
+      sctp: { maxMessageSize: 65_536 },
+      ontrack: null as ((ev: RTCTrackEvent) => void) | null,
+      ondatachannel: null as ((ev: RTCDataChannelEvent) => void) | null,
+      onconnectionstatechange: null as (() => void) | null,
+      oniceconnectionstatechange: null as (() => void) | null,
+      closed: false,
+      addTrack(track: { kind: string }) {
+        orderLog.push(`addTrack:${track.kind}`);
+      },
+      addTransceiver(kind: string, init?: { direction?: string }) {
+        orderLog.push(`addTransceiver:${kind}:${init?.direction ?? ''}`);
+      },
+      createDataChannel(label: string) {
+        orderLog.push(`createDataChannel:${label}`);
+        const ch = new MockDataChannel(label);
+        rec.dc = ch;
+        return ch;
+      },
+      async createOffer() {
+        orderLog.push('createOffer');
+        return { type: 'offer' as const, sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' };
+      },
+      async setLocalDescription(desc: RTCSessionDescriptionInit) {
+        rec.localDescription = desc;
+        orderLog.push('setLocalDescription');
+      },
+      async setRemoteDescription(desc: RTCSessionDescriptionInit) {
+        rec.remoteDesc = desc;
+        orderLog.push('setRemoteDescription');
+      },
+      close() {
+        rec.closed = true;
+      },
+    };
+    createdPcs.push(rec);
+    return rec as unknown as RTCPeerConnection;
+  };
+
+  const mockSink = new WebRtcAudioPlaybackSink(0.85);
+  mockSink.attachRemoteStream = (stream: MediaStream) => {
+    attachedRemoteStreams.push(stream);
+  };
+  const mockLocalStream = {
+    getTracks: () => [{ kind: 'audio', enabled: true }],
+  } as unknown as MediaStream;
+
+  const openEvents: Array<{ interactionId: string; renegotiated: boolean }> = [];
+  const serverEvents: Array<Record<string, unknown>> = [];
+
+  const client = new GeminiLiveWebRtcClient({
+    mediaStream: mockLocalStream,
+    audioSink: mockSink,
+    sendSignaling: (msg) => {
+      signalingOut.push(msg);
+      return true;
+    },
+    onDataChannelOpen: (info) => openEvents.push(info),
+    onServerEvent: (ev) => serverEvents.push(ev),
+    peerConnectionFactory: mockPcFactory,
+    connectTimeoutMs: 2_000,
+  });
+
+  await client.start();
+
+  // Exact Google SDK order: audio track -> recvonly video transceiver -> "events" DC -> createOffer
+  assert.deepEqual(orderLog, [
+    'addTrack:audio',
+    'addTransceiver:video:recvonly',
+    `createDataChannel:${GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL}`,
+    'createOffer',
+    'setLocalDescription',
+  ]);
+  assert.equal(signalingOut[0]?.type, 'webrtc.offer');
+  assert.match(String(signalingOut[0]?.offerSdp ?? ''), /^v=0/);
+
+  await client.handleAnswer({
+    interactionId: 'int_webrtc_01',
+    answerSdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+  });
+  assert.equal(createdPcs[0]?.remoteDesc?.type, 'answer');
+
+  // Remote audio track attaches directly to WebRtcAudioPlaybackSink (<audio>)
+  const fakeRemoteStream = { getAudioTracks: () => [{ kind: 'audio' }] } as unknown as MediaStream;
+  createdPcs[0]?.ontrack?.({
+    track: { kind: 'video' },
+    streams: [fakeRemoteStream],
+  } as unknown as RTCTrackEvent);
+  assert.equal(attachedRemoteStreams.length, 1);
+
+  // Opening "events" DC sends webrtc.connected and relays server events + tool results
+  createdPcs[0]?.dc?.simulateOpen();
+  assert.equal(client.isOpen, true);
+  assert.deepEqual(openEvents, [{ interactionId: 'int_webrtc_01', renegotiated: false }]);
+  assert.deepEqual(signalingOut[1], {
+    type: 'webrtc.connected',
+    interactionId: 'int_webrtc_01',
+  });
+
+  createdPcs[0]?.dc?.simulateMessage({
+    event_type: 'function_call',
+    call_id: 'call_time_1',
+    name: 'get_current_time',
+    arguments: {},
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(serverEvents[0]?.event_type, 'function_call');
+  assert.equal(signalingOut[2]?.type, 'webrtc.dc_event');
+
+  // Outgoing DataChannel event succeeds and enforces 64 KiB SCTP cap
+  assert.equal(
+    client.sendEvent({ event_type: 'function_result', call_id: 'call_time_1', result: '{"ok":true}' }),
+    true,
+  );
+  assert.equal(
+    client.sendEvent({ event_type: 'input.video.append', data: 'A'.repeat(70_000) }),
+    false,
+    'Payloads exceeding 64 KiB SCTP limit must be dropped safely instead of throwing',
+  );
+
+  // Mid-call voice switch / reconnection renegotiates cleanly while preserving announcePrompt
+  await client.renegotiate({
+    interactionId: 'int_webrtc_02',
+    announcePrompt: '[System: voice switched]',
+  });
+  assert.equal(createdPcs[0]?.closed, true);
+  assert.ok(dcSent.some((raw) => raw.includes('interaction.complete')));
+  assert.equal(signalingOut[signalingOut.length - 1]?.interactionId, 'int_webrtc_02');
+  await client.handleAnswer({ interactionId: 'int_webrtc_02', answerSdp: 'v=0\r\n' });
+  createdPcs[1]?.dc?.simulateOpen();
+  assert.deepEqual(signalingOut[signalingOut.length - 1], {
+    type: 'webrtc.connected',
+    interactionId: 'int_webrtc_02',
+    announcePrompt: '[System: voice switched]',
+  });
+
+  client.close();
+  assert.equal(createdPcs[1]?.closed, true);
+  mockSink.dispose();
+
+  // 3. Automatic fallback triggers cleanly when signaling errors or ICE fails before opening
+  const fallbackReasons: string[] = [];
+  const failingClient = new GeminiLiveWebRtcClient({
+    mediaStream: mockLocalStream,
+    audioSink: new WebRtcAudioPlaybackSink(1.0),
+    sendSignaling: () => true,
+    onFallbackNeeded: (reason) => fallbackReasons.push(reason),
+    peerConnectionFactory: mockPcFactory,
+    connectTimeoutMs: 2_000,
+  });
+  await failingClient.start();
+  failingClient.handleSignalingError('HTTP 503');
+  assert.equal(fallbackReasons.length, 1);
+  assert.match(fallbackReasons[0]!, /signaling_error:HTTP 503/);
+  failingClient.close();
+});
+
+test('LoopbackWebRtcPcmSink plays fallback PCM, adjusts volume, and flushes in 0ms on barge-in', async () => {
+  const { LoopbackWebRtcPcmSink } = await import('../src/managed-agent/live-audio-output');
+
+  const stoppedSources: number[] = [];
+  let gainVal = 1.0;
+  const mockCtx = {
+    state: 'running',
+    currentTime: 5.0,
+    destination: {},
+    createGain: () => ({
+      gain: {
+        get value() {
+          return gainVal;
+        },
+        set value(v: number) {
+          gainVal = v;
+        },
+        setTargetAtTime(v: number) {
+          gainVal = v;
+        },
+      },
+      connect: () => undefined,
+      disconnect: () => undefined,
+    }),
+    createAnalyser: () => ({
+      fftSize: 256,
+      smoothingTimeConstant: 0.5,
+      connect: () => undefined,
+      disconnect: () => undefined,
+      getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0.18),
+    }),
+    createBuffer: (_ch: number, len: number, rate: number) => ({
+      duration: len / rate,
+      getChannelData: () => new Float32Array(len),
+    }),
+    createBufferSource: () => ({
+      buffer: null,
+      onended: null,
+      connect: () => undefined,
+      disconnect: () => undefined,
+      start: () => undefined,
+      stop: (when = 0) => stoppedSources.push(when),
+    }),
+  } as unknown as AudioContext;
+
+  const transitions: boolean[] = [];
+  const sink = new LoopbackWebRtcPcmSink({
+    audioCtx: mockCtx,
+    initialVolume: 0.8,
+    onPlaybackActiveChange: (active) => transitions.push(active),
+  });
+  const route = await sink.init();
+  assert.equal(route, 'direct_destination', 'Gracefully falls back to direct destination in non-DOM Node test');
+  assert.equal(sink.currentVolume, 0.8);
+
+  sink.enqueuePcm(new Float32Array(2_400).fill(0.25), 24_000);
+  assert.equal(sink.isOutputActive(), true);
+  assert.deepEqual(transitions, [true]);
+  assert.ok(sink.sampleSpeakerRms() > 0.15);
+
+  sink.setVolume(0.45);
+  assert.equal(sink.currentVolume, 0.45);
+
+  // Instant 0ms barge-in flush stops active sources cleanly
+  sink.flush();
+  assert.equal(sink.isOutputActive(), false);
+  assert.deepEqual(transitions, [true, false]);
+  assert.equal(stoppedSources.length, 1);
+  sink.dispose();
+});
+
+test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track overlapping rolling captions with 4.5s completed TTL auto-fade', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { ZeroSpiritOrb } = await import('../src/managed-agent/ZeroSpiritOrb');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+  const {
+    LIVE_CAPTION_COMPLETED_TTL_MS,
+    formatRollingLiveCaption,
+    resolveVisibleDualTrackCaptions,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  // 0. Verify intra-CJK space cleanup, natural multi-line wrap (no `…` truncation on normal 2-line replies),
+  // and clean sentence-boundary page flip only when an unusually long multi-sentence reply exceeds ~3 lines
+  assert.equal(
+    formatRollingLiveCaption('请 问 五 点 详细 讲 一 讲 量子 计算'),
+    '请问五点详细讲一讲量子计算',
+  );
+  const twoLineChinese =
+    '我可以帮您处理日常事务、解答各种疑问，还能生成交互式应用和图表，协助您高效完成工作。';
+  assert.equal(
+    formatRollingLiveCaption(twoLineChinese),
+    twoLineChinese,
+    'normal 2-line Chinese reply must wrap naturally with zero ellipsis truncation',
+  );
+  const rolledTail = formatRollingLiveCaption(
+    'First let us look at the complete historical background of quantum computing across multiple decades and hardware architectures in detail. Then we can compare superconducting qubits against trapped ions and neutral atoms. Actually stop there and just tell me what three times seven equals?',
+  );
+  assert.equal(rolledTail.startsWith('…'), false, 'sentence flip must not prepend ugly ellipsis');
+  assert.ok(rolledTail.includes('three times seven equals?'));
+  assert.equal(rolledTail.includes('complete historical background'), false);
+
+  // 1. Verify dual-track caption resolver & ~4.5s completed line auto-fade
+  const t0 = 100_000;
+  const dualActive = resolveVisibleDualTrackCaptions({
+    userCaption: {
+      speaker: 'user',
+      text: '停一下，换成往上滚动页面',
+      final: false,
+      updatedAt: t0 + 120,
+    },
+    assistantCaption: {
+      speaker: 'assistant',
+      text: '正在为你播报今日前三条头版新闻……',
+      final: true,
+      updatedAt: t0,
+    },
+    now: t0 + 1_200,
+  });
+  assert.equal(dualActive.isDualTrack, true);
+  assert.equal(dualActive.userTrack?.text, '停一下，换成往上滚动页面');
+  assert.equal(dualActive.assistantTrack?.text, '正在为你播报今日前三条头版新闻……');
+
+  // After > 4.5s (`LIVE_CAPTION_COMPLETED_TTL_MS`), completed assistant track auto-fades while live user track remains
+  const afterFade = resolveVisibleDualTrackCaptions({
+    userCaption: dualActive.userTrack,
+    assistantCaption: dualActive.assistantTrack,
+    now: t0 + LIVE_CAPTION_COMPLETED_TTL_MS + 50,
+  });
+  assert.equal(afterFade.isDualTrack, false);
+  assert.equal(afterFade.assistantTrack, null);
+  assert.equal(afterFade.userTrack?.text, '停一下，换成往上滚动页面');
+
+  // 2. Verify ZeroSpiritOrb + legacy single-track SpiritOrbDock backward compatibility
+  const orbHtml = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'idle',
+      voiceLevel: 0.72,
+      liveVoiceActive: true,
+      interactive: false,
+    }),
+  );
+  assert.match(orbHtml, /data-live-voice="true"/);
+
+  const noop = () => {};
+  const now = Date.now();
+  const singleTrackProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    liveVoiceActive: true,
+    voiceLevel: 0.68,
+    liveVoiceStatus: 'speaking' as const,
+    useSubtitlePortal: false,
+    liveCaption: {
+      speaker: 'assistant' as const,
+      text: 'Rendering the interactive Q4 revenue chart on your desktop right now.',
+      final: false,
+      updatedAt: now,
+    },
+    onSendPrompt: noop,
+    onCancel: noop,
+    onAnswerQuestion: noop,
+    onCreateNewSession: noop,
+    onOpenFullActivitySession: noop,
+    onOpenAgentSettings: noop,
+  };
+
+  // Pure Spirit Orb during active Live Voice: zero modal dashboard, zero `Duplex 1` pill,
+  // zero `Speaking...` status dot/equalizer, micro-keyboard trigger hidden (`data-visible="false"`) when unhovered,
+  // and independent frameless Skydive-style large subtitles rendered separately
+  const pureOrbVoiceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...singleTrackProps,
+        initialStage: 'orb',
+      }),
+    ),
+  );
+  assert.match(pureOrbVoiceHtml, /hi0-spirit-shell--orb/);
+  assert.match(pureOrbVoiceHtml, /hi0-spirit-orb-btn"[^>]*aria-pressed="true"/);
+  assert.match(pureOrbVoiceHtml, /hi0-spirit-orb-kbd-trigger"[^>]*data-visible="false"/);
+  assert.match(pureOrbVoiceHtml, /hi0-live-subtitles" data-placement="top"/);
+  assert.match(pureOrbVoiceHtml, /font-size:24px/);
+  assert.match(pureOrbVoiceHtml, /Rendering the interactive Q4 revenue chart/);
+  assert.doesNotMatch(pureOrbVoiceHtml, /Duplex 1/);
+  assert.doesNotMatch(pureOrbVoiceHtml, /hi0-spirit-voice-surface/);
+  assert.doesNotMatch(pureOrbVoiceHtml, /hi0-spirit-live-caption/);
+
+  // 3. Pure Skydive AI-only subtitles: concurrent user speech is NEVER echoed on screen (only AI speech renders!)
+  const dualHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...singleTrackProps,
+        liveUserCaption: {
+          speaker: 'user',
+          text: 'Wait, stop and scroll up instead',
+          final: false,
+          updatedAt: now,
+        },
+        liveAssistantCaption: {
+          speaker: 'assistant',
+          text: 'Reading the top Hacker News stories for you…',
+          final: false,
+          updatedAt: now - 400,
+        },
+        initialStage: 'orb',
+      }),
+    ),
+  );
+  assert.match(dualHtml, /Reading the top Hacker News stories for you/);
+  assert.doesNotMatch(dualHtml, /Wait, stop and scroll up instead/);
+  assert.doesNotMatch(dualHtml, /data-speaker="user"/);
+  assert.doesNotMatch(dualHtml, /hi0-spirit-live-caption__badge/);
+
+  const userOnlyHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...singleTrackProps,
+        liveCaption: null,
+        liveUserCaption: {
+          speaker: 'user',
+          text: 'User speaking without assistant speech',
+          final: false,
+          updatedAt: now,
+        },
+        liveAssistantCaption: null,
+        initialStage: 'orb',
+      }),
+    ),
+  );
+  assert.doesNotMatch(userOnlyHtml, /User speaking without assistant speech/);
+  assert.doesNotMatch(userOnlyHtml, /hi0-live-subtitles"/);
+});
+
+test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal capsule composer, CJK ASR normalizer, and Spatial Deliverable Store guardrails', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const {
+    ORB_RADIUS_PX,
+    SPIRIT_ORB_MAGNETIC_ANCHORS,
+    SpiritOrbDock,
+    anchorToRailPosition,
+    resolveSafeRailPoint,
+  } = await import('../src/managed-agent/SpiritOrbDock');
+  const {
+    DEFAULT_LIVE_SUBTITLE_STYLE,
+    patchLiveSubtitleStyle,
+    resetLiveSubtitleStyle,
+  } = await import('../src/managed-agent/live-subtitle-style');
+  const { LiveSubtitleOverlay } = await import('../src/managed-agent/LiveSubtitleOverlay');
+  const {
+    dismissSpatialDeliverable,
+    getSpatialDeliverable,
+    resetSpatialDeliverableForTest,
+    upsertSpatialDeliverableFromLiveOutput,
+    upsertSpatialDeliverableFromTurnText,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+
+  const noop = () => {};
+  const now = Date.now();
+
+    // 1. LiveSubtitleOverlay frameless air typography & voice-controlled styling (`configure_subtitles` client store):
+  //    clean 21px default, zero chunky stroke, wallpaper-aware empty-desktop air ink, edge-less scrim only when occluded
+  resetLiveSubtitleStyle();
+  assert.equal(patchLiveSubtitleStyle({ scale: 1.25 }).fontSizePx, 30);
+  assert.equal(patchLiveSubtitleStyle({ scale: 1.25 }).fontSizePx, 38);
+  resetLiveSubtitleStyle();
+
+  // Empty light wallpaper desktop -> pure air dark ink, zero scrim, zero stroke
+  const airLightHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: DEFAULT_LIVE_SUBTITLE_STYLE,
+        docTheme: 'dark',
+        wallpaperTone: 'light',
+        backdropOccluded: false,
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: '好的，马上为您查找最新的新闻。',
+          final: true,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.match(airLightHtml, /data-placement="top"/);
+  assert.match(airLightHtml, /data-scrim="none"/);
+  assert.doesNotMatch(airLightHtml, /hi0-live-subtitles__scrim/);
+  assert.doesNotMatch(airLightHtml, /-webkit-text-stroke:/);
+  assert.match(airLightHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
+
+  // Open window behind subtitles -> edge-less top feather scrim matching docTheme, still zero stroke
+  const occludedDarkHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: DEFAULT_LIVE_SUBTITLE_STYLE,
+        docTheme: 'dark',
+        wallpaperTone: 'light',
+        backdropOccluded: true,
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: '正在浏览网页内容。',
+          final: false,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.match(occludedDarkHtml, /class="hi0-live-subtitles__scrim"/);
+  assert.match(occludedDarkHtml, /data-tone="dark"/);
+  assert.match(occludedDarkHtml, /data-scrim="dark"/);
+  assert.doesNotMatch(occludedDarkHtml, /-webkit-text-stroke:/);
+
+  const enlargedRedBottom = patchLiveSubtitleStyle({
+    sizeAction: '放大',
+    color: '红色',
+    placement: '下面',
+  });
+  assert.equal(enlargedRedBottom.fontSizePx, 28);
+  assert.equal(enlargedRedBottom.color, '#EF4444');
+  assert.equal(enlargedRedBottom.placement, 'bottom');
+  assert.equal(enlargedRedBottom.visible, true);
+
+  const styledSubtitleHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: enlargedRedBottom,
+        docTheme: 'dark',
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: '已将字幕放大并切换为红色。',
+          final: false,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.match(styledSubtitleHtml, /data-placement="bottom"/);
+  assert.match(styledSubtitleHtml, /data-custom-color="true"/);
+  assert.match(styledSubtitleHtml, /font-size:28px/);
+  assert.match(styledSubtitleHtml, /color:#EF4444/);
+  assert.doesNotMatch(styledSubtitleHtml, /-webkit-text-stroke:/);
+  assert.match(styledSubtitleHtml, /已将字幕放大并切换为红色/);
+
+  const hiddenStyle = patchLiveSubtitleStyle({ visible: false });
+  const hiddenSubtitleHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: hiddenStyle,
+        docTheme: 'dark',
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: 'Hidden speech',
+          final: false,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.equal(hiddenSubtitleHtml, '');
+  assert.deepEqual(resetLiveSubtitleStyle(), DEFAULT_LIVE_SUBTITLE_STYLE);
+
+  // 2. Q2 = Option A: Minimal `capsule` text composer (`⌘K` / hover micro-keyboard entry)
+  const capsuleHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: true,
+        initialStage: 'capsule',
+        session: null,
+        streaming: null,
+        lastError: null,
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+  assert.match(capsuleHtml, /hi0-spirit-shell--capsule/);
+  assert.match(capsuleHtml, /hi0-spirit-capsule__input/);
+  assert.doesNotMatch(capsuleHtml, /hi0-spirit-voice-surface/);
+
+  // Legacy `initialStage: 'voice'` normalizes safely to pure `'orb'` without crashing
+  const normalizedOrbHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: true,
+        initialStage: 'voice',
+        session: null,
+        streaming: null,
+        lastError: null,
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+  assert.match(normalizedOrbHtml, /hi0-spirit-shell--orb/);
+
+  // 3. 6-anchor inward placement & resting 62×62 Orb obstacle box bounds
+  const vp = { width: 1440, height: 900 };
+  for (const anchor of SPIRIT_ORB_MAGNETIC_ANCHORS) {
+    const rail = anchorToRailPosition(anchor);
+    const pt = resolveSafeRailPoint(rail, vp, { topIslandVisible: true });
+    assert.ok(pt.x - ORB_RADIUS_PX >= 16);
+    assert.ok(pt.x + ORB_RADIUS_PX <= vp.width - 16);
+    assert.ok(pt.y - ORB_RADIUS_PX >= 16);
+    assert.ok(pt.y + ORB_RADIUS_PX <= vp.height - 16);
+  }
+
+  // 4. CJK ASR space normalizer collapses 3+ consecutive single-char tokens while preserving Latin spacing
+  const { normalizeLiveSpeechTranscript } = await import('../src/managed-agent/useLiveDuplexVoice');
+  assert.equal(
+    normalizeLiveSpeechTranscript('今 天 科 技 圈 有 什 么 事'),
+    '今天科技圈有什么事',
+  );
+  assert.equal(
+    normalizeLiveSpeechTranscript('今天 AI 圈 和 Apple 有 什 么 新 闻'),
+    '今天 AI 圈和 Apple 有什么新闻',
+  );
+
+  // 5. Spatial Deliverable Store: rejects plain-markdown shortcuts, streams real `hi0-ui` specs progressively
+  resetSpatialDeliverableForTest();
+  assert.equal(
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'plain_md_rejected',
+      title: 'Lazy Plain Markdown Snippet',
+      text: '### Bullet Dump\n- item 1\n- item 2',
+      final: true,
+    }),
+    null,
+    'Plain markdown without hi0-ui spec must never masquerade as an Intelligent UI Deliverable Card',
+  );
+  assert.equal(
+    upsertSpatialDeliverableFromTurnText({
+      turnKey: 'turn_plain_1',
+      sessionId: 's1',
+      markdown: 'Just a normal conversational reply.',
+      final: true,
+    }),
+    null,
+  );
+
+  const partialJson =
+    '```hi0-ui\n{"version":1,"id":"comp-board","title":"Latency Board","root":{"type":"stack","children":[{"type":"metric","label":"P99","value":8.3,"unit":"ms"}';
+  const streamingItem = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'ui_stream_1',
+    title: 'Latency Board',
+    text: partialJson,
+    final: false,
+  });
+  assert.ok(streamingItem);
+  assert.equal(streamingItem.streaming, true);
+  assert.ok(streamingItem.document, 'Auto-closing streaming compiler must produce live document mid-stream');
+  assert.equal(streamingItem.document?.title, 'Latency Board');
+
+  dismissSpatialDeliverable('ui_stream_1');
+  assert.equal(getSpatialDeliverable(), null);
+  // Late frame for an already-dismissed outputId stays dismissed
+  assert.equal(
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'ui_stream_1',
+      text: `${partialJson}]}}`,
+      final: true,
+    }),
+    null,
+  );
+  resetSpatialDeliverableForTest();
+
+  // 6. Saved `hi0-ui` deliverables in Outputs (`SpaceOutputsBoard` snippet + `SpaceQuickLookOverlay` interactive compilation)
+  const { formatOutputPreviewSnippet } = await import('../src/lib/outputs-model');
+  const { SpaceQuickLookOverlay } = await import('../src/components/SpaceQuickLookOverlay');
+  const { ManagedMarkdown } = await import('../src/managed-agent/ManagedMarkdown');
+
+  const archivedHi0UiMarkdown = [
+    '# Frame Budget Explorer',
+    '',
+    '```hi0-ui',
+    JSON.stringify(
+      {
+        version: 1,
+        id: 'archived-frame-budget',
+        title: 'Frame Budget Explorer',
+        subtitle: 'Interactive display latency model',
+        root: {
+          type: 'tabs',
+          tabs: [
+            {
+              id: 'calc',
+              label: 'Calculator',
+              children: [
+                {
+                  type: 'slider',
+                  stateKey: 'hz',
+                  label: 'Refresh Rate',
+                  min: 60,
+                  max: 240,
+                  defaultValue: 120,
+                  unit: 'Hz',
+                },
+                {
+                  type: 'metric',
+                  label: 'Frame Window',
+                  expression: '1000 / hz',
+                  unit: 'ms',
+                  decimals: 2,
+                },
+              ],
+            },
+            {
+              id: 'sources',
+              label: 'Specs',
+              children: [
+                {
+                  type: 'checklist',
+                  stateKey: 'checks',
+                  items: [{ id: 'c1', label: 'Verify KMS atomic commit' }],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    '```',
+    '',
+  ].join('\n');
+
+  const previewSnippet = formatOutputPreviewSnippet(archivedHi0UiMarkdown);
+  assert.doesNotMatch(previewSnippet, /```hi0-ui|"version"\s*:/);
+  assert.match(previewSnippet, /Interactive display latency model/);
+  assert.match(previewSnippet, /Calculator · Specs/);
+  assert.match(previewSnippet, /Refresh Rate/);
+
+  const archivedMdHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ManagedMarkdown, { text: archivedHi0UiMarkdown }),
+    ),
+  );
+  assert.match(archivedMdHtml, /hi0-iui/);
+  assert.match(archivedMdHtml, /8\.33/);
+  assert.doesNotMatch(archivedMdHtml, /hi0-md-codeblock__lang">hi0-ui/);
+  assert.ok(typeof SpaceQuickLookOverlay === 'function');
+});
+
+test('Live voice persona store and bilingual subtitle style patch normalization sync cleanly', async () => {
+  const {
+    CLIENT_LIVE_VOICE_IDS,
+    DEFAULT_CLIENT_LIVE_VOICE,
+    LIVE_VOICE_PERSONA_STORAGE_KEY,
+    getLiveSubtitleStyle,
+    getPreferredLiveVoice,
+    normalizeClientLiveVoiceId,
+    patchLiveSubtitleStyle,
+    resetLiveSubtitleStyle,
+    setPreferredLiveVoice,
+  } = await import('../src/managed-agent/live-subtitle-style');
+  const { buildManagedLiveWebSocketUrl } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  assert.equal(DEFAULT_CLIENT_LIVE_VOICE, 'Aoede');
+  assert.equal(LIVE_VOICE_PERSONA_STORAGE_KEY, 'hi0.liveVoice.voice.v2');
+  assert.equal(CLIENT_LIVE_VOICE_IDS.length, 8);
+  assert.equal(normalizeClientLiveVoiceId('aoede'), 'Aoede');
+  assert.equal(normalizeClientLiveVoiceId('unknown-voice'), null);
+
+  setPreferredLiveVoice('Puck');
+  assert.equal(getPreferredLiveVoice(), 'Puck');
+  const wsUrl = buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+    sessionId: 'sess_v1',
+    voice: getPreferredLiveVoice(),
+    model: 'gemini-live-1',
+    binary: true,
+  });
+  assert.match(wsUrl, /voice=Puck/);
+  setPreferredLiveVoice(DEFAULT_CLIENT_LIVE_VOICE);
+
+  resetLiveSubtitleStyle();
+  assert.equal(getLiveSubtitleStyle().fontSizePx, 24);
+  patchLiveSubtitleStyle({ action: '调大' });
+  assert.equal(getLiveSubtitleStyle().fontSizePx, 28);
+  patchLiveSubtitleStyle({ size: '放大一点' });
+  assert.equal(getLiveSubtitleStyle().fontSizePx, 32);
+  patchLiveSubtitleStyle({ action: '隐藏' });
+  assert.equal(getLiveSubtitleStyle().visible, false);
+  resetLiveSubtitleStyle();
+});
+
+test('Live captions strip <hidden> control tags and SpatialDeliverableCard renders sandboxed interactive HTML apps cleanly without duplicate buttons', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { formatRollingLiveCaption, normalizeLiveSpeechTranscript } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+  const {
+    abortUnfinishedSpatialDeliverable,
+    dismissSpatialDeliverable,
+    getSpatialDeliverable,
+    getSpatialDeliverables,
+    getStashedDeliverableSnapshot,
+    publishSpatialAppEvent,
+    resetSpatialDeliverableForTest,
+    restoreStashedDeliverable,
+    subscribeSpatialAppEvents,
+    updateSpatialDeliverableSources,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+  const { SpatialDeliverableCard } = await import('../src/components/SpatialDeliverableCard');
+
+  assert.equal(
+    formatRollingLiveCaption('我为您调出棋盘，我们开始吧。 <hidden>'),
+    '我为您调出棋盘，我们开始吧。',
+  );
+  assert.equal(
+    normalizeLiveSpeechTranscript('我 为 您 调 出 棋 盘 <hidden> <noise>'),
+    '我为您调出棋盘',
+  );
+
+  resetSpatialDeliverableForTest();
+  updateSpatialDeliverableSources([
+    { label: 'Lichess', url: 'https://lichess.org/', domain: 'lichess.org' },
+  ]);
+
+  const skeleton = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_app_1',
+    kind: 'html',
+    title: '国际象棋对弈',
+    status: 'synthesizing',
+    final: false,
+  });
+  assert.ok(skeleton);
+  assert.equal(skeleton.kind, 'html');
+  assert.equal(skeleton.synthesizing, true);
+  assert.equal(skeleton.sources.length, 0, 'Standalone HTML apps must not inherit unrelated browser sources');
+
+  const safeHtml =
+    '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\';"></head><body><div id="board"></div></body></html>';
+  const isolatedUrl = 'http://127.0.0.1:50641/preview/deadbeef/out/chess.html';
+  const ready = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_app_1',
+    kind: 'html',
+    title: '国际象棋对弈',
+    html: safeHtml,
+    previewUrl: isolatedUrl,
+    status: 'completed',
+    final: true,
+    savedOutputPath: '/workspace/out/chess.html',
+  });
+  assert.ok(ready);
+  assert.equal(ready.kind, 'html');
+  assert.equal(ready.synthesizing, false);
+  assert.equal(ready.streaming, false);
+  assert.equal(ready.html, safeHtml);
+  assert.equal(ready.previewUrl, isolatedUrl);
+  assert.equal(ready.sources.length, 0);
+
+  const markup = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: ready,
+        mode: 'focused',
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(markup, /<iframe[^>]*class="hi0-spatial-deliverable__app-frame"/);
+  assert.match(markup, /src="http:\/\/127\.0\.0\.1:50641\/preview\/deadbeef\/out\/chess\.html"/);
+  assert.doesNotMatch(markup, /\bsrcDoc=|\bsrcdoc=/i, 'Must load via isolated preview origin src (not srcDoc) to bypass parent script-src CSP');
+  assert.match(markup, /sandbox="allow-scripts"/);
+  assert.match(markup, /referrerPolicy="no-referrer"|referrerpolicy="no-referrer"/i);
+  assert.doesNotMatch(markup, /lichess\.org/, 'Standalone HTML app must not show unrelated source pills');
+  assert.doesNotMatch(markup, /hi0-spatial-deliverable__scroll/, 'HTML app iframe must render full-bleed without scroll wrapper');
+  // Focused header keeps secondary export actions cleanly tucked inside a single accessible overflow menu
+  const moreMatches = markup.match(/aria-haspopup="menu"/g) ?? [];
+  assert.equal(moreMatches.length, 1, 'Focused SpatialDeliverableCard must render a single overflow actions menu trigger');
+  assert.match(markup, /hi0-spatial-deliverable__back-btn/, 'Focused SpatialDeliverableCard must render a clear Back button');
+  assert.doesNotMatch(markup, /hi0-spatial-deliverable__tile-focus-cover/, 'Focused HTML app must have zero overlay blocking clicks');
+  assert.doesNotMatch(markup, /data-saved="true"[^>]*aria-label="Saved to Outputs|已存入产出"/, 'Auto-saved card must not render confusing checkmark button that navigates away to Outputs');
+
+  // Verify voice-first hi0-ui briefing card: unified tile focus cover, prominent source pills, zero send_prompt dead buttons
+  const briefingItem = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_nvda_fy26',
+    kind: 'hi0-ui',
+    title: 'NVIDIA FY2026 财报',
+    text: `\`\`\`hi0-ui\n${JSON.stringify({
+      version: 1,
+      id: 'nvda-fy26',
+      title: 'NVIDIA FY2026 财报',
+      subtitle: '截至 2026 年 1 月 25 日',
+      badge: 'FY2026',
+      root: {
+        type: 'stack',
+        children: [
+          { type: 'metric', label: '全年营收', value: '$215.94B', delta: '+65%', tone: 'success' },
+          {
+            type: 'row',
+            children: [
+              { type: 'action-button', label: '深入解读 Blackwell', intent: 'send_prompt', prompt: '解读' },
+              { type: 'action-button', label: '查看官方公告', intent: 'open_url', url: 'https://nvidianews.nvidia.com/fy26' },
+            ],
+          },
+        ],
+      },
+    })}\n\`\`\``,
+    sources: [
+      {
+        label: 'nvidianews.nvidia.com',
+        domain: 'vertexaisearch.cloud.google.com',
+        url: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/nvda-fy26',
+      },
+    ],
+    status: 'completed',
+    final: true,
+  });
+  assert.ok(briefingItem?.document);
+  assert.equal(
+    getSpatialDeliverables().length,
+    2,
+    'Distinct deliverables must coexist in parallel on the Spatial Canvas',
+  );
+  const briefingFocusedMarkup = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: briefingItem,
+        mode: 'focused',
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(briefingFocusedMarkup, /hi0-spatial-deliverable__doc-title[^>]*>NVIDIA FY2026 财报/);
+  assert.match(briefingFocusedMarkup, /nvidianews\.nvidia\.com/, 'Clean publisher host must replace opaque Google redirect host');
+  assert.doesNotMatch(briefingFocusedMarkup, /vertexaisearch\.cloud\.google\.com/, 'Must never expose raw grounding redirect hostname in source pill text');
+  assert.doesNotMatch(briefingFocusedMarkup, /深入解读 Blackwell/, 'Voice-first canvas briefing must suppress dead send_prompt filler buttons');
+  assert.match(briefingFocusedMarkup, /查看官方公告/, 'Verified open_url link buttons must remain clickable');
+
+  const briefingTileMarkup = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: briefingItem,
+        mode: 'tile',
+        placement: {
+          tabId: '__hi0_deliverable__',
+          index: 0,
+          row: 0,
+          col: 0,
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+          headerHeight: 36,
+          bodyY: 36,
+          bodyWidth: 1280,
+          bodyHeight: 764,
+        },
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(briefingTileMarkup, /hi0-spatial-deliverable--windowless/, 'Canvas tile must use windowless editorial styling');
+  assert.match(briefingTileMarkup, /hi0-spatial-deliverable__tile-corner/, 'Canvas tile must expose quiet floating top-right expand/close buttons');
+  assert.doesNotMatch(briefingTileMarkup, /hi0-spatial-deliverable__head-slot/, 'Windowless tile must not render legacy window chrome bar');
+  assert.match(briefingTileMarkup, /hi0-spatial-deliverable__tile-focus-cover/, 'hi0-ui tile must use unified click-to-focus cover');
+  assert.match(briefingTileMarkup, /hi0-spatial-deliverable__doc-stage--tile/, 'hi0-ui tile body must disable nested pointer trapping');
+
+  // Synthesizing tile renders serene Building · 0:00 progress rail instead of blocky grey wireframe skeletons
+  const buildingTileMarkup = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: skeleton,
+        mode: 'tile',
+        placement: {
+          tabId: '__hi0_deliverable__:iui_chess_app_1',
+          index: 0,
+          row: 0,
+          col: 0,
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+          headerHeight: 36,
+          bodyY: 36,
+          bodyWidth: 1280,
+          bodyHeight: 764,
+        },
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(buildingTileMarkup, /hi0-spatial-deliverable__building/);
+  assert.match(buildingTileMarkup, /hi0-spatial-deliverable__building-track/);
+  assert.match(buildingTileMarkup, /0:00/);
+  assert.doesNotMatch(buildingTileMarkup, /hi0-spatial-deliverable__skeleton/);
+
+  // In tile mode, clicking anywhere on an interactive HTML app card must focus/enlarge it cleanly
+  const tileMarkup = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: ready,
+        mode: 'tile',
+        placement: {
+          tabId: '__hi0_deliverable__',
+          index: 0,
+          row: 0,
+          col: 0,
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+          headerHeight: 36,
+          bodyY: 36,
+          bodyWidth: 1280,
+          bodyHeight: 764,
+        },
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(tileMarkup, /hi0-spatial-deliverable__tile-focus-cover/);
+  assert.match(tileMarkup, /hi0-spatial-deliverable__app-frame--tile/);
+
+  // Verify live app event bus relays sanitized app updates to Live Voice
+  const capturedAppEvents: Array<{ title: string; summary: string; important?: boolean }> = [];
+  const unsubAppEv = subscribeSpatialAppEvents((ev) => {
+    capturedAppEvents.push({ title: ev.title, summary: ev.summary, important: ev.important });
+  });
+  publishSpatialAppEvent({
+    outputId: 'iui_chess_app_1',
+    title: '国际象棋对弈',
+    summary: '红方炮二平五，Hi0 应马8进7',
+    important: true,
+  });
+  unsubAppEv();
+  assert.equal(capturedAppEvents.length, 1);
+  assert.equal(capturedAppEvents[0]?.summary, '红方炮二平五，Hi0 应马8进7');
+  assert.equal(capturedAppEvents[0]?.important, true);
+
+  // Aborting one unfinished deliverable must preserve completed sibling cards on the Spatial Canvas
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_parallel_pending',
+    kind: 'html',
+    title: '围棋对弈',
+    status: 'synthesizing',
+    final: false,
+  });
+  assert.equal(getSpatialDeliverables().length, 3);
+  abortUnfinishedSpatialDeliverable('iui_parallel_pending');
+  assert.equal(
+    getSpatialDeliverables().length,
+    2,
+    'Aborting one pending build must keep completed sibling cards intact',
+  );
+
+  // Verify stashing a synthesizing card lets background generation update the stashed item silently
+  resetSpatialDeliverableForTest();
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_bg_xiangqi',
+    kind: 'html',
+    title: '中国象棋',
+    status: 'synthesizing',
+    final: false,
+  });
+  dismissSpatialDeliverable('iui_bg_xiangqi');
+  assert.equal(getSpatialDeliverable(), null);
+  const pulseBeforeDone = getStashedDeliverableSnapshot().pulseSeq;
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_bg_xiangqi',
+    kind: 'html',
+    title: '中国象棋',
+    html: safeHtml,
+    previewUrl: 'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html',
+    status: 'completed',
+    final: true,
+    savedOutputPath: '/workspace/out/xiangqi.html',
+  });
+  assert.equal(getSpatialDeliverable(), null, 'Completed background update must not pop over user workspace');
+  const stashedAfterDone = getStashedDeliverableSnapshot();
+  assert.ok(stashedAfterDone.pulseSeq > pulseBeforeDone, 'Completion must pulse stashed pill');
+  assert.equal(stashedAfterDone.item?.synthesizing, false);
+  assert.equal(
+    stashedAfterDone.item?.previewUrl,
+    'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html',
+  );
+  const restored = restoreStashedDeliverable();
+  assert.equal(restored?.final, true);
+  assert.equal(restored?.previewUrl, 'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html');
+
+  // Verify A2UI-style in-place refinement: re-synthesizing an existing outputId preserves current
+  // rendered document seamlessly while streaming (no duplicate card and no flash-to-blank)
+  resetSpatialDeliverableForTest();
+  const initialWeather = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_weather_ny',
+    kind: 'hi0-ui',
+    title: '纽约天气',
+    text: '```hi0-ui\n{"version":1,"id":"ny-w","title":"纽约天气","root":{"type":"hero-stat","icon":"sun","value":50,"unit":"°F","label":"Clear"}}\n```',
+    status: 'completed',
+    final: true,
+    updatedAt: 10_000,
+  });
+  assert.equal(getSpatialDeliverables().length, 1);
+  assert.equal(initialWeather?.document?.title, '纽约天气');
+
+  const refiningWeather = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_weather_ny',
+    kind: 'hi0-ui',
+    title: '纽约天气',
+    status: 'synthesizing',
+    final: false,
+    updatedAt: 25_000,
+  });
+  assert.equal(getSpatialDeliverables().length, 1, 'In-place update must not spawn a duplicate card');
+  assert.equal(refiningWeather?.synthesizing, false, 'Existing document stays visible instead of blanking out');
+  assert.equal(refiningWeather?.streaming, true, 'Card enters calm streaming pulse while refining');
+  assert.equal(refiningWeather?.startedAt, 25_000, 'Elapsed timer resets cleanly for the in-place refinement');
+  assert.ok(refiningWeather?.document, 'Previous rendered document remains intact while refining');
+
+  const refinedWeather = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_weather_ny',
+    kind: 'hi0-ui',
+    title: '纽约天气',
+    text: '```hi0-ui\n{"version":1,"id":"ny-w","title":"纽约天气","root":{"type":"hero-stat","icon":"sun","value":10,"unit":"°C","label":"晴朗"}}\n```',
+    status: 'completed',
+    final: true,
+    updatedAt: 27_000,
+  });
+  assert.equal(getSpatialDeliverables().length, 1);
+  assert.equal(refinedWeather?.final, true);
+  assert.match(refinedWeather?.rawText ?? '', /°C/);
+
+  // Verify streaming fade-in subtitle tokenizer & adaptive reveal cadence
+  const {
+    computeStreamingRevealDelayMs,
+    countCommonPrefixTokens,
+    tokenizeStreamingSubtitle,
+  } = await import('../src/managed-agent/live-duplex-timeline');
+  assert.deepEqual(tokenizeStreamingSubtitle('今天天气不错，Hi0 ready!'), [
+    '今',
+    '天',
+    '天',
+    '气',
+    '不',
+    '错',
+    '，',
+    'Hi0 ',
+    'ready',
+    '!',
+  ]);
+  assert.equal(
+    countCommonPrefixTokens(['今', '天', '天'], ['今', '天', '天', '气', '不', '错']),
+    3,
+  );
+  // Speech-paced cadence: smooth ~165-178ms/char near the live edge, staying calm (>= 105ms) even on isFinal
+  assert.ok(computeStreamingRevealDelayMs(2, false, '天') >= 150);
+  assert.ok(computeStreamingRevealDelayMs(3, false, '天') > computeStreamingRevealDelayMs(14, false, '天'));
+  assert.ok(computeStreamingRevealDelayMs(14, false, '天') >= 100);
+  assert.ok(
+    computeStreamingRevealDelayMs(20, true, '天') >= 105,
+    'isFinal arriving ahead of audio must never turbo-dump subtitles at 38ms/char',
+  );
+  assert.ok(computeStreamingRevealDelayMs(4, false, '，') < computeStreamingRevealDelayMs(4, false, '天'));
+
+  resetSpatialDeliverableForTest();
+});
+
+test('GeminiLiveWebRtcClient preserves native NetEQ jitter buffer, never mutes normal follow-ups, and suppresses only on real output.interrupted', async () => {
+  const { GeminiLiveWebRtcClient } = await import('../src/managed-agent/gemini-live-webrtc-client');
+  const { WebRtcAudioPlaybackSink } = await import('../src/managed-agent/live-audio-output');
+
+  let dcRef: {
+    label: string;
+    readyState: string;
+    binaryType: string;
+    onopen: (() => void) | null;
+    onmessage: ((ev: { data: unknown }) => void) | null;
+    onerror: (() => void) | null;
+    onclose: (() => void) | null;
+    send: (msg: string) => void;
+    close: () => void;
+  } | null = null;
+
+  const fakeReceiver: {
+    track: { kind: string };
+    jitterBufferTarget: number | null;
+    playoutDelayHint: number;
+  } = {
+    track: { kind: 'audio' },
+    jitterBufferTarget: 200,
+    playoutDelayHint: 0.25,
+  };
+
+  let onTrackCb: ((ev: unknown) => void) | null = null;
+  const fakePc = {
+    connectionState: 'connected',
+    iceConnectionState: 'connected',
+    localDescription: null as RTCSessionDescriptionInit | null,
+    sctp: { maxMessageSize: 65_536 },
+    set ontrack(fn: ((ev: unknown) => void) | null) {
+      onTrackCb = fn;
+    },
+    get ontrack(): ((ev: unknown) => void) | null {
+      return onTrackCb;
+    },
+    ondatachannel: null as ((ev: unknown) => void) | null,
+    onconnectionstatechange: null as (() => void) | null,
+    oniceconnectionstatechange: null as (() => void) | null,
+    addTrack: () => ({}),
+    addTransceiver: () => ({}),
+    getReceivers: () => [fakeReceiver],
+    createDataChannel: (label: string) => {
+      dcRef = {
+        label,
+        readyState: 'open',
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => undefined,
+        close: () => undefined,
+      };
+      return dcRef;
+    },
+    createOffer: async () => ({ type: 'offer', sdp: 'v=0\r\nm=audio 9\r\n' }),
+    setLocalDescription: async (d: RTCSessionDescriptionInit) => {
+      fakePc.localDescription = d;
+    },
+    setRemoteDescription: async () => undefined,
+    close: () => undefined,
+  };
+
+  const fakeAudioEl = {
+    volume: 0.85,
+    muted: false,
+    srcObject: null as unknown,
+    play: () => Promise.resolve(),
+    pause: () => undefined,
+    remove: () => undefined,
+  };
+  const sink = new WebRtcAudioPlaybackSink(0.85);
+  (sink as unknown as { audioEl: typeof fakeAudioEl }).audioEl = fakeAudioEl;
+
+  const immediateBargeIns: string[] = [];
+  const client = new GeminiLiveWebRtcClient({
+    mediaStream: { getTracks: () => [{ kind: 'audio' }] } as unknown as MediaStream,
+    audioSink: sink,
+    sendSignaling: () => true,
+    turnBasedBargeIn: true,
+    onImmediateBargeIn: (reason) => immediateBargeIns.push(reason),
+    peerConnectionFactory: () => fakePc as unknown as RTCPeerConnection,
+  });
+
+  await client.start();
+  fakePc.ontrack?.({ track: { kind: 'audio' }, receiver: fakeReceiver, streams: [{ getAudioTracks: () => [{ kind: 'audio' }] }] });
+  // Native NetEQ adaptive jitter buffer must NEVER be starved to 0ms (prevents dropouts & PLC artifacts)
+  assert.equal(fakeReceiver.jitterBufferTarget, 200);
+  assert.equal(fakeReceiver.playoutDelayHint, 0.25);
+
+  // Normal turn finishes playing (silent NetEQ) -> user follow-up must NOT mute audioEl.volume!
+  dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.audio.start' }) });
+  dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.audio.stop' }) });
+  dcRef!.onmessage?.({
+    data: JSON.stringify({ event_type: 'output.transcript.start', source: 'user', transcript_id: 'tu1' }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sink.isSuppressedForBargeIn, false, 'Normal follow-up after audio finished must NEVER mute volume');
+  assert.equal(fakeAudioEl.volume, 0.85);
+  assert.deepEqual(immediateBargeIns, []);
+
+  // Real interruption (`output.interrupted`) immediately suppresses volume to 0
+  dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.audio.start' }) });
+  dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.interrupted' }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sink.isSuppressedForBargeIn, true);
+  assert.equal(fakeAudioEl.volume, 0, 'Audio element volume must drop to 0 while keeping NetEQ draining');
+  assert.equal(sink.sampleSpeakerRms(), 0, 'Suppressed sink must report 0 speaker RMS');
+  assert.deepEqual(immediateBargeIns, ['output.interrupted']);
+
+  // Mid-suppression volume adjustment is stored without unmuting early
+  sink.setVolume(0.6);
+  assert.equal(fakeAudioEl.volume, 0);
+
+  // Next model turn begins -> immediately restores stored volume (0.6)
+  dcRef!.onmessage?.({ data: JSON.stringify({ event_type: 'output.audio.start' }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sink.isSuppressedForBargeIn, false);
+  assert.equal(fakeAudioEl.volume, 0.6);
+
+  client.close();
+  sink.dispose();
+});
+
+test('Live Voice tool.call progress stays visible while started and puts SpiritOrb into scanning state', async () => {
+  const { reduceLiveVoiceToolCallEvent } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { resolveZeroOrbState } = await import('../src/managed-agent/ZeroSpiritOrb');
+
+  const started = reduceLiveVoiceToolCallEvent(
+    null,
+    {
+      callId: 'tc_bio_1',
+      name: 'quick_web_search',
+      status: 'started',
+      detail: '生物圈最新新闻',
+    },
+    10_000,
+  );
+  assert.ok(started);
+  assert.equal(started.status, 'started');
+  assert.equal(started.startedAt, 10_000);
+  assert.equal(started.detail, '生物圈最新新闻');
+
+  // While running, SpiritOrb enters `scanning` for both `quick_web_search` and `open_url_or_app`
+  assert.equal(
+    resolveZeroOrbState({
+      configured: true,
+      liveVoiceActive: true,
+      isRunning: true,
+      activeToolName: 'quick_web_search',
+    }),
+    'scanning',
+  );
+  assert.equal(
+    resolveZeroOrbState({
+      configured: true,
+      liveVoiceActive: true,
+      isRunning: true,
+      activeToolName: 'open_url_or_app',
+    }),
+    'scanning',
+  );
+
+  // Completing preserves original startedAt & detail until short fade-out clears it
+  const completed = reduceLiveVoiceToolCallEvent(
+    started,
+    {
+      callId: 'tc_bio_1',
+      name: 'quick_web_search',
+      status: 'completed',
+    },
+    12_400,
+  );
+  assert.ok(completed);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.startedAt, 10_000);
+  assert.equal(completed.updatedAt, 12_400);
+  assert.equal(completed.detail, '生物圈最新新闻');
+});
+
+test('WebRtcPreRollAudioBridge parallel early STT + 0ms replaceTrack commitForFastTranscribe', async () => {
+  const { encodePcm16FramesToWavBase64, WebRtcPreRollAudioBridge } = await import(
+    '../src/managed-agent/live-audio-output'
+  );
+
+  // 1. Valid 44-byte RIFF/WAVE header + Int16LE payload
+  const sampleFrame = new Int16Array(320);
+  for (let i = 0; i < 320; i += 1) {
+    sampleFrame[i] = Math.round(Math.sin(i / 5) * 8000);
+  }
+  const wavB64 = encodePcm16FramesToWavBase64([sampleFrame], 16_000);
+  const wavBytes = Buffer.from(wavB64, 'base64');
+  assert.equal(wavBytes.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wavBytes.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(wavBytes.readUInt32LE(24), 16_000);
+  assert.equal(wavBytes.readUInt32LE(40), 640);
+
+  // 2. Early speech trigger after ~440ms pause -> commitForFastTranscribe returns `use_early` & calls replaceTrack immediately
+  const rawTrack = { kind: 'audio', id: 'raw_mic_track' };
+  const replacedTracks: unknown[] = [];
+  const fakeSender = {
+    replaceTrack: async (trk: unknown) => {
+      replacedTracks.push(trk);
+    },
+  } as unknown as RTCRtpSender;
+
+  type FakeCaptureCb = (ev: { inputBuffer: { sampleRate: number; getChannelData: () => Float32Array } }) => void;
+  const captureHolder: { fn: FakeCaptureCb | null } = { fn: null };
+  const fakeCtx = {
+    state: 'running',
+    createMediaStreamSource: () => ({ connect: () => undefined, disconnect: () => undefined }),
+    createAnalyser: () => ({
+      fftSize: 256,
+      smoothingTimeConstant: 0.5,
+      disconnect: () => undefined,
+      getFloatTimeDomainData: () => undefined,
+    }),
+    createGain: () => ({ gain: { value: 1 }, connect: () => undefined, disconnect: () => undefined }),
+    createScriptProcessor: () => {
+      const node = {
+        onaudioprocess: null as FakeCaptureCb | null,
+        connect: () => {
+          captureHolder.fn = node.onaudioprocess;
+        },
+        disconnect: () => undefined,
+      };
+      return node;
+    },
+  } as unknown as AudioContext;
+
+  const earlyPayloads: Array<{ frames: number; durationMs: number; wavLen: number }> = [];
+  const bridge = new WebRtcPreRollAudioBridge({
+    audioCtx: fakeCtx,
+    rawMicStream: { getAudioTracks: () => [rawTrack] } as unknown as MediaStream,
+    onEarlySpeechReady: (p) =>
+      earlyPayloads.push({ frames: p.frames, durationMs: p.durationMs, wavLen: p.wavBase64.length }),
+  });
+
+  assert.ok(captureHolder.fn, 'immediate ScriptProcessor capture must be attached at t=0');
+  const voicedFloat = new Float32Array(320).fill(0.18);
+  const quietFloat = new Float32Array(320).fill(0.0005);
+  for (let i = 0; i < 10; i += 1) {
+    captureHolder.fn({ inputBuffer: { sampleRate: 16_000, getChannelData: () => voicedFloat } });
+  }
+  for (let i = 0; i < 24; i += 1) {
+    captureHolder.fn({ inputBuffer: { sampleRate: 16_000, getChannelData: () => quietFloat } });
+  }
+
+  assert.equal(earlyPayloads.length, 1, 'onEarlySpeechReady must fire once after ~440ms post-speech pause');
+  assert.ok((earlyPayloads[0]?.wavLen ?? 0) > 100);
+
+  const committed = bridge.commitForFastTranscribe(fakeSender);
+  assert.equal(committed.mode, 'use_early');
+  assert.deepEqual(replacedTracks, [rawTrack], 'replaceTrack must hot-swap raw hardware mic at 0ms');
+  bridge.dispose();
+});

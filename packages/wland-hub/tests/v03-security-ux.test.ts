@@ -919,11 +919,11 @@ test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config', () => {
 });
 
 test('UX P0-1 + D11: Omnibar converts search queries & routes localhost:<port> via DevPortProxy; theme & locale changes sync to HostBrowser CDP + WS', async () => {
-  // Search query -> DuckDuckGo search URL
+  // Search query -> Google search URL
   const search = normalizeHostBrowserUserUrl('weather in tokyo');
   assert.equal(search.ok, true);
   if (search.ok) {
-    assert.match(search.url, /^https:\/\/duckduckgo\.com\/\?q=weather(\+|%20)in(\+|%20)tokyo/);
+    assert.match(search.url, /^https:\/\/www\.google\.com\/search\?q=weather(\+|%20)in(\+|%20)tokyo/);
   }
 
   // localhost:3000/app -> DevPortProxy http://3000.hi0.localhost:<hubPort>/app

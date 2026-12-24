@@ -1,0 +1,42 @@
+export * from './sqlite-world.js';
+export * from './session-store.js';
+export * from './untrusted.js';
+export * from './approvals.js';
+export * from './sandbox-kernel-tools.js';
+export * from './anthropic-messages-fetch.js';
+export * from './google-interactions-fetch.js';
+export * from './model-catalog.js';
+export * from './providers.js';
+export * from './oauth.js';
+export * from './adaptive-effort.js';
+export * from './gemini-decision-router.js';
+export * from './prompts.js';
+export * from './intelligent-ui-spec.js';
+export * from './live-output.js';
+export * from './subtitle-style.js';
+export * from './system-voice.js';
+export * from './ui-synthesizer.js';
+export * from './desktop-customization.js';
+export * from './user-memory.js';
+export * from './shared-capabilities.js';
+export * from './fx-driver.js';
+export * from './duplex-sidecar.js';
+export * from './gemini-live-duplex.js';
+export type {
+  ManagedDriverEvent,
+  ManagedEventEnvelope,
+  ManagedInputImage,
+  ManagedModelRoutingMode,
+  ManagedOAuthCredentials,
+  ManagedQuestionAnswerPayload,
+  ManagedQuestionAnswerValue,
+  ManagedResolvedProviderConfig,
+  ManagedSessionEventPayload,
+  ManagedTurnUsage,
+} from './types.js';
+export type {
+  FxAgentHostTool,
+  FxToolContext,
+  FxToolImage,
+  FxToolResult,
+} from 'libfx';

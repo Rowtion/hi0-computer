@@ -2,9 +2,19 @@
   "$schema": "https://unpkg.com/knip@5/schema.json",
   "ignoreBinaries": [
     "pwsh",
-    "reg.exe"
+    "reg.exe",
+    "say",
+    "espeak-ng"
   ],
   "workspaces": {
+    "apps/space-console": {
+      "entry": [
+        "public/worklets/*.js"
+      ],
+      "ignore": [
+        "src/components/liquid-glass/**"
+      ]
+    },
     "packages/wland-hub": {
       "entry": [
         "src/hi0-cli.ts",

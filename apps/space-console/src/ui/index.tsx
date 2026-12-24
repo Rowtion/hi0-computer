@@ -3,6 +3,19 @@
 import type { ComponentProps } from "react";
 import { Button as BaseButton } from "../components/arc/button/button";
 import { Input as BaseInput } from "../components/arc/input/input";
+import {
+  Textarea as BaseTextarea,
+  type TextareaProps,
+} from "../components/arc/textarea/textarea";
+import {
+  PasswordField as BasePasswordField,
+  type PasswordFieldProps,
+} from "../components/arc/password-field/password-field";
+import {
+  Select as BaseSelect,
+  type SelectOption,
+  type SelectProps,
+} from "../components/arc/select/select";
 import { Switch as BaseSwitch } from "../components/arc/switch/switch";
 import { EmptyState as BaseEmptyState } from "../components/arc/empty-state/empty-state";
 import BaseSegmentedControl from "../components/arc/segmented-control/segmented-control";
@@ -23,9 +36,15 @@ import "./arc.css";
 export { motionTokens } from "../components/arc/motion-tokens";
 export { Tabs } from "../components/arc/tabs/tabs";
 export { RadioGroup } from "../components/arc/radio-group/radio-group";
-export { Select } from "../components/arc/select/select";
 export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
-export type { ExpandingSearchItem, ExpandingSearchProps };
+export type {
+  ExpandingSearchItem,
+  ExpandingSearchProps,
+  PasswordFieldProps,
+  SelectOption,
+  SelectProps,
+  TextareaProps,
+};
 
 export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {
   return <BaseButton {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
@@ -50,6 +69,45 @@ export function Input(props: ComponentProps<typeof BaseInput>) {
     </div>
   );
 }
+
+export function Textarea(props: ComponentProps<typeof BaseTextarea>) {
+  return (
+    <div className="arc-ui">
+      <BaseTextarea {...props} />
+    </div>
+  );
+}
+
+export function PasswordField(props: ComponentProps<typeof BasePasswordField>) {
+  return (
+    <div className="arc-ui">
+      <BasePasswordField {...props} />
+    </div>
+  );
+}
+
+function SelectField(props: ComponentProps<typeof BaseSelect>) {
+  return (
+    <div className="arc-ui">
+      <BaseSelect {...props} />
+    </div>
+  );
+}
+
+const Select = Object.assign(SelectField, {
+  Root: BaseSelect.Root,
+  Trigger: BaseSelect.Trigger,
+  Value: BaseSelect.Value,
+  Icon: BaseSelect.Icon,
+  Portal: BaseSelect.Portal,
+  Content: BaseSelect.Content,
+  Viewport: BaseSelect.Viewport,
+  Item: BaseSelect.Item,
+  ItemText: BaseSelect.ItemText,
+  ItemIndicator: BaseSelect.ItemIndicator,
+});
+
+export { Select };
 
 export function Switch(props: ComponentProps<typeof BaseSwitch>) {
   return (

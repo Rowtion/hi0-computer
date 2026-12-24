@@ -1604,3 +1604,188 @@
   background: #dc2626;
   color: #ffffff;
 }
+
+/* ── v0.4 Serene Recessed Day-0 Idle Pill & Morphed "Needs You" Decision Tray (glassBlur: 0px) ── */
+
+.hi0-di-shell[data-serene='true'] {
+  opacity: 0.76;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 9%),
+    inset 0 0 0 1px rgb(255 255 255 / 6%),
+    0 4px 12px rgb(0 0 0 / 22%);
+}
+
+.hi0-di-shell[data-serene='true']:hover,
+.hi0-di-shell[data-serene='true']:focus-within {
+  opacity: 1;
+}
+
+:root[data-theme='light'] .hi0-di-shell[data-serene='true'] {
+  opacity: 0.84;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 94%),
+    inset 0 0 0 1px rgb(26 48 69 / 7%),
+    0 4px 12px rgb(26 48 69 / 6%);
+}
+
+:root[data-theme='light'] .hi0-di-shell[data-serene='true']:hover,
+:root[data-theme='light'] .hi0-di-shell[data-serene='true']:focus-within {
+  opacity: 1;
+}
+
+.hi0-di-shell[data-serene='true'] .hi0-di-pill-btn--idle {
+  padding: 0 11px;
+  gap: 6px;
+}
+
+.hi0-di-shell[data-serene='true'] .hi0-di-pill-idle-text {
+  font-size: 11.5px;
+}
+
+.hi0-di-needs-you-wrap {
+  width: 100%;
+}
+
+.hi0-di-needs-you {
+  padding: 11px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.hi0-di-needs-you__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.hi0-di-needs-you__title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.hi0-di-needs-you__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+  line-height: 1.2;
+}
+
+.hi0-di-needs-you__cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(380px, calc(100vh - 140px));
+  overflow-y: auto;
+}
+
+.hi0-di-decision-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.hi0-di-decision-card__row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.hi0-di-decision-card__copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hi0-di-decision-card__label {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--hi0-ink-strong);
+  line-height: 1.35;
+}
+
+.hi0-di-decision-card__sub {
+  font-size: 11.5px;
+  color: var(--hi0-ink-secondary);
+  line-height: 1.4;
+}
+
+.hi0-di-decision-card__top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.hi0-di-decision-card__tool {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-di-decision-card__hash {
+  margin-left: auto;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-di-decision-card__preview {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--hi0-ink-secondary);
+  word-break: break-word;
+}
+
+.hi0-di-decision-card__questions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hi0-di-decision-card__qitem {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hi0-di-decision-card__qhead {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.hi0-di-decision-card__qtext {
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.4;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-di-decision-card__opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hi0-di-decision-card__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+}

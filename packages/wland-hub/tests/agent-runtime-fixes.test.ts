@@ -622,7 +622,13 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
     assert.equal(envJson.ok, true);
     assert.equal(envJson.python.packages[0].name, 'numpy');
 
-    // Preferences & Resource Quotas persistence + accurate restartRequired dirty-state (4 -> 6 -> 4)
+    // Preferences & Resource Quotas persistence + accurate restartRequired dirty-state
+    const { computeDynamicResourceQuota } = await import('../src/vm-driver.js');
+    assert.deepEqual(computeDynamicResourceQuota(8, 8), { cpuCores: 6, memoryGb: 4 });
+    assert.deepEqual(computeDynamicResourceQuota(8, 16), { cpuCores: 6, memoryGb: 10 });
+    assert.deepEqual(computeDynamicResourceQuota(12, 32), { cpuCores: 10, memoryGb: 21 });
+    assert.deepEqual(computeDynamicResourceQuota(16, 64), { cpuCores: 14, memoryGb: 42 });
+
     const pInit = await fetch(`${base}/api/system/preferences`, { headers: authHeaders });
     const pInitJson = (await pInit.json()) as {
       ok: boolean;

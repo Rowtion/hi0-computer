@@ -1,0 +1,699 @@
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { after, describe, it } from 'node:test';
+import {
+  classifyRunningInputIntent,
+  createSqliteDurability,
+  formatLiveExecutionSnapshot,
+  ManagedDuplexSidecar,
+  ManagedFxDriver,
+  ManagedSessionStore,
+  openManagedSqliteDb,
+  SqliteDurableWorld,
+  type ManagedDuplexAudioEvent,
+  type ManagedDuplexAudioTransport,
+  type ManagedLiveExecutionSnapshot,
+  type ManagedLiveToolActivitySnapshot,
+  type ManagedPcmAudioFrame,
+  type ManagedResolvedProviderConfig,
+  type ManagedSessionEvent,
+} from '../src/index.js';
+
+// Valid 1x1 PNG base64
+const TINY_STAGE_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+}
+
+function sendOpenAiSse(
+  res: ServerResponse,
+  options: {
+    id?: string;
+    reasoning?: string;
+    content?: string;
+    contentChunks?: string[];
+    toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+  },
+): void {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+  });
+  const id = options.id ?? `cmpl_${Date.now()}`;
+  const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+    res.write(
+      `data: ${JSON.stringify({
+        id,
+        object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      })}\n\n`,
+    );
+  };
+
+  writeChunk({ role: 'assistant' });
+  if (options.reasoning) {
+    writeChunk({ reasoning_content: options.reasoning });
+  }
+  if (options.contentChunks && options.contentChunks.length > 0) {
+    for (const part of options.contentChunks) {
+      writeChunk({ content: part });
+    }
+  } else if (options.content) {
+    writeChunk({ content: options.content });
+  }
+  if (options.toolCalls && options.toolCalls.length > 0) {
+    options.toolCalls.forEach((tc, index) => {
+      writeChunk({
+        tool_calls: [
+          {
+            index,
+            id: tc.id,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments),
+            },
+          },
+        ],
+      });
+    });
+    writeChunk({}, 'tool_calls');
+  } else {
+    writeChunk({}, 'stop');
+  }
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function extractFlatMessageText(body: Record<string, unknown>): {
+  allText: string;
+  hasImageUrl: boolean;
+  hasTools: boolean;
+} {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const textParts: string[] = [];
+  let hasImageUrl = false;
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    const content = (m as { content?: unknown }).content;
+    if (typeof content === 'string') {
+      textParts.push(content);
+    } else if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        const b = block as Record<string, unknown>;
+        if (b.type === 'text' && typeof b.text === 'string') {
+          textParts.push(b.text);
+        } else if (b.type === 'image_url') {
+          hasImageUrl = true;
+        }
+      }
+    }
+  }
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  return {
+    allText: textParts.join('\n'),
+    hasImageUrl,
+    hasTools: tools.length > 0,
+  };
+}
+
+describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, Intent Classifier, and Session Rename', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  after(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  it('classifies running input intents deterministically between sidecar ask and imperative steer', () => {
+    // Pure status, inspection, and score questions -> 'ask'
+    for (const q of [
+      '做到哪了？',
+      '现在什么情况',
+      '目前多少分？',
+      '进展怎么样了',
+      '卡住了吗？',
+      '画面里看到什么',
+      'What is happening right now?',
+      'status',
+      'current progress',
+      'how far along are we?',
+      'Which phase is executing?',
+      'What is the score on screen?',
+    ]) {
+      assert.equal(
+        classifyRunningInputIntent(q),
+        'ask',
+        `Expected "${q}" to classify as "ask"`,
+      );
+    }
+
+    // Imperative overrides & redirections (even with trailing question marks) -> 'steer'
+    for (const s of [
+      '改成深色主题',
+      '停一下，换成纯 SVG 方案？',
+      '不要用外部 CDN，直接内联样式',
+      '顺便加上导出 CSV 按钮',
+      'Can you switch to dark mode instead?',
+      'Stop and use port 8080 instead',
+      'Please change the chart color to emerald',
+      'Wait, skip step 2 and write summary.md directly',
+      'Do not delete the temp folder',
+    ]) {
+      assert.equal(
+        classifyRunningInputIntent(s),
+        'steer',
+        `Expected "${s}" to classify as "steer"`,
+      );
+    }
+  });
+
+  it('renames sessions cleanly in ManagedSessionStore, scrubs secrets, and emits session.updated', () => {
+    const store = new ManagedSessionStore();
+    const secret = 'sk-ant-rename-secret-778899';
+    store.updateProviderConfig({
+      provider: 'anthropic',
+      apiKey: secret,
+    });
+
+    const created = store.createSession({ title: 'New Session' });
+    const observedEvents: ManagedSessionEvent[] = [];
+    const unsub = store.subscribe((ev) => observedEvents.push(ev), { sessionId: created.id });
+
+    const renamed = store.renameSession(created.id, `   Stage Review   ${secret}  `);
+    assert.ok(renamed);
+    assert.equal(renamed.title.includes(secret), false);
+    assert.equal(renamed.title, 'Stage Review [REDACTED]');
+    assert.equal(store.getSession(created.id)?.title, 'Stage Review [REDACTED]');
+
+    assert.equal(observedEvents.length, 1);
+    assert.equal(observedEvents[0]?.type, 'session.updated');
+    if (observedEvents[0]?.type === 'session.updated') {
+      assert.equal(observedEvents[0].session.title, 'Stage Review [REDACTED]');
+    }
+
+    assert.equal(store.renameSession('wrun_nonexistent000000000000', 'Valid'), null);
+    assert.throws(
+      () => store.renameSession(created.id, '   \n\t  '),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 400,
+    );
+
+    unsub();
+    store.close();
+  });
+
+  it('supports concurrent askWhileRunning (<300ms) with live tool stdout & stage frame while a 2s worker tool finishes uninterrupted', async () => {
+    let sidecarInspectedPayload: {
+      allText: string;
+      hasImageUrl: boolean;
+      hasTools: boolean;
+    } | null = null;
+    let workerLlmTurnCalls = 0;
+    let sidecarLlmCalls = 0;
+
+    const mockLlmServer = createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const body = await readJsonBody(req);
+        const extracted = extractFlatMessageText(body);
+
+        if (extracted.allText.includes('<live_execution_snapshot>')) {
+          sidecarLlmCalls += 1;
+          sidecarInspectedPayload = extracted;
+          sendOpenAiSse(res, {
+            contentChunks: [
+              'Currently in PHASE_ALPHA_4921 ',
+              '(stdout marker SCORE_1480, stage frame verified).',
+            ],
+          });
+          return;
+        }
+
+        workerLlmTurnCalls += 1;
+        if (workerLlmTurnCalls === 1) {
+          sendOpenAiSse(res, {
+            reasoning: 'Launching 2-second multi-phase simulation script.',
+            content: 'Starting simulation now.',
+            toolCalls: [
+              {
+                id: 'call_slow_exec_1',
+                name: 'hi0_execute',
+                arguments: { code: 'run_multi_phase_simulation()' },
+              },
+            ],
+          });
+          return;
+        }
+
+        sendOpenAiSse(res, {
+          content: 'Primary simulation completed cleanly with final artifact.',
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => mockLlmServer.listen(0, '127.0.0.1', r));
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          mockLlmServer.close(() => r());
+        }),
+    );
+    const port = (mockLlmServer.address() as AddressInfo).port;
+
+    const db = openManagedSqliteDb(':memory:');
+    const world = new SqliteDurableWorld({ db, dbPath: ':memory:' });
+    const durability = createSqliteDurability(world);
+    const store = new ManagedSessionStore({ db, dbPath: ':memory:' });
+
+    const providerConfig: ManagedResolvedProviderConfig = {
+      providerId: 'openai',
+      model: 'gpt-5.4',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      effortMode: 'low',
+      apiKey: 'sk-test-local-duplex-key',
+    };
+
+    let liveToolSnapshot: ManagedLiveToolActivitySnapshot | null = null;
+    let toolStartedResolve!: () => void;
+    const toolStartedPromise = new Promise<void>((r) => {
+      toolStartedResolve = r;
+    });
+    let toolInterrupted = false;
+
+    const events: ManagedSessionEvent[] = [];
+    const session = store.createSession({ title: '2048 Simulation Run' });
+    store.appendMessage({
+      sessionId: session.id,
+      role: 'user',
+      text: 'Previous turn context: target score is 2048.',
+      mode: 'prompt',
+    });
+
+    const emitToStore = (sessionId: string, payload: Parameters<ManagedSessionStore['appendEvent']>[0] | Record<string, unknown>) => {
+      const p = payload as Record<string, unknown> & { type: string };
+      if (p.type === 'session.updated' && !('session' in p)) {
+        const cur = store.getSession(sessionId);
+        if (!cur) return;
+        const ev = store.appendEvent({
+          type: 'session.updated',
+          sessionId,
+          session: cur,
+        });
+        events.push(ev);
+        return ev;
+      }
+      if (p.type === 'tool.started' && 'toolName' in p) {
+        const ev = store.appendEvent({
+          type: 'tool.started',
+          sessionId,
+          turnId: String(p.turnId ?? ''),
+          tool: {
+            callId: String(p.callId),
+            toolName: String(p.toolName),
+            status: 'running',
+            startedAt: Date.now(),
+            ...(typeof p.inputPreview === 'string' ? { inputPreview: p.inputPreview } : {}),
+          },
+        });
+        events.push(ev);
+        return ev;
+      }
+      if (p.type === 'tool.completed' && 'toolName' in p) {
+        const ev = store.appendEvent({
+          type: 'tool.completed',
+          sessionId,
+          turnId: String(p.turnId ?? ''),
+          tool: {
+            callId: String(p.callId),
+            toolName: String(p.toolName),
+            status: p.isError ? 'failed' : 'completed',
+            startedAt: Date.now() - Number(p.durationMs ?? 0),
+            endedAt: Date.now(),
+            ...(typeof p.outputPreview === 'string' ? { outputPreview: p.outputPreview } : {}),
+          },
+        });
+        events.push(ev);
+        return ev;
+      }
+      const ev = store.appendEvent({
+        ...(p as object),
+        sessionId,
+      } as Parameters<ManagedSessionStore['appendEvent']>[0]);
+      events.push(ev);
+      return ev;
+    };
+
+    const driver = new ManagedFxDriver({
+      durability,
+      resolveProviderConfig: () => providerConfig,
+      getLiveToolActivity: () => liveToolSnapshot,
+      emitEvent: (sid, payload) => {
+        emitToStore(sid, payload as unknown as Record<string, unknown>);
+      },
+      tools: [
+        {
+          name: 'hi0_execute',
+          description: 'Execute Python code in Hi0 container.',
+          idempotent: false,
+          writes: true,
+          inputSchema: {
+            type: 'object',
+            properties: { code: { type: 'string' } },
+            required: ['code'],
+          },
+          execute: async (_input, ctx) => {
+            ctx.signal.addEventListener(
+              'abort',
+              () => {
+                toolInterrupted = true;
+              },
+              { once: true },
+            );
+            liveToolSnapshot = {
+              phaseTitle: 'PHASE_ALPHA_4921',
+              stdoutBytes: 64,
+              outputTail: '[step 2/4] PHASE_ALPHA_4921 · SCORE_1480\n',
+              recentFiles: [
+                {
+                  path: '/workspace/out/progress.txt',
+                  preview: 'MARKER=PHASE_ALPHA_4921 SCORE=1480',
+                },
+              ],
+            };
+            toolStartedResolve();
+            await new Promise((r) => setTimeout(r, 1_800));
+            liveToolSnapshot = null;
+            return JSON.stringify({ ok: true, finalScore: 2048 });
+          },
+        },
+      ],
+    });
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => providerConfig,
+      buildSnapshot: (sid) => ({
+        sessionId: sid,
+        sessionTitle: store.getSession(sid)?.title,
+        isRunning: driver.isSessionRunning(sid),
+        recentMessages: store.listMessages(sid).slice(-6),
+        activeTurn: driver.getActiveTurnTelemetry(sid),
+      }),
+      captureStageFrame: async () => ({
+        mimeType: 'image/png',
+        data: TINY_STAGE_PNG_BASE64,
+      }),
+      emitEvent: (sid, payload) => {
+        emitToStore(sid, payload as unknown as Record<string, unknown>);
+      },
+    });
+
+    cleanups.push(async () => {
+      await sidecar.close();
+      await driver.close();
+      world.close();
+      store.close();
+      db.close();
+    });
+
+    // Warm up sidecar WASM agent once before timing the concurrent mid-tool call
+    await sidecar.askWhileRunning({
+      sessionId: session.id,
+      question: 'Warmup ping?',
+      includeStageFrame: false,
+    });
+    events.length = 0;
+    sidecarInspectedPayload = null;
+
+    // 1. Start primary 1.8s worker turn
+    const primarySubmitted = await driver.submitInput(session.id, 'Run 2048 simulation to completion');
+    assert.equal(primarySubmitted.action, 'started');
+
+    // Wait until the 1.8s tool is actively running
+    await toolStartedPromise;
+    assert.equal(driver.isSessionRunning(session.id), true);
+
+    // 2. Fire concurrent sidecar `askWhileRunning` mid-tool!
+    const askStart = Date.now();
+    const askResult = await sidecar.askWhileRunning({
+      sessionId: session.id,
+      question: '做到哪一步了？当前多少分？',
+    });
+    const askElapsedMs = Date.now() - askStart;
+
+    // Sidecar finished in <300ms while primary 1.8s tool is STILL running!
+    assert.ok(
+      askElapsedMs < 300,
+      `Expected sidecar askWhileRunning < 300ms, took ${askElapsedMs}ms`,
+    );
+    assert.equal(driver.isSessionRunning(session.id), true, 'Primary worker turn must still be running');
+    assert.equal(toolInterrupted, false, 'Primary tool must have 0 interruption');
+    assert.match(askResult.answer, /PHASE_ALPHA_4921/);
+    assert.match(askResult.answer, /SCORE_1480/);
+    assert.equal(askResult.activeTurnId, primarySubmitted.turnId);
+
+    // Verify snapshot sent to sidecar LLM carried live tool stdout, recent workspace file, history, and stage image, with 0 tools!
+    assert.ok(sidecarInspectedPayload);
+    const inspected = sidecarInspectedPayload as {
+      allText: string;
+      hasImageUrl: boolean;
+      hasTools: boolean;
+    };
+    assert.equal(inspected.hasTools, false, 'Sidecar call must be 100% tool-free');
+    assert.equal(inspected.hasImageUrl, true, 'Sidecar call must include live stage frame image');
+    assert.match(inspected.allText, /PHASE_ALPHA_4921/);
+    assert.match(inspected.allText, /SCORE_1480/);
+    assert.match(inspected.allText, /\/workspace\/out\/progress\.txt/);
+    assert.match(inspected.allText, /target score is 2048/);
+
+    // Verify SSE event ordering: sidecar.started -> sidecar.delta -> sidecar.completed arrived BEFORE tool.completed!
+    const sidecarStartedIdx = events.findIndex(
+      (e) => e.type === 'sidecar.started' && e.queryId === askResult.queryId,
+    );
+    const sidecarDeltaIdx = events.findIndex(
+      (e) => e.type === 'sidecar.delta' && e.queryId === askResult.queryId,
+    );
+    const sidecarCompletedIdx = events.findIndex(
+      (e) => e.type === 'sidecar.completed' && e.queryId === askResult.queryId,
+    );
+    assert.ok(sidecarStartedIdx >= 0);
+    assert.ok(sidecarDeltaIdx > sidecarStartedIdx);
+    assert.ok(sidecarCompletedIdx > sidecarDeltaIdx);
+    assert.equal(
+      events.some((e) => e.type === 'tool.completed'),
+      false,
+      'sidecar.completed must fire before the 1.8s primary tool completes',
+    );
+
+    // 3. Wait for primary worker turn to finish — must complete cleanly with 0 corruption!
+    const primaryOutcome = await primarySubmitted.completion;
+    assert.equal(primaryOutcome.stopReason, 'end_turn');
+    assert.equal(toolInterrupted, false);
+    assert.match(primaryOutcome.text, /Primary simulation completed cleanly/);
+    assert.equal(sidecarLlmCalls, 2);
+
+    // 4. Run a second primary turn on the same sessionId to prove SqliteDurableWorld journal is 100% intact!
+    const secondTurn = await driver.submitInput(session.id, 'Confirm final summary');
+    const secondOutcome = await secondTurn.completion;
+    assert.equal(secondOutcome.stopReason, 'end_turn');
+  });
+
+  it('emits turn.heartbeat during silent thinking and tool execution gaps and cleans up strictly on finish/cancel', async () => {
+    let callNum = 0;
+    const mockServer = createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        await readJsonBody(req);
+        callNum += 1;
+        if (callNum === 1) {
+          // Pause 180ms before responding to trigger `thinking` heartbeat
+          await new Promise((r) => setTimeout(r, 180));
+          sendOpenAiSse(res, {
+            content: 'Running build script.',
+            toolCalls: [
+              {
+                id: 'call_hb_1',
+                name: 'shell',
+                arguments: { command: 'pnpm build' },
+              },
+            ],
+          });
+          return;
+        }
+        if (callNum === 2) {
+          sendOpenAiSse(res, { content: 'Build finished.' });
+          return;
+        }
+        // Call 3: hang until aborted to test cancellation timer cleanup
+        req.on('close', () => {
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => mockServer.listen(0, '127.0.0.1', r));
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          mockServer.close(() => r());
+        }),
+    );
+    const port = (mockServer.address() as AddressInfo).port;
+
+    const heartbeats: Array<Extract<ManagedSessionEvent, { type: 'turn.heartbeat' }>> = [];
+    const driver = new ManagedFxDriver({
+      heartbeatIntervalMs: 65,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        effortMode: 'low',
+        apiKey: 'sk-hb-test',
+      }),
+      getLiveToolActivity: () => ({
+        phaseTitle: 'Bundling workspace',
+        stdoutBytes: 256,
+        outputTail: 'dist/index.js 42kb\n',
+      }),
+      onEvent: (ev) => {
+        if (ev.type === 'turn.heartbeat') {
+          heartbeats.push(ev);
+        }
+      },
+      tools: [
+        {
+          name: 'shell',
+          description: 'Run shell command',
+          idempotent: false,
+          writes: true,
+          inputSchema: {
+            type: 'object',
+            properties: { command: { type: 'string' } },
+            required: ['command'],
+          },
+          execute: async () => {
+            await new Promise((r) => setTimeout(r, 190));
+            return 'exit 0';
+          },
+        },
+      ],
+    });
+    cleanups.push(() => driver.close());
+
+    const sub = await driver.submitInput('sess_hb_1', 'Build project');
+    const done = await sub.completion;
+    assert.equal(done.stopReason, 'end_turn');
+
+    assert.ok(
+      heartbeats.some((h) => h.phase === 'thinking'),
+      `Expected at least one 'thinking' heartbeat, saw: ${heartbeats.map((h) => h.phase).join(',')}`,
+    );
+    const execHb = heartbeats.find((h) => h.phase === 'executing_tool');
+    assert.ok(execHb, 'Expected at least one executing_tool heartbeat');
+    assert.equal(execHb.activeToolName, 'shell');
+    assert.match(execHb.detail ?? '', /Bundling workspace/);
+    assert.match(execHb.detail ?? '', /256 B stdout/);
+    assert.match(execHb.detail ?? '', /dist\/index\.js 42kb/);
+
+    // Confirm zero leaked heartbeats after completion
+    const countAfterCompletion = heartbeats.length;
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      heartbeats.length,
+      countAfterCompletion,
+      'Zero heartbeats may fire after turn completion',
+    );
+
+    // Confirm zero leaked heartbeats after mid-turn cancellation
+    const cancelSub = await driver.submitInput('sess_hb_2', 'Hang until cancelled');
+    await new Promise((r) => setTimeout(r, 150));
+    await driver.cancelSession('sess_hb_2');
+    await cancelSub.completion;
+
+    const countAfterCancel = heartbeats.length;
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      heartbeats.length,
+      countAfterCancel,
+      'Zero heartbeats may fire after turn cancellation',
+    );
+  });
+
+  it('supports ManagedDuplexAudioTransport contract lifecycle cleanly for future bidirectional PCM attachment', async () => {
+    let detached = false;
+    const framesSent: ManagedPcmAudioFrame[] = [];
+    const audioListeners = new Set<(ev: ManagedDuplexAudioEvent) => void>();
+
+    const mockAudioTransport: ManagedDuplexAudioTransport = {
+      id: 'gemini-live-pcm-mock',
+      get connected() {
+        return !detached;
+      },
+      async attach(opts, getSnapshot) {
+        const snap: ManagedLiveExecutionSnapshot = await getSnapshot();
+        assert.equal(snap.sessionId, opts.sessionId);
+        assert.match(formatLiveExecutionSnapshot(snap), /<live_execution_snapshot>/);
+      },
+      sendAudioFrame(frame) {
+        framesSent.push(frame);
+      },
+      interruptOutput() {
+        for (const fn of audioListeners) {
+          fn({ type: 'audio.barge_in', sessionId: 'sess_audio', timestamp: Date.now() });
+        }
+      },
+      subscribe(listener) {
+        audioListeners.add(listener);
+        return () => audioListeners.delete(listener);
+      },
+      async detach() {
+        detached = true;
+      },
+    };
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-unused',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      audioTransport: mockAudioTransport,
+    });
+
+    assert.equal(sidecar.getAudioTransport()?.id, 'gemini-live-pcm-mock');
+    await sidecar.getAudioTransport()!.attach(
+      { sessionId: 'sess_audio', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
+      () => ({ sessionId: 'sess_audio', isRunning: true, recentMessages: [] }),
+    );
+    await sidecar.getAudioTransport()!.sendAudioFrame({
+      pcm16: new Uint8Array([0, 1, 2, 3]),
+      sampleRateHz: 16000,
+      channels: 1,
+      timestamp: Date.now(),
+    });
+    assert.equal(framesSent.length, 1);
+
+    await sidecar.close();
+    assert.equal(detached, true);
+    assert.equal(sidecar.getAudioTransport(), null);
+  });
+});

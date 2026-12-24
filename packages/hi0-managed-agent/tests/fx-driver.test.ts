@@ -1,0 +1,671 @@
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { after, describe, it } from 'node:test';
+import { AdaptiveEffortPolicy } from '../src/adaptive-effort.js';
+import { ManagedFxDriver } from '../src/fx-driver.js';
+import { composeManagedAgentInstructions } from '../src/prompts.js';
+import type {
+  ManagedResolvedProviderConfig,
+  ManagedSessionEvent,
+} from '../src/types.js';
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+}
+
+function sendOpenAiSse(
+  res: ServerResponse,
+  options: {
+    id?: string;
+    reasoning?: string;
+    content?: string;
+    toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+  },
+): void {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+  });
+  const id = options.id ?? `cmpl_${Date.now()}`;
+  const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+    res.write(
+      `data: ${JSON.stringify({
+        id,
+        object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      })}\n\n`,
+    );
+  };
+
+  writeChunk({ role: 'assistant' });
+  if (options.reasoning) {
+    writeChunk({ reasoning_content: options.reasoning });
+  }
+  if (options.content) {
+    writeChunk({ content: options.content });
+  }
+  if (options.toolCalls && options.toolCalls.length > 0) {
+    options.toolCalls.forEach((tc, index) => {
+      writeChunk({
+        tool_calls: [
+          {
+            index,
+            id: tc.id,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments),
+            },
+          },
+        ],
+      });
+    });
+    writeChunk({}, 'tool_calls');
+  } else {
+    writeChunk({}, 'stop');
+  }
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function sendAnthropicSse(res: ServerResponse, text: string): void {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+  });
+  const events = [
+    {
+      event: 'message_start',
+      data: {
+        type: 'message_start',
+        message: {
+          id: 'msg_ant_switch',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-5-5',
+          content: [],
+          stop_reason: null,
+          usage: { input_tokens: 25, output_tokens: 1 },
+        },
+      },
+    },
+    {
+      event: 'content_block_start',
+      data: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: '' },
+      },
+    },
+    {
+      event: 'content_block_delta',
+      data: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text },
+      },
+    },
+    {
+      event: 'content_block_stop',
+      data: { type: 'content_block_stop', index: 0 },
+    },
+    {
+      event: 'message_delta',
+      data: {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 8 },
+      },
+    },
+    {
+      event: 'message_stop',
+      data: { type: 'message_stop' },
+    },
+  ];
+  for (const e of events) {
+    res.write(`event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
+  }
+  res.end();
+}
+
+describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adaptive effort, and ask_user_questions', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  after(async () => {
+    for (const fn of cleanups) {
+      await fn();
+    }
+  });
+
+  it('composes minimal high-altitude system instructions without duplicating tool catalogs', () => {
+    const prompt = composeManagedAgentInstructions({
+      linkedProjectPaths: ['/projects/demo'],
+    });
+    assert.ok(prompt.length < 1_600, `Expected minimal system prompt (<1600 chars), got ${prompt.length}`);
+    for (const essentialClause of [
+      '# Identity & Scope',
+      '# Boundaries & Conventions',
+      '/projects/demo',
+      '/workspace/out/',
+      'human_takeover',
+      'HUMAN_IN_CONTROL',
+      'UI_UNCHANGED_AFTER_ACTIONS',
+      '```hi0-ui',
+      'Pin to Desktop',
+    ]) {
+      assert.equal(
+        prompt.includes(essentialClause),
+        true,
+        `System instructions must include essential clause: ${essentialClause}`,
+      );
+    }
+    assert.equal(
+      prompt.includes('once at start'),
+      false,
+      'Built-in Managed Agent prompt must not force an upfront hi0_search roundtrip',
+    );
+
+    const policy = new AdaptiveEffortPolicy();
+    const dynamicDefault = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      effortMode: 'auto_fast',
+      promptText: 'Open Hacker News',
+    });
+    assert.equal(dynamicDefault.effort, 'default');
+    assert.equal(dynamicDefault.fast, undefined);
+
+    const geminiAuto = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'Play 2048',
+    });
+    assert.equal(geminiAuto.effort, 'medium');
+
+    // Foreground `auto_fast` on Gemini stays capped at `'medium'` even after 2 consecutive tool errors
+    // so simple script retries never incur 30s `thinking_level: "high"` freezes, whereas explicit `'high'`
+    // or background runs still honor `'high'`.
+    policy.recordToolOutcome('s_gemini_err', true);
+    policy.recordToolOutcome('s_gemini_err', true);
+    const geminiAfterErrors = policy.resolveModelOptions({
+      sessionId: 's_gemini_err',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'Play 2048',
+    });
+    assert.equal(geminiAfterErrors.effort, 'medium');
+    const geminiExplicitHigh = policy.resolveModelOptions({
+      sessionId: 's_gemini_err',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'high',
+      promptText: 'Play 2048',
+    });
+    assert.equal(geminiExplicitHigh.effort, 'high');
+
+    const explicitLow = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'low',
+      promptText: 'Quick ping',
+    });
+    assert.equal(explicitLow.effort, 'low');
+
+    const complexBuild = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      effortMode: 'auto_fast',
+      promptText: 'Please refactor the full-stack architecture and diagnose the root cause of the race condition.',
+    });
+    assert.equal(complexBuild.effort, 'medium');
+
+    const backgroundRun = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      effortMode: 'auto_fast',
+      promptText: 'Nightly report',
+      background: true,
+    });
+    assert.equal(backgroundRun.effort, 'high');
+    assert.equal(backgroundRun.fast, undefined);
+  });
+
+  it('verifies LIBFX_MODEL_UNSUPPORTED_EFFORT fallback, OpenAI multi-turn tool calls, 2-error effort escalation + relaxation, and dynamic OpenAI -> Anthropic provider switch', async () => {
+    const openAiRequests: Array<Record<string, unknown>> = [];
+    const anthropicRequests: Array<Record<string, unknown>> = [];
+
+    const openAiServer = createServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      openAiRequests.push(body);
+      const messages = (body.messages as Array<Record<string, unknown>>) ?? [];
+      const last = messages[messages.length - 1] ?? {};
+
+      // Scenario 1: simple deepseek-chat turn (tests LIBFX_MODEL_UNSUPPORTED_FAST + LIBFX_MODEL_UNSUPPORTED_EFFORT fallback)
+      if (body.model === 'deepseek-chat') {
+        sendOpenAiSse(res, { content: 'Fallback on deepseek-chat succeeded!' });
+        return;
+      }
+
+      // Scenario 2: gpt-6.3-astra multi-turn tool execution + effort escalation
+      const lastContent = JSON.stringify(last.content ?? '');
+      if (last.role === 'user' && lastContent.includes('Trigger two tool failures')) {
+        sendOpenAiSse(res, {
+          reasoning: 'Trying flaky tool twice...',
+          toolCalls: [
+            { id: 'call_fail_1', name: 'flaky_tool', arguments: { fail: true } },
+            { id: 'call_fail_2', name: 'flaky_tool', arguments: { fail: true } },
+          ],
+        });
+        return;
+      }
+      if (last.role === 'tool' && last.tool_call_id === 'call_fail_2') {
+        sendOpenAiSse(res, { content: 'Both tool calls failed on turn 1.' });
+        return;
+      }
+
+      if (last.role === 'user' && lastContent.includes('Retry after escalation')) {
+        sendOpenAiSse(res, {
+          reasoning: 'Deep high-effort diagnosis...',
+          toolCalls: [{ id: 'call_ok_1', name: 'flaky_tool', arguments: { fail: false } }],
+        });
+        return;
+      }
+      if (last.role === 'tool' && last.tool_call_id === 'call_ok_1') {
+        sendOpenAiSse(res, { content: 'Recovered with high effort!' });
+        return;
+      }
+
+      sendOpenAiSse(res, { content: 'Relaxed back to low effort!' });
+    });
+
+    const anthropicServer = createServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      anthropicRequests.push(body);
+      sendAnthropicSse(res, 'Switched seamlessly to Anthropic /v1/messages!');
+    });
+
+    await new Promise<void>((r) => openAiServer.listen(0, '127.0.0.1', () => r()));
+    await new Promise<void>((r) => anthropicServer.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(() => new Promise<void>((r) => openAiServer.close(() => r())));
+    cleanups.push(() => new Promise<void>((r) => anthropicServer.close(() => r())));
+
+    const openAiPort = (openAiServer.address() as AddressInfo).port;
+    const anthropicPort = (anthropicServer.address() as AddressInfo).port;
+
+    let currentConfig: ManagedResolvedProviderConfig = {
+      providerId: 'deepseek',
+      model: 'deepseek-chat',
+      baseUrl: `http://127.0.0.1:${openAiPort}/v1`,
+      effortMode: 'medium',
+      apiKey: 'test-openai-key',
+    };
+
+    const events: ManagedSessionEvent[] = [];
+    const effortPolicy = new AdaptiveEffortPolicy();
+
+    const driver = new ManagedFxDriver({
+      agentName: 'test-driver-switch-effort',
+      effortPolicy,
+      resolveProviderConfig: () => currentConfig,
+      onEvent: (ev) => events.push(ev),
+      tools: [
+        {
+          name: 'flaky_tool',
+          description: 'Tool that can fail on demand',
+          idempotent: true,
+          inputSchema: {
+            type: 'object',
+            properties: { fail: { type: 'boolean' } },
+            required: ['fail'],
+          },
+          execute: async (input: { fail: boolean }) => {
+            if (input.fail) {
+              throw new Error('Simulated tool failure');
+            }
+            return { ok: true, value: 42 };
+          },
+        },
+      ],
+    });
+    cleanups.push(() => driver.close());
+
+    // 1. Explicit `medium` on `deepseek-chat` hits real LIBFX_MODEL_UNSUPPORTED_EFFORT,
+    //    downgrades transparently, and completes cleanly!
+    const sub1 = await driver.submitInput('sess_adaptive', 'Quick ping');
+    const done1 = await sub1.completion;
+    assert.equal(done1.stopReason, 'end_turn');
+    assert.equal(done1.text, 'Fallback on deepseek-chat succeeded!');
+
+    // 2. Switch model to `gpt-6.3-astra` in `auto_fast`:
+    //    Turn A starts at native `effort: "default"` (`reasoning_effort: undefined`),
+    //    triggers 2 consecutive tool errors -> escalates next turn to `"high"`!
+    currentConfig = {
+      ...currentConfig,
+      providerId: 'openai',
+      model: 'gpt-6.3-astra',
+      effortMode: 'auto_fast',
+    };
+    const sub2 = await driver.submitInput('sess_adaptive', 'Trigger two tool failures');
+    const done2 = await sub2.completion;
+    assert.equal(done2.stopReason, 'end_turn');
+    assert.equal(effortPolicy.getSessionState('sess_adaptive').escalated, true);
+
+    const gptFirstReq = openAiRequests.find((r) => r.model === 'gpt-6.3-astra');
+    assert.equal(gptFirstReq?.reasoning_effort, undefined);
+
+    // Turn B: escalated retry turn MUST run with `reasoning_effort: "high"`, and tool success relaxes policy back to `"default"`!
+    const beforeEscalatedIdx = openAiRequests.length;
+    const sub3 = await driver.submitInput('sess_adaptive', 'Retry after escalation');
+    const done3 = await sub3.completion;
+    assert.equal(done3.text, 'Recovered with high effort!');
+    assert.equal(openAiRequests[beforeEscalatedIdx]?.reasoning_effort, 'high');
+    assert.equal(effortPolicy.getSessionState('sess_adaptive').escalated, false);
+
+    // Turn C: relaxed back to native dynamic `"default"` (`reasoning_effort: undefined`)!
+    const beforeRelaxedIdx = openAiRequests.length;
+    const sub4 = await driver.submitInput('sess_adaptive', 'Simple follow-up check');
+    await sub4.completion;
+    assert.equal(openAiRequests[beforeRelaxedIdx]?.reasoning_effort, undefined);
+
+    // 3. Dynamically switch active provider from OpenAI to Anthropic `/v1/messages` AND a custom Anthropic-protocol relay on the SAME session!
+    currentConfig = {
+      providerId: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      baseUrl: `http://127.0.0.1:${anthropicPort}/v1`,
+      effortMode: 'auto_fast',
+      apiKey: 'test-anthropic-key',
+    };
+    const sub5 = await driver.submitInput('sess_adaptive', 'Continue on Anthropic now');
+    const done5 = await sub5.completion;
+    assert.equal(done5.stopReason, 'end_turn');
+    assert.equal(done5.text, 'Switched seamlessly to Anthropic /v1/messages!');
+    assert.equal(anthropicRequests.length, 1);
+
+    currentConfig = {
+      providerId: 'custom:hk-claude-relay',
+      protocol: 'anthropic-messages',
+      model: 'claude-fable-5-2',
+      baseUrl: `http://127.0.0.1:${anthropicPort}/v1`,
+      effortMode: 'auto_fast',
+      apiKey: 'test-relay-key',
+    };
+    const sub6 = await driver.submitInput('sess_adaptive', 'Continue on custom Anthropic relay');
+    const done6 = await sub6.completion;
+    assert.equal(done6.stopReason, 'end_turn');
+    assert.equal(anthropicRequests.length, 2);
+    assert.equal(anthropicRequests[1]?.model, 'claude-fable-5-2');
+
+    // Verify monotonic event sequence numbers and core event types
+    for (let i = 1; i < events.length; i += 1) {
+      assert.equal(events[i]!.seq > events[i - 1]!.seq, true);
+    }
+    const eventTypes = new Set(events.map((e) => e.type));
+    for (const expectedType of [
+      'turn.started',
+      'thought.delta',
+      'tool.started',
+      'tool.completed',
+      'text.delta',
+      'turn.completed',
+    ] as const) {
+      assert.equal(eventTypes.has(expectedType), true, `Missing event type ${expectedType}`);
+    }
+  });
+
+  it('supports live mid-turn steer() injection and sequential followup queueing against 127.0.0.1:0', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    let notifySlowToolRunning!: () => void;
+    let slowToolRunning = new Promise<void>((r) => {
+      notifySlowToolRunning = r;
+    });
+    let releaseSlowTool!: () => void;
+    let slowToolGate = new Promise<void>((r) => {
+      releaseSlowTool = r;
+    });
+
+    const resetToolGates = () => {
+      slowToolRunning = new Promise<void>((r) => {
+        notifySlowToolRunning = r;
+      });
+      slowToolGate = new Promise<void>((r) => {
+        releaseSlowTool = r;
+      });
+    };
+
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      requests.push(body);
+      const messages = (body.messages as Array<Record<string, unknown>>) ?? [];
+      const serialized = JSON.stringify(messages);
+      const last = messages[messages.length - 1] ?? {};
+
+      if (last.role === 'user' && String(last.content).includes('Run slow task')) {
+        sendOpenAiSse(res, {
+          toolCalls: [{ id: `call_slow_${requests.length}`, name: 'gated_work', arguments: {} }],
+        });
+        return;
+      }
+
+      if (serialized.includes('<user_steering>') && serialized.includes('Pivot to Plan B')) {
+        sendOpenAiSse(res, { content: 'Pivoted live to Plan B!' });
+        return;
+      }
+
+      if (last.role === 'user' && String(last.content).includes('Queued followup task')) {
+        sendOpenAiSse(res, { content: 'Executed queued followup turn!' });
+        return;
+      }
+
+      sendOpenAiSse(res, { content: 'Completed slow task normally.' });
+    });
+
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
+    const port = (server.address() as AddressInfo).port;
+
+    const events: ManagedSessionEvent[] = [];
+    const driver = new ManagedFxDriver({
+      agentName: 'test-driver-steer-followup',
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        effortMode: 'low',
+        apiKey: 'test-key',
+      }),
+      onEvent: (ev) => events.push(ev),
+      tools: [
+        {
+          name: 'gated_work',
+          description: 'Gated async work',
+          idempotent: true,
+          inputSchema: { type: 'object', properties: {} },
+          execute: async () => {
+            notifySlowToolRunning();
+            await slowToolGate;
+            return 'gated_work_finished';
+          },
+        },
+      ],
+    });
+    cleanups.push(() => driver.close());
+
+    // Part A: Live mid-turn `steer` via default `mode: 'auto'` while a turn is running
+    const turn1 = await driver.submitInput('sess_steer', 'Run slow task');
+    assert.equal(turn1.action, 'started');
+    await slowToolRunning;
+
+    const steerRes = await driver.submitInput('sess_steer', 'Pivot to Plan B', {
+      mode: 'auto',
+    });
+    assert.equal(steerRes.action, 'steered');
+    assert.equal(
+      events.some((e) => e.type === 'steer.accepted' && e.mode === 'steer'),
+      true,
+    );
+
+    releaseSlowTool();
+    const done1 = await turn1.completion;
+    assert.equal(done1.text, 'Pivoted live to Plan B!');
+
+    // Part B: `mode: 'followup'` queues behind active turn without interrupting Turn A, then runs Turn B automatically!
+    resetToolGates();
+    const turnA = await driver.submitInput('sess_followup', 'Run slow task');
+    await slowToolRunning;
+
+    const followupSub = await driver.submitInput('sess_followup', 'Queued followup task', {
+      mode: 'followup',
+    });
+    assert.equal(followupSub.action, 'queued_followup');
+    assert.equal(
+      events.some(
+        (e) =>
+          e.sessionId === 'sess_followup' &&
+          e.type === 'steer.accepted' &&
+          e.mode === 'followup',
+      ),
+      true,
+    );
+
+    releaseSlowTool();
+    const doneA = await turnA.completion;
+    assert.equal(doneA.text, 'Completed slow task normally.');
+
+    const doneB = await followupSub.completion;
+    assert.equal(doneB.text, 'Executed queued followup turn!');
+
+    const followupStarts = events.filter(
+      (e) => e.sessionId === 'sess_followup' && e.type === 'turn.started',
+    );
+    assert.equal(followupStarts.length, 2);
+    assert.equal(
+      followupStarts[1]?.type === 'turn.started' ? followupStarts[1].mode : '',
+      'followup',
+    );
+  });
+
+  it('suspends on ask_user_questions, resumes cleanly on answerQuestion, and aborts cleanly on cancelSession', async () => {
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      const messages = (body.messages as Array<Record<string, unknown>>) ?? [];
+      const last = messages[messages.length - 1] ?? {};
+
+      if (last.role === 'user') {
+        sendOpenAiSse(res, {
+          toolCalls: [
+            {
+              id: 'call_ask_1',
+              name: 'ask_user_questions',
+              arguments: {
+                questions: [
+                  {
+                    id: 'framework',
+                    header: 'Stack',
+                    question: 'Which chart format do you prefer?',
+                    options: [
+                      { id: 'svg', label: 'Interactive SVG' },
+                      { id: 'png', label: 'Static PNG' },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        return;
+      }
+
+      if (last.role === 'tool') {
+        const parsed = JSON.parse(String(last.content ?? '{}')) as {
+          answers?: Record<string, string>;
+        };
+        sendOpenAiSse(res, {
+          content: `Building ${parsed.answers?.framework ?? 'unknown'} chart now.`,
+        });
+        return;
+      }
+
+      sendOpenAiSse(res, { content: 'Done.' });
+    });
+
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
+    const port = (server.address() as AddressInfo).port;
+
+    let questionAskedResolver!: (reqId: string) => void;
+    let questionAskedPromise = new Promise<string>((r) => {
+      questionAskedResolver = r;
+    });
+
+    const events: ManagedSessionEvent[] = [];
+    const driver = new ManagedFxDriver({
+      agentName: 'test-driver-questions',
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        effortMode: 'low',
+        apiKey: 'test-key',
+      }),
+      onEvent: (ev) => {
+        events.push(ev);
+        if (ev.type === 'question.asked') {
+          questionAskedResolver(ev.request.requestId);
+        }
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    // 1. Pause on ask_user_questions -> answerQuestion -> resume & complete!
+    const sub = await driver.submitInput('sess_q1', 'Build a revenue chart');
+    const requestId = await questionAskedPromise;
+
+    const pending = driver.getPendingQuestion('sess_q1');
+    assert.ok(pending);
+    assert.equal(pending.requestId, requestId);
+    assert.equal(pending.questions[0]?.id, 'framework');
+
+    const answered = await driver.answerQuestion('sess_q1', requestId, {
+      framework: 'Interactive SVG',
+    });
+    assert.equal(answered.ok, true);
+    assert.equal(driver.getPendingQuestion('sess_q1'), null);
+
+    const completed = await sub.completion;
+    assert.equal(completed.stopReason, 'end_turn');
+    assert.equal(completed.text, 'Building Interactive SVG chart now.');
+    assert.equal(
+      events.some((e) => e.sessionId === 'sess_q1' && e.type === 'question.answered'),
+      true,
+    );
+
+    // 2. Pause on ask_user_questions -> cancelSession -> clean abort without hanging!
+    questionAskedPromise = new Promise<string>((r) => {
+      questionAskedResolver = r;
+    });
+    const subCancel = await driver.submitInput('sess_q_cancel', 'Build another chart');
+    const cancelReqId = await questionAskedPromise;
+    assert.ok(cancelReqId);
+    assert.ok(driver.getPendingQuestion('sess_q_cancel'));
+
+    const didCancel = await driver.cancelSession('sess_q_cancel');
+    assert.equal(didCancel, true);
+    assert.equal(driver.getPendingQuestion('sess_q_cancel'), null);
+
+    const cancelledOutcome = await subCancel.completion;
+    assert.equal(cancelledOutcome.stopReason, 'cancelled');
+  });
+});

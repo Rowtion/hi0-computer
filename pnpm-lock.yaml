@@ -72,6 +72,19 @@ importers:
 
   packages/design-system: {}
 
+  packages/hi0-managed-agent:
+    dependencies:
+      '@hi0/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      libfx:
+        specifier: 0.0.21
+        version: 0.0.21
+    devDependencies:
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+
   packages/mcp-server:
     dependencies:
       '@hi0/protocol':
@@ -97,6 +110,9 @@ importers:
 
   packages/wland-hub:
     dependencies:
+      '@hi0/managed-agent':
+        specifier: workspace:*
+        version: link:../hi0-managed-agent
       '@hi0/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -400,6 +416,32 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
+
+  '@libfx/libfx-darwin-arm64@0.0.21':
+    resolution: {integrity: sha512-jCpAATICAnbxQLVlRMawafyNu7/AORNZzT0MeftMQPtiqkFS9tBmcah4XYSKl8zv6p0E4mnpNzeDJ+Q38+GwlQ==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@libfx/libfx-darwin-x64@0.0.21':
+    resolution: {integrity: sha512-JARERbRkfm2LMalw98yiHuZbHfXdFTvu4KTAVOeYlSS4Jm1ue/xxQHi5SeMWrljNUoahD6s2UIy2iMJkv2jfoA==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    cpu: [x64]
+    os: [darwin]
+
+  '@libfx/libfx-linux-arm64-gnu@0.0.21':
+    resolution: {integrity: sha512-CtIvp2SmjuawfOnktJoM+oxD7N1lLwox+TlYb9k64Kp8XK7EotAl/bVCrLRWZL10s6WtTEJbQxdUXDCTyKWgjQ==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@libfx/libfx-linux-x64-gnu@0.0.21':
+    resolution: {integrity: sha512-Es+VH/0Vf8E1/RPqJg3TLqv8NIUfxxQeR3pvxFldSXcUJUgfLbxiZSz0ikSCiBTo0gKm0LPsfEiHjoWm1yjamA==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
 
   '@modelcontextprotocol/client@2.5.0':
     resolution: {integrity: sha512-timRBD/kfCcYsLoo8IVonaNJmMx5HHBe74gpdCqShZwykkW9XyhUXbvO6M6Fq1KYrs3bOnJ8VKw36hji8lSscQ==}
@@ -1682,6 +1724,10 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
 
+  libfx@0.0.21:
+    resolution: {integrity: sha512-ULsWGnhlILOKDeQt9SQS8/9BJ/1MDiQBXqIktQC54fUn5ou2rwewbkOP5xEKdwaiMlEkuMkyxMIc7m3ApTtG1w==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
   lightningcss-android-arm64@1.33.0:
     resolution: {integrity: sha512-gEpRTalKdosp4Bb8qWtc2iOgE5SeIHlpS1up9bFq2wAyYhl1UdTObYiHe98zEM9SQvSoqQZ1IQD0JNpg3Ml5pg==}
     engines: {node: '>= 12.0.0'}
@@ -2309,6 +2355,18 @@ snapshots:
     dependencies:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
+
+  '@libfx/libfx-darwin-arm64@0.0.21':
+    optional: true
+
+  '@libfx/libfx-darwin-x64@0.0.21':
+    optional: true
+
+  '@libfx/libfx-linux-arm64-gnu@0.0.21':
+    optional: true
+
+  '@libfx/libfx-linux-x64-gnu@0.0.21':
+    optional: true
 
   '@modelcontextprotocol/client@2.5.0':
     dependencies:
@@ -3497,6 +3555,13 @@ snapshots:
       yaml: 2.9.1
     transitivePeerDependencies:
       - '@clack/prompts'
+
+  libfx@0.0.21:
+    optionalDependencies:
+      '@libfx/libfx-darwin-arm64': 0.0.21
+      '@libfx/libfx-darwin-x64': 0.0.21
+      '@libfx/libfx-linux-arm64-gnu': 0.0.21
+      '@libfx/libfx-linux-x64-gnu': 0.0.21
 
   lightningcss-android-arm64@1.33.0:
     optional: true

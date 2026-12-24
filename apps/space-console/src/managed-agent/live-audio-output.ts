@@ -1,0 +1,1400 @@
+/**
+ * Production browser audio output sinks for Hi0 Live Voice:
+ *
+ * 1. `WebRtcAudioPlaybackSink` (Primary — Google Gemini Live Native WebRTC):
+ *    Binds remote Opus audio tracks directly to a real DOM `<audio autoplay playsinline>` element
+ *    so Chromium / WebKit's native C++ AEC3 engine cancels speaker playback sample-for-sample from
+ *    `getUserMedia({ echoCancellation: true })`. Uses a strictly passive `AnalyserNode` (NEVER
+ *    connected to `ctx.destination`) solely for visual Spirit Orb vocal animation.
+ *
+ * 2. `LoopbackWebRtcPcmSink` (Automatic Fallback — WebSocket PCM with Native Chromium AEC3):
+ *    When external UDP/ICE WebRTC is blocked (e.g. HTTP-only proxy without UDP TUN), decodes
+ *    24 kHz PCM chunks inside a lock-free `AudioWorklet` ring-buffer player (0 ms barge-in flush,
+ *    smooth resampling, click-free micro-fades) and routes audio through a zero-network localhost
+ *    `RTCPeerConnection` loopback (`pc1 <-> pc2`) into a real DOM `<audio>` element. Routing WebAudio
+ *    through a WebRTC `<audio>` sink solves Chromium Bug #687574 and activates real browser C++ AEC3
+ *    without fragile JS RMS echo gates or macOS CoreAudio `AudioContext.destination` muting.
+ */
+
+export type LiveAudioOutputRoute =
+  | 'webrtc_remote'
+  | 'webrtc_loopback'
+  | 'direct_destination';
+
+const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
+const LIVE_MIC_CAPTURE_WORKLET_URL = '/worklets/live-mic-capture.js';
+const PRE_ROLL_TARGET_RATE_HZ = 16_000;
+const PRE_ROLL_MAX_FRAMES = 500; // 10s @ 20ms (16kHz mono Int16LE = 320 KB cap)
+const PRE_ROLL_SPEECH_RMS_THRESHOLD = 0.012;
+const PRE_ROLL_MIN_VOICED_FRAMES = 4; // ~80ms voiced speech (filters transient mouse clicks)
+const PRE_ROLL_EARLY_SILENCE_FRAMES = 22; // ~440ms silence triggers parallel STT during WebRTC handshake
+const PRE_ROLL_MAX_EARLY_EMITS = 2;
+
+function clampVolume(volume: number): number {
+  return Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1.0));
+}
+
+function computeFloatRms(buf: Float32Array): number {
+  if (buf.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    const v = buf[i] ?? 0;
+    sumSq += v * v;
+  }
+  return Math.sqrt(sumSq / buf.length);
+}
+
+/**
+ * True on Apple WebKit engines (macOS `WKWebView` / Safari / iOS WebKit) — excludes Chromium
+ * (`Chrome`, `Chromium`, `Edg`, `CriOS`).
+ *
+ * Apple WebKit routes `AudioContext.destination` natively through CoreAudio `VoiceProcessingIO`
+ * (hardware AEC) when `getUserMedia({ echoCancellation: true })` is active, so it does NOT suffer
+ * from Chromium Bug #687574. Conversely, same-page localhost `RTCPeerConnection` loopback in
+ * macOS `WKWebView` obfuscates host candidates to `.local` mDNS and stalls at `checking` with 0
+ * transmitted audio bytes — so Apple WebKit MUST use lossless `direct_destination`.
+ */
+export function isAppleWebKitBrowser(): boolean {
+  if (typeof window !== 'undefined') {
+    const nativePlatform = (
+      window as unknown as { hi0Native?: { platform?: string } }
+    ).hi0Native?.platform;
+    if (nativePlatform === 'macos') return true;
+  }
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (!/AppleWebKit/i.test(ua)) return false;
+  if (/Chrome|Chromium|Edg|CriOS|FxiOS|OPR|Android/i.test(ua)) return false;
+  return true;
+}
+
+/** Creates an off-layout DOM `<audio>` element bound into `document.body` for native browser AEC3 output. */
+export function createAttachedLiveAudioElement(initialVolume: number): HTMLAudioElement | null {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const el = document.createElement('audio');
+  el.autoplay = true;
+  (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+  el.muted = false;
+  el.volume = clampVolume(initialVolume);
+  el.setAttribute('data-hi0-live-audio', 'true');
+  el.style.position = 'fixed';
+  el.style.width = '0';
+  el.style.height = '0';
+  el.style.opacity = '0';
+  el.style.pointerEvents = 'none';
+  document.body.appendChild(el);
+  return el;
+}
+
+export function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
+  if (!el) return;
+  try {
+    el.pause();
+  } catch {
+    // Ignore pause race
+  }
+  try {
+    el.srcObject = null;
+  } catch {
+    // Ignore detach race
+  }
+  try {
+    el.remove();
+  } catch {
+    // Ignore DOM detach race
+  }
+}
+
+/**
+ * Primary native WebRTC playback sink:
+ * Plays Google Gemini Live's remote Opus track directly through `<audio>` (full browser C++ AEC3)
+ * and reads RMS passively for visual Spirit Orb animation without routing audio into `ctx.destination`.
+ */
+export class WebRtcAudioPlaybackSink {
+  readonly route: LiveAudioOutputRoute = 'webrtc_remote';
+  private audioEl: HTMLAudioElement | null;
+  private remoteStream: MediaStream | null = null;
+  private meterCtx: AudioContext | null = null;
+  private meterSource: MediaStreamAudioSourceNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private analyserBuf: Float32Array | null = null;
+  private volume: number;
+  private suppressedForBargeIn = false;
+  private bargeInDrainTimer: ReturnType<typeof setInterval> | null = null;
+  private bargeInSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+
+  constructor(initialVolume: number) {
+    this.volume = clampVolume(initialVolume);
+    this.audioEl = createAttachedLiveAudioElement(this.volume);
+  }
+
+  get currentVolume(): number {
+    return this.volume;
+  }
+
+  get isSuppressedForBargeIn(): boolean {
+    return this.suppressedForBargeIn;
+  }
+
+  get audioElement(): HTMLAudioElement | null {
+    return this.audioEl;
+  }
+
+  attachRemoteStream(stream: MediaStream): void {
+    if (this.disposed) return;
+    this.remoteStream = stream;
+    if (!this.audioEl) {
+      this.audioEl = createAttachedLiveAudioElement(this.suppressedForBargeIn ? 0 : this.volume);
+    }
+    if (this.audioEl) {
+      this.audioEl.volume = this.suppressedForBargeIn ? 0 : this.volume;
+      if (this.audioEl.srcObject !== stream) {
+        this.audioEl.srcObject = stream;
+      }
+      try {
+        const playRes = this.audioEl.play();
+        if (playRes && typeof playRes.catch === 'function') {
+          void playRes.catch(() => undefined);
+        }
+      } catch {
+        // Ignore autoplay race
+      }
+    }
+
+    // Attach a strictly passive AnalyserNode (NOT connected to ctx.destination) for Orb vocal level
+    this.attachPassiveMeter(stream);
+  }
+
+  private attachPassiveMeter(stream: MediaStream): void {
+    if (this.disposed || typeof window === 'undefined') return;
+    const AudioCtxCtor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxCtor) return;
+
+    this.teardownPassiveMeter();
+    try {
+      const ctx = new AudioCtxCtor();
+      if (ctx.state !== 'running') {
+        void ctx.resume().catch(() => undefined);
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.5;
+      source.connect(analyser);
+      // Intentionally NEVER connect `analyser` to `ctx.destination`!
+      this.meterCtx = ctx;
+      this.meterSource = source;
+      this.analyser = analyser;
+      this.analyserBuf = new Float32Array(analyser.fftSize);
+    } catch {
+      this.teardownPassiveMeter();
+    }
+  }
+
+  private teardownPassiveMeter(): void {
+    if (this.meterSource) {
+      try {
+        this.meterSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.meterSource = null;
+    }
+    if (this.analyser) {
+      try {
+        this.analyser.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.analyser = null;
+    }
+    this.analyserBuf = null;
+    if (this.meterCtx) {
+      const ctx = this.meterCtx;
+      this.meterCtx = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => undefined);
+      }
+    }
+  }
+
+  private clearBargeInReleaseTimers(): void {
+    if (this.bargeInDrainTimer) {
+      clearInterval(this.bargeInDrainTimer);
+      this.bargeInDrainTimer = null;
+    }
+    if (this.bargeInSafetyTimer) {
+      clearTimeout(this.bargeInSafetyTimer);
+      this.bargeInSafetyTimer = null;
+    }
+  }
+
+  /**
+   * Instant 0 ms barge-in cut-off for WebRTC remote playback:
+   * Zeroes `audioEl.volume` so Chromium's NetEQ jitter buffer drains any already-received burst
+   * packets silently, then AUTOMATICALLY restores volume as soon as NetEQ drains to silence
+   * (or max 1.2s / next `output.audio.start`) so UDP audio of the next reply NEVER starts muted!
+   */
+  suppressForBargeIn(): void {
+    if (this.disposed) return;
+    this.suppressedForBargeIn = true;
+    if (this.audioEl) {
+      this.audioEl.volume = 0;
+    }
+    this.clearBargeInReleaseTimers();
+    let quietTicks = 0;
+    if (this.analyser && this.remoteStream) {
+      this.bargeInDrainTimer = setInterval(() => {
+        if (this.disposed || !this.suppressedForBargeIn) {
+          this.clearBargeInReleaseTimers();
+          return;
+        }
+        const rawRms = this.sampleRawSpeakerRms();
+        if (rawRms < 0.004) {
+          quietTicks += 1;
+          if (quietTicks >= 3) {
+            this.resumeForModelAudio();
+          }
+        } else {
+          quietTicks = 0;
+        }
+      }, 40);
+    }
+    this.bargeInSafetyTimer = setTimeout(() => {
+      this.resumeForModelAudio();
+    }, 1_200);
+  }
+
+  /** Restores normal playback volume immediately when the next model turn begins or NetEQ drains. */
+  resumeForModelAudio(): void {
+    this.clearBargeInReleaseTimers();
+    if (this.disposed || !this.suppressedForBargeIn) return;
+    this.suppressedForBargeIn = false;
+    if (this.audioEl) {
+      this.audioEl.volume = this.volume;
+    }
+  }
+
+  setVolume(volume: number): void {
+    this.volume = clampVolume(volume);
+    if (this.audioEl) {
+      this.audioEl.volume = this.suppressedForBargeIn ? 0 : this.volume;
+    }
+  }
+
+  /** Reads raw decoded NetEQ audio RMS directly from the remote MediaStream (unaffected by `audioEl.volume`). */
+  sampleRawSpeakerRms(): number {
+    if (!this.analyser || !this.remoteStream) return 0;
+    let buf = this.analyserBuf;
+    if (!buf || buf.length !== this.analyser.fftSize) {
+      buf = new Float32Array(this.analyser.fftSize);
+      this.analyserBuf = buf;
+    }
+    this.analyser.getFloatTimeDomainData(buf as Float32Array<ArrayBuffer>);
+    return computeFloatRms(buf);
+  }
+
+  /** True when the remote WebRTC stream is actively outputting audible speech right now. */
+  isAudiblyPlaying(): boolean {
+    return !this.suppressedForBargeIn && this.sampleRawSpeakerRms() >= 0.012;
+  }
+
+  sampleSpeakerRms(): number {
+    if (this.suppressedForBargeIn) return 0;
+    return this.sampleRawSpeakerRms();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clearBargeInReleaseTimers();
+    this.remoteStream = null;
+    this.teardownPassiveMeter();
+    disposeLiveAudioElement(this.audioEl);
+    this.audioEl = null;
+  }
+}
+
+export interface LoopbackWebRtcPcmSinkOptions {
+  audioCtx: AudioContext;
+  initialVolume: number;
+  onPlaybackActiveChange?: (active: boolean) => void;
+}
+
+/**
+ * Fallback WebSocket PCM playback sink backed by:
+ * - Real-time `AudioWorklet` ring-buffer player (`0 ms` barge-in flush, gapless resampling)
+ * - Zero-network localhost `RTCPeerConnection` loopback (`pc1 <-> pc2`) into a DOM `<audio>` element
+ *   so Chromium's C++ AEC3 cancels AI playback cleanly from the user's mic even over WebSockets.
+ */
+export class LoopbackWebRtcPcmSink {
+  private readonly ctx: AudioContext;
+  private readonly onPlaybackActiveChange?: (active: boolean) => void;
+  private readonly masterVolumeGain: GainNode;
+  private readonly analyser: AnalyserNode;
+  private readonly analyserBuf: Float32Array;
+  private readonly pendingBeforeWorklet: Array<{ samples: Float32Array; sampleRateHz: number }> = [];
+
+  private workletNode: AudioWorkletNode | null = null;
+  private mediaDest: MediaStreamAudioDestinationNode | null = null;
+  private pc1: RTCPeerConnection | null = null;
+  private pc2: RTCPeerConnection | null = null;
+  private audioEl: HTMLAudioElement | null = null;
+  private activeRoute: LiveAudioOutputRoute = 'direct_destination';
+  private playbackActive = false;
+  private disposed = false;
+  private volume: number;
+  private fallbackNextPlaySec = 0;
+  private readonly fallbackSources = new Set<AudioBufferSourceNode>();
+
+  constructor(options: LoopbackWebRtcPcmSinkOptions) {
+    this.ctx = options.audioCtx;
+    this.onPlaybackActiveChange = options.onPlaybackActiveChange;
+    this.volume = clampVolume(options.initialVolume);
+
+    this.masterVolumeGain = this.ctx.createGain();
+    this.masterVolumeGain.gain.value = this.volume;
+
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 256;
+    this.analyser.smoothingTimeConstant = 0.5;
+    this.analyserBuf = new Float32Array(this.analyser.fftSize);
+
+    this.masterVolumeGain.connect(this.analyser);
+  }
+
+  get route(): LiveAudioOutputRoute {
+    return this.activeRoute;
+  }
+
+  get currentVolume(): number {
+    return this.volume;
+  }
+
+  isOutputActive(): boolean {
+    return this.playbackActive || this.fallbackSources.size > 0;
+  }
+
+  private isCtxClosed(): boolean {
+    return this.ctx.state === 'closed';
+  }
+
+  /**
+   * Initializes both the `AudioWorklet` ring-buffer player and the local WebRTC loopback `<audio>` sink.
+   * Gracefully falls back to `ctx.destination` / `AudioBufferSourceNode` only when browser APIs are absent.
+   */
+  async init(): Promise<LiveAudioOutputRoute> {
+    if (this.disposed || this.isCtxClosed()) {
+      return this.activeRoute;
+    }
+
+    const loopbackReady = await this.setupLocalWebRtcLoopback();
+    if (!loopbackReady && !this.disposed && !this.isCtxClosed()) {
+      this.activeRoute = 'direct_destination';
+      try {
+        this.analyser.connect(this.ctx.destination);
+      } catch {
+        // Ignore
+      }
+    }
+
+    await this.setupPlayerWorklet();
+    return this.activeRoute;
+  }
+
+  private promoteToDirectDestination(): void {
+    if (this.disposed || this.isCtxClosed()) return;
+    if (this.activeRoute === 'direct_destination') return;
+    this.teardownLoopbackOnly();
+    this.activeRoute = 'direct_destination';
+    try {
+      this.analyser.connect(this.ctx.destination);
+    } catch {
+      // Ignore
+    }
+  }
+
+  private teardownLoopbackOnly(): void {
+    if (this.mediaDest) {
+      try {
+        this.analyser.disconnect(this.mediaDest);
+      } catch {
+        // Ignore
+      }
+      try {
+        for (const track of this.mediaDest.stream.getTracks()) {
+          track.stop();
+        }
+      } catch {
+        // Ignore
+      }
+      this.mediaDest = null;
+    }
+    if (this.pc1) {
+      try {
+        this.pc1.oniceconnectionstatechange = null;
+        this.pc1.close();
+      } catch {
+        // Ignore
+      }
+      this.pc1 = null;
+    }
+    if (this.pc2) {
+      try {
+        this.pc2.oniceconnectionstatechange = null;
+        this.pc2.close();
+      } catch {
+        // Ignore
+      }
+      this.pc2 = null;
+    }
+    disposeLiveAudioElement(this.audioEl);
+    this.audioEl = null;
+  }
+
+  private async setupLocalWebRtcLoopback(): Promise<boolean> {
+    if (
+      this.disposed ||
+      isAppleWebKitBrowser() ||
+      typeof RTCPeerConnection === 'undefined' ||
+      typeof this.ctx.createMediaStreamDestination !== 'function' ||
+      typeof document === 'undefined' ||
+      !document.body
+    ) {
+      return false;
+    }
+
+    let pc1: RTCPeerConnection | null = null;
+    let pc2: RTCPeerConnection | null = null;
+    let audioEl: HTMLAudioElement | null = null;
+    let mediaDest: MediaStreamAudioDestinationNode | null = null;
+    try {
+      mediaDest = this.ctx.createMediaStreamDestination();
+      const tracks = mediaDest.stream.getAudioTracks();
+      if (tracks.length === 0) return false;
+
+      audioEl = createAttachedLiveAudioElement(1.0); // Volume already applied via `masterVolumeGain`
+      if (!audioEl) return false;
+
+      pc1 = new RTCPeerConnection({ iceServers: [] });
+      pc2 = new RTCPeerConnection({ iceServers: [] });
+
+      pc1.onicecandidate = (ev) => {
+        if (ev.candidate && pc2 && pc2.signalingState !== 'closed') {
+          void pc2.addIceCandidate(ev.candidate).catch(() => undefined);
+        }
+      };
+      pc2.onicecandidate = (ev) => {
+        if (ev.candidate && pc1 && pc1.signalingState !== 'closed') {
+          void pc1.addIceCandidate(ev.candidate).catch(() => undefined);
+        }
+      };
+
+      const isIceConnected = (pc: RTCPeerConnection | null): boolean => {
+        if (!pc) return false;
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        return ice === 'connected' || ice === 'completed' || conn === 'connected';
+      };
+
+      // Require BOTH `ontrack` AND real ICE media connection (when ICE state is implemented)
+      // plus successful `audioEl.play()`, so silent mDNS/autoplay stalls fall back cleanly.
+      const loopbackReady = new Promise<boolean>((resolve) => {
+        let settled = false;
+        let hasTrack = false;
+        let playAttempted = false;
+        let playOk = false;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(ok);
+        };
+        const maybeResolve = () => {
+          if (!hasTrack || !playAttempted || !playOk) return;
+          const supportsIceState =
+            typeof pc1?.iceConnectionState === 'string' && pc1.iceConnectionState.length > 0;
+          if (!supportsIceState || isIceConnected(pc1) || isIceConnected(pc2)) {
+            finish(true);
+          }
+        };
+        const timer = setTimeout(() => finish(false), 1_200);
+        const onIceChange = () => {
+          if (
+            pc1?.iceConnectionState === 'failed' ||
+            pc2?.iceConnectionState === 'failed' ||
+            pc1?.connectionState === 'failed' ||
+            pc2?.connectionState === 'failed'
+          ) {
+            finish(false);
+            return;
+          }
+          maybeResolve();
+        };
+        pc1!.oniceconnectionstatechange = onIceChange;
+        pc2!.oniceconnectionstatechange = onIceChange;
+        pc2!.ontrack = (ev) => {
+          hasTrack = true;
+          const remoteStream = ev.streams?.[0] ?? new MediaStream([ev.track]);
+          if (!audioEl) {
+            finish(false);
+            return;
+          }
+          audioEl.srcObject = remoteStream;
+          try {
+            const p = audioEl.play();
+            if (p && typeof p.then === 'function') {
+              void p
+                .then(() => {
+                  playAttempted = true;
+                  playOk = true;
+                  maybeResolve();
+                })
+                .catch(() => {
+                  playAttempted = true;
+                  playOk = false;
+                  finish(false);
+                });
+            } else {
+              playAttempted = true;
+              playOk = true;
+              maybeResolve();
+            }
+          } catch {
+            playAttempted = true;
+            playOk = false;
+            finish(false);
+          }
+        };
+      });
+
+      for (const track of tracks) {
+        pc1.addTrack(track, mediaDest.stream);
+      }
+
+      const offer = await pc1.createOffer();
+      await pc1.setLocalDescription(offer);
+      await pc2.setRemoteDescription(offer);
+      const answer = await pc2.createAnswer();
+      await pc2.setLocalDescription(answer);
+      await pc1.setRemoteDescription(answer);
+
+      const ok = await loopbackReady;
+      if (!ok || this.disposed || this.ctx.state === 'closed') {
+        try {
+          pc1.close();
+        } catch {
+          // Ignore
+        }
+        try {
+          pc2.close();
+        } catch {
+          // Ignore
+        }
+        disposeLiveAudioElement(audioEl);
+        return false;
+      }
+
+      const watchDrop = () => {
+        if (this.disposed || this.activeRoute !== 'webrtc_loopback') return;
+        const st1 = this.pc1?.iceConnectionState;
+        const st2 = this.pc2?.iceConnectionState;
+        if (st1 === 'failed' || st2 === 'failed' || st1 === 'closed' || st2 === 'closed') {
+          this.promoteToDirectDestination();
+        }
+      };
+      pc1.oniceconnectionstatechange = watchDrop;
+      pc2.oniceconnectionstatechange = watchDrop;
+
+      this.mediaDest = mediaDest;
+      this.pc1 = pc1;
+      this.pc2 = pc2;
+      this.audioEl = audioEl;
+      this.analyser.connect(mediaDest);
+      this.activeRoute = 'webrtc_loopback';
+      return true;
+    } catch {
+      try {
+        pc1?.close();
+      } catch {
+        // Ignore
+      }
+      try {
+        pc2?.close();
+      } catch {
+        // Ignore
+      }
+      disposeLiveAudioElement(audioEl);
+      return false;
+    }
+  }
+
+  private async setupPlayerWorklet(): Promise<void> {
+    if (
+      this.disposed ||
+      this.isCtxClosed() ||
+      !this.ctx.audioWorklet ||
+      typeof AudioWorkletNode === 'undefined'
+    ) {
+      return;
+    }
+
+    try {
+      await this.ctx.audioWorklet.addModule(LIVE_PCM_PLAYER_WORKLET_URL);
+      if (this.disposed || this.isCtxClosed()) return;
+      const node = new AudioWorkletNode(this.ctx, 'hi0-live-pcm-player', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
+      node.port.onmessage = (ev: MessageEvent<{ type?: string; playing?: boolean }>) => {
+        if (this.disposed) return;
+        if (ev.data?.type === 'state') {
+          const next = Boolean(ev.data.playing);
+          if (next !== this.playbackActive) {
+            this.playbackActive = next;
+            this.onPlaybackActiveChange?.(next);
+          }
+        }
+      };
+      node.connect(this.masterVolumeGain);
+      this.workletNode = node;
+
+      if (this.pendingBeforeWorklet.length > 0) {
+        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
+        for (const item of queued) {
+          this.postPcmToWorklet(item.samples, item.sampleRateHz);
+        }
+      }
+    } catch {
+      // Fallback BufferSource path handles enqueuePcm transparently if AudioWorklet is unavailable
+      if (this.pendingBeforeWorklet.length > 0) {
+        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
+        for (const item of queued) {
+          this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
+        }
+      }
+    }
+  }
+
+  private postPcmToWorklet(samples: Float32Array, sampleRateHz: number): void {
+    if (!this.workletNode) return;
+    const copy = samples.slice(0);
+    this.workletNode.port.postMessage(
+      { type: 'pcm', samples: copy, sampleRateHz },
+      [copy.buffer],
+    );
+  }
+
+  private enqueueFallbackBufferSource(samples: Float32Array, sampleRateHz: number): void {
+    if (this.disposed || this.ctx.state === 'closed' || samples.length === 0) return;
+    const safeRate =
+      Number.isFinite(sampleRateHz) && sampleRateHz >= 8_000 && sampleRateHz <= 96_000
+        ? sampleRateHz
+        : 24_000;
+    const buf = this.ctx.createBuffer(1, samples.length, safeRate);
+    buf.getChannelData(0).set(samples);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.masterVolumeGain);
+    const now = this.ctx.currentTime;
+    const startAt = Math.max(now + 0.02, this.fallbackNextPlaySec);
+    this.fallbackNextPlaySec = startAt + buf.duration;
+    const wasActive = this.isOutputActive();
+    this.fallbackSources.add(src);
+    src.onended = () => {
+      this.fallbackSources.delete(src);
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+      if (!this.isOutputActive() && this.playbackActive) {
+        this.playbackActive = false;
+        this.onPlaybackActiveChange?.(false);
+      }
+    };
+    src.start(startAt);
+    if (!wasActive) {
+      this.playbackActive = true;
+      this.onPlaybackActiveChange?.(true);
+    }
+  }
+
+  enqueuePcm(samples: Float32Array, sampleRateHz: number): void {
+    if (this.disposed || this.ctx.state === 'closed' || samples.length === 0) return;
+    if (this.ctx.state !== 'running') {
+      void this.ctx.resume().catch(() => undefined);
+    }
+    if (this.workletNode) {
+      this.postPcmToWorklet(samples, sampleRateHz);
+      return;
+    }
+    if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      if (this.pendingBeforeWorklet.length < 256) {
+        this.pendingBeforeWorklet.push({ samples, sampleRateHz });
+      }
+      return;
+    }
+    this.enqueueFallbackBufferSource(samples, sampleRateHz);
+  }
+
+  /** Instant 0 ms barge-in flush (clears ring buffer with click-free 8 ms fade-out). */
+  flush(): void {
+    this.pendingBeforeWorklet.length = 0;
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.postMessage({ type: 'flush' });
+      } catch {
+        // Ignore
+      }
+    }
+    for (const src of Array.from(this.fallbackSources)) {
+      try {
+        src.onended = null;
+        src.stop(0);
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    this.fallbackSources.clear();
+    this.fallbackNextPlaySec = 0;
+    if (this.playbackActive) {
+      this.playbackActive = false;
+      this.onPlaybackActiveChange?.(false);
+    }
+  }
+
+  setVolume(volume: number): void {
+    this.volume = clampVolume(volume);
+    if (this.disposed || this.ctx.state === 'closed') return;
+    try {
+      this.masterVolumeGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.04);
+    } catch {
+      this.masterVolumeGain.gain.value = this.volume;
+    }
+  }
+
+  sampleSpeakerRms(): number {
+    if (this.disposed || !this.isOutputActive()) return 0;
+    this.analyser.getFloatTimeDomainData(this.analyserBuf as Float32Array<ArrayBuffer>);
+    return computeFloatRms(this.analyserBuf);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.flush();
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.workletNode = null;
+    }
+    try {
+      this.masterVolumeGain.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.analyser.disconnect();
+    } catch {
+      // Ignore
+    }
+    if (this.mediaDest) {
+      try {
+        for (const track of this.mediaDest.stream.getTracks()) {
+          track.stop();
+        }
+      } catch {
+        // Ignore
+      }
+      this.mediaDest = null;
+    }
+    if (this.pc1) {
+      try {
+        this.pc1.close();
+      } catch {
+        // Ignore
+      }
+      this.pc1 = null;
+    }
+    if (this.pc2) {
+      try {
+        this.pc2.close();
+      } catch {
+        // Ignore
+      }
+      this.pc2 = null;
+    }
+    disposeLiveAudioElement(this.audioEl);
+    this.audioEl = null;
+  }
+}
+
+export interface WebRtcPreRollEarlySpeechPayload {
+  wavBase64: string;
+  frames: number;
+  durationMs: number;
+}
+
+export interface WebRtcPreRollAudioBridgeOptions {
+  audioCtx: AudioContext;
+  rawMicStream: MediaStream;
+  /**
+   * Optional callback fired during WebRTC handshake as soon as the user finishes speaking
+   * an opening utterance (~440ms pause), enabling parallel `gemini-transcribe-1` STT so
+   * the transcript is already ready at `0 ms` when `interaction.connected` arrives.
+   */
+  onEarlySpeechReady?: (payload: WebRtcPreRollEarlySpeechPayload) => void;
+}
+
+export interface WebRtcPreRollCommitResult {
+  replayedSpeech: boolean;
+  frames: number;
+  durationMs: number;
+}
+
+export interface WebRtcPreRollFastCommitResult {
+  mode: 'none' | 'use_early' | 'transcribe_now';
+  wavBase64?: string;
+  frames: number;
+  durationMs: number;
+}
+
+export function encodePcm16FramesToWavBase64(
+  frames: readonly Int16Array[],
+  sampleRateHz = PRE_ROLL_TARGET_RATE_HZ,
+): string {
+  let totalSamples = 0;
+  for (const f of frames) {
+    totalSamples += f.length;
+  }
+  if (totalSamples === 0) return '';
+  const dataBytes = totalSamples * 2;
+  const wav = new Uint8Array(44 + dataBytes);
+  const view = new DataView(wav.buffer);
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      wav[offset + i] = str.charCodeAt(i);
+    }
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRateHz, true);
+  view.setUint32(28, sampleRateHz * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeAscii(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let byteOffset = 44;
+  for (const f of frames) {
+    for (let i = 0; i < f.length; i += 1) {
+      view.setInt16(byteOffset, f[i] ?? 0, true);
+      byteOffset += 2;
+    }
+  }
+
+  let binary = '';
+  const CHUNK = 8192;
+  for (let i = 0; i < wav.length; i += CHUNK) {
+    const slice = wav.subarray(i, Math.min(wav.length, i + CHUNK));
+    binary += String.fromCharCode(...slice);
+  }
+  return typeof btoa === 'function' ? btoa(binary) : Buffer.from(wav).toString('base64');
+}
+
+function downsamplePreRollToInt16(
+  input: Float32Array,
+  inputRateHz: number,
+  targetRateHz = PRE_ROLL_TARGET_RATE_HZ,
+): Int16Array {
+  if (input.length === 0) return new Int16Array(0);
+  if (inputRateHz <= 0 || inputRateHz === targetRateHz) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i += 1) {
+      const c = Math.max(-1, Math.min(1, input[i] ?? 0));
+      out[i] = c < 0 ? Math.round(c * 32768) : Math.round(c * 32767);
+    }
+    return out;
+  }
+  const ratio = inputRateHz / targetRateHz;
+  const outLen = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Int16Array(outLen);
+  let offsetBuf = 0;
+  for (let i = 0; i < outLen; i += 1) {
+    const nextBuf = Math.min(input.length, Math.round((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = offsetBuf; j < nextBuf; j += 1) {
+      sum += input[j] ?? 0;
+      count += 1;
+    }
+    const sample = count > 0 ? sum / count : (input[offsetBuf] ?? 0);
+    const c = Math.max(-1, Math.min(1, sample));
+    out[i] = c < 0 ? Math.round(c * 32768) : Math.round(c * 32767);
+    offsetBuf = nextBuf;
+  }
+  return out;
+}
+
+/**
+ * Captures speech spoken immediately after clicking the Spirit Orb (`t = 0ms`) during the
+ * WebRTC signaling + ICE/DTLS + `interaction.connected` cold-start window:
+ * - While connecting, records 20ms 16 kHz Int16LE frames and supplies a silent WebRTC
+ *   `MediaStreamAudioDestinationNode` track so RTP negotiation completes cleanly.
+ * - The instant Google signals `interaction.connected`:
+ *   - If the user stayed quiet: swaps `RTCRtpSender.replaceTrack(rawMicTrack)` in 0 ms
+ *     (zero WebAudio hop for the entire call).
+ *   - If the user ALREADY spoke (e.g. "晚上好"): plays the trimmed speech clip into the
+ *     WebRTC track cleanly and then swaps seamlessly to `rawMicTrack` via `replaceTrack`.
+ * - If WebRTC falls back to WebSocket before committing, exports all captured 16 kHz PCM
+ *   frames into `PreOpenMicAudioBuffer` so zero opening syllables are lost on fallback either.
+ */
+export class WebRtcPreRollAudioBridge {
+  private readonly ctx: AudioContext;
+  private readonly rawMicStream: MediaStream;
+  private readonly onEarlySpeechReady?: (payload: WebRtcPreRollEarlySpeechPayload) => void;
+  private readonly micSource: MediaStreamAudioSourceNode;
+  private readonly analyser: AnalyserNode;
+  private readonly analyserBuf: Float32Array;
+  private readonly frames: Array<{ pcm: Int16Array; rms: number }> = [];
+
+  private txDest: MediaStreamAudioDestinationNode | null = null;
+  private keepaliveOsc: OscillatorNode | null = null;
+  private keepaliveGain: GainNode | null = null;
+  private captureWorklet: AudioWorkletNode | null = null;
+  private captureLegacy: ScriptProcessorNode | null = null;
+  private captureMuteGain: GainNode | null = null;
+  private replaySource: AudioBufferSourceNode | null = null;
+  private earlyEmitCount = 0;
+  private earlyLastVoicedSeq = -1;
+  private frameSeq = 0;
+  private voicedCount = 0;
+  private lastVoicedSeq = -1;
+  private trailingSilenceFrames = 0;
+  private committed = false;
+  private disposed = false;
+
+  constructor(options: WebRtcPreRollAudioBridgeOptions) {
+    this.ctx = options.audioCtx;
+    this.rawMicStream = options.rawMicStream;
+    this.onEarlySpeechReady = options.onEarlySpeechReady;
+
+    this.micSource = this.ctx.createMediaStreamSource(this.rawMicStream);
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 256;
+    this.analyser.smoothingTimeConstant = 0.5;
+    this.analyserBuf = new Float32Array(this.analyser.fftSize);
+    this.micSource.connect(this.analyser);
+
+    if (typeof this.ctx.createMediaStreamDestination === 'function') {
+      try {
+        const dest = this.ctx.createMediaStreamDestination();
+        const oscGain = this.ctx.createGain();
+        oscGain.gain.value = 0; // Pure digital silence (zero oscillator bleed) while keeping track live
+        if (typeof this.ctx.createConstantSource === 'function') {
+          const silentSrc = this.ctx.createConstantSource();
+          silentSrc.offset.value = 0;
+          silentSrc.connect(oscGain);
+          oscGain.connect(dest);
+          silentSrc.start();
+          this.keepaliveOsc = silentSrc as unknown as OscillatorNode;
+        } else {
+          const osc = this.ctx.createOscillator();
+          osc.connect(oscGain);
+          oscGain.connect(dest);
+          osc.start();
+          this.keepaliveOsc = osc;
+        }
+        this.txDest = dest;
+        this.keepaliveGain = oscGain;
+      } catch {
+        this.teardownTxPipeline();
+      }
+    }
+
+    this.startPreRollCapture();
+  }
+
+  get outboundStream(): MediaStream {
+    return this.txDest?.stream ?? this.rawMicStream;
+  }
+
+  private pushCapturedFrame(pcm: Int16Array, rms: number): void {
+    if (this.disposed || this.committed || pcm.length === 0) return;
+    this.frameSeq += 1;
+    this.frames.push({ pcm, rms });
+    while (this.frames.length > PRE_ROLL_MAX_FRAMES) {
+      this.frames.shift();
+    }
+    if (rms >= PRE_ROLL_SPEECH_RMS_THRESHOLD) {
+      this.voicedCount += 1;
+      this.lastVoicedSeq = this.frameSeq;
+      this.trailingSilenceFrames = 0;
+    } else if (this.voicedCount > 0) {
+      this.trailingSilenceFrames += 1;
+    }
+
+    if (
+      this.onEarlySpeechReady &&
+      this.earlyEmitCount < PRE_ROLL_MAX_EARLY_EMITS &&
+      this.voicedCount >= PRE_ROLL_MIN_VOICED_FRAMES &&
+      this.trailingSilenceFrames >= PRE_ROLL_EARLY_SILENCE_FRAMES &&
+      this.lastVoicedSeq > this.earlyLastVoicedSeq + 2
+    ) {
+      const trimmed = this.extractTrimmedSpeechFrames(this.frames);
+      if (trimmed) {
+        const wavBase64 = encodePcm16FramesToWavBase64(trimmed.pcmFrames);
+        if (wavBase64) {
+          this.earlyEmitCount += 1;
+          this.earlyLastVoicedSeq = this.lastVoicedSeq;
+          try {
+            this.onEarlySpeechReady({
+              wavBase64,
+              frames: trimmed.pcmFrames.length,
+              durationMs: trimmed.durationMs,
+            });
+          } catch {
+            // Isolate callback errors
+          }
+        }
+      }
+    }
+  }
+
+  private extractTrimmedSpeechFrames(
+    captured: ReadonlyArray<{ pcm: Int16Array; rms: number }>,
+  ): { pcmFrames: Int16Array[]; speechSamples: number; durationMs: number } | null {
+    let voicedCount = 0;
+    let firstVoicedIdx = -1;
+    let lastVoicedIdx = -1;
+    for (let i = 0; i < captured.length; i += 1) {
+      if ((captured[i]?.rms ?? 0) >= PRE_ROLL_SPEECH_RMS_THRESHOLD) {
+        voicedCount += 1;
+        if (firstVoicedIdx < 0) firstVoicedIdx = i;
+        lastVoicedIdx = i;
+      }
+    }
+    if (voicedCount < PRE_ROLL_MIN_VOICED_FRAMES || firstVoicedIdx < 0) {
+      return null;
+    }
+    const startIdx = Math.max(0, firstVoicedIdx - 10);
+    const endIdx = Math.min(captured.length - 1, lastVoicedIdx + 12);
+    const selected = captured.slice(startIdx, endIdx + 1);
+    const pcmFrames: Int16Array[] = [];
+    let speechSamples = 0;
+    for (const f of selected) {
+      pcmFrames.push(f.pcm);
+      speechSamples += f.pcm.length;
+    }
+    if (speechSamples === 0) return null;
+    const durationMs = Math.round((speechSamples / PRE_ROLL_TARGET_RATE_HZ) * 1_000);
+    return { pcmFrames, speechSamples, durationMs };
+  }
+
+  private startPreRollCapture(): void {
+    if (this.disposed || this.committed || this.ctx.state === 'closed') return;
+
+    const muteGain = this.ctx.createGain();
+    muteGain.gain.value = 0;
+    muteGain.connect(this.ctx.destination);
+    this.captureMuteGain = muteGain;
+
+    let workletActive = false;
+
+    // Immediate ScriptProcessor capture at t=0ms so the first 20ms isn't missed while AudioWorklet loads
+    if (typeof this.ctx.createScriptProcessor === 'function') {
+      try {
+        const proc = this.ctx.createScriptProcessor(1024, 1, 1);
+        proc.onaudioprocess = (ev: AudioProcessingEvent) => {
+          if (workletActive || this.committed || this.disposed) return;
+          const ch = ev.inputBuffer.getChannelData(0);
+          const rms = computeFloatRms(ch);
+          const pcm = downsamplePreRollToInt16(ch, ev.inputBuffer.sampleRate);
+          this.pushCapturedFrame(pcm, rms);
+        };
+        this.micSource.connect(proc);
+        proc.connect(muteGain);
+        this.captureLegacy = proc;
+      } catch {
+        // Ignore if ScriptProcessorNode is unavailable
+      }
+    }
+
+    if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      void (async () => {
+        try {
+          await this.ctx.audioWorklet.addModule(LIVE_MIC_CAPTURE_WORKLET_URL);
+          if (this.disposed || this.committed || this.ctx.state === 'closed') return;
+          const node = new AudioWorkletNode(this.ctx, 'hi0-live-mic-capture');
+          node.port.onmessage = (ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>) => {
+            if (this.disposed || this.committed) return;
+            if (!workletActive) {
+              workletActive = true;
+              if (this.captureLegacy) {
+                try {
+                  this.captureLegacy.onaudioprocess = null;
+                  this.captureLegacy.disconnect();
+                } catch {
+                  // Ignore
+                }
+                this.captureLegacy = null;
+              }
+            }
+            if (ev.data?.pcmBuffer) {
+              const pcm = new Int16Array(ev.data.pcmBuffer);
+              const rms = typeof ev.data.rms === 'number' ? ev.data.rms : 0;
+              this.pushCapturedFrame(pcm, rms);
+            }
+          };
+          this.micSource.connect(node);
+          node.connect(muteGain);
+          this.captureWorklet = node;
+        } catch {
+          // Keep ScriptProcessor capture running seamlessly
+        }
+      })();
+    }
+  }
+
+  private stopPreRollCapture(): void {
+    if (this.captureWorklet) {
+      try {
+        this.captureWorklet.port.onmessage = null;
+        this.captureWorklet.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.captureWorklet = null;
+    }
+    if (this.captureLegacy) {
+      try {
+        this.captureLegacy.onaudioprocess = null;
+        this.captureLegacy.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.captureLegacy = null;
+    }
+    if (this.captureMuteGain) {
+      try {
+        this.captureMuteGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.captureMuteGain = null;
+    }
+  }
+
+  private teardownTxPipeline(): void {
+    if (this.replaySource) {
+      try {
+        this.replaySource.onended = null;
+        this.replaySource.stop(0);
+        this.replaySource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.replaySource = null;
+    }
+    if (this.keepaliveOsc) {
+      try {
+        this.keepaliveOsc.stop(0);
+        this.keepaliveOsc.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.keepaliveOsc = null;
+    }
+    if (this.keepaliveGain) {
+      try {
+        this.keepaliveGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.keepaliveGain = null;
+    }
+    if (this.txDest) {
+      try {
+        for (const t of this.txDest.stream.getTracks()) {
+          t.stop();
+        }
+      } catch {
+        // Ignore
+      }
+      this.txDest = null;
+    }
+  }
+
+  /**
+   * Zero-wait fast commit for `gemini-live-1` WebRTC:
+   * Immediately hot-swaps the WebRTC audio sender to the native hardware microphone (`0 ms` mic lock)
+   * and returns either `mode: 'use_early'` (transcript already computed in parallel by `gemini-transcribe-1`
+   * during handshake!) or `mode: 'transcribe_now'` with a trimmed 16 kHz mono WAV clip.
+   */
+  commitForFastTranscribe(sender: RTCRtpSender | null): WebRtcPreRollFastCommitResult {
+    if (this.disposed || this.committed) {
+      return { mode: 'none', frames: 0, durationMs: 0 };
+    }
+    this.committed = true;
+    this.stopPreRollCapture();
+
+    const captured = this.frames.splice(0, this.frames.length);
+    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
+    if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
+      void sender.replaceTrack(rawMicTrack).catch(() => undefined);
+    }
+    this.teardownTxPipeline();
+
+    const trimmed = this.extractTrimmedSpeechFrames(captured);
+    if (!trimmed) {
+      return { mode: 'none', frames: 0, durationMs: 0 };
+    }
+
+    if (this.earlyEmitCount > 0 && this.lastVoicedSeq <= this.earlyLastVoicedSeq + 2) {
+      return {
+        mode: 'use_early',
+        frames: trimmed.pcmFrames.length,
+        durationMs: trimmed.durationMs,
+      };
+    }
+
+    const wavBase64 = encodePcm16FramesToWavBase64(trimmed.pcmFrames);
+    if (!wavBase64) {
+      return { mode: 'none', frames: 0, durationMs: 0 };
+    }
+    return {
+      mode: 'transcribe_now',
+      wavBase64,
+      frames: trimmed.pcmFrames.length,
+      durationMs: trimmed.durationMs,
+    };
+  }
+
+  /**
+   * Commits any pre-connect speech captured during handshake into the active WebRTC audio sender
+   * via real-time audio replay (used for `gemini-live-duplex-1` where discrete `input` turns are unsupported),
+   * then hot-swaps directly to the native hardware microphone track via `replaceTrack`.
+   */
+  commitToSender(sender: RTCRtpSender | null): WebRtcPreRollCommitResult {
+    if (this.disposed || this.committed) {
+      return { replayedSpeech: false, frames: 0, durationMs: 0 };
+    }
+    this.committed = true;
+    this.stopPreRollCapture();
+
+    const captured = this.frames.splice(0, this.frames.length);
+    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
+    const swapToRawMic = () => {
+      if (this.disposed) return;
+      if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
+        void sender.replaceTrack(rawMicTrack).catch(() => undefined);
+      }
+      this.teardownTxPipeline();
+    };
+
+    const trimmed = this.extractTrimmedSpeechFrames(captured);
+    if (!trimmed || !this.txDest || this.ctx.state === 'closed') {
+      swapToRawMic();
+      return { replayedSpeech: false, frames: 0, durationMs: 0 };
+    }
+
+    const { pcmFrames: selected, speechSamples, durationMs } = trimmed;
+    // Append 950ms digital silence tail so Google server VAD cleanly finalizes the pre-connect utterance
+    // BEFORE `replaceTrack` transitions to the live room microphone floor.
+    const tailSilenceSamples = Math.round(PRE_ROLL_TARGET_RATE_HZ * 0.95);
+    const totalSamples = speechSamples + tailSilenceSamples;
+
+    try {
+      if (this.ctx.state !== 'running') {
+        void this.ctx.resume().catch(() => undefined);
+      }
+      const audioBuf = this.ctx.createBuffer(1, totalSamples, PRE_ROLL_TARGET_RATE_HZ);
+      const out = audioBuf.getChannelData(0);
+      let cursor = 0;
+      for (const pcm of selected) {
+        for (let i = 0; i < pcm.length; i += 1) {
+          out[cursor++] = (pcm[i] ?? 0) / 32768;
+        }
+      }
+      // Subtle 8ms fade-in/fade-out avoids edge clicks
+      const fadeSamples = Math.min(128, Math.floor(speechSamples / 4));
+      for (let i = 0; i < fadeSamples; i += 1) {
+        const gain = i / fadeSamples;
+        out[i] = (out[i] ?? 0) * gain;
+        const tailIdx = speechSamples - 1 - i;
+        out[tailIdx] = (out[tailIdx] ?? 0) * gain;
+      }
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(this.txDest);
+      this.replaySource = src;
+      src.onended = () => {
+        if (this.replaySource === src) {
+          this.replaySource = null;
+        }
+        try {
+          src.disconnect();
+        } catch {
+          // Ignore
+        }
+        swapToRawMic();
+      };
+      src.start();
+      return { replayedSpeech: true, frames: selected.length, durationMs };
+    } catch {
+      swapToRawMic();
+      return { replayedSpeech: false, frames: 0, durationMs: 0 };
+    }
+  }
+
+  /** Exports buffered 16 kHz Int16LE chunks if WebRTC falls back to WebSocket before commit. */
+  drainCapturedPcm16kChunks(): ArrayBuffer[] {
+    const out: ArrayBuffer[] = [];
+    for (const f of this.frames.splice(0, this.frames.length)) {
+      const copy = new Int16Array(f.pcm);
+      out.push(copy.buffer as ArrayBuffer);
+    }
+    return out;
+  }
+
+  sampleMicRms(): number {
+    if (this.disposed) return 0;
+    this.analyser.getFloatTimeDomainData(this.analyserBuf as Float32Array<ArrayBuffer>);
+    return computeFloatRms(this.analyserBuf);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.committed = true;
+    this.frames.length = 0;
+    this.stopPreRollCapture();
+    this.teardownTxPipeline();
+    try {
+      this.micSource.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.analyser.disconnect();
+    } catch {
+      // Ignore
+    }
+  }
+}
