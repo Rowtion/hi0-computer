@@ -408,6 +408,7 @@
   "settings.general.uninstallDesc": "选择性移除桌面运行环境、AI 应用连接配置与应用数据",
   "settings.mcp.noneDetectedRow": "未检测到本机客户端",
   "settings.mcp.noneDetectedSub": "支持 Claude Code、Codex、Gemini CLI、Cursor",
+  "settings.resources.highUsageWarning": "警告：占用过高",
   "settings.route.generalDiagnostics": "诊断与支持",
   "settings.general.diagnostics": "诊断与支持",
   "settings.general.diagnosticsDesc": "运行环境检测、打开日志目录或反馈问题",

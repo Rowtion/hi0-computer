@@ -171,8 +171,10 @@ export function createMcpActionRunner(deps: {
     trigger: ShellWakeTrigger;
     sessionKey?: string;
   }) => void;
+  snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
 }) {
   let actionSeq = 0;
+  const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
     '__hi0_browser_console__',
@@ -420,13 +422,15 @@ export function createMcpActionRunner(deps: {
       tool === 'ui_screenshot' &&
       typeof effectiveInput.saveAs === 'string' &&
       effectiveInput.saveAs.trim().length > 0;
+    const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
     const shouldDiffWorkspace =
-      tool === 'shell_exec' ||
-      tool === 'hi0_execute' ||
-      isMutatingWorkspaceFiles ||
-      hasScreenshotSaveAs;
+      !isNestedCodeMode &&
+      (tool === 'shell_exec' ||
+        tool === 'hi0_execute' ||
+        isMutatingWorkspaceFiles ||
+        hasScreenshotSaveAs);
     const wsBefore = shouldDiffWorkspace
-      ? snapshotWorkspaceTree(currentSpaceState.spaceDir || deps.workspaceDir)
+      ? await takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir)
       : null;
 
     deps.broadcastControlEvent({
@@ -469,14 +473,9 @@ export function createMcpActionRunner(deps: {
       effectiveInput.command.trim().length > 0 &&
       effectiveInput.background !== true &&
       !effectiveInput.jobAction;
-    const fgShellController = isForegroundShellCommand ? new AbortController() : null;
-    const fgShellRunId = isForegroundShellCommand ? actionId : null;
-    const onCallerAbortShell =
-      fgShellController && meta?.signal ? () => fgShellController.abort() : null;
-    if (fgShellController && meta?.signal && onCallerAbortShell) {
-      if (meta.signal.aborted) fgShellController.abort();
-      else meta.signal.addEventListener('abort', onCallerAbortShell, { once: true });
-    }
+    let fgShellController: AbortController | null = null;
+    let fgShellRunId: string | null = null;
+    let onCallerAbortShell: (() => void) | null = null;
 
     const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
       if (!rawChunk) return;
@@ -492,28 +491,7 @@ export function createMcpActionRunner(deps: {
       }
     };
 
-    if (fgShellRunId && typeof effectiveInput.command === 'string') {
-      deps.shellRuns.startRun(
-        {
-          runId: fgShellRunId,
-          actionId,
-          client,
-          userId: osUser.id,
-          userDisplayName: osUser.displayName,
-          userColor: osUser.color,
-          command: effectiveInput.command,
-          cwd:
-            typeof effectiveInput.cwd === 'string' && effectiveInput.cwd.trim()
-              ? effectiveInput.cwd.trim()
-              : '/workspace',
-          background: false,
-        },
-        fgShellController,
-      );
-    }
-
     const isBuiltinToolCall = meta?.client === 'hi0-builtin';
-    const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
 
     {
       const preSnap = deps.arbiter.getSnapshot();
@@ -627,6 +605,35 @@ export function createMcpActionRunner(deps: {
     const egressPolicy = deps.getNetworkEgressPolicy();
 
     try {
+      if (isForegroundShellCommand && typeof effectiveInput.command === 'string') {
+        fgShellController = new AbortController();
+        fgShellRunId = actionId;
+        const controller = fgShellController;
+        onCallerAbortShell = meta?.signal ? () => controller.abort() : null;
+        if (meta?.signal && onCallerAbortShell) {
+          if (meta.signal.aborted) controller.abort();
+          else meta.signal.addEventListener('abort', onCallerAbortShell, { once: true });
+        }
+        deps.shellRuns.startRun(
+          {
+            runId: fgShellRunId,
+            actionId,
+            client,
+            userId: osUser.id,
+            userDisplayName: osUser.displayName,
+            userColor: osUser.color,
+            command: effectiveInput.command,
+            cwd:
+              typeof effectiveInput.cwd === 'string' && effectiveInput.cwd.trim()
+                ? effectiveInput.cwd.trim()
+                : '/workspace',
+            background: false,
+          },
+          controller,
+        );
+      }
+
+      try {
       if (
         (tool === 'hi0_search' || tool === 'hi0_execute') &&
         typeof effectiveInput.workspacePath === 'string' &&
@@ -736,12 +743,17 @@ export function createMcpActionRunner(deps: {
           result = appListRes;
         } else {
           const query = typeof effectiveInput.query === 'string' ? effectiveInput.query.trim() : '';
-          const includeSdk = effectiveInput.includeSdk !== false;
-          const recipes = searchCodeModeRecipes(query, 3);
+          const includeSdk =
+            typeof effectiveInput.includeSdk === 'boolean'
+              ? effectiveInput.includeSdk
+              : !isBuiltinToolCall;
+          const includeWindows = effectiveInput.includeWindows === true;
+          const recipes = query ? searchCodeModeRecipes(query, 3) : [];
           const appListData =
             appListRes.data && typeof appListRes.data === 'object' && !Array.isArray(appListRes.data)
               ? (appListRes.data as Record<string, unknown>)
               : {};
+          const { windows: _omittedWindows, ...appListDataWithoutWindows } = appListData;
           const MCP_APP_ENGLISH_TITLES: Record<string, string> = {
             chromium: 'Chromium',
             foot: 'Terminal',
@@ -777,7 +789,7 @@ export function createMcpActionRunner(deps: {
             epoch: snap.epoch,
             controlState: snap.state,
             data: {
-              ...appListData,
+              ...(includeWindows ? appListData : appListDataWithoutWindows),
               apps: compactApps,
               windowsText,
               networkEgress: {
@@ -793,13 +805,17 @@ export function createMcpActionRunner(deps: {
               query: query || null,
               defaultCwd: defaultSessionCwd,
               ...(mountedWorkspaceInfo ? { mountedWorkspace: mountedWorkspaceInfo } : {}),
-              recipes: recipes.map((r) => ({
-                id: r.id,
-                title: r.title,
-                language: r.language,
-                summary: r.summary,
-                example: r.example,
-              })),
+              ...(recipes.length > 0
+                ? {
+                    recipes: recipes.map((r) => ({
+                      id: r.id,
+                      title: r.title,
+                      language: r.language,
+                      summary: r.summary,
+                      example: r.example,
+                    })),
+                  }
+                : {}),
               ...(includeSdk ? { sdkReference: getSdkQuickReference() } : {}),
               ...(recentDeliverables.length > 0 ? { recentDeliverables } : {}),
               ...(sessionTracker
@@ -880,12 +896,29 @@ export function createMcpActionRunner(deps: {
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+              type DesktopFrameCheckpoint =
+                | { source: 'signature'; commitSeq: number; hash: string }
+                | { source: 'screenshot'; hash: string };
+
               const UI_MUTATING_RPC_METHODS = new Set<string>(['ui_act', 'ui_pointer', 'ui_type']);
               let uiInputActionCount = 0;
-              let preFirstUiHash: string | null = null;
+              let preFirstUiCheckpoint: DesktopFrameCheckpoint | null = null;
               let preFirstUiCaptured = false;
-              let midLoopUiHash: string | null = null;
+              let midLoopUiCheckpoint: DesktopFrameCheckpoint | null = null;
               let midLoopUiCaptured = false;
+
+              const isSameDesktopFrame = (
+                before: DesktopFrameCheckpoint,
+                after: DesktopFrameCheckpoint,
+              ): boolean => {
+                if (before.source === 'signature' && after.source === 'signature') {
+                  return before.commitSeq === after.commitSeq || before.hash === after.hash;
+                }
+                if (before.source === 'screenshot' && after.source === 'screenshot') {
+                  return before.hash === after.hash;
+                }
+                return false;
+              };
 
               const captureDesktopFrameSample = async (): Promise<{
                 hash: string;
@@ -894,6 +927,9 @@ export function createMcpActionRunner(deps: {
                 width?: number;
                 height?: number;
               } | null> => {
+                if (deps.arbiter.guardMcpTool('ui_screenshot')) {
+                  return null;
+                }
                 const shotRes = await mcpRuntime
                   .executeTool(
                     'ui_screenshot',
@@ -921,10 +957,28 @@ export function createMcpActionRunner(deps: {
                 };
               };
 
+              const captureDesktopFrameCheckpoint = async (): Promise<DesktopFrameCheckpoint | null> => {
+                if (deps.arbiter.guardMcpTool('ui_screenshot')) {
+                  return null;
+                }
+                if (typeof mcpRuntime.getDesktopFrameSignature === 'function') {
+                  const sig = mcpRuntime.getDesktopFrameSignature();
+                  if (sig.status === 'blocked') {
+                    return null;
+                  }
+                  if (sig.status === 'ok') {
+                    return { source: 'signature', commitSeq: sig.commitSeq, hash: sig.hash };
+                  }
+                }
+                const sample = await captureDesktopFrameSample();
+                return sample ? { source: 'screenshot', hash: sample.hash } : null;
+              };
+
               const execRes = await dispatcher.execute({
                 language,
                 code,
                 cwd: execCwd,
+                workspaceDir: wsRootLive,
                 timeoutMs,
                 signal: abortCtrl.signal,
                 onOutputChunk: appendOutput,
@@ -2087,12 +2141,10 @@ export function createMcpActionRunner(deps: {
                   if (UI_MUTATING_RPC_METHODS.has(rpcReq.method)) {
                     if (!preFirstUiCaptured) {
                       preFirstUiCaptured = true;
-                      const sample = await captureDesktopFrameSample();
-                      preFirstUiHash = sample?.hash ?? null;
+                      preFirstUiCheckpoint = await captureDesktopFrameCheckpoint();
                     } else if (uiInputActionCount === 4 && !midLoopUiCaptured) {
                       midLoopUiCaptured = true;
-                      const sample = await captureDesktopFrameSample();
-                      midLoopUiHash = sample?.hash ?? null;
+                      midLoopUiCheckpoint = await captureDesktopFrameCheckpoint();
                     }
                     uiInputActionCount += 1;
                   }
@@ -2142,21 +2194,26 @@ export function createMcpActionRunner(deps: {
 
               let screenshotPayload: Record<string, unknown> = {};
               let uiVerificationPayload: Record<string, unknown> = {};
+              const preCheckpoint = preFirstUiCheckpoint as DesktopFrameCheckpoint | null;
+              const midCheckpoint = midLoopUiCheckpoint as DesktopFrameCheckpoint | null;
               const shouldCapturePostFrame =
                 execRes.ok &&
                 (effectiveInput.includeScreenshot === true ||
-                  (uiInputActionCount >= 5 && (preFirstUiHash !== null || midLoopUiHash !== null)));
+                  (uiInputActionCount >= 5 && (preCheckpoint !== null || midCheckpoint !== null)));
 
-              if (shouldCapturePostFrame) {
-                const postSample = await captureDesktopFrameSample();
-                if (postSample) {
+              if (shouldCapturePostFrame && !deps.arbiter.guardMcpTool('ui_screenshot')) {
+                const applyUiVerification = (postCheckpoint: DesktopFrameCheckpoint): number => {
                   let unchangedCount = 0;
-                  if (uiInputActionCount >= 1 && preFirstUiHash && postSample.hash === preFirstUiHash) {
+                  if (
+                    uiInputActionCount >= 1 &&
+                    preCheckpoint &&
+                    isSameDesktopFrame(preCheckpoint, postCheckpoint)
+                  ) {
                     unchangedCount = uiInputActionCount;
                   } else if (
                     uiInputActionCount >= 8 &&
-                    midLoopUiHash &&
-                    postSample.hash === midLoopUiHash
+                    midCheckpoint &&
+                    isSameDesktopFrame(midCheckpoint, postCheckpoint)
                   ) {
                     unchangedCount = uiInputActionCount - 4;
                   }
@@ -2171,25 +2228,75 @@ export function createMcpActionRunner(deps: {
                           ? `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels did not change at all after ${uiInputActionCount} UI input action(s). Inputs were ignored or blocked by a modal, unfocused element, or terminal screen state. Inspect the screenshot/DOM directly and do NOT assume your actions succeeded or extrapolate from loop counters.`
                           : `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels stopped changing for the last ${unchangedCount} of ${uiInputActionCount} UI input actions (likely blocked by a confirmation modal, game-over overlay, or lost focus). Inspect the attached screenshot and report strictly what is visible on screen.`,
                     };
-                  } else if (uiInputActionCount > 0 && preFirstUiHash) {
+                  } else if (uiInputActionCount > 0 && preCheckpoint) {
                     uiVerificationPayload = {
                       uiActionCount: uiInputActionCount,
                       uiChanged: true,
                     };
                   }
+                  return unchangedCount;
+                };
 
-                  // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
-                  if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
-                    screenshotPayload = {
-                      screenshotBase64: postSample.dataBase64,
-                      screenshotMimeType: postSample.mimeType,
-                      ...(postSample.width !== undefined
-                        ? { screenshotWidth: postSample.width }
-                        : {}),
-                      ...(postSample.height !== undefined
-                        ? { screenshotHeight: postSample.height }
-                        : {}),
-                    };
+                const attachScreenshotPayload = (postSample: {
+                  dataBase64: string;
+                  mimeType: string;
+                  width?: number;
+                  height?: number;
+                }): void => {
+                  screenshotPayload = {
+                    screenshotBase64: postSample.dataBase64,
+                    screenshotMimeType: postSample.mimeType,
+                    ...(postSample.width !== undefined ? { screenshotWidth: postSample.width } : {}),
+                    ...(postSample.height !== undefined
+                      ? { screenshotHeight: postSample.height }
+                      : {}),
+                  };
+                };
+
+                const hasSignatureCheckpoint =
+                  preCheckpoint?.source === 'signature' || midCheckpoint?.source === 'signature';
+
+                let handledViaSignature = false;
+                if (
+                  hasSignatureCheckpoint &&
+                  typeof mcpRuntime.getDesktopFrameSignature === 'function'
+                ) {
+                  const postSig = mcpRuntime.getDesktopFrameSignature();
+                  if (postSig.status === 'blocked') {
+                    handledViaSignature = true;
+                  } else if (postSig.status === 'ok') {
+                    handledViaSignature = true;
+                    const unchangedCount = applyUiVerification({
+                      source: 'signature',
+                      commitSeq: postSig.commitSeq,
+                      hash: postSig.hash,
+                    });
+                    // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
+                    if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
+                      const postSample = await captureDesktopFrameSample();
+                      if (postSample) {
+                        attachScreenshotPayload(postSample);
+                      }
+                    }
+                  }
+                }
+
+                if (
+                  !handledViaSignature &&
+                  (effectiveInput.includeScreenshot === true ||
+                    preCheckpoint?.source === 'screenshot' ||
+                    midCheckpoint?.source === 'screenshot')
+                ) {
+                  const postSample = await captureDesktopFrameSample();
+                  if (postSample) {
+                    const unchangedCount = applyUiVerification({
+                      source: 'screenshot',
+                      hash: postSample.hash,
+                    });
+                    // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
+                    if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
+                      attachScreenshotPayload(postSample);
+                    }
                   }
                 }
               }
@@ -2349,9 +2456,6 @@ export function createMcpActionRunner(deps: {
         });
       }
     } finally {
-      if (meta?.signal && onCallerAbortShell) {
-        meta.signal.removeEventListener('abort', onCallerAbortShell);
-      }
       if (deps.autoYieldOnAgentTask && !isBuiltinToolCall && !isNestedCodeMode) {
         const remainingTools = deps.decrementActiveExternalAgentTools();
         if (remainingTools === 0 && deps.arbiter.getSnapshot().state === 'AGENT_CONTROL') {
@@ -2395,7 +2499,7 @@ export function createMcpActionRunner(deps: {
     const elapsedMs = resAt - startedAt;
     const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
     const workspaceDiff = wsBefore
-      ? diffWorkspaceTree(wsBefore, snapshotWorkspaceTree(wsRoot))
+      ? diffWorkspaceTree(wsBefore, await takeWorkspaceSnapshot(wsRoot))
       : [];
 
     entry.finishedAt = Date.now();
@@ -2652,6 +2756,17 @@ export function createMcpActionRunner(deps: {
     });
 
     return result!;
+    } finally {
+      if (meta?.signal && onCallerAbortShell) {
+        meta.signal.removeEventListener('abort', onCallerAbortShell);
+      }
+      if (fgShellRunId && deps.shellRuns.getRun(fgShellRunId)?.status === 'running') {
+        deps.shellRuns.finishRun(fgShellRunId, {
+          status: fgShellController?.signal.aborted ? 'cancelled' : 'failed',
+          exitCode: fgShellController?.signal.aborted ? 130 : 1,
+        });
+      }
+    }
   }
 
   return {
