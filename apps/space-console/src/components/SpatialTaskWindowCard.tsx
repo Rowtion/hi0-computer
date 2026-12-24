@@ -39,6 +39,7 @@ import type {
 } from '../types/activity';
 import { MacScrollArea } from './MacScrollArea';
 import { OutputFileIcon } from './OutputFileIcon';
+import { OutputThumbnail } from './OutputThumbnail';
 import type { SpatialWindowPlacement } from './spatial-browser-canvas';
 import '../native-apps/hi0-activity.css';
 
@@ -547,10 +548,10 @@ export function SpatialTaskWindowCard({
                     >
                       {item.isImage ? (
                         <span className="hi0-act-deliverable__thumb">
-                          <img
+                          <OutputThumbnail
                             src={buildOutputThumbUrl(item.relPath, item.mtimeMs, 160)}
-                            alt=""
-                            loading="lazy"
+                            name={item.name}
+                            iconSize={14.5}
                           />
                         </span>
                       ) : (

@@ -430,7 +430,9 @@ function CompactActivityTimeline({
       {segmentPhases.length > 0 ? (
         <div
           className="hi0-hier__segments"
-          style={{ gridTemplateColumns: `repeat(${segmentPhases.length}, minmax(0, 1fr))` }}
+          style={{
+            gridTemplateColumns: `repeat(${segmentPhases.length}, minmax(var(--hi0-target-min, 24px), 1fr))`,
+          }}
           aria-label={t('activity.run.phaseProgressAria')}
         >
           {segmentPhases.map((p) => (
@@ -443,7 +445,9 @@ function CompactActivityTimeline({
               title={`${p.title} (${formatDurationMs(p.elapsedMs, p.status === 'running')})`}
               aria-label={p.title}
               onClick={() => setExpandedPhaseId((cur) => (cur === p.id ? null : p.id))}
-            />
+            >
+              <span className="hi0-hier__segment-track" aria-hidden="true" />
+            </button>
           ))}
         </div>
       ) : (
@@ -962,7 +966,7 @@ function FullActivityTimeline({
         <div
           className="hi0-act-segments"
           style={{
-            gridTemplateColumns: `repeat(${Math.min(12, phases.length)}, minmax(0, 1fr))`,
+            gridTemplateColumns: `repeat(${Math.min(12, phases.length)}, minmax(var(--hi0-target-min, 24px), 1fr))`,
           }}
           aria-label={t('activity.run.phaseProgressAria')}
         >
@@ -977,7 +981,9 @@ function FullActivityTimeline({
                 title={`${p.title} (${formatDurationMs(p.elapsedMs, p.status === 'running')})`}
                 aria-label={p.title}
                 onClick={() => togglePhase(p, open)}
-              />
+              >
+                <span className="hi0-act-segment__track" aria-hidden="true" />
+              </button>
             );
           })}
         </div>

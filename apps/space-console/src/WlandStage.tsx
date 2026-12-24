@@ -3498,6 +3498,7 @@ export const WlandStage = memo(function WlandStage({
       <div
         className="hi0-wland-canvas-host"
         ref={containerRef}
+        role="region"
         aria-label={t('stage.canvasAria')}
       />
 

@@ -1,23 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
-  Activity,
   ArrowUpRight,
-  Globe,
   KeyRound,
-  Layers,
   MessageSquare,
   PlugZap,
   Send,
-  Terminal,
 } from 'lucide-react';
 import { Button, Textarea } from '../ui';
 import { StageModelPopover } from '../managed-agent/StageModelPopover';
 import type { ManagedSessionSummary } from '../managed-agent/types';
-import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
-import { normalizeWorkspaceRel } from '../lib/outputs-model';
-import { OutputFileIcon } from './OutputFileIcon';
 import './space-idle-home.css';
 
 interface DevPortSummary {
@@ -27,18 +20,20 @@ interface DevPortSummary {
   label?: string;
 }
 
+interface SpaceIdleLatestRun {
+  title: string;
+  stepCount?: number;
+  status?: 'running' | 'ok' | 'error' | 'blocked';
+}
+
 export interface SpaceIdleHomeProps {
   visible: boolean;
   embedMode: boolean;
   connectedAgents: ReadonlyArray<{ id: string; name: string }>;
   mcpClientsLoaded: boolean;
-  recentOutputs: readonly LiveWorkspaceOutput[];
-  onLaunchBrowser: () => void;
-  onLaunchTerminal: () => void;
-  onOpenOutputs: () => void;
+  latestRun?: SpaceIdleLatestRun | null;
   onOpenActivity: () => void;
   onOpenMcpSettings: () => void;
-  onOpenOutputItem: (relPath: string, siblings: LiveWorkspaceOutput[]) => void;
   onOpenServiceUrl: (url: string) => void;
   managedConfigured?: boolean;
   managedModelLabel?: string;
@@ -54,13 +49,9 @@ export function SpaceIdleHome({
   embedMode,
   connectedAgents,
   mcpClientsLoaded,
-  recentOutputs,
-  onLaunchBrowser,
-  onLaunchTerminal,
-  onOpenOutputs,
+  latestRun = null,
   onOpenActivity,
   onOpenMcpSettings,
-  onOpenOutputItem,
   onOpenServiceUrl,
   managedConfigured = false,
   managedModelLabel = '',
@@ -70,7 +61,7 @@ export function SpaceIdleHome({
   onOpenAgentSettings,
   onReopenManagedSession,
 }: SpaceIdleHomeProps) {
-  const { t } = useI18n();
+  const { t, tp } = useI18n();
   const [devPorts, setDevPorts] = useState<DevPortSummary[]>([]);
   const [commandDraft, setCommandDraft] = useState('');
 
@@ -122,7 +113,15 @@ export function SpaceIdleHome({
 
   if (!visible) return null;
 
-  const fileOutputs = recentOutputs.filter((item) => !item.isDirectory).slice(0, 4);
+  const showComposer = !embedMode && Boolean(onSubmitManagedPrompt || onOpenAgentSettings);
+  const showAgentsRow = !embedMode && mcpClientsLoaded;
+  const showServicesRow = devPorts.length > 0;
+  const latestRunTitle = latestRun?.title.trim() ?? '';
+  const showLatestRunRow = Boolean(latestRunTitle);
+
+  if (!showComposer && !showAgentsRow && !showServicesRow && !showLatestRunRow) {
+    return null;
+  }
 
   const handleComposerSubmit = () => {
     const clean = commandDraft.trim();
@@ -142,7 +141,7 @@ export function SpaceIdleHome({
       data-embed={embedMode ? 'true' : 'false'}
     >
       <div className="hi0-idle-home__panel">
-        {!embedMode && (onSubmitManagedPrompt || onOpenAgentSettings) ? (
+        {showComposer ? (
           <div className="hi0-idle-home__composer">
             <Textarea
               label={t('managed.composerAria')}
@@ -219,48 +218,7 @@ export function SpaceIdleHome({
           </div>
         ) : null}
 
-        <div className="hi0-idle-home__actions" role="group" aria-label={t('idle.quickActionsAria')}>
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onLaunchBrowser}
-          >
-            <Globe size={15} strokeWidth={1.85} aria-hidden="true" />
-            <span>{t('idle.openBrowser')}</span>
-          </button>
-
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onLaunchTerminal}
-          >
-            <Terminal size={15} strokeWidth={1.85} aria-hidden="true" />
-            <span>{t('catalog.app.terminal')}</span>
-          </button>
-
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onOpenOutputs}
-          >
-            <Layers size={15} strokeWidth={1.85} aria-hidden="true" />
-            <span>{t('dock.outputs.title')}</span>
-            {recentOutputs.length > 0 ? (
-              <span className="hi0-idle-home__count">{recentOutputs.length}</span>
-            ) : null}
-          </button>
-
-          <button
-            type="button"
-            className="hi0-idle-home__action"
-            onClick={onOpenActivity}
-          >
-            <Activity size={15} strokeWidth={1.85} aria-hidden="true" />
-            <span>{t('catalog.app.activity')}</span>
-          </button>
-        </div>
-
-        {!embedMode && mcpClientsLoaded ? (
+        {showAgentsRow ? (
           <div className="hi0-idle-home__row">
             <span className="hi0-idle-home__label">{t('idle.agentsLabel')}</span>
             <div className="hi0-idle-home__chips">
@@ -293,7 +251,7 @@ export function SpaceIdleHome({
           </div>
         ) : null}
 
-        {devPorts.length > 0 ? (
+        {showServicesRow ? (
           <div className="hi0-idle-home__row">
             <span className="hi0-idle-home__label">{t('idle.servicesLabel')}</span>
             <div className="hi0-idle-home__chips">
@@ -313,37 +271,24 @@ export function SpaceIdleHome({
           </div>
         ) : null}
 
-        {fileOutputs.length > 0 ? (
-          <div className="hi0-idle-home__outputs">
-            <div className="hi0-idle-home__outputs-head">
-              <span className="hi0-idle-home__label">{t('idle.recentOutputsLabel')}</span>
-              <button
-                type="button"
-                className="hi0-idle-home__more"
-                onClick={onOpenOutputs}
-              >
-                <span>{t('idle.viewAllOutputs')}</span>
-                <ArrowUpRight size={12} strokeWidth={1.9} aria-hidden="true" />
-              </button>
+        {showLatestRunRow ? (
+          <div className="hi0-idle-home__row hi0-idle-home__row--latest">
+            <div className="hi0-idle-home__latest-meta">
+              <span className="hi0-idle-home__label">{t('idle.latestRunLabel')}</span>
+              <span className="hi0-idle-home__latest-summary" title={latestRunTitle}>
+                {latestRunTitle}
+                {typeof latestRun?.stepCount === 'number' && latestRun.stepCount > 0
+                  ? ` · ${tp('activity.run.steps', latestRun.stepCount)}`
+                  : ''}
+              </span>
             </div>
-            <div className="hi0-idle-home__grid">
-              {fileOutputs.map((item) => {
-                const rel = normalizeWorkspaceRel(item.path);
-                return (
-                  <button
-                    key={item.path}
-                    type="button"
-                    className="hi0-idle-home__output-card"
-                    onClick={() => onOpenOutputItem(rel, fileOutputs)}
-                  >
-                    <OutputFileIcon name={item.name} size={18} />
-                    <span className="hi0-idle-home__output-name">
-                      {item.title || item.name}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <button
+              type="button"
+              className="hi0-idle-home__activity-link"
+              onClick={onOpenActivity}
+            >
+              {t('idle.openActivity')}
+            </button>
           </div>
         ) : null}
       </div>

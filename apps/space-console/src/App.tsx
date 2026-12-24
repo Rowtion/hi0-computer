@@ -19,10 +19,14 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  StatusBadge,
   Tooltip,
+  VisuallyHidden,
 } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
+import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
 import { DockOutputsStack } from './components/DockOutputsStack';
+import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { SpaceIdleHome } from './components/SpaceIdleHome';
@@ -53,7 +57,9 @@ import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
+import { useDocumentTitle } from './lib/use-document-title';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
   computeMaxOutputMtimeMs,
@@ -66,7 +72,12 @@ import {
   SystemLauncherIcon,
   SystemSettingsIcon,
 } from './AppIcon';
-import { AgentActivityDrawer } from './agent-island';
+import {
+  AgentActivityDrawer,
+  DesktopToastLayer,
+  shouldShowFullscreenExitZone,
+  type DesktopToastOffset,
+} from './agent-island';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import type {
   BlockedAgentNotice,
@@ -130,7 +141,7 @@ import {
   type GuestAppInfo,
 } from './app-catalog';
 import { applyHostSuggestedLocale, formatTime, setLocale, t as i18nT, useI18n } from './i18n';
-import { useActionFeedback } from './lib/action-feedback';
+import { useActionFeedback, type DesktopToastInput } from './lib/action-feedback';
 import {
   appendViewerTokenToUrl,
   hubFetch,
@@ -638,6 +649,15 @@ export function App() {
   const [recentMcpClients, setRecentMcpClients] = useState<Array<{ name: string; lastSeenAt: number }>>([]);
   const [blockedNotice, setBlockedNotice] = useState<BlockedAgentNotice | null>(null);
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
+  const [drawerRequestedTab, setDrawerRequestedTab] = useState<{
+    tab: 'stream' | 'connect';
+    seq: number;
+  } | null>(null);
+  const openDynamicIslandConnect = useCallback(() => {
+    setLauncherOpen(false);
+    setDrawerRequestedTab((prev) => ({ tab: 'connect', seq: (prev?.seq ?? 0) + 1 }));
+    setActivityDrawerOpen(true);
+  }, []);
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const [takeoverReason, setTakeoverReason] = useState<string | null>(null);
@@ -669,11 +689,29 @@ export function App() {
   }, []);
   const {
     toasts,
-    pushToast: pushDesktopToast,
+    pushToast: pushFeedbackToast,
     dismissToast,
     notifyWarning,
   } = useActionFeedback();
+  const setupModalOpenRef = useRef(false);
+  const pendingSetupToastsRef = useRef<
+    Array<{ toast: DesktopToastInput; durationMs: number }>
+  >([]);
   const seenLaunchIssuesRef = useRef<Set<string>>(new Set());
+
+  const pushDesktopToast = useCallback(
+    (toast: DesktopToastInput, durationMs = 5500) => {
+      if (setupModalOpenRef.current) {
+        pendingSetupToastsRef.current = [
+          ...pendingSetupToastsRef.current.slice(-2),
+          { toast, durationMs },
+        ];
+        return;
+      }
+      pushFeedbackToast(toast, durationMs);
+    },
+    [pushFeedbackToast],
+  );
 
   const handleSpaceFilesUploaded = useCallback(
     (result: SpaceUploadBatchResult) => {
@@ -1572,26 +1610,31 @@ export function App() {
     };
   }, [mcpEmbedMode]);
 
+  const launcherInteractionBlocked =
+    controlState === 'AGENT_CONTROL' ||
+    controlState === 'AWAITING_HUMAN' ||
+    (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen));
+
+  useEscapeLayer(
+    launcherOpen && !launcherInteractionBlocked,
+    ESCAPE_LAYER_PRIORITY.LAUNCHER,
+    () => setLauncherOpen(false),
+  );
+
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (
-        controlState === 'AGENT_CONTROL' ||
-        controlState === 'AWAITING_HUMAN' ||
-        (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen))
-      ) {
+      if (launcherInteractionBlocked) {
         return;
       }
       if (embedMode && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
         if (settingsOpen) return;
         ev.preventDefault();
         setLauncherOpen((prev) => !prev);
-      } else if (ev.key === 'Escape' && launcherOpen) {
-        setLauncherOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [controlState, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingDefaultDir]);
+  }, [launcherInteractionBlocked, embedMode, settingsOpen]);
 
   useEffect(() => {
     if (controlState !== 'AGENT_CONTROL') return;
@@ -2800,6 +2843,16 @@ export function App() {
   const agentActive = controlState === 'AGENT_CONTROL';
   const agentWorking = agentActive;
   const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
+  setupModalOpenRef.current = setupModalOpen;
+
+  useEffect(() => {
+    if (setupModalOpen || pendingSetupToastsRef.current.length === 0) return;
+    const queued = pendingSetupToastsRef.current;
+    pendingSetupToastsRef.current = [];
+    for (const entry of queued) {
+      pushDesktopToast(entry.toast, entry.durationMs);
+    }
+  }, [setupModalOpen, pushDesktopToast]);
   // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
   // unlocks pointer/keyboard interaction in-place without switching back to classic desktop.
   const agentStageMode =
@@ -3096,6 +3149,49 @@ export function App() {
     (controlState === 'HUMAN_TAKEOVER' && controlLocked) ||
     toasts.length > 0;
 
+  const fsExitZoneVisible = shouldShowFullscreenExitZone({
+    hasFullscreenWindow: Boolean(fullscreenWindow),
+    settingsOpen,
+    launcherOpen,
+    quickLookOpen: Boolean(quickLookPath),
+    activityOpen: activityFullscreenOpen,
+    handoffVisible,
+    folderApprovalVisible,
+    setupModalOpen,
+    confirmUninstallOpen: confirmUninstallApp !== null,
+  });
+
+  useEffect(() => {
+    if (!fsExitZoneVisible) {
+      setFsBarPeek(false);
+    }
+  }, [fsExitZoneVisible]);
+
+  const toastTopOffset: DesktopToastOffset = (() => {
+    if (
+      settingsOpen ||
+      launcherOpen ||
+      Boolean(quickLookPath) ||
+      activityFullscreenOpen ||
+      confirmUninstallApp !== null
+    ) {
+      return 'none';
+    }
+    if (handoffVisible || folderApprovalVisible) {
+      return 'handoff';
+    }
+    const islandVisible =
+      !fullscreenWindow &&
+      !setupModalOpen &&
+      (!ambientDynamicIslandHidden ||
+        activityDrawerOpen ||
+        stageNeedsYouCount > 0 ||
+        Boolean(blockedNotice) ||
+        controlState === 'PAUSED' ||
+        (controlState === 'HUMAN_TAKEOVER' && controlLocked));
+    return islandVisible ? 'island' : 'none';
+  })();
+
   const shownWallpaper = useWallpaper((s) => s.shown);
   const wallpaperAmbientAccent = useMemo(
     () => resolveWallpaperAmbientAccent(shownWallpaper, theme),
@@ -3143,6 +3239,19 @@ export function App() {
       setRetryingOffline(false);
     }
   }, [retryingOffline, refreshStatus, refreshWallpaper]);
+
+  const shellViewTitle = hubOffline
+    ? t('hub.offline.title')
+    : setupModalOpen
+      ? t('shell.title.onboarding')
+      : settingsOpen
+        ? t('catalog.app.settings')
+        : launcherOpen
+          ? t('dock.launchpad')
+          : focusedNativeApp === 'activity'
+            ? t('catalog.app.activity')
+            : t('shell.title.desktop');
+  useDocumentTitle(shellViewTitle);
 
   const asyncHandlersRef = useRef({
     handleRetryBootstrapFromStage,
@@ -3225,21 +3334,10 @@ export function App() {
     void asyncHandlersRef.current.handleOpenWorkspaceOutput(path);
   }, []);
 
-  const handleDrawerViewOutputs = useCallback(() => {
-    markOutputsSeen();
-  }, [markOutputsSeen]);
-
   const handleDrawerExpandWindow = useCallback(() => {
     setActivityDrawerOpen(false);
     openNativeApp('activity');
   }, [openNativeApp]);
-
-  const handleDrawerDismissToast = useCallback(
-    (id: string) => {
-      dismissToast(id);
-    },
-    [dismissToast],
-  );
 
   const handleStreamOpenActivity = useCallback(() => {
     setActivityDrawerOpen(false);
@@ -3261,10 +3359,6 @@ export function App() {
     void asyncHandlersRef.current.handleOpenSpaceFinder();
   }, []);
 
-  const handleNativeOpenMcpSettings = useCallback(() => {
-    openSettingsAt('mcp');
-  }, [openSettingsAt]);
-
   const handleNativeOpenAgentSettings = useCallback(() => {
     openSettingsAt('agent');
   }, [openSettingsAt]);
@@ -3285,10 +3379,17 @@ export function App() {
   if (hubOffline) {
     return (
       <>
+        <a
+          href="#hi0-main-content"
+          className="hi0-skip-link"
+          onClick={() => document.getElementById('hi0-main-content')?.focus()}
+        >
+          {t('shell.skipToMain')}
+        </a>
         <ShellWindowChrome windowsShell={windowsShell} showDragStrip />
-        <div className="hi0-hub-offline" role="status" aria-live="polite">
-          <div className="hi0-hub-offline__card">
-            <span className="hi0-hub-offline__label">{t('hub.offline.title')}</span>
+        <main id="hi0-main-content" className="hi0-hub-offline" tabIndex={-1}>
+          <div className="hi0-hub-offline__card" role="status" aria-live="polite">
+            <h1 className="hi0-hub-offline__label">{t('hub.offline.title')}</h1>
             <p className="hi0-hub-offline__hint">{t('hub.offline.hint')}</p>
             <button
               type="button"
@@ -3300,10 +3401,12 @@ export function App() {
               <span>{t('stage.status.retry')}</span>
             </button>
           </div>
-        </div>
+        </main>
       </>
     );
   }
+
+  const DesktopWorkspaceTag = setupModalOpen ? 'div' : 'main';
 
   return (
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
@@ -3325,102 +3428,123 @@ export function App() {
       }
       onContextMenu={handleDesktopContextMenu}
     >
+      {!setupModalOpen ? (
+        <a
+          href="#hi0-main-content"
+          className="hi0-skip-link"
+          onClick={() => document.getElementById('hi0-main-content')?.focus()}
+        >
+          {t('shell.skipToMain')}
+        </a>
+      ) : null}
+
       {/* Layer 0: Local Atmospheric Wallpaper */}
       <WallpaperLayer theme={theme} />
-      <WallpaperCredit />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
 
-      {/* Layer 0.5: Native Draggable Liquid Glass Desktop Cards (Historical Tasks + Apps) & Wallpaper Widgets */}
-      {!embedMode ? (
-        <>
-          <DesktopEntryLayer
-            visible={managedStageBarVisible}
-            receded={
-              browserCanvasSummary.overviewActive ||
-              activityFullscreenOpen ||
-              launcherOpen ||
-              Boolean(fullscreenWindow) ||
-              windows.some((w) => !w.minimized && w.maximized)
-            }
-            wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
-            wallpaperKey={shownWallpaper ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}` : theme}
-            sessions={managedAgent.sessions}
-            liveHierarchies={liveHierarchies}
-            outputs={recentOutputs}
-            unseenOutputsCount={unseenOutputsCount}
-            apps={
-              browserCanvasSummary.tabCount > 0
-                ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
-                : apps
-            }
-            onOpenTaskHistory={(sessionId) => {
-              markOutputsSeen();
-              setActivityDrawerOpen(false);
-              setLauncherOpen(false);
-              openNativeApp('activity', sessionId ? `managed:${sessionId}` : null);
-            }}
-            onOpenOutputItem={(relPath, siblings, originRect) => {
-              markOutputsSeen();
-              openQuickLook(relPath, siblings, originRect);
-            }}
-            onOpenLaunchpad={() => {
-              setActivityDrawerOpen(false);
-              setLauncherOpen(true);
-            }}
-            onLaunchApp={(app) => handleDockAppClick(app)}
-          />
+      <DesktopWorkspaceTag
+        id={setupModalOpen ? undefined : 'hi0-main-content'}
+        className="hi0-desktop-main"
+        tabIndex={setupModalOpen ? undefined : -1}
+        aria-hidden={setupModalOpen || undefined}
+        inert={setupModalOpen ? true : undefined}
+      >
+        {!setupModalOpen ? (
+          <VisuallyHidden as="h1">{t('shell.desktopHeading')}</VisuallyHidden>
+        ) : null}
+        <WallpaperCredit />
 
-          <DesktopWidgetLayer
-            widgets={desktopCustom.widgets}
-            receded={
-              browserCanvasSummary.overviewActive ||
-              activityFullscreenOpen ||
-              launcherOpen ||
-              Boolean(fullscreenWindow) ||
-              windows.some((w) => !w.minimized && w.maximized)
-            }
-          waylandReady={waylandReady}
-          openWindowCount={windows.filter((w) => !w.minimized).length}
-          outputsCount={recentOutputs.filter((o) => !o.isDirectory).length}
-          onRemoveWidget={(id) => void desktopCustom.removeWidget(id)}
-          onMoveWidgetSlot={(id, slot) => void desktopCustom.moveWidgetSlot(id, slot)}
-          onClearWidgets={() => void desktopCustom.clearWidgets()}
-          onSendPrompt={(prompt) => {
-            void managedAgent.sendPrompt(prompt);
-          }}
-          onLaunchBrowser={() => {
-            const browserApp = apps.find((a) => a.id === 'chromium');
-            if (browserApp) handleDockAppClick(browserApp);
-            else void launchApp('chromium');
-          }}
-          onLaunchTerminal={() => {
-            const termApp = apps.find((a) => a.id === 'foot');
-            if (termApp) handleDockAppClick(termApp);
-            else void launchApp('foot');
-          }}
-          onOpenOutputs={() => {
-            setActivityDrawerOpen(false);
-            setLauncherOpen(false);
-            openNativeApp('activity');
-          }}
-          onOpenWallpapers={() => openSettingsAt('appearance')}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onOpenAllApps={() => setLauncherOpen(true)}
-          onLaunchAppById={(appId) => {
-            const found = apps.find((a) => a.id === appId);
-            if (found) handleDockAppClick(found);
-            else void launchApp(appId);
-          }}
-          onOpenUrl={(url) => {
-            if (hostBrowserOpenRef.current) {
-              void hostBrowserOpenRef.current(url);
-            } else {
-              void handleOpenExternalUrl(url);
-            }
-          }}
-        />
-        </>
-      ) : null}
+        {/* Layer 0.5: Native Draggable Liquid Glass Desktop Cards (Historical Tasks + Apps) & Wallpaper Widgets */}
+        {!embedMode ? (
+          <>
+            <DesktopEntryLayer
+              visible={managedStageBarVisible}
+              receded={
+                browserCanvasSummary.overviewActive ||
+                activityFullscreenOpen ||
+                launcherOpen ||
+                Boolean(fullscreenWindow) ||
+                windows.some((w) => !w.minimized && w.maximized)
+              }
+              wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
+              wallpaperKey={shownWallpaper ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}` : theme}
+              sessions={managedAgent.sessions}
+              liveHierarchies={liveHierarchies}
+              outputs={recentOutputs}
+              unseenOutputsCount={unseenOutputsCount}
+              apps={
+                browserCanvasSummary.tabCount > 0
+                  ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
+                  : apps
+              }
+              onOpenTaskHistory={(sessionId) => {
+                markOutputsSeen();
+                setActivityDrawerOpen(false);
+                setLauncherOpen(false);
+                openNativeApp('activity', sessionId ? `managed:${sessionId}` : null);
+              }}
+              onOpenOutputItem={(relPath, siblings, originRect) => {
+                markOutputsSeen();
+                openQuickLook(relPath, siblings, originRect);
+              }}
+              onOpenLaunchpad={() => {
+                setActivityDrawerOpen(false);
+                setLauncherOpen(true);
+              }}
+              onLaunchApp={(app) => handleDockAppClick(app)}
+            />
+
+            <DesktopWidgetLayer
+              widgets={desktopCustom.widgets}
+              receded={
+                browserCanvasSummary.overviewActive ||
+                activityFullscreenOpen ||
+                launcherOpen ||
+                Boolean(fullscreenWindow) ||
+                windows.some((w) => !w.minimized && w.maximized)
+              }
+              waylandReady={waylandReady}
+              openWindowCount={windows.filter((w) => !w.minimized).length}
+              outputsCount={recentOutputs.filter((o) => !o.isDirectory).length}
+              onRemoveWidget={(id) => void desktopCustom.removeWidget(id)}
+              onMoveWidgetSlot={(id, slot) => void desktopCustom.moveWidgetSlot(id, slot)}
+              onClearWidgets={() => void desktopCustom.clearWidgets()}
+              onSendPrompt={(prompt) => {
+                void managedAgent.sendPrompt(prompt);
+              }}
+              onLaunchBrowser={() => {
+                const browserApp = apps.find((a) => a.id === 'chromium');
+                if (browserApp) handleDockAppClick(browserApp);
+                else void launchApp('chromium');
+              }}
+              onLaunchTerminal={() => {
+                const termApp = apps.find((a) => a.id === 'foot');
+                if (termApp) handleDockAppClick(termApp);
+                else void launchApp('foot');
+              }}
+              onOpenOutputs={() => {
+                setActivityDrawerOpen(false);
+                setLauncherOpen(false);
+                openNativeApp('activity');
+              }}
+              onOpenWallpapers={() => openSettingsAt('appearance')}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenAllApps={() => setLauncherOpen(true)}
+              onLaunchAppById={(appId) => {
+                const found = apps.find((a) => a.id === appId);
+                if (found) handleDockAppClick(found);
+                else void launchApp(appId);
+              }}
+              onOpenUrl={(url) => {
+                if (hostBrowserOpenRef.current) {
+                  void hostBrowserOpenRef.current(url);
+                } else {
+                  void handleOpenExternalUrl(url);
+                }
+              }}
+            />
+          </>
+        ) : null}
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
       <WlandStage
@@ -3504,6 +3628,7 @@ export function App() {
             <HostFolderApprovalBanner
               pending={pendingFolderLinks}
               externalClient={recentExternalClient}
+              externalWaiting={waitingExternalTakeover}
               onResolved={(id, decision, mode) => {
                 setPendingFolderLinks((prev) => prev.filter((r) => r.id !== id));
                 if (decision === 'allow') {
@@ -3557,7 +3682,9 @@ export function App() {
             ev.preventDefault();
             ev.stopPropagation();
           }}
-        />
+        >
+          <OverlayDragStrip zIndex={4240} />
+        </div>
       ) : null}
 
       {/* Invisible native top drag strip + always-on Windows caption controls + Centered Floating Status Capsule */}
@@ -3575,11 +3702,12 @@ export function App() {
             fullscreenOverlayActive={activityFullscreenOpen || Boolean(quickLookPath)}
             open={activityDrawerOpen}
             onOpenChange={setActivityDrawerOpen}
+            requestedTab={drawerRequestedTab}
+            onOpenMcpSettings={() => openSettingsAt('mcp')}
             controlState={controlState}
             controlLocked={controlLocked}
             agentStageActive={agentStageMode}
             recentOutputs={recentOutputs}
-            unseenOutputsCount={unseenOutputsCount}
             recentClientCount={recentMcpClients.length}
             mcpClientsLoaded={agentStatusLoaded}
             connectedAgentCount={connectedAgentCount}
@@ -3609,12 +3737,17 @@ export function App() {
             onPauseAgent={handlePauseAgent}
             onResumeAgent={handleResumeAgent}
             onOpenOutput={handleDrawerOpenOutput}
-            onViewOutputs={handleDrawerViewOutputs}
             onExpandWindow={handleDrawerExpandWindow}
-            toasts={toasts}
-            onDismissToast={handleDrawerDismissToast}
           />
         </>
+      ) : null}
+
+      {!setupModalOpen ? (
+        <DesktopToastLayer
+          toasts={toasts}
+          topBarOffset={toastTopOffset}
+          onDismissToast={dismissToast}
+        />
       ) : null}
       {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && !hasActivityEntries ? (
         <div className="hi0-stage-pill" role="status">
@@ -3629,7 +3762,34 @@ export function App() {
         embedMode={embedMode}
         connectedAgents={idleConnectedAgents}
         mcpClientsLoaded={agentStatusLoaded}
-        recentOutputs={recentOutputs}
+        latestRun={
+          liveHierarchies[0]
+            ? {
+                title:
+                  liveHierarchies[0].traceTitle?.trim() ||
+                  liveHierarchies[0].turnTitle?.trim() ||
+                  liveHierarchies[0].phases[liveHierarchies[0].phases.length - 1]?.title ||
+                  t('activity.defaultRunTitle'),
+                stepCount: liveHierarchies[0].stepCount,
+                status: liveHierarchies[0].turnStatus === 'running' ? 'running' : 'ok',
+              }
+            : activityEntries[0]
+              ? {
+                  title:
+                    activityEntries[0].traceTitle?.trim() ||
+                    formatActivitySummary(activityEntries[0], locale),
+                  stepCount: activityEntries.length,
+                  status: activityEntries[0].status === 'running' ? 'running' : 'ok',
+                }
+              : managedAgent.sessions[0]
+                ? {
+                    title:
+                      managedAgent.sessions[0].title.trim() ||
+                      t('managed.reopenSessionFallback'),
+                    status: managedAgent.sessions[0].status === 'running' ? 'running' : 'ok',
+                  }
+                : null
+        }
         managedConfigured={managedAgent.configured}
         managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
         managedLatestSession={managedAgent.sessions[0] ?? null}
@@ -3644,20 +3804,12 @@ export function App() {
           managedAgent.reopenStageSession(sessionId);
           requestOrbStage('panel');
         }}
-        onLaunchBrowser={() => void launchApp('chromium')}
-        onLaunchTerminal={() => void launchApp('foot')}
-        onOpenOutputs={() => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity');
-        }}
         onOpenActivity={() => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
           openNativeApp('activity', null);
         }}
-        onOpenMcpSettings={() => openSettingsAt('mcp')}
-        onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
+        onOpenMcpSettings={openDynamicIslandConnect}
         onOpenServiceUrl={(url) => {
           if (hostBrowserOpenRef.current) {
             void hostBrowserOpenRef.current(url);
@@ -3725,33 +3877,35 @@ export function App() {
       {/* Fullscreen Top Edge Exit Bar & Bottom Dock Reveal Sensor */}
       {fullscreenWindow ? (
         <>
-          <div
-            className="hi0-fs-exit-zone"
-            data-visible={fsBarPeek}
-            onMouseEnter={() => setFsBarPeek(true)}
-            onMouseLeave={() => setFsBarPeek(false)}
-          >
-            <div className="hi0-fs-exit-pill">
-              <span className="hi0-fs-exit-pill__title">
-                {fullscreenWindow.title || fullscreenWindow.appId || t('desktop.fullscreen.fallbackTitle')}
-              </span>
-              <button
-                type="button"
-                className="hi0-fs-exit-pill__btn"
-                onClick={() => fullscreenWindow.setFullscreen(false)}
-              >
-                {t('desktop.fullscreen.exit')}
-              </button>
-              <button
-                type="button"
-                className="hi0-fs-exit-pill__close"
-                aria-label={t('desktop.fullscreen.closeAria')}
-                onClick={() => fullscreenWindow.close()}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
+          {fsExitZoneVisible ? (
+            <div
+              className="hi0-fs-exit-zone"
+              data-visible={fsBarPeek}
+              onMouseEnter={() => setFsBarPeek(true)}
+              onMouseLeave={() => setFsBarPeek(false)}
+            >
+              <div className="hi0-fs-exit-pill">
+                <span className="hi0-fs-exit-pill__title">
+                  {fullscreenWindow.title || fullscreenWindow.appId || t('desktop.fullscreen.fallbackTitle')}
+                </span>
+                <button
+                  type="button"
+                  className="hi0-fs-exit-pill__btn"
+                  onClick={() => fullscreenWindow.setFullscreen(false)}
+                >
+                  {t('desktop.fullscreen.exit')}
+                </button>
+                <button
+                  type="button"
+                  className="hi0-fs-exit-pill__close"
+                  aria-label={t('desktop.fullscreen.closeAria')}
+                  onClick={() => fullscreenWindow.close()}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </div>
             </div>
-          </div>
+          ) : null}
           <div
             className="hi0-dock-reveal-zone"
             aria-hidden="true"
@@ -3759,9 +3913,10 @@ export function App() {
           />
         </>
       ) : null}
+      </DesktopWorkspaceTag>
 
       {/* Layer 3: Legacy Bottom Dock (Retired on desktop in favor of Form 1 Spotlight Command Capsule; kept only for MCP embed fallback) */}
-      {(() => {
+      {!setupModalOpen ? (() => {
         const dockHidden =
           !embedMode ||
           agentStageMode ||
@@ -3842,7 +3997,11 @@ export function App() {
             className="hi0-dock__item"
             data-open={settingsOpen}
             data-active={settingsOpen}
-            aria-label={t('catalog.app.settings')}
+            aria-label={
+              hasUpdateAvailable
+                ? t('dock.settings.updateAvailableAria', { title: t('catalog.app.settings') })
+                : t('catalog.app.settings')
+            }
             onClick={() => {
               if (!settingsOpen && hasUpdateAvailable) {
                 setSettingsRequestedRoute({ route: 'general', seq: Date.now() });
@@ -3852,9 +4011,12 @@ export function App() {
           >
             <SystemSettingsIcon size={26} />
             {hasUpdateAvailable ? (
-              <span className="hi0-dock__badge" aria-hidden="true">
+              <StatusBadge
+                className="hi0-dock__badge"
+                label={t('dock.settings.updateAvailable')}
+              >
                 1
-              </span>
+              </StatusBadge>
             ) : null}
             <span className="hi0-dock__dot" data-open={settingsOpen} aria-hidden="true" />
           </button>
@@ -3931,7 +4093,7 @@ export function App() {
         />
       </nav>
         );
-      })()}
+      })() : null}
 
       {/* Layer 4: Frosted Glass Applications Launchpad */}
       {launcherOpen ? (
@@ -3946,6 +4108,7 @@ export function App() {
             }
           }}
         >
+          <OverlayDragStrip />
           <div className="hi0-launcher__sheet">
             <div className="hi0-launcher__header">
               <form
@@ -4087,14 +4250,13 @@ export function App() {
           focusedId={focusedNativeApp}
           recentOutputs={recentOutputs}
           agentControlActive={agentActive}
-          overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
           onFocus={focusNativeApp}
           onMinimize={minimizeNativeApp}
           onClose={closeNativeApp}
           onOpenQuickLook={handleNativeOpenQuickLook}
           onOpenHostFileManager={handleNativeOpenHostFileManager}
           onFilesUploaded={handleSpaceFilesUploaded}
-          onOpenMcpSettings={handleNativeOpenMcpSettings}
+          onOpenMcpSettings={openDynamicIslandConnect}
           onOpenAgentSettings={handleNativeOpenAgentSettings}
         />
       </SurfaceErrorBoundary>
@@ -4128,7 +4290,7 @@ export function App() {
           resetKey={settingsRequestedRoute?.seq ?? 0}
           onClose={() => setSettingsOpen(false)}
         >
-          <Suspense fallback={null}>
+          <Suspense fallback={<ModalSuspenseFallback />}>
             <SettingsModal
             open={settingsOpen}
             onOpenChange={setSettingsOpen}
@@ -4202,7 +4364,7 @@ export function App() {
       ) : null}
 
       {setupModalOpen ? (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalSuspenseFallback />}>
           <Hi0Onboarding
             open
             workspaceDir={workspaceDir}

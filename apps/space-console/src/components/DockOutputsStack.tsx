@@ -13,7 +13,9 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
 import { buildOutputThumbUrl, isImageOutputItem } from '../lib/outputs-model';
 import { OutputFileIcon } from './OutputFileIcon';
+import { OutputThumbnail } from './OutputThumbnail';
 import { RollingNumber } from '../agent-island';
+import { StatusBadge } from '../ui';
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
@@ -245,11 +247,11 @@ export function DockOutputsStack({
                       }}
                     >
                       {isImg ? (
-                        <img
+                        <OutputThumbnail
                           src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 160)}
-                          alt=""
-                          loading="lazy"
-                          decoding="async"
+                          name={item.name}
+                          isDirectory={item.isDirectory}
+                          iconSize={18}
                         />
                       ) : (
                         <OutputFileIcon name={item.name} isDirectory={item.isDirectory} size={18} />
@@ -285,7 +287,14 @@ export function DockOutputsStack({
         className="hi0-dock__item hi0-dock__item--stack"
         data-open={windowOpen}
         data-active={windowOpen}
-        aria-label={t('dock.outputs.title')}
+        aria-label={
+          unseenCount > 0
+            ? t('dock.outputs.unseenAria', {
+                title: t('dock.outputs.title'),
+                count: unseenCount,
+              })
+            : t('dock.outputs.title')
+        }
         aria-expanded={windowOpen}
         onClick={onToggleOutputs}
       >
@@ -299,9 +308,12 @@ export function DockOutputsStack({
         />
         <span className="hi0-dock__dot" data-open={windowOpen} aria-hidden="true" />
         {unseenCount > 0 ? (
-          <span className="hi0-dock-stack-badge" aria-hidden="true">
+          <StatusBadge
+            className="hi0-dock-stack-badge"
+            label={t('dock.outputs.unseenCount', { count: unseenCount })}
+          >
             <RollingNumber value={unseenCount > 99 ? '99+' : unseenCount} />
-          </span>
+          </StatusBadge>
         ) : null}
       </button>
     </div>

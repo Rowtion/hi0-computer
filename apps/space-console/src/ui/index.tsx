@@ -20,6 +20,12 @@ import { Alert as BaseAlert } from "../vendor/arc/registry/components/alert/aler
 import "./arc.css";
 
 export { motionTokens } from "../components/arc/motion-tokens";
+export {
+  VisuallyHidden,
+  StatusBadge,
+  ToggleButton,
+  ResourceMeter,
+} from "./a11y-primitives";
 
 export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {
   return <BaseButton {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;

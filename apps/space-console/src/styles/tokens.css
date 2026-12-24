@@ -7,6 +7,7 @@
 @import "./generated-tokens.css";
 
 :root {
+  --hi0-target-min: 24px;
   --measure-chat: 46rem;
   --measure-prose: min(66ch, 38rem);
   --inset-panel: clamp(1rem, 2.5vw, 1.5rem);
@@ -17,13 +18,23 @@
   --shell-max-split: 1360px;
   --command-height: 8.5rem;
 
-  /* Centralized shell & overlay z-index scale (below Settings 4450 / Launcher 4500 / Handoff 4550) */
+  /* Unified desktop & overlay z-index scale (onboarding: 6000, Windows caption controls: 6200) */
   --hi0-z-dock: 4000;
+  --z-fullscreen-exit: 4270;
   --hi0-z-dock-peek: 4280;
   --hi0-z-fullscreen-activity: 4285;
+  --z-overlay-activity: 4285;
   --hi0-z-fullscreen-outputs: 4290;
+  --z-overlay-moodboard: 4290;
   --hi0-z-fullscreen-quicklook: 4320;
+  --z-overlay-quicklook: 4320;
   --hi0-z-dynamic-island: 4340;
+  --z-island: 4340;
+  --z-overlay-settings: 4450;
+  --z-overlay-launcher: 4500;
+  --z-overlay-handoff: 4550;
+  --z-dialog: 5000;
+  --z-toast: 5500;
 }
 
 @media (prefers-reduced-motion: reduce) {

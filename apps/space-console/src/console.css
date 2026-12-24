@@ -30,6 +30,13 @@
   transition: --hi0-wallpaper-accent 280ms ease;
 }
 
+.hi0-desktop-main {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
 .hi0-hub-offline {
   position: fixed;
   inset: 0;
@@ -40,6 +47,7 @@
   background: var(--hi0-canvas);
   color: var(--hi0-ink);
   user-select: none;
+  outline: none;
 }
 
 .hi0-hub-offline__card {
@@ -57,6 +65,7 @@
 }
 
 .hi0-hub-offline__label {
+  margin: 0;
   font-size: 15px;
   font-weight: 580;
   color: var(--hi0-ink-strong);
@@ -721,7 +730,7 @@
   transform: translateX(-50%);
   width: min(460px, 80vw);
   height: 12px;
-  z-index: 4650;
+  z-index: var(--z-fullscreen-exit, 4270);
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -1199,13 +1208,22 @@
   min-width: 0;
   height: 32px;
   border: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   font-size: 20px;
   font-weight: 500;
   line-height: 1.35;
   letter-spacing: -0.01em;
+}
+
+.hi0-launcher__spotlight-input:focus:not(:focus-visible) {
   outline: none;
+}
+
+.hi0-launcher__spotlight-input:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-launcher__spotlight-input::placeholder {
@@ -1215,14 +1233,23 @@
 
 .hi0-launcher__spotlight-clear {
   flex: none;
-  width: 22px;
-  height: 22px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
+  padding: 0;
+  border: 0;
   border-radius: 50%;
   display: grid;
   place-items: center;
   background: rgb(255 255 255 / 0.14);
   color: inherit;
   cursor: pointer;
+}
+
+.hi0-launcher__spotlight-clear:focus-visible {
+  outline: 2px solid var(--hi0-accent);
+  outline-offset: 2px;
 }
 
 :root[data-theme='light'] .hi0-launcher__spotlight-clear {
@@ -1235,8 +1262,10 @@
   top: 4px;
   right: 6px;
   z-index: 3;
-  width: 22px;
-  height: 22px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -2073,6 +2102,9 @@
     transition: none;
     animation: none;
   }
+  .hi0-spin {
+    animation: none;
+  }
 }
 
 /* Right-Side Live Agent Activity & Terminal Output Drawer (Solid Abyss / Cloud) */
@@ -2242,6 +2274,33 @@
 :root[data-hi0-shell='windows'] .hi0-shell-drag-strip {
   right: var(--hi0-win-caption-width);
   height: var(--hi0-win-caption-height);
+}
+
+/* Shared per-overlay native desktop shell top drag strip */
+.hi0-overlay-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  pointer-events: none;
+  user-select: none;
+}
+
+:root[data-hi0-shell='macos'] .hi0-overlay-drag-strip {
+  left: 78px;
+  pointer-events: auto;
+}
+
+:root[data-hi0-shell='windows'] .hi0-overlay-drag-strip {
+  right: 138px;
+  pointer-events: auto;
+}
+
+:root[data-hi0-fullscreen='true'] .hi0-overlay-drag-strip {
+  display: none;
+  height: 0;
+  pointer-events: none;
 }
 
 .hi0-shell-win-controls {

@@ -408,6 +408,228 @@ export function resolveHostBrowserPointerHighlight(opts: {
   return null;
 }
 
+interface ManagedHostBrowserSocketOptions {
+  buildUrl: () => string;
+  binaryType?: BinaryType;
+  onSocketCreated?: (socket: WebSocket) => void;
+  onOpen?: (socket: WebSocket) => void;
+  onMessage: (event: MessageEvent, socket: WebSocket) => void;
+  onSocketClosed?: (socket: WebSocket) => void;
+  onCloseQuietly?: () => void;
+  onScheduleReconnect?: () => void;
+  onBeforeWakeReconnect?: (force: boolean) => void;
+  onVisibleWhileConnected?: () => void;
+  onTokenChange?: () => void;
+}
+
+interface ManagedHostBrowserSocketHandle {
+  wake: (force?: boolean) => void;
+  dispose: () => void;
+}
+
+export function createManagedHostBrowserSocket(
+  opts: ManagedHostBrowserSocketOptions,
+): ManagedHostBrowserSocketHandle {
+  let disposed = false;
+  let sleeping =
+    typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState);
+  let activeSocket: WebSocket | null = null;
+  let reconnectTimer: number | null = null;
+  let hiddenSleepTimer: number | null = null;
+  let attempt = 0;
+
+  let lastAuthProbeMs = 0;
+  const probeViewerTokenExpiry = () => {
+    if (disposed || sleeping || !getMcpViewerToken()) return;
+    const now = Date.now();
+    if (now - lastAuthProbeMs < 3_000) return;
+    lastAuthProbeMs = now;
+    void hubFetch('/api/browser/status', { cache: 'no-store' })
+      .then((res) => {
+        if (!disposed && res.status === 401) {
+          requestMcpViewerTokenRefresh();
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const closeSocketQuietly = () => {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeSocket) {
+      activeSocket.onopen = null;
+      activeSocket.onmessage = null;
+      activeSocket.onerror = null;
+      activeSocket.onclose = null;
+      try {
+        activeSocket.close();
+      } catch {
+        // Ignore
+      }
+      activeSocket = null;
+    }
+    opts.onCloseQuietly?.();
+  };
+
+  const scheduleReconnect = () => {
+    if (disposed || sleeping || reconnectTimer !== null) return;
+    const delay = computeReconnectDelayMs(attempt);
+    attempt += 1;
+    opts.onScheduleReconnect?.();
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      if (!disposed) connect();
+    }, delay);
+  };
+
+  const connect = () => {
+    if (disposed || sleeping) return;
+    const targetUrl = opts.buildUrl();
+    let sock: WebSocket;
+    try {
+      sock = new WebSocket(targetUrl);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    if (opts.binaryType) {
+      sock.binaryType = opts.binaryType;
+    }
+    activeSocket = sock;
+    opts.onSocketCreated?.(sock);
+
+    sock.onopen = () => {
+      if (disposed || activeSocket !== sock) return;
+      attempt = 0;
+      opts.onOpen?.(sock);
+    };
+
+    sock.onmessage = (ev: MessageEvent) => {
+      if (disposed || activeSocket !== sock) return;
+      opts.onMessage(ev, sock);
+    };
+
+    sock.onerror = () => {
+      try {
+        sock.close();
+      } catch {
+        // Ignore
+      }
+    };
+
+    sock.onclose = () => {
+      if (activeSocket === sock) {
+        activeSocket = null;
+      }
+      opts.onSocketClosed?.(sock);
+      if (!disposed) {
+        probeViewerTokenExpiry();
+        scheduleReconnect();
+      }
+    };
+  };
+
+  const wake = (notifyWhenConnected = false, force = false) => {
+    if (disposed) return;
+    if (
+      !force &&
+      typeof document !== 'undefined' &&
+      shouldSleepHostBrowserStream(document.visibilityState)
+    ) {
+      return;
+    }
+    if (hiddenSleepTimer !== null) {
+      window.clearTimeout(hiddenSleepTimer);
+      hiddenSleepTimer = null;
+    }
+    if (force) {
+      sleeping = false;
+      closeSocketQuietly();
+      attempt = 0;
+      opts.onBeforeWakeReconnect?.(true);
+      connect();
+      return;
+    }
+    if (sleeping || !activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
+      sleeping = false;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      attempt = 0;
+      opts.onBeforeWakeReconnect?.(false);
+      connect();
+      return;
+    }
+    if (notifyWhenConnected) {
+      opts.onVisibleWhileConnected?.();
+    }
+  };
+
+  const onVisibilityOrOnline = () => {
+    if (disposed) return;
+    if (
+      typeof document !== 'undefined' &&
+      shouldSleepHostBrowserStream(document.visibilityState)
+    ) {
+      if (hiddenSleepTimer === null && !sleeping) {
+        hiddenSleepTimer = window.setTimeout(() => {
+          hiddenSleepTimer = null;
+          if (!disposed && shouldSleepHostBrowserStream(document.visibilityState)) {
+            sleeping = true;
+            closeSocketQuietly();
+          }
+        }, HOST_BROWSER_HIDDEN_SLEEP_MS);
+      }
+      return;
+    }
+    wake(true);
+  };
+
+  const unsubToken = onMcpViewerTokenChange(() => {
+    if (disposed) return;
+    opts.onTokenChange?.();
+    if (
+      typeof document !== 'undefined' &&
+      shouldSleepHostBrowserStream(document.visibilityState)
+    ) {
+      return;
+    }
+    sleeping = false;
+    if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+      closeSocketQuietly();
+      attempt = 0;
+      opts.onBeforeWakeReconnect?.(false);
+      connect();
+    }
+  });
+
+  if (!sleeping) {
+    connect();
+  }
+  window.addEventListener('online', onVisibilityOrOnline);
+  window.addEventListener('focus', onVisibilityOrOnline);
+  document.addEventListener('visibilitychange', onVisibilityOrOnline);
+
+  return {
+    wake: (force = false) => wake(false, force),
+    dispose: () => {
+      disposed = true;
+      unsubToken();
+      window.removeEventListener('online', onVisibilityOrOnline);
+      window.removeEventListener('focus', onVisibilityOrOnline);
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+      if (hiddenSleepTimer !== null) {
+        window.clearTimeout(hiddenSleepTimer);
+        hiddenSleepTimer = null;
+      }
+      closeSocketQuietly();
+    },
+  };
+}
+
 export interface UseHostBrowserControllerOptions {
   clientId?: string;
   hasVisibleBrowserWindow: boolean;
@@ -541,80 +763,13 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     if (!isHostBrowserMode || opts.hasVisibleBrowserWindow) return;
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
 
-    let disposed = false;
-    let sleeping =
-      typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState);
-    let activeSocket: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let hiddenSleepTimer: number | null = null;
-    let attempt = 0;
-
-    let lastAuthProbeMs = 0;
-    const probeViewerTokenExpiry = () => {
-      if (disposed || sleeping || !getMcpViewerToken()) return;
-      const now = Date.now();
-      if (now - lastAuthProbeMs < 3_000) return;
-      lastAuthProbeMs = now;
-      void hubFetch('/api/browser/status', { cache: 'no-store' })
-        .then((res) => {
-          if (!disposed && res.status === 401) {
-            requestMcpViewerTokenRefresh();
-          }
-        })
-        .catch(() => undefined);
-    };
-
-    const closeSocketQuietly = () => {
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (activeSocket) {
-        activeSocket.onopen = null;
-        activeSocket.onmessage = null;
-        activeSocket.onerror = null;
-        activeSocket.onclose = null;
-        try {
-          activeSocket.close();
-        } catch {
-          // Ignore
-        }
-        activeSocket = null;
-      }
-    };
-
-    const scheduleReconnect = () => {
-      if (disposed || sleeping || reconnectTimer !== null) return;
-      const delay = computeReconnectDelayMs(attempt);
-      attempt += 1;
-      reconnectTimer = window.setTimeout(() => {
-        reconnectTimer = null;
-        if (!disposed) connect();
-      }, delay);
-    };
-
-    const connect = () => {
-      if (disposed || sleeping) return;
-      const wsUrl = buildHostBrowserWsUrl(
-        window.location.protocol,
-        window.location.host,
-        opts.clientId,
-        { stateOnly: true },
-      );
-      let sock: WebSocket;
-      try {
-        sock = new WebSocket(wsUrl);
-      } catch {
-        scheduleReconnect();
-        return;
-      }
-      activeSocket = sock;
-      sock.onopen = () => {
-        if (disposed || activeSocket !== sock) return;
-        attempt = 0;
-      };
-      sock.onmessage = (ev: MessageEvent) => {
-        if (disposed || activeSocket !== sock || typeof ev.data !== 'string') return;
+    const managed = createManagedHostBrowserSocket({
+      buildUrl: () =>
+        buildHostBrowserWsUrl(window.location.protocol, window.location.host, opts.clientId, {
+          stateOnly: true,
+        }),
+      onMessage: (ev) => {
+        if (typeof ev.data !== 'string') return;
         try {
           const parsed = JSON.parse(ev.data) as Record<string, unknown>;
           if (parsed.type === 'state' && parsed.backend === 'host-cdp') {
@@ -623,89 +778,14 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
         } catch {
           // Ignore malformed JSON control frame
         }
-      };
-      sock.onerror = () => {
-        try {
-          sock.close();
-        } catch {
-          // Ignore
-        }
-      };
-      sock.onclose = () => {
-        if (activeSocket === sock) {
-          activeSocket = null;
-        }
-        if (!disposed) {
-          probeViewerTokenExpiry();
-          scheduleReconnect();
-        }
-      };
-    };
-
-    const onVisibilityOrOnline = () => {
-      if (disposed) return;
-      if (shouldSleepHostBrowserStream(document.visibilityState)) {
-        if (hiddenSleepTimer === null && !sleeping) {
-          hiddenSleepTimer = window.setTimeout(() => {
-            hiddenSleepTimer = null;
-            if (!disposed && shouldSleepHostBrowserStream(document.visibilityState)) {
-              sleeping = true;
-              closeSocketQuietly();
-            }
-          }, HOST_BROWSER_HIDDEN_SLEEP_MS);
-        }
-        return;
-      }
-      if (hiddenSleepTimer !== null) {
-        window.clearTimeout(hiddenSleepTimer);
-        hiddenSleepTimer = null;
-      }
-      if (sleeping || !activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
-        sleeping = false;
-        if (reconnectTimer !== null) {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        attempt = 0;
-        connect();
-      }
-    };
-
-    const unsubToken = onMcpViewerTokenChange(() => {
-      if (disposed) return;
-      void refreshStatusRef.current();
-      if (
-        typeof document !== 'undefined' &&
-        shouldSleepHostBrowserStream(document.visibilityState)
-      ) {
-        return;
-      }
-      sleeping = false;
-      if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
-        closeSocketQuietly();
-        attempt = 0;
-        connect();
-      }
+      },
+      onTokenChange: () => {
+        void refreshStatusRef.current();
+      },
     });
 
-    if (!sleeping) {
-      connect();
-    }
-    window.addEventListener('online', onVisibilityOrOnline);
-    window.addEventListener('focus', onVisibilityOrOnline);
-    document.addEventListener('visibilitychange', onVisibilityOrOnline);
-
     return () => {
-      disposed = true;
-      unsubToken();
-      window.removeEventListener('online', onVisibilityOrOnline);
-      window.removeEventListener('focus', onVisibilityOrOnline);
-      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
-      if (hiddenSleepTimer !== null) {
-        window.clearTimeout(hiddenSleepTimer);
-        hiddenSleepTimer = null;
-      }
-      closeSocketQuietly();
+      managed.dispose();
     };
   }, [isHostBrowserMode, opts.hasVisibleBrowserWindow, opts.clientId]);
 

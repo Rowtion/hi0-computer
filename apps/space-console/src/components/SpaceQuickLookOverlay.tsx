@@ -18,6 +18,7 @@ import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import {
   BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
@@ -40,6 +41,7 @@ import {
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button, Dialog, DialogContent } from '../ui';
+import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
   type QuickLookOriginRect,
@@ -356,6 +358,16 @@ function SpaceQuickLookOverlayBody({
     error: null,
   });
   const [docRetrySeq, setDocRetrySeq] = useState(0);
+  const [mediaPreview, setMediaPreview] = useState<{
+    path: string;
+    retrySeq: number;
+    status: 'loading' | 'loaded' | 'error';
+  }>({
+    path: '',
+    retrySeq: 0,
+    status: 'loading',
+  });
+  const mediaImgRef = useRef<HTMLImageElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -620,17 +632,13 @@ function SpaceQuickLookOverlayBody({
     };
   }, [isOpen]);
 
-  // Keyboard shortcuts: Esc to dismiss, Tab focus containment, Left/Right arrows to flip through deliverables
+  useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, onClose);
+
+  // Keyboard shortcuts: Tab focus containment, Left/Right arrows to flip through deliverables
   useEffect(() => {
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (deleteConfirmOpen) return;
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onClose();
-        return;
-      }
       if (ev.key === 'Tab') {
         const container = dialogRef.current;
         if (container) {
@@ -697,9 +705,53 @@ function SpaceQuickLookOverlayBody({
   ]);
 
   const fileUrl = activeMeta ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs) : '';
+  const mediaFileUrl = useMemo(() => {
+    if (!fileUrl || docRetrySeq === 0) return fileUrl;
+    const sep = fileUrl.includes('?') ? '&' : '?';
+    return `${fileUrl}${sep}retry=${docRetrySeq}`;
+  }, [fileUrl, docRetrySeq]);
   const downloadUrl = activeMeta
     ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs, true)
     : '';
+  const mediaStatus: 'loading' | 'loaded' | 'error' =
+    activeMeta &&
+    (activeMeta.kind === 'image' || activeMeta.kind === 'pdf') &&
+    mediaPreview.path === activeMeta.rel &&
+    mediaPreview.retrySeq === docRetrySeq
+      ? mediaPreview.status
+      : 'loading';
+
+  useEffect(() => {
+    if (!activeRel) return;
+    if (activeKind === 'image') {
+      const img = mediaImgRef.current;
+      if (img && img.complete) {
+        setMediaPreview({
+          path: activeRel,
+          retrySeq: docRetrySeq,
+          status: img.naturalWidth > 0 ? 'loaded' : 'error',
+        });
+      }
+      return;
+    }
+    if (activeKind !== 'pdf' || !mediaFileUrl) return;
+    let cancelled = false;
+    void hubFetch(mediaFileUrl, { method: 'HEAD' })
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.ok && res.status !== 405 && res.status !== 501) {
+          setMediaPreview({ path: activeRel, retrySeq: docRetrySeq, status: 'error' });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMediaPreview({ path: activeRel, retrySeq: docRetrySeq, status: 'error' });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRel, activeKind, docRetrySeq, mediaFileUrl]);
   const isolatedHtmlUrl = useMemo(() => {
     if (activeMeta?.kind !== 'html' || htmlPreview.path !== activeMeta.rel || !htmlPreview.url) {
       return null;
@@ -799,6 +851,8 @@ function SpaceQuickLookOverlayBody({
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4321} />
+
           {/* Close button */}
           <button
             type="button"
@@ -883,17 +937,80 @@ function SpaceQuickLookOverlayBody({
               }}
             >
               {activeMeta.kind === 'image' ? (
-                <m.img
-                  key={activeMeta.rel}
-                  src={fileUrl}
-                  alt={activeMeta.name}
-                  className="hi0-ql-photo"
-                  initial={stageInitial}
-                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-                  exit={stageInitial}
-                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
-                  onClick={(ev) => ev.stopPropagation()}
-                />
+                mediaStatus === 'error' ? (
+                  <m.div
+                    key={`img-err-${activeMeta.rel}`}
+                    className="hi0-ql-card hi0-ql-card--media"
+                    initial={stageInitial}
+                    animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                    exit={stageInitial}
+                    transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                    onClick={(ev) => ev.stopPropagation()}
+                  >
+                    <div className="hi0-ql-empty-state">
+                      <span>{t('quickLook.loadFailed')}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  </m.div>
+                ) : (
+                  <>
+                    {mediaStatus === 'loading' ? (
+                      <div
+                        className="hi0-ql-card hi0-ql-card--media"
+                        role="status"
+                        aria-live="polite"
+                        onClick={(ev) => ev.stopPropagation()}
+                      >
+                        <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
+                      </div>
+                    ) : null}
+                    <m.img
+                      ref={mediaImgRef}
+                      key={`${activeMeta.rel}-${docRetrySeq}`}
+                      src={mediaFileUrl}
+                      alt={activeMeta.name}
+                      className="hi0-ql-photo"
+                      data-loading={mediaStatus === 'loading' ? 'true' : undefined}
+                      initial={stageInitial}
+                      animate={{ opacity: mediaStatus === 'loaded' ? 1 : 0, x: 0, y: 0, scale: 1 }}
+                      exit={stageInitial}
+                      transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                      onLoad={() =>
+                        setMediaPreview({
+                          path: activeMeta.rel,
+                          retrySeq: docRetrySeq,
+                          status: 'loaded',
+                        })
+                      }
+                      onError={() =>
+                        setMediaPreview({
+                          path: activeMeta.rel,
+                          retrySeq: docRetrySeq,
+                          status: 'error',
+                        })
+                      }
+                      onClick={(ev) => ev.stopPropagation()}
+                    />
+                  </>
+                )
               ) : activeMeta.kind === 'pdf' ? (
                 <m.div
                   key={activeMeta.rel}
@@ -904,7 +1021,63 @@ function SpaceQuickLookOverlayBody({
                   transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
                   onClick={(ev) => ev.stopPropagation()}
                 >
-                  <iframe src={fileUrl} title={activeMeta.name} className="hi0-ql-iframe" />
+                  {mediaStatus === 'error' ? (
+                    <div className="hi0-ql-empty-state">
+                      <span>{t('quickLook.loadFailed')}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {mediaStatus === 'loading' ? (
+                        <div
+                          className="hi0-ql-empty-state hi0-ql-frame-loading"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          {t('quickLook.loading')}
+                        </div>
+                      ) : null}
+                      <iframe
+                        key={`${activeMeta.rel}-${docRetrySeq}`}
+                        src={mediaFileUrl}
+                        title={activeMeta.name}
+                        className="hi0-ql-iframe"
+                        data-loading={mediaStatus === 'loading' ? 'true' : undefined}
+                        onLoad={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'loaded',
+                          })
+                        }
+                        onError={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'error',
+                          })
+                        }
+                      />
+                    </>
+                  )}
                 </m.div>
               ) : activeMeta.kind === 'html' ? (
                 <m.div

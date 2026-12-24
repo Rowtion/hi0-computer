@@ -46,6 +46,13 @@ test('tokens.json strictly converges typography locales to zh-Hans/en and meets 
       ['signal.warning on surface.card', t.signal.warning, t.surface.card, 4.5],
       ['signal.danger on surface.card', t.signal.danger, t.surface.card, 4.5],
       ['signal.success on surface.card', t.signal.success, t.surface.card, 4.5],
+      ['focus.ring on surface.canvas', t.focus.ring, t.surface.canvas, 3.0],
+      ['focus.ring on surface.chrome', t.focus.ring, t.surface.chrome, 3.0],
+      ['focus.ring on surface.sidebar', t.focus.ring, t.surface.sidebar, 3.0],
+      ['focus.ring on surface.sunken', t.focus.ring, t.surface.sunken, 3.0],
+      ['focus.ring on surface.card', t.focus.ring, t.surface.card, 3.0],
+      ['focus.ring on surface.control', t.focus.ring, t.surface.control, 3.0],
+      ['focus.ring on surface.overlay', t.focus.ring, t.surface.overlay, 3.0],
     ];
     for (const [label, fg, bg, min] of pairs) {
       const ratio = contrastRatio(fg, bg);
@@ -94,6 +101,12 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     'container/configs/foot-dark.ini',
     'container/configs/foot-light.ini',
   ]);
+  const tokens = JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+  assert.equal(tokens.control?.targetMin, '24px');
+  assert.match(
+    compiled['apps/space-console/src/styles/generated-tokens.css'],
+    /--hi0-target-min:\s*24px;/,
+  );
 
   const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-design-gate-'));
   try {

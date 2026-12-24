@@ -6,6 +6,11 @@ export {
   allowBlockedEgressDomainViaApi,
 } from './AgentActivityDrawer';
 export {
+  DesktopToastLayer,
+  shouldShowFullscreenExitZone,
+  type DesktopToastOffset,
+} from './DesktopToastLayer';
+export {
   countNeedsYouDecisions,
   isTrustedPhysicalEvent,
 } from './NeedsYouTray';
