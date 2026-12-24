@@ -2073,6 +2073,9 @@
     transition: none;
     animation: none;
   }
+  .hi0-spin {
+    animation: none;
+  }
 }
 
 /* Right-Side Live Agent Activity & Terminal Output Drawer (Solid Abyss / Cloud) */
