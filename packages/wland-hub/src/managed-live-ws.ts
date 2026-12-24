@@ -34,6 +34,11 @@ import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
+import {
+  createStageVisionLeaseRunner,
+  raceWithTimeout,
+  withTimeoutOrNull,
+} from './async-timeout.js';
 import type { ManagedAgentHost } from './managed-agent-host.js';
 import {
   createLiveReflexActuators,
@@ -56,6 +61,10 @@ import type { VmStatus } from './vm-driver.js';
 
 export const MANAGED_LIVE_WS_PATH = '/api/managed/live';
 const STAGE_VISION_INTERVAL_MS = 1_000;
+const STAGE_VISION_CDP_TIMEOUT_MS = 1_500;
+const STAGE_VISION_SHADOW_TIMEOUT_MS = 1_500;
+const STAGE_VISION_SNAPSHOT_TIMEOUT_MS = 1_500;
+const STAGE_VISION_MIN_LEASE_WATCHDOG_MS = 5_000;
 const MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
 const MAX_PREROLL_WAV_BASE64_CHARS = 600_000;
 const GEMINI_PREROLL_TRANSCRIBE_MODEL = 'gemini-transcribe-1';
@@ -160,6 +169,10 @@ export interface ManagedLiveWebSocketDeps {
   >;
   outputStreamIntervalMs?: number;
   stageVisionIntervalMs?: number;
+  stageVisionCdpTimeoutMs?: number;
+  stageVisionShadowTimeoutMs?: number;
+  stageVisionSnapshotTimeoutMs?: number;
+  stageVisionLeaseTimeoutMs?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
   /** Optional custom HTTP fetch implementation (used for Gemini Live WebRTC signaling & tests). */
   fetchImpl?: typeof fetch;
@@ -340,6 +353,19 @@ export function createManagedLiveWebSocketController(
   >();
   let closed = false;
 
+  const stageVisionCdpTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageVisionCdpTimeoutMs ?? STAGE_VISION_CDP_TIMEOUT_MS),
+  );
+  const stageVisionShadowTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageVisionShadowTimeoutMs ?? STAGE_VISION_SHADOW_TIMEOUT_MS),
+  );
+  const stageVisionSnapshotTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageVisionSnapshotTimeoutMs ?? STAGE_VISION_SNAPSHOT_TIMEOUT_MS),
+  );
+
   const captureCompactStageJpeg = async (
     sessionId: string,
   ): Promise<ManagedStageFrame | null> => {
@@ -369,12 +395,17 @@ export function createManagedLiveWebSocketController(
 
     if (preferHostBrowser && deps.hostBrowser) {
       for (const quality of [36, 22]) {
-        const cdpShot = await deps.hostBrowser
-          .cdpCommand<{ data?: string }>('Page.captureScreenshot', {
+        const cdpShotOutcome = await raceWithTimeout(
+          deps.hostBrowser.cdpCommand<{ data?: string }>('Page.captureScreenshot', {
             format: 'jpeg',
             quality,
-          })
-          .catch(() => null);
+          }),
+          stageVisionCdpTimeoutMs,
+        );
+        if (cdpShotOutcome.status === 'timed_out') {
+          break;
+        }
+        const cdpShot = cdpShotOutcome.status === 'resolved' ? cdpShotOutcome.value : null;
         const b64 =
           cdpShot?.ok && typeof cdpShot.result?.data === 'string' ? cdpShot.result.data : '';
         if (b64) {
@@ -394,49 +425,55 @@ export function createManagedLiveWebSocketController(
       // Wayland windows and no active Host Browser are open — streaming black 1 FPS frames
       // wastes video tokens and tricks Gemini Live into hallucinating a covered webcam.
       if (visibleWaylandWins.length === 0) {
-        return null;
-      }
-      const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
-      const canCaptureShadow =
-        vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady);
-      if (canCaptureShadow) {
-        try {
-          let shot = await shadow.screenshotEncoded(undefined, {
-            format: 'jpeg',
-            quality: 58,
-            scale: 0.5,
-          });
-          if (shot.data.length > GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES - 1_024) {
-            shot = await shadow.screenshotEncoded(undefined, {
+        if (!preferHostBrowser) {
+          return null;
+        }
+      } else {
+        const vmStatus = deps.getVmStatus
+          ? await withTimeoutOrNull(deps.getVmStatus(), stageVisionShadowTimeoutMs)
+          : null;
+        const canCaptureShadow =
+          vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady);
+        if (canCaptureShadow) {
+          let shot = await withTimeoutOrNull(
+            shadow.screenshotEncoded(undefined, {
               format: 'jpeg',
-              quality: 42,
-              scale: 0.36,
-            });
+              quality: 58,
+              scale: 0.5,
+            }),
+            stageVisionShadowTimeoutMs,
+          );
+          if (shot && shot.data.length > GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES - 1_024) {
+            shot = await withTimeoutOrNull(
+              shadow.screenshotEncoded(undefined, {
+                format: 'jpeg',
+                quality: 42,
+                scale: 0.36,
+              }),
+              stageVisionShadowTimeoutMs,
+            );
           }
-          if (shot.data.length > 0 && shot.data.length <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
+          if (shot && shot.data.length > 0 && shot.data.length <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
             return {
               mimeType: shot.mimeType,
               data: shot.data.toString('base64'),
             };
           }
-        } catch {
-          // Fall back to host snapshot stage frame below
         }
       }
     }
 
-    try {
-      const snap = await deps.host.getLiveExecutionSnapshot(sessionId, {
+    const snap = await withTimeoutOrNull(
+      deps.host.getLiveExecutionSnapshot(sessionId, {
         includeStageFrame: true,
-      });
-      if (
-        snap.stageFrame?.data &&
-        Buffer.byteLength(snap.stageFrame.data, 'base64') <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES
-      ) {
-        return snap.stageFrame;
-      }
-    } catch {
-      // Ignore fallback capture error
+      }),
+      stageVisionSnapshotTimeoutMs,
+    );
+    if (
+      snap?.stageFrame?.data &&
+      Buffer.byteLength(snap.stageFrame.data, 'base64') <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES
+    ) {
+      return snap.stageFrame;
     }
     return null;
   };
@@ -700,7 +737,6 @@ export function createManagedLiveWebSocketController(
     let latestUserSpeechTranscript = '';
     let lastPersistedUserTranscript = '';
     let lastPersistedAssistantTranscript = '';
-    let stageVisionInFlight = false;
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
     const rollingOutputByQuery = new Map<string, string>();
@@ -1011,6 +1047,7 @@ export function createManagedLiveWebSocketController(
     };
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
+    let resetStageVisionRunner: (() => void) | null = null;
     const reflexActuators = createLiveReflexActuators({
       arbiter: deps.arbiter,
       vm: deps.vm,
@@ -2099,6 +2136,7 @@ export function createManagedLiveWebSocketController(
         clearInterval(stageVisionTimer);
         stageVisionTimer = null;
       }
+      resetStageVisionRunner?.();
       clearOutputStreamTimer();
       abortAllUiSyntheses();
       streamedOutputState = null;
@@ -2440,14 +2478,23 @@ export function createManagedLiveWebSocketController(
       voice: string;
     }> | null = null;
 
+    const stageVisionLeaseTimeoutMs = Math.max(
+      25,
+      Math.floor(
+        deps.stageVisionLeaseTimeoutMs ??
+          Math.max(
+            STAGE_VISION_MIN_LEASE_WATCHDOG_MS,
+            stageVisionCdpTimeoutMs + stageVisionShadowTimeoutMs + stageVisionSnapshotTimeoutMs + 500,
+          ),
+      ),
+    );
+
     // Stream 1 FPS desktop stage frames directly from host ShadowCompositor / HostBrowser (< 44 KiB JPEG)
-    const pushLiveStageVisionFrame = async (force = false): Promise<boolean> => {
-      if (cleanedUp || !transport.connected) return false;
-      if (!force && stageVisionInFlight) return false;
-      if (!force) {
-        stageVisionInFlight = true;
-      }
-      try {
+    const stageVisionRunner = createStageVisionLeaseRunner({
+      leaseTimeoutMs: stageVisionLeaseTimeoutMs,
+      canRun: () =>
+        !cleanedUp && transport.connected && !isExplicitPrivacyTakeoverActive(deps.arbiter),
+      execute: async (force) => {
         const frame = await captureCompactStageJpeg(activeSessionId);
         if (
           frame &&
@@ -2458,15 +2505,13 @@ export function createManagedLiveWebSocketController(
           return transport.sendVideoFrame(frame, force ? { force: true } : undefined);
         }
         return false;
-      } catch {
-        return false;
-      } finally {
-        if (!force) {
-          stageVisionInFlight = false;
-        }
-      }
-    };
+      },
+    });
+
+    const pushLiveStageVisionFrame = (force = false): Promise<boolean> =>
+      stageVisionRunner.run(force);
     pushImmediateStageFrameHook = () => pushLiveStageVisionFrame(true);
+    resetStageVisionRunner = () => stageVisionRunner.reset();
 
     const startStageVisionLoop = (): void => {
       if (stageVisionTimer) {
