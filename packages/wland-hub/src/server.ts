@@ -843,13 +843,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
   });
 
-  function listOutputsWithOwners(wsRoot: string | undefined) {
+  function listOutputsWithOwners(wsRoot: string | undefined, limit = 120) {
     const extraRoots = getEffectiveSpaceRoots();
     const resolveOwner = (uid: string) => {
       const u = osUsers.get(uid);
       return u ? { userId: u.id, displayName: u.displayName, color: u.color } : null;
     };
-    return declaredOutputs.list(wsRoot, extraRoots, resolveOwner, 120);
+    return declaredOutputs.listAsync(wsRoot, extraRoots, resolveOwner, limit);
   }
 
   function extractBearerToken(req: IncomingMessage, _url: URL): string | undefined {
@@ -2194,6 +2194,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     hostMemoryGb,
     appUpdater,
     checkForUpdate: options.checkForUpdate,
+    getDoctorDeps: () => ({
+      hubUrl: `http://${host}:${actualPort ?? port}`,
+      homeDir: options.hostHomeDir,
+    }),
     egressProxy,
     spaceConfig,
     bootstrap: options.bootstrap,
@@ -2468,7 +2472,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sessionId,
     });
     if (!saved.ok) return null;
-    const updatedOutputs = listOutputsWithOwners(wsRoot);
+    const updatedOutputs = await listOutputsWithOwners(wsRoot);
     broadcastActivityEvent({
       type: 'activity.snapshot',
       entries: activityLog,
@@ -3184,6 +3188,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/session/restart') {
+      if (!options.vm) {
+        sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
+        return;
+      }
+      try {
+        options.bootstrap?.setVmReconfiguring?.(true);
+        const vm = options.vm.restart
+          ? await options.vm.restart()
+          : await options.vm.reset();
+        cachedAppsSnapshot = null;
+        iconStore.clear();
+        appliedQuota = { ...systemPreferences.resourceQuota };
+        healGuestRelaysAfterVmRestart();
+        sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: (err as Error).message });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
+      }
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/session/reset') {
       if (!options.vm) {
         sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
@@ -3820,7 +3847,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         idle: snap.state === 'HUMAN_TAKEOVER' && !snap.locked,
         control: describeControlContext(snap),
         entries,
-        recentOutputs: listOutputsWithOwners(wsRoot),
+        recentOutputs: await listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
       });
       return;
@@ -3835,7 +3862,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       broadcastActivityEvent({
         type: 'activity.snapshot',
         entries: [],
-        recentOutputs: listOutputsWithOwners(wsRoot),
+        recentOutputs: await listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
         liveHierarchies: sessionTracker.getLiveHierarchies(),
         shellRuns: shellRuns.listRuns(),
@@ -3895,7 +3922,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       sendJson(res, 200, {
         ok: true,
-        outputs: listOutputsWithOwners(wsRoot),
+        outputs: await listOutputsWithOwners(wsRoot),
       });
       return;
     }
@@ -3923,7 +3950,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 400, { ok: false, error: saved.error });
           return;
         }
-        const updatedOutputs = listOutputsWithOwners(wsRoot);
+        const updatedOutputs = await listOutputsWithOwners(wsRoot);
         broadcastActivityEvent({
           type: 'activity.snapshot',
           entries: activityLog,
@@ -3955,7 +3982,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       const removed = declaredOutputs.remove(targetPath);
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-      const updatedOutputs = listOutputsWithOwners(wsRoot);
+      const updatedOutputs = await listOutputsWithOwners(wsRoot);
       if (removed) {
         broadcastActivityEvent({
           type: 'activity.snapshot',
@@ -4210,22 +4237,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('error', () => {
       activityClients.delete(ws);
     });
-    activityClients.add(ws);
-    const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-    ws.send(
-      JSON.stringify({
-        type: 'activity.snapshot',
-        entries: activityLog,
-        recentOutputs: listOutputsWithOwners(wsRoot),
-        recentClients: listRecentClients(),
-        pendingFolderLinkRequests: listPendingFolderLinkRequests(),
-        liveHierarchies: sessionTracker.getLiveHierarchies(),
-        shellRuns: shellRuns.listRuns(),
-      } satisfies ActivityStreamEvent),
-    );
     ws.on('close', () => {
       activityClients.delete(ws);
     });
+    activityClients.add(ws);
+    const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+    void listOutputsWithOwners(wsRoot)
+      .then((recentOutputs) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(
+          JSON.stringify({
+            type: 'activity.snapshot',
+            entries: activityLog,
+            recentOutputs,
+            recentClients: listRecentClients(),
+            pendingFolderLinkRequests: listPendingFolderLinkRequests(),
+            liveHierarchies: sessionTracker.getLiveHierarchies(),
+            shellRuns: shellRuns.listRuns(),
+          } satisfies ActivityStreamEvent),
+        );
+      })
+      .catch(() => {
+        // Ignore snapshot errors if the client disconnected or listing failed
+      });
   });
 
   const VIEWER_ALLOWED_CONTROL_COMMANDS: ReadonlySet<HubClientCommand['type']> = new Set([
@@ -4372,7 +4406,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     runWebSearch: (query, sid, maxResults) =>
       hubSharedCapabilities.runWebSearch(query, sid, maxResults),
     listRecentOutputs: () =>
-      listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
+      listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir, 8),
     saveLiveOutput: saveCanvasOutput,
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;

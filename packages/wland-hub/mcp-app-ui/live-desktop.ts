@@ -1,9 +1,9 @@
 import {
-  App,
+  McpAppClient,
   applyDocumentTheme,
   applyHostStyleVariables,
   type McpUiHostContext,
-} from '@modelcontextprotocol/ext-apps';
+} from './mcp-app-client.js';
 
 interface ViewerGrantMeta {
   httpUrl?: string;
@@ -21,7 +21,7 @@ const elStatusLabel = document.getElementById('status-label') as HTMLSpanElement
 const elStatusHint = document.getElementById('status-hint') as HTMLParagraphElement;
 const elRetryBtn = document.getElementById('btn-retry') as HTMLButtonElement;
 
-const app = new App(
+const app = new McpAppClient(
   { name: 'Hi0 Computer', version: '0.4.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
 );

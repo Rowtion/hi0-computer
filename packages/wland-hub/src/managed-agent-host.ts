@@ -476,7 +476,10 @@ export interface ManagedAgentHostDeps {
   getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
   getEffectiveSpaceRoots: () => LinkedHostFolder[];
-  listOutputsWithOwners: (wsRoot: string | undefined) => WorkspaceOutputItem[];
+  listOutputsWithOwners: (
+    wsRoot: string | undefined,
+    limit?: number,
+  ) => Promise<WorkspaceOutputItem[]> | WorkspaceOutputItem[];
   recordMcpClient: (clientName: string | undefined) => string;
   getLastHumanClientId: () => string;
   setLastHumanClientId: (clientId: string) => void;
@@ -2530,12 +2533,22 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         ...(inflight.entry.errorCode ? { errorCode: inflight.entry.errorCode } : {}),
         ...(inflight.entry.workspaceDiff ? { workspaceDiff: inflight.entry.workspaceDiff } : {}),
       });
-      deps.broadcastActivityEvent({
-        type: 'activity.done',
-        entry: { ...inflight.entry },
-        recentOutputs: deps.listOutputsWithOwners(wsRoot),
-        ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
-      });
+      const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
+      const emitDone = (recentOutputs: WorkspaceOutputItem[]) => {
+        deps.broadcastActivityEvent({
+          type: 'activity.done',
+          entry: { ...inflight.entry },
+          recentOutputs,
+          ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
+        });
+      };
+      if (Array.isArray(outputsOrPromise)) {
+        emitDone(outputsOrPromise);
+      } else {
+        void outputsOrPromise.then(emitDone, () => {
+          emitDone([]);
+        });
+      }
     }
   }
 
@@ -2907,7 +2920,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       deps.broadcastActivityEvent({
         type: 'activity.done',
         entry: { ...actEntry },
-        recentOutputs: deps.listOutputsWithOwners(wsRoot),
+        recentOutputs: await deps.listOutputsWithOwners(wsRoot),
         ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
       });
 

@@ -1,16 +1,13 @@
 import { execFile } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  renameSync,
-  rmSync,
-  statSync,
-} from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { computeFileSha256, downloadSingleStream } from './download-manager.js';
+import {
+  computeFileSha256,
+  downloadSingleStream,
+  downloadVerifiedFile,
+} from './download-manager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -158,101 +155,43 @@ export class AppleContainerInstaller {
   }
 
   private async runInstall(): Promise<AppleContainerInstallSnapshot> {
-    mkdirSync(this.cacheDir, { recursive: true });
     const pkgPath = join(this.cacheDir, this.pkgFilename);
-    const partPath = `${pkgPath}.part`;
 
     try {
-      // Reuse cached .pkg only if exact SHA-256 matches Apple's official signed installer
-      if (existsSync(pkgPath)) {
-        const size = statSync(pkgPath).size;
-        this.update({
-          phase: 'verifying',
-          downloadedBytes: size,
-          totalBytes: size || this.expectedSizeBytes,
-          percent: 100,
-          speedBps: 0,
-          pkgPath,
-        });
-        const actual = await computeFileSha256(pkgPath);
-        if (actual === this.expectedSha256) {
-          await this.openPkgFn(pkgPath);
-          this.update({ phase: 'opened', pkgPath, percent: 100, error: null });
-          return this.getSnapshot();
-        }
-        rmSync(pkgPath, { force: true });
-      }
-
-      const candidates = Array.from(new Set([this.mirrorUrl, this.upstreamUrl].filter(Boolean)));
-      let lastError: Error | null = null;
-
-      for (const url of candidates) {
-        rmSync(partPath, { force: true });
-        this.update({
-          phase: 'downloading',
-          sourceUrl: url,
-          downloadedBytes: 0,
-          totalBytes: this.expectedSizeBytes,
-          percent: 0,
-          speedBps: 0,
-          error: null,
-        });
-
-        try {
-          await downloadSingleStream({
-            url,
-            destPath: partPath,
-            fetchFn: this.fetchFn,
-            stallTimeoutMs: this.stallTimeoutMs,
-            expectedSizeBytes: this.expectedSizeBytes,
-            onProgress: ({ downloadedBytes: dl, totalBytes: total, speedBps }) => {
-              const effectiveTotal = total > 0 ? total : this.expectedSizeBytes;
-              const percent =
-                effectiveTotal > 0 ? Math.min(99, Math.floor((dl / effectiveTotal) * 100)) : 0;
-              this.update({
-                phase: 'downloading',
-                downloadedBytes: dl,
-                totalBytes: effectiveTotal,
-                percent,
-                speedBps,
-              });
-            },
-          });
-
-          const finalSize = statSync(partPath).size;
+      await downloadVerifiedFile({
+        urls: [this.mirrorUrl, this.upstreamUrl],
+        destPath: pkgPath,
+        expectedSha256: this.expectedSha256,
+        expectedSizeBytes: this.expectedSizeBytes,
+        fetchFn: this.fetchFn,
+        stallTimeoutMs: this.stallTimeoutMs,
+        label: 'Apple Container installer',
+        onSourceSelected: ({ url, totalBytes }) =>
           this.update({
-            phase: 'verifying',
-            downloadedBytes: finalSize,
-            totalBytes: finalSize || this.expectedSizeBytes,
-            percent: 100,
-            speedBps: 0,
-          });
-
-          const actualSha = await computeFileSha256(partPath);
-          if (actualSha !== this.expectedSha256) {
-            rmSync(partPath, { force: true });
-            throw new Error(
-              `Apple Container installer checksum mismatch (expected ${this.expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
-            );
-          }
-
-          renameSync(partPath, pkgPath);
-          await this.openPkgFn(pkgPath);
-          this.update({
-            phase: 'opened',
-            pkgPath,
-            percent: 100,
+            phase: 'downloading',
+            sourceUrl: url,
+            downloadedBytes: 0,
+            totalBytes,
+            percent: 0,
             speedBps: 0,
             error: null,
-          });
-          return this.getSnapshot();
-        } catch (err) {
-          rmSync(partPath, { force: true });
-          lastError = err instanceof Error ? err : new Error(String(err));
-        }
-      }
+          }),
+        onProgress: ({ downloadedBytes, totalBytes, percent, speedBps }) =>
+          this.update({ phase: 'downloading', downloadedBytes, totalBytes, percent, speedBps }),
+        onVerifying: ({ source, downloadedBytes, totalBytes }) =>
+          this.update({
+            phase: 'verifying',
+            downloadedBytes,
+            totalBytes,
+            percent: 100,
+            speedBps: 0,
+            ...(source === 'cache' ? { pkgPath } : {}),
+          }),
+      });
 
-      throw lastError ?? new Error('Failed to download Apple Container installer');
+      await this.openPkgFn(pkgPath);
+      this.update({ phase: 'opened', pkgPath, percent: 100, speedBps: 0, error: null });
+      return this.getSnapshot();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.update({
