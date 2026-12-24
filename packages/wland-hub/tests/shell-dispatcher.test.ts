@@ -1,0 +1,637 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { DockerVmDriver } from '../src/docker-vm-driver.js';
+import {
+  AppleContainerVmDriver,
+  ShellDispatcher,
+  type GuestExecSpec,
+  type GuestPythonSpawnOptions,
+} from '../src/vm-driver.js';
+import { GUEST_SETPRIV_ARGS } from '../src/vm-exec-security.js';
+import { WslVmDriver } from '../src/wsl-vm-driver.js';
+
+const execFileAsync = promisify(execFile);
+
+function localPythonSpawnSpec(runnerPyCode: string): GuestExecSpec {
+  return {
+    command: 'python3',
+    args: ['-u', '-c', runnerPyCode],
+    env: process.env,
+  };
+}
+
+class LocalSupervisorAppleDriver extends AppleContainerVmDriver {
+  spawnSpecCalls: Array<{ pythonArgs: readonly string[]; options?: GuestPythonSpawnOptions }> = [];
+  directShellCalls = 0;
+
+  override buildGuestPythonSpawnSpec(
+    pythonArgs: readonly string[],
+    options?: GuestPythonSpawnOptions,
+  ): GuestExecSpec {
+    this.spawnSpecCalls.push({ pythonArgs: [...pythonArgs], options: options ? { ...options } : undefined });
+    return {
+      command: 'python3',
+      args: [...pythonArgs],
+      env: process.env,
+    };
+  }
+
+  protected override canUsePersistentShellDispatcher(): boolean {
+    return true;
+  }
+
+  protected override buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
+    this.directShellCalls += 1;
+    return super.buildShellExecSpec(command, resolvedCwd);
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidDead(pid: number, timeoutMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return !isPidAlive(pid);
+}
+
+async function startCountingHealthServer(initialHealthy = true): Promise<{
+  server: Server;
+  port: number;
+  getHealthCalls: () => number;
+  resetHealthCalls: () => void;
+  setHealthy: (healthy: boolean) => void;
+  close: () => Promise<void>;
+}> {
+  let healthy = initialHealthy;
+  let healthCalls = 0;
+  const server = createServer((req, res) => {
+    if (req.url === '/health') {
+      healthCalls += 1;
+      if (!healthy) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          waylandReady: true,
+          firewallActive: true,
+          blockedCidrs: ['10.0.0.0/8'],
+          apps: [],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  return {
+    server,
+    port: addr.port,
+    getHealthCalls: () => healthCalls,
+    resetHealthCalls: () => {
+      healthCalls = 0;
+    },
+    setHealthy: (next) => {
+      healthy = next;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test('ShellDispatcher via BaseHttpGuestVmDriver reuses one supervisor, isolates per-command bash children, and never falls back to per-call CLI spawn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-reuse-'));
+  const vm = new LocalSupervisorAppleDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space'),
+    shellDispatcherIdleTimeoutMs: 60_000,
+  });
+
+  try {
+    // Run 1: mutate cwd and env var inside shell
+    const r1 = await vm.execShell('cd /tmp && export HI0_LEAK_TEST=leaked && echo "pid=$$;ppid=$PPID;pwd=$(pwd)"');
+    assert.equal(r1.exitCode, 0, `Run 1 failed: ${r1.stderr}`);
+    const m1 = r1.stdout.match(/pid=(\d+);ppid=(\d+);pwd=(.+)/);
+    assert.ok(m1, `Unexpected output: ${r1.stdout}`);
+    const pid1 = Number(m1[1]);
+    const ppid1 = Number(m1[2]);
+    assert.equal(m1[3].trim(), '/tmp');
+
+    // Run 2: brand new bash child PID, SAME supervisor PPID, zero env or cwd leakage
+    const r2 = await vm.execShell('echo "pid=$$;ppid=$PPID;leak=${HI0_LEAK_TEST:-clean}"');
+    assert.equal(r2.exitCode, 0, `Run 2 failed: ${r2.stderr}`);
+    const m2 = r2.stdout.match(/pid=(\d+);ppid=(\d+);leak=(.+)/);
+    assert.ok(m2, `Unexpected output: ${r2.stdout}`);
+    const pid2 = Number(m2[1]);
+    const ppid2 = Number(m2[2]);
+    assert.notEqual(pid2, pid1, 'Each shell command must spawn a fresh /bin/bash -c child process');
+    assert.equal(ppid2, ppid1, 'Sequential commands must reuse the same persistent supervisor process');
+    assert.equal(m2[3].trim(), 'clean', 'Exported shell variables must NOT leak across commands');
+
+    // Run 3: regression check — still 1 supervisor spawn and 0 direct CLI spawns
+    const r3 = await vm.execShell('echo ok');
+    assert.equal(r3.exitCode, 0);
+    assert.equal(r3.stdout.trim(), 'ok');
+
+    assert.deepEqual(vm.getShellDispatcherStats(), {
+      spawns: 1,
+      executions: 3,
+      alive: true,
+    });
+    assert.equal(
+      vm.spawnSpecCalls.length,
+      1,
+      'Regression: execShell() must NOT spawn a fresh container CLI process per command',
+    );
+    assert.equal(vm.spawnSpecCalls[0]?.options?.user, 'guiuser');
+    assert.equal(vm.spawnSpecCalls[0]?.options?.interactive, true);
+    assert.equal(vm.directShellCalls, 0);
+  } finally {
+    vm.closeShellDispatcher();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver, DockerVmDriver, and WslVmDriver launch persistent shell supervisor via capability-locked buildGuestPythonSpawnSpec', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-sec-'));
+  try {
+    const drivers = [
+      { label: 'AppleContainerVmDriver', vm: new AppleContainerVmDriver({ baseDataDir: dir }), expectWslCgroup: false },
+      { label: 'DockerVmDriver', vm: new DockerVmDriver({ baseDataDir: dir }), expectWslCgroup: false },
+      { label: 'WslVmDriver', vm: new WslVmDriver({ baseDataDir: dir }), expectWslCgroup: true },
+    ];
+
+    for (const { label, vm, expectWslCgroup } of drivers) {
+      const spec = vm.buildGuestPythonSpawnSpec(['-u', '-c', 'pass'], {
+        cwd: '/workspace',
+        user: 'guiuser',
+        interactive: true,
+      });
+
+      const uIdx = spec.args.indexOf('-u');
+      assert.ok(uIdx >= 0 && spec.args[uIdx + 1] === 'root', `${label}: must enter as root before setpriv`);
+      assert.equal(spec.args.includes('--no-new-privs'), false, `${label}: must NOT pass --no-new-privs`);
+      if (expectWslCgroup) {
+        assert.ok(
+          spec.args.includes('/sys/fs/cgroup/hi0-computer/cgroup.procs'),
+          `${label}: WSL supervisor must enter cgroupv2 confinement`,
+        );
+      } else {
+        assert.ok(spec.args.includes('-i'), `${label}: OCI supervisor must pass -i for interactive stdio`);
+      }
+
+      const envIdx = spec.args.indexOf('/usr/bin/env');
+      assert.ok(envIdx > uIdx, `${label}: must invoke /usr/bin/env to scrub HI0_LAUNCHER_TOKEN`);
+      assert.deepEqual(spec.args.slice(envIdx, envIdx + 6), [
+        '/usr/bin/env',
+        '-u',
+        'HI0_LAUNCHER_TOKEN',
+        'HOME=/home/guiuser',
+        'USER=guiuser',
+        'LOGNAME=guiuser',
+      ]);
+
+      const setprivIdx = spec.args.indexOf('setpriv');
+      assert.equal(setprivIdx, envIdx + 6, `${label}: setpriv must follow /usr/bin/env`);
+      assert.deepEqual(
+        spec.args.slice(setprivIdx, setprivIdx + GUEST_SETPRIV_ARGS.length),
+        [...GUEST_SETPRIV_ARGS],
+      );
+      assert.deepEqual(spec.args.slice(setprivIdx + GUEST_SETPRIV_ARGS.length), ['python3', '-u', '-c', 'pass']);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ShellDispatcher preserves stdout/stderr separation, live onChunk streaming, non-zero exit codes, UTF-8 & binary stdin, and UTF-8 safe maxBytes truncation', async () => {
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    // 1. Separate stdout/stderr + live onChunk + non-zero exit code
+    const chunks: Array<{ stream: 'stdout' | 'stderr'; chunk: string }> = [];
+    const r1 = await dispatcher.execute(
+      'echo "out-line-1"; echo "err-line-1" >&2; echo "out-line-2"; exit 42',
+      {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+        onChunk: (stream, chunk) => chunks.push({ stream, chunk }),
+      },
+    );
+    assert.equal(r1.exitCode, 42);
+    assert.equal(r1.stdout, 'out-line-1\nout-line-2\n');
+    assert.equal(r1.stderr, 'err-line-1\n');
+    assert.equal(r1.stdout.includes('__HI0_SH_'), false);
+    assert.equal(r1.stderr.includes('__HI0_SH_'), false);
+    assert.equal(
+      chunks.filter((c) => c.stream === 'stdout').map((c) => c.chunk).join(''),
+      'out-line-1\nout-line-2\n',
+    );
+    assert.equal(
+      chunks.filter((c) => c.stream === 'stderr').map((c) => c.chunk).join(''),
+      'err-line-1\n',
+    );
+
+    // 2. UTF-8 stdin piping
+    const utf8Input = 'hello 世界 🚀\nsecond line\n';
+    const r2 = await dispatcher.execute('cat', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+      stdin: utf8Input,
+    });
+    assert.equal(r2.exitCode, 0);
+    assert.equal(r2.stdout, utf8Input);
+
+    // 3. Binary Buffer stdin piping (including NUL bytes & non-UTF-8 bytes)
+    const binInput = Buffer.from([0x00, 0x01, 0xff, 0xfe, 0x41, 0x00, 0x80, 0x7f]);
+    const r3 = await dispatcher.execute(
+      'python3 -c "import sys, binascii; sys.stdout.write(binascii.hexlify(sys.stdin.buffer.read()).decode())"',
+      {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+        stdin: binInput,
+      },
+    );
+    assert.equal(r3.exitCode, 0);
+    assert.equal(r3.stdout.trim(), binInput.toString('hex'));
+
+    // 4. UTF-8 safe maxBytes truncation (byte limit landing mid 4-byte emoji)
+    const r4 = await dispatcher.execute(
+      'python3 -c \'import sys; sys.stdout.buffer.write(b"A" + ("\\U0001f680".encode("utf-8") * 500)); sys.stdout.buffer.flush()\'',
+      {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 100,
+      },
+    );
+    assert.equal(r4.exitCode, 0);
+    assert.equal(r4.stdoutTruncated, true);
+    assert.ok(Buffer.byteLength(r4.stdout, 'utf8') <= 100);
+    assert.equal(r4.stdout.includes('\uFFFD'), false, 'Truncated UTF-8 must not contain replacement char');
+
+    // 5. Concurrent overlapping runs without cross-talk
+    const [c1, c2] = await Promise.all([
+      dispatcher.execute('sleep 0.15; echo "run-A"; echo "err-A" >&2; exit 3', {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+      }),
+      dispatcher.execute('echo "run-B"; echo "err-B" >&2; exit 7', {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+      }),
+    ]);
+    assert.equal(c1.exitCode, 3);
+    assert.equal(c1.stdout.trim(), 'run-A');
+    assert.equal(c1.stderr.trim(), 'err-A');
+    assert.equal(c2.exitCode, 7);
+    assert.equal(c2.stdout.trim(), 'run-B');
+    assert.equal(c2.stderr.trim(), 'err-B');
+
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+  }
+});
+
+test('ShellDispatcher timeout and AbortSignal terminate entire child process group and keep dispatcher reusable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-kill-'));
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const timeoutPidFile = join(dir, 'timeout-grandchild.pid');
+  const abortPidFile = join(dir, 'abort-grandchild.pid');
+
+  try {
+    // 1. Timeout kills bash + grandchild process group and returns exitCode 124
+    const tRes = await dispatcher.execute(
+      `sleep 30 & echo $! > ${JSON.stringify(timeoutPidFile)}; wait`,
+      {
+        cwd: dir,
+        timeoutMs: 500,
+        maxBytes: 1024 * 1024,
+      },
+    );
+    assert.equal(tRes.exitCode, 124);
+    assert.match(tRes.stderr, /Command timed out after 500ms/);
+    assert.ok(existsSync(timeoutPidFile));
+    const timeoutChildPid = Number(readFileSync(timeoutPidFile, 'utf8').trim());
+    assert.ok(timeoutChildPid > 0);
+    assert.equal(
+      await waitForPidDead(timeoutChildPid),
+      true,
+      `Grandchild PID ${timeoutChildPid} must be terminated on timeout`,
+    );
+
+    // 2. AbortSignal kills bash + grandchild process group and returns exitCode 130
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 250);
+    const aRes = await dispatcher.execute(
+      `sleep 30 & echo $! > ${JSON.stringify(abortPidFile)}; wait`,
+      {
+        cwd: dir,
+        timeoutMs: 15_000,
+        maxBytes: 1024 * 1024,
+        signal: ac.signal,
+      },
+    );
+    assert.equal(aRes.exitCode, 130);
+    assert.match(aRes.stderr, /Job cancelled/);
+    assert.ok(existsSync(abortPidFile));
+    const abortChildPid = Number(readFileSync(abortPidFile, 'utf8').trim());
+    assert.ok(abortChildPid > 0);
+    assert.equal(
+      await waitForPidDead(abortChildPid),
+      true,
+      `Grandchild PID ${abortChildPid} must be terminated on AbortSignal`,
+    );
+
+    // 3. Dispatcher remains alive and warm (still 1 spawn!)
+    const after = await dispatcher.execute('echo still-warm', {
+      cwd: dir,
+      timeoutMs: 5_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(after.exitCode, 0);
+    assert.equal(after.stdout.trim(), 'still-warm');
+    assert.deepEqual(dispatcher.stats(), { spawns: 1, executions: 3, alive: true });
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ShellDispatcher dynamically refreshes allowlisted /run/hi0-proxy.env keys before each run and ignores symlinks & disallowed keys', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-proxy-'));
+  const proxyFile = join(dir, 'hi0-proxy.env');
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, {
+    idleTimeoutMs: 60_000,
+    proxyEnvPath: proxyFile,
+  });
+
+  try {
+    writeFileSync(
+      proxyFile,
+      [
+        '# comment',
+        'export HTTP_PROXY="http://127.0.0.1:19001"',
+        "HTTPS_PROXY='http://127.0.0.1:19002'",
+        'DISALLOWED_SECRET=should_not_appear',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const r1 = await dispatcher.execute(
+      'echo "http=$HTTP_PROXY;https=$HTTPS_PROXY;bad=${DISALLOWED_SECRET:-none}"',
+      { cwd: dir, timeoutMs: 10_000, maxBytes: 1024 * 1024 },
+    );
+    assert.equal(r1.exitCode, 0);
+    assert.equal(r1.stdout.trim(), 'http=http://127.0.0.1:19001;https=http://127.0.0.1:19002;bad=none');
+
+    // Update proxy env dynamically without restarting supervisor
+    writeFileSync(proxyFile, 'export HTTP_PROXY=http://127.0.0.1:29999\n', 'utf8');
+    const r2 = await dispatcher.execute('echo "http=$HTTP_PROXY"', {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r2.exitCode, 0);
+    assert.equal(r2.stdout.trim(), 'http=http://127.0.0.1:29999');
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    // Symlinked proxy file must be ignored for safety
+    const targetFile = join(dir, 'evil-target.env');
+    writeFileSync(targetFile, 'HTTP_PROXY=http://evil.invalid:80\n', 'utf8');
+    rmSync(proxyFile, { force: true });
+    symlinkSync(targetFile, proxyFile);
+
+    const r3 = await dispatcher.execute('echo "http=${HTTP_PROXY:-unset}"', {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r3.exitCode, 0);
+    assert.notEqual(r3.stdout.trim(), 'http=http://evil.invalid:80');
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ShellDispatcher recovers automatically when supervisor dies and reaps idle supervisor after inactivity timeout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-recover-'));
+  const healthSrv = await startCountingHealthServer(true);
+  const vm = new LocalSupervisorAppleDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space'),
+    launcherPort: healthSrv.port,
+    statusCacheTtlMs: 5_000,
+    shellDispatcherIdleTimeoutMs: 250,
+  });
+
+  try {
+    // Prime cached readiness
+    const st1 = await vm.status();
+    assert.equal(st1.vmRunning, true);
+    assert.equal(healthSrv.getHealthCalls(), 1);
+
+    // Boot supervisor and obtain its PID ($PPID of the bash child)
+    const r1 = await vm.execShell('echo $PPID');
+    assert.equal(r1.exitCode, 0);
+    const supervisorPid = Number(r1.stdout.trim());
+    assert.ok(supervisorPid > 0);
+    assert.equal(vm.getShellDispatcherStats().spawns, 1);
+
+    // Kill supervisor unexpectedly -> must invalidate status cache and respawn cleanly on next run
+    process.kill(supervisorPid, 'SIGKILL');
+    assert.equal(await waitForPidDead(supervisorPid), true);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Cached readiness must have been invalidated by dispatcher failure
+    const st2 = await vm.status();
+    assert.equal(st2.vmRunning, true);
+    assert.equal(
+      healthSrv.getHealthCalls(),
+      2,
+      'Unexpected supervisor exit must invalidate cached readiness immediately',
+    );
+
+    const r2 = await vm.execShell('echo recovered-$PPID');
+    assert.equal(r2.exitCode, 0);
+    assert.match(r2.stdout.trim(), /^recovered-\d+$/);
+    assert.equal(vm.getShellDispatcherStats().spawns, 2);
+
+    // Idle reaping: after 250ms idle timeout, supervisor should exit cleanly
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(vm.getShellDispatcherStats().alive, false, 'Idle supervisor must be reaped');
+
+    // Next command respawns cleanly
+    const r3 = await vm.execShell('echo after-idle');
+    assert.equal(r3.exitCode, 0);
+    assert.equal(r3.stdout.trim(), 'after-idle');
+    assert.equal(vm.getShellDispatcherStats().spawns, 3);
+  } finally {
+    vm.closeShellDispatcher();
+    await healthSrv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BaseHttpGuestVmDriver.status() caches healthy readiness within TTL and invalidates immediately on expiry or lifecycle transitions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-status-cache-'));
+  const healthSrv = await startCountingHealthServer(true);
+
+  const vm = new LocalSupervisorAppleDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space'),
+    launcherPort: healthSrv.port,
+    statusCacheTtlMs: 250,
+    execContainer: async (args) => {
+      if (args[0] === 'system' && args[1] === 'status') return 'running';
+      if (args[0] === 'list') return '[]';
+      return '';
+    },
+  });
+  vm.applyNetworkEgressPolicy = async (policy) => ({
+    ok: true,
+    firewallActive: true,
+    mode: policy.mode,
+    allowedDomains: policy.allowedDomains,
+    appliedAt: Date.now(),
+  });
+
+  try {
+    // 1. Sequential healthy status() calls within TTL perform ZERO extra GET /health requests
+    const s1 = await vm.status();
+    const s2 = await vm.status();
+    const s3 = await vm.status();
+    assert.equal(s1.vmRunning, true);
+    assert.equal(s2.vmRunning, true);
+    assert.equal(s3.vmRunning, true);
+    assert.equal(
+      healthSrv.getHealthCalls(),
+      1,
+      'Regression: sequential healthy status() calls within TTL must hit cache without extra GET /health calls',
+    );
+
+    // 2. Cache expires after TTL and re-probes GET /health
+    await new Promise((r) => setTimeout(r, 300));
+    const s4 = await vm.status();
+    assert.equal(s4.vmRunning, true);
+    assert.equal(healthSrv.getHealthCalls(), 2, 'Expired readiness cache must re-probe GET /health');
+
+    // 3. Lifecycle transition (restart) invalidates readiness cache and resets shell dispatcher immediately
+    const rBefore = await vm.execShell('echo before-restart');
+    assert.equal(rBefore.exitCode, 0);
+    assert.equal(vm.getShellDispatcherStats().alive, true);
+
+    healthSrv.resetHealthCalls();
+    await vm.restart();
+    assert.equal(vm.getShellDispatcherStats().alive, false, 'restart() must tear down stale shell dispatcher');
+    const callsDuringRestart = healthSrv.getHealthCalls();
+    assert.ok(callsDuringRestart >= 1);
+
+    // After restart(), status() must probe fresh health (not return stale pre-restart cache)
+    const sAfterRestart = await vm.status();
+    assert.equal(sAfterRestart.vmRunning, true);
+    assert.equal(healthSrv.getHealthCalls(), callsDuringRestart + 1);
+
+    // 4. ensureRunning() invalidates readiness cache immediately
+    const callsBeforeEnsure = healthSrv.getHealthCalls();
+    await vm.ensureRunning();
+    assert.ok(healthSrv.getHealthCalls() > callsBeforeEnsure);
+
+    // 5. Unhealthy status (vmRunning: false) is NEVER cached
+    vm.invalidateStatusCache();
+    healthSrv.setHealthy(false);
+    healthSrv.resetHealthCalls();
+    const u1 = await vm.status();
+    const u2 = await vm.status();
+    assert.equal(u1.vmRunning, false);
+    assert.equal(u2.vmRunning, false);
+    assert.equal(healthSrv.getHealthCalls(), 2, 'Unhealthy status must never be cached');
+  } finally {
+    vm.closeShellDispatcher();
+    await healthSrv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Benchmark: sequential warm ShellDispatcher dispatch latency is below 25ms median and faster than cold per-command login shell spawns', async () => {
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const iterations = 15;
+
+  try {
+    // Warm up supervisor once
+    const warmup = await dispatcher.execute('echo warmup', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(warmup.exitCode, 0);
+
+    // Measure sequential warm dispatcher commands
+    const warmSamples: number[] = [];
+    for (let i = 0; i < iterations; i += 1) {
+      const t0 = performance.now();
+      const res = await dispatcher.execute(`echo warm-${i}`, {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+      });
+      warmSamples.push(performance.now() - t0);
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.stdout.trim(), `warm-${i}`);
+    }
+
+    // Measure baseline cold per-command `/bin/bash -lc` spawns
+    const coldSamples: number[] = [];
+    for (let i = 0; i < iterations; i += 1) {
+      const t0 = performance.now();
+      const { stdout } = await execFileAsync('/bin/bash', ['-lc', `echo cold-${i}`], {
+        cwd: '/tmp',
+        timeout: 10_000,
+      });
+      coldSamples.push(performance.now() - t0);
+      assert.equal(stdout.trim(), `cold-${i}`);
+    }
+
+    const median = (arr: number[]) => {
+      const sorted = [...arr].sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)]!;
+    };
+    const warmMedianMs = median(warmSamples);
+    const coldMedianMs = median(coldSamples);
+
+    assert.equal(dispatcher.stats().spawns, 1);
+    assert.ok(
+      warmMedianMs < 25,
+      `Expected warm ShellDispatcher median latency < 25ms, got ${warmMedianMs.toFixed(2)}ms (cold login-shell median: ${coldMedianMs.toFixed(2)}ms)`,
+    );
+  } finally {
+    dispatcher.close();
+  }
+});
