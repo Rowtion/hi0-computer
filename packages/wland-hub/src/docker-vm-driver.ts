@@ -1,13 +1,9 @@
-import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { promisify } from 'node:util';
-import { getDefaultGuestArch } from './platform.js';
+import { execHostCommand, getDefaultGuestArch } from './platform.js';
 import {
   BaseOciContainerVmDriver,
   type VmDriverOptions,
 } from './vm-driver.js';
-
-const execFileAsync = promisify(execFile);
 
 export type DockerExecFn = (args: string[], timeoutMs?: number) => Promise<string>;
 
@@ -26,6 +22,7 @@ export interface DockerVmDriverOptions extends VmDriverOptions {
 export class DockerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime: 'docker' | 'podman';
   readonly cliBin: 'docker' | 'podman';
+  readonly supportsGzipArchive = true as const;
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['rm', '-f'] as const;
   private readonly execCliFn: DockerExecFn;
@@ -40,7 +37,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     this.execCliFn =
       options.execCli ??
       (async (args, timeoutMs = 60_000) => {
-        const { stdout } = await execFileAsync(this.cliBin, args, {
+        const { stdout } = await execHostCommand(this.cliBin, args, {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,

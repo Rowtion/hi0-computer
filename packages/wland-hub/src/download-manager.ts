@@ -8,9 +8,8 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs';
-import { open as fsOpen } from 'node:fs/promises';
+import { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
 
@@ -129,7 +128,7 @@ function parseContentRangeTotal(header: string | null): number | null {
  */
 export async function downloadSingleStream(
   options: DownloadSingleStreamOptions,
-): Promise<{ downloadedBytes: number; totalBytes: number }> {
+): Promise<{ downloadedBytes: number; totalBytes: number; sha256?: string }> {
   const fetchFn = options.fetchFn ?? fetch;
   const stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
   const expectedSize = options.expectedSizeBytes ?? 0;
@@ -294,6 +293,10 @@ export async function downloadSingleStream(
     res.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
   );
 
+  // Compute SHA-256 inline for fresh full-file streams (byte 0 -> EOF).
+  // Resumed partial streams omit inline digest so callers fall back to computeFileSha256.
+  const inlineHash = !isPartial ? createHash('sha256') : null;
+
   let downloaded = writeStartOffset;
   let windowStartMs = Date.now();
   let windowStartBytes = downloaded;
@@ -322,6 +325,7 @@ export async function downloadSingleStream(
 
       nodeReadable.on('data', (chunk: Buffer) => {
         resetStallTimer();
+        inlineHash?.update(chunk);
         downloaded += chunk.length;
         const now = Date.now();
         if (
@@ -359,7 +363,8 @@ export async function downloadSingleStream(
       resetStallTimer();
       nodeReadable.pipe(fileStream);
     });
-    return { downloadedBytes: downloaded, totalBytes };
+    const sha256 = inlineHash ? inlineHash.digest('hex').toLowerCase() : undefined;
+    return { downloadedBytes: downloaded, totalBytes, ...(sha256 ? { sha256 } : {}) };
   } catch (err) {
     if (!resume) {
       rmSync(options.destPath, { force: true });
@@ -458,21 +463,45 @@ export async function downloadParallelRanges(
     }
   }
 
-  const saveMeta = (completed = false) => {
-    try {
-      writeFileSync(
-        metaPath,
-        JSON.stringify({
-          url: options.url,
-          totalBytes,
-          chunkSize,
-          done: [...completedSet],
-          ...(completed ? { completed: true } : {}),
-        }),
-        'utf8',
-      );
-    } catch {
-      // Non-fatal
+  const META_SAVE_INTERVAL_MS = 1_000;
+  let lastMetaSaveMs = 0;
+  let metaDirty = false;
+  let metaWriteChain: Promise<void> = Promise.resolve();
+  let metaWritePending = false;
+
+  const enqueueMetaWrite = (completed: boolean): Promise<void> => {
+    const payload = JSON.stringify({
+      url: options.url,
+      totalBytes,
+      chunkSize,
+      done: [...completedSet],
+      ...(completed ? { completed: true } : {}),
+    });
+    lastMetaSaveMs = Date.now();
+    metaDirty = false;
+    metaWritePending = true;
+    metaWriteChain = metaWriteChain
+      .then(() => fsWriteFile(metaPath, payload, 'utf8'))
+      .catch(() => {
+        // Non-fatal
+      })
+      .finally(() => {
+        metaWritePending = false;
+      });
+    return metaWriteChain;
+  };
+
+  const scheduleSaveMeta = () => {
+    metaDirty = true;
+    if (metaWritePending) return;
+    if (Date.now() - lastMetaSaveMs < META_SAVE_INTERVAL_MS) return;
+    void enqueueMetaWrite(false);
+  };
+
+  const flushSaveMeta = async (completed = false): Promise<void> => {
+    await metaWriteChain;
+    if (completed || metaDirty) {
+      await enqueueMetaWrite(completed);
     }
   };
 
@@ -492,7 +521,7 @@ export async function downloadParallelRanges(
     existsSync(options.destPath) &&
     statSync(options.destPath).size === totalBytes
   ) {
-    saveMeta(true);
+    await flushSaveMeta(true);
     options.onProgress?.({
       downloadedBytes: totalBytes,
       totalBytes,
@@ -513,7 +542,8 @@ export async function downloadParallelRanges(
       await fh.truncate(totalBytes);
       completedSet.clear();
       completedBytes = 0;
-      saveMeta();
+      metaDirty = true;
+      await flushSaveMeta(false);
     }
 
     const pendingChunks: number[] = [];
@@ -613,7 +643,7 @@ export async function downloadParallelRanges(
           inFlightBytes.delete(chunkIdx);
           completedSet.add(chunkIdx);
           completedBytes += expectedLen;
-          saveMeta();
+          scheduleSaveMeta();
           emitProgress();
           return;
         } catch (err) {
@@ -655,11 +685,11 @@ export async function downloadParallelRanges(
     }
 
     if (fatalError) {
+      await flushSaveMeta(false);
       throw fatalError;
     }
 
-    await fh.sync().catch(() => undefined);
-    saveMeta(true);
+    await flushSaveMeta(true);
     emitProgress(true);
     return true;
   } finally {
@@ -721,12 +751,16 @@ export async function downloadVerifiedFile(
         expectedSizeBytes,
         onProgress,
       };
+      let inlineSha256: string | undefined;
+      let inlineBytes = 0;
       const usedParallel = options.parallel
         ? await downloadParallelRanges({ ...common, ...options.parallel })
         : false;
       if (!usedParallel) {
         cleanupPart();
-        await downloadSingleStream(common);
+        const streamRes = await downloadSingleStream(common);
+        inlineSha256 = streamRes.sha256;
+        inlineBytes = streamRes.downloadedBytes;
       }
 
       const finalSize = statSync(partPath).size;
@@ -737,7 +771,8 @@ export async function downloadVerifiedFile(
         totalBytes: finalSize || expectedSizeBytes,
       });
 
-      const actualSha = await computeFileSha256(partPath);
+      const actualSha =
+        inlineSha256 && finalSize === inlineBytes ? inlineSha256 : await computeFileSha256(partPath);
       if (actualSha !== expectedSha256) {
         throw new Error(
           `${label} checksum mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,

@@ -6,6 +6,112 @@ export const GUEST_USER_NAME = 'guiuser';
 export const GUEST_USER_HOME = '/home/guiuser';
 const GUEST_USER_DROPPED_CAPS = '-net_admin,-net_raw,-sys_admin';
 export const DEFAULT_WSL_CGROUP_PATH = '/hi0-computer';
+const GUEST_SHELL_PGID_DIR = '/run/hi0-gui/shell-pgids';
+
+const SHELL_EXEC_TOKEN_RE = /^[a-f0-9]{8,64}$/;
+
+/**
+ * Validate a per-execution shell token before embedding it in a guest PGID path.
+ */
+export function isValidShellExecToken(token: string): boolean {
+  return SHELL_EXEC_TOKEN_RE.test(token);
+}
+
+/**
+ * Resolve the per-execution PGID file path inside the guest runtime directory.
+ */
+export function getGuestShellPgidFilePath(
+  execToken: string,
+  pgidDir: string = GUEST_SHELL_PGID_DIR,
+): string {
+  if (!isValidShellExecToken(execToken)) {
+    throw new Error(`Invalid shell execution token: ${execToken}`);
+  }
+  const cleanDir = pgidDir.replace(/\/+$/, '') || GUEST_SHELL_PGID_DIR;
+  return `${cleanDir}/${execToken}.pgid`;
+}
+
+const GUEST_TRACKED_SHELL_WRAPPER_SH = [
+  'pgid_dir="$1"; pgid_file="$2"; cmd="$3";',
+  'mkdir -p -m 0700 "$pgid_dir" 2>/dev/null || true;',
+  'tmp_file="${pgid_file}.tmp.$$";',
+  'if printf "%s\\n" "$$" > "$tmp_file" 2>/dev/null; then',
+  '  mv -f "$tmp_file" "$pgid_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true;',
+  'fi;',
+  'done=0;',
+  'cleanup() { rm -f "$tmp_file" 2>/dev/null || true; [ "$done" = 1 ] && rm -f "$pgid_file" 2>/dev/null || true; };',
+  'trap cleanup EXIT;',
+  '/bin/bash -lc "$cmd";',
+  'rc=$?;',
+  'done=1;',
+  'cleanup;',
+  'exit "$rc"',
+].join(' ');
+
+const GUEST_SHELL_PGID_KILL_SH = [
+  'pgid_file="$1";',
+  'wait_i=0;',
+  'while [ ! -f "$pgid_file" ] && [ "$wait_i" -lt 4 ]; do',
+  '  sleep 0.05 2>/dev/null || break;',
+  '  wait_i=$((wait_i + 1));',
+  'done;',
+  '[ -f "$pgid_file" ] && [ ! -L "$pgid_file" ] || exit 0;',
+  'pgid="$(tr -d "[:space:]" < "$pgid_file" 2>/dev/null || true)";',
+  'case "$pgid" in',
+  '  ""|0*|*[!0-9]*) rm -f "$pgid_file" 2>/dev/null || true; exit 0 ;;',
+  'esac;',
+  'if [ "$pgid" -le 1 ] 2>/dev/null; then',
+  '  rm -f "$pgid_file" 2>/dev/null || true;',
+  '  exit 0;',
+  'fi;',
+  'kill -TERM -"$pgid" 2>/dev/null || true;',
+  'i=0;',
+  'while [ "$i" -lt 8 ]; do',
+  '  kill -0 -"$pgid" 2>/dev/null || break;',
+  '  sleep 0.05 2>/dev/null || sleep 1;',
+  '  i=$((i + 1));',
+  'done;',
+  'kill -KILL -"$pgid" 2>/dev/null || true;',
+  'rm -f "$pgid_file" 2>/dev/null || true',
+].join(' ');
+
+/**
+ * Build the capability-locked guest shell argv that runs `/bin/bash -lc` inside
+ * a new POSIX session & process group (`setsid -w`), records the guest PGID in
+ * a `guiuser`-owned per-execution file, and removes that file on normal exit.
+ */
+export function buildGuestTrackedShellArgv(
+  command: string,
+  execToken: string,
+  pgidDir: string = GUEST_SHELL_PGID_DIR,
+): string[] {
+  const pgidFile = getGuestShellPgidFilePath(execToken, pgidDir);
+  const cleanDir = pgidDir.replace(/\/+$/, '') || GUEST_SHELL_PGID_DIR;
+  return [
+    'setsid',
+    '-w',
+    '/bin/sh',
+    '-c',
+    GUEST_TRACKED_SHELL_WRAPPER_SH,
+    'hi0-shell-exec',
+    cleanDir,
+    pgidFile,
+    command,
+  ];
+}
+
+/**
+ * Build the out-of-band guest argv that validates the recorded PGID (`> 1`),
+ * delivers `SIGTERM` and then `SIGKILL` to the negative PGID, and removes the
+ * per-execution PGID file.
+ */
+export function buildGuestShellKillArgv(
+  execToken: string,
+  pgidDir: string = GUEST_SHELL_PGID_DIR,
+): string[] {
+  const pgidFile = getGuestShellPgidFilePath(execToken, pgidDir);
+  return ['/bin/sh', '-c', GUEST_SHELL_PGID_KILL_SH, 'hi0-shell-kill', pgidFile];
+}
 
 /**
  * Plan A capability-locked user transition argv executed from container root.
