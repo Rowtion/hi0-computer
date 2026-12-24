@@ -11,7 +11,7 @@ on:
       build_runtime_image:
         description: 'Build & export linux/amd64 runtime image (WSL2 rootfs + OCI tar)'
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -147,9 +147,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [test-container]
-    if: github.event_name != 'pull_request' || github.event.inputs.build_runtime_image == 'true'
-    permissions:
-      contents: write
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)
     steps:
       - uses: actions/checkout@v4
 
@@ -229,16 +227,17 @@ jobs:
           PY
           cat dist/release/runtime/v1/manifest.json
 
-      - name: Publish amd64 runtime mirror on manual dispatch
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload runtime-v1-amd64 \
-            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz \
-            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar \
-            dist/release/runtime/v1/manifest.json \
-            --clobber
+      - name: Upload linux/amd64 runtime release assets artifact
+        if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi0-runtime-linux-amd64-release-assets
+          path: |
+            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar
+            dist/release/runtime/v1/manifest.json
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Upload linux/amd64 runtime manifest artifact
         uses: actions/upload-artifact@v4
@@ -247,3 +246,70 @@ jobs:
           path: dist/release/runtime/v1/manifest.json
           retention-days: 3
           if-no-files-found: error
+
+  publish-runtime-amd64:
+    name: Publish Linux amd64 Runtime Release Assets
+    runs-on: ubuntu-latest
+    needs: [build-runtime-amd64]
+    if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
+    permissions:
+      contents: write
+    steps:
+      - name: Download linux/amd64 runtime release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: hi0-runtime-linux-amd64-release-assets
+          path: release-assets
+
+      - name: Verify SHA-256 checksums against manifest.json
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+
+          asset_dir = "release-assets"
+          manifest_path = os.path.join(asset_dir, "manifest.json")
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          platforms = manifest.get("platforms") or {}
+          expected_assets = {
+              "linux/amd64:oci": "hi0-runtime-v1-amd64.tar",
+              "linux/amd64:wsl-rootfs": "hi0-runtime-v1-amd64-rootfs.tar.gz",
+          }
+
+          for platform_key, filename in expected_assets.items():
+              entry = platforms.get(platform_key)
+              assert isinstance(entry, dict), f"missing {platform_key} in manifest.json"
+              expected_sha = entry.get("sha256")
+              assert isinstance(expected_sha, str) and len(expected_sha) == 64, (
+                  f"invalid sha256 for {platform_key}"
+              )
+              file_path = os.path.join(asset_dir, filename)
+              assert os.path.isfile(file_path), f"missing asset file {file_path}"
+              h = hashlib.sha256()
+              with open(file_path, "rb") as af:
+                  for chunk in iter(lambda: af.read(1024 * 1024), b""):
+                      h.update(chunk)
+              actual_sha = h.hexdigest()
+              assert actual_sha == expected_sha, (
+                  f"SHA-256 mismatch for {filename}: expected {expected_sha}, got {actual_sha}"
+              )
+              expected_size = entry.get("sizeBytes")
+              if expected_size is not None:
+                  actual_size = os.path.getsize(file_path)
+                  assert actual_size == expected_size, (
+                      f"Size mismatch for {filename}: expected {expected_size}, got {actual_size}"
+                  )
+              print(f"Verified {filename} ({platform_key}): sha256={actual_sha}")
+          PY
+
+      - name: Publish amd64 runtime mirror to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload runtime-v1-amd64 \
+            --repo "${GITHUB_REPOSITORY}" \
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz \
+            release-assets/hi0-runtime-v1-amd64.tar \
+            release-assets/manifest.json \
+            --clobber
