@@ -1717,7 +1717,7 @@ export function SpiritOrbDock({
   );
 
   const handleSubmit = useCallback(
-    (ev?: React.FormEvent) => {
+    (ev?: React.SubmitEvent<HTMLFormElement>) => {
       ev?.preventDefault();
       submitWithMode();
     },

@@ -1,7 +1,7 @@
 "use client";
 
-import { forwardRef, useId, useState } from "react";
-import type { InputHTMLAttributes } from "react";
+import { useId, useState } from "react";
+import type { InputHTMLAttributes, Ref } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import styles from "./password-field.module.css";
 
@@ -11,23 +11,21 @@ export interface PasswordFieldProps extends Omit<InputHTMLAttributes<HTMLInputEl
   error?: string;
   revealAriaLabel?: string;
   concealAriaLabel?: string;
+  ref?: Ref<HTMLInputElement>;
 }
 
-export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
-  function PasswordField(
-    {
-      label,
-      description,
-      error,
-      revealAriaLabel = "Show secret",
-      concealAriaLabel = "Hide secret",
-      id,
-      className,
-      disabled,
-      ...props
-    },
-    ref,
-  ) {
+export function PasswordField({
+  label,
+  description,
+  error,
+  revealAriaLabel = "Show secret",
+  concealAriaLabel = "Hide secret",
+  id,
+  className,
+  disabled,
+  ref,
+  ...props
+}: PasswordFieldProps) {
     const generatedId = useId();
     const controlId = id ?? generatedId;
     const [revealed, setRevealed] = useState(false);
@@ -82,7 +80,4 @@ export const PasswordField = forwardRef<HTMLInputElement, PasswordFieldProps>(
         ) : null}
       </div>
     );
-  },
-);
-
-PasswordField.displayName = "PasswordField";
+}
