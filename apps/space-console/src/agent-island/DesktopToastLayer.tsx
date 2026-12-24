@@ -60,6 +60,7 @@ export function DesktopToastLayer({
   return (
     <div
       className="hi0-di-toast-tray arc-ui"
+      role="region"
       data-offset={topBarOffset}
       aria-live="polite"
       aria-label={t('desktop.notifications.aria')}

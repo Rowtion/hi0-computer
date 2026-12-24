@@ -41,6 +41,7 @@
   --radius-xl: 20px;
   --radius-pill: 9999px;
 
+  --hi0-target-min: 24px;
   --hi0-control-h-sm: 28px;
   --hi0-control-h-md: 32px;
   --hi0-control-h-lg: 36px;
@@ -61,6 +62,9 @@
 
   --hi0-iridescent: linear-gradient(120deg, #42b9ff 0%, #7f9cff 28%, #d78bf9 56%, #f89ec4 80%, #66d2ff 100%);
   --hi0-glass-blur: 0px;
+
+  --hi0-focus-ring-width: 2px;
+  --hi0-focus-ring-offset: 2px;
 
   color-scheme: light;
   /* Hi0 Canonical Semantic Tokens (light) */
@@ -86,6 +90,7 @@
   --hi0-accent-text: #1868C4;
   --hi0-accent-soft: #EDF4FE;
   --hi0-accent-on: #FFFFFF;
+  --hi0-focus-ring: #1868C4;
   --hi0-success: #126E35;
   --hi0-success-soft: rgba(22, 128, 63, 0.11);
   --hi0-warning: #914F06;
@@ -155,6 +160,7 @@
   --hi0-accent-text: #58A0F8;
   --hi0-accent-soft: rgba(120, 186, 248, 0.14);
   --hi0-accent-on: #FFFFFF;
+  --hi0-focus-ring: #2474DB;
   --hi0-success: #2BC268;
   --hi0-success-soft: rgba(43, 194, 104, 0.14);
   --hi0-warning: #F2A63B;
@@ -225,6 +231,7 @@
   --hi0-accent-text: #58A0F8;
   --hi0-accent-soft: rgba(120, 186, 248, 0.14);
   --hi0-accent-on: #FFFFFF;
+  --hi0-focus-ring: #2474DB;
   --hi0-success: #2BC268;
   --hi0-success-soft: rgba(43, 194, 104, 0.14);
   --hi0-warning: #F2A63B;
@@ -294,6 +301,7 @@
   --hi0-accent-text: #1868C4;
   --hi0-accent-soft: #EDF4FE;
   --hi0-accent-on: #FFFFFF;
+  --hi0-focus-ring: #1868C4;
   --hi0-success: #126E35;
   --hi0-success-soft: rgba(22, 128, 63, 0.11);
   --hi0-warning: #914F06;
@@ -379,7 +387,8 @@
   --border: rgba(17, 19, 24, 0.46);
   --border-subtle: rgba(17, 19, 24, 0.045);
   --border-strong: rgba(17, 19, 24, 0.64);
-  --focus-ring: #1868C4;
+  --focus-ring: var(--hi0-focus-ring, #1868C4);
+  --focus-outline: var(--hi0-focus-ring, #1868C4);
   --font-display: var(--hi0-font-display);
   --font-body: var(--font-ui);
   --danger: #B52C2C;
@@ -419,7 +428,8 @@
   --border: rgba(196, 226, 248, 0.42);
   --border-subtle: rgba(196, 226, 248, 0.045);
   --border-strong: rgba(196, 226, 248, 0.62);
-  --focus-ring: #2474DB;
+  --focus-ring: var(--hi0-focus-ring, #2474DB);
+  --focus-outline: var(--hi0-focus-ring, #2474DB);
   --font-display: var(--hi0-font-display);
   --font-body: var(--font-ui);
   --danger: #F06A6A;
@@ -460,7 +470,8 @@
   --border: rgba(196, 226, 248, 0.42);
   --border-subtle: rgba(196, 226, 248, 0.045);
   --border-strong: rgba(196, 226, 248, 0.62);
-  --focus-ring: #2474DB;
+  --focus-ring: var(--hi0-focus-ring, #2474DB);
+  --focus-outline: var(--hi0-focus-ring, #2474DB);
   --font-display: var(--hi0-font-display);
   --font-body: var(--font-ui);
   --danger: #F06A6A;
@@ -500,7 +511,8 @@
   --border: rgba(17, 19, 24, 0.46);
   --border-subtle: rgba(17, 19, 24, 0.045);
   --border-strong: rgba(17, 19, 24, 0.64);
-  --focus-ring: #1868C4;
+  --focus-ring: var(--hi0-focus-ring, #1868C4);
+  --focus-outline: var(--hi0-focus-ring, #1868C4);
   --font-display: var(--hi0-font-display);
   --font-body: var(--font-ui);
   --danger: #B52C2C;

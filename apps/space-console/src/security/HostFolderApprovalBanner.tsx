@@ -1,7 +1,7 @@
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Check, FolderGit2, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { Button, motionTokens } from '../ui';
+import { Button, motionTokens, useLiveAnnouncer } from '../ui';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
@@ -28,6 +28,7 @@ export function HostFolderApprovalBanner({
   onResolved,
 }: HostFolderApprovalBannerProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const reduced = useReducedMotion();
@@ -37,8 +38,20 @@ export function HostFolderApprovalBanner({
   useEffect(() => {
     if (current?.id) {
       window.hi0Native?.requestAttention?.();
+      const titleText = `${current.client ? `${current.client} · ` : ''}${t('security.folderApproval.title', { name: current.name })}`;
+      const queueText = pending.length > 1 ? ` (1/${pending.length})` : '';
+      announce(`${titleText} — ${current.hostPath}${queueText}`, {
+        politeness: 'assertive',
+        dedupeKey: `folder-approval:${current.id}`,
+      });
     }
-  }, [current?.id]);
+  }, [announce, current?.id, current?.client, current?.name, current?.hostPath, pending.length, t]);
+
+  useEffect(() => {
+    if (error) {
+      announce(error, { politeness: 'assertive' });
+    }
+  }, [announce, error]);
 
   async function handleDecision(decision: 'allow' | 'deny') {
     if (!current || resolvingId === current.id) return;
@@ -78,6 +91,11 @@ export function HostFolderApprovalBanner({
           role="alertdialog"
           aria-modal="false"
           aria-labelledby="hi0-folder-approval-title"
+          aria-describedby={
+            pending.length > 1
+              ? 'hi0-folder-approval-path hi0-folder-approval-count'
+              : 'hi0-folder-approval-path'
+          }
           initial={reduced ? { opacity: 0 } : { opacity: 0, y: -12, scale: 0.96 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={
@@ -113,16 +131,19 @@ export function HostFolderApprovalBanner({
                   {t('security.folderApproval.title', { name: current.name })}
                 </span>
                 <span
+                  id="hi0-folder-approval-path"
                   className="hi0-handoff-bar__target hi0-handoff-bar__target--static"
                   title={current.hostPath}
                 >
                   <span>{current.hostPath}</span>
                 </span>
                 {pending.length > 1 ? (
-                  <span className="hi0-handoff-bar__count">1/{pending.length}</span>
+                  <span id="hi0-folder-approval-count" className="hi0-handoff-bar__count">
+                    1/{pending.length}
+                  </span>
                 ) : null}
                 {error ? (
-                  <span className="hi0-handoff-bar__error" role="alert">
+                  <span className="hi0-handoff-bar__error">
                     {error}
                   </span>
                 ) : null}

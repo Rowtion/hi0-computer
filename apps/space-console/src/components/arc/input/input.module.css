@@ -1,12 +1,12 @@
 /* Hi0 HIG 2.0 Input — 32px desktop height, 8px radius, Cloud & Abyss parity */
 .field { display: grid; min-width: 0; }
 .label { margin-bottom: 6px; color: var(--hi0-ink, var(--foreground)); font-size: var(--text-control, 13px); font-weight: 500; line-height: var(--leading-body); }
-.input { width: 100%; min-height: var(--control-height-md, 32px); padding: 0 11px; border: 1px solid var(--hi0-border, var(--border)); border-radius: var(--radius-control, 8px); background: var(--hi0-control, var(--surface)); color: var(--hi0-ink, var(--foreground)); font: inherit; font-size: var(--text-control, 13px); line-height: var(--leading-body); letter-spacing: var(--tracking-body); outline: none; transition: border-color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard); }
+.input { width: 100%; min-height: var(--control-height-md, 32px); padding: 0 11px; border: 1px solid var(--hi0-border, var(--border)); border-radius: var(--radius-control, 8px); background: var(--hi0-control, var(--surface)); color: var(--hi0-ink, var(--foreground)); font: inherit; font-size: var(--text-control, 13px); line-height: var(--leading-body); letter-spacing: var(--tracking-body); transition: border-color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard); }
 .input::placeholder { color: var(--hi0-ink-tertiary, var(--text-muted)); }
 @media (hover: hover) and (pointer: fine) { .input:hover:not(:disabled, [aria-invalid="true"]) { border-color: var(--hi0-border-strong, var(--border-strong)); } }
-.input:focus-visible { border-color: var(--hi0-accent, var(--accent)); background: var(--hi0-card, var(--surface)); box-shadow: 0 0 0 3px var(--hi0-accent-soft, var(--accent-subtle)); }
+.input:focus-visible { border-color: var(--hi0-accent, var(--accent)); background: var(--hi0-card, var(--surface)); outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring)); outline-offset: var(--hi0-focus-ring-offset, 2px); }
 .input[aria-invalid="true"] { border-color: var(--hi0-danger, var(--danger)); }
-.input[aria-invalid="true"]:focus-visible { border-color: var(--hi0-danger, var(--danger)); box-shadow: 0 0 0 3px var(--hi0-danger-soft, rgba(201, 56, 56, 0.14)); }
+.input[aria-invalid="true"]:focus-visible { border-color: var(--hi0-danger, var(--danger)); outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-danger, var(--danger)); outline-offset: var(--hi0-focus-ring-offset, 2px); }
 .input:disabled { cursor: not-allowed; opacity: 1; color: var(--hi0-ink-tertiary, var(--text-muted)); background: var(--hi0-sunken, var(--surface-muted)); border-color: var(--hi0-border, var(--border)); }
 .messageSlot { display: block; overflow: hidden; }
 .description, .error { display: block; padding-top: 6px; font-size: var(--text-xs, 12px); line-height: var(--leading-body); }

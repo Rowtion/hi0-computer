@@ -1333,6 +1333,108 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(macShellSwift, /windowDidExitFullScreen/);
 });
 
+test('WCAG 2.2 SC 2.5.8: --hi0-target-min 24px token and hit-area expansion cover all compact buttons', () => {
+  const generatedTokens = readFileSync(
+    resolve(consoleRoot, 'src/styles/generated-tokens.css'),
+    'utf8',
+  );
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  assert.match(generatedTokens, /--hi0-target-min:\s*24px;/);
+  assert.match(tokensCss, /--hi0-target-min:\s*24px;/);
+
+  const hierCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/activity-hierarchy.css'),
+    'utf8',
+  );
+  assert.match(
+    hierCss,
+    /\.hi0-hier__segment\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(hierCss, /\.hi0-hier__segment-track\s*\{[^}]*height:\s*3\.5px;/s);
+  assert.match(
+    hierCss,
+    /\.hi0-hier__copy-btn\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(hierCss, /\.hi0-hier__copy-btn:focus-visible/);
+
+  const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
+  assert.match(
+    activityCss,
+    /\.hi0-act-segment\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(activityCss, /\.hi0-act-segment__track\s*\{[^}]*height:\s*4px;/s);
+  assert.match(
+    activityCss,
+    /\.hi0-act-console__tab\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(activityCss, /\.hi0-act-console__tab:focus-visible/);
+
+  const timelineSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/ActivityTimeline.tsx'),
+    'utf8',
+  );
+  assert.match(timelineSrc, /className="hi0-hier__segment-track"/);
+  assert.match(timelineSrc, /className="hi0-act-segment__track"/);
+
+  const networkSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/NetworkSettingsSection.tsx'),
+    'utf8',
+  );
+  assert.match(networkSrc, /className="hi0-mcp-caps__chip-remove"/);
+  assert.doesNotMatch(networkSrc, /padding:\s*0,\s*border:\s*'none'/);
+
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(
+    settingsCss,
+    /\.hi0-mcp-caps__chip-remove\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(settingsCss, /\.hi0-mcp-caps__chip-remove:focus-visible/);
+  assert.match(
+    settingsCss,
+    /\.hi0-macset__wp-custom-act\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  assert.match(
+    browserCss,
+    /\.hi0-browser-nav-error__close\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    browserCss,
+    /\.hi0-browser-download-toast__close\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-launcher__spotlight-clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(consoleCss, /\.hi0-launcher__spotlight-clear:focus-visible/);
+  assert.match(
+    consoleCss,
+    /\.hi0-launcher__tile-menu\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  const liveStreamCss = readFileSync(
+    resolve(consoleRoot, 'src/components/stage-live-stream.css'),
+    'utf8',
+  );
+  assert.match(
+    liveStreamCss,
+    /\.hi0-live-stream__expand\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(liveStreamCss, /\.hi0-live-stream__expand:focus-visible/);
+
+  const idleHomeCss = readFileSync(
+    resolve(consoleRoot, 'src/components/space-idle-home.css'),
+    'utf8',
+  );
+  assert.match(
+    idleHomeCss,
+    /\.hi0-idle-home__activity-link\s*\{[^}]*min-width:\s*var\(--hi0-target-min(?:,\s*24px)?\);[^}]*min-height:\s*var\(--hi0-target-min(?:,\s*24px)?\);/s,
+  );
+});
+
 test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi0-fs-exit-zone stays below and gated by overlays', async () => {
   // 1. Shared z-index tokens exist in tokens.css with strict layering order below onboarding (6000) and Windows controls (6200)
   const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
@@ -2183,6 +2285,61 @@ test('mac-shell stops managed Hub on terminate, readiness timeout, and hi0Retry 
   );
 });
 
+test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbacks, and component focus indicators satisfy WCAG 2.2', () => {
+  const generatedTokens = readFileSync(resolve(consoleRoot, 'src/styles/generated-tokens.css'), 'utf8');
+  assert.match(generatedTokens, /--hi0-focus-ring-width:\s*2px;/);
+  assert.match(generatedTokens, /--hi0-focus-ring-offset:\s*2px;/);
+  assert.match(generatedTokens, /--hi0-focus-ring:\s*#1868C4;/);
+  assert.match(generatedTokens, /--hi0-focus-ring:\s*#2474DB;/);
+  assert.match(generatedTokens, /--focus-ring:\s*var\(--hi0-focus-ring\b/);
+  assert.match(generatedTokens, /--focus-outline:\s*var\(--hi0-focus-ring\b/);
+
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  assert.match(globalCss, /:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+  assert.match(globalCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*Highlight/s);
+
+  const arcCss = readFileSync(resolve(consoleRoot, 'src/ui/arc.css'), 'utf8');
+  assert.match(arcCss, /:where\(\.arc-ui\)\s+:focus-visible:where\(:not\([^)]*\)\)\s*\{[^}]*--hi0-focus-ring/s);
+  assert.doesNotMatch(arcCss, /:not\([^)]*\b(?:input|textarea)\b/);
+  assert.match(arcCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*Highlight/s);
+
+  const inputCss = readFileSync(resolve(consoleRoot, 'src/components/arc/input/input.module.css'), 'utf8');
+  assert.match(inputCss, /\.input:focus-visible\s*\{[^}]*outline:[^}]*--hi0-focus-ring/s);
+  assert.match(inputCss, /\.input\[aria-invalid="true"\]:focus-visible\s*\{[^}]*outline:[^}]*--hi0-danger/s);
+  assert.doesNotMatch(inputCss, /\.input:focus-visible\s*\{[^}]*--hi0-accent-soft/s);
+
+  const searchCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/expanding-search/expanding-search.module.css'),
+    'utf8',
+  );
+  assert.doesNotMatch(searchCss, /\.shell:focus-within\s*\{[^}]*--hi0-accent-soft/s);
+  assert.match(searchCss, /\.trigger:focus-visible\s*\{[^}]*--hi0-focus-ring[^}]*outline-offset:\s*-2px;/s);
+  assert.match(searchCss, /\.input:focus-visible\s*\{[^}]*--hi0-focus-ring[^}]*outline-offset:\s*-2px;/s);
+
+  const segCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/segmented-control/segmented-control.module.css'),
+    'utf8',
+  );
+  assert.match(segCss, /\.button:focus-visible\s*\{[^}]*--hi0-focus-ring[^}]*outline-offset:\s*-2px;/s);
+
+  const dialogCss = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.module.css'), 'utf8');
+  assert.doesNotMatch(dialogCss, /\.content:focus\s*\{\s*outline:\s*none;\s*\}/);
+  assert.match(dialogCss, /\.content:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(consoleCss, /\.hi0-launcher__spotlight-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(settingsCss, /\.hi0-macset__range:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
+  assert.match(onboardingCss, /\.hi0-os-ob__ws-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  assert.doesNotMatch(handoffCss, /\.hi0-handoff-pill:focus-visible\s*\{[^}]*#fbbf24/s);
+  assert.match(handoffCss, /\.hi0-handoff-pill:focus-visible\s*\{[^}]*outline:[^}]*--hi0-focus-ring/s);
+});
+
 test('Dark-mode Quick Look preserves readable preview canvases and rim-lit floating elevation parity', () => {
   const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
 
@@ -2220,4 +2377,49 @@ test('Dark-mode Quick Look preserves readable preview canvases and rim-lit float
       `:root[data-theme='dark'] ${selector} must include Cloud & Abyss rim-light inset highlight`,
     );
   }
+});
+
+test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinners, wraps root in MotionConfig, and guards Arc transitions', () => {
+  // 1. global.css caps animation-iteration-count while keeping 1ms duration so animationend/transitionend still fire
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  const globalReducedBlock = globalCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(globalReducedBlock, 'global.css must define @media (prefers-reduced-motion: reduce)');
+  assert.match(globalReducedBlock[0], /animation-duration:\s*1ms\s*!important;/);
+  assert.match(globalReducedBlock[0], /animation-iteration-count:\s*1\s*!important;/);
+  assert.match(globalReducedBlock[0], /transition-duration:\s*1ms\s*!important;/);
+
+  // 2. console.css disables .hi0-spin under prefers-reduced-motion: reduce
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const consoleReducedBlocks = consoleCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g) ?? [];
+  assert.ok(
+    consoleReducedBlocks.some((block) => /\.hi0-spin\s*\{[^}]*animation:\s*none;/s.test(block)),
+    'console.css must disable .hi0-spin animation under prefers-reduced-motion: reduce',
+  );
+
+  // 3. dynamic-island-morph.css gates .hi0-di-spin-icon behind prefers-reduced-motion: no-preference
+  const diCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
+  const diNoPrefBlocks = diCss.match(/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[\s\S]*?\n\}/g) ?? [];
+  assert.ok(
+    diNoPrefBlocks.some((block) => /\.hi0-di-spin-icon\s*\{[^}]*animation:\s*hi0-di-spin/s.test(block)),
+    'dynamic-island-morph.css must wrap .hi0-di-spin-icon in @media (prefers-reduced-motion: no-preference)',
+  );
+
+  // 4. main.tsx imports MotionConfig from motion/react and wraps <App /> with reducedMotion="user"
+  const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
+  assert.match(mainSrc, /import\s*\{[^}]*\bMotionConfig\b[^}]*\}\s*from\s*['"]motion\/react['"]/);
+  assert.match(mainSrc, /<MotionConfig\s+reducedMotion="user">[\s\S]*?<App\s*\/>[\s\S]*?<\/MotionConfig>/);
+
+  // 5. Arc primitives honor reduced motion without running animations
+  const expandingSearchSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/expanding-search/expanding-search.tsx'),
+    'utf8',
+  );
+  assert.match(expandingSearchSrc, /duration:\s*reduced\s*\?\s*0\s*:\s*0\.12/);
+  assert.match(expandingSearchSrc, /if\s*\(!reduced\s*&&\s*width\.isAnimating\(\)\)\s*animate\(width,\s*goal,\s*ES_OPEN_SPRING\)/);
+
+  const tooltipSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/tooltip/tooltip.tsx'), 'utf8');
+  assert.match(tooltipSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
+
+  const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
+  assert.match(dialogSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
 });

@@ -19,7 +19,7 @@ import { MacScrollArea } from '../components/MacScrollArea';
 import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
@@ -34,7 +34,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Button, Tooltip } from '../ui';
+import { Button, OverlayDialog, Tabs, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import {
   DynamicIslandConnectView,
@@ -280,7 +280,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   const [userFilter, setUserFilter] = useState<string>('all');
   const prevOpenRef = useRef(open);
   const lastRequestedTabSeqRef = useRef<number | null>(requestedTab?.seq ?? null);
-  const islandRef = useRef<HTMLDivElement>(null);
+  const pillTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const runningEntry = useMemo(
     () => entries.find((e) => e.status === 'running') ?? null,
@@ -539,19 +539,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => onOpenChange(false));
 
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target instanceof Node ? ev.target : null;
-      if (islandRef.current && target && islandRef.current.contains(target)) return;
-      onOpenChange(false);
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-    };
-  }, [open, onOpenChange]);
-
   const knownUsers = useMemo(() => {
     const map = new Map<string, { id: string; label: string; color: string }>();
     for (const h of liveHierarchies) {
@@ -608,6 +595,27 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.kind ??
     null;
 
+  const collapsedMode:
+    | 'idle'
+    | 'unconnected'
+    | 'paused'
+    | 'locked'
+    | 'compact'
+    | 'needs-you'
+    | 'needs-you-pill' = needsYouCount > 0
+    ? needsYouCollapsed
+      ? 'needs-you-pill'
+      : 'needs-you'
+    : isPaused
+      ? 'paused'
+      : isLockedMode
+        ? 'locked'
+        : isVisuallyWorking
+          ? 'compact'
+          : isUnconnectedSystem
+            ? 'unconnected'
+            : 'idle';
+
   const morphMode:
     | 'idle'
     | 'unconnected'
@@ -616,21 +624,37 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     | 'compact'
     | 'expanded'
     | 'needs-you'
-    | 'needs-you-pill' = open
-    ? 'expanded'
-    : needsYouCount > 0
-      ? needsYouCollapsed
-        ? 'needs-you-pill'
-        : 'needs-you'
-      : isPaused
-        ? 'paused'
-        : isLockedMode
-          ? 'locked'
-          : isVisuallyWorking
-            ? 'compact'
-            : isUnconnectedSystem
-              ? 'unconnected'
-              : 'idle';
+    | 'needs-you-pill' = open ? 'expanded' : collapsedMode;
+
+  const { announce } = useLiveAnnouncer();
+  const lastAlertAnnouncementRef = useRef<string | null>(null);
+  useEffect(() => {
+    const isNeedsYouMode = morphMode === 'needs-you' || morphMode === 'needs-you-pill';
+    if (isNeedsYouMode && activeBlockedDomain) {
+      const key = `egress-blocked:${activeBlockedDomain}`;
+      if (lastAlertAnnouncementRef.current !== key) {
+        lastAlertAnnouncementRef.current = key;
+        announce(t('drawer.state.blockedDomain', { domain: activeBlockedDomain }), {
+          politeness: 'assertive',
+          dedupeKey: key,
+        });
+      }
+      return;
+    }
+    if (isNeedsYouMode && isBlocked && blockedNotice) {
+      const summary = formatActivitySummary(blockedNotice, locale);
+      const key = `alert:${summary}`;
+      if (lastAlertAnnouncementRef.current !== key) {
+        lastAlertAnnouncementRef.current = key;
+        announce(t('drawer.requestSummary', { summary }), {
+          politeness: 'assertive',
+          dedupeKey: key,
+        });
+      }
+      return;
+    }
+    lastAlertAnnouncementRef.current = null;
+  }, [activeBlockedDomain, announce, blockedNotice, isBlocked, locale, morphMode, t]);
 
   const targetWidth: number | 'auto' =
     morphMode === 'expanded'
@@ -643,23 +667,29 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
           ? 430
           : 'auto';
 
-  const targetHeight: number | 'auto' =
-    morphMode === 'expanded' || morphMode === 'needs-you'
+  const collapsedWidth: number | 'auto' =
+    collapsedMode === 'needs-you'
+      ? 444
+      : collapsedMode === 'compact'
+        ? 430
+        : 'auto';
+
+  const collapsedHeight: number | 'auto' =
+    collapsedMode === 'needs-you'
       ? 'auto'
       : isSereneIdle
         ? 28
         : 36;
 
-  const targetRadius =
-    morphMode === 'expanded'
-      ? expandedView === 'connect'
-        ? 24
-        : 22
-      : morphMode === 'needs-you'
-        ? 22
-        : isSereneIdle
-          ? 14
-          : 18;
+  const collapsedRadius =
+    collapsedMode === 'needs-you'
+      ? 22
+      : isSereneIdle
+        ? 14
+        : 18;
+
+  const expandedWidth = expandedView === 'connect' ? 472 : 520;
+  const expandedRadius = expandedView === 'connect' ? 24 : 22;
 
   const latestPhaseTitle =
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
@@ -738,8 +768,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   }
 
   return (
+    <>
     <div
-      ref={islandRef}
       className="hi0-di-anchor arc-ui"
       data-open={open ? 'true' : undefined}
       data-handoff-active={handoffActive ? 'true' : undefined}
@@ -749,7 +779,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
       onWheel={(ev) => ev.stopPropagation()}
     >
       <div className="hi0-di-cluster">
-        <div className="hi0-di-row">
+        <div
+          className="hi0-di-row"
+          style={open ? { visibility: 'hidden', pointerEvents: 'none' } : undefined}
+        >
           <m.div
             layout={!reducedMotion}
             className="hi0-di-shell"
@@ -757,12 +790,12 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
             data-state={islandState}
             data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
             data-serene={isSereneIdle ? 'true' : undefined}
-            data-mode={morphMode}
-            data-open={open}
+            data-mode={collapsedMode}
+            data-open={false}
             style={{
-              width: targetWidth,
-              height: targetHeight,
-              borderRadius: targetRadius,
+              width: collapsedWidth,
+              height: collapsedHeight,
+              borderRadius: collapsedRadius,
               maxWidth:
                 fullscreenOverlayActive && !open
                   ? 'min(340px, calc(100vw - 28px))'
@@ -773,7 +806,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
             <span className="hi0-island__rim" aria-hidden="true" />
 
             <AnimatePresence mode="popLayout" initial={false}>
-              {morphMode === 'needs-you' ? (
+              {collapsedMode === 'needs-you' ? (
                 <m.div
                   key="mode-needs-you"
                   layout={reducedMotion ? false : 'position'}
@@ -817,7 +850,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     onCollapse={() => setCollapsedDecisionSig(decisionSig)}
                   />
                 </m.div>
-              ) : morphMode === 'needs-you-pill' ? (
+              ) : collapsedMode === 'needs-you-pill' ? (
                 <m.button
                   key="mode-needs-you-pill"
                   layout={reducedMotion ? false : 'position'}
@@ -848,7 +881,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     <RollingNumber value={String(needsYouCount)} />
                   </span>
                 </m.button>
-              ) : morphMode === 'paused' ? (
+              ) : collapsedMode === 'paused' ? (
                 <m.div
                   key="mode-paused"
                   layout={reducedMotion ? false : 'position'}
@@ -861,9 +894,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
                   <button
+                    ref={pillTriggerRef}
                     type="button"
                     className="hi0-di-pill-main"
-                    aria-expanded={false}
+                    aria-expanded={open}
                     onClick={() => onOpenChange(true)}
                   >
                     <span className="hi0-di-pill-left">
@@ -884,7 +918,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     </button>
                   ) : null}
                 </m.div>
-              ) : morphMode === 'locked' ? (
+              ) : collapsedMode === 'locked' ? (
                 <m.div
                   key="mode-locked"
                   layout={reducedMotion ? false : 'position'}
@@ -897,10 +931,11 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
                   <Button
+                    ref={pillTriggerRef}
                     variant="ghost"
                     size="sm"
                     className="hi0-di-pill-main"
-                    aria-expanded={false}
+                    aria-expanded={open}
                     onClick={() => onOpenChange(true)}
                   >
                     <span className="hi0-di-pill-left">
@@ -936,13 +971,14 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     <span>{isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}</span>
                   </Button>
                 </m.div>
-              ) : morphMode === 'idle' || morphMode === 'unconnected' ? (
+              ) : collapsedMode === 'idle' || collapsedMode === 'unconnected' ? (
                 <m.button
+                  ref={pillTriggerRef}
                   key="mode-status-pill"
                   layout={reducedMotion ? false : 'position'}
                   type="button"
                   className="hi0-di-pill-btn hi0-di-pill-btn--idle"
-                  aria-expanded={false}
+                  aria-expanded={open}
                   initial={{ opacity: 0 }}
                   animate={{
                     opacity: 1,
@@ -953,24 +989,24 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                 >
                   <span
                     className="hi0-di-status-dot"
-                    data-tone={morphMode === 'unconnected' ? 'red' : 'ready'}
+                    data-tone={collapsedMode === 'unconnected' ? 'red' : 'ready'}
                     aria-hidden="true"
                   />
                   <MorphingLabel
                     text={
-                      morphMode === 'unconnected'
+                      collapsedMode === 'unconnected'
                         ? t('drawer.state.unconnected')
                         : t('drawer.state.hi0Ready')
                     }
                     className={
-                      morphMode === 'unconnected'
+                      collapsedMode === 'unconnected'
                         ? 'hi0-di-pill-unconnected-text'
                         : 'hi0-di-pill-idle-text'
                     }
                   />
                   <ChevronDown size={12} style={{ opacity: 0.55, flexShrink: 0 }} aria-hidden="true" />
                 </m.button>
-              ) : morphMode === 'compact' ? (
+              ) : (
                 <m.div
                   key="mode-compact"
                   layout={reducedMotion ? false : 'position'}
@@ -983,9 +1019,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
                   <button
+                    ref={pillTriggerRef}
                     type="button"
                     className="hi0-di-pill-main"
-                    aria-expanded={false}
+                    aria-expanded={open}
                     onClick={() => onOpenChange(true)}
                   >
                     <span className="hi0-di-pill-left">
@@ -1025,35 +1062,95 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     </button>
                   ) : null}
                 </m.div>
-              ) : (
-                <m.div
-                  key="mode-expanded"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-expanded"
-                  style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
-                  initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
-                  animate={{
-                    opacity: 1,
-                    scale: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
-                  }}
-                  exit={{
-                    opacity: 0,
-                    scale: reducedMotion ? 1 : 0.97,
-                    transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
-                  }}
-                >
+              )}
+            </AnimatePresence>
+          </m.div>
+        </div>
+      </div>
+    </div>
+
+    <OverlayDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      aria-label={t('drawer.islandAria')}
+      returnFocusRef={pillTriggerRef}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER)) {
+          ev.preventDefault();
+        }
+      }}
+      asChild
+    >
+      <m.div
+        key="mode-expanded-shell"
+        className="hi0-di-shell hi0-di-shell--portal arc-ui"
+        data-hi0-scope="dark-obsidian"
+        data-state={islandState}
+        data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
+        data-handoff-active={handoffActive ? 'true' : undefined}
+        data-fullscreen-overlay={fullscreenOverlayActive ? 'true' : undefined}
+        data-mode="expanded"
+        data-open="true"
+        style={{
+          width: expandedWidth,
+          height: 'auto',
+          borderRadius: expandedRadius,
+          maxWidth: 'calc(100vw - 28px)',
+        }}
+        initial={{
+          opacity: 0,
+          x: '-50%',
+          scale: reducedMotion ? 1 : 0.96,
+          y: reducedMotion ? 0 : -4,
+        }}
+        animate={{
+          opacity: 1,
+          x: '-50%',
+          scale: 1,
+          y: 0,
+          transition: reducedMotion
+            ? { duration: 0.1 }
+            : { duration: 0.2, ease: [0.16, 1, 0.3, 1] },
+        }}
+        exit={{
+          opacity: 0,
+          x: '-50%',
+          scale: reducedMotion ? 1 : 0.97,
+          y: reducedMotion ? 0 : -4,
+          transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
+        }}
+        onWheel={(ev) => ev.stopPropagation()}
+      >
+        <span className="hi0-island__rim" aria-hidden="true" />
+        <Tabs.Root
+          value={expandedView}
+          onValueChange={(next) => setExpandedView(next as 'activity' | 'connect')}
+          asChild
+        >
+          <m.div
+            key="mode-expanded"
+            layout={reducedMotion ? false : 'position'}
+            className="hi0-di-expanded"
+            style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
+            initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
+            animate={{
+              opacity: 1,
+              scale: 1,
+              transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
+            }}
+            exit={{
+              opacity: 0,
+              scale: reducedMotion ? 1 : 0.97,
+              transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
+            }}
+          >
                   <div className="hi0-di-expanded__bar">
                     <LayoutGroup id="hi0-di-tabs">
-                      <div className="hi0-di-tabs" role="tablist" aria-label={t('drawer.viewSwitchAria')}>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          role="tab"
-                          aria-selected={expandedView === 'activity'}
+                      <Tabs.List className="hi0-di-tabs" aria-label={t('drawer.viewSwitchAria')}>
+                        <Tabs.Trigger
+                          value="activity"
                           className="hi0-di-tab"
                           data-active={expandedView === 'activity'}
-                          onClick={() => setExpandedView('activity')}
                         >
                           {expandedView === 'activity' ? (
                             <m.span
@@ -1072,16 +1169,12 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                               ? t('drawer.tab.streamCount', { count: visibleEntries.length })
                               : t('drawer.tab.stream')}
                           </span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          role="tab"
-                          aria-selected={expandedView === 'connect'}
+                        </Tabs.Trigger>
+                        <Tabs.Trigger
+                          value="connect"
                           className="hi0-di-tab"
                           data-active={expandedView === 'connect'}
                           data-action="open-connect"
-                          onClick={() => setExpandedView('connect')}
                         >
                           {expandedView === 'connect' ? (
                             <m.span
@@ -1106,8 +1199,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                               </>
                             ) : null}
                           </span>
-                        </Button>
-                      </div>
+                        </Tabs.Trigger>
+                      </Tabs.List>
                     </LayoutGroup>
 
                     <div className="hi0-di-expanded__tools">
@@ -1209,7 +1302,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     </div>
                   </div>
 
-                  {expandedView === 'connect' ? (
+                  <Tabs.Content value="connect">
                     <DynamicIslandConnectView
                       clients={hostMcpClients}
                       customUsers={customAgentUsers}
@@ -1218,8 +1311,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       onAgentChanged={onAgentChanged}
                       hideHeaderBar
                     />
-                  ) : (
-                    <>
+                  </Tabs.Content>
+
+                  <Tabs.Content value="activity">
 
                   <AnimatePresence mode="popLayout" initial={false}>
                     {isLockedMode || isPaused ? (
@@ -1252,25 +1346,25 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
                   {knownUsers.length > 1 ? (
                     <div className="hi0-island__user-filters" role="group" aria-label={t('drawer.filterByUserAria')}>
-                      <button
-                        type="button"
+                      <ToggleButton
+                        pressed={userFilter === 'all'}
                         className="hi0-runcard__chip"
                         data-active={userFilter === 'all'}
                         onClick={() => setUserFilter('all')}
                       >
                         {t('common.all')}
-                      </button>
+                      </ToggleButton>
                       {knownUsers.map((u) => (
-                        <button
+                        <ToggleButton
                           key={u.id}
-                          type="button"
+                          pressed={userFilter === u.id}
                           className="hi0-runcard__chip hi0-runcard__chip--user"
                           data-active={userFilter === u.id}
                           onClick={() => setUserFilter(u.id)}
                         >
                           <AgentPillIcon userId={u.id} color={u.color} size={12} />
                           <span>{u.label}</span>
-                        </button>
+                        </ToggleButton>
                       ))}
                     </div>
                   ) : null}
@@ -1312,14 +1406,11 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       </button>
                     </div>
                   ) : null}
-                    </>
-                  )}
+                  </Tabs.Content>
                 </m.div>
-              )}
-            </AnimatePresence>
-          </m.div>
-        </div>
-      </div>
-    </div>
+        </Tabs.Root>
+      </m.div>
+    </OverlayDialog>
+    </>
   );
 });

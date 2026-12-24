@@ -73,6 +73,31 @@
   transition: background-color 240ms ease, box-shadow 260ms ease, color 220ms ease;
 }
 
+.hi0-di-shell.hi0-di-shell--portal {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  z-index: var(--hi0-z-dynamic-island, 4340);
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+}
+
+.hi0-di-shell.hi0-di-shell--portal[data-handoff-active='true'],
+.hi0-di-shell.hi0-di-shell--portal[data-fullscreen-overlay='true'] {
+  top: 64px;
+}
+
+:root[data-hi0-shell='windows'] .hi0-di-shell.hi0-di-shell--portal {
+  top: calc(var(--hi0-win-caption-height) + 6px);
+}
+
+:root[data-hi0-shell='windows'] .hi0-di-shell.hi0-di-shell--portal[data-fullscreen-overlay='true'] {
+  top: calc(var(--hi0-win-caption-height) + 48px);
+}
+
+:root[data-hi0-shell='windows'] .hi0-di-shell.hi0-di-shell--portal[data-handoff-active='true'] {
+  top: calc(var(--hi0-win-caption-height) + 58px);
+}
+
 .hi0-di-shell svg {
   display: block;
   flex-shrink: 0;
@@ -376,12 +401,24 @@
 .hi0-di-alert__text {
   flex: 1;
   min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
   font-size: 12.5px;
   font-weight: 500;
   color: #fef3c7;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.hi0-di-alert__text:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset);
+  border-radius: var(--radius-xs);
 }
 
 .hi0-di-alert__cta {
@@ -1598,8 +1635,10 @@
   cursor: default;
 }
 
-.hi0-di-spin-icon {
-  animation: hi0-di-spin 0.85s linear infinite;
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-di-spin-icon {
+    animation: hi0-di-spin 0.85s linear infinite;
+  }
 }
 
 /* History-preserving quiet connect banner (0 agents + existing history/outputs) */

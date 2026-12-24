@@ -23,6 +23,8 @@ import BaseSegmentedControl from "../components/arc/segmented-control/segmented-
 import {
   Dialog as BaseDialog,
   DialogContent as BaseDialogContent,
+  OverlayDialog as BaseOverlayDialog,
+  type OverlayDialogProps,
 } from "../components/arc/dialog/dialog";
 import { Tooltip as BaseTooltip } from "../components/arc/tooltip/tooltip";
 import {
@@ -35,14 +37,36 @@ import { Alert as BaseAlert } from "../vendor/arc/registry/components/alert/aler
 import "./arc.css";
 
 export { motionTokens } from "../components/arc/motion-tokens";
+export {
+  LiveAnnouncerProvider,
+  useLiveAnnouncer,
+  type AnnounceOptions,
+  type AnnouncePoliteness,
+} from "./live-announcer";
+export { Tabs } from "../components/arc/tabs/tabs";
+export { RadioGroup } from "../components/arc/radio-group/radio-group";
+export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
 export type {
   ExpandingSearchItem,
   ExpandingSearchProps,
+  OverlayDialogProps,
   PasswordFieldProps,
   SelectOption,
   SelectProps,
   TextareaProps,
 };
+export {
+  ChromeButton,
+  VisuallyHidden,
+  StatusBadge,
+  ToggleButton,
+  ResourceMeter,
+  type ChromeButtonProps,
+  type VisuallyHiddenProps,
+  type StatusBadgeProps,
+  type ToggleButtonProps,
+  type ResourceMeterProps,
+} from "./a11y-primitives";
 
 export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {
   return <BaseButton {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
@@ -84,13 +108,28 @@ export function PasswordField(props: ComponentProps<typeof BasePasswordField>) {
   );
 }
 
-export function Select(props: ComponentProps<typeof BaseSelect>) {
+function SelectField(props: ComponentProps<typeof BaseSelect>) {
   return (
     <div className="arc-ui">
       <BaseSelect {...props} />
     </div>
   );
 }
+
+const Select = Object.assign(SelectField, {
+  Root: BaseSelect.Root,
+  Trigger: BaseSelect.Trigger,
+  Value: BaseSelect.Value,
+  Icon: BaseSelect.Icon,
+  Portal: BaseSelect.Portal,
+  Content: BaseSelect.Content,
+  Viewport: BaseSelect.Viewport,
+  Item: BaseSelect.Item,
+  ItemText: BaseSelect.ItemText,
+  ItemIndicator: BaseSelect.ItemIndicator,
+});
+
+export { Select };
 
 export function Switch(props: ComponentProps<typeof BaseSwitch>) {
   return (
@@ -126,6 +165,10 @@ export function Dialog(props: ComponentProps<typeof BaseDialog>) {
 
 export function DialogContent({ className, ...props }: ComponentProps<typeof BaseDialogContent>) {
   return <BaseDialogContent {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
+}
+
+export function OverlayDialog(props: OverlayDialogProps) {
+  return <BaseOverlayDialog {...props} />;
 }
 
 export function EmptyState(props: ComponentProps<typeof BaseEmptyState>) {
