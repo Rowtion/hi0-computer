@@ -800,8 +800,8 @@ export async function executeUninstall(
       } else {
         const containerErrors: string[] = [];
         for (const id of plan.containers) {
-          await execFn('container', ['stop', id], 15_000);
-          const del = await execFn('container', ['delete', id], 15_000);
+          await execFn('container', ['stop', '-t', '5', id], 15_000);
+          const del = await execFn('container', ['delete', '--force', id], 15_000);
           if (!del.ok) {
             containerErrors.push(`Failed to delete container ${id}: ${del.error || del.stderr}`);
           }

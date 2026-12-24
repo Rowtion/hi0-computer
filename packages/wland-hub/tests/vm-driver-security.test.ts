@@ -483,7 +483,9 @@ test('Plan A security: ensureRunning pushes host-authoritative single-source fir
 
   class BootFirewallTestDriver extends AppleContainerVmDriver {
     override async ensureSystemStarted(): Promise<void> {}
-    protected override async ensureGuestStartedUnlocked(): Promise<void> {}
+    protected override async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
+      return { recreated: false };
+    }
     override async isVmRunning(): Promise<boolean> {
       return true;
     }
@@ -783,7 +785,9 @@ test('Token argv redaction: Apple, Docker, and WSL drivers omit launcherToken fr
     assert.ok(wslArgs.includes('HI0_LAUNCHER_TOKEN_STDIN=1'));
 
     // Trigger ensureGuestStartedUnlocked via cast to verify stdin token delivery
-    await (wslDriver as unknown as { ensureGuestStartedUnlocked(): Promise<void> }).ensureGuestStartedUnlocked();
+    await (
+      wslDriver as unknown as { ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> }
+    ).ensureGuestStartedUnlocked();
     const rotatedWslToken = wslDriver.getLauncherToken();
     assert.equal(
       capturedWslArgs.some((arg) => arg.includes(rotatedWslToken)),
