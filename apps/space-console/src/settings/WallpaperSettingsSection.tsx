@@ -12,7 +12,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { openQuickLookExternalUrl } from '../components/SpaceQuickLookOverlay';
-import { Button } from '../ui';
+import { Button, ToggleButton } from '../ui';
 import {
   CURATED_PHOTOS,
   WALLPAPER_PRESETS,
@@ -202,8 +202,8 @@ export function WallpaperSettingsSection({
               className="hi0-macset__row hi0-macset__wp-custom-banner"
               data-selected={activeKey === 'custom'}
             >
-              <button
-                type="button"
+              <ToggleButton
+                pressed={activeKey === 'custom'}
                 className="hi0-macset__wp-custom-banner-hit"
                 onClick={() => void selectWallpaper({ kind: 'custom' })}
               >
@@ -222,7 +222,7 @@ export function WallpaperSettingsSection({
                     {t('settings.wallpaper.customImage')}
                   </span>
                 </span>
-              </button>
+              </ToggleButton>
               <div className="hi0-macset__row-right">
                 {activeKey === 'custom' ? (
                   <span className="hi0-macset__voice-active-pill">
@@ -253,12 +253,13 @@ export function WallpaperSettingsSection({
           <div className="hi0-macset__wp-grid">
             {WALLPAPER_PRESETS.map((preset) => {
               const key = `preset:${preset.id}`;
+              const isSelected = activeKey === key;
               return (
-                <button
+                <ToggleButton
                   key={preset.id}
-                  type="button"
+                  pressed={isSelected}
                   className="hi0-macset__wp-card"
-                  data-selected={activeKey === key}
+                  data-selected={isSelected}
                   onClick={() => void selectWallpaper({ kind: 'preset', id: preset.id })}
                 >
                   <span
@@ -279,7 +280,7 @@ export function WallpaperSettingsSection({
                   <span className="hi0-macset__wp-name">
                     {t(preset.nameKey)}
                   </span>
-                </button>
+                </ToggleButton>
               );
             })}
           </div>

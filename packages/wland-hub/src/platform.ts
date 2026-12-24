@@ -400,10 +400,77 @@ export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
   return actualLen < expectedLen ? buf.subarray(0, leadIdx) : buf;
 }
 
+function findAnsiSequenceEnd(text: string, escIdx: number): number {
+  const nextIdx = escIdx + 1;
+  if (nextIdx >= text.length) return text.length;
+  const nextCode = text.charCodeAt(nextIdx);
+  // CSI: ESC [ <params/intermediates 0x20-0x3F>* <final 0x40-0x7E>
+  if (nextCode === 0x5b /* '[' */) {
+    let i = nextIdx + 1;
+    while (i < text.length) {
+      const c = text.charCodeAt(i);
+      if (c >= 0x20 && c <= 0x3f) {
+        i += 1;
+        continue;
+      }
+      if (c >= 0x40 && c <= 0x7e) {
+        return i + 1;
+      }
+      return i;
+    }
+    return text.length;
+  }
+  // OSC: ESC ] ... (BEL or ESC \)
+  if (nextCode === 0x5d /* ']' */) {
+    let i = nextIdx + 1;
+    while (i < text.length) {
+      const c = text.charCodeAt(i);
+      if (c === 0x07 /* BEL */) {
+        return i + 1;
+      }
+      if (c === 0x1b && i + 1 < text.length && text.charCodeAt(i + 1) === 0x5c /* '\\' */) {
+        return i + 2;
+      }
+      i += 1;
+    }
+    return text.length;
+  }
+  // Charset designation: ESC ( / ) / * / + <final>
+  if (nextCode === 0x28 || nextCode === 0x29 || nextCode === 0x2a || nextCode === 0x2b) {
+    return Math.min(text.length, escIdx + 3);
+  }
+  // 2-byte ESC sequence (e.g. ESC M, ESC 7, ESC \)
+  if (nextCode >= 0x30 && nextCode <= 0x7e) {
+    return escIdx + 2;
+  }
+  return nextIdx;
+}
+
 export function appendRing(existing: string, chunk: string, maxChars: number): string {
   if (!chunk) return existing;
+  if (maxChars <= 0) return '';
   const combined = existing + chunk;
-  return combined.length > maxChars ? combined.slice(combined.length - maxChars) : combined;
+  if (combined.length <= maxChars) return combined;
+
+  let start = combined.length - maxChars;
+  if (start > 0) {
+    const escIdx = combined.lastIndexOf('\x1b', start - 1);
+    if (escIdx !== -1) {
+      const seqEnd = findAnsiSequenceEnd(combined, escIdx);
+      if (seqEnd > start) {
+        start = Math.min(seqEnd, combined.length);
+      }
+    }
+  }
+  while (start < combined.length) {
+    const code = combined.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      start += 1;
+    } else {
+      break;
+    }
+  }
+  return combined.slice(start);
 }
 
 /**

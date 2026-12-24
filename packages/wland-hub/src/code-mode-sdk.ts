@@ -22,13 +22,15 @@ import socket
 import threading
 import time
 
-_SOCK_PATH = os.environ.get("HI0_RPC_SOCK", "")
 _NEXT_ID = 0
-_RPC_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
 _RPC_SOCK = None
-_RPC_BUF = bytearray()
+_READER_THREAD = None
+_PENDING = {}
 _MAX_RPC_FRAME_BYTES = 3_984_588  # 3.8 MiB pre-check below host 4 MiB NDJSON line cap
-_MAX_RESULT_CHARS = 512 * 1024
+_MAX_RESULT_BYTES = 48 * 1024
+_MAX_SPILL_PREVIEW_CHARS = 2000
 
 
 class Hi0RpcError(RuntimeError):
@@ -39,8 +41,11 @@ class Hi0RpcError(RuntimeError):
 
 
 def _open_rpc_sock():
-    if _SOCK_PATH.startswith("tcp://"):
-        _hp = _SOCK_PATH[len("tcp://"):]
+    sock_path = os.environ.get("HI0_RPC_SOCK", "")
+    if not sock_path:
+        raise Hi0RpcError("HI0_RPC_SOCK not configured")
+    if sock_path.startswith("tcp://"):
+        _hp = sock_path[len("tcp://"):]
         _h, _p = _hp.rsplit(":", 1)
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -50,59 +55,126 @@ def _open_rpc_sock():
         s.connect((_h, int(_p)))
         return s
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(_SOCK_PATH)
+    s.connect(sock_path)
     return s
 
 
-def _reset_rpc_sock():
-    global _RPC_SOCK
-    if _RPC_SOCK is not None:
+def _fail_rpc_sock(sock, err):
+    global _RPC_SOCK, _READER_THREAD
+    to_fail = []
+    with _STATE_LOCK:
+        if _RPC_SOCK is sock:
+            _RPC_SOCK = None
+            _READER_THREAD = None
+        for req_id in list(_PENDING.keys()):
+            if _PENDING[req_id]["sock"] is sock:
+                to_fail.append(_PENDING.pop(req_id))
+    if sock is not None:
         try:
-            _RPC_SOCK.close()
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
         except Exception:
             pass
-        _RPC_SOCK = None
-    _RPC_BUF.clear()
+    for entry in to_fail:
+        entry["error"] = err
+        entry["event"].set()
+
+
+def _rpc_reader_loop(sock):
+    buf = bytearray()
+    err = ConnectionError("RPC socket closed")
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    break
+                raw_line = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+                del buf[: nl + 1]
+                if not raw_line:
+                    continue
+                try:
+                    resp = json.loads(raw_line)
+                except Exception:
+                    continue
+                req_id = resp.get("id") if isinstance(resp, dict) else None
+                if not req_id:
+                    continue
+                with _STATE_LOCK:
+                    entry = _PENDING.pop(req_id, None)
+                if entry is not None:
+                    entry["resp"] = resp
+                    entry["event"].set()
+    except OSError as exc:
+        err = ConnectionError(f"RPC socket closed: {exc}")
+    finally:
+        _fail_rpc_sock(sock, err)
+
+
+def _ensure_rpc_sock():
+    global _RPC_SOCK, _READER_THREAD
+    with _STATE_LOCK:
+        if _RPC_SOCK is not None:
+            return _RPC_SOCK
+    sock = _open_rpc_sock()
+    reader = threading.Thread(target=_rpc_reader_loop, args=(sock,), daemon=True)
+    with _STATE_LOCK:
+        _RPC_SOCK = sock
+        _READER_THREAD = reader
+    reader.start()
+    return sock
 
 
 def _rpc(method, params=None):
-    global _NEXT_ID, _RPC_SOCK
-    if not _SOCK_PATH:
+    global _NEXT_ID
+    if not os.environ.get("HI0_RPC_SOCK", ""):
         raise Hi0RpcError("HI0_RPC_SOCK not configured")
-    with _RPC_LOCK:
+    with _STATE_LOCK:
         _NEXT_ID += 1
         req_id = f"py_{os.getpid()}_{_NEXT_ID}"
-        payload = (json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
-        if len(payload) > _MAX_RPC_FRAME_BYTES:
-            raise Hi0RpcError(
-                f"RPC payload for {method} ({len(payload)} bytes) exceeds 3.8 MiB single-call limit; write large files directly via open() in /workspace or /projects instead.",
-                code="PAYLOAD_TOO_LARGE",
-            )
-        raw_line = None
-        for attempt in range(2):
-            if _RPC_SOCK is None:
-                _RPC_SOCK = _open_rpc_sock()
-                _RPC_BUF.clear()
+    payload = (json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) > _MAX_RPC_FRAME_BYTES:
+        raise Hi0RpcError(
+            f"RPC payload for {method} ({len(payload)} bytes) exceeds 3.8 MiB single-call limit; write large files directly via open() in /workspace or /projects instead.",
+            code="PAYLOAD_TOO_LARGE",
+        )
+    entry = None
+    for attempt in range(2):
+        entry = {"event": threading.Event(), "resp": None, "error": None, "sock": None}
+        with _WRITE_LOCK:
+            sock = _ensure_rpc_sock()
+            with _STATE_LOCK:
+                if _RPC_SOCK is not sock:
+                    sock = None
+                else:
+                    entry["sock"] = sock
+                    _PENDING[req_id] = entry
+            if sock is None:
+                if attempt == 1:
+                    raise ConnectionError("RPC socket closed")
+                continue
             try:
-                _RPC_SOCK.sendall(payload)
-                while True:
-                    nl = _RPC_BUF.find(b"\n")
-                    if nl != -1:
-                        raw_line = bytes(_RPC_BUF[:nl]).decode("utf-8", errors="replace").strip()
-                        del _RPC_BUF[: nl + 1]
-                        break
-                    buf = _RPC_SOCK.recv(65536)
-                    if not buf:
-                        raise ConnectionError("RPC socket closed")
-                    _RPC_BUF.extend(buf)
+                sock.sendall(payload)
                 break
-            except Exception:
-                _reset_rpc_sock()
+            except OSError as exc:
+                with _STATE_LOCK:
+                    _PENDING.pop(req_id, None)
+                _fail_rpc_sock(sock, ConnectionError(f"RPC socket closed: {exc}"))
                 if attempt == 1:
                     raise
-    if not raw_line:
+    entry["event"].wait()
+    if entry["error"] is not None:
+        raise entry["error"]
+    resp = entry["resp"]
+    if resp is None:
         raise Hi0RpcError(f"Empty RPC response for {method}")
-    resp = json.loads(raw_line)
     if not resp.get("ok"):
         err = resp.get("error") or {}
         msg = err.get("message") if isinstance(err, dict) else str(err or "RPC failed")
@@ -511,14 +583,42 @@ def deliver(path, title):
     return _rpc("__hi0_deliver__", {"path": str(path), "title": str(title)})
 
 
+def _spill_result_locally(raw_json, total_bytes):
+    run_id = os.environ.get("HI0_RUN_ID", "").strip() or f"py_{os.getpid()}_{int(time.time() * 1000)}"
+    safe_id = "".join(c if (c.isalnum() or c in "._-") else "_" for c in run_id).strip("._-")[:96] or f"py_{os.getpid()}"
+    file_name = f"{safe_id}.json"
+    if os.path.isdir("/workspace"):
+        spill_dir = "/workspace/.hi0/tool-results"
+        spilled_to = f"/workspace/.hi0/tool-results/{file_name}"
+    else:
+        spill_dir = os.path.join(os.getcwd(), ".hi0", "tool-results")
+        spilled_to = f"/workspace/.hi0/tool-results/{file_name}"
+    os.makedirs(spill_dir, exist_ok=True)
+    target = os.path.join(spill_dir, file_name)
+    tmp_path = os.path.join(spill_dir, f".{file_name}.{os.getpid()}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(raw_json)
+    os.replace(tmp_path, target)
+    preview = raw_json if len(raw_json) <= _MAX_SPILL_PREVIEW_CHARS else raw_json[:_MAX_SPILL_PREVIEW_CHARS] + "..."
+    return {
+        "truncated": True,
+        "spilledTo": spilled_to,
+        "totalBytes": total_bytes,
+        "preview": preview,
+        "hint": f"Full unmodified JSON payload ({total_bytes} bytes) saved to {spilled_to}. Read slices with read_file or inspect with hi0_execute.",
+    }
+
+
 def result(value):
     """Set the concise structured return payload for hi0_execute."""
     try:
         raw = json.dumps(value, ensure_ascii=False, default=str)
-        if len(raw.encode("utf-8")) > _MAX_RESULT_CHARS:
-            value = raw[:_MAX_RESULT_CHARS] + "... [truncated]"
     except Exception:
-        value = str(value)[:_MAX_RESULT_CHARS]
+        value = str(value)
+        raw = json.dumps(value, ensure_ascii=False)
+    total_bytes = len(raw.encode("utf-8"))
+    if total_bytes > _MAX_RESULT_BYTES and total_bytes > (_MAX_RPC_FRAME_BYTES - 65536):
+        value = _spill_result_locally(raw, total_bytes)
     return _rpc("__hi0_result__", {"value": value})
 
 
@@ -547,9 +647,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
-const SOCK_PATH = process.env.HI0_RPC_SOCK || '';
 const MAX_RPC_FRAME_BYTES = 3_984_588; // 3.8 MiB pre-check below host 4 MiB NDJSON line cap
-const MAX_RESULT_CHARS = 512 * 1024;
+const MAX_RESULT_BYTES = 48 * 1024;
+const MAX_SPILL_PREVIEW_CHARS = 2000;
 let nextId = 0;
 let sharedSock = null;
 let sharedBuf = '';
@@ -567,15 +667,19 @@ function getSharedSocket() {
     sharedSock.ref();
     return sharedSock;
   }
+  const sockPath = process.env.HI0_RPC_SOCK || '';
+  if (!sockPath) {
+    throw new Error('HI0_RPC_SOCK not configured');
+  }
   sharedBuf = '';
-  const sock = SOCK_PATH.startsWith('tcp://')
+  const sock = sockPath.startsWith('tcp://')
     ? (() => {
-        const u = new URL(SOCK_PATH);
+        const u = new URL(sockPath);
         const s = net.createConnection({ host: u.hostname, port: Number(u.port) });
         s.setNoDelay(true);
         return s;
       })()
-    : net.createConnection(SOCK_PATH);
+    : net.createConnection(sockPath);
 
   sock.on('data', (chunk) => {
     sharedBuf += chunk.toString('utf8');
@@ -625,7 +729,7 @@ function getSharedSocket() {
 
 function rpc(method, params = {}) {
   return new Promise((resolve, reject) => {
-    if (!SOCK_PATH) {
+    if (!process.env.HI0_RPC_SOCK) {
       reject(new Error('HI0_RPC_SOCK not configured'));
       return;
     }
@@ -809,13 +913,35 @@ const hi0 = {
   deliver: (path, title) => rpc('__hi0_deliver__', { path: String(path), title: String(title) }),
   result: (value) => {
     let safeValue = value;
+    let raw;
     try {
-      const raw = JSON.stringify(value ?? null);
-      if (raw && Buffer.byteLength(raw, 'utf8') > MAX_RESULT_CHARS) {
-        safeValue = raw.slice(0, MAX_RESULT_CHARS) + '... [truncated]';
-      }
+      raw = JSON.stringify(value ?? null);
     } catch {
-      safeValue = String(value).slice(0, MAX_RESULT_CHARS);
+      safeValue = String(value);
+      raw = JSON.stringify(safeValue);
+    }
+    const totalBytes = raw ? Buffer.byteLength(raw, 'utf8') : 0;
+    if (totalBytes > MAX_RESULT_BYTES && totalBytes > MAX_RPC_FRAME_BYTES - 65536) {
+      const rawRunId = (process.env.HI0_RUN_ID || '').trim() || ('js_' + process.pid + '_' + Date.now());
+      const safeId = rawRunId.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '').slice(0, 96) || ('js_' + process.pid);
+      const fileName = safeId + '.json';
+      const spillDir = fs.existsSync('/workspace')
+        ? '/workspace/.hi0/tool-results'
+        : path.join(process.cwd(), '.hi0', 'tool-results');
+      const spilledTo = '/workspace/.hi0/tool-results/' + fileName;
+      fs.mkdirSync(spillDir, { recursive: true });
+      const targetPath = path.join(spillDir, fileName);
+      const tmpPath = path.join(spillDir, '.' + fileName + '.' + process.pid + '.tmp');
+      fs.writeFileSync(tmpPath, raw, 'utf8');
+      fs.renameSync(tmpPath, targetPath);
+      const preview = raw.length <= MAX_SPILL_PREVIEW_CHARS ? raw : raw.slice(0, MAX_SPILL_PREVIEW_CHARS) + '...';
+      safeValue = {
+        truncated: true,
+        spilledTo,
+        totalBytes,
+        preview,
+        hint: 'Full unmodified JSON payload (' + totalBytes + ' bytes) saved to ' + spilledTo + '. Read slices with read_file or inspect with hi0_execute.',
+      };
     }
     return rpc('__hi0_result__', { value: safeValue });
   },
@@ -849,6 +975,7 @@ export { hi0 };
  * isolated OS child process per run (zero state pollution, zero fork deadlock risk).
  */
 export const CODE_MODE_DISPATCHER_PY = String.raw`
+import array
 import codecs
 import glob
 import json
@@ -856,6 +983,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -871,6 +999,599 @@ out_lock = threading.Lock()
 runs_lock = threading.Lock()
 runs = {}
 global_shutdown = threading.Event()
+
+_proxy_env_lock = threading.Lock()
+_proxy_env_cache_key = None
+_proxy_env_cache_val = {}
+_ALLOWED_PROXY_KEYS = {
+    "HI0_EGRESS_PROXY_URL",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+}
+
+_ZYGOTE_PY_SOURCE = """import array
+import atexit
+import json
+import os
+import signal
+import socket
+import sys
+import traceback
+import hi0
+
+
+def _close_extra_fds(keep_max=2):
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(fd_dir):
+            try:
+                open_fds = [int(name) for name in os.listdir(fd_dir) if name.isdigit()]
+            except OSError:
+                open_fds = []
+            for fd in open_fds:
+                if fd > keep_max:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            return
+    os.closerange(keep_max + 1, 256)
+
+
+def _recv_request(sock):
+    fds = array.array("i")
+    cmsg_len = socket.CMSG_SPACE(2 * fds.itemsize)
+    msg, ancdata, _flags, _addr = sock.recvmsg(1, cmsg_len)
+    if not msg:
+        return None, None
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+    if len(fds) < 2:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None, None
+    buf = bytearray()
+    while True:
+        nl = buf.find(b"\\n")
+        if nl != -1:
+            raw = bytes(buf[:nl])
+            break
+        chunk = sock.recv(65536)
+        if not chunk:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None, None
+        buf.extend(chunk)
+    return json.loads(raw.decode("utf-8", errors="replace")), fds
+
+
+def main():
+    sock_path = sys.argv[1]
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(sock_path)
+    try:
+        while True:
+            meta, fds = _recv_request(sock)
+            if meta is None or fds is None:
+                break
+            out_w, err_w = fds[0], fds[1]
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.setsid()
+                except OSError:
+                    pass
+                try:
+                    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                except Exception:
+                    pass
+                try:
+                    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+                    os.dup2(devnull_fd, 0)
+                    if devnull_fd > 2:
+                        os.close(devnull_fd)
+                except OSError:
+                    pass
+                os.dup2(out_w, 1)
+                os.dup2(err_w, 2)
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                for fd in fds:
+                    if fd > 2:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                _close_extra_fds(2)
+                code_exit = 0
+                try:
+                    work_cwd = meta.get("cwd") or "/"
+                    os.chdir(work_cwd)
+                    run_env = meta.get("env") or {}
+                    os.environ.clear()
+                    os.environ.update(run_env)
+                    user_path = meta["userPath"]
+                    sys.argv = [user_path]
+                    with open(user_path, "r", encoding="utf-8") as _f:
+                        _src = _f.read()
+                    _ns = {"__name__": "__main__", "__file__": user_path, "hi0": hi0}
+                    exec(compile(_src, user_path, "exec"), _ns)
+                except SystemExit as _se:
+                    if _se.code is None:
+                        code_exit = 0
+                    elif isinstance(_se.code, int):
+                        code_exit = _se.code
+                    else:
+                        try:
+                            sys.stderr.write(str(_se.code) + "\\n")
+                        except Exception:
+                            pass
+                        code_exit = 1
+                except BaseException:
+                    traceback.print_exc()
+                    code_exit = 1
+                finally:
+                    try:
+                        atexit._run_exitfuncs()
+                    except Exception:
+                        pass
+                    try:
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+                    try:
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                    os._exit(code_exit)
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            sock.sendall((json.dumps({"pid": pid}) + "\\n").encode("utf-8"))
+            _, status = os.waitpid(pid, 0)
+            exit_code = os.waitstatus_to_exitcode(status)
+            sock.sendall((json.dumps({"exitCode": exit_code}) + "\\n").encode("utf-8"))
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_STANDBY_NODE_SOURCE = """import { pathToFileURL } from 'node:url';
+import hi0 from './hi0.mjs';
+
+globalThis.hi0 = hi0;
+
+let buf = '';
+let started = false;
+
+async function runDescriptor(rawLine) {
+  started = true;
+  process.stdin.pause();
+  process.stdin.destroy();
+  let desc;
+  try {
+    desc = JSON.parse(rawLine);
+  } catch (err) {
+    console.error(err);
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const nextEnv = desc.env || {};
+    for (const k of Object.keys(process.env)) {
+      if (!Object.prototype.hasOwnProperty.call(nextEnv, k)) {
+        delete process.env[k];
+      }
+    }
+    for (const [k, v] of Object.entries(nextEnv)) {
+      process.env[k] = String(v);
+    }
+    if (desc.cwd) {
+      process.chdir(desc.cwd);
+    }
+    await import(pathToFileURL(desc.entryPath).href);
+  } catch (err) {
+    console.error(err);
+    process.exitCode = 1;
+  }
+}
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  if (started) return;
+  buf += chunk;
+  const nl = buf.indexOf('\\n');
+  if (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    if (line) {
+      void runDescriptor(line);
+    } else {
+      started = true;
+      process.stdin.pause();
+      process.stdin.destroy();
+    }
+  }
+});
+process.stdin.on('end', () => {
+  if (started) return;
+  const line = buf.trim();
+  if (line) {
+    void runDescriptor(line);
+  }
+});
+"""
+
+
+def _load_proxy_env():
+    global _proxy_env_cache_key, _proxy_env_cache_val
+    proxy_env_path = "/run/hi0-proxy.env"
+    try:
+        st = os.lstat(proxy_env_path)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _proxy_env_lock:
+            _proxy_env_cache_key = None
+            _proxy_env_cache_val = {}
+        return {}
+    with _proxy_env_lock:
+        if _proxy_env_cache_key == key:
+            return _proxy_env_cache_val
+    parsed = {}
+    try:
+        with open(proxy_env_path, "r", encoding="utf-8", errors="ignore") as pf:
+            for raw_line in pf:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                if "=" not in line:
+                    continue
+                pk, pv = line.split("=", 1)
+                pk = pk.strip()
+                if pk not in _ALLOWED_PROXY_KEYS:
+                    continue
+                pv = pv.strip()
+                if len(pv) >= 2 and pv[0] == pv[-1] and pv[0] in ("'", '"'):
+                    pv = pv[1:-1]
+                if pv:
+                    parsed[pk] = pv
+    except OSError:
+        return {}
+    with _proxy_env_lock:
+        _proxy_env_cache_key = key
+        _proxy_env_cache_val = parsed
+    return parsed
+
+
+def _recv_json_line(conn):
+    buf = bytearray()
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            return json.loads(bytes(buf[:nl]).decode("utf-8", errors="replace"))
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+
+
+class _ZygoteProc:
+    def __init__(self, pid, stdout, stderr, manager, conn):
+        self.pid = pid
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = None
+        self._manager = manager
+        self._conn = conn
+        self._released = False
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def wait(self):
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            resp = _recv_json_line(self._conn)
+            if isinstance(resp, dict) and isinstance(resp.get("exitCode"), int):
+                self.returncode = resp["exitCode"]
+            else:
+                self.returncode = -1
+                self._manager._handle_broken()
+        except Exception:
+            self.returncode = -1
+            self._manager._handle_broken()
+        finally:
+            self._release()
+        return self.returncode
+
+    def _release(self):
+        if not self._released:
+            self._released = True
+            self._manager._release_busy()
+
+
+class _ZygoteManager:
+    def __init__(self, tpl_dir, base_env):
+        self.tpl_dir = tpl_dir
+        self.base_env = base_env
+        self._supported = (
+            os.name != "nt"
+            and hasattr(os, "fork")
+            and hasattr(socket, "AF_UNIX")
+            and hasattr(socket, "SCM_RIGHTS")
+        )
+        self._busy_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._proc = None
+        self._conn = None
+        self._spawning = False
+        self._sock_seq = 0
+
+    def start(self, wait=False):
+        if not self._supported or global_shutdown.is_set():
+            return
+        if wait:
+            self._spawn_sync()
+        else:
+            self._schedule_respawn()
+
+    def _schedule_respawn(self):
+        if not self._supported or global_shutdown.is_set():
+            return
+        with self._state_lock:
+            if self._spawning:
+                return
+            self._spawning = True
+        threading.Thread(target=self._spawn_bg, daemon=True).start()
+
+    def _spawn_bg(self):
+        try:
+            self._spawn_sync()
+        finally:
+            with self._state_lock:
+                self._spawning = False
+
+    def _spawn_sync(self):
+        if not self._supported or global_shutdown.is_set():
+            return
+        with self._state_lock:
+            if self._conn is not None and self._proc is not None and self._proc.poll() is None:
+                return
+            self._sock_seq += 1
+            sock_path = os.path.join(self.tpl_dir, f"zygote-{self._sock_seq}.sock")
+        srv = None
+        proc = None
+        try:
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            try:
+                os.chmod(sock_path, 0o600)
+            except OSError:
+                pass
+            srv.listen(1)
+            srv.settimeout(5.0)
+            proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.join(self.tpl_dir, "zygote_py.py"), sock_path],
+                cwd=self.tpl_dir,
+                env=self.base_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            conn, _ = srv.accept()
+            conn.settimeout(None)
+            with self._state_lock:
+                if global_shutdown.is_set():
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    _kill_proc(proc)
+                    return
+                self._proc = proc
+                self._conn = conn
+        except Exception:
+            if proc is not None:
+                _kill_proc(proc)
+        finally:
+            if srv is not None:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+            try:
+                if os.path.exists(sock_path):
+                    os.unlink(sock_path)
+            except OSError:
+                pass
+
+    def _handle_broken(self):
+        with self._state_lock:
+            conn = self._conn
+            proc = self._proc
+            self._conn = None
+            self._proc = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if proc is not None:
+            _kill_proc(proc)
+        if not global_shutdown.is_set():
+            self._schedule_respawn()
+
+    def _release_busy(self):
+        try:
+            self._busy_lock.release()
+        except RuntimeError:
+            pass
+
+    def try_spawn(self, user_path, work_cwd, env):
+        if not self._supported or global_shutdown.is_set():
+            return None
+        if not self._busy_lock.acquire(blocking=False):
+            return None
+        with self._state_lock:
+            conn = self._conn
+            proc = self._proc
+        if conn is None or proc is None or proc.poll() is not None:
+            self._release_busy()
+            if proc is not None and proc.poll() is not None:
+                self._handle_broken()
+            else:
+                self._schedule_respawn()
+            return None
+        out_r = out_w = err_r = err_w = -1
+        try:
+            out_r, out_w = os.pipe()
+            err_r, err_w = os.pipe()
+            meta_bytes = (json.dumps({"userPath": user_path, "cwd": work_cwd, "env": env}) + "\n").encode("utf-8")
+            conn.sendmsg(
+                [b"R"],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [out_w, err_w]))],
+            )
+            os.close(out_w)
+            out_w = -1
+            os.close(err_w)
+            err_w = -1
+            conn.sendall(meta_bytes)
+            pid_resp = _recv_json_line(conn)
+            if not isinstance(pid_resp, dict) or not isinstance(pid_resp.get("pid"), int):
+                raise RuntimeError("Invalid zygote pid response")
+            child_pid = pid_resp["pid"]
+            stdout_f = os.fdopen(out_r, "rb", 0)
+            out_r = -1
+            stderr_f = os.fdopen(err_r, "rb", 0)
+            err_r = -1
+            return _ZygoteProc(child_pid, stdout_f, stderr_f, self, conn)
+        except Exception:
+            for fd in (out_r, out_w, err_r, err_w):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self._handle_broken()
+            self._release_busy()
+            return None
+
+    def close(self):
+        with self._state_lock:
+            conn = self._conn
+            proc = self._proc
+            self._conn = None
+            self._proc = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if proc is not None:
+            _kill_proc(proc)
+
+
+class _NodeStandbyManager:
+    def __init__(self, tpl_dir, base_env):
+        self.tpl_dir = tpl_dir
+        self.base_env = base_env
+        self._lock = threading.Lock()
+        self._proc = None
+        self._spawning = False
+
+    def start(self):
+        self._schedule_replenish()
+
+    def _schedule_replenish(self):
+        if global_shutdown.is_set():
+            return
+        with self._lock:
+            if self._spawning or (self._proc is not None and self._proc.poll() is None):
+                return
+            self._spawning = True
+        threading.Thread(target=self._replenish_bg, daemon=True).start()
+
+    def _replenish_bg(self):
+        proc = None
+        try:
+            if global_shutdown.is_set():
+                return
+            proc = subprocess.Popen(
+                ["node", os.path.join(self.tpl_dir, "standby_node.mjs")],
+                cwd=self.tpl_dir,
+                env=self.base_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=(os.name != "nt"),
+            )
+            with self._lock:
+                if global_shutdown.is_set() or self._proc is not None:
+                    _kill_proc(proc)
+                    proc = None
+                else:
+                    self._proc = proc
+                    proc = None
+        except Exception:
+            if proc is not None:
+                _kill_proc(proc)
+        finally:
+            with self._lock:
+                self._spawning = False
+
+    def take(self):
+        proc = None
+        with self._lock:
+            candidate = self._proc
+            self._proc = None
+        if candidate is not None:
+            if candidate.poll() is None:
+                proc = candidate
+            else:
+                _kill_proc(candidate)
+        self._schedule_replenish()
+        return proc
+
+    def close(self):
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            _kill_proc(proc)
 
 
 def emit(prefix, obj):
@@ -965,7 +1686,7 @@ def _build_base_env(tpl_dir):
     return env
 
 
-def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None):
+def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_mgr=None, node_mgr=None):
     run_dir = tempfile.mkdtemp(prefix="hi0-cm-")
     try:
         os.chmod(run_dir, 0o700)
@@ -1079,82 +1800,96 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None):
         threading.Thread(target=rpc_server, args=(srv,), daemon=True).start()
 
         env = base_env.copy()
-        try:
-            proxy_env_path = "/run/hi0-proxy.env"
-            if os.path.isfile(proxy_env_path) and not os.path.islink(proxy_env_path):
-                allowed_proxy_keys = {
-                    "HI0_EGRESS_PROXY_URL",
-                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-                    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-                }
-                with open(proxy_env_path, "r", encoding="utf-8", errors="ignore") as pf:
-                    for raw_line in pf:
-                        line = raw_line.strip()
-                        if not line or line.startswith("#"):
-                            continue
-                        if line.startswith("export "):
-                            line = line[len("export "):].strip()
-                        if "=" not in line:
-                            continue
-                        pk, pv = line.split("=", 1)
-                        pk = pk.strip()
-                        if pk not in allowed_proxy_keys:
-                            continue
-                        pv = pv.strip()
-                        if len(pv) >= 2 and pv[0] == pv[-1] and pv[0] in ("'", '"'):
-                            pv = pv[1:-1]
-                        if pv:
-                            env[pk] = pv
-        except OSError:
-            pass
+        proxy_env = _load_proxy_env()
+        if proxy_env:
+            env.update(proxy_env)
         if isinstance(extra_env, dict):
             for ek, ev in extra_env.items():
                 if isinstance(ek, str) and isinstance(ev, str) and ek:
                     env[ek] = ev
         env["HI0_RPC_SOCK"] = rpc_endpoint
+        env["HI0_RUN_ID"] = run_id
 
         work_cwd = cwd if os.path.isdir(cwd) else "/workspace" if os.path.isdir("/workspace") else run_dir
 
+        proc = None
         if lang in ("js", "javascript", "node", "ts", "typescript"):
-            js_dst = os.path.join(run_dir, "hi0.mjs")
-            js_src = os.path.join(tpl_dir, "hi0.mjs")
-            try:
-                os.symlink(js_src, js_dst)
-            except OSError:
-                shutil.copyfile(js_src, js_dst)
             entry_path = os.path.join(run_dir, "script.mjs")
             stripped = code.strip()
             if stripped.startswith("export default "):
                 stripped = stripped[len("export default "):].strip()
             is_fn_expr = stripped.startswith("async (") or stripped.startswith("async(") or stripped.startswith("async function")
             body = f"const __fn = ({stripped});\nconst __res = await __fn();" if is_fn_expr else f"const __res = await (async () => {{\n{code}\n}})();"
-            wrapper = (
-                "import hi0 from './hi0.mjs';\n"
-                "globalThis.hi0 = hi0;\n"
-                + body + "\n"
-                "if (__res !== undefined) { await hi0.result(__res); }\n"
-            )
-            with open(entry_path, "w", encoding="utf-8") as f:
-                f.write(wrapper)
-            cmd = ["node", entry_path]
+
+            if state["aborted"]:
+                return
+
+            standby = node_mgr.take() if node_mgr is not None else None
+            if standby is not None:
+                wrapper = (
+                    "const hi0 = globalThis.hi0;\n"
+                    + body + "\n"
+                    "if (__res !== undefined) { await hi0.result(__res); }\n"
+                )
+                with open(entry_path, "w", encoding="utf-8") as f:
+                    f.write(wrapper)
+                try:
+                    desc = (json.dumps({"entryPath": entry_path, "cwd": work_cwd, "env": env}) + "\n").encode("utf-8")
+                    standby.stdin.write(desc)
+                    standby.stdin.flush()
+                    standby.stdin.close()
+                    proc = standby
+                except Exception:
+                    _kill_proc(standby)
+                    proc = None
+
+            if proc is None:
+                js_dst = os.path.join(run_dir, "hi0.mjs")
+                js_src = os.path.join(tpl_dir, "hi0.mjs")
+                try:
+                    os.symlink(js_src, js_dst)
+                except OSError:
+                    shutil.copyfile(js_src, js_dst)
+                wrapper = (
+                    "import hi0 from './hi0.mjs';\n"
+                    "globalThis.hi0 = hi0;\n"
+                    + body + "\n"
+                    "if (__res !== undefined) { await hi0.result(__res); }\n"
+                )
+                with open(entry_path, "w", encoding="utf-8") as f:
+                    f.write(wrapper)
+                cmd = ["node", entry_path]
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=work_cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=(os.name != "nt"),
+                )
         else:
             user_path = os.path.join(run_dir, "user_script.py")
             with open(user_path, "w", encoding="utf-8") as f:
                 f.write(code)
-            cmd = [sys.executable, "-u", os.path.join(tpl_dir, "run_py.py"), user_path]
 
-        if state["aborted"]:
-            return
+            if state["aborted"]:
+                return
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=work_cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
-        )
+            if zygote_mgr is not None:
+                proc = zygote_mgr.try_spawn(user_path, work_cwd, env)
+            if proc is None:
+                cmd = [sys.executable, "-u", os.path.join(tpl_dir, "run_py.py"), user_path]
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=work_cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=(os.name != "nt"),
+                )
+
         state["proc"] = proc
         if state["aborted"]:
             _kill_proc(proc)
@@ -1167,6 +1902,12 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None):
         exit_code = proc.wait()
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        for p_stream in (proc.stdout, proc.stderr):
+            try:
+                if p_stream is not None:
+                    p_stream.close()
+            except Exception:
+                pass
     except Exception as exc:
         emit(STDERR_PREFIX, {"runId": run_id, "chunk": f"{exc}\n"})
         exit_code = 1
@@ -1185,8 +1926,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None):
             state["pending"].clear()
         with runs_lock:
             runs.pop(run_id, None)
-        shutil.rmtree(run_dir, ignore_errors=True)
         emit(EXIT_PREFIX, {"runId": run_id, "exitCode": exit_code})
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def main():
@@ -1202,6 +1943,8 @@ def main():
         os.chmod(tpl_dir, 0o700)
     except OSError:
         pass
+    zygote_mgr = None
+    node_mgr = None
     try:
         with open(os.path.join(tpl_dir, "hi0.py"), "w", encoding="utf-8") as f:
             f.write(str(init.get("pySdk") or ""))
@@ -1215,6 +1958,10 @@ def main():
                 "_ns = {'__name__': '__main__', '__file__': sys.argv[1], 'hi0': hi0}\n"
                 "exec(compile(_src, sys.argv[1], 'exec'), _ns)\n"
             )
+        with open(os.path.join(tpl_dir, "zygote_py.py"), "w", encoding="utf-8") as f:
+            f.write(_ZYGOTE_PY_SOURCE)
+        with open(os.path.join(tpl_dir, "standby_node.mjs"), "w", encoding="utf-8") as f:
+            f.write(_STANDBY_NODE_SOURCE)
         try:
             with open(os.path.join(tpl_dir, "matplotlibrc"), "w", encoding="utf-8") as f:
                 f.write("font.sans-serif: Noto Sans CJK JP, Noto Sans CJK SC, WenQuanYi Zen Hei, DejaVu Sans\naxes.unicode_minus: False\n")
@@ -1222,6 +1969,10 @@ def main():
             pass
 
         base_env = _build_base_env(tpl_dir)
+        node_mgr = _NodeStandbyManager(tpl_dir, base_env)
+        node_mgr.start()
+        zygote_mgr = _ZygoteManager(tpl_dir, base_env)
+        zygote_mgr.start(wait=True)
         emit(READY_PREFIX, {"ok": True})
 
         while True:
@@ -1248,7 +1999,7 @@ def main():
                 extra_env = msg.get("extraEnv") if isinstance(msg.get("extraEnv"), dict) else None
                 threading.Thread(
                     target=_run_job,
-                    args=(run_id, lang, code, cwd, tpl_dir, base_env, extra_env),
+                    args=(run_id, lang, code, cwd, tpl_dir, base_env, extra_env, zygote_mgr, node_mgr),
                     daemon=True,
                 ).start()
             elif mtype == "abort":
@@ -1284,6 +2035,10 @@ def main():
                             pass
     finally:
         global_shutdown.set()
+        if zygote_mgr is not None:
+            zygote_mgr.close()
+        if node_mgr is not None:
+            node_mgr.close()
         with runs_lock:
             active = list(runs.values())
         for st in active:

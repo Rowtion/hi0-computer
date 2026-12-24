@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { close as closeFd, lstatSync, readdirSync, write as writeFd } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
-import { appendRing } from '../platform.js';
+import { appendRing, trimIncompleteUtf8Tail } from '../platform.js';
 import type { ShellExecResult } from '../vm-driver.js';
 import {
   openWorkspaceSubpathForWriteNoSymlink,
@@ -30,31 +30,36 @@ const MAX_JOB_RING_BYTES = 262_144;
 const MAX_BG_LOG_FILE_BYTES = 8 * 1024 * 1024;
 const SPILL_THRESHOLD = 65_536;
 
-class BoundedAsyncLogWriter {
+export class BoundedAsyncLogWriter {
   private fd: number | null;
+  private readonly maxBytes: number;
   private bytesWritten = 0;
   private capped = false;
   private closed = false;
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(fd: number) {
+  constructor(fd: number, maxBytes = MAX_BG_LOG_FILE_BYTES) {
     this.fd = fd;
+    this.maxBytes = maxBytes;
   }
 
   append(text: string): void {
     if (this.closed || this.capped || this.fd === null || !text) return;
     const buf = Buffer.from(text, 'utf8');
-    const remaining = MAX_BG_LOG_FILE_BYTES - this.bytesWritten;
+    const remaining = this.maxBytes - this.bytesWritten;
     if (remaining <= 0) {
       this.capped = true;
       return;
     }
-    const slice =
-      buf.length <= remaining
-        ? buf
-        : Buffer.concat([buf.subarray(0, remaining), Buffer.from('\n... [log file capped at 8 MiB]\n', 'utf8')]);
+    const willCap = buf.length > remaining;
+    const slice = willCap
+      ? Buffer.concat([
+          trimIncompleteUtf8Tail(buf.subarray(0, remaining)),
+          Buffer.from('\n... [log file capped at 8 MiB]\n', 'utf8'),
+        ])
+      : buf;
     this.bytesWritten += slice.length;
-    if (this.bytesWritten >= MAX_BG_LOG_FILE_BYTES) {
+    if (willCap || this.bytesWritten >= this.maxBytes) {
       this.capped = true;
     }
     this.queue = this.queue
@@ -242,11 +247,6 @@ export function createGuestShellJobManager(deps: {
           job.exitCode = 130;
           job.finishedAt = Date.now();
           job.controller.abort();
-          void closeJobLogWriter(job.jobId);
-          hooks?.onShellBackgroundDone?.(job.jobId, {
-            status: 'cancelled',
-            exitCode: 130,
-          });
         }
         return makeOk({
           jobId: job.jobId,
@@ -256,7 +256,11 @@ export function createGuestShellJobManager(deps: {
         });
       }
       if (jobAction === 'log') {
-        const tailBytes = Math.max(256, Math.min(Number(input.tailBytes ?? 16_384), 262_144));
+        const rawTailBytes = Number(input.tailBytes ?? 16_384);
+        const tailBytes = Math.max(
+          256,
+          Math.min(Number.isFinite(rawTailBytes) ? rawTailBytes : 16_384, 262_144),
+        );
         return makeOk({
           jobId: job.jobId,
           status: job.status,
@@ -340,6 +344,18 @@ export function createGuestShellJobManager(deps: {
         controller,
       });
 
+      let streamedStderrLen = 0;
+      let completed = false;
+
+      const emitDoneOnce = (result: {
+        status: 'completed' | 'failed' | 'cancelled';
+        exitCode: number | null;
+        outputFallback?: string;
+      }) => {
+        if (completed) return;
+        completed = true;
+        hooks?.onShellBackgroundDone?.(jobId, result);
+      };
       void execShell(command, {
         cwd,
         timeoutMs: timeoutMs ?? 1_800_000,
@@ -348,6 +364,7 @@ export function createGuestShellJobManager(deps: {
           if (stream === 'stdout') {
             job.stdout = appendRing(job.stdout, chunk, MAX_JOB_RING_BYTES);
           } else {
+            streamedStderrLen += chunk.length;
             job.stderr = appendRing(job.stderr, chunk, MAX_JOB_RING_BYTES);
           }
           logWriter?.append(chunk);
@@ -355,9 +372,16 @@ export function createGuestShellJobManager(deps: {
         },
       })
         .then((res) => {
+          if (!job.stdout && res.stdout) {
+            job.stdout = appendRing(job.stdout, res.stdout, MAX_JOB_RING_BYTES);
+            logWriter?.append(res.stdout);
+          }
+          if (res.stderr && res.stderr.length > streamedStderrLen) {
+            const unseenStderr = res.stderr.slice(streamedStderrLen);
+            job.stderr = appendRing(job.stderr, unseenStderr, MAX_JOB_RING_BYTES);
+            logWriter?.append(unseenStderr);
+          }
           void closeJobLogWriter(jobId);
-          if (!job.stdout && res.stdout) job.stdout = appendRing(job.stdout, res.stdout, MAX_JOB_RING_BYTES);
-          if (!job.stderr && res.stderr) job.stderr = appendRing(job.stderr, res.stderr, MAX_JOB_RING_BYTES);
           job.exitCode = res.exitCode;
           job.finishedAt = Date.now();
           const wasCancelled = job.status === 'cancelled' || controller.signal.aborted;
@@ -368,7 +392,7 @@ export function createGuestShellJobManager(deps: {
             : 'cancelled';
           job.status = finalStatus;
           const combinedFallback = [res.stdout, res.stderr].filter(Boolean).join('\n');
-          hooks?.onShellBackgroundDone?.(jobId, {
+          emitDoneOnce({
             status: finalStatus,
             exitCode: job.exitCode,
             ...(combinedFallback ? { outputFallback: combinedFallback } : {}),
@@ -376,15 +400,20 @@ export function createGuestShellJobManager(deps: {
           pruneFinishedJobs();
         })
         .catch((err) => {
-          void closeJobLogWriter(jobId);
+          if (completed) {
+            void closeJobLogWriter(jobId);
+            return;
+          }
           const msg = `${(err as Error).message}\n`;
           job.stderr = appendRing(job.stderr, msg, MAX_JOB_RING_BYTES);
+          logWriter?.append(msg);
+          void closeJobLogWriter(jobId);
           job.exitCode = controller.signal.aborted ? 130 : 1;
           job.finishedAt = Date.now();
           const finalStatus: 'failed' | 'cancelled' =
             job.status === 'cancelled' || controller.signal.aborted ? 'cancelled' : 'failed';
           job.status = finalStatus;
-          hooks?.onShellBackgroundDone?.(jobId, {
+          emitDoneOnce({
             status: finalStatus,
             exitCode: job.exitCode,
             outputFallback: msg,

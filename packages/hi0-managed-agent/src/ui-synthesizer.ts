@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import {
   normalizeHi0UiDocument,
   type Hi0UiCardNode,
@@ -718,7 +718,10 @@ process.stdin.on('end', () => {
  * lifecycle callbacks strictly under V8 execution timeouts. Never executes untrusted JS in
  * the privileged host `wland-hub` process.
  */
-export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeTestResult {
+export async function smokeTestInteractiveHtmlApp(
+  html: string,
+  options?: { signal?: AbortSignal },
+): Promise<InteractiveHtmlSmokeTestResult> {
   const scriptBlocks: string[] = [];
   const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
   for (const m of html.matchAll(scriptRe)) {
@@ -737,6 +740,10 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     return { ok: false, error: 'Missing inline <script> block in HTML app.' };
   }
 
+  if (options?.signal?.aborted) {
+    return { ok: false, error: 'AbortError: Startup smoke test was aborted.' };
+  }
+
   const combinedScript = scriptBlocks.join('\n;\n');
   const nodeArgs = [
     ...(NODE_PERMISSION_FLAG ? [NODE_PERMISSION_FLAG] : []),
@@ -744,20 +751,39 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     '-e',
     ISOLATED_SMOKE_CHILD_SCRIPT,
   ];
+  const payload = JSON.stringify({
+    bootstrapSource: ISOLATED_SMOKE_BOOTSTRAP_SOURCE,
+    html,
+    combinedScript,
+  });
 
   try {
-    const stdout = execFileSync(process.execPath, nodeArgs, {
-      env: {},
-      input: JSON.stringify({
-        bootstrapSource: ISOLATED_SMOKE_BOOTSTRAP_SOURCE,
-        html,
-        combinedScript,
-      }),
-      timeout: 800,
-      killSignal: 'SIGKILL',
-      maxBuffer: 64 * 1024,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = execFile(
+        process.execPath,
+        nodeArgs,
+        {
+          env: {},
+          timeout: 800,
+          killSignal: 'SIGKILL',
+          maxBuffer: 64 * 1024,
+          encoding: 'utf8',
+          signal: options?.signal,
+        },
+        (err, out) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve(typeof out === 'string' ? out : String(out ?? ''));
+        },
+      );
+      if (child.stdin) {
+        child.stdin.on('error', () => {
+          // Ignore EPIPE / broken pipe if child exits before stdin finishes writing
+        });
+        child.stdin.end(payload, 'utf8');
+      }
     });
     const parsed = JSON.parse(stdout.trim()) as {
       ok?: unknown;
@@ -783,9 +809,18 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     }
     return { ok: false, error: rawMsg };
   } catch (err) {
-    const code = err && typeof err === 'object' ? (err as { code?: unknown; signal?: unknown }).code : undefined;
-    const signal = err && typeof err === 'object' ? (err as { signal?: unknown }).signal : undefined;
-    if (code === 'ETIMEDOUT' || signal === 'SIGKILL') {
+    const errObj =
+      err && typeof err === 'object'
+        ? (err as { code?: unknown; signal?: unknown; killed?: unknown; name?: unknown })
+        : undefined;
+    const code = errObj?.code;
+    const signal = errObj?.signal;
+    const killed = errObj?.killed;
+    const name = errObj?.name;
+    if (code === 'ABORT_ERR' || name === 'AbortError' || options?.signal?.aborted) {
+      return { ok: false, error: 'AbortError: Startup smoke test was aborted.' };
+    }
+    if (code === 'ETIMEDOUT' || signal === 'SIGKILL' || killed === true) {
       return { ok: false, error: 'TimeoutError: App startup script exceeded execution budget.' };
     }
     return {
