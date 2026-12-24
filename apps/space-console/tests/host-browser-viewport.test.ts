@@ -1489,6 +1489,7 @@ test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey syn
   );
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const rwsSrc = readFileSync(resolve(consoleRoot, 'src/lib/reconnecting-ws.ts'), 'utf8');
 
   assert.match(helperSrc, /window\.addEventListener\('focus',\s*onVisibilityOrOnline\)/);
   assert.match(helperSrc, /onMcpViewerTokenChange\(/);
@@ -1497,7 +1498,8 @@ test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey syn
   assert.match(vpSrc, /reconnectWakeKey\?:/);
   assert.match(stageSrc, /reconnectWakeKey=\{controlState\}/);
   assert.match(appSrc, /updateMcpViewerToken\(msg\.viewerToken\.trim\(\)\)/);
-  assert.match(appSrc, /window\.addEventListener\('focus',\s*onWake\)/);
+  assert.match(appSrc, /new ReconnectingWebSocket\(/);
+  assert.match(rwsSrc, /addEventListener\('focus',\s*this\.handleWake\)/);
 });
 
 test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle avoidance + pan/zoom + source link highlighting + CSS matte compliance', async () => {

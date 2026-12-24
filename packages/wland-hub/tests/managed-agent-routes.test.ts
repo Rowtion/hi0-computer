@@ -1428,4 +1428,398 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       ),
     );
   });
+
+  it('replays exact concatenated thought and text output on mid-turn SSE reconnect and fans out shared serialized SSE frames across subscribers', async () => {
+    const baseDataDir = makeTempDir('sse-coalesce-data');
+    const workspaceDir = makeTempDir('sse-coalesce-ws');
+
+    const expectedThoughtTokens = Array.from({ length: 12 }, (_, i) => `think_${i} `);
+    const expectedTextTokens = Array.from({ length: 24 }, (_, i) => `token_${i} `);
+    const expectedThought = expectedThoughtTokens.join('');
+    const expectedText = expectedTextTokens.join('');
+
+    let releaseSecondHalf!: () => void;
+    const secondHalfGate = new Promise<void>((resolveGate) => {
+      releaseSecondHalf = resolveGate;
+    });
+    let markFirstHalfSent!: () => void;
+    const firstHalfSent = new Promise<void>((resolveSent) => {
+      markFirstHalfSent = resolveSent;
+    });
+
+    const mockFetch: typeof fetch = async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const pushChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+            const chunk = {
+              id: 'chatcmpl_reconnect',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta, finish_reason: finishReason }],
+            };
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+          };
+
+          // First half: thought + first 12 text tokens
+          for (const t of expectedThoughtTokens) {
+            pushChunk({ reasoning_content: t });
+          }
+          for (const t of expectedTextTokens.slice(0, 12)) {
+            pushChunk({ content: t });
+          }
+          markFirstHalfSent();
+
+          // Wait until client disconnects and reconnects mid-turn
+          await secondHalfGate;
+
+          // Second half: remaining 12 text tokens + stop
+          for (const t of expectedTextTokens.slice(12)) {
+            pushChunk({ content: t });
+          }
+          pushChunk({}, 'stop');
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentBackend: (ctx) =>
+        createDurableManagedAgentBackend(ctx, {
+          fetchImpl: mockFetch,
+          deltaCoalesceWindowMs: 40,
+          deltaCoalesceMaxBytes: 2048,
+        }),
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    const cfgRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        activeProvider: 'openai',
+        provider: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: 'https://mock-reconnect.hi0.invalid/v1',
+        apiKey: 'sk-test-reconnect-1234567890',
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+
+    const createRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Mid-Turn Reconnect' }),
+    });
+    assert.equal(createRes.status, 201);
+    const { session } = (await createRes.json()) as { session: { id: string } };
+
+    // Connect 3 live SSE subscribers (2 default + 1 namedEvents) to verify shared frame serialization
+    const sse1 = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(session.id)}`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+    const sse2 = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(session.id)}`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+    const sse3Named = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(session.id)}&namedEvents=1`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+
+    // Spy on JSON.stringify for broadcast ManagedSessionEvent objects during fan-out
+    const origStringify = JSON.stringify;
+    const stringifyCountsBySeq = new Map<number, number>();
+    JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+      if (
+        value &&
+        typeof value === 'object' &&
+        'seq' in value &&
+        typeof (value as { seq?: unknown }).seq === 'number' &&
+        'sessionId' in value &&
+        (value as { sessionId?: unknown }).sessionId === session.id
+      ) {
+        const seq = (value as { seq: number }).seq;
+        stringifyCountsBySeq.set(seq, (stringifyCountsBySeq.get(seq) ?? 0) + 1);
+      }
+      return (origStringify as (...args: unknown[]) => string)(value, ...rest);
+    }) as typeof JSON.stringify;
+
+    try {
+      const promptRes = await fetch(
+        `${hub.url}/api/managed/sessions/${encodeURIComponent(session.id)}/prompt`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ text: 'Stream thought and text' }),
+        },
+      );
+      assert.equal(promptRes.status, 200);
+
+      // Wait for turn.started and first half of tokens to be emitted
+      const turnStarted = await sse1.waitForEvent((ev) => ev.type === 'turn.started');
+      await firstHalfSent;
+
+      // Disconnect sse1 mid-turn right after turn.started (before or mid-deltas)
+      const reconnectAfterSeq = turnStarted.seq;
+      sse1.destroy();
+
+      // Reconnect with afterSeq mid-turn (must flush any pending coalesced deltas before replay)
+      const reconnected = await openSseReader(
+        `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(session.id)}&afterSeq=${reconnectAfterSeq}`,
+        { 'X-Hi0-Session-Token': hub.sessionToken },
+      );
+
+      // Release second half of stream
+      releaseSecondHalf();
+
+      await Promise.all([
+        sse2.waitForEvent((ev) => ev.type === 'turn.completed'),
+        sse3Named.waitForEvent((ev) => ev.type === 'turn.completed'),
+        reconnected.waitForEvent((ev) => ev.type === 'turn.completed'),
+      ]);
+
+      // Verify exact concatenated thought and text on reconnected client (no missing or duplicated substrings)
+      const reconnectedThought = reconnected.events
+        .filter((e): e is Extract<ManagedSessionEvent, { type: 'thought.delta' }> => e.type === 'thought.delta')
+        .map((e) => e.delta)
+        .join('');
+      const reconnectedText = reconnected.events
+        .filter((e): e is Extract<ManagedSessionEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+        .map((e) => e.delta)
+        .join('');
+      assert.equal(reconnectedThought, expectedThought);
+      assert.equal(reconnectedText, expectedText);
+
+      // Verify strictly monotonic seq on reconnected client
+      for (let i = 1; i < reconnected.events.length; i += 1) {
+        assert.ok(reconnected.events[i - 1]!.seq < reconnected.events[i]!.seq);
+      }
+
+      // Verify sse2 and sse3Named both received the exact full output
+      const sse2Text = sse2.events
+        .filter((e): e is Extract<ManagedSessionEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+        .map((e) => e.delta)
+        .join('');
+      const sse3Text = sse3Named.events
+        .filter((e): e is Extract<ManagedSessionEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+        .map((e) => e.delta)
+        .join('');
+      assert.equal(sse2Text, expectedText);
+      assert.equal(sse3Text, expectedText);
+
+      // Verify shared SSE frame serialization: turn.completed was fanned out to 3 active subscribers
+      // (sse2, sse3Named, reconnected) but serialized via JSON.stringify only ONCE!
+      const completedEvent = sse2.events.find((e) => e.type === 'turn.completed');
+      assert.ok(completedEvent);
+      assert.equal(
+        stringifyCountsBySeq.get(completedEvent.seq),
+        1,
+        `Expected shared SSE frame to call JSON.stringify once across 3 subscribers, got ${stringifyCountsBySeq.get(completedEvent.seq)}`,
+      );
+
+      sse2.destroy();
+      sse3Named.destroy();
+      reconnected.destroy();
+    } finally {
+      JSON.stringify = origStringify;
+    }
+  });
+
+  it('supports single-request POST /api/managed/sessions with initial prompt or ask, validates bad payloads without creating orphan sessions, and returns ManagedSessionDetail from POST /prompt', async () => {
+    const baseDataDir = makeTempDir('single-req-data');
+    const workspaceDir = makeTempDir('single-req-ws');
+    let persistedBeforeTurn = false;
+    let hubRef: Awaited<ReturnType<typeof createHubServer>> | null = null;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          // Verify the session and user message are already persisted before turn execution
+          const detailRes = await fetch(
+            `${hubRef!.url}/api/managed/sessions/${encodeURIComponent(ctx.sessionId)}`,
+            { headers: { 'X-Hi0-Session-Token': hubRef!.sessionToken } },
+          );
+          if (detailRes.ok) {
+            const detailBody = (await detailRes.json()) as {
+              session?: { messages?: Array<{ role: string; text: string }> };
+            };
+            persistedBeforeTurn = Boolean(
+              detailBody.session?.messages?.some(
+                (m) => m.role === 'user' && m.text === ctx.text,
+              ),
+            );
+          }
+          ctx.emitTextDelta('Atomic ');
+          ctx.emitTextDelta('response!');
+          return { text: 'Atomic response!', stopReason: 'end_turn' };
+        },
+        sidecarExecutor: async (ctx) => {
+          ctx.emitDelta('Instant sidecar answer.');
+          return { answer: 'Instant sidecar answer.' };
+        },
+      },
+    });
+    hubRef = hub;
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. Validation errors must return 400 and create 0 orphan sessions
+    const conflictRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: { text: 'Hi' }, ask: { text: 'What?' } }),
+    });
+    assert.equal(conflictRes.status, 400);
+    assert.equal(((await conflictRes.json()) as { code?: string }).code, 'CONFLICTING_INITIAL_ACTION');
+
+    const emptyPromptRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: { text: '   ' } }),
+    });
+    assert.equal(emptyPromptRes.status, 400);
+    assert.equal(((await emptyPromptRes.json()) as { code?: string }).code, 'EMPTY_PROMPT');
+
+    const emptyAskRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ ask: { text: '' } }),
+    });
+    assert.equal(emptyAskRes.status, 400);
+    assert.equal(((await emptyAskRes.json()) as { code?: string }).code, 'EMPTY_QUESTION');
+
+    const badModeRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: { text: 'Hello', mode: 'invalid_mode' } }),
+    });
+    assert.equal(badModeRes.status, 400);
+    assert.equal(((await badModeRes.json()) as { code?: string }).code, 'INVALID_INPUT_MODE');
+
+    const listAfterInvalid = (await (
+      await fetch(`${hub.url}/api/managed/sessions`, { headers: authHeaders })
+    ).json()) as { sessions?: Array<{ id: string }> } | Array<{ id: string }>;
+    const orphanCount = Array.isArray(listAfterInvalid)
+      ? listAfterInvalid.length
+      : (listAfterInvalid.sessions?.length ?? -1);
+    assert.equal(orphanCount, 0, 'Invalid requests must not create orphan sessions');
+
+    // 2. Open SSE before single-request prompt submission
+    const sse = await openSseReader(`${hub.url}/api/managed/events`, {
+      'X-Hi0-Session-Token': hub.sessionToken,
+    });
+    closers.push(async () => sse.destroy());
+
+    // 3. Single-request create + prompt
+    const createPromptRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        prompt: { text: 'Run atomic startup turn', mode: 'auto' },
+      }),
+    });
+    assert.equal(createPromptRes.status, 201);
+    const createPromptJson = (await createPromptRes.json()) as {
+      ok: boolean;
+      accepted: boolean;
+      mode: string;
+      session: {
+        id: string;
+        status: string;
+        messages: Array<{ id: string; role: string; text: string }>;
+      };
+    };
+    assert.equal(createPromptJson.ok, true);
+    assert.equal(createPromptJson.accepted, true);
+    assert.equal(createPromptJson.mode, 'prompt');
+    assert.ok(Array.isArray(createPromptJson.session.messages));
+    assert.ok(
+      createPromptJson.session.messages.some(
+        (m) => m.role === 'user' && m.text === 'Run atomic startup turn',
+      ),
+    );
+
+    const completedEv = (await sse.waitForEvent(
+      (ev) => ev.type === 'turn.completed' && ev.sessionId === createPromptJson.session.id,
+    )) as Extract<ManagedSessionEvent, { type: 'turn.completed' }>;
+    assert.equal(persistedBeforeTurn, true);
+    assert.equal(completedEv.message?.text, 'Atomic response!');
+
+    // 4. Subsequent POST /api/managed/sessions/:id/prompt also returns full ManagedSessionDetail
+    const secondPromptRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(createPromptJson.session.id)}/prompt`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'Follow-up turn', mode: 'prompt' }),
+      },
+    );
+    assert.equal(secondPromptRes.status, 200);
+    const secondPromptJson = (await secondPromptRes.json()) as {
+      ok: boolean;
+      accepted: boolean;
+      session: { messages: Array<{ role: string; text: string }> };
+    };
+    assert.equal(secondPromptJson.ok, true);
+    assert.equal(secondPromptJson.accepted, true);
+    assert.ok(Array.isArray(secondPromptJson.session.messages));
+    assert.ok(
+      secondPromptJson.session.messages.some(
+        (m) => m.role === 'user' && m.text === 'Follow-up turn',
+      ),
+    );
+    await sse.waitForEvent(
+      (ev) =>
+        ev.type === 'turn.completed' &&
+        ev.sessionId === createPromptJson.session.id &&
+        ev.seq > completedEv.seq,
+    );
+
+    // 5. Single-request create + ask
+    const createAskRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ask: { text: 'Quick sidecar question?' },
+      }),
+    });
+    assert.equal(createAskRes.status, 201);
+    const createAskJson = (await createAskRes.json()) as {
+      ok: boolean;
+      accepted: boolean;
+      mode: string;
+      queryId: string;
+      answer: string;
+      session: { id: string; messages: Array<{ role: string; text: string }> };
+    };
+    assert.equal(createAskJson.ok, true);
+    assert.equal(createAskJson.accepted, true);
+    assert.equal(createAskJson.mode, 'ask');
+    assert.ok(createAskJson.queryId);
+    assert.equal(createAskJson.answer, 'Instant sidecar answer.');
+    assert.ok(Array.isArray(createAskJson.session.messages));
+  });
 });
