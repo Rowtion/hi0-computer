@@ -35,8 +35,8 @@ use crate::runtime::{
     consume_pending_update_handoff, consume_show_window_once_marker, is_local_port_available,
     load_persisted_theme_preference, log_shell, open_logs_folder, open_url_in_browser,
     pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
-    probe_hub_status_detailed, resolve_hub_session_token, resolve_runtime_paths,
-    save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
+    probe_hub_status_detailed, probe_hub_status_with_timeout, resolve_hub_session_token,
+    resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
     terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
     HubStatusProbe, ShellWakeCommand, ThemePreference,
 };
@@ -61,6 +61,10 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../resources/tray-icon.png");
 const HIDE_UNLOAD_GRACE: Duration = Duration::from_secs(60);
 const MAX_HUB_RESTART_ATTEMPTS: u32 = 3;
 const HUB_MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const HUB_LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const HUB_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const HUB_LIVENESS_FAILURE_THRESHOLD: u32 = 3;
+const HUB_HEALTHY_UPTIME_RESET_THRESHOLD: Duration = Duration::from_secs(60);
 const WEBVIEW_CRASH_WINDOW: Duration = Duration::from_secs(30);
 const MAX_WEBVIEW_CRASH_RELOADS: usize = 3;
 
@@ -159,6 +163,75 @@ fn plan_hub_crash_recovery(current_attempts: u32) -> HubCrashAction {
         }
     } else {
         HubCrashAction::ShowError
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubLivenessDecision {
+    Healthy { should_reset_restart_attempts: bool },
+    ProbeFailed { consecutive_failures: u32 },
+    Hung,
+}
+
+/// Tracks post-startup `/api/status` liveness probes for a single Hub generation.
+/// Resets the restart counter only after 60 seconds of sustained healthy probes, and marks the
+/// Hub as hung after 3 consecutive probe failures.
+#[derive(Debug)]
+struct HubLivenessTracker {
+    healthy_since: Option<Instant>,
+    restart_attempts_reset: bool,
+    consecutive_failures: u32,
+    failure_threshold: u32,
+    healthy_reset_duration: Duration,
+}
+
+impl HubLivenessTracker {
+    fn new() -> Self {
+        Self::with_thresholds(
+            HUB_LIVENESS_FAILURE_THRESHOLD,
+            HUB_HEALTHY_UPTIME_RESET_THRESHOLD,
+        )
+    }
+
+    fn with_thresholds(failure_threshold: u32, healthy_reset_duration: Duration) -> Self {
+        Self {
+            healthy_since: None,
+            restart_attempts_reset: false,
+            consecutive_failures: 0,
+            failure_threshold,
+            healthy_reset_duration,
+        }
+    }
+
+    fn mark_ready(&mut self, now: Instant) {
+        if self.healthy_since.is_none() {
+            self.healthy_since = Some(now);
+        }
+    }
+
+    fn record_probe(&mut self, healthy: bool, now: Instant) -> HubLivenessDecision {
+        if healthy {
+            self.consecutive_failures = 0;
+            let start = *self.healthy_since.get_or_insert(now);
+            let should_reset = !self.restart_attempts_reset
+                && now.saturating_duration_since(start) >= self.healthy_reset_duration;
+            if should_reset {
+                self.restart_attempts_reset = true;
+            }
+            return HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: should_reset,
+            };
+        }
+
+        self.healthy_since = None;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= self.failure_threshold {
+            HubLivenessDecision::Hung
+        } else {
+            HubLivenessDecision::ProbeFailed {
+                consecutive_failures: self.consecutive_failures,
+            }
+        }
     }
 }
 
@@ -1062,6 +1135,80 @@ struct HubState {
     listening_signal: Arc<HubListeningSignal>,
 }
 
+struct HubMonitorContext {
+    proxy: EventLoopProxy<UserEvent>,
+    hub_state: Arc<Mutex<HubState>>,
+    bootstrap_lock: Arc<Mutex<()>>,
+    locale_ref: Arc<Mutex<&'static str>>,
+    terminating: Arc<AtomicBool>,
+}
+
+fn dispatch_hub_crash_recovery(
+    ctx: &HubMonitorContext,
+    expected_gen: u64,
+    code_display: &str,
+    action: HubCrashAction,
+) {
+    match action {
+        HubCrashAction::Restart { attempt, delay } => {
+            log_shell(&format!(
+                "restarting hi0-hub attempt={attempt} in {:.1}s",
+                delay.as_secs_f64()
+            ));
+            let _ = ctx.proxy.send_event(UserEvent::HubRestarting { attempt });
+
+            let step = Duration::from_millis(100);
+            let mut elapsed = Duration::ZERO;
+            while elapsed < delay {
+                if ctx.terminating.load(Ordering::SeqCst) {
+                    return;
+                }
+                if ctx.hub_state.lock().unwrap().hub_generation != expected_gen {
+                    return;
+                }
+                let wait = (delay - elapsed).min(step);
+                thread::sleep(wait);
+                elapsed += wait;
+            }
+
+            if ctx.terminating.load(Ordering::SeqCst)
+                || ctx.hub_state.lock().unwrap().hub_generation != expected_gen
+            {
+                return;
+            }
+
+            kick_hub_bootstrap(
+                ctx.proxy.clone(),
+                Arc::clone(&ctx.hub_state),
+                Arc::clone(&ctx.bootstrap_lock),
+                Arc::clone(&ctx.locale_ref),
+                Arc::clone(&ctx.terminating),
+            );
+        }
+        HubCrashAction::ShowError => {
+            let loc = *ctx.locale_ref.lock().unwrap();
+            let (title, detail) = if loc.starts_with("en") {
+                (
+                    "Hi0 Computer Service Stopped".to_string(),
+                    format!(
+                        "Local runtime exited (code {code_display}). Check %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log and click Retry."
+                    ),
+                )
+            } else {
+                (
+                    "Hi0 Computer 本地服务意外停止".to_string(),
+                    format!(
+                        "本地服务异常退出（退出码 {code_display}）。可查看 %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log 并点击重试。"
+                    ),
+                )
+            };
+            let _ = ctx
+                .proxy
+                .send_event(UserEvent::ShowStartupError { title, detail });
+        }
+    }
+}
+
 fn spawn_hub_crash_monitor(
     expected_gen: u64,
     proxy: EventLoopProxy<UserEvent>,
@@ -1070,117 +1217,168 @@ fn spawn_hub_crash_monitor(
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
 ) {
-    thread::spawn(move || loop {
-        thread::sleep(HUB_MONITOR_POLL_INTERVAL);
-        if terminating.load(Ordering::SeqCst) {
-            return;
-        }
+    let ctx = HubMonitorContext {
+        proxy,
+        hub_state,
+        bootstrap_lock,
+        locale_ref,
+        terminating,
+    };
+    thread::spawn(move || {
+        let mut liveness = HubLivenessTracker::new();
+        let mut next_probe_at: Option<Instant> = None;
 
-        let exit_outcome: Option<(Option<i32>, HubCrashAction)> = {
-            let mut guard = hub_state.lock().unwrap();
-            if guard.hub_generation != expected_gen {
+        loop {
+            thread::sleep(HUB_MONITOR_POLL_INTERVAL);
+            if ctx.terminating.load(Ordering::SeqCst) {
                 return;
             }
-            let Some(ref mut ch) = guard.child else {
-                return;
+
+            let mut probe_port: Option<u16> = None;
+            let exit_outcome: Option<(Option<i32>, HubCrashAction)> = {
+                let mut guard = ctx.hub_state.lock().unwrap();
+                if guard.hub_generation != expected_gen {
+                    return;
+                }
+                let Some(ref mut ch) = guard.child else {
+                    return;
+                };
+                match ch.try_wait() {
+                    Ok(None) => {
+                        if guard.loaded && guard.shell_owns_hub {
+                            let now = Instant::now();
+                            if next_probe_at.is_none() {
+                                liveness.mark_ready(now);
+                                next_probe_at = Some(now + HUB_LIVENESS_PROBE_INTERVAL);
+                            } else if let Some(due) = next_probe_at {
+                                if now >= due {
+                                    probe_port = Some(guard.port);
+                                }
+                            }
+                        }
+                        None
+                    }
+                    Ok(Some(status)) => {
+                        guard.child = None;
+                        guard.shell_owns_hub = false;
+                        guard.loaded = false;
+                        if ctx.terminating.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let action = plan_hub_crash_recovery(guard.restart_attempts);
+                        if let HubCrashAction::Restart { attempt, .. } = action {
+                            guard.restart_attempts = attempt;
+                        }
+                        Some((status.code(), action))
+                    }
+                    Err(err) => {
+                        log_shell(&format!("hi0-hub monitor try_wait error: {err}"));
+                        guard.child = None;
+                        guard.shell_owns_hub = false;
+                        guard.loaded = false;
+                        if ctx.terminating.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let action = plan_hub_crash_recovery(guard.restart_attempts);
+                        if let HubCrashAction::Restart { attempt, .. } = action {
+                            guard.restart_attempts = attempt;
+                        }
+                        Some((None, action))
+                    }
+                }
             };
-            match ch.try_wait() {
-                Ok(None) => None,
-                Ok(Some(status)) => {
-                    guard.child = None;
-                    guard.shell_owns_hub = false;
-                    guard.loaded = false;
-                    if terminating.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let action = plan_hub_crash_recovery(guard.restart_attempts);
-                    if let HubCrashAction::Restart { attempt, .. } = action {
-                        guard.restart_attempts = attempt;
-                    }
-                    Some((status.code(), action))
+
+            if let Some((exit_code, action)) = exit_outcome {
+                let code_display = exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                log_shell(&format!(
+                    "hi0-hub exited unexpectedly status={code_display}"
+                ));
+                dispatch_hub_crash_recovery(&ctx, expected_gen, &code_display, action);
+                return;
+            }
+
+            if let Some(port) = probe_port {
+                let probe_started = Instant::now();
+                let healthy =
+                    probe_hub_status_with_timeout(port, HUB_LIVENESS_PROBE_TIMEOUT).is_some();
+                let now = Instant::now();
+                next_probe_at = Some((probe_started + HUB_LIVENESS_PROBE_INTERVAL).max(now));
+
+                if ctx.terminating.load(Ordering::SeqCst) {
+                    return;
                 }
-                Err(err) => {
-                    log_shell(&format!("hi0-hub monitor try_wait error: {err}"));
-                    guard.child = None;
-                    guard.shell_owns_hub = false;
-                    guard.loaded = false;
-                    if terminating.load(Ordering::SeqCst) {
+
+                match liveness.record_probe(healthy, now) {
+                    HubLivenessDecision::Healthy {
+                        should_reset_restart_attempts,
+                    } => {
+                        if should_reset_restart_attempts {
+                            let mut guard = ctx.hub_state.lock().unwrap();
+                            if guard.hub_generation != expected_gen {
+                                return;
+                            }
+                            if guard.restart_attempts > 0 {
+                                guard.restart_attempts = 0;
+                                log_shell("hi0-hub healthy for 60s; reset restart_attempts to 0");
+                            }
+                        }
+                    }
+                    HubLivenessDecision::ProbeFailed {
+                        consecutive_failures,
+                    } => {
+                        log_shell(&format!(
+                            "hi0-hub liveness probe failed ({consecutive_failures}/{HUB_LIVENESS_FAILURE_THRESHOLD}) on port {port}"
+                        ));
+                    }
+                    HubLivenessDecision::Hung => {
+                        let hung_outcome: Option<(Option<Child>, String, HubCrashAction)> = {
+                            let mut guard = ctx.hub_state.lock().unwrap();
+                            if guard.hub_generation != expected_gen || !guard.shell_owns_hub {
+                                return;
+                            }
+                            if ctx.terminating.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let Some(mut child) = guard.child.take() else {
+                                return;
+                            };
+                            guard.shell_owns_hub = false;
+                            guard.loaded = false;
+                            let already_exited = child.try_wait().ok().flatten();
+                            let action = plan_hub_crash_recovery(guard.restart_attempts);
+                            if let HubCrashAction::Restart { attempt, .. } = action {
+                                guard.restart_attempts = attempt;
+                            }
+                            if let Some(status) = already_exited {
+                                let code_display = status
+                                    .code()
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                Some((None, code_display, action))
+                            } else {
+                                Some((Some(child), "unresponsive".to_string(), action))
+                            }
+                        };
+
+                        if let Some((child_to_stop, code_display, action)) = hung_outcome {
+                            if let Some(child) = child_to_stop {
+                                log_shell(&format!(
+                                    "hi0-hub unresponsive after {HUB_LIVENESS_FAILURE_THRESHOLD} consecutive liveness probe failures on port {port}; terminating hung child"
+                                ));
+                                stop_child_process(child);
+                            } else {
+                                log_shell(&format!(
+                                    "hi0-hub exited unexpectedly status={code_display}"
+                                ));
+                            }
+                            dispatch_hub_crash_recovery(&ctx, expected_gen, &code_display, action);
+                        }
                         return;
                     }
-                    let action = plan_hub_crash_recovery(guard.restart_attempts);
-                    if let HubCrashAction::Restart { attempt, .. } = action {
-                        guard.restart_attempts = attempt;
-                    }
-                    Some((None, action))
                 }
             }
-        };
-
-        if let Some((exit_code, action)) = exit_outcome {
-            let code_display = exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            log_shell(&format!(
-                "hi0-hub exited unexpectedly status={code_display}"
-            ));
-
-            match action {
-                HubCrashAction::Restart { attempt, delay } => {
-                    log_shell(&format!(
-                        "restarting hi0-hub attempt={attempt} in {:.1}s",
-                        delay.as_secs_f64()
-                    ));
-                    let _ = proxy.send_event(UserEvent::HubRestarting { attempt });
-
-                    let step = Duration::from_millis(100);
-                    let mut elapsed = Duration::ZERO;
-                    while elapsed < delay {
-                        if terminating.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        if hub_state.lock().unwrap().hub_generation != expected_gen {
-                            return;
-                        }
-                        let wait = (delay - elapsed).min(step);
-                        thread::sleep(wait);
-                        elapsed += wait;
-                    }
-
-                    if terminating.load(Ordering::SeqCst)
-                        || hub_state.lock().unwrap().hub_generation != expected_gen
-                    {
-                        return;
-                    }
-
-                    kick_hub_bootstrap(
-                        proxy.clone(),
-                        Arc::clone(&hub_state),
-                        Arc::clone(&bootstrap_lock),
-                        Arc::clone(&locale_ref),
-                        Arc::clone(&terminating),
-                    );
-                }
-                HubCrashAction::ShowError => {
-                    let loc = *locale_ref.lock().unwrap();
-                    let (title, detail) = if loc.starts_with("en") {
-                        (
-                                "Hi0 Computer Service Stopped".to_string(),
-                                format!(
-                                    "Local runtime exited (code {code_display}). Check %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log and click Retry."
-                                ),
-                            )
-                    } else {
-                        (
-                                "Hi0 Computer 本地服务意外停止".to_string(),
-                                format!(
-                                    "本地服务异常退出（退出码 {code_display}）。可查看 %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log 并点击重试。"
-                                ),
-                            )
-                    };
-                    let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
-                }
-            }
-            return;
         }
     });
 }
@@ -1497,7 +1695,6 @@ fn run_hub_bootstrap(
                         }
                     }
                     guard.loaded = true;
-                    guard.restart_attempts = 0;
                 }
                 let url = build_hub_auth_url("127.0.0.1", port, &session_token);
                 log_shell(&format!(
@@ -1639,7 +1836,6 @@ fn run_hub_bootstrap(
                     }
                 }
                 guard.loaded = true;
-                guard.restart_attempts = 0;
             }
             let url = build_hub_auth_url("127.0.0.1", port, &session_token);
             log_shell(&format!(
@@ -4548,5 +4744,169 @@ mod tests {
         shutdown_thread.join().unwrap();
         assert_eq!(shutdown_outcome, HubReadinessOutcome::Cancelled);
         assert!(start_shutdown.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn gates_hub_restart_reset_on_sustained_60s_health_and_detects_hung_hub() {
+        use super::{HubLivenessDecision, HubLivenessTracker};
+
+        let t0 = Instant::now();
+        let mut tracker = HubLivenessTracker::new();
+        tracker.mark_ready(t0);
+
+        // Healthy probes before 60s must not reset restart_attempts
+        assert_eq!(
+            tracker.record_probe(true, t0 + Duration::from_secs(10)),
+            HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: false,
+            }
+        );
+        assert_eq!(
+            tracker.record_probe(true, t0 + Duration::from_secs(59)),
+            HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: false,
+            }
+        );
+
+        // At 60s of sustained health, restart counter resets once
+        assert_eq!(
+            tracker.record_probe(true, t0 + Duration::from_secs(60)),
+            HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: true,
+            }
+        );
+        assert_eq!(
+            tracker.record_probe(true, t0 + Duration::from_secs(70)),
+            HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: false,
+            }
+        );
+
+        // Two consecutive failures followed by recovery clear failure streak
+        let mut recovery_tracker = HubLivenessTracker::new();
+        recovery_tracker.mark_ready(t0);
+        assert_eq!(
+            recovery_tracker.record_probe(false, t0 + Duration::from_secs(10)),
+            HubLivenessDecision::ProbeFailed {
+                consecutive_failures: 1,
+            }
+        );
+        assert_eq!(
+            recovery_tracker.record_probe(false, t0 + Duration::from_secs(20)),
+            HubLivenessDecision::ProbeFailed {
+                consecutive_failures: 2,
+            }
+        );
+        // Recovery restarts the 60s sustained health window from t0 + 30s
+        assert_eq!(
+            recovery_tracker.record_probe(true, t0 + Duration::from_secs(30)),
+            HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: false,
+            }
+        );
+        assert_eq!(
+            recovery_tracker.record_probe(true, t0 + Duration::from_secs(89)),
+            HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: false,
+            }
+        );
+        assert_eq!(
+            recovery_tracker.record_probe(true, t0 + Duration::from_secs(90)),
+            HubLivenessDecision::Healthy {
+                should_reset_restart_attempts: true,
+            }
+        );
+
+        // Three consecutive failures mark the Hub as hung
+        let mut hung_tracker = HubLivenessTracker::new();
+        hung_tracker.mark_ready(t0);
+        assert_eq!(
+            hung_tracker.record_probe(false, t0 + Duration::from_secs(10)),
+            HubLivenessDecision::ProbeFailed {
+                consecutive_failures: 1,
+            }
+        );
+        assert_eq!(
+            hung_tracker.record_probe(false, t0 + Duration::from_secs(20)),
+            HubLivenessDecision::ProbeFailed {
+                consecutive_failures: 2,
+            }
+        );
+        assert_eq!(
+            hung_tracker.record_probe(false, t0 + Duration::from_secs(30)),
+            HubLivenessDecision::Hung
+        );
+
+        // Crash-after-boot Hub (exits within 5s after becoming ready) exhausts 3 restarts
+        let mut restart_attempts = 0u32;
+        for expected_attempt in 1..=3u32 {
+            let mut gen_tracker = HubLivenessTracker::new();
+            gen_tracker.mark_ready(t0);
+            // Exits at 5s before 60s threshold -> restart_attempts is preserved
+            assert_eq!(
+                gen_tracker.record_probe(true, t0 + Duration::from_secs(5)),
+                HubLivenessDecision::Healthy {
+                    should_reset_restart_attempts: false,
+                }
+            );
+            match plan_hub_crash_recovery(restart_attempts) {
+                HubCrashAction::Restart { attempt, .. } => {
+                    assert_eq!(attempt, expected_attempt);
+                    restart_attempts = attempt;
+                }
+                HubCrashAction::ShowError => panic!("expected restart attempt {expected_attempt}"),
+            }
+        }
+        assert_eq!(
+            plan_hub_crash_recovery(restart_attempts),
+            HubCrashAction::ShowError
+        );
+    }
+
+    #[test]
+    fn wait_child_with_timeout_kills_hung_child_and_returns_false() {
+        use crate::runtime::{wait_child_with_timeout, STALE_HUB_CLEANUP_TIMEOUT};
+
+        assert_eq!(STALE_HUB_CLEANUP_TIMEOUT, Duration::from_secs(10));
+
+        let mut hung = spawn_dummy_long_lived_child();
+        let started = Instant::now();
+        let exited = wait_child_with_timeout(
+            &mut hung,
+            Duration::from_millis(150),
+            Duration::from_millis(25),
+        )
+        .expect("wait_child_with_timeout should succeed");
+        assert!(!exited, "hung child should time out and be killed");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            hung.try_wait().expect("try_wait after kill").is_some(),
+            "killed child should already be reaped"
+        );
+    }
+
+    #[test]
+    fn probe_hub_status_with_timeout_bounds_unresponsive_listener() {
+        use crate::runtime::probe_hub_status_detailed_with_timeout;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept the connection and hold it open without sending a response
+        let accept_thread = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
+
+        let started = Instant::now();
+        let result = probe_hub_status_detailed_with_timeout(port, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, HubProbeResult::NotHi0);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "probe should time out promptly, took {elapsed:?}"
+        );
+        let _ = accept_thread.join();
     }
 }

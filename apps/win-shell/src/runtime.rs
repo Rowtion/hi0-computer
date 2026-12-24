@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -602,18 +602,34 @@ pub fn parse_hub_status_probe(
     }
 }
 
-pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
+#[cfg(any(windows, test))]
+pub const STALE_HUB_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+const STALE_HUB_CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const STARTUP_HUB_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
+
+pub fn probe_hub_status_detailed_with_timeout(port: u16, timeout: Duration) -> HubProbeResult {
+    let deadline = Instant::now() + timeout;
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(900)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return HubProbeResult::NotHi0;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return HubProbeResult::NotHi0;
+    }
+    let _ = stream.set_read_timeout(Some(remaining));
+    let _ = stream.set_write_timeout(Some(remaining));
     let req =
         format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return HubProbeResult::NotHi0;
     }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return HubProbeResult::NotHi0;
+    }
+    let _ = stream.set_read_timeout(Some(remaining));
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
@@ -629,10 +645,42 @@ pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
     )
 }
 
-pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
-    match probe_hub_status_detailed(port) {
+pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
+    probe_hub_status_detailed_with_timeout(port, STARTUP_HUB_PROBE_TIMEOUT)
+}
+
+pub fn probe_hub_status_with_timeout(port: u16, timeout: Duration) -> Option<HubStatusProbe> {
+    match probe_hub_status_detailed_with_timeout(port, timeout) {
         HubProbeResult::Ready(probe) => Some(probe),
         _ => None,
+    }
+}
+
+pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
+    probe_hub_status_with_timeout(port, STARTUP_HUB_PROBE_TIMEOUT)
+}
+
+/// Polls `child.try_wait()` up to `timeout`. Returns `Ok(true)` if the child exited within the
+/// timeout, or kills and reaps the child and returns `Ok(false)` on timeout.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        let wait = (deadline - now).min(poll_interval);
+        std::thread::sleep(wait);
     }
 }
 
@@ -660,7 +708,7 @@ pub fn terminate_stale_hub_on_port(port: u16) {
     #[cfg(windows)]
     {
         let script = build_terminate_stale_hub_ps_script(port);
-        let _ = Command::new(system_powershell_exe())
+        match Command::new(system_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -673,7 +721,34 @@ pub fn terminate_stale_hub_on_port(port: u16) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .spawn()
+        {
+            Ok(mut child) => {
+                match wait_child_with_timeout(
+                    &mut child,
+                    STALE_HUB_CLEANUP_TIMEOUT,
+                    STALE_HUB_CLEANUP_POLL_INTERVAL,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log_shell(&format!(
+                            "stale Hi0 Hub cleanup timed out after {}s for port {port}; killed powershell.exe",
+                            STALE_HUB_CLEANUP_TIMEOUT.as_secs()
+                        ));
+                    }
+                    Err(err) => {
+                        log_shell(&format!(
+                            "stale Hi0 Hub cleanup wait error for port {port}: {err}"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                log_shell(&format!(
+                    "failed to spawn powershell.exe for stale Hi0 Hub cleanup on port {port}: {err}"
+                ));
+            }
+        }
         for _ in 0..25 {
             if is_local_port_available(port) {
                 log_shell(&format!("stale Hi0 Hub released port {port}"));

@@ -203,7 +203,8 @@ COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py
 COPY firewall.sh /usr/local/bin/hi0-firewall.sh
 COPY entrypoint.sh /usr/local/bin/hi0-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/lib/hi0/hi0_app.py \
- && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app
+ && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app \
+ && python3 -m compileall -q /usr/local/lib/hi0
 
 EXPOSE 48080 48081
 
