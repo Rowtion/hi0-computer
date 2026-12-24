@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1457,8 +1458,8 @@ Exec={plain_bin} --foo %U
                         f"CONNECT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Hi0-Launcher-Token: {test_token}\r\n\r\n".encode("ascii")
                     )
                     buf = bytearray()
-                    while b"\r\n\r\n" not in buf:
-                        chunk = s.recv(4096)
+                    while not buf.endswith(b"\r\n\r\n") and len(buf) < 16384:
+                        chunk = s.recv(1)
                         if not chunk:
                             break
                         buf.extend(chunk)
@@ -1989,6 +1990,219 @@ Exec={plain_bin} --foo %U
                 bridge.list_apps(timeout_sec=0.06)
         finally:
             bridge._lock.release()
+
+    def test_inspect_environment_parallel_cli_probes_order_fault_isolation_and_cache(self) -> None:
+        """inspect_environment probes CURATED_CLI_TOOLS concurrently, preserves order, isolates failures, and caches by PATH."""
+        sample_tools = [
+            (f"tool-{i:02d}", ["--version"])
+            for i in range(12)
+        ]
+        active = 0
+        max_active = 0
+        active_lock = threading.Lock()
+        barrier = threading.Barrier(4, timeout=2.0)
+        run_calls: list[list[str]] = []
+
+        def fake_which(name: str):
+            if name == "tool-11":
+                return None
+            return f"/usr/bin/{name}"
+
+        def fake_run(cmd, *args, **kwargs):
+            nonlocal active, max_active
+            with active_lock:
+                active += 1
+                if active > max_active:
+                    max_active = active
+                run_calls.append(list(cmd))
+            try:
+                tool_bin = os.path.basename(cmd[0])
+                if tool_bin in ("tool-00", "tool-01", "tool-02", "tool-03"):
+                    barrier.wait()
+                if tool_bin == "tool-04":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.5)
+                if tool_bin == "tool-05":
+                    raise OSError("exec failed")
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{tool_bin} 1.2.3\nextra line\n", stderr="")
+            finally:
+                with active_lock:
+                    active -= 1
+
+        fake_now = [1000.0]
+
+        with (
+            mock.patch.object(guest_launcher, "CURATED_CLI_TOOLS", sample_tools),
+            mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_TS", 0.0),
+            mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_VALUE", []),
+            mock.patch.object(guest_launcher.shutil, "which", side_effect=fake_which),
+            mock.patch.object(guest_launcher.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(guest_launcher.time, "monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+        ):
+            env1 = guest_launcher.inspect_environment()
+            self.assertTrue(env1["ok"])
+            # Prove probes ran concurrently (at least 4 passed barrier simultaneously, capped at <= 8 workers)
+            self.assertGreaterEqual(max_active, 4)
+            self.assertLessEqual(max_active, 8)
+            # Zero ss or dpkg-query invocations
+            for cmd in run_calls:
+                self.assertNotIn("ss", os.path.basename(cmd[0]))
+                self.assertNotIn("dpkg-query", os.path.basename(cmd[0]))
+
+            cli_tools = env1["cliTools"]
+            self.assertEqual([t["name"] for t in cli_tools], [name for name, _ in sample_tools])
+            by_name = {t["name"]: t for t in cli_tools}
+            self.assertEqual(by_name["tool-00"]["version"], "tool-00 1.2.3")
+            self.assertTrue(by_name["tool-00"]["installed"])
+            # Timeout and OSError isolate to empty version without failing siblings
+            self.assertEqual(by_name["tool-04"]["version"], "")
+            self.assertTrue(by_name["tool-04"]["installed"])
+            self.assertEqual(by_name["tool-05"]["version"], "")
+            self.assertTrue(by_name["tool-05"]["installed"])
+            # Uninstalled tool does not invoke subprocess
+            self.assertFalse(by_name["tool-11"]["installed"])
+            self.assertEqual(by_name["tool-11"]["path"], "")
+            self.assertEqual(by_name["tool-11"]["version"], "")
+            self.assertEqual(len(run_calls), 11)
+
+            # Mutating returned dict must not corrupt cache; second call within 30s TTL hits cache
+            cli_tools[0]["version"] = "mutated"
+            fake_now[0] += 10.0
+            env2 = guest_launcher.inspect_environment()
+            self.assertEqual(len(run_calls), 11)
+            self.assertEqual(env2["cliTools"][0]["version"], "tool-00 1.2.3")
+
+            # Advancing monotonic clock past 30s TTL refreshes probes
+            fake_now[0] += 25.0
+            guest_launcher.inspect_environment()
+            self.assertEqual(len(run_calls), 22)
+
+            # Changing PATH invalidates cache immediately
+            with mock.patch.dict(os.environ, {"PATH": "/opt/custom/bin:/usr/bin"}):
+                guest_launcher.inspect_environment()
+                self.assertEqual(len(run_calls), 33)
+
+    def test_inspect_environment_in_process_dpkg_and_sockets_and_missing_fallbacks(self) -> None:
+        """inspect_environment reads dpkg count and listening sockets in-process without ss/dpkg-query."""
+        import socket
+        import struct
+
+        dpkg_status = os.path.join(self.tmp.name, "dpkg-status-env")
+        with open(dpkg_status, "w", encoding="utf-8") as f:
+            f.write(
+                "Package: bash\nStatus: install ok installed\nVersion: 5.2\n\n"
+                "Package: coreutils\nStatus: install ok installed\nVersion: 9.4\n\n"
+                "Package: removed-pkg\nStatus: deinstall ok config-files\nVersion: 1.0\n\n"
+                "Package: ripgrep:amd64\nStatus: install ok installed\nVersion: 14.1\n"
+            )
+
+        proc_root = os.path.join(self.tmp.name, "fake-proc")
+        proc_tcp = os.path.join(self.tmp.name, "env-proc-net-tcp")
+        proc_tcp6 = os.path.join(self.tmp.name, "env-proc-net-tcp6")
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+        def ipv4_hex(ip_str: str, port_num: int) -> str:
+            word = struct.unpack("=I", socket.inet_aton(ip_str))[0]
+            return f"{word:08X}:{port_num:04X}"
+
+        def ipv6_hex(ip_str: str, port_num: int) -> str:
+            words = struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, ip_str))
+            return f"{words[0]:08X}{words[1]:08X}{words[2]:08X}{words[3]:08X}:{port_num:04X}"
+
+        with open(proc_tcp, "w", encoding="utf-8") as f:
+            f.write(header)
+            f.write(f"   0: {ipv4_hex('0.0.0.0', 22)} 00000000:0000 0A 0:0 0:0 0 0 0 20001\n")
+            f.write(f"   1: {ipv4_hex('127.0.0.1', 3000)} 00000000:0000 0A 0:0 0:0 0 1000 0 20002\n")
+        with open(proc_tcp6, "w", encoding="utf-8") as f:
+            f.write(header)
+            f.write(f"   0: {ipv6_hex('::1', 4001)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20003\n")
+            f.write(f"   1: {ipv6_hex('::', 48081)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20004\n")
+
+        # Create fake /proc/<pid> entries for 20002 (node) and 20003 (python3); leave 20001/20004 unmapped
+        for pid_str, ino, comm in (("1234", 20002, "node"), ("5678", 20003, "python3")):
+            fd_dir = os.path.join(proc_root, pid_str, "fd")
+            os.makedirs(fd_dir, exist_ok=True)
+            os.symlink(f"socket:[{ino}]", os.path.join(fd_dir, "3"))
+            with open(os.path.join(proc_root, pid_str, "comm"), "w", encoding="utf-8") as f:
+                f.write(f"{comm}\n")
+            with open(os.path.join(proc_root, pid_str, "cmdline"), "wb") as f:
+                f.write(f"{comm}\x00--serve\x00".encode("utf-8"))
+
+        with (
+            mock.patch.object(guest_launcher, "CURATED_CLI_TOOLS", []),
+            mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "_DPKG_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", dpkg_status, create=True),
+            mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6), create=True),
+            mock.patch.object(guest_launcher, "PROC_ROOT", proc_root, create=True),
+            mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
+        ):
+            # discover_dev_ports / default include_all=False MUST keep filtering reserved & low ports
+            dev_entries = guest_launcher._parse_proc_net_listen_inodes()
+            self.assertEqual([e["port"] for e in dev_entries], [3000, 4001])
+
+            # include_all=True includes reserved & low ports
+            all_entries = guest_launcher._parse_proc_net_listen_inodes(include_all=True)
+            self.assertEqual([e["port"] for e in all_entries], [22, 3000, 4001, 48081])
+
+            env = guest_launcher.inspect_environment()
+            run_mock.assert_not_called()
+            self.assertEqual(env["systemPackageCount"], 3)
+            self.assertEqual(
+                env["services"],
+                [
+                    {"address": "0.0.0.0:22", "port": "22", "process": ""},
+                    {"address": "127.0.0.1:3000", "port": "3000", "process": "node"},
+                    {"address": "[::1]:4001", "port": "4001", "process": "python3"},
+                    {"address": "[::]:48081", "port": "48081", "process": ""},
+                ],
+            )
+            for svc in env["services"]:
+                self.assertIsInstance(svc["address"], str)
+                self.assertIsInstance(svc["port"], str)
+                self.assertIsInstance(svc["process"], str)
+
+        # Verify 24-entry cap on services
+        many_tcp = os.path.join(self.tmp.name, "env-proc-net-tcp-many")
+        with open(many_tcp, "w", encoding="utf-8") as f:
+            f.write(header)
+            for idx in range(30):
+                port = 5000 + idx
+                f.write(f"   {idx}: {ipv4_hex('127.0.0.1', port)} 00000000:0000 0A 0:0 0:0 0 1000 0 {30000 + idx}\n")
+
+        with (
+            mock.patch.object(guest_launcher, "CURATED_CLI_TOOLS", []),
+            mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (many_tcp,), create=True),
+            mock.patch.object(guest_launcher, "PROC_ROOT", proc_root, create=True),
+            mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", os.path.join(self.tmp.name, "missing-dpkg"), create=True),
+            mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
+        ):
+            env_many = guest_launcher.inspect_environment()
+            run_mock.assert_not_called()
+            self.assertEqual(len(env_many["services"]), 24)
+            self.assertEqual(env_many["systemPackageCount"], 0)
+
+        # Graceful fallback when /proc/net/tcp* and /proc are missing
+        with (
+            mock.patch.object(guest_launcher, "CURATED_CLI_TOOLS", []),
+            mock.patch.object(guest_launcher, "_CLI_TOOLS_CACHE_KEY", None),
+            mock.patch.object(
+                guest_launcher,
+                "PROC_NET_TCP_PATHS",
+                (os.path.join(self.tmp.name, "no-tcp"), os.path.join(self.tmp.name, "no-tcp6")),
+                create=True,
+            ),
+            mock.patch.object(guest_launcher, "PROC_ROOT", os.path.join(self.tmp.name, "no-proc"), create=True),
+            mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", os.path.join(self.tmp.name, "no-dpkg"), create=True),
+            mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
+        ):
+            env_missing = guest_launcher.inspect_environment()
+            run_mock.assert_not_called()
+            self.assertTrue(env_missing["ok"])
+            self.assertEqual(env_missing["services"], [])
+            self.assertEqual(env_missing["systemPackageCount"], 0)
 
 
 if __name__ == "__main__":

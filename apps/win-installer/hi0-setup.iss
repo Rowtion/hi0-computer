@@ -1,4 +1,4 @@
-﻿; Hi0 Computer Windows Installer (Inno Setup 6)
+; Hi0 Computer Windows Installer (Inno Setup 6)
 ; Standard, Authenticode-compatible setup & unins000.exe uninstaller.
 ;
 ; Build via scripts/build-win.ps1 or directly with ISCC:
@@ -38,7 +38,6 @@ DefaultDirName={autopf}\Hi0
 DefaultGroupName=Hi0 Computer
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
-AppMutex=Local\Hi0ComputerSingleInstanceMutex
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll,*.node
 RestartApplications=no
@@ -94,9 +93,10 @@ Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
-; Remove pre-Inno legacy custom uninstaller and legacy per-user install directory on upgrade
+; Remove pre-Inno legacy custom uninstaller, legacy per-user install directory, and previous bundled runtime on upgrade
 Type: files; Name: "{app}\Uninstall.exe"
 Type: filesandordirs; Name: "{localappdata}\Programs\Hi0"
+Type: filesandordirs; Name: "{app}\runtime"
 
 [Icons]
 Name: "{group}\Hi0 Computer"; Filename: "{app}\Hi0.exe"; WorkingDir: "{app}"
@@ -116,11 +116,6 @@ Filename: "{app}\Hi0.exe"; Parameters: "--show-window"; Description: "{cm:Launch
 ; Support silent in-app self-update relaunch when explicitly invoked with /RELAUNCH or --relaunch
 Filename: "{app}\Hi0.exe"; Parameters: "--show-window"; Flags: nowait runasoriginaluser skipifnotsilent; Check: ShouldRelaunchAfterSilentInstall
 
-[UninstallRun]
-; Unified uninstaller source of truth (packages/wland-hub/src/uninstaller.ts via hi0-cli.js)
-; Runs before Inno Setup removes {app}\runtime so WSL2 distro, MCP configs, skills, and app data are cleaned cleanly
-Filename: "{app}\runtime\node.exe"; Parameters: """{app}\runtime\packages\wland-hub\dist\hi0-cli.js"" uninstall --yes"; WorkingDir: "{app}\runtime"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "Hi0UnifiedUninstall"
-
 [UninstallDelete]
 Type: filesandordirs; Name: "{commonappdata}\Hi0"
 Type: filesandordirs; Name: "{localappdata}\Programs\Hi0"
@@ -128,6 +123,91 @@ Type: filesandordirs; Name: "{app}\runtime"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+const
+  Hi0SingleInstanceMutex = 'Local\Hi0ComputerSingleInstanceMutex';
+  PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  TOKEN_ASSIGN_PRIMARY = $0001;
+  TOKEN_DUPLICATE = $0002;
+  TOKEN_QUERY = $0008;
+  TOKEN_ADJUST_DEFAULT = $0080;
+  TOKEN_ADJUST_SESSIONID = $0100;
+  TOKEN_USER_INFO_CLASS = 1;
+  SECURITY_IMPERSONATION = 2;
+  TOKEN_PRIMARY = 1;
+  LOGON_WITH_PROFILE = $00000001;
+  CREATE_UNICODE_ENVIRONMENT = $00000400;
+  CREATE_NO_WINDOW = $08000000;
+  STARTF_USESHOWWINDOW = $00000001;
+  WAIT_OBJECT_0 = $00000000;
+  WAIT_TIMEOUT = $00000102;
+  UNINSTALL_CLI_TIMEOUT_MS = 120000;
+
+type
+  TTokenUserBuf = record
+    SidPtr: DWORD;
+    Attributes: DWORD;
+    SidBytes: array[0..127] of Byte;
+  end;
+
+  TStartupInfo = record
+    cb: DWORD;
+    lpReserved: DWORD;
+    lpDesktop: DWORD;
+    lpTitle: DWORD;
+    dwX: DWORD;
+    dwY: DWORD;
+    dwXSize: DWORD;
+    dwYSize: DWORD;
+    dwXCountChars: DWORD;
+    dwYCountChars: DWORD;
+    dwFillAttribute: DWORD;
+    dwFlags: DWORD;
+    wShowWindow: Word;
+    cbReserved2: Word;
+    lpReserved2: DWORD;
+    hStdInput: THandle;
+    hStdOutput: THandle;
+    hStdError: THandle;
+  end;
+
+  TProcessInformation = record
+    hProcess: THandle;
+    hThread: THandle;
+    dwProcessId: DWORD;
+    dwThreadId: DWORD;
+  end;
+
+function GetShellWindow: HWND;
+  external 'GetShellWindow@user32.dll stdcall';
+function GetWindowThreadProcessId(hWnd: HWND; var lpdwProcessId: DWORD): DWORD;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function GetCurrentProcess: THandle;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
+function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function TerminateProcess(hProcess: THandle; uExitCode: UINT): BOOL;
+  external 'TerminateProcess@kernel32.dll stdcall';
+function GetExitCodeProcess(hProcess: THandle; var lpExitCode: DWORD): BOOL;
+  external 'GetExitCodeProcess@kernel32.dll stdcall';
+function OpenProcessToken(ProcessHandle: THandle; DesiredAccess: DWORD; var TokenHandle: THandle): BOOL;
+  external 'OpenProcessToken@advapi32.dll stdcall';
+function GetTokenInformation(TokenHandle: THandle; TokenInformationClass: DWORD; var TokenInformation: TTokenUserBuf; TokenInformationLength: DWORD; var ReturnLength: DWORD): BOOL;
+  external 'GetTokenInformation@advapi32.dll stdcall';
+function EqualSid(pSid1, pSid2: DWORD): BOOL;
+  external 'EqualSid@advapi32.dll stdcall';
+function DuplicateTokenEx(hExistingToken: THandle; dwDesiredAccess: DWORD; lpTokenAttributes: DWORD; ImpersonationLevel: DWORD; TokenType: DWORD; var phNewToken: THandle): BOOL;
+  external 'DuplicateTokenEx@advapi32.dll stdcall';
+function CreateEnvironmentBlock(var lpEnvironment: DWORD; hToken: THandle; bInherit: BOOL): BOOL;
+  external 'CreateEnvironmentBlock@userenv.dll stdcall';
+function DestroyEnvironmentBlock(lpEnvironment: DWORD): BOOL;
+  external 'DestroyEnvironmentBlock@userenv.dll stdcall';
+function CreateProcessWithTokenW(hToken: THandle; dwLogonFlags: DWORD; lpApplicationName: String; lpCommandLine: String; dwCreationFlags: DWORD; lpEnvironment: DWORD; lpCurrentDirectory: String; var lpStartupInfo: TStartupInfo; var lpProcessInformation: TProcessInformation): BOOL;
+  external 'CreateProcessWithTokenW@advapi32.dll stdcall';
+
 procedure StopRunningHi0Processes;
 var
   ResultCode: Integer;
@@ -136,6 +216,244 @@ begin
   begin
     if ResultCode = 0 then
       Sleep(500);
+  end;
+end;
+
+function WaitForHi0MutexRelease(TimeoutMs: Integer): Boolean;
+var
+  Elapsed: Integer;
+begin
+  Elapsed := 0;
+  while CheckForMutexes(Hi0SingleInstanceMutex) and (Elapsed < TimeoutMs) do
+  begin
+    Sleep(100);
+    Elapsed := Elapsed + 100;
+  end;
+  Result := not CheckForMutexes(Hi0SingleInstanceMutex);
+end;
+
+procedure StopBundledRuntimeNodeProcesses;
+var
+  RuntimeDir: String;
+  RuntimePrefix: String;
+  EscapedPrefix: String;
+  PsExe: String;
+  Script: String;
+  Params: String;
+  ResultCode: Integer;
+begin
+  RuntimeDir := ExpandConstant('{app}\runtime');
+  if not DirExists(RuntimeDir) then
+    Exit;
+
+  RuntimePrefix := AddBackslash(RuntimeDir);
+  EscapedPrefix := RuntimePrefix;
+  StringChangeEx(EscapedPrefix, '''', '''''', True);
+
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  Script :=
+    '$prefix = ''' + EscapedPrefix + '''; ' +
+    '$procs = @(Get-CimInstance Win32_Process -Filter ''Name=''''node.exe'''''' -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }); ' +
+    'foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
+    'if ($procs.Count -gt 0) { Wait-Process -Id ($procs | ForEach-Object { $_.ProcessId }) -Timeout 5 -ErrorAction SilentlyContinue }';
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"';
+
+  Exec(PsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function TryRunAsInteractiveUser(const ExePath, Params, WorkDir: String): Boolean;
+var
+  ShellWnd: HWND;
+  ShellPid: DWORD;
+  ShellProc: THandle;
+  ShellToken: THandle;
+  SelfToken: THandle;
+  PrimaryToken: THandle;
+  ShellUser: TTokenUserBuf;
+  SelfUser: TTokenUserBuf;
+  RetLen: DWORD;
+  EnvBlock: DWORD;
+  StartupInfo: TStartupInfo;
+  ProcInfo: TProcessInformation;
+  CmdLine: String;
+  WaitRes: DWORD;
+  ExitCode: DWORD;
+begin
+  Result := False;
+  ShellProc := 0;
+  ShellToken := 0;
+  SelfToken := 0;
+  PrimaryToken := 0;
+  EnvBlock := 0;
+  ProcInfo.hProcess := 0;
+  ProcInfo.hThread := 0;
+  ProcInfo.dwProcessId := 0;
+  ProcInfo.dwThreadId := 0;
+
+  try
+    ShellWnd := GetShellWindow;
+    if ShellWnd = 0 then
+    begin
+      Log('No interactive desktop shell window found; using current process token for uninstall cleanup.');
+      Exit;
+    end;
+
+    ShellPid := 0;
+    GetWindowThreadProcessId(ShellWnd, ShellPid);
+    if ShellPid = 0 then
+    begin
+      Log('Could not resolve interactive shell PID; using current process token for uninstall cleanup.');
+      Exit;
+    end;
+
+    ShellProc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ShellPid);
+    if ShellProc = 0 then
+    begin
+      Log('OpenProcess failed for interactive shell (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Exit;
+    end;
+
+    if not OpenProcessToken(ShellProc, TOKEN_DUPLICATE or TOKEN_QUERY, ShellToken) then
+    begin
+      Log('OpenProcessToken failed for interactive shell (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Exit;
+    end;
+
+    if not OpenProcessToken(GetCurrentProcess, TOKEN_QUERY, SelfToken) then
+    begin
+      Log('OpenProcessToken failed for current process (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Exit;
+    end;
+
+    RetLen := 0;
+    if (not GetTokenInformation(ShellToken, TOKEN_USER_INFO_CLASS, ShellUser, SizeOf(ShellUser), RetLen)) or
+       (not GetTokenInformation(SelfToken, TOKEN_USER_INFO_CLASS, SelfUser, SizeOf(SelfUser), RetLen)) then
+    begin
+      Log('GetTokenInformation(TokenUser) failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Exit;
+    end;
+
+    if EqualSid(SelfUser.SidPtr, ShellUser.SidPtr) then
+    begin
+      Log('Elevated account matches interactive desktop user; running uninstall cleanup under current process token.');
+      Exit;
+    end;
+
+    if not DuplicateTokenEx(
+      ShellToken,
+      TOKEN_ASSIGN_PRIMARY or TOKEN_DUPLICATE or TOKEN_QUERY or TOKEN_ADJUST_DEFAULT or TOKEN_ADJUST_SESSIONID,
+      0,
+      SECURITY_IMPERSONATION,
+      TOKEN_PRIMARY,
+      PrimaryToken
+    ) then
+    begin
+      Log('DuplicateTokenEx failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Exit;
+    end;
+
+    if not CreateEnvironmentBlock(EnvBlock, PrimaryToken, False) then
+    begin
+      Log('CreateEnvironmentBlock failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Exit;
+    end;
+
+    StartupInfo.cb := SizeOf(StartupInfo);
+    StartupInfo.lpReserved := 0;
+    StartupInfo.lpDesktop := 0;
+    StartupInfo.lpTitle := 0;
+    StartupInfo.dwX := 0;
+    StartupInfo.dwY := 0;
+    StartupInfo.dwXSize := 0;
+    StartupInfo.dwYSize := 0;
+    StartupInfo.dwXCountChars := 0;
+    StartupInfo.dwYCountChars := 0;
+    StartupInfo.dwFillAttribute := 0;
+    StartupInfo.dwFlags := STARTF_USESHOWWINDOW;
+    StartupInfo.wShowWindow := SW_HIDE;
+    StartupInfo.cbReserved2 := 0;
+    StartupInfo.lpReserved2 := 0;
+    StartupInfo.hStdInput := 0;
+    StartupInfo.hStdOutput := 0;
+    StartupInfo.hStdError := 0;
+
+    CmdLine := '"' + ExePath + '" ' + Params;
+    Log('Delegating Hi0 unified uninstall cleanup to interactive desktop user.');
+    if not CreateProcessWithTokenW(
+      PrimaryToken,
+      LOGON_WITH_PROFILE,
+      ExePath,
+      CmdLine,
+      CREATE_NO_WINDOW or CREATE_UNICODE_ENVIRONMENT,
+      EnvBlock,
+      WorkDir,
+      StartupInfo,
+      ProcInfo
+    ) then
+    begin
+      Log('CreateProcessWithTokenW failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Exit;
+    end;
+
+    Result := True;
+    WaitRes := WaitForSingleObject(ProcInfo.hProcess, UNINSTALL_CLI_TIMEOUT_MS);
+    if WaitRes = WAIT_TIMEOUT then
+    begin
+      Log('Hi0 unified uninstall timed out under interactive user context; terminating child process.');
+      TerminateProcess(ProcInfo.hProcess, 1);
+    end
+    else if WaitRes = WAIT_OBJECT_0 then
+    begin
+      ExitCode := 0;
+      if GetExitCodeProcess(ProcInfo.hProcess, ExitCode) and (ExitCode <> 0) then
+        Log('Hi0 unified uninstall exited with non-zero code under interactive user context: ' + IntToStr(ExitCode));
+    end
+    else
+    begin
+      Log('WaitForSingleObject returned unexpected status: ' + IntToStr(WaitRes));
+    end;
+  finally
+    if ProcInfo.hThread <> 0 then CloseHandle(ProcInfo.hThread);
+    if ProcInfo.hProcess <> 0 then CloseHandle(ProcInfo.hProcess);
+    if EnvBlock <> 0 then DestroyEnvironmentBlock(EnvBlock);
+    if PrimaryToken <> 0 then CloseHandle(PrimaryToken);
+    if SelfToken <> 0 then CloseHandle(SelfToken);
+    if ShellToken <> 0 then CloseHandle(ShellToken);
+    if ShellProc <> 0 then CloseHandle(ShellProc);
+  end;
+end;
+
+procedure RunUnifiedUninstallCleanup;
+var
+  NodeExe: String;
+  CliScript: String;
+  WorkDir: String;
+  Params: String;
+  ResultCode: Integer;
+begin
+  NodeExe := ExpandConstant('{app}\runtime\node.exe');
+  CliScript := ExpandConstant('{app}\runtime\packages\wland-hub\dist\hi0-cli.js');
+  WorkDir := ExpandConstant('{app}\runtime');
+
+  if (not FileExists(NodeExe)) or (not FileExists(CliScript)) then
+  begin
+    Log('Skipping Hi0 unified uninstall cleanup because runtime CLI files are missing.');
+    Exit;
+  end;
+
+  Params := '"' + CliScript + '" uninstall --yes --external-uninstall';
+
+  if TryRunAsInteractiveUser(NodeExe, Params, WorkDir) then
+    Exit;
+
+  if not Exec(NodeExe, Params, WorkDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('Failed to launch Hi0 unified uninstall under current process token: ' + SysErrorMessage(ResultCode));
+  end
+  else if ResultCode <> 0 then
+  begin
+    Log('Hi0 unified uninstall exited with non-zero code under current process token: ' + IntToStr(ResultCode));
   end;
 end;
 
@@ -164,13 +482,42 @@ end;
 function InitializeSetup: Boolean;
 begin
   if WizardSilent then
+  begin
     StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+  end;
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    if WizardSilent and CheckForMutexes(Hi0SingleInstanceMutex) then
+      StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+    StopBundledRuntimeNodeProcesses;
+  end;
 end;
 
 function InitializeUninstall: Boolean;
 begin
   if UninstallSilent then
+  begin
     StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+  end;
   Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if UninstallSilent and CheckForMutexes(Hi0SingleInstanceMutex) then
+      StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+    StopBundledRuntimeNodeProcesses;
+    RunUnifiedUninstallCleanup;
+  end;
 end;

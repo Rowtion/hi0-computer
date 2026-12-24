@@ -11,6 +11,7 @@ import {
   DEFAULT_HI0_HUB_PORT,
   HubClientCommandSchema,
   type ControlState,
+  type HubClientCommand,
   type HubServerEvent,
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -77,6 +78,7 @@ import {
   type HostMcpClientId,
 } from './host-mcp.js';
 import { shutdownJpegWorker } from './image-codec.js';
+import { shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
   buildMcpAppResourceDescriptors,
@@ -383,6 +385,8 @@ export interface HubServerOptions {
   /** Optional sink for native desktop shell control commands (`__HI0_SHELL_CMD__ ...`). */
   onShellCommand?: (line: string) => void;
   openInFinder?: (args: string[]) => Promise<void>;
+  /** Optional override for macOS `sips` thumbnail generation (used in isolated tests). */
+  runSips?: (args: string[], options: { timeout: number }) => Promise<void>;
   /** Additional allowed HTTP Host patterns (exact host, `.suffix`, or `*`). */
   allowedHosts?: string[];
   /** Additional allowed Origin hostname patterns (exact host, `.suffix`, or `*`). */
@@ -2169,6 +2173,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       );
     },
     openInFinder,
+    runSips: options.runSips,
     makeStateEvent,
     broadcastControlEvent,
     broadcastActivityEvent,
@@ -4219,8 +4224,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
   });
 
-  const controlSocketReadOnly = new WeakMap<WebSocket, boolean>();
-  const controlSocketSessionAuth = new WeakMap<WebSocket, boolean>();
+  const VIEWER_ALLOWED_CONTROL_COMMANDS: ReadonlySet<HubClientCommand['type']> = new Set([
+    'control.takeover',
+    'control.handback',
+    'control.pause',
+    'control.resume',
+    'window.geometry_update',
+  ]);
+
+  const controlSocketAuth = new WeakMap<
+    WebSocket,
+    { kind: 'session' | 'viewer'; canControl: boolean }
+  >();
   const displaySocketReadOnly = new WeakMap<WebSocket, boolean>();
 
   controlWss.on('connection', (ws) => {
@@ -4234,7 +4249,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.send(JSON.stringify(initialControlState));
 
     ws.on('message', async (raw) => {
-      if (controlSocketReadOnly.get(ws)) {
+      const socketAuth = controlSocketAuth.get(ws);
+      if (socketAuth?.kind === 'viewer' && !socketAuth.canControl) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
@@ -4247,6 +4263,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       try {
         const parsed = HubClientCommandSchema.parse(JSON.parse(raw.toString('utf8')));
+        if (socketAuth?.kind !== 'session' && !VIEWER_ALLOWED_CONTROL_COMMANDS.has(parsed.type)) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                code: 'SESSION_AUTH_REQUIRED',
+                message:
+                  parsed.type === 'session.reset'
+                    ? 'Full Hub session authentication is required to reset the session.'
+                    : 'Full Hub session authentication is required for this control command.',
+              }),
+            );
+          }
+          return;
+        }
         if (parsed.type === 'control.takeover') {
           await performHumanTakeover(parsed.clientId, parsed.locked);
         } else if (parsed.type === 'control.handback') {
@@ -4256,30 +4287,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         } else if (parsed.type === 'control.resume') {
           performResume();
         } else if (parsed.type === 'ui.cancel_deliverable') {
-          if (!controlSocketSessionAuth.get(ws)) {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: 'Full Hub session auth required for ui.cancel_deliverable.',
-                }),
-              );
-            }
-            return;
-          }
           hubSharedCapabilities.cancelCanvasSynthesis(parsed.outputId);
         } else if (parsed.type === 'session.reset' && options.vm) {
-          if (!controlSocketSessionAuth.get(ws)) {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: 'Full Hub session auth required for session.reset.',
-                }),
-              );
-            }
-            return;
-          }
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
@@ -4435,12 +4444,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const isMcpConsole =
         url.searchParams.get('clientId') === 'mcp-console' || wsAuth.kind === 'viewer';
       controlWss.handleUpgrade(req, socket, head, (ws) => {
-        if (isReadOnlyViewer) {
-          controlSocketReadOnly.set(ws, true);
-        }
-        if (wsAuth.kind === 'session') {
-          controlSocketSessionAuth.set(ws, true);
-        }
+        controlSocketAuth.set(ws, { kind: wsAuth.kind, canControl: wsAuth.canControl });
         if (isMcpConsole) {
           activeMcpConsoleSockets.add(ws);
           const detachMcpConsole = () => {
@@ -4563,6 +4567,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await devPortProxy.close();
       shadow?.disconnect();
       shutdownJpegWorker();
+      shutdownPngWorker();
       displayMux.close();
       for (const client of controlClients) client.close();
       for (const client of activityClients) client.close();
