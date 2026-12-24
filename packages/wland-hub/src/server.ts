@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -48,6 +48,12 @@ import {
   type ContainerEgressProxyEndpoint,
   type DnsLookupFn,
 } from './egress-proxy.js';
+import {
+  attachServerErrorGuard,
+  guardProxySocket,
+  listenServerSafely,
+  spawnDetachedSafely,
+} from './emitter-lifecycle.js';
 import {
   installHi0Skill,
   removeHi0Skills,
@@ -3524,12 +3530,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
         for (const exePath of winExes) {
           if (!existsSync(exePath)) continue;
           try {
-            const child = spawn(exePath, [], {
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: false,
-            });
-            child.unref();
+            spawnDetachedSafely(
+              exePath,
+              [],
+              {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: false,
+              },
+              {
+                subsystem: 'hub-server',
+                operation: 'mcp-client-open.exe',
+                detail: `clientId=${clientId}`,
+              },
+            );
             openedApp = exePath;
             break;
           } catch {
@@ -3543,12 +3557,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
           );
           if (pfn) {
             try {
-              const child = spawn('explorer.exe', [`shell:AppsFolder\\${pfn}!App`], {
-                detached: true,
-                stdio: 'ignore',
-                windowsHide: true,
-              });
-              child.unref();
+              spawnDetachedSafely(
+                'explorer.exe',
+                [`shell:AppsFolder\\${pfn}!App`],
+                {
+                  detached: true,
+                  stdio: 'ignore',
+                  windowsHide: true,
+                },
+                {
+                  subsystem: 'hub-server',
+                  operation: 'mcp-client-open.store-app',
+                  detail: `clientId=${clientId}`,
+                },
+              );
               openedApp = pfn;
             } catch {
               // Fall through to manual guidance
@@ -4320,6 +4342,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
+  attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
+  attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });
+  attachServerErrorGuard(activityWss, { subsystem: 'hub-server', operation: 'wss.activity' });
+  attachServerErrorGuard(hostBrowserWss, { subsystem: 'hub-server', operation: 'wss.host-browser' });
+
   activityWss.on('connection', (ws) => {
     ws.on('error', () => {
       activityClients.delete(ws);
@@ -4513,8 +4540,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
   managedLiveWsRef = managedLiveWs;
 
   httpServer.on('upgrade', (req, socket, head) => {
-    socket.on('error', () => {
-      // Prevent unhandled socket errors from crashing Hub
+    guardProxySocket(socket, {
+      subsystem: 'hub-server',
+      operation: 'http-upgrade',
     });
     // Route WebSocket upgrades (e.g. Vite / Next.js HMR) for `<name|port>.hi0.localhost` directly to guest dev server
     const portlessTarget = parsePortlessHost(req.headers.host);
@@ -4619,9 +4647,30 @@ export async function createHubServer(options: HubServerOptions = {}) {
     socket.destroy();
   });
 
-  await new Promise<void>((resolveListen) => {
-    httpServer.listen(port, host, resolveListen);
-  });
+  try {
+    await listenServerSafely(httpServer, port, host, {
+      subsystem: 'hub-server',
+      operation: 'http-server',
+    });
+  } catch (err) {
+    hubSharedCapabilities.timerManager.dispose();
+    await managedLiveWs.close().catch(() => undefined);
+    await connectorSubsystem.close().catch(() => undefined);
+    managedAgentRoutes.close();
+    await managedAgentHost.close().catch(() => undefined);
+    osUsers.close();
+    await hostBrowserRoutes.close().catch(() => undefined);
+    controlCoordinator.dispose();
+    shellRuns.dispose();
+    mcpRuntime.close();
+    await devPortProxy.close().catch(() => undefined);
+    displayMux.close();
+    controlWss.close();
+    displayWss.close();
+    activityWss.close();
+    hostBrowserWss.close();
+    throw err;
+  }
 
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;

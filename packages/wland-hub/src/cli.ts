@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { CftInstaller, isCftAutoInstallDisabled } from './cft-installer.js';
+import { logEmitterError, registerProcessFaultHandlers } from './emitter-lifecycle.js';
 import { createHubServer } from './server.js';
 import { findAvailableLocalPort } from './port-utils.js';
 import { RuntimeBootstrapManager } from './runtime-bootstrap.js';
@@ -158,25 +159,32 @@ async function main() {
   }
 
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    const forceExitTimer = setTimeout(() => process.exit(1), 5_000);
+    const forceExitTimer = setTimeout(() => process.exit(exitCode || 1), 5_000);
     forceExitTimer.unref();
     try {
       await hub.close();
+    } catch (closeErr) {
+      logEmitterError({ subsystem: 'hub-cli', operation: 'shutdown.close' }, closeErr);
     } finally {
-      process.exit(0);
+      process.exit(exitCode);
     }
   };
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown(0));
+  process.on('SIGTERM', () => void shutdown(0));
+  registerProcessFaultHandlers(process, {
+    onFatalException: () => {
+      void shutdown(1);
+    },
+  });
 
   // When launched by Hi0.app with a stdin watchdog pipe, exit automatically if the parent dies (e.g. SIGKILL)
   if (process.env.HI0_PARENT_STDIN_WATCH === '1') {
     process.stdin.resume();
-    process.stdin.on('end', () => void shutdown());
-    process.stdin.on('close', () => void shutdown());
+    process.stdin.on('end', () => void shutdown(0));
+    process.stdin.on('close', () => void shutdown(0));
   }
 }
 
