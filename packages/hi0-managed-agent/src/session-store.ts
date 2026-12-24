@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { resolve } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   MANAGED_EFFORT_MODES,
   MANAGED_SESSION_STATUSES,
@@ -150,6 +150,29 @@ export interface ManagedSessionStoreOptions {
   recoverRunningOnOpen?: boolean;
   /** Optional external OS-vault/encrypted secret store for provider API keys (never stored in plaintext SQLite). */
   secretStore?: ProviderSecretStore;
+  /** Flush window in ms for coalescing consecutive delta events. Default `40`. */
+  deltaCoalesceWindowMs?: number;
+  /** Max accumulated UTF-8 bytes per session before flushing coalesced deltas immediately. Default `2048`. */
+  deltaCoalesceMaxBytes?: number;
+}
+
+const DEFAULT_DELTA_COALESCE_WINDOW_MS = 40;
+const DEFAULT_DELTA_COALESCE_MAX_BYTES = 2048;
+
+type CoalesceableDeltaEventInput = Extract<
+  ManagedSessionEventInput,
+  { type: 'text.delta' | 'thought.delta' | 'sidecar.delta' }
+>;
+
+interface PendingDeltaEntry {
+  event: CoalesceableDeltaEventInput & { timestamp: number };
+  coalesceKey: string;
+}
+
+interface PendingSessionDeltas {
+  entries: PendingDeltaEntry[];
+  bytes: number;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 interface ProviderCredentialRow {
@@ -237,12 +260,26 @@ export class ManagedSessionStore {
   private readonly secretStore?: ProviderSecretStore;
   private readonly emitter = new EventEmitter();
   private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
+  private readonly pendingDeltasBySession = new Map<string, PendingSessionDeltas>();
+  private readonly deltaCoalesceWindowMs: number;
+  private readonly deltaCoalesceMaxBytes: number;
+  private readonly stmtGetSession: StatementSync;
+  private readonly stmtInsertEvent: StatementSync;
+  private rawSecretsCache: string[] | null = null;
   private txCounter = 0;
   private fts5Enabled = false;
   private closed = false;
 
   constructor(options: ManagedSessionStoreOptions = {}) {
     this.secretStore = options.secretStore;
+    this.deltaCoalesceWindowMs = Math.max(
+      0,
+      options.deltaCoalesceWindowMs ?? DEFAULT_DELTA_COALESCE_WINDOW_MS,
+    );
+    this.deltaCoalesceMaxBytes = Math.max(
+      1,
+      options.deltaCoalesceMaxBytes ?? DEFAULT_DELTA_COALESCE_MAX_BYTES,
+    );
     if (!options.db && !options.dbPath) {
       this.db = openManagedSqliteDb(':memory:');
       this.dbPath = null;
@@ -264,6 +301,16 @@ export class ManagedSessionStore {
 
     this.emitter.setMaxListeners(0);
     this.initSchema();
+    this.stmtGetSession = this.db.prepare(
+      `SELECT id, agent_id, title, status, provider, model,
+              last_message_preview, pending_question_json, created_at, updated_at
+       FROM managed_sessions
+       WHERE id = ?`,
+    );
+    this.stmtInsertEvent = this.db.prepare(
+      `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
+       VALUES (?, ?, ?, ?)`,
+    );
     this.backfillMessageSearchIndex();
     this.seedDefaultAgentBlueprint();
     this.hydrateCachedExternalCatalog();
@@ -638,6 +685,10 @@ export class ManagedSessionStore {
       .get(providerId) as ProviderCredentialRow | undefined;
   }
 
+  private invalidateRawSecretsCache(): void {
+    this.rawSecretsCache = null;
+  }
+
   private resolveStoredApiKey(
     providerId: ManagedProviderId,
     row?: ProviderCredentialRow,
@@ -650,6 +701,7 @@ export class ManagedSessionStore {
           this.db
             .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
             .run(providerId);
+          this.invalidateRawSecretsCache();
         }
         return vaulted;
       }
@@ -659,6 +711,7 @@ export class ManagedSessionStore {
         this.db
           .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
           .run(providerId);
+        this.invalidateRawSecretsCache();
         return legacy;
       }
       return undefined;
@@ -667,13 +720,16 @@ export class ManagedSessionStore {
   }
 
   private collectRawSecrets(): string[] {
-    const secrets: string[] = [];
+    if (this.rawSecretsCache !== null) {
+      return this.rawSecretsCache;
+    }
+    const uniqueSecrets = new Set<string>();
     for (const row of this.listRawCredentialRows()) {
       for (const candidate of [row.api_key, row.oauth_access_token, row.oauth_refresh_token]) {
         if (typeof candidate === 'string') {
           const trimmed = candidate.trim();
           if (trimmed.length >= 6) {
-            secrets.push(trimmed);
+            uniqueSecrets.add(trimmed);
           }
         }
       }
@@ -681,10 +737,11 @@ export class ManagedSessionStore {
     if (this.secretStore?.handles('gemini')) {
       const vaultedGemini = this.secretStore.get('gemini')?.trim();
       if (vaultedGemini && vaultedGemini.length >= 6) {
-        secrets.push(vaultedGemini);
+        uniqueSecrets.add(vaultedGemini);
       }
     }
-    secrets.sort((a, b) => b.length - a.length);
+    const secrets = [...uniqueSecrets].sort((a, b) => b.length - a.length);
+    this.rawSecretsCache = secrets;
     return secrets;
   }
 
@@ -1097,6 +1154,7 @@ export class ManagedSessionStore {
         if (this.secretStore?.handles(resolvedTarget)) {
           if (update.clearApiKey === true) {
             this.secretStore.delete(resolvedTarget);
+            this.invalidateRawSecretsCache();
           } else if (update.apiKey !== undefined) {
             const trimmedKey = update.apiKey.trim();
             if (trimmedKey) {
@@ -1104,6 +1162,7 @@ export class ManagedSessionStore {
             } else {
               this.secretStore.delete(resolvedTarget);
             }
+            this.invalidateRawSecretsCache();
           }
           nextApiKey = null;
         } else {
@@ -1163,6 +1222,7 @@ export class ManagedSessionStore {
             createdAt,
             now,
           );
+        this.invalidateRawSecretsCache();
       }
     });
 
@@ -1289,6 +1349,7 @@ export class ManagedSessionStore {
            WHERE provider_id = ?`,
         )
         .run(modelsJson, nextLatency, nextTestedAt, Date.now(), providerId);
+      this.invalidateRawSecretsCache();
       this.hardenPermissions();
     }
 
@@ -1314,6 +1375,7 @@ export class ManagedSessionStore {
         .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
         .run(providerId);
       deleted = Number(res.changes) > 0;
+      this.invalidateRawSecretsCache();
 
       if (this.getActiveProviderId() === providerId) {
         const remainingRows = [...this.listRawCredentialRows()].sort(
@@ -1401,6 +1463,7 @@ export class ManagedSessionStore {
           existing?.created_at ?? now,
           now,
         );
+      this.invalidateRawSecretsCache();
     });
 
     this.hardenPermissions();
@@ -1423,6 +1486,7 @@ export class ManagedSessionStore {
          WHERE provider_id = ?`,
       )
       .run(now, providerId);
+    this.invalidateRawSecretsCache();
     this.hardenPermissions();
     return this.getPublicConfig();
   }
@@ -1549,14 +1613,7 @@ export class ManagedSessionStore {
   }
 
   getSession(sessionId: string): ManagedSessionSummary | null {
-    const row = this.db
-      .prepare(
-        `SELECT id, agent_id, title, status, provider, model,
-                last_message_preview, pending_question_json, created_at, updated_at
-         FROM managed_sessions
-         WHERE id = ?`,
-      )
-      .get(sessionId) as SessionRow | undefined;
+    const row = this.stmtGetSession.get(sessionId) as SessionRow | undefined;
 
     return row ? this.hydrateSessionRow(row) : null;
   }
@@ -1723,6 +1780,7 @@ export class ManagedSessionStore {
   }
 
   deleteSession(sessionId: string): boolean {
+    this.discardPendingDeltas(sessionId);
     return this.runInSavepoint(() => {
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
       if (this.fts5Enabled) {
@@ -1947,11 +2005,7 @@ export class ManagedSessionStore {
     return this.scrubStructured(input);
   }
 
-  /**
-   * Appends a monotonic `seq` event to `managed_events` and broadcasts to all in-process
-   * SSE / pub-sub subscribers. Scrubs any raw stored API keys or OAuth tokens before persistence.
-   */
-  appendEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
+  private persistEventRow(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
     const timestamp = eventInput.timestamp ?? Date.now();
     const sanitized = this.sanitizeEventPayload(eventInput);
     const { type, sessionId, timestamp: _ts, ...restPayload } = sanitized as Record<
@@ -1964,24 +2018,147 @@ export class ManagedSessionStore {
     };
 
     const payloadJson = JSON.stringify(restPayload);
-    const res = this.db
-      .prepare(
-        `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(sessionId, type, payloadJson, timestamp);
-
+    const res = this.stmtInsertEvent.run(sessionId, type, payloadJson, timestamp);
     const seq = Number(res.lastInsertRowid);
-    const fullEvent = {
+    return {
       ...restPayload,
       type,
       seq,
       sessionId,
       timestamp,
     } as ManagedSessionEvent;
+  }
 
+  private emitPersistedEvent(fullEvent: ManagedSessionEvent): void {
     this.emitter.emit('event', fullEvent);
-    this.emitter.emit(`session:${sessionId}`, fullEvent);
+    this.emitter.emit(`session:${fullEvent.sessionId}`, fullEvent);
+  }
+
+  private discardPendingDeltas(sessionId: string): void {
+    const bucket = this.pendingDeltasBySession.get(sessionId);
+    if (!bucket) return;
+    if (bucket.timer !== null) {
+      clearTimeout(bucket.timer);
+      bucket.timer = null;
+    }
+    this.pendingDeltasBySession.delete(sessionId);
+  }
+
+  private getDeltaCoalesceKey(eventInput: CoalesceableDeltaEventInput): string {
+    if (eventInput.type === 'sidecar.delta') {
+      return `sidecar.delta\0${eventInput.queryId}`;
+    }
+    return `${eventInput.type}\0${eventInput.turnId ?? ''}\0${eventInput.messageId ?? ''}`;
+  }
+
+  /**
+   * Coalesces consecutive `text.delta`, `thought.delta`, and `sidecar.delta` events per session
+   * and turn/query over `deltaCoalesceWindowMs` (or until `deltaCoalesceMaxBytes` is reached).
+   * Non-delta events are delegated synchronously to `appendEvent`.
+   */
+  enqueueDeltaEvent(eventInput: ManagedSessionEventInput): void {
+    if (
+      eventInput.type !== 'text.delta' &&
+      eventInput.type !== 'thought.delta' &&
+      eventInput.type !== 'sidecar.delta'
+    ) {
+      this.appendEvent(eventInput);
+      return;
+    }
+
+    if (this.closed) return;
+
+    const deltaEvent = eventInput as CoalesceableDeltaEventInput;
+    const timestamp = deltaEvent.timestamp ?? Date.now();
+    const sessionId = deltaEvent.sessionId;
+    const coalesceKey = this.getDeltaCoalesceKey(deltaEvent);
+    const deltaBytes = Buffer.byteLength(deltaEvent.delta, 'utf8');
+
+    let bucket = this.pendingDeltasBySession.get(sessionId);
+    if (!bucket) {
+      bucket = { entries: [], bytes: 0, timer: null };
+      this.pendingDeltasBySession.set(sessionId, bucket);
+    }
+
+    const tail = bucket.entries[bucket.entries.length - 1];
+    if (tail && tail.coalesceKey === coalesceKey) {
+      tail.event.delta += deltaEvent.delta;
+      tail.event.timestamp = timestamp;
+    } else {
+      bucket.entries.push({
+        coalesceKey,
+        event: {
+          ...deltaEvent,
+          timestamp,
+        },
+      });
+    }
+    bucket.bytes += deltaBytes;
+
+    if (this.deltaCoalesceWindowMs <= 0 || bucket.bytes >= this.deltaCoalesceMaxBytes) {
+      this.flushPendingDeltas(sessionId);
+      return;
+    }
+
+    if (bucket.timer === null) {
+      bucket.timer = setTimeout(() => {
+        if (this.closed) return;
+        this.flushPendingDeltas(sessionId);
+      }, this.deltaCoalesceWindowMs);
+      bucket.timer.unref?.();
+    }
+  }
+
+  /**
+   * Synchronously flushes pending coalesced delta events for `sessionId` (or all sessions if omitted)
+   * in a single SQLite transaction, preserving exact causal order and monotonic `seq` values.
+   */
+  flushPendingDeltas(sessionId?: string): ManagedSessionEvent[] {
+    if (this.closed) return [];
+
+    const toFlush: PendingDeltaEntry[] = [];
+    if (sessionId !== undefined) {
+      const bucket = this.pendingDeltasBySession.get(sessionId);
+      if (!bucket || bucket.entries.length === 0) return [];
+      if (bucket.timer !== null) {
+        clearTimeout(bucket.timer);
+        bucket.timer = null;
+      }
+      this.pendingDeltasBySession.delete(sessionId);
+      toFlush.push(...bucket.entries);
+    } else {
+      if (this.pendingDeltasBySession.size === 0) return [];
+      for (const [sid, bucket] of [...this.pendingDeltasBySession.entries()]) {
+        if (bucket.timer !== null) {
+          clearTimeout(bucket.timer);
+          bucket.timer = null;
+        }
+        this.pendingDeltasBySession.delete(sid);
+        toFlush.push(...bucket.entries);
+      }
+      if (toFlush.length === 0) return [];
+    }
+
+    const persisted: ManagedSessionEvent[] =
+      toFlush.length === 1
+        ? [this.persistEventRow(toFlush[0]!.event)]
+        : this.runInSavepoint(() => toFlush.map((entry) => this.persistEventRow(entry.event)));
+
+    for (const ev of persisted) {
+      this.emitPersistedEvent(ev);
+    }
+    return persisted;
+  }
+
+  /**
+   * Appends a monotonic `seq` event to `managed_events` and broadcasts to all in-process
+   * SSE / pub-sub subscribers. Scrubs any raw stored API keys or OAuth tokens before persistence.
+   * Flushes any pending coalesced deltas for the same session synchronously first.
+   */
+  appendEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
+    this.flushPendingDeltas(eventInput.sessionId);
+    const fullEvent = this.persistEventRow(eventInput);
+    this.emitPersistedEvent(fullEvent);
     return fullEvent;
   }
 
@@ -1994,6 +2171,7 @@ export class ManagedSessionStore {
     sessionId?: string,
     limit = 500,
   ): ManagedSessionEvent[] {
+    this.flushPendingDeltas(sessionId);
     const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
     const safeLimit = Math.max(1, Math.min(5000, limit));
 
@@ -2035,6 +2213,7 @@ export class ManagedSessionStore {
   }
 
   getLatestEventSeq(sessionId?: string): number {
+    this.flushPendingDeltas(sessionId);
     const row = sessionId
       ? (this.db
           .prepare('SELECT MAX(seq) AS max_seq FROM managed_events WHERE session_id = ?')
@@ -2231,6 +2410,17 @@ export class ManagedSessionStore {
 
   close(): void {
     if (this.closed) return;
+    try {
+      this.flushPendingDeltas();
+    } catch {
+      // Ignore flush failures during shutdown
+    }
+    for (const bucket of this.pendingDeltasBySession.values()) {
+      if (bucket.timer !== null) {
+        clearTimeout(bucket.timer);
+      }
+    }
+    this.pendingDeltasBySession.clear();
     this.closed = true;
     this.emitter.removeAllListeners();
     if (this.ownsDb) {

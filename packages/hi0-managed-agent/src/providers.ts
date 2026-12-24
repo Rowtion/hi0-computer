@@ -32,6 +32,7 @@ import {
   inferModelCapabilities,
   parseFxCodingAgentCatalog,
 } from './model-catalog.js';
+import { maskSecretToken } from './secret-redaction.js';
 import { isGoogleAutoModelAlias } from './gemini-decision-router.js';
 import type { ManagedOAuthCredentials } from './types.js';
 
@@ -105,11 +106,13 @@ export function getManagedProviderPreset(id: ManagedProviderId): ManagedProvider
 }
 
 export function maskApiKey(apiKey: string | undefined | null): string | undefined {
-  if (typeof apiKey !== 'string') return undefined;
-  const trimmed = apiKey.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.length <= 10) return '••••••••';
-  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+  return maskSecretToken(apiKey, {
+    prefixLength: 4,
+    suffixLength: 4,
+    minRevealLength: 11,
+    mask: '••••',
+    shortFallback: '••••••••',
+  });
 }
 
 export function isLoopbackUrl(rawUrl: string): boolean {

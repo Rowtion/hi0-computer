@@ -397,6 +397,8 @@ export interface HubServerOptions {
   autoYieldOnAgentTask?: boolean;
   /** Idle grace period (ms) before external MCP AGENT_CONTROL auto-yields back to unlocked Idle state. */
   externalAgentIdleYieldMs?: number;
+  /** Idle timeout (ms) before ShadowCompositor auto-disconnects when no tools or MCP viewers are active (default 45_000). */
+  shadowIdleDisconnectMs?: number;
   vm?: VmController;
   /** Optional initial VM running-state snapshot from startup probing (avoids redundant vm.status() CLI probe when known). */
   initialVmRunning?: boolean;
@@ -440,6 +442,8 @@ export interface HubServerOptions {
   requireMcpBearerToken?: boolean;
   /** Optional override for Code Mode runner spawn spec (used in isolated tests without a guest VM). */
   codeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  /** Optional pacing interval (ms) for progressive multi-chunk `renderLiveOutput` streaming (defaults to `0` for instant delivery). */
+  outputStreamIntervalMs?: number;
   /** Optional dependency overrides for clean uninstall inspection/execution (used in isolated tests). */
   uninstallerDeps?: Partial<UninstallerDeps>;
   /** Optional per-call wait chunk in ms before folder approval returns still_waiting (default 45_000). */
@@ -779,7 +783,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
     activeCodeModeAborts.clear();
   };
-  let mcpAppLiveRef: ReturnType<typeof createMcpAppLiveController> | null = null;
   let shadowRef: ShadowCompositor | undefined;
   const autoYieldOnAgentTask = options.autoYieldOnAgentTask ?? false;
   let seq = 0;
@@ -836,6 +839,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
   const recentMcpClients = new Map<string, number>();
   const activeMcpConsoleSockets = new Set<WebSocket>();
+  const activeMcpViewerDisplaySockets = new Set<WebSocket>();
+  const countOpenSockets = (sockets: Set<WebSocket>): number => {
+    let count = 0;
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        count += 1;
+      } else if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+        sockets.delete(ws);
+      }
+    }
+    return count;
+  };
+  const getActiveMcpViewerCount = (): number =>
+    countOpenSockets(activeMcpConsoleSockets) + countOpenSockets(activeMcpViewerDisplaySockets);
   const sessionTracker = new ActivitySessionTracker();
 
   const controlCoordinator = createControlCoordinator({
@@ -845,7 +862,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     initialControlLocked: options.initialControlLocked,
     autoYieldOnAgentTask,
     getShadow: () => shadowRef,
-    getActiveMcpAppViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getActiveMcpAppViewerCount: () => getActiveMcpViewerCount(),
     getSessionTracker: () => sessionTracker,
     setGuestClipboard: options.vm?.setGuestClipboard
       ? (text) => options.vm!.setGuestClipboard!(text)
@@ -1455,8 +1472,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const shadow = options.vm
     ? new ShadowCompositor({
         upstreamWsUrl: upstreamDisplayWsUrl,
-        isBusy: () =>
-          getActiveExternalAgentTools() > 0 || (mcpAppLiveRef?.activeViewerCount() ?? 0) > 0,
+        idleDisconnectMs: options.shadowIdleDisconnectMs,
+        isBusy: () => getActiveExternalAgentTools() > 0 || getActiveMcpViewerCount() > 0,
       })
     : undefined;
   shadowRef = shadow;
@@ -1880,7 +1897,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         kind: 'review',
         reason: takeoverReason,
       });
-      if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
+      if (getActiveMcpViewerCount() === 0) {
         shadow?.disconnect();
       }
       seq += 1;
@@ -2002,7 +2019,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }));
       },
       onTakeoverRequested: (takeoverReq) => {
-        if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
+        if (getActiveMcpViewerCount() === 0) {
           shadow?.disconnect();
         }
         const snap = arbiter.getSnapshot();
@@ -2096,7 +2113,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         });
       }
     },
-    getLiveViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getLiveViewerCount: () => getActiveMcpViewerCount(),
     onRequestShellWindowWake: notifyShellWindowWake,
   });
 
@@ -2171,7 +2188,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     grantStore: mcpViewerGrants,
     getHttpOrigin: getMcpAppHttpOrigin,
   });
-  mcpAppLiveRef = mcpAppLive;
 
   const getMcpAppExtraFrameOrigins = (): string[] => {
     const previewOrigin = workspacePreview.getOrigin();
@@ -4391,6 +4407,25 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('close', () => {
       activityClients.delete(ws);
     });
+    ws.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString('utf8')) as { type?: unknown; ts?: unknown };
+        if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'pong',
+                ...(typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+                  ? { ts: parsed.ts }
+                  : {}),
+              }),
+            );
+          }
+        }
+      } catch {
+        // Ignore malformed frames on activity stream
+      }
+    });
     activityClients.add(ws);
     const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
     void listOutputsWithOwners(wsRoot)
@@ -4438,6 +4473,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.send(JSON.stringify(initialControlState));
 
     ws.on('message', async (raw) => {
+      let rawObj: unknown;
+      try {
+        rawObj = JSON.parse(raw.toString('utf8'));
+      } catch (err) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              message: (err as Error).message,
+            }),
+          );
+        }
+        return;
+      }
+      if (rawObj && typeof rawObj === 'object' && (rawObj as { type?: unknown }).type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          const ts = (rawObj as { ts?: unknown }).ts;
+          ws.send(
+            JSON.stringify({
+              type: 'pong',
+              ...(typeof ts === 'number' && Number.isFinite(ts) ? { ts } : {}),
+            }),
+          );
+        }
+        return;
+      }
       const socketAuth = controlSocketAuth.get(ws);
       if (socketAuth?.kind === 'viewer' && !socketAuth.canControl) {
         if (ws.readyState === WebSocket.OPEN) {
@@ -4451,7 +4512,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       try {
-        const parsed = HubClientCommandSchema.parse(JSON.parse(raw.toString('utf8')));
+        const parsed = HubClientCommandSchema.parse(rawObj);
         if (socketAuth?.kind !== 'session' && !VIEWER_ALLOWED_CONTROL_COMMANDS.has(parsed.type)) {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(
@@ -4562,6 +4623,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hubSharedCapabilities.runWebSearch(query, sid, maxResults),
     listRecentOutputs: () =>
       listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir, 8),
+    ...(options.outputStreamIntervalMs !== undefined
+      ? { outputStreamIntervalMs: options.outputStreamIntervalMs }
+      : {}),
     saveLiveOutput: saveCanvasOutput,
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
@@ -4656,6 +4720,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       displayWss.handleUpgrade(req, socket, head, (ws) => {
         if (isReadOnlyViewer) {
           displaySocketReadOnly.set(ws, true);
+        }
+        if (wsAuth.kind === 'viewer') {
+          activeMcpViewerDisplaySockets.add(ws);
+          const detachViewerDisplay = () => {
+            activeMcpViewerDisplaySockets.delete(ws);
+          };
+          ws.on('close', detachViewerDisplay);
+          ws.on('error', detachViewerDisplay);
         }
         displayWss.emit('connection', ws, req);
       });

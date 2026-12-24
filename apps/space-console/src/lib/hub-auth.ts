@@ -120,26 +120,153 @@ export function appendViewerTokenToUrl(url: string): string {
   return appendViewerToken(url, cachedViewerToken);
 }
 
+export const DEFAULT_HUB_FETCH_TIMEOUT_MS = 15_000;
+
+export interface HubFetchInit extends RequestInit {
+  /**
+   * Request timeout in milliseconds. Defaults to 15,000 ms for standard requests.
+   * Pass `null` (or `<= 0`) to disable the timeout (e.g. for long-lived SSE streams).
+   */
+  timeoutMs?: number | null;
+}
+
+function isSseRequest(input: RequestInfo | URL, init?: RequestInit): boolean {
+  const rawHeaders =
+    init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined);
+  if (!rawHeaders) return false;
+  try {
+    const accept = new Headers(rawHeaders).get('accept');
+    return typeof accept === 'string' && accept.toLowerCase().includes('text/event-stream');
+  } catch {
+    return false;
+  }
+}
+
+function createTimeoutSignal(timeoutMs: number): {
+  signal: AbortSignal;
+  cleanup?: () => void;
+} {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(timeoutMs) };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    const err = new Error(`The operation was aborted due to timeout (${timeoutMs}ms)`);
+    err.name = 'TimeoutError';
+    controller.abort(err);
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
+function composeAbortSignals(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutSignal: AbortSignal,
+): { signal: AbortSignal; cleanup?: () => void } {
+  if (!callerSignal) {
+    return { signal: timeoutSignal };
+  }
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([callerSignal, timeoutSignal]) };
+  }
+  const fallbackController = new AbortController();
+  if (callerSignal.aborted) {
+    fallbackController.abort(callerSignal.reason);
+    return { signal: fallbackController.signal };
+  }
+  if (timeoutSignal.aborted) {
+    fallbackController.abort(timeoutSignal.reason);
+    return { signal: fallbackController.signal };
+  }
+  const onCallerAbort = () => {
+    cleanup();
+    fallbackController.abort(callerSignal.reason);
+  };
+  const onTimeoutAbort = () => {
+    cleanup();
+    fallbackController.abort(timeoutSignal.reason);
+  };
+  const cleanup = () => {
+    callerSignal.removeEventListener('abort', onCallerAbort);
+    timeoutSignal.removeEventListener('abort', onTimeoutAbort);
+  };
+  callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+  return { signal: fallbackController.signal, cleanup };
+}
+
 /**
  * Explicit Hub API fetch helper — attaches `X-Hi0-Viewer-Token` on same-origin
  * `/api/*` requests when running inside an authenticated MCP side-pane iframe,
+ * applies a default 15s request timeout (auto-disabled for SSE streams),
  * without monkey-patching global `window.fetch`.
  */
 export function hubFetch(
   input: RequestInfo | URL,
-  init?: RequestInit,
+  init?: HubFetchInit,
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<Response> {
+  const { timeoutMs, ...restInit } = init ?? {};
   const token = cachedViewerToken;
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1';
-  if (!token || !isSameOriginApiRequest(input, origin)) {
-    return fetchImpl(input, init);
+
+  const shouldAttachToken = Boolean(token && isSameOriginApiRequest(input, origin));
+  let headers: Headers | undefined;
+  if (shouldAttachToken && token) {
+    headers = new Headers(
+      restInit.headers ??
+        (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined),
+    );
+    if (!headers.has('X-Hi0-Viewer-Token')) {
+      headers.set('X-Hi0-Viewer-Token', token);
+    }
   }
-  const headers = new Headers(
-    init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined),
-  );
-  if (!headers.has('X-Hi0-Viewer-Token')) {
-    headers.set('X-Hi0-Viewer-Token', token);
+
+  const effectiveTimeoutMs =
+    timeoutMs === null
+      ? null
+      : typeof timeoutMs === 'number'
+        ? Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? timeoutMs
+          : null
+        : isSseRequest(input, restInit)
+          ? null
+          : DEFAULT_HUB_FETCH_TIMEOUT_MS;
+
+  const cleanups: Array<() => void> = [];
+  let effectiveSignal: AbortSignal | null | undefined = restInit.signal;
+
+  if (effectiveTimeoutMs !== null) {
+    const timeoutEntry = createTimeoutSignal(effectiveTimeoutMs);
+    if (timeoutEntry.cleanup) cleanups.push(timeoutEntry.cleanup);
+    const composed = composeAbortSignals(restInit.signal, timeoutEntry.signal);
+    if (composed.cleanup) cleanups.push(composed.cleanup);
+    effectiveSignal = composed.signal;
   }
-  return fetchImpl(input, { ...init, headers });
+
+  const hasCustomInit =
+    init !== undefined || headers !== undefined || effectiveSignal !== undefined;
+  const nextInit: RequestInit | undefined = hasCustomInit
+    ? {
+        ...restInit,
+        ...(headers ? { headers } : {}),
+        ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
+      }
+    : undefined;
+
+  const responsePromise = fetchImpl(input, nextInit);
+  if (cleanups.length === 0) {
+    return responsePromise;
+  }
+  return responsePromise.finally(() => {
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  });
 }

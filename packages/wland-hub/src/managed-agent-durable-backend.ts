@@ -67,6 +67,10 @@ export interface DurableManagedAgentBackendOptions {
   hooks?: DefaultManagedBackendHooks;
   /** Optional external OS-vault secret store for provider API keys (e.g. GeminiKeyVault). */
   secretStore?: ProviderSecretStore;
+  /** Optional delta coalescing flush window in ms (defaults to 40ms). */
+  deltaCoalesceWindowMs?: number;
+  /** Optional delta coalescing max buffered bytes per session (defaults to 2048). */
+  deltaCoalesceMaxBytes?: number;
 }
 
 interface InflightTurnAccumulator {
@@ -129,6 +133,12 @@ export function createDurableManagedAgentBackend(
     dbPath,
     recoverRunningOnOpen: true,
     ...(options.secretStore ? { secretStore: options.secretStore } : {}),
+    ...(options.deltaCoalesceWindowMs !== undefined
+      ? { deltaCoalesceWindowMs: options.deltaCoalesceWindowMs }
+      : {}),
+    ...(options.deltaCoalesceMaxBytes !== undefined
+      ? { deltaCoalesceMaxBytes: options.deltaCoalesceMaxBytes }
+      : {}),
   });
 
   const effortPolicy = new AdaptiveEffortPolicy();
@@ -155,11 +165,23 @@ export function createDurableManagedAgentBackend(
   const persistedUserMessages = new Map<string, ManagedMessage>();
   const inflightTurns = new Map<string, InflightTurnAccumulator>();
   const activeTurnIds = new Set<string>();
+  const existingSessionIds = new Set<string>();
+
+  const sessionExists = (sessionId: string): boolean => {
+    if (existingSessionIds.has(sessionId)) {
+      return true;
+    }
+    if (store.getSession(sessionId)) {
+      existingSessionIds.add(sessionId);
+      return true;
+    }
+    return false;
+  };
 
   let fxDriver!: ManagedFxDriver;
 
   const handleDriverEvent = (sessionId: string, payload: ManagedSessionEventPayload): void => {
-    if (!store.getSession(sessionId)) {
+    if (!sessionExists(sessionId)) {
       return;
     }
 
@@ -231,7 +253,7 @@ export function createDurableManagedAgentBackend(
         if (acc) {
           acc.text += payload.delta;
         }
-        store.appendEvent({
+        store.enqueueDeltaEvent({
           type: 'text.delta',
           sessionId,
           turnId: payload.turnId,
@@ -246,7 +268,7 @@ export function createDurableManagedAgentBackend(
         if (acc) {
           acc.thought += payload.delta;
         }
-        store.appendEvent({
+        store.enqueueDeltaEvent({
           type: 'thought.delta',
           sessionId,
           turnId: payload.turnId,
@@ -457,7 +479,7 @@ export function createDurableManagedAgentBackend(
       }
 
       case 'sidecar.delta': {
-        store.appendEvent({
+        store.enqueueDeltaEvent({
           type: 'sidecar.delta',
           sessionId,
           queryId: payload.queryId,
@@ -892,6 +914,7 @@ export function createDurableManagedAgentBackend(
         ...(provider ? { provider } : {}),
         ...(input?.model ? { model: input.model } : {}),
       });
+      existingSessionIds.add(created.id);
       return store.getSessionDetail(created.id)!;
     },
 
@@ -905,11 +928,15 @@ export function createDurableManagedAgentBackend(
 
     async deleteSession(sessionId) {
       if (!store.getSession(sessionId)) {
+        existingSessionIds.delete(sessionId);
         return false;
       }
+      existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
       await fxDriver.cancelSession(sessionId);
-      return store.deleteSession(sessionId);
+      const deleted = store.deleteSession(sessionId);
+      existingSessionIds.delete(sessionId);
+      return deleted;
     },
 
     async askSession(sessionId, question, askOptions): Promise<ManagedAskResponse> {
@@ -1266,9 +1293,10 @@ export function createDurableManagedAgentBackend(
     async close() {
       if (closed) return;
       closed = true;
+      existingSessionIds.clear();
       await duplexSidecar.close();
       await fxDriver.close();
-      worldInstance.close();
+      await worldInstance.close();
       store.close();
       try {
         db.close();
