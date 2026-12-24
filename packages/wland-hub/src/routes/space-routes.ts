@@ -30,8 +30,10 @@ import type { HostFolderLinkApprovalResult } from '../mcp-runtime.js';
 import { isUnsafeDirectOpenTarget } from '../platform.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import {
+  DEFAULT_MAX_SPACE_UPLOAD_BYTES,
   resolveSafeSpacePath,
   safeOpenRegularFileNoFollow,
+  safeStreamWriteSpaceUpload,
   validateAndPrepareSpaceDir,
   type LinkedHostFolder,
   type SpaceConfigManager,
@@ -99,6 +101,49 @@ async function copyFdToPrivateTempFile(
     } catch {
       // Ignore close error
     }
+  }
+}
+
+const DISALLOWED_UPLOAD_CSRF_CONTENT_TYPE_RE =
+  /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)(?:\s*;|$)/i;
+
+function resolveConfiguredMaxUploadBytes(override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  const envVal = Number(process.env.HI0_MAX_UPLOAD_BYTES);
+  if (Number.isFinite(envVal) && envVal > 0) {
+    return Math.floor(envVal);
+  }
+  return DEFAULT_MAX_SPACE_UPLOAD_BYTES;
+}
+
+function formatUploadLimitLabel(maxBytes: number): string {
+  if (maxBytes >= 1024 * 1024) {
+    const mb = maxBytes / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+  if (maxBytes >= 1024) {
+    const kb = maxBytes / 1024;
+    return Number.isInteger(kb) ? `${kb} KB` : `${kb.toFixed(1)} KB`;
+  }
+  return `${maxBytes} bytes`;
+}
+
+function extractUploadFilename(req: IncomingMessage, url: URL): string {
+  const fromQuery = url.searchParams.get('filename') ?? url.searchParams.get('name');
+  if (fromQuery && fromQuery.trim()) {
+    return fromQuery.trim();
+  }
+  const headerRaw =
+    (typeof req.headers['x-hi0-filename'] === 'string' ? req.headers['x-hi0-filename'] : '') ||
+    (typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : '');
+  const trimmed = headerRaw.trim();
+  if (!trimmed) return '';
+  try {
+    return decodeURIComponent(trimmed);
+  } catch {
+    return trimmed;
   }
 }
 
@@ -350,6 +395,7 @@ export function createSpaceRouteHandler(deps: {
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
+  maxUploadBytes?: number;
 }) {
   return async function handleSpaceRoute(
     req: IncomingMessage,
@@ -999,6 +1045,108 @@ export function createSpaceRouteHandler(deps: {
         }
       } catch (err) {
         deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/space/upload') {
+      const rawContentType =
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim() : '';
+      const mimeType = rawContentType.split(';')[0]?.trim().toLowerCase() ?? '';
+      if (
+        !mimeType ||
+        DISALLOWED_UPLOAD_CSRF_CONTENT_TYPE_RE.test(rawContentType) ||
+        mimeType !== 'application/octet-stream'
+      ) {
+        deps.sendJson(res, 415, {
+          ok: false,
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+          error: 'Content-Type must be application/octet-stream',
+        });
+        return true;
+      }
+
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+
+      const rawFilename = extractUploadFilename(req, url);
+      if (!rawFilename) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: 'filename query parameter or X-Hi0-Filename header is required',
+        });
+        return true;
+      }
+
+      const maxBytes = resolveConfiguredMaxUploadBytes(deps.maxUploadBytes);
+      const declaredLength = Number(req.headers['content-length']);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        const body = JSON.stringify({
+          ok: false,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: `File exceeds maximum allowed size of ${formatUploadLimitLabel(maxBytes)}`,
+          maxBytes,
+        });
+        res.writeHead(413, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          Connection: 'close',
+        });
+        res.end(body, () => {
+          if (!req.readableEnded) req.destroy();
+        });
+        return true;
+      }
+
+      try {
+        const saved = await safeStreamWriteSpaceUpload({
+          spaceDir: spaceRoot,
+          rawFilename,
+          stream: req,
+          maxBytes,
+        });
+        deps.sendJson(res, 200, {
+          ok: true,
+          name: saved.name,
+          relPath: saved.relPath,
+          path: saved.path,
+          size: saved.size,
+          byteLength: saved.size,
+        });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EFBIG') {
+          const body = JSON.stringify({
+            ok: false,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: `File exceeds maximum allowed size of ${formatUploadLimitLabel(maxBytes)}`,
+            maxBytes,
+          });
+          res.writeHead(413, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body),
+            Connection: 'close',
+          });
+          res.end(body, () => {
+            if (!req.readableEnded) req.destroy();
+          });
+          return true;
+        }
+        if (code === 'ELOOP' || code === 'EACCES' || code === 'ENOTDIR') {
+          deps.sendJson(res, 403, {
+            ok: false,
+            code: 'FORBIDDEN_UPLOAD_TARGET',
+            error: (err as Error).message,
+          });
+          return true;
+        }
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: (err as Error).message || 'Upload failed',
+        });
       }
       return true;
     }

@@ -57,6 +57,7 @@ import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { isWindowsDesktopShell } from './lib/host-platform';
+import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
   computeMaxOutputMtimeMs,
   countUnseenOutputs,
@@ -661,6 +662,73 @@ export function App() {
       }, durationMs);
     },
     [],
+  );
+
+  const handleSpaceFilesUploaded = useCallback(
+    (result: SpaceUploadBatchResult) => {
+      const { uploaded, failed } = result;
+      if (uploaded.length === 0 && failed.length === 0) return;
+      const toastId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      if (failed.length === 0) {
+        const title =
+          uploaded.length === 1
+            ? t('outputs.upload.toastSavedTitle')
+            : t('outputs.upload.toastSavedManyTitle', { count: uploaded.length });
+        const body =
+          uploaded.length <= 3
+            ? uploaded.map((f) => f.path).join(', ')
+            : `${uploaded.slice(0, 2).map((f) => f.path).join(', ')} (+${uploaded.length - 2})`;
+        pushDesktopToast({
+          id: toastId,
+          title,
+          body,
+          tone: 'success',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (uploaded.length === 0) {
+        const first = failed[0];
+        const body =
+          failed.length === 1 && first
+            ? `${first.filename}: ${first.error}`
+            : failed
+                .slice(0, 2)
+                .map((f) => `${f.filename}: ${f.error}`)
+                .join(' · ');
+        pushDesktopToast(
+          {
+            id: toastId,
+            title: t('outputs.upload.toastFailedTitle'),
+            body,
+            tone: 'warning',
+            createdAt: new Date().toISOString(),
+          },
+          7500,
+        );
+        return;
+      }
+
+      const firstErr = failed[0];
+      pushDesktopToast(
+        {
+          id: toastId,
+          title: t('outputs.upload.toastPartialTitle', {
+            uploaded: uploaded.length,
+            total: uploaded.length + failed.length,
+          }),
+          body: firstErr
+            ? `${uploaded[0]?.path ?? ''} · ${firstErr.filename}: ${firstErr.error}`
+            : uploaded.map((f) => f.path).join(', '),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        },
+        7500,
+      );
+    },
+    [pushDesktopToast, t],
   );
   const [launchingIds, setLaunchingIds] = useState<ReadonlySet<string>>(() => new Set());
   const launchTimersRef = useRef<Map<string, number>>(new Map());
@@ -3163,6 +3231,7 @@ export function App() {
         floatingObstacleRect={orbObstacleRect}
         highlightedSourceUrl={hoveredStageUrl}
         spatialTaskWindow={spatialTaskWindowData}
+        onFilesUploaded={handleSpaceFilesUploaded}
         onWindowsChange={(list) => {
           setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
           if (list.length < prevWindowCountRef.current) {
@@ -3817,6 +3886,7 @@ export function App() {
           openQuickLook(relPath, siblings, originRect)
         }
         onOpenHostFileManager={() => void handleOpenSpaceFinder()}
+        onFilesUploaded={handleSpaceFilesUploaded}
         onOpenMcpSettings={() => openSettingsAt('mcp')}
         onOpenAgentSettings={() => openSettingsAt('agent')}
       />
