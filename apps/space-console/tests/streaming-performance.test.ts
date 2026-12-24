@@ -101,7 +101,7 @@ test('createManagedSseEventBatcher coalesces 100 consecutive text.delta events i
     sessionId: 's1',
     timestamp: 1000,
     type: 'turn.started',
-    prompt: 'Write a parser',
+    turnId: 'turn_1',
   };
   let unbatchedSnap = applyManagedEventToSnapshot(baseSnap, startEvent);
   batcher.push([startEvent]);
@@ -172,7 +172,7 @@ test('createManagedSseEventBatcher flushes buffered deltas strictly before lifec
   );
 
   const sequence: ManagedSessionEvent[] = [
-    { seq: 1, sessionId: 's1', timestamp: 1000, type: 'turn.started', prompt: 'Check files' },
+    { seq: 1, sessionId: 's1', timestamp: 1000, type: 'turn.started', turnId: 'turn_1' },
     { seq: 2, sessionId: 's1', timestamp: 1010, type: 'text.delta', delta: 'Part A ' },
     { seq: 3, sessionId: 's1', timestamp: 1015, type: 'thought.delta', delta: 'Thinking... ' },
     {
@@ -180,8 +180,12 @@ test('createManagedSseEventBatcher flushes buffered deltas strictly before lifec
       sessionId: 's1',
       timestamp: 1020,
       type: 'tool.started',
-      callId: 'c1',
-      toolName: 'glob_files',
+      tool: {
+        callId: 'c1',
+        toolName: 'glob_files',
+        status: 'running',
+        startedAt: 1020,
+      },
     },
     { seq: 5, sessionId: 's1', timestamp: 1030, type: 'text.delta', delta: 'Part B.' },
     { seq: 6, sessionId: 's1', timestamp: 1040, type: 'turn.completed', stopReason: 'end_turn' },
