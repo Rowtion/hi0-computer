@@ -3,6 +3,7 @@ import { useI18n, type LocaleId } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { formatCrashDetails } from '../lib/crash-report';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
+import { useDocumentTitle } from '../lib/use-document-title';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { HI0_ISSUES_URL } from '../settings/diagnostics-helpers';
 import { ShellWindowChrome } from './ShellWindowChrome';
@@ -46,13 +47,26 @@ export function AppErrorBoundaryFallback({
   onReportIssue?: () => void;
 }) {
   const { t, locale } = useI18n();
+  const title = isStaleChunk ? t('errorBoundary.staleChunk') : t('errorBoundary.unexpected');
+  const skipLabel = t('shell.skipToMain');
+
+  useDocumentTitle(reloading ? t('errorBoundary.refreshing') : title);
 
   if (reloading) {
     return (
       <>
+        {/* biome-ignore lint/a11y/useValidAnchor: WCAG skip-to-main anchor intentionally focuses the main landmark on click */}
+        <a
+          href="#hi0-main-content"
+          className="hi0-skip-link"
+          onClick={() => document.getElementById('hi0-main-content')?.focus()}
+        >
+          {skipLabel}
+        </a>
         <ShellWindowChrome />
-        <div
-          role="status"
+        <main
+          id="hi0-main-content"
+          tabIndex={-1}
           style={{
             position: 'fixed',
             inset: 0,
@@ -62,15 +76,19 @@ export function AppErrorBoundaryFallback({
             color: 'var(--hi0-ink-secondary, #525866)',
             fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
             fontSize: 13,
+            outline: 'none',
           }}
         >
-          {t('errorBoundary.refreshing')}
-        </div>
+          <div role="status" aria-live="polite">
+            <h1 style={{ margin: 0, fontSize: 'inherit', fontWeight: 'inherit' }}>
+              {t('errorBoundary.refreshing')}
+            </h1>
+          </div>
+        </main>
       </>
     );
   }
 
-  const title = isStaleChunk ? t('errorBoundary.staleChunk') : t('errorBoundary.unexpected');
   const hint = t('errorBoundary.rootHint');
   const diagnosticText =
     errorMessage || errorStack || componentStack
@@ -99,9 +117,18 @@ export function AppErrorBoundaryFallback({
 
   return (
     <>
+      {/* biome-ignore lint/a11y/useValidAnchor: WCAG skip-to-main anchor intentionally focuses the main landmark on click */}
+      <a
+        href="#hi0-main-content"
+        className="hi0-skip-link"
+        onClick={() => document.getElementById('hi0-main-content')?.focus()}
+      >
+        {skipLabel}
+      </a>
       <ShellWindowChrome />
-      <div
-        role="alert"
+      <main
+        id="hi0-main-content"
+        tabIndex={-1}
         data-app-error-boundary="true"
         style={{
           position: 'fixed',
@@ -112,9 +139,11 @@ export function AppErrorBoundaryFallback({
           background: 'var(--hi0-canvas, #f9f9fa)',
           color: 'var(--hi0-ink, #111318)',
           fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
+          outline: 'none',
         }}
       >
         <div
+          role="alert"
           style={{
             width: 'min(440px, calc(100vw - 32px))',
             display: 'flex',
@@ -129,11 +158,16 @@ export function AppErrorBoundaryFallback({
           }}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <strong
-              style={{ fontSize: 14, fontWeight: 600, color: 'var(--hi0-ink-strong, #111318)' }}
+            <h1
+              style={{
+                margin: 0,
+                fontSize: 14,
+                fontWeight: 600,
+                color: 'var(--hi0-ink-strong, #111318)',
+              }}
             >
               {title}
-            </strong>
+            </h1>
             {!isStaleChunk ? (
               <span
                 style={{
@@ -244,7 +278,7 @@ export function AppErrorBoundaryFallback({
             </details>
           ) : null}
         </div>
-      </div>
+      </main>
     </>
   );
 }

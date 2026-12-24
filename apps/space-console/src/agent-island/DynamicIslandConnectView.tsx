@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  ArrowUp,
   Bot,
   Check,
   ChevronLeft,
@@ -7,12 +8,14 @@ import {
   LoaderCircle,
   Plus,
   RotateCw,
+  Settings,
   Trash2,
   X,
 } from 'lucide-react';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { Button } from '../ui';
 import { hubFetch } from '../lib/hub-auth';
 import {
   applyMcpClientsPayload,
@@ -26,8 +29,9 @@ import {
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
-  isBuiltinClientId,
   resolveBuiltinClientState,
+  resolveBuiltinClientStatus,
+  selectDetectedBuiltinClients,
   type AgentConnectionState,
   type BuiltinClientId,
   type HostMcpClientStatus,
@@ -40,7 +44,10 @@ export interface DynamicIslandConnectViewProps {
   clients: HostMcpClientStatus[];
   customUsers: IslandCustomAgentUser[];
   onClose: () => void;
+  onManageInSettings?: () => void;
   onAgentChanged?: () => void;
+  /** When embedded inside AgentActivityDrawer's unified toolbar, suppress the duplicate top status/close row in grid view. */
+  hideHeaderBar?: boolean;
 }
 
 function resolveOrbToneClass(avClass?: string): string {
@@ -53,7 +60,9 @@ export function DynamicIslandConnectView({
   clients: propClients,
   customUsers: propCustomUsers,
   onClose,
+  onManageInSettings,
   onAgentChanged,
+  hideHeaderBar = false,
 }: DynamicIslandConnectViewProps) {
   const { t, tp, locale } = useI18n();
 
@@ -80,14 +89,7 @@ export function DynamicIslandConnectView({
   const localCustomUsers = store.loaded ? store.customUsers : propCustomUsers;
 
   const detectedClients = useMemo(
-    () =>
-      localClients
-        .filter((c) => isBuiltinClientId(c.id) && (c.detected || isBuiltinClientConfigured(c)))
-        .sort((a, b) => {
-          const stateRank = (s: AgentConnectionState) =>
-            s === 'connected' ? 0 : s === 'awaiting_handshake' ? 1 : 2;
-          return stateRank(resolveBuiltinClientState(a)) - stateRank(resolveBuiltinClientState(b));
-        }),
+    () => selectDetectedBuiltinClients(localClients, { connectedFirst: true }),
     [localClients],
   );
 
@@ -108,6 +110,8 @@ export function DynamicIslandConnectView({
     ).length;
     return builtinAwaiting + customAwaiting;
   }, [localClients, localCustomUsers]);
+
+  const hasAnyAgent = connectedCount > 0 || awaitingHandshakeCount > 0;
 
   const activePreviewId: BuiltinClientId | null = useMemo(() => {
     if (focusedClientId && focusedClientId in BUILTIN_AGENT_META) return focusedClientId;
@@ -327,14 +331,18 @@ export function DynamicIslandConnectView({
             <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
             <span>{t('drawer.connect.customBack')}</span>
           </button>
-          <button
-            type="button"
-            className="hi0-di-micro-btn"
-            aria-label={t('common.close')}
-            onClick={onClose}
-          >
-            <X size={12.5} aria-hidden="true" />
-          </button>
+          {!hideHeaderBar ? (
+            <button
+              type="button"
+              className="hi0-di-micro-btn"
+              aria-label={t('common.close')}
+              onClick={onClose}
+            >
+              <X size={12.5} aria-hidden="true" />
+            </button>
+          ) : (
+            <span />
+          )}
         </div>
 
         <h3 className="hi0-di-custom__title">{customHeading}</h3>
@@ -410,63 +418,79 @@ export function DynamicIslandConnectView({
           </div>
         ) : null}
 
-        {(!customHandshakeConnected && activeCustomUserId) || connectedCount > 0 ? (
-          <div className="hi0-di-connect__foot">
-            {!customHandshakeConnected && activeCustomUserId ? (
-              <button
-                type="button"
-                className="hi0-di-custom__discard"
-                data-action="discard-custom-slot"
-                disabled={discardingCustom || creatingCustom}
-                onClick={() => void handleDiscardCustomSlot(activeCustomUserId)}
-              >
-                {discardingCustom ? (
-                  <LoaderCircle size={11} className="hi0-di-spin-icon" aria-hidden="true" />
-                ) : (
-                  <Trash2 size={11} aria-hidden="true" />
-                )}
-                <span>{t('drawer.connect.customDiscard')}</span>
-              </button>
-            ) : (
-              <span />
-            )}
-            {connectedCount > 0 ? (
-              <button type="button" className="hi0-di-connect__done" onClick={onClose}>
-                {t('drawer.connect.done')}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
+        <div className="hi0-di-connect__foot">
+          {!customHandshakeConnected && activeCustomUserId ? (
+            <button
+              type="button"
+              className="hi0-di-custom__discard"
+              data-action="discard-custom-slot"
+              disabled={discardingCustom || creatingCustom}
+              onClick={() => void handleDiscardCustomSlot(activeCustomUserId)}
+            >
+              {discardingCustom ? (
+                <LoaderCircle size={11} className="hi0-di-spin-icon" aria-hidden="true" />
+              ) : (
+                <Trash2 size={11} aria-hidden="true" />
+              )}
+              <span>{t('drawer.connect.customDiscard')}</span>
+            </button>
+          ) : onManageInSettings ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="hi0-di-connect__manage"
+              onClick={() => {
+                onClose();
+                onManageInSettings();
+              }}
+            >
+              <Settings size={13.5} aria-hidden="true" />
+              <span>{t('drawer.connect.manageInSettings')}</span>
+            </Button>
+          ) : (
+            <span />
+          )}
+          <button
+            type="button"
+            className="hi0-di-connect__done"
+            data-variant={hasAnyAgent ? 'done' : 'skip'}
+            onClick={onClose}
+          >
+            {hasAnyAgent ? t('drawer.connect.done') : t('drawer.connect.skip')}
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="hi0-di-connect">
-      <div className="hi0-di-connect__bar">
-        <span className="hi0-di-connect__status">
-          <span
-            className="hi0-di-status-dot"
-            data-tone={connectedCount > 0 ? 'ready' : awaitingHandshakeCount > 0 ? 'warn' : 'red'}
-            aria-hidden="true"
-          />
-          <span>
-            {connectedCount > 0
-              ? tp('drawer.connect.tagConnected', connectedCount)
-              : awaitingHandshakeCount > 0
-                ? t('settings.mcp.status.awaitingHandshake')
-                : t('drawer.state.unconnected')}
+    <div className="hi0-di-connect" data-embedded={hideHeaderBar ? 'true' : undefined}>
+      {!hideHeaderBar ? (
+        <div className="hi0-di-connect__bar">
+          <span className="hi0-di-connect__status">
+            <span
+              className="hi0-di-status-dot"
+              data-tone={connectedCount > 0 ? 'ready' : awaitingHandshakeCount > 0 ? 'warn' : 'red'}
+              aria-hidden="true"
+            />
+            <span>
+              {connectedCount > 0
+                ? tp('drawer.connect.tagConnected', connectedCount)
+                : awaitingHandshakeCount > 0
+                  ? t('settings.mcp.status.awaitingHandshake')
+                  : t('drawer.state.unconnected')}
+            </span>
           </span>
-        </span>
-        <button
-          type="button"
-          className="hi0-di-micro-btn"
-          aria-label={t('common.close')}
-          onClick={onClose}
-        >
-          <X size={12.5} aria-hidden="true" />
-        </button>
-      </div>
+          <button
+            type="button"
+            className="hi0-di-micro-btn"
+            aria-label={t('common.close')}
+            onClick={onClose}
+          >
+            <X size={12.5} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
 
       <div className="hi0-di-bridge" aria-hidden="true">
         <div className="hi0-di-bridge-tile hi0-di-bridge-tile--brand">
@@ -512,11 +536,14 @@ export function DynamicIslandConnectView({
             const state = resolveBuiltinClientState(client);
             const isConnected = state === 'connected';
             const isAwaiting = state === 'awaiting_handshake';
-            const statusText = isConnected
-              ? t('settings.mcp.status.connected')
-              : isAwaiting
-                ? t('settings.mcp.status.awaitingHandshake')
-                : t('settings.mcp.status.notConnected');
+            const needsUpgrade = resolveBuiltinClientStatus(client) === 'upgrade';
+            const statusText = needsUpgrade
+              ? t('onboarding.os.connectStatusUpgrade')
+              : isConnected
+                ? t('settings.mcp.status.connected')
+                : isAwaiting
+                  ? t('settings.mcp.status.awaitingHandshake')
+                  : t('settings.mcp.status.notConnected');
             return (
               <button
                 key={client.id}
@@ -524,6 +551,7 @@ export function DynamicIslandConnectView({
                 className="hi0-di-orb-item"
                 data-state={state}
                 data-connected={isConnected}
+                data-upgrade={needsUpgrade ? 'true' : undefined}
                 disabled={Boolean(busyId) && !isBusy}
                 title={`${meta?.name || client.name} · ${statusText}`}
                 onMouseEnter={() => setFocusedClientId(client.id)}
@@ -550,16 +578,26 @@ export function DynamicIslandConnectView({
                       aria-hidden="true"
                     />
                   ) : null}
-                  <span className="hi0-di-orb-badge" data-state={state} aria-hidden="true">
-                    {isAwaiting ? (
-                      <LoaderCircle size={9.5} className="hi0-di-spin-icon" strokeWidth={2.6} />
-                    ) : (
-                      <Check size={10} strokeWidth={3} />
-                    )}
-                  </span>
+                  {needsUpgrade ? (
+                    <span className="hi0-di-orb-badge hi0-di-orb-badge--upgrade" aria-hidden="true">
+                      <ArrowUp size={10} strokeWidth={3} />
+                    </span>
+                  ) : (
+                    <span className="hi0-di-orb-badge" data-state={state} aria-hidden="true">
+                      {isAwaiting ? (
+                        <LoaderCircle size={9.5} className="hi0-di-spin-icon" strokeWidth={2.6} />
+                      ) : (
+                        <Check size={10} strokeWidth={3} />
+                      )}
+                    </span>
+                  )}
                 </span>
                 <span className="hi0-di-orb-name">{meta?.name || client.name}</span>
-                {isAwaiting ? (
+                {needsUpgrade ? (
+                  <span className="hi0-di-orb-upgrade-tag">
+                    {t('onboarding.os.connectStatusUpgrade')}
+                  </span>
+                ) : isAwaiting ? (
                   <span className="hi0-di-orb-state" data-state="awaiting_handshake">
                     {t('settings.mcp.status.awaitingHandshake')}
                   </span>
@@ -631,14 +669,29 @@ export function DynamicIslandConnectView({
       ) : null}
 
       <div className="hi0-di-connect__foot">
-        <span />
+        {onManageInSettings ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="hi0-di-connect__manage"
+            onClick={() => {
+              onClose();
+              onManageInSettings();
+            }}
+          >
+            <Settings size={13.5} aria-hidden="true" />
+            <span>{t('drawer.connect.manageInSettings')}</span>
+          </Button>
+        ) : (
+          <span />
+        )}
         <button
           type="button"
           className="hi0-di-connect__done"
-          disabled={connectedCount === 0 && awaitingHandshakeCount === 0}
+          data-variant={hasAnyAgent ? 'done' : 'skip'}
           onClick={onClose}
         >
-          {t('drawer.connect.done')}
+          {hasAnyAgent ? t('drawer.connect.done') : t('drawer.connect.skip')}
         </button>
       </div>
     </div>

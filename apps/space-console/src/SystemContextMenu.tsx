@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
 
 export type ContextMenuEntry =
   | {
@@ -51,6 +52,8 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
     setPos({ left, top, origin });
   }, [menu]);
 
+  useEscapeLayer(Boolean(menu), ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, onClose);
+
   useEffect(() => {
     if (!menu) return;
     const getEnabledItems = (): HTMLButtonElement[] => {
@@ -69,11 +72,6 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
       onClose();
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        onClose();
-        return;
-      }
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
         const items = getEnabledItems();
         if (items.length === 0) return;

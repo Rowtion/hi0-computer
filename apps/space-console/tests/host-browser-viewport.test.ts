@@ -1389,12 +1389,17 @@ test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey syn
     resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'),
     'utf8',
   );
+  const helperSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/host-browser-helpers.ts'),
+    'utf8',
+  );
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
 
-  assert.match(vpSrc, /window\.addEventListener\('focus',\s*onVisibilityOrOnline\)/);
-  assert.match(vpSrc, /onMcpViewerTokenChange\(/);
-  assert.match(vpSrc, /requestMcpViewerTokenRefresh\(/);
+  assert.match(helperSrc, /window\.addEventListener\('focus',\s*onVisibilityOrOnline\)/);
+  assert.match(helperSrc, /onMcpViewerTokenChange\(/);
+  assert.match(helperSrc, /requestMcpViewerTokenRefresh\(/);
+  assert.match(vpSrc, /createManagedHostBrowserSocket\(/);
   assert.match(vpSrc, /reconnectWakeKey\?:/);
   assert.match(stageSrc, /reconnectWakeKey=\{controlState\}/);
   assert.match(appSrc, /updateMcpViewerToken\(msg\.viewerToken\.trim\(\)\)/);

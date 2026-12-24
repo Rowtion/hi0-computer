@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { LazyMotion } from 'motion/react';
+import { LazyMotion, MotionConfig } from 'motion/react';
 import './styles/global.css';
 import './console.css';
 import './security/handoff.css';
@@ -56,9 +56,11 @@ createRoot(document.getElementById('root')!).render(
     <AppErrorBoundary>
       <I18nProvider>
         <LazyMotion features={loadMotionFeatures}>
-          <ActionFeedbackProvider>
-            <App />
-          </ActionFeedbackProvider>
+          <MotionConfig reducedMotion="user">
+            <ActionFeedbackProvider>
+              <App />
+            </ActionFeedbackProvider>
+          </MotionConfig>
         </LazyMotion>
       </I18nProvider>
     </AppErrorBoundary>

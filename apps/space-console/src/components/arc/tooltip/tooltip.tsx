@@ -108,10 +108,11 @@ function TooltipText({ text }: { text: string }) {
                   },
                 }
           }
-          transition={{
-            duration: motionTokens.duration.standard,
-            ease: [...motionTokens.ease.enter],
-          }}
+          transition={
+            reduced
+              ? { duration: 0 }
+              : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }
+          }
         >
           {text}
         </m.span>

@@ -2,7 +2,7 @@ import type { ControlState } from '@hi0/protocol';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Check, Clock, Hand, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { motionTokens } from '../ui';
+import { Button, motionTokens } from '../ui';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
@@ -21,6 +21,7 @@ export interface HandoffBannerProps {
   takeoverReason?: string | null;
   externalClient?: { id: BuiltinClientId; name: string } | null;
   externalWaiting?: boolean;
+  clearsClipboard?: boolean;
   deadlineAt?: number | null;
   onResumed: (mode?: 'external_ready' | 'external_resumed') => void;
   onCancelled?: () => void;
@@ -31,6 +32,7 @@ export function HandoffBanner({
   takeoverReason,
   externalClient = null,
   externalWaiting = false,
+  clearsClipboard = true,
   deadlineAt = null,
   onResumed,
   onCancelled,
@@ -162,8 +164,6 @@ export function HandoffBanner({
       : t('security.handoff.doneResume');
 
   const cancelLabel = cancelling ? t('security.handoff.cancelling') : t('security.handoff.cancel');
-  const actionSpring = { type: 'spring' as const, stiffness: 360, damping: 28, mass: 0.85 };
-
   return (
     <AnimatePresence>
       {visible ? (
@@ -194,102 +194,88 @@ export function HandoffBanner({
           }
         >
           <div className="hi0-handoff-bar">
-            <Hand
-              size={14}
-              strokeWidth={2.1}
-              className="hi0-handoff-bar__icon"
-              aria-hidden="true"
-            />
+            <div className="hi0-handoff-bar__content">
+              <Hand
+                size={14}
+                strokeWidth={2.1}
+                className="hi0-handoff-bar__icon"
+                aria-hidden="true"
+              />
 
-            <div className="hi0-handoff-bar__body">
-              <span className="hi0-handoff-bar__reason" title={reason}>
-                {reason}
-              </span>
-
-              {showTimer ? (
-                <span
-                  className={`hi0-handoff-bar__timer${
-                    isExpired
-                      ? ' hi0-handoff-bar__timer--expired'
-                      : isWarning
-                        ? ' hi0-handoff-bar__timer--warn'
-                        : ''
-                  }`}
-                  aria-label={
-                    isExpired
-                      ? t('security.handoff.waitExpired')
-                      : t('security.handoff.timerAria', { time: countdownText })
-                  }
-                >
-                  <Clock size={11.5} strokeWidth={2.2} aria-hidden="true" />
-                  <span>{isExpired ? t('security.handoff.waitExpired') : countdownText}</span>
+              <div className="hi0-handoff-bar__body">
+                <span className="hi0-handoff-bar__reason" title={reason}>
+                  {reason}
                 </span>
-              ) : null}
 
-              {error ? (
-                <span className="hi0-handoff-bar__error" role="alert">
-                  {error}
-                </span>
-              ) : null}
+                {showTimer ? (
+                  <span
+                    className={`hi0-handoff-bar__timer${
+                      isExpired
+                        ? ' hi0-handoff-bar__timer--expired'
+                        : isWarning
+                          ? ' hi0-handoff-bar__timer--warn'
+                          : ''
+                    }`}
+                    aria-label={
+                      isExpired
+                        ? t('security.handoff.waitExpired')
+                        : t('security.handoff.timerAria', { time: countdownText })
+                    }
+                  >
+                    <Clock size={11.5} strokeWidth={2.2} aria-hidden="true" />
+                    <span>{isExpired ? t('security.handoff.waitExpired') : countdownText}</span>
+                  </span>
+                ) : null}
+
+                {clearsClipboard ? (
+                  <span className="hi0-handoff-bar__note">
+                    {t('security.handoff.clearsClipboard')}
+                  </span>
+                ) : null}
+
+                {error ? (
+                  <span className="hi0-handoff-bar__error" role="alert">
+                    {error}
+                  </span>
+                ) : null}
+              </div>
             </div>
-          </div>
 
-          <div className="hi0-handoff-actions">
-            <m.button
-              key="hi0-handoff-cancel"
-              type="button"
-              className="hi0-handoff-action hi0-handoff-action--secondary"
-              disabled={busy}
-              onClick={() => void handleCancel()}
-              initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.88, x: -10 }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                x: 0,
-                transition: reduced ? { duration: 0.1 } : actionSpring,
-              }}
-              exit={{
-                opacity: 0,
-                scale: reduced ? 1 : 0.88,
-                x: reduced ? 0 : -10,
-                transition: { duration: 0.14, ease: [0.7, 0, 0.84, 0] },
-              }}
-            >
-              {cancelling ? (
-                <LoaderCircle size={13.5} className="hi0-spin" aria-hidden="true" />
-              ) : (
-                <X size={13.5} strokeWidth={2.25} aria-hidden="true" />
-              )}
-              <span>{cancelLabel}</span>
-            </m.button>
+            <div className="hi0-handoff-bar__actions">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="hi0-handoff-pill hi0-handoff-pill--secondary hi0-handoff-action--secondary"
+                data-action="cancel-handoff"
+                aria-label={cancelLabel}
+                disabled={busy}
+                onClick={() => void handleCancel()}
+              >
+                {cancelling ? (
+                  <LoaderCircle size={13} className="hi0-spin" aria-hidden="true" />
+                ) : (
+                  <X size={13} strokeWidth={2.3} aria-hidden="true" />
+                )}
+                <span>{cancelLabel}</span>
+              </Button>
 
-            <m.button
-              key="hi0-handoff-done"
-              type="button"
-              className="hi0-handoff-action hi0-handoff-action--primary"
-              disabled={busy}
-              onClick={() => void handleResume()}
-              initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.88, x: -14 }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                x: 0,
-                transition: reduced ? { duration: 0.1 } : actionSpring,
-              }}
-              exit={{
-                opacity: 0,
-                scale: reduced ? 1 : 0.88,
-                x: reduced ? 0 : -14,
-                transition: { duration: 0.14, ease: [0.7, 0, 0.84, 0] },
-              }}
-            >
-              {resuming ? (
-                <LoaderCircle size={13.5} className="hi0-spin" aria-hidden="true" />
-              ) : (
-                <Check size={14} strokeWidth={2.35} aria-hidden="true" />
-              )}
-              <span>{ctaLabel}</span>
-            </m.button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="hi0-handoff-pill hi0-handoff-pill--primary hi0-handoff-action--primary"
+                data-action="hand-back"
+                aria-label={ctaLabel}
+                disabled={busy}
+                onClick={() => void handleResume()}
+              >
+                {resuming ? (
+                  <LoaderCircle size={13} className="hi0-spin" aria-hidden="true" />
+                ) : (
+                  <Check size={13.5} strokeWidth={2.5} aria-hidden="true" />
+                )}
+                <span>{ctaLabel}</span>
+              </Button>
+            </div>
           </div>
         </m.div>
       ) : null}

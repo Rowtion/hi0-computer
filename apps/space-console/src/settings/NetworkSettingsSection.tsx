@@ -263,25 +263,14 @@ export function NetworkSettingsSection({
                 {allowedDomains.map((domain) => (
                   <span
                     key={domain}
-                    className="hi0-mcp-caps__chip hi0-macset__mono"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    className="hi0-mcp-caps__chip hi0-mcp-caps__chip--removable hi0-macset__mono"
                   >
                     <span>{domain}</span>
                     <button
                       type="button"
+                      className="hi0-mcp-caps__chip-remove"
                       aria-label={t('settings.network.removeDomainAria', { domain })}
                       disabled={savingNetwork}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        padding: 0,
-                        border: 'none',
-                        background: 'transparent',
-                        color: 'inherit',
-                        cursor: 'pointer',
-                        opacity: 0.7,
-                      }}
                       onClick={() => handleRemoveDomain(domain)}
                     >
                       <X size={11} aria-hidden="true" />

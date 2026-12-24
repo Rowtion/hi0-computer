@@ -1606,11 +1606,20 @@
   color: var(--ob-ink-strong);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12.5px;
-  outline: none;
 }
 
 .hi0-os-ob__ws-input:focus {
   border-color: var(--ob-check);
+}
+
+.hi0-os-ob__ws-input:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hi0-os-ob__ws-input:focus-visible {
+  border-color: var(--hi0-focus-ring, var(--ob-check));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-os-ob__ws-err {

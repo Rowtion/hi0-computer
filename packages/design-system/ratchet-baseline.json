@@ -17,7 +17,7 @@
       "rawButtons": 9
     },
     "apps/space-console/src/agent-island/AgentActivityDrawer.tsx": {
-      "rawButtons": 19
+      "rawButtons": 11
     },
     "apps/space-console/src/agent-island/DynamicIslandConnectView.tsx": {
       "rawButtons": 11
@@ -30,8 +30,8 @@
       "pixelRadii": 19
     },
     "apps/space-console/src/agent-island/dynamic-island-morph.css": {
-      "hardcodedColors": 358,
-      "pixelRadii": 29
+      "hardcodedColors": 301,
+      "pixelRadii": 24
     },
     "apps/space-console/src/agent-island/motion-primitives.css": {
       "hardcodedColors": 5
@@ -50,7 +50,7 @@
       "rawButtons": 3
     },
     "apps/space-console/src/components/SpaceIdleHome.tsx": {
-      "rawButtons": 9
+      "rawButtons": 4
     },
     "apps/space-console/src/components/SpaceQuickLookOverlay.tsx": {
       "rawButtons": 9,
@@ -76,8 +76,8 @@
       "pixelRadii": 56
     },
     "apps/space-console/src/components/space-idle-home.css": {
-      "hardcodedColors": 51,
-      "pixelRadii": 8
+      "hardcodedColors": 25,
+      "pixelRadii": 4
     },
     "apps/space-console/src/components/space-quick-look.css": {
       "hardcodedColors": 94,
@@ -188,7 +188,7 @@
       "rawButtons": 11
     },
     "apps/space-console/src/settings/WallpaperSettingsSection.tsx": {
-      "rawButtons": 6,
+      "rawButtons": 4,
       "rawInputs": 1
     },
     "apps/space-console/src/settings/agent-models.css": {

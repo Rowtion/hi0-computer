@@ -10,9 +10,12 @@ import {
 } from 'react';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { FolderOpen, History, Upload, X } from 'lucide-react';
+import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
+import { useWindowDrag } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import {
@@ -56,8 +59,6 @@ export interface NativeAppManagerProps {
   activityEntries?: readonly LiveActivityEntry[];
   liveHierarchies?: readonly LiveActivityHierarchy[];
   agentControlActive?: boolean;
-  /** True when Quick Look or Settings modal sits above the panel (prevents Esc stealing). */
-  overlayAboveActive?: boolean;
   onFocus: (id: NativeAppId) => void;
   onMinimize: (id: NativeAppId) => void;
   onClose: (id: NativeAppId) => void;
@@ -77,7 +78,6 @@ export const NativeAppManager = memo(function NativeAppManager({
   recentOutputs,
   activityEntries,
   liveHierarchies,
-  overlayAboveActive = false,
   onClose,
   onOpenQuickLook,
   onOpenHostFileManager,
@@ -124,6 +124,9 @@ export const NativeAppManager = memo(function NativeAppManager({
     return t('outputs.host.openFolder');
   }, [t, locale]);
   const [searchSignal, setSearchSignal] = useState(0);
+  const headerDragProps = useWindowDrag({
+    excludeSelector: 'button, a, input, [role="tab"], .hi0-act-fullscreen__actions',
+  });
 
   const st = windows.activity;
   const isOpen = Boolean(st?.open && !st.minimized);
@@ -132,23 +135,19 @@ export const NativeAppManager = memo(function NativeAppManager({
       ? st.targetPath.slice('managed:'.length)
       : null;
 
+  useEscapeLayer(isOpen, ESCAPE_LAYER_PRIORITY.ACTIVITY, () => onClose('activity'));
+
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (overlayAboveActive) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
         ev.preventDefault();
         setSearchSignal((s) => s + 1);
-        return;
-      }
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        onClose('activity');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, overlayAboveActive, onClose]);
+  }, [isOpen]);
 
   return (
     <AnimatePresence>
@@ -164,7 +163,7 @@ export const NativeAppManager = memo(function NativeAppManager({
           exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
           transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.22, 1, 0.36, 1] }}
         >
-          <header className="hi0-act-fullscreen__header">
+          <header className="hi0-act-fullscreen__header" {...headerDragProps}>
             <div className="hi0-act-fullscreen__brand">
               <History size={14.5} strokeWidth={1.9} aria-hidden="true" />
               <span>{t('activity.historyPanel.title')}</span>
@@ -228,25 +227,7 @@ export const NativeAppManager = memo(function NativeAppManager({
               resetKey={initialManagedSessionId ?? ''}
               onClose={() => onClose('activity')}
             >
-              <Suspense
-                fallback={
-                  <div
-                    role="status"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      width: '100%',
-                      height: '100%',
-                      fontSize: 13,
-                      color: 'var(--hi0-ink-secondary)',
-                      background: 'var(--hi0-chrome)',
-                    }}
-                  >
-                    {t('quickLook.loading')}
-                  </div>
-                }
-              >
+              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0ActivityApp
                   entries={activityEntries}
                   liveHierarchies={liveHierarchies}
