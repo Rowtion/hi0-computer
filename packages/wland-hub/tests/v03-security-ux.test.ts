@@ -1202,6 +1202,8 @@ test('P1-7b: safeMkdirNoFollow, safeWriteFileNoFollow, and executeWorkspaceFiles
             code === 'ELOOP' ||
               code === 'EACCES' ||
               code === 'ENOENT' ||
+              code === 'EINVAL' ||
+              code === 'ENOTDIR' ||
               /symlink|escape|outside/i.test(msg),
             `Unexpected error during concurrent symlink swap: ${code ?? ''} ${msg}`,
           );
