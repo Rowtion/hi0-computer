@@ -1209,12 +1209,8 @@
 }
 
 .hi0-launcher__spotlight-input::placeholder {
-  color: rgb(255 255 255 / 0.44);
+  color: var(--hi0-ink-tertiary);
   font-weight: 500;
-}
-
-:root[data-theme='light'] .hi0-launcher__spotlight-input::placeholder {
-  color: rgb(22 25 34 / 0.46);
 }
 
 .hi0-launcher__spotlight-clear {
