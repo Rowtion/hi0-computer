@@ -27,6 +27,7 @@ interface PreferencesResponse {
     };
   };
   egressStatus?: NetworkEgressStatus;
+  restartRequired?: boolean;
 }
 
 function normalizeClientEgressMode(raw: string | undefined): NetworkEgressMode {
@@ -37,15 +38,22 @@ function normalizeClientEgressMode(raw: string | undefined): NetworkEgressMode {
 
 export interface ResourcesSettingsSectionProps {
   active: boolean;
+  restarting?: boolean;
+  onRestartVm?: () => void;
 }
 
-export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionProps) {
+export function ResourcesSettingsSection({
+  active,
+  restarting = false,
+  onRestartVm,
+}: ResourcesSettingsSectionProps) {
   const { t, locale } = useI18n();
   const [egressMode, setEgressMode] = useState<NetworkEgressMode>('all');
   const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
   const [domainDraft, setDomainDraft] = useState('');
   const [egressError, setEgressError] = useState<string | null>(null);
   const [savingNetwork, setSavingNetwork] = useState(false);
+  const [restartRequired, setRestartRequired] = useState(false);
 
   const loadPreferences = useCallback(async () => {
     try {
@@ -62,6 +70,7 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
             : [],
         );
         setEgressError(data.egressStatus?.error ?? null);
+        setRestartRequired(Boolean(data.restartRequired));
       }
     } catch {
       // Ignore while booting
@@ -108,6 +117,7 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
             : [],
         );
         setEgressError(data.egressStatus?.error ?? null);
+        setRestartRequired(Boolean(data.restartRequired));
       } else {
         setEgressError(t('settings.network.applyError'));
       }
@@ -240,6 +250,25 @@ export function ResourcesSettingsSection({ active }: ResourcesSettingsSectionPro
                 ))}
               </div>
             ) : null}
+          </div>
+        ) : null}
+
+        {restartRequired && onRestartVm ? (
+          <div className="hi0-macset__row">
+            <Alert tone="warning" title={t('settings.resources.restartNotice')} />
+            <div className="hi0-macset__row-right">
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={restarting}
+                disabled={restarting}
+                onClick={() => onRestartVm()}
+              >
+                {restarting
+                  ? t('settings.general.restarting')
+                  : t('settings.resources.applyAndRestart')}
+              </Button>
+            </div>
           </div>
         ) : null}
 
