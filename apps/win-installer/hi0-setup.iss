@@ -1,4 +1,4 @@
-﻿; Hi0 Computer Windows Installer (Inno Setup 6)
+; Hi0 Computer Windows Installer (Inno Setup 6)
 ; Standard, Authenticode-compatible setup & unins000.exe uninstaller.
 ;
 ; Build via scripts/build-win.ps1 or directly with ISCC:
@@ -38,7 +38,6 @@ DefaultDirName={autopf}\Hi0
 DefaultGroupName=Hi0 Computer
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
-AppMutex=Local\Hi0ComputerSingleInstanceMutex
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll,*.node
 RestartApplications=no
@@ -94,9 +93,10 @@ Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
-; Remove pre-Inno legacy custom uninstaller and legacy per-user install directory on upgrade
+; Remove pre-Inno legacy custom uninstaller, legacy per-user install directory, and previous bundled runtime on upgrade
 Type: files; Name: "{app}\Uninstall.exe"
 Type: filesandordirs; Name: "{localappdata}\Programs\Hi0"
+Type: filesandordirs; Name: "{app}\runtime"
 
 [Icons]
 Name: "{group}\Hi0 Computer"; Filename: "{app}\Hi0.exe"; WorkingDir: "{app}"
@@ -128,6 +128,9 @@ Type: filesandordirs; Name: "{app}\runtime"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+const
+  Hi0SingleInstanceMutex = 'Local\Hi0ComputerSingleInstanceMutex';
+
 procedure StopRunningHi0Processes;
 var
   ResultCode: Integer;
@@ -137,6 +140,49 @@ begin
     if ResultCode = 0 then
       Sleep(500);
   end;
+end;
+
+function WaitForHi0MutexRelease(TimeoutMs: Integer): Boolean;
+var
+  Elapsed: Integer;
+begin
+  Elapsed := 0;
+  while CheckForMutexes(Hi0SingleInstanceMutex) and (Elapsed < TimeoutMs) do
+  begin
+    Sleep(100);
+    Elapsed := Elapsed + 100;
+  end;
+  Result := not CheckForMutexes(Hi0SingleInstanceMutex);
+end;
+
+procedure StopBundledRuntimeNodeProcesses;
+var
+  RuntimeDir: String;
+  RuntimePrefix: String;
+  EscapedPrefix: String;
+  PsExe: String;
+  Script: String;
+  Params: String;
+  ResultCode: Integer;
+begin
+  RuntimeDir := ExpandConstant('{app}\runtime');
+  if not DirExists(RuntimeDir) then
+    Exit;
+
+  RuntimePrefix := AddBackslash(RuntimeDir);
+  EscapedPrefix := RuntimePrefix;
+  StringChangeEx(EscapedPrefix, '''', '''''', True);
+
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  Script :=
+    '$prefix = ''' + EscapedPrefix + '''; ' +
+    '$procs = @(Get-CimInstance Win32_Process -Filter ''Name=''''node.exe'''''' -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }); ' +
+    'foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
+    'if ($procs.Count -gt 0) { Wait-Process -Id ($procs | ForEach-Object { $_.ProcessId }) -Timeout 5 -ErrorAction SilentlyContinue }';
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"';
+
+  Exec(PsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function HasRelaunchArg: Boolean;
@@ -164,13 +210,41 @@ end;
 function InitializeSetup: Boolean;
 begin
   if WizardSilent then
+  begin
     StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+  end;
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    if WizardSilent and CheckForMutexes(Hi0SingleInstanceMutex) then
+      StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+    StopBundledRuntimeNodeProcesses;
+  end;
 end;
 
 function InitializeUninstall: Boolean;
 begin
   if UninstallSilent then
+  begin
     StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+  end;
   Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if UninstallSilent and CheckForMutexes(Hi0SingleInstanceMutex) then
+      StopRunningHi0Processes;
+    WaitForHi0MutexRelease(5000);
+    StopBundledRuntimeNodeProcesses;
+  end;
 end;

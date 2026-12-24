@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  group: windows-smoke-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   windows-smoke:
