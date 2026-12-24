@@ -699,7 +699,7 @@ export function runInit(options: RunInitOptions = {}, deps: Hi0CliDeps = {}): In
         .map((c) => c.id);
       if (selectedIds.length === 0) {
         warnings.push(
-          `No MCP clients auto-detected. Pass --clients <id> (e.g. --clients claude-code,codex,cursor) or point your client to ${hubUrl}/mcp.`,
+          `No MCP clients auto-detected. Pass --clients <id> (e.g. --clients claude-code,codex,cursor,gemini-cli) or point your client to ${hubUrl}/mcp.`,
         );
       }
     }
@@ -971,7 +971,7 @@ export function formatHelpText(): string {
     '      Diagnose Node.js, VM runtime, Hub health, connected MCP clients, and Agent Skill.',
     '',
     '  hi0 init [--url <hubUrl>] [--clients <id1,id2>] [--force] [--no-skill] [--skill-only] [--dry-run] [--json]',
-    '      Auto-configure detected MCP clients (Claude Code, Codex, Cursor, Antigravity, ...)',
+    '      Auto-configure detected MCP clients (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, ...)',
     '      and install the official hi0-computer Code Mode Agent Skill.',
     '',
     '  hi0 status [--url <hubUrl>] [--json]',
