@@ -506,12 +506,22 @@ ensure_host_group() {
   fi
 }
 
+run_as_user_check() {
+  _user="$1"
+  shift
+  if [ "$_user" = "guiuser" ] && command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid=1000 --regid=1000 --init-groups -- "$@"
+  else
+    runuser -u "$_user" -- "$@"
+  fi
+}
+
 can_rw_dir() {
-  su -s /bin/sh "$1" -c "test -r '$2' && test -w '$2' && test -x '$2'" >/dev/null 2>&1
+  run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -w "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
 can_rx_dir() {
-  su -s /bin/sh "$1" -c "test -r '$2' && test -x '$2'" >/dev/null 2>&1
+  run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
 ensure_host_group "${HI0_HOST_GID:-}"
@@ -524,28 +534,55 @@ done
 
 # Non-invasive /workspace permissions alignment for unified guiuser:
 # On VirtioFS (apple/container), guiuser already passes r/w checks without touching host modes.
-# Only adjust the two writable output directories (non-recursively, refusing symlinks) if access is actually blocked.
-for ws_dir in /workspace/downloads /workspace/out; do
-  if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir" && ! can_rw_dir guiuser "$ws_dir"; then
-    chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
-    if ! can_rw_dir guiuser "$ws_dir"; then
-      chgrp -h guiuser "$ws_dir" >/dev/null 2>&1 || true
-      chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
-    fi
-    if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
-      setfacl -m u:guiuser:rwx "$ws_dir" >/dev/null 2>&1 || true
-    fi
-    if ! can_rw_dir guiuser "$ws_dir"; then
-      chmod 0777 "$ws_dir" >/dev/null 2>&1 || true
-    fi
-  fi
-done
+# Batch the fast-path check across all present workspace dirs into a single setpriv call,
+# and only adjust directories (non-recursively, refusing symlinks) if access is actually blocked.
+_ws_dl_ok=0
+_ws_out_ok=0
+_ws_in_ok=0
+if [ -d /workspace/downloads ] && [ ! -L /workspace/downloads ] && path_has_no_symlinks /workspace/downloads; then
+  _ws_dl_ok=1
+fi
+if [ -d /workspace/out ] && [ ! -L /workspace/out ] && path_has_no_symlinks /workspace/out; then
+  _ws_out_ok=1
+fi
+if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks /workspace/input; then
+  _ws_in_ok=1
+fi
 
-if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks /workspace/input && ! can_rx_dir guiuser /workspace/input; then
-  chmod g+rx /workspace/input >/dev/null 2>&1 || true
-  if ! can_rx_dir guiuser /workspace/input; then
-    chgrp -h guiuser /workspace/input >/dev/null 2>&1 || true
-    chmod 0755 /workspace/input >/dev/null 2>&1 || true
+_ws_fast_ok=0
+if [ "$_ws_dl_ok" = "0" ] && [ "$_ws_out_ok" = "0" ] && [ "$_ws_in_ok" = "0" ]; then
+  _ws_fast_ok=1
+elif run_as_user_check guiuser /bin/sh -c '
+  if [ "$1" = "1" ]; then test -r /workspace/downloads && test -w /workspace/downloads && test -x /workspace/downloads || exit 1; fi
+  if [ "$2" = "1" ]; then test -r /workspace/out && test -w /workspace/out && test -x /workspace/out || exit 1; fi
+  if [ "$3" = "1" ]; then test -r /workspace/input && test -x /workspace/input || exit 1; fi
+' -- "$_ws_dl_ok" "$_ws_out_ok" "$_ws_in_ok" >/dev/null 2>&1; then
+  _ws_fast_ok=1
+fi
+
+if [ "$_ws_fast_ok" = "0" ]; then
+  for ws_dir in /workspace/downloads /workspace/out; do
+    if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir" && ! can_rw_dir guiuser "$ws_dir"; then
+      chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
+      if ! can_rw_dir guiuser "$ws_dir"; then
+        chgrp -h guiuser "$ws_dir" >/dev/null 2>&1 || true
+        chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
+      fi
+      if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
+        setfacl -m u:guiuser:rwx "$ws_dir" >/dev/null 2>&1 || true
+      fi
+      if ! can_rw_dir guiuser "$ws_dir"; then
+        chmod 0777 "$ws_dir" >/dev/null 2>&1 || true
+      fi
+    fi
+  done
+
+  if [ "$_ws_in_ok" = "1" ] && ! can_rx_dir guiuser /workspace/input; then
+    chmod g+rx /workspace/input >/dev/null 2>&1 || true
+    if ! can_rx_dir guiuser /workspace/input; then
+      chgrp -h guiuser /workspace/input >/dev/null 2>&1 || true
+      chmod 0755 /workspace/input >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
@@ -558,17 +595,24 @@ fi
 HI0_GPU_MODE="${HI0_GPU:-auto}"
 export HI0_GPU="$HI0_GPU_MODE"
 if [ -d /usr/lib/wsl/lib ]; then
+  _wsl_ldconf_changed=0
   if [ ! -f /etc/ld.so.conf.d/hi0-wsl-gpu.conf ] || ! grep -qx '/usr/lib/wsl/lib' /etc/ld.so.conf.d/hi0-wsl-gpu.conf 2>/dev/null; then
     printf '/usr/lib/wsl/lib\n' > /etc/ld.so.conf.d/hi0-wsl-gpu.conf
+    _wsl_ldconf_changed=1
   fi
-  ldconfig >/dev/null 2>&1 || true
+  if [ "$_wsl_ldconf_changed" = "1" ] \
+    || [ ! -s /etc/ld.so.cache ] \
+    || [ /etc/ld.so.conf.d/hi0-wsl-gpu.conf -nt /etc/ld.so.cache ] \
+    || [ /usr/lib/wsl/lib -nt /etc/ld.so.cache ]; then
+    ldconfig >/dev/null 2>&1 || true
+  fi
 fi
 if [ -c /dev/dxg ]; then
   dxg_gid="$(stat -c '%g' /dev/dxg 2>/dev/null || true)"
   ensure_host_group "$dxg_gid"
 fi
 python3 - "$HI0_GPU_MODE" <<'PY' || true
-import glob, json, os, subprocess, sys
+import glob, json, os, shutil, subprocess, sys
 
 mode = (sys.argv[1] or "auto").strip().lower()
 has_dxg = os.path.exists("/dev/dxg")
@@ -588,29 +632,36 @@ has_mesa_dri = bool(
 )
 gui_can_access = False
 if has_dxg:
+    dxg_cmd = (
+        [
+            "setpriv",
+            "--reuid=1000",
+            "--regid=1000",
+            "--init-groups",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -r /dev/dxg && test -w /dev/dxg",
+        ]
+        if shutil.which("setpriv")
+        else [
+            "runuser",
+            "-u",
+            "guiuser",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -r /dev/dxg && test -w /dev/dxg",
+        ]
+    )
     res = subprocess.run(
-        ["su", "-s", "/bin/sh", "guiuser", "-c", "test -r /dev/dxg && test -w /dev/dxg"],
+        dxg_cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     gui_can_access = res.returncode == 0
 
 adapter = None
-nvidia_smi = os.path.join(wsl_lib, "nvidia-smi") if wsl_lib else None
-if has_dxg and nvidia_smi and os.path.isfile(nvidia_smi) and os.access(nvidia_smi, os.X_OK):
-    try:
-        smi = subprocess.run(
-            [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-        if smi.returncode == 0:
-            first_line = next((ln.strip() for ln in smi.stdout.splitlines() if ln.strip()), "")
-            if first_line:
-                adapter = first_line[:120]
-    except Exception:
-        pass
 
 available = has_dxg and has_d3d12_lib and has_mesa_dri and gui_can_access
 reason = None
@@ -667,6 +718,58 @@ if os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir):
             pass
         raise
 PY
+
+# Enrich /run/hi0-gui/gpu.json with the cosmetic nvidia-smi adapter name asynchronously
+# off the boot critical path, under a capability-dropped guiuser process.
+if [ -e /dev/dxg ] && [ -f /usr/lib/wsl/lib/nvidia-smi ] && [ -x /usr/lib/wsl/lib/nvidia-smi ] && [ -d /run/hi0-gui ] && [ ! -L /run/hi0-gui ]; then
+  setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all -- \
+    env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN \
+    python3 -c '
+import json, os, subprocess, sys
+
+nvidia_smi, gpu_json = sys.argv[1], sys.argv[2]
+gpu_dir = os.path.dirname(gpu_json)
+try:
+    smi = subprocess.run(
+        [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        timeout=2.0,
+    )
+    if smi.returncode != 0:
+        sys.exit(0)
+    first_line = next((ln.strip() for ln in smi.stdout.splitlines() if ln.strip()), "")
+    if not first_line:
+        sys.exit(0)
+    adapter = first_line[:120]
+    if not (os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir)):
+        sys.exit(0)
+    rfd = os.open(gpu_json, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(rfd, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        sys.exit(0)
+    data["adapter"] = adapter
+    tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
+    try:
+        os.unlink(tmp_path)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, gpu_json)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+except Exception:
+    pass
+' /usr/lib/wsl/lib/nvidia-smi /run/hi0-gui/gpu.json </dev/null >/dev/null 2>&1 &
+fi
 
 # Propagate Host Egress Proxy env (HI0_EGRESS_PROXY_URL / HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY)
 # into /etc/environment and /run/hi0-proxy.env so shells, sudo apt-get, and GUI apps traverse HostEgressProxy.
