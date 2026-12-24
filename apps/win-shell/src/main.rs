@@ -2050,10 +2050,10 @@ mod tests {
     use super::{
         boot_html, classify_main_frame_navigation, classify_new_window_request,
         is_trusted_ipc_sender_uri, is_trusted_media_permission_uri, plan_hub_crash_recovery,
-        should_apply_shell_wake, should_label_hide, should_reclaim_existing_hub,
-        should_show_window_on_launch, startup_error_html, HideUnloadScheduler, HubCrashAction,
-        MainFrameNavPolicy, NewWindowPolicy, WebViewCrashTracker, HIDE_UNLOAD_GRACE,
-        NATIVE_BRIDGE_INIT_SCRIPT,
+        resolve_ipc_theme_is_dark, should_apply_shell_wake, should_label_hide,
+        should_reclaim_existing_hub, should_show_window_on_launch, startup_error_html,
+        HideUnloadScheduler, HubCrashAction, IpcMessage, MainFrameNavPolicy, NewWindowPolicy,
+        WebViewCrashTracker, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
