@@ -1316,9 +1316,10 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   ): GuestExecSpec {
     const requestedUser = options?.user ?? 'root';
     const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
-    const args = ['-d', this.distroName, '-u', 'root', '--cd', options?.cwd || '/workspace', '--'];
+    const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
+    const args = ['-d', this.distroName, '-u', 'root', '--cd', options?.cwd || defaultCwd, '--'];
     if (targetUser === 'root') {
-      args.push('python3', ...pythonArgs);
+      args.push('python3', '-I', ...pythonArgs);
     } else {
       args.push(...buildWslCgroupCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }

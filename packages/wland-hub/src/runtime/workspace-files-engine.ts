@@ -10,7 +10,7 @@ import type { McpAppHostProfile } from '../mcp-app.js';
 import { isPathEqualOrInside, realpathCanonical, trimIncompleteUtf8Tail } from '../platform.js';
 import {
   resolveHostPathMapping,
-  resolveSafeSpacePath,
+  resolveSafeSpacePathWithRoot,
   safeCopyNoFollow,
   safeMkdirNoFollow,
   safeReadFileNoFollow,
@@ -67,32 +67,41 @@ function assertMountWritable(
   }
 }
 
-export function resolveSafeWorkspacePath(
+function resolveSafeWorkspaceTarget(
   baseDir: string,
   relPath: string,
   linkedFolders: readonly LinkedHostFolder[] = [],
   options?: { requireWritable?: boolean },
-): string {
+): { target: string; boundaryRoot: string } {
   const trimmed = relPath.trim();
-  let resolvedTarget: string;
+  let resolved: { target: string; boundaryRoot: string };
 
   if (trimmed.startsWith('~/') || /^\/(Users|home|Volumes|private|tmp)\//.test(trimmed)) {
     const mapped = resolveHostPathMapping(trimmed, baseDir, linkedFolders);
     if (mapped.linked && mapped.containerPath) {
-      resolvedTarget = resolveSafeSpacePath(baseDir, mapped.containerPath, linkedFolders);
+      resolved = resolveSafeSpacePathWithRoot(baseDir, mapped.containerPath, linkedFolders);
     } else {
       throw new Error(
         `Host folder is not shared with Hi0 yet (${trimmed}). Call workspace_files with action="link_host_folder" and path="${trimmed}" to request user approval.`,
       );
     }
   } else {
-    resolvedTarget = resolveSafeSpacePath(baseDir, relPath, linkedFolders);
+    resolved = resolveSafeSpacePathWithRoot(baseDir, relPath, linkedFolders);
   }
 
   if (options?.requireWritable) {
-    assertMountWritable(resolvedTarget, trimmed || relPath, linkedFolders);
+    assertMountWritable(resolved.target, trimmed || relPath, linkedFolders);
   }
-  return resolvedTarget;
+  return resolved;
+}
+
+export function resolveSafeWorkspacePath(
+  baseDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+  options?: { requireWritable?: boolean },
+): string {
+  return resolveSafeWorkspaceTarget(baseDir, relPath, linkedFolders, options).target;
 }
 
 export async function executeWorkspaceFilesTool(params: {
@@ -220,7 +229,7 @@ export async function executeWorkspaceFilesTool(params: {
     }
 
     const requiresWriteOnTarget = action === 'write' || action === 'edit' || action === 'mkdir';
-    const target = resolveSafeWorkspacePath(wsRoot, rel, linkedFolders, {
+    const { target, boundaryRoot } = resolveSafeWorkspaceTarget(wsRoot, rel, linkedFolders, {
       requireWritable: requiresWriteOnTarget,
     });
 
@@ -320,8 +329,8 @@ export async function executeWorkspaceFilesTool(params: {
           }
         }
       }
-      safeMkdirNoFollow(dirname(target));
-      safeWriteFileNoFollow(target, buf, { append });
+      safeMkdirNoFollow(dirname(target), boundaryRoot);
+      safeWriteFileNoFollow(target, buf, { append, boundaryRoot });
       return makeOk({
         path: rel,
         bytes: buf.length,
@@ -371,7 +380,7 @@ export async function executeWorkspaceFilesTool(params: {
         return makeFail('ACTION_BLOCKED', syntaxErr);
       }
       const outBuf = Buffer.from(applied.content, 'utf8');
-      safeWriteFileNoFollow(target, outBuf);
+      safeWriteFileNoFollow(target, outBuf, { boundaryRoot });
       return makeOk({
         path: rel,
         edited: true,
@@ -384,7 +393,7 @@ export async function executeWorkspaceFilesTool(params: {
       if (!rel.trim()) {
         return makeFail('ACTION_BLOCKED', 'path is required for workspace_files mkdir');
       }
-      safeMkdirNoFollow(target);
+      safeMkdirNoFollow(target, boundaryRoot);
       return makeOk({
         path: rel,
         created: true,
@@ -401,10 +410,13 @@ export async function executeWorkspaceFilesTool(params: {
       if (!existsSync(target)) {
         return makeFail('ACTION_BLOCKED', `Source path does not exist: ${rel}`);
       }
-      const destTarget = resolveSafeWorkspacePath(wsRoot, destRel, linkedFolders, {
-        requireWritable: true,
-      });
-      safeCopyNoFollow(target, destTarget);
+      const { target: destTarget, boundaryRoot: destBoundaryRoot } = resolveSafeWorkspaceTarget(
+        wsRoot,
+        destRel,
+        linkedFolders,
+        { requireWritable: true },
+      );
+      safeCopyNoFollow(target, destTarget, { destBoundaryRoot });
       return makeOk({
         path: rel,
         destPath: destRel,

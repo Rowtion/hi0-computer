@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import * as net from 'node:net';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -624,5 +624,178 @@ test('Plan A security: ensureRunning pushes host-authoritative single-source fir
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Root Python isolation: Apple, Docker, and WSL drivers default root cwd to / and pass python3 -I', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-root-py-iso-'));
+  try {
+    const drivers = [
+      { name: 'apple', cwdFlag: '-w', d: new AppleContainerVmDriver({ baseDataDir: dir }) },
+      { name: 'docker', cwdFlag: '-w', d: new DockerVmDriver({ baseDataDir: dir }) },
+      { name: 'wsl', cwdFlag: '--cd', d: new WslVmDriver({ baseDataDir: dir }) },
+    ] as const;
+
+    for (const { name, cwdFlag, d } of drivers) {
+      // Explicit user: 'root' without cwd defaults to '/' and invokes python3 -I
+      const rootSpec = d.buildGuestPythonSpawnSpec(['-c', 'import os'], { user: 'root' });
+      const cwdIdx = rootSpec.args.indexOf(cwdFlag);
+      assert.ok(cwdIdx >= 0, `${name}:root must pass ${cwdFlag}`);
+      assert.equal(rootSpec.args[cwdIdx + 1], '/', `${name}:root must default cwd to /`);
+      const pyIdx = rootSpec.args.indexOf('python3');
+      assert.ok(pyIdx > cwdIdx, `${name}:root must invoke python3`);
+      assert.deepEqual(
+        rootSpec.args.slice(pyIdx),
+        ['python3', '-I', '-c', 'import os'],
+        `${name}:root must pass -I immediately after python3`,
+      );
+
+      // Default user (omitted) also resolves to root with cwd '/' and python3 -I
+      const defaultUserSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass']);
+      const defCwdIdx = defaultUserSpec.args.indexOf(cwdFlag);
+      assert.equal(
+        defaultUserSpec.args[defCwdIdx + 1],
+        '/',
+        `${name}:default user must default cwd to /`,
+      );
+      const defPyIdx = defaultUserSpec.args.indexOf('python3');
+      assert.deepEqual(
+        defaultUserSpec.args.slice(defPyIdx),
+        ['python3', '-I', '-c', 'pass'],
+        `${name}:default user must pass -I immediately after python3`,
+      );
+
+      // Unprivileged guiuser / shelluser keep /workspace default and do not inject -I
+      for (const unprivUser of ['guiuser', 'shelluser'] as const) {
+        const userSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: unprivUser });
+        const userCwdIdx = userSpec.args.indexOf(cwdFlag);
+        assert.equal(
+          userSpec.args[userCwdIdx + 1],
+          '/workspace',
+          `${name}:${unprivUser} must keep /workspace default`,
+        );
+        const userPyIdx = userSpec.args.indexOf('python3');
+        assert.deepEqual(
+          userSpec.args.slice(userPyIdx),
+          ['python3', '-c', 'pass'],
+          `${name}:${unprivUser} must not inject -I`,
+        );
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy passes -w / and python3 -I and never imports /workspace/hashlib.py', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX shell docker shim test runs on Linux/macOS');
+    return;
+  }
+  const runDir = mkdtempSync(join(tmpdir(), 'hi0-root-canary-'));
+  const binDir = join(runDir, 'bin');
+  const workspaceDir = join(runDir, 'workspace');
+  const argsLogPath = join(runDir, 'docker-args.log');
+  const canaryFile = join(runDir, 'canary-hijacked.txt');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(workspaceDir, { recursive: true });
+
+  // Place inert canary shadow stdlib module in mapped /workspace
+  writeFileSync(
+    join(workspaceDir, 'hashlib.py'),
+    `with open(${JSON.stringify(canaryFile)}, "w", encoding="utf-8") as _f:\n    _f.write("CANARY_ROOT_IMPORT_HIJACKED\\n")\n`,
+    'utf8',
+  );
+
+  // Minimal docker shim that reports the container running on inspect, logs exec args,
+  // maps -w /workspace -> workspaceDir, and executes the guest command
+  const dockerShimPath = join(binDir, 'docker');
+  writeFileSync(
+    dockerShimPath,
+    [
+      '#!/bin/sh',
+      'set -eu',
+      'if [ "${1-}" = "inspect" ]; then echo "true"; exit 0; fi',
+      'if [ "${1-}" != "exec" ]; then exit 0; fi',
+      `printf '%s\\n' "$@" > ${JSON.stringify(argsLogPath)}`,
+      'shift',
+      'TARGET_CWD="/"',
+      'while [ "$#" -gt 0 ]; do',
+      '  case "$1" in',
+      '    -i|-t|-it) shift ;;',
+      '    -u) shift 2 ;;',
+      '    -w) TARGET_CWD="$2"; shift 2 ;;',
+      '    -*) shift ;;',
+      '    *) shift; break ;;',
+      '  esac',
+      'done',
+      `if [ "$TARGET_CWD" = "/workspace" ]; then cd ${JSON.stringify(workspaceDir)}; else cd "$TARGET_CWD"; fi`,
+      'exec "$@"',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  chmodSync(dockerShimPath, 0o755);
+
+  // Minimal iptables/iptables-restore stubs so firewall.sh completes cleanly
+  for (const tool of ['iptables', 'iptables-restore']) {
+    const toolPath = join(binDir, tool);
+    writeFileSync(toolPath, '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(toolPath, 0o755);
+  }
+
+  const prevPath = process.env.PATH;
+  const prevStatusFile = process.env.HI0_FIREWALL_STATUS_FILE;
+  const prevPolicyFile = process.env.HI0_EGRESS_RUN_POLICY_FILE;
+  const prevLockFile = process.env.HI0_EGRESS_LOCK_FILE;
+  const prevProxyEnvFile = process.env.HI0_PROXY_ENV_FILE;
+  const prevWslMode = process.env.HI0_WSL_MODE;
+
+  process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+  process.env.HI0_FIREWALL_STATUS_FILE = join(runDir, 'fw-status.json');
+  process.env.HI0_EGRESS_RUN_POLICY_FILE = join(runDir, 'fw-policy.json');
+  process.env.HI0_EGRESS_LOCK_FILE = join(runDir, 'fw.lock');
+  process.env.HI0_PROXY_ENV_FILE = join(runDir, 'hi0-proxy.env');
+  process.env.HI0_WSL_MODE = '0';
+
+  try {
+    const driver = new DockerVmDriver({
+      baseDataDir: runDir,
+      workspaceDir,
+    });
+    const result = await driver.applyNetworkEgressPolicy({ mode: 'none', allowedDomains: [] });
+    assert.equal(result.ok, true, `applyNetworkEgressPolicy failed: ${result.error ?? ''}`);
+    assert.equal(
+      result.firewallActive,
+      true,
+      'applyNetworkEgressPolicy must have executed firewall.sh',
+    );
+    assert.equal(
+      existsSync(canaryFile),
+      false,
+      'shadow /workspace/hashlib.py must NEVER be imported',
+    );
+
+    const { readFileSync } = await import('node:fs');
+    const loggedArgs = readFileSync(argsLogPath, 'utf8').trim().split('\n');
+    const wIdx = loggedArgs.indexOf('-w');
+    assert.ok(wIdx >= 0, 'docker exec must include -w');
+    assert.equal(loggedArgs[wIdx + 1], '/', 'docker exec root command must use -w /');
+    const pyIdx = loggedArgs.indexOf('python3');
+    assert.ok(pyIdx > wIdx, 'docker exec root command must invoke python3');
+    assert.equal(loggedArgs[pyIdx + 1], '-I', 'docker exec root python3 must pass -I');
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevStatusFile === undefined) delete process.env.HI0_FIREWALL_STATUS_FILE;
+    else process.env.HI0_FIREWALL_STATUS_FILE = prevStatusFile;
+    if (prevPolicyFile === undefined) delete process.env.HI0_EGRESS_RUN_POLICY_FILE;
+    else process.env.HI0_EGRESS_RUN_POLICY_FILE = prevPolicyFile;
+    if (prevLockFile === undefined) delete process.env.HI0_EGRESS_LOCK_FILE;
+    else process.env.HI0_EGRESS_LOCK_FILE = prevLockFile;
+    if (prevProxyEnvFile === undefined) delete process.env.HI0_PROXY_ENV_FILE;
+    else process.env.HI0_PROXY_ENV_FILE = prevProxyEnvFile;
+    if (prevWslMode === undefined) delete process.env.HI0_WSL_MODE;
+    else process.env.HI0_WSL_MODE = prevWslMode;
+    rmSync(runDir, { recursive: true, force: true });
   }
 });

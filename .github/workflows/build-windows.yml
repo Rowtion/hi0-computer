@@ -17,13 +17,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-windows-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-windows:
     name: Typecheck & Unit Tests (Windows x64)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -68,6 +69,7 @@ jobs:
   package-windows-x64:
     name: Build Hi0 Windows x64 Installer
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -132,6 +134,7 @@ jobs:
   test-container:
     name: Container Python Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -143,6 +146,7 @@ jobs:
   build-runtime-amd64:
     name: Build Linux amd64 Runtime Image (WSL2 rootfs + OCI)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [test-container]
     if: github.event_name != 'pull_request' || github.event.inputs.build_runtime_image == 'true'
     permissions:

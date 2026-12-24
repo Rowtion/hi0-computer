@@ -197,17 +197,33 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+const APPLE_TEAM_ID_RE = /^[A-Z0-9]{10}$/;
+const BUNDLE_IDENTIFIER_RE = /^[A-Za-z0-9.-]+$/;
+
 export function buildMacAtomicSwapScript(params: {
   stagedAppPath: string;
   targetAppPath: string;
   stagingRootDir: string;
   shellPid: number | null;
+  expectedTeamId?: string;
+  expectedBundleId?: string;
 }): string {
+  const expectedTeamId = params.expectedTeamId ?? EXPECTED_APPLE_TEAM_ID;
+  const expectedBundleId = params.expectedBundleId ?? EXPECTED_BUNDLE_IDENTIFIER;
+  if (!APPLE_TEAM_ID_RE.test(expectedTeamId)) {
+    throw new Error(`Invalid Apple Team ID for macOS update script: ${expectedTeamId}`);
+  }
+  if (!BUNDLE_IDENTIFIER_RE.test(expectedBundleId)) {
+    throw new Error(`Invalid Bundle Identifier for macOS update script: ${expectedBundleId}`);
+  }
+
   const staged = shellQuote(params.stagedAppPath);
   const target = shellQuote(params.targetAppPath);
   const backup = shellQuote(`${params.targetAppPath}.hi0-prev`);
   const targetDir = shellQuote(dirname(params.targetAppPath));
   const stagingRoot = shellQuote(params.stagingRootDir);
+  const teamId = shellQuote(expectedTeamId);
+  const bundleId = shellQuote(expectedBundleId);
   const pid =
     typeof params.shellPid === 'number' && Number.isInteger(params.shellPid) && params.shellPid > 1
       ? String(params.shellPid)
@@ -221,6 +237,8 @@ TARGET=${target}
 BACKUP=${backup}
 TARGET_DIR=${targetDir}
 STAGING_ROOT=${stagingRoot}
+EXPECTED_TEAM_ID=${teamId}
+EXPECTED_BUNDLE_ID=${bundleId}
 
 # Wait up to 15 seconds for the running Hi0 app to exit cleanly
 if [ -n "$SHELL_PID" ]; then
@@ -251,12 +269,46 @@ if [ -w "$TARGET_DIR" ] && [ -w "$TARGET" ]; then
     exit 1
   fi
 else
-  /usr/bin/osascript - "$STAGED" "$TARGET" "$BACKUP" <<'APPLESCRIPT' || exit 1
+  /usr/bin/osascript - "$STAGED" "$TARGET" "$BACKUP" "$TARGET_DIR" "$EXPECTED_TEAM_ID" "$EXPECTED_BUNDLE_ID" <<'APPLESCRIPT' || exit 1
 on run argv
   set qStaged to quoted form of (item 1 of argv)
   set qTarget to quoted form of (item 2 of argv)
   set qBackup to quoted form of (item 3 of argv)
-  do shell script "rm -rf " & qBackup & " && mv " & qTarget & " " & qBackup & " && (mv " & qStaged & " " & qTarget & " && rm -rf " & qBackup & " || (mv " & qBackup & " " & qTarget & "; exit 1))" with administrator privileges
+  set qTargetDir to quoted form of (item 4 of argv)
+  set qTeamId to quoted form of (item 5 of argv)
+  set qBundleId to quoted form of (item 6 of argv)
+  set swapCmd to "set -e" & linefeed
+  set swapCmd to swapCmd & "umask 077" & linefeed
+  set swapCmd to swapCmd & "STAGED=" & qStaged & linefeed
+  set swapCmd to swapCmd & "TARGET=" & qTarget & linefeed
+  set swapCmd to swapCmd & "BACKUP=" & qBackup & linefeed
+  set swapCmd to swapCmd & "TARGET_DIR=" & qTargetDir & linefeed
+  set swapCmd to swapCmd & "EXPECTED_TEAM_ID=" & qTeamId & linefeed
+  set swapCmd to swapCmd & "EXPECTED_BUNDLE_ID=" & qBundleId & linefeed
+  set swapCmd to swapCmd & "[ ! -L \\"$STAGED\\" ] && [ -d \\"$STAGED\\" ]" & linefeed
+  set swapCmd to swapCmd & "ROOT_STAGE=$(/usr/bin/mktemp -d \\"$TARGET_DIR/.hi0-root-stage.XXXXXX\\")" & linefeed
+  set swapCmd to swapCmd & "trap 'rm -rf \\"$ROOT_STAGE\\"' EXIT" & linefeed
+  set swapCmd to swapCmd & "trap 'exit 1' HUP INT TERM" & linefeed
+  set swapCmd to swapCmd & "chmod 700 \\"$ROOT_STAGE\\"" & linefeed
+  set swapCmd to swapCmd & "chown root:wheel \\"$ROOT_STAGE\\"" & linefeed
+  set swapCmd to swapCmd & "ROOT_APP=\\"$ROOT_STAGE/Hi0.app\\"" & linefeed
+  set swapCmd to swapCmd & "/usr/bin/ditto \\"$STAGED\\" \\"$ROOT_APP\\"" & linefeed
+  set swapCmd to swapCmd & "chown -R root:wheel \\"$ROOT_APP\\"" & linefeed
+  set swapCmd to swapCmd & "[ -f \\"$ROOT_APP/Contents/Info.plist\\" ]" & linefeed
+  set swapCmd to swapCmd & "/usr/bin/codesign --verify --deep --strict \\"$ROOT_APP\\"" & linefeed
+  set swapCmd to swapCmd & "CS_INFO=$(/usr/bin/codesign -dvv \\"$ROOT_APP\\" 2>&1)" & linefeed
+  set swapCmd to swapCmd & "printf '%s\\\\n' \\"$CS_INFO\\" | /usr/bin/grep -Fqx -- \\"Identifier=$EXPECTED_BUNDLE_ID\\"" & linefeed
+  set swapCmd to swapCmd & "printf '%s\\\\n' \\"$CS_INFO\\" | /usr/bin/grep -Fqx -- \\"TeamIdentifier=$EXPECTED_TEAM_ID\\"" & linefeed
+  set swapCmd to swapCmd & "/usr/sbin/spctl -a -vvv -t exec \\"$ROOT_APP\\"" & linefeed
+  set swapCmd to swapCmd & "rm -rf \\"$BACKUP\\"" & linefeed
+  set swapCmd to swapCmd & "mv \\"$TARGET\\" \\"$BACKUP\\"" & linefeed
+  set swapCmd to swapCmd & "if mv \\"$ROOT_APP\\" \\"$TARGET\\"; then" & linefeed
+  set swapCmd to swapCmd & "  rm -rf \\"$BACKUP\\"" & linefeed
+  set swapCmd to swapCmd & "else" & linefeed
+  set swapCmd to swapCmd & "  mv \\"$BACKUP\\" \\"$TARGET\\" 2>/dev/null || true" & linefeed
+  set swapCmd to swapCmd & "  exit 1" & linefeed
+  set swapCmd to swapCmd & "fi"
+  do shell script swapCmd with administrator privileges
 end run
 APPLESCRIPT
 fi
@@ -882,6 +934,8 @@ export class MacAppUpdater {
         targetAppPath: this.targetAppPath,
         stagingRootDir: this.stagingRootDir,
         shellPid: this.shellPid,
+        expectedTeamId: this.expectedTeamId,
+        expectedBundleId: this.expectedBundleId,
       });
       writeFileSync(scriptPath, script, 'utf8');
       chmodSync(scriptPath, 0o700);

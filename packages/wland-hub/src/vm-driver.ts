@@ -931,7 +931,7 @@ export abstract class BaseHttpGuestVmDriver {
           ? argv.slice(1)
           : ['-c', 'import os,sys; os.execvp(sys.argv[1], sys.argv[1:])', ...argv];
       const spec = this.buildGuestPythonSpawnSpec(pythonArgs, {
-        cwd: '/workspace',
+        cwd: '/',
         user: 'root',
         interactive: hasStdin,
       });
@@ -1187,7 +1187,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.libreOfficeDefaultsApplied = true;
     try {
       const spec = this.buildGuestPythonSpawnSpec(['-c', ENSURE_LIBREOFFICE_DEFAULTS_PY], {
-        cwd: '/workspace',
+        cwd: '/',
         user: 'root',
         interactive: false,
       });
@@ -1203,7 +1203,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.shellPromptApplied || this.localMode) return;
     try {
       const spec = this.buildGuestPythonSpawnSpec(['-c', ENSURE_CLEAN_SHELL_PROMPT_PY], {
-        cwd: '/workspace',
+        cwd: '/',
         user: 'root',
         interactive: false,
       });
@@ -2204,9 +2204,10 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
     }
     const requestedUser = options?.user ?? 'root';
     const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
-    args.push('-u', 'root', '-w', options?.cwd || '/workspace', this.vmName);
+    const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
+    args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.vmName);
     if (targetUser === 'root') {
-      args.push('python3', ...pythonArgs);
+      args.push('python3', '-I', ...pythonArgs);
     } else {
       args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }

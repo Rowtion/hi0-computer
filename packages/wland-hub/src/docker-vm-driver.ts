@@ -301,9 +301,10 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
     }
     const requestedUser = options?.user ?? 'root';
     const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
-    args.push('-u', 'root', '-w', options?.cwd || '/workspace', this.vmName);
+    const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
+    args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.vmName);
     if (targetUser === 'root') {
-      args.push('python3', ...pythonArgs);
+      args.push('python3', '-I', ...pythonArgs);
     } else {
       args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }

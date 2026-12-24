@@ -257,6 +257,7 @@ test('WslVmDriver inspects distros, handles reboot diagnostics, imports rootfs, 
       '/workspace',
       '--',
       'python3',
+      '-I',
       '/usr/local/lib/hi0/hi0_docker_proxy.py',
     ]);
 
