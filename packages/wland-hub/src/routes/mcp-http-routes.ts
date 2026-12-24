@@ -101,6 +101,7 @@ export interface McpHttpRouteDeps {
   arbiter: Pick<InputArbiter, 'getSnapshot'>;
   vm?: {
     status: () => Promise<VmStatus>;
+    getCachedStatus?: (maxAgeMs?: number) => VmStatus | null;
     getEnvironment?: () => Promise<Record<string, unknown>>;
   };
   workspaceDir?: string;
@@ -625,7 +626,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
             `[hi0-mcp] initialize client=${clientName} user=${resolvedUser.id} mcpAppProfile=${mcpAppHostProfile}`,
           );
         }
-        const vmSt = deps.vm ? await deps.vm.status().catch(() => null) : null;
+        const vmSt = deps.vm?.getCachedStatus?.() ?? null;
         const resInfo = vmSt?.resources;
         const linkedProjectPaths = deps
           .getCurrentSpaceState()
@@ -753,9 +754,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       }
 
       if (method === 'resources/list') {
-        const vmSt = deps.vm ? await deps.vm.status().catch(() => null) : null;
         const catalog = buildMcpResourcesCatalog({
-          apps: vmSt?.apps ?? [],
           appResourceDescriptors: deps.mcpApp?.buildResourceDescriptors(),
         });
         deps.sendJson(res, 200, {
@@ -769,7 +768,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       }
 
       if (method === 'resources/templates/list') {
-        const catalog = buildMcpResourcesCatalog({ apps: [] });
+        const catalog = buildMcpResourcesCatalog();
         deps.sendJson(res, 200, {
           jsonrpc: '2.0',
           id,

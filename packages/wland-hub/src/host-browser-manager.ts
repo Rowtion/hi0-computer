@@ -2855,12 +2855,25 @@ export class HostBrowserManager {
       await this.ensureStarted();
       this.touchActivity();
       const resolved = await this.resolveActiveOrTargetSession(targetId);
-      const results: unknown[] = [];
-      for (const cmd of commands) {
-        const sessionForCmd =
-          !targetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId;
-        const res = await this.sendRaw(cmd.method, cmd.params, sessionForCmd);
-        results.push(res);
+      const planned = commands.map((cmd) => ({
+        cmd,
+        sessionForCmd:
+          !targetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId,
+      }));
+      const hasMixedSessions =
+        planned.length > 1 &&
+        planned.some((item) => item.sessionForCmd !== planned[0]!.sessionForCmd);
+      let results: unknown[];
+      if (hasMixedSessions) {
+        results = [];
+        for (const { cmd, sessionForCmd } of planned) {
+          results.push(await this.sendRaw(cmd.method, cmd.params, sessionForCmd));
+        }
+      } else {
+        const pending = planned.map(({ cmd, sessionForCmd }) =>
+          this.sendRaw(cmd.method, cmd.params, sessionForCmd),
+        );
+        results = await Promise.all(pending);
       }
       return {
         ok: true,
