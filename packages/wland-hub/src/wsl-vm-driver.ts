@@ -1422,6 +1422,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (this.guestEntryProc === proc) {
         this.guestEntryProc = null;
         this.clearCachedStatus();
+        this.resetShellDispatcher();
       }
       if (typeof code === 'number' && code !== 0 && this.lastEntryStderr.trim()) {
         console.error(
@@ -1440,7 +1441,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');
     }
-    this.clearCachedStatus();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     await this.unregisterDistro();
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
@@ -1452,7 +1454,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
-    this.clearCachedStatus();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
       this.guestEntryProc = null;
