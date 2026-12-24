@@ -11,6 +11,7 @@ import {
   EyeOff,
   Globe,
   KeyRound,
+  LoaderCircle,
   PlugZap,
   X,
 } from 'lucide-react';
@@ -20,11 +21,17 @@ import { SUPPORTED_LOCALES, useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
-import { applyMcpClientsPayload } from '../stores/mcp-clients-store';
+import {
+  applyMcpClientsPayload,
+  useMcpClientsLease,
+  type McpOsUser,
+} from '../stores/mcp-clients-store';
 import { Badge } from '../ui';
 import {
   BUILTIN_AGENT_META,
   filterTier1Clients,
+  isBuiltinClientConfigured,
+  resolveBuiltinClientState,
   TIER1_AGENT_IDS,
   type BuiltinClientId,
   type HostMcpClientStatus,
@@ -48,6 +55,7 @@ export type OnboardingSetupStep =
   | 'login'
   | 'choose'
   | 'byo-agent'
+  | 'byo-agent-handoff'
   | 'byok-brain'
   | 'byok-models'
   | 'byok-voice';
@@ -285,12 +293,14 @@ export function selectOnboardingClients(
   clients: readonly HostMcpClientStatus[],
 ): HostMcpClientStatus[] {
   return filterTier1Clients(clients)
-    .filter((c) => c.detected || c.connected)
+    .filter((c) => c.detected || isBuiltinClientConfigured(c))
     .sort((a, b) => {
       const aRank = TIER1_AGENT_IDS.indexOf(a.id);
       const bRank = TIER1_AGENT_IDS.indexOf(b.id);
       if (aRank !== bRank) return aRank - bRank;
-      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      const aConfigured = isBuiltinClientConfigured(a);
+      const bConfigured = isBuiltinClientConfigured(b);
+      if (aConfigured !== bConfigured) return aConfigured ? -1 : 1;
       return 0;
     });
 }
@@ -301,7 +311,7 @@ export function computeDefaultSelectedClientIds(
   return selectOnboardingClients(clients)
     .filter(
       (c) =>
-        !c.connected &&
+        !isBuiltinClientConfigured(c) &&
         (Boolean(c.needsUpgrade) || ONBOARDING_PRECHECK_CLIENT_IDS.has(c.id)),
     )
     .map((c) => c.id);
@@ -799,6 +809,8 @@ export function Hi0Onboarding({
   const [showAllConnectClients, setShowAllConnectClients] = useState(false);
   const [connectingClients, setConnectingClients] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [handoffClientIds, setHandoffClientIds] = useState<BuiltinClientId[]>([]);
+  const [openingClientId, setOpeningClientId] = useState<BuiltinClientId | null>(null);
 
   const [setupStep, setSetupStep] = useState<OnboardingSetupStep>(initialStep);
   const [emailDraft, setEmailDraft] = useState('');
@@ -972,24 +984,34 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady]);
 
+  // Fast-poll `/api/mcp/clients` while the onboarding handoff step is open so status badges
+  // flip from Awaiting Handshake to Connected immediately when `lastSeenAt` arrives.
+  const mcpStore = useMcpClientsLease(
+    open && isReady && (setupStep === 'byo-agent' || setupStep === 'byo-agent-handoff'),
+    setupStep === 'byo-agent-handoff',
+  );
+
   // Prefetch detected host AI clients during setup and refresh when ready so the checklist is instant
   useEffect(() => {
     if (!open || (!confirmed && !reconfigureMode)) return;
     let cancelled = false;
     void hubFetch('/api/mcp/clients')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; clients?: HostMcpClientStatus[] } | null) => {
+      .then((data: { ok?: boolean; clients?: HostMcpClientStatus[]; users?: McpOsUser[] } | null) => {
         if (cancelled || !data?.ok || !Array.isArray(data.clients)) return;
-        applyMcpClientsPayload({ clients: data.clients });
+        applyMcpClientsPayload({
+          clients: data.clients,
+          ...(Array.isArray(data.users) ? { users: data.users } : {}),
+        });
         setHostClients(data.clients);
         if (!selectionInitializedRef.current) {
           selectionInitializedRef.current = true;
           setSelectedClientIds(computeDefaultSelectedClientIds(data.clients));
         } else {
-          const connectedSet = new Set(
-            data.clients.filter((c) => c.connected).map((c) => c.id),
+          const configuredSet = new Set(
+            data.clients.filter((c) => isBuiltinClientConfigured(c)).map((c) => c.id),
           );
-          setSelectedClientIds((prev) => prev.filter((id) => !connectedSet.has(id)));
+          setSelectedClientIds((prev) => prev.filter((id) => !configuredSet.has(id)));
         }
       })
       .catch(() => null);
@@ -1047,16 +1069,21 @@ export function Hi0Onboarding({
     };
   }, [open, confirmed, isReady, reconfigureMode]);
 
+  const effectiveHostClients = mcpStore.loaded ? mcpStore.clients : hostClients;
   const onboardingClients = useMemo(
-    () => selectOnboardingClients(hostClients),
-    [hostClients],
+    () => selectOnboardingClients(effectiveHostClients),
+    [effectiveHostClients],
   );
   const connectableClients = useMemo(
-    () => onboardingClients.filter((c) => !c.connected),
+    () => onboardingClients.filter((c) => !isBuiltinClientConfigured(c)),
     [onboardingClients],
   );
   const alreadyConnectedClients = useMemo(
-    () => onboardingClients.filter((c) => c.connected),
+    () => onboardingClients.filter((c) => resolveBuiltinClientState(c) === 'connected'),
+    [onboardingClients],
+  );
+  const awaitingHandshakeClients = useMemo(
+    () => onboardingClients.filter((c) => resolveBuiltinClientState(c) === 'awaiting_handshake'),
     [onboardingClients],
   );
   const pendingSelectedClients = useMemo(
@@ -1075,6 +1102,21 @@ export function Hi0Onboarding({
       .map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name)
       .join(sep);
   }, [alreadyConnectedClients, locale]);
+  const awaitingHandshakeSummary = useMemo(() => {
+    if (awaitingHandshakeClients.length === 0) return '';
+    const sep = locale === 'zh-Hans' ? '、' : ', ';
+    return awaitingHandshakeClients
+      .map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name)
+      .join(sep);
+  }, [awaitingHandshakeClients, locale]);
+  const handoffClients = useMemo(() => {
+    const byId = new Map(effectiveHostClients.map((c) => [c.id, c]));
+    return handoffClientIds.map((id) => ({
+      id,
+      client: byId.get(id) ?? null,
+      meta: BUILTIN_AGENT_META[id],
+    }));
+  }, [effectiveHostClients, handoffClientIds]);
 
   // Poll Apple Container .pkg installer status & auto-recheck when user returns from macOS Installer
   useEffect(() => {
@@ -1392,11 +1434,13 @@ export function Hi0Onboarding({
           ? t('onboarding.os.chooseTitle')
           : setupStep === 'byo-agent'
             ? t('onboarding.os.connectTitle')
-            : setupStep === 'byok-brain'
-              ? t('onboarding.os.brainTitle')
-              : setupStep === 'byok-models'
-                ? t('onboarding.os.modelSysTitle')
-                : t('onboarding.os.voiceStepTitle')
+            : setupStep === 'byo-agent-handoff'
+              ? t('onboarding.os.handoffTitle')
+              : setupStep === 'byok-brain'
+                ? t('onboarding.os.brainTitle')
+                : setupStep === 'byok-models'
+                  ? t('onboarding.os.modelSysTitle')
+                  : t('onboarding.os.voiceStepTitle')
       : isNeedEngine
         ? t('onboarding.os.hNeedEngine')
         : isError
@@ -1412,7 +1456,9 @@ export function Hi0Onboarding({
           ? t('onboarding.os.chooseSubtitle')
           : setupStep === 'byo-agent'
             ? t('onboarding.os.sDoneConnect')
-            : setupStep === 'byok-brain'
+            : setupStep === 'byo-agent-handoff'
+              ? t('onboarding.os.handoffSubtitle')
+              : setupStep === 'byok-brain'
               ? t('onboarding.os.brainSubtitle')
               : setupStep === 'byok-models'
                 ? t('onboarding.os.modelSysSubtitle')
@@ -1572,6 +1618,20 @@ export function Hi0Onboarding({
     handleEnterDesktop();
   }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged]);
 
+  const handleOpenHandoffClient = useCallback(async (clientId: BuiltinClientId) => {
+    if (openingClientId) return;
+    setOpeningClientId(clientId);
+    try {
+      await hubFetch(`/api/mcp/clients/${encodeURIComponent(clientId)}/open`, {
+        method: 'POST',
+      }).catch(() => null);
+    } finally {
+      window.setTimeout(() => {
+        setOpeningClientId((prev) => (prev === clientId ? null : prev));
+      }, 600);
+    }
+  }, [openingClientId]);
+
   const handleConnectAgentsContinue = useCallback(async () => {
     if (exiting || connectingClients) return;
     if (pendingSelectedClients.length === 0) {
@@ -1581,8 +1641,9 @@ export function Hi0Onboarding({
     setConnectingClients(true);
     setConnectError(null);
     const failedNames: string[] = [];
-    const succeededIds = new Set<BuiltinClientId>();
+    const succeededIds: BuiltinClientId[] = [];
     let latestClients: HostMcpClientStatus[] | null = null;
+    let latestUsers: McpOsUser[] | null = null;
     try {
       for (const client of pendingSelectedClients) {
         const displayName = BUILTIN_AGENT_META[client.id]?.name ?? client.name;
@@ -1593,11 +1654,15 @@ export function Hi0Onboarding({
           const data = (await res.json().catch(() => ({ ok: false }))) as {
             ok?: boolean;
             clients?: HostMcpClientStatus[];
+            users?: McpOsUser[];
           };
           if (res.ok && data.ok) {
-            succeededIds.add(client.id);
+            succeededIds.push(client.id);
             if (Array.isArray(data.clients)) {
               latestClients = data.clients;
+            }
+            if (Array.isArray(data.users)) {
+              latestUsers = data.users;
             }
           } else {
             failedNames.push(displayName);
@@ -1607,23 +1672,34 @@ export function Hi0Onboarding({
         }
       }
 
-      if (latestClients) {
-        applyMcpClientsPayload({ clients: latestClients });
-        setHostClients(latestClients);
-      } else if (succeededIds.size > 0) {
+      const succeededSet = new Set<BuiltinClientId>(succeededIds);
+      if (latestClients || latestUsers) {
+        applyMcpClientsPayload({
+          ...(latestClients ? { clients: latestClients } : {}),
+          ...(latestUsers ? { users: latestUsers } : {}),
+        });
+        if (latestClients) {
+          setHostClients(latestClients);
+        }
+      } else if (succeededIds.length > 0) {
         setHostClients((prev) =>
-          prev.map((c) => (succeededIds.has(c.id) ? { ...c, connected: true } : c)),
+          prev.map((c) =>
+            succeededSet.has(c.id)
+              ? { ...c, configured: true, connected: true, liveHandshake: false, lastSeenAt: null }
+              : c,
+          ),
         );
       }
-      if (succeededIds.size > 0) {
-        setSelectedClientIds((prev) => prev.filter((id) => !succeededIds.has(id)));
+      if (succeededIds.length > 0) {
+        setSelectedClientIds((prev) => prev.filter((id) => !succeededSet.has(id)));
         onAgentChanged?.();
       }
       if (failedNames.length > 0) {
         setConnectError(t('onboarding.os.connectError', { names: failedNames.join(', ') }));
         return;
       }
-      handleEnterDesktop();
+      setHandoffClientIds(succeededIds);
+      setSetupStep('byo-agent-handoff');
     } finally {
       setConnectingClients(false);
     }
@@ -1635,13 +1711,15 @@ export function Hi0Onboarding({
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
 
   const primaryCtaLabel = isReady
-    ? connectingClients
-      ? t('onboarding.os.ctaConnecting')
-      : pendingSelectedClients.length > 0
-        ? t('onboarding.os.ctaConnectEnter')
-        : reconfigureMode
-          ? t('onboarding.os.ctaFinishDone')
-          : t('onboarding.os.ctaEnter')
+    ? setupStep === 'byo-agent-handoff'
+      ? t('onboarding.os.handoffContinueDesktop')
+      : connectingClients
+        ? t('onboarding.os.ctaConnecting')
+        : pendingSelectedClients.length > 0
+          ? t('onboarding.os.ctaConnectEnter')
+          : reconfigureMode
+            ? t('onboarding.os.ctaFinishDone')
+            : t('onboarding.os.ctaEnter')
     : isError
       ? t('onboarding.os.ctaRetry')
       : t('onboarding.os.ctaStart');
@@ -2112,7 +2190,7 @@ export function Hi0Onboarding({
                         );
                       })}
                     </div>
-                  ) : !alreadyConnectedSummary ? (
+                  ) : !alreadyConnectedSummary && !awaitingHandshakeSummary ? (
                     <p className="hi0-os-ob__agent-empty">{t('onboarding.os.agentEmptyHint')}</p>
                   ) : null}
 
@@ -2133,18 +2211,141 @@ export function Hi0Onboarding({
                   ) : null}
                 </div>
 
-                {alreadyConnectedSummary ? (
+                {alreadyConnectedSummary || awaitingHandshakeSummary ? (
                   <div className="hi0-os-ob__connect-footer">
-                    <div className="hi0-os-ob__connected-note">
-                      <Check size={13} strokeWidth={2.4} aria-hidden="true" />
-                      <span>
-                        {t('onboarding.os.connectConnectedSummary', {
-                          names: alreadyConnectedSummary,
-                        })}
-                      </span>
-                    </div>
+                    {alreadyConnectedSummary ? (
+                      <div className="hi0-os-ob__connected-note">
+                        <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                        <span>
+                          {t('onboarding.os.connectConnectedSummary', {
+                            names: alreadyConnectedSummary,
+                          })}
+                        </span>
+                      </div>
+                    ) : null}
+                    {awaitingHandshakeSummary ? (
+                      <div className="hi0-os-ob__awaiting-note">
+                        <LoaderCircle size={12.5} className="hi0-os-ob__spin" aria-hidden="true" />
+                        <span>
+                          {t('settings.mcp.status.awaitingHandshake')}: {awaitingHandshakeSummary}
+                        </span>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
+              </section>
+            ) : setupStep === 'byo-agent-handoff' ? (
+              /* Step 2A-2: Non-blocking Activation Handoff with Per-Client Reload Steps */
+              <section
+                className="hi0-os-ob__connect-card hi0-os-ob__handoff-card"
+                aria-label={t('onboarding.os.handoffTitle')}
+              >
+                <div className="hi0-os-ob__connect-head">
+                  <div className="hi0-os-ob__connect-head-left">
+                    <button
+                      type="button"
+                      className="hi0-os-ob__back-chip"
+                      onClick={() => setSetupStep('byo-agent')}
+                    >
+                      <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>{t('onboarding.os.backPrev')}</span>
+                    </button>
+                    <span className="hi0-os-ob__card-title">
+                      {t('onboarding.os.handoffTitle')}
+                    </span>
+                  </div>
+                  <Badge
+                    size="sm"
+                    tone={
+                      handoffClients.length > 0 &&
+                      handoffClients.every(
+                        (item) =>
+                          item.client && resolveBuiltinClientState(item.client) === 'connected',
+                      )
+                        ? 'success'
+                        : 'warning'
+                    }
+                  >
+                    {handoffClients.length > 0 &&
+                    handoffClients.every(
+                      (item) =>
+                        item.client && resolveBuiltinClientState(item.client) === 'connected',
+                    )
+                      ? t('settings.mcp.status.connected')
+                      : t('settings.mcp.status.awaitingHandshake')}
+                  </Badge>
+                </div>
+
+                <div className="hi0-os-ob__handoff-list">
+                  {handoffClients.map(({ id, client, meta }) => {
+                    const state = client
+                      ? resolveBuiltinClientState(client)
+                      : 'awaiting_handshake';
+                    const isLive = state === 'connected';
+                    const isAwaiting = state === 'awaiting_handshake';
+                    const isOpening = openingClientId === id;
+                    return (
+                      <div
+                        key={id}
+                        className="hi0-os-ob__handoff-row"
+                        data-client-id={id}
+                        data-state={state}
+                      >
+                        <div className="hi0-os-ob__handoff-lead">
+                          <span
+                            className={`hi0-os-ob__handoff-orb ${meta.avClass}`}
+                            aria-hidden="true"
+                          >
+                            <img
+                              src={meta.iconUrl}
+                              alt=""
+                              className={
+                                meta.invertIcon
+                                  ? 'hi0-os-ob__handoff-icon hi0-os-ob__orb-icon--invert'
+                                  : 'hi0-os-ob__handoff-icon'
+                              }
+                            />
+                          </span>
+                          <div className="hi0-os-ob__handoff-copy">
+                            <div className="hi0-os-ob__handoff-head">
+                              <span className="hi0-os-ob__handoff-name">{meta.name}</span>
+                              <Badge
+                                size="sm"
+                                tone={isLive ? 'success' : isAwaiting ? 'warning' : 'neutral'}
+                              >
+                                {isLive
+                                  ? t('settings.mcp.status.connected')
+                                  : isAwaiting
+                                    ? t('settings.mcp.status.awaitingHandshake')
+                                    : t('settings.mcp.status.notConnected')}
+                              </Badge>
+                            </div>
+                            <p className="hi0-os-ob__handoff-tip">
+                              {t(meta.openTipKey, { name: meta.name })}
+                            </p>
+                            <p className="hi0-os-ob__handoff-hint">
+                              {t(meta.connectHintKey, { name: meta.name })}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="hi0-os-ob__handoff-open-btn"
+                          data-action="open-handoff-client"
+                          disabled={isOpening}
+                          onClick={() => void handleOpenHandoffClient(id)}
+                        >
+                          <ExternalLink size={12.5} strokeWidth={2} aria-hidden="true" />
+                          <span>
+                            {isOpening
+                              ? t('onboarding.os.handoffOpeningClient')
+                              : t('onboarding.os.handoffOpenClient')}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </section>
             ) : setupStep === 'byok-brain' ? (
               /* Step 2B-1: Dedicated Provider Authentication */
@@ -2374,6 +2575,8 @@ export function Hi0Onboarding({
             if (isReady) {
               if (setupStep === 'byo-agent') {
                 void handleConnectAgentsContinue();
+              } else if (setupStep === 'byo-agent-handoff') {
+                handleEnterDesktop();
               }
             } else if (isError) {
               void handleRetryBootstrap();

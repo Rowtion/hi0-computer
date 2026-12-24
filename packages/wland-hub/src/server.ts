@@ -1228,13 +1228,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       stdioCommand: process.execPath,
       stdioScriptPath: stdioScript,
       getClientToken: (id) => osUsers.get(id)?.token,
+      getClientLastSeenAt: (id) => osUsers.get(id)?.lastSeenAt ?? null,
     });
   }
 
   function syncOsUsersWithHostMcpClients(): ReturnType<HostMcpRegistry['listClients']> {
     const clients = getHostMcpRegistry().listClients();
     for (const c of clients) {
-      if (c.connected || c.needsUpgrade) {
+      if (c.configured || c.needsUpgrade) {
         if (!osUsers.get(c.userId)) {
           osUsers.resolveOrCreate(c.userId, 'mcp-host');
         }
@@ -1271,7 +1272,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     const homeDir = options.hostHomeDir ?? osHomedir();
     const clients = getHostMcpRegistry().listClients();
     const detectedClients = clients.filter((c) => c.detected).map((c) => c.id);
-    const provisionedClients = clients.filter((c) => c.connected).map((c) => c.id);
+    const provisionedClients = clients.filter((c) => c.configured).map((c) => c.id);
     const skillTargets = resolveSkillInstallTargets(homeDir);
     const installedSkills = skillTargets.filter((dir) => existsSync(join(dir, 'SKILL.md')));
     return {
@@ -3556,7 +3557,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const builtinClient = isHostMcpClientId(rawId) ? registry.getClient(rawId) : null;
       const user = osUsers.get(rawId);
       const userReady = Boolean(user && user.enabled);
-      const configWritten = builtinClient ? builtinClient.connected : true;
+      const configWritten = builtinClient ? Boolean(builtinClient.configured ?? builtinClient.connected) : true;
 
       // Measure real local /mcp JSON-RPC ping against this hub
       let mcpReachable = true;
