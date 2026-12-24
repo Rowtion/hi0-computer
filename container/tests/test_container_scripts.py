@@ -448,6 +448,157 @@ class TestContainerScriptsHardening(unittest.TestCase):
             )
             self.assertEqual(stat.S_IMODE(os.lstat(normal_file).st_mode), 0o600)
 
+    def test_gui_session_parallelizes_wlandr_atspi_and_guest_launcher(self) -> None:
+        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+            ep_text = f.read()
+
+        session_match = re.search(
+            r"cat >/run/hi0-gui-session\.sh <<'HI0_GUI_SESSION_EOF'\n(.*?)\nHI0_GUI_SESSION_EOF",
+            ep_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            session_match, "Missing /run/hi0-gui-session.sh heredoc in entrypoint.sh"
+        )
+        assert session_match is not None
+        session_script = session_match.group(1)
+
+        dbus_match = re.search(
+            r"exec dbus-run-session -- sh -c '\n(.*?)\n'",
+            session_script,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            dbus_match,
+            "Missing dbus-run-session sh -c block in /run/hi0-gui-session.sh",
+        )
+        assert dbus_match is not None
+        dbus_body = dbus_match.group(1)
+
+        # Both the generated session script and the inner dbus-run-session body must be valid POSIX sh
+        for label, script_body in (
+            ("hi0-gui-session.sh", session_script),
+            ("dbus-run-session body", dbus_body),
+        ):
+            res = subprocess.run(
+                ["sh", "-n"],
+                input=script_body,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                res.returncode, 0, f"{label} syntax check failed: {res.stderr}"
+            )
+
+        # Hardcoded 200ms sleep and blocking Wayland polling loop must be removed
+        self.assertNotIn("sleep 0.2", dbus_body)
+        self.assertNotIn("while [ ! -S /run/hi0-gui/wayland-0 ]", dbus_body)
+
+        # wlandr starts immediately in the background before AT-SPI setup and guest_launcher.py
+        wlandr_idx = dbus_body.index("wlandr --profile session")
+        atspi_idx = dbus_body.index("/usr/libexec/at-spi-bus-launcher")
+        launcher_idx = dbus_body.index("exec env HI0_GUEST_LAUNCHER_PORT=")
+        self.assertLess(wlandr_idx, atspi_idx)
+        self.assertLess(atspi_idx, launcher_idx)
+        self.assertRegex(
+            dbus_body,
+            r"wlandr --profile session[^\n]*>/tmp/hi0-wlandr\.log 2>&1 &",
+        )
+
+        # AT-SPI launcher and dbus-send property setup run in a background subshell with a bounded retry loop
+        self.assertRegex(
+            dbus_body,
+            r"\(\s*\n\s*/usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/hi0-atspi\.log 2>&1 &",
+        )
+        self.assertIn("sleep 0.025", dbus_body)
+        self.assertIn(
+            "string:org.a11y.Status string:IsEnabled variant:boolean:true", dbus_body
+        )
+        self.assertIn(
+            "string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true",
+            dbus_body,
+        )
+        self.assertRegex(dbus_body, r"\)\s*&")
+
+        # Security and UID isolation boundaries remain intact
+        self.assertIn("umask 0022", session_script)
+        self.assertIn(
+            "--unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001",
+            dbus_body,
+        )
+        self.assertIn(
+            "setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all",
+            ep_text,
+        )
+        self.assertIn(
+            "exec setpriv --reuid=1000 --regid=1000 --init-groups "
+            "--inh-caps=-net_admin,-net_raw,-sys_admin "
+            "--bounding-set=-net_admin,-net_raw,-sys_admin -- "
+            "tini -s -- /bin/sh /run/hi0-gui-session.sh",
+            ep_text,
+        )
+
+        # Behavioral check: verify the AT-SPI retry subshell retries until org.a11y.Bus responds
+        atspi_block_match = re.search(
+            r"if \[ -x /usr/libexec/at-spi-bus-launcher \]; then\n(.*?)\n  fi",
+            dbus_body,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(atspi_block_match)
+        assert atspi_block_match is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "bin")
+            os.makedirs(fake_bin, exist_ok=True)
+            fake_launcher = os.path.join(fake_bin, "at-spi-bus-launcher")
+            fake_dbus_send = os.path.join(fake_bin, "dbus-send")
+            attempts_file = os.path.join(tmp, "attempts")
+            log_file = os.path.join(tmp, "dbus.log")
+            atspi_log = os.path.join(tmp, "atspi.log")
+
+            with open(fake_launcher, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho launched\n")
+            os.chmod(fake_launcher, 0o755)
+
+            with open(fake_dbus_send, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/bin/sh\n"
+                    f'count=0; [ -f "{attempts_file}" ] && count=$(cat "{attempts_file}")\n'
+                    "count=$((count + 1))\n"
+                    f'printf "%s" "$count" > "{attempts_file}"\n'
+                    f'printf "%s\\n" "$*" >> "{log_file}"\n'
+                    'if [ "$count" -lt 3 ]; then exit 1; fi\n'
+                    "exit 0\n"
+                )
+            os.chmod(fake_dbus_send, 0o755)
+
+            test_block = (
+                atspi_block_match.group(1)
+                .replace("/usr/libexec/at-spi-bus-launcher", fake_launcher)
+                .replace("/tmp/hi0-atspi.log", atspi_log)
+            )
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            }
+            probe = subprocess.run(
+                ["sh", "-c", f"set -eu\n{test_block}\nwait\n"],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            with open(log_file, "r", encoding="utf-8") as f:
+                calls = [line.strip() for line in f if line.strip()]
+            # 2 failed IsEnabled attempts + 1 succeeded IsEnabled + 1 ScreenReaderEnabled
+            self.assertEqual(len(calls), 4)
+            self.assertIn("string:IsEnabled", calls[0])
+            self.assertIn("string:IsEnabled", calls[1])
+            self.assertIn("string:IsEnabled", calls[2])
+            self.assertIn("string:ScreenReaderEnabled", calls[3])
+
 
 if __name__ == "__main__":
     unittest.main()
