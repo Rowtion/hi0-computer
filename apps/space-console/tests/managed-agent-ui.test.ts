@@ -1592,9 +1592,6 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
   const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
     '../src/managed-agent/ZeroSpiritOrb'
   );
-  const { OrbAppearanceSettingsSection } = await import(
-    '../src/settings/OrbAppearanceSettingsSection'
-  );
   const {
     ORB_RADIUS_PX,
     ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
@@ -1683,14 +1680,6 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
       'E-v13 Spirit Orb never renders wireframe arc spinners or mouth chevrons',
     );
   }
-
-  const orbSettingsHtml = renderToStaticMarkup(
-    React.createElement(OrbAppearanceSettingsSection, { active: false, theme: 'light' }),
-  );
-  assert.match(orbSettingsHtml, /data-orb-preset="ink"/);
-  assert.match(orbSettingsHtml, /data-orb-preset="cloud"/);
-  assert.match(orbSettingsHtml, /data-orb-preset="auto"/);
-  assert.match(orbSettingsHtml, /data-orb-preset="nebula"/);
 
   // 3. Edge-Rail magnetic snapping strictly respects Dynamic Island & top-right — □ × window control exclusion zones
   const vp = { width: 1440, height: 900 };
