@@ -1,15 +1,12 @@
-import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import {
   computeFileSha256,
   downloadSingleStream,
   downloadVerifiedFile,
 } from './download-manager.js';
-
-const execFileAsync = promisify(execFile);
+import { execHostCommand } from './platform.js';
 
 export const APPLE_CONTAINER_VERSION = '1.7.1';
 export const APPLE_CONTAINER_PKG_FILENAME = `container-${APPLE_CONTAINER_VERSION}-installer-signed.pkg`;
@@ -73,7 +70,7 @@ export interface AppleContainerKernelMirrorOptions {
 }
 
 async function defaultOpenPkg(pkgPath: string): Promise<void> {
-  await execFileAsync('open', [pkgPath], { timeout: 15_000 });
+  await execHostCommand('open', [pkgPath], { timeout: 15_000 });
 }
 
 async function defaultExtractTarGz(
@@ -81,7 +78,7 @@ async function defaultExtractTarGz(
   targetDir: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  await execFileAsync('tar', ['-xzf', archivePath, '-C', targetDir], {
+  await execHostCommand('tar', ['-xzf', archivePath, '-C', targetDir], {
     timeout: 30_000,
     signal,
   });
