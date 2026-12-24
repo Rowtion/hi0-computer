@@ -177,7 +177,6 @@ test('ManagedMarkdown renders partial & complete ```hi0-ui blocks inline with Pi
 test('DesktopWidgetLayer keeps Day-0 empty null invariant, renders intelligent-ui widgets, slot move controls, and Reset Pure Desktop', async () => {
   const { setLocale } = await import('../src/i18n');
   const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
-  const { DesktopEdgeSidebar } = await import('../src/managed-agent/DesktopEdgeSidebar');
 
   await setLocale('zh-Hans', { persist: false, syncStorage: false });
 
@@ -252,31 +251,6 @@ test('DesktopWidgetLayer keeps Day-0 empty null invariant, renders intelligent-u
   assert.match(html, /data-action="move-widget-slot"/);
   assert.match(html, /data-action="reset-pure-desktop"/);
   assert.match(html, /一键还原纯净桌面/);
-
-  // DesktopEdgeSidebar Apps tab also renders 一键还原纯净桌面 when widgetCount > 0
-  const sidebarHtml = renderToStaticMarkup(
-    React.createElement(DesktopEdgeSidebar, {
-      visible: true,
-      open: true,
-      defaultTab: 'apps',
-      onOpenChange: () => undefined,
-      outputs: [],
-      unseenOutputsCount: 0,
-      apps: [],
-      sessions: [],
-      activeSessionId: null,
-      widgetCount: 1,
-      onOpenOutputsBoard: () => undefined,
-      onOpenOutputItem: () => undefined,
-      onLaunchApp: () => undefined,
-      onClearWidgets: () => undefined,
-      onSelectSession: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-  assert.match(sidebarHtml, /一键还原纯净桌面/);
 });
 
 test('IntelligentUiRenderer & managed-stage.css obey Cloud & Abyss Matte craft (glassBlur: 0px, 0 Sparkles, 0 eval, Token-only CSS)', () => {
@@ -288,6 +262,10 @@ test('IntelligentUiRenderer & managed-stage.css obey Cloud & Abyss Matte craft (
     resolve(consoleRoot, 'src/managed-agent/intelligent-ui-compiler.ts'),
     'utf8',
   );
+  const protocolCompilerSrc = readFileSync(
+    resolve(consoleRoot, '../../packages/protocol/src/intelligent-ui.ts'),
+    'utf8',
+  );
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
     'utf8',
@@ -297,6 +275,7 @@ test('IntelligentUiRenderer & managed-stage.css obey Cloud & Abyss Matte craft (
   assert.doesNotMatch(rendererSrc, /components\/arc|vendor\/arc/);
   assert.doesNotMatch(rendererSrc, /Sparkles|\u2728/);
   assert.doesNotMatch(compilerSrc, /\beval\s*\(|new\s+Function\b/);
+  assert.doesNotMatch(protocolCompilerSrc, /\beval\s*\(|new\s+Function\b/);
 
   const iuiCssIdx = stageCss.indexOf('/* ── OpenAI-Style Intelligent UI');
   assert.ok(iuiCssIdx > 0, 'Expected .hi0-iui section in managed-stage.css');

@@ -1,7 +1,7 @@
 export * from './sqlite-world.js';
 export * from './session-store.js';
+export * from './secret-redaction.js';
 export * from './untrusted.js';
-export * from './approvals.js';
 export * from './sandbox-kernel-tools.js';
 export * from './resilient-fetch.js';
 export * from './anthropic-messages-fetch.js';
@@ -12,7 +12,7 @@ export * from './oauth.js';
 export * from './adaptive-effort.js';
 export * from './gemini-decision-router.js';
 export * from './prompts.js';
-export * from './intelligent-ui-spec.js';
+export * from '@hi0/protocol/intelligent-ui';
 export * from './live-output.js';
 export * from './subtitle-style.js';
 export * from './system-voice.js';

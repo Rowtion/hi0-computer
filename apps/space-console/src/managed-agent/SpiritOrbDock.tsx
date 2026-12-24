@@ -1717,7 +1717,7 @@ export function SpiritOrbDock({
   );
 
   const handleSubmit = useCallback(
-    (ev?: React.FormEvent) => {
+    (ev?: React.SubmitEvent<HTMLFormElement>) => {
       ev?.preventDefault();
       submitWithMode();
     },
@@ -2545,6 +2545,7 @@ export function SpiritOrbDock({
                     voiceLevel={effectiveVoiceLevel}
                     liveVoiceActive={effectiveLiveVoiceActive}
                     voiceWakePulse={voiceWakePulseSeq}
+                    backdropOccluded={effectiveBackdropOccluded}
                   />
                 </button>
 
