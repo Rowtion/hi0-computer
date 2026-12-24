@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Badge, Button, RadioGroup, SegmentedControl } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { RollingNumber } from '../agent-island';
@@ -752,7 +752,7 @@ export function SettingsModal({
                                       onClick={() => void startInAppUpdate(updateInfo)}
                                     >
                                       {upBusy ? (
-                                        <motion.span
+                                        <m.span
                                           className="hi0-update-progress-btn__fill"
                                           initial={false}
                                           animate={{
@@ -958,7 +958,7 @@ export function SettingsModal({
 
                       <AnimatePresence initial={false}>
                         {clearBrowserConfirmOpen ? (
-                          <motion.div
+                          <m.div
                             key="inline-clear-browser-confirm"
                             className="hi0-macset__inline-confirm-wrap"
                             role="alertdialog"
@@ -1016,7 +1016,7 @@ export function SettingsModal({
                                 </Button>
                               </div>
                             </div>
-                          </motion.div>
+                          </m.div>
                         ) : null}
                       </AnimatePresence>
 
@@ -1078,7 +1078,7 @@ export function SettingsModal({
 
                       <AnimatePresence initial={false}>
                         {resetConfirmOpen ? (
-                          <motion.div
+                          <m.div
                             key="inline-reset-confirm"
                             className="hi0-macset__inline-confirm-wrap"
                             role="alertdialog"
@@ -1139,7 +1139,7 @@ export function SettingsModal({
                                 </Button>
                               </div>
                             </div>
-                          </motion.div>
+                          </m.div>
                         ) : null}
                       </AnimatePresence>
 

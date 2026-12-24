@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
-import { LayoutGroup, motion, useReducedMotion } from "motion/react";
+import { LayoutGroup, m, useReducedMotion } from "motion/react";
 import { motionTokens } from "../motion-tokens";
 import { RadioGroup } from "../radio-group/radio-group";
 import styles from "./segmented-control.module.css";
@@ -51,11 +51,11 @@ export default function SegmentedControl({ options, value, onValueChange, label,
   }, [value, reduced]);
 
   return <RadioGroup.Root className={`${styles.root} ${className ?? ""}`} value={value} onValueChange={onValueChange} aria-label={label} orientation="horizontal">
-    <LayoutGroup id={id}><motion.div ref={track} layoutScroll className={styles.track}>
+    <LayoutGroup id={id}><m.div ref={track} layoutScroll className={styles.track}>
       {options.map((option) => <RadioGroup.Item key={option.value} id={`${id}-${option.value}`} value={option.value} className={styles.button} data-value={option.value} onPointerEnter={onOptionIntent ? () => onOptionIntent(option.value) : undefined} onFocus={onOptionIntent ? () => onOptionIntent(option.value) : undefined}>
-        {value === option.value && <motion.span className={styles.selection} layoutId="selection" layoutDependency={value} transition={reduced ? { duration: 0 } : motionTokens.spring.morph} aria-hidden="true" />}
+        {value === option.value && <m.span className={styles.selection} layoutId="selection" layoutDependency={value} transition={reduced ? { duration: 0 } : motionTokens.spring.morph} aria-hidden="true" />}
         <span className={styles.label}>{option.label}{option.accessory}</span>
       </RadioGroup.Item>)}
-    </motion.div></LayoutGroup>
+    </m.div></LayoutGroup>
   </RadioGroup.Root>;
 }

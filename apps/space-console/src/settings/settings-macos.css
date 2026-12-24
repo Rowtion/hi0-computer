@@ -1635,7 +1635,7 @@
 .hi0-update-progress-btn[data-busy='true'] {
   background: color-mix(in srgb, var(--hi0-accent, #1868c4) 16%, var(--hi0-card, #ffffff));
   border-color: color-mix(in srgb, var(--hi0-accent, #1868c4) 32%, transparent);
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
   cursor: default;
 }
 
