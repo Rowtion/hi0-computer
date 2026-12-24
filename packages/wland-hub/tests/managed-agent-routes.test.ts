@@ -1428,4 +1428,187 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       ),
     );
   });
+
+  it('supports single-request POST /api/managed/sessions with initial prompt or ask, validates bad payloads without creating orphan sessions, and returns ManagedSessionDetail from POST /prompt', async () => {
+    const baseDataDir = makeTempDir('single-req-data');
+    const workspaceDir = makeTempDir('single-req-ws');
+    let persistedBeforeTurn = false;
+    let hubRef: Awaited<ReturnType<typeof createHubServer>> | null = null;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          // Verify the session and user message are already persisted before turn execution
+          const detailRes = await fetch(
+            `${hubRef!.url}/api/managed/sessions/${encodeURIComponent(ctx.sessionId)}`,
+            { headers: { 'X-Hi0-Session-Token': hubRef!.sessionToken } },
+          );
+          if (detailRes.ok) {
+            const detailBody = (await detailRes.json()) as {
+              session?: { messages?: Array<{ role: string; text: string }> };
+            };
+            persistedBeforeTurn = Boolean(
+              detailBody.session?.messages?.some(
+                (m) => m.role === 'user' && m.text === ctx.text,
+              ),
+            );
+          }
+          ctx.emitTextDelta('Atomic ');
+          ctx.emitTextDelta('response!');
+          return { text: 'Atomic response!', stopReason: 'end_turn' };
+        },
+        sidecarExecutor: async (ctx) => {
+          ctx.emitDelta('Instant sidecar answer.');
+          return { answer: 'Instant sidecar answer.' };
+        },
+      },
+    });
+    hubRef = hub;
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. Validation errors must return 400 and create 0 orphan sessions
+    const conflictRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: { text: 'Hi' }, ask: { text: 'What?' } }),
+    });
+    assert.equal(conflictRes.status, 400);
+    assert.equal(((await conflictRes.json()) as { code?: string }).code, 'CONFLICTING_INITIAL_ACTION');
+
+    const emptyPromptRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: { text: '   ' } }),
+    });
+    assert.equal(emptyPromptRes.status, 400);
+    assert.equal(((await emptyPromptRes.json()) as { code?: string }).code, 'EMPTY_PROMPT');
+
+    const emptyAskRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ ask: { text: '' } }),
+    });
+    assert.equal(emptyAskRes.status, 400);
+    assert.equal(((await emptyAskRes.json()) as { code?: string }).code, 'EMPTY_QUESTION');
+
+    const badModeRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: { text: 'Hello', mode: 'invalid_mode' } }),
+    });
+    assert.equal(badModeRes.status, 400);
+    assert.equal(((await badModeRes.json()) as { code?: string }).code, 'INVALID_INPUT_MODE');
+
+    const listAfterInvalid = (await (
+      await fetch(`${hub.url}/api/managed/sessions`, { headers: authHeaders })
+    ).json()) as { sessions?: Array<{ id: string }> } | Array<{ id: string }>;
+    const orphanCount = Array.isArray(listAfterInvalid)
+      ? listAfterInvalid.length
+      : (listAfterInvalid.sessions?.length ?? -1);
+    assert.equal(orphanCount, 0, 'Invalid requests must not create orphan sessions');
+
+    // 2. Open SSE before single-request prompt submission
+    const sse = await openSseReader(`${hub.url}/api/managed/events`, {
+      'X-Hi0-Session-Token': hub.sessionToken,
+    });
+    closers.push(async () => sse.destroy());
+
+    // 3. Single-request create + prompt
+    const createPromptRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        prompt: { text: 'Run atomic startup turn', mode: 'auto' },
+      }),
+    });
+    assert.equal(createPromptRes.status, 201);
+    const createPromptJson = (await createPromptRes.json()) as {
+      ok: boolean;
+      accepted: boolean;
+      mode: string;
+      session: {
+        id: string;
+        status: string;
+        messages: Array<{ id: string; role: string; text: string }>;
+      };
+    };
+    assert.equal(createPromptJson.ok, true);
+    assert.equal(createPromptJson.accepted, true);
+    assert.equal(createPromptJson.mode, 'prompt');
+    assert.ok(Array.isArray(createPromptJson.session.messages));
+    assert.ok(
+      createPromptJson.session.messages.some(
+        (m) => m.role === 'user' && m.text === 'Run atomic startup turn',
+      ),
+    );
+
+    const completedEv = (await sse.waitForEvent(
+      (ev) => ev.type === 'turn.completed' && ev.sessionId === createPromptJson.session.id,
+    )) as Extract<ManagedSessionEvent, { type: 'turn.completed' }>;
+    assert.equal(persistedBeforeTurn, true);
+    assert.equal(completedEv.message?.text, 'Atomic response!');
+
+    // 4. Subsequent POST /api/managed/sessions/:id/prompt also returns full ManagedSessionDetail
+    const secondPromptRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(createPromptJson.session.id)}/prompt`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'Follow-up turn', mode: 'prompt' }),
+      },
+    );
+    assert.equal(secondPromptRes.status, 200);
+    const secondPromptJson = (await secondPromptRes.json()) as {
+      ok: boolean;
+      accepted: boolean;
+      session: { messages: Array<{ role: string; text: string }> };
+    };
+    assert.equal(secondPromptJson.ok, true);
+    assert.equal(secondPromptJson.accepted, true);
+    assert.ok(Array.isArray(secondPromptJson.session.messages));
+    assert.ok(
+      secondPromptJson.session.messages.some(
+        (m) => m.role === 'user' && m.text === 'Follow-up turn',
+      ),
+    );
+    await sse.waitForEvent(
+      (ev) =>
+        ev.type === 'turn.completed' &&
+        ev.sessionId === createPromptJson.session.id &&
+        ev.seq > completedEv.seq,
+    );
+
+    // 5. Single-request create + ask
+    const createAskRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ask: { text: 'Quick sidecar question?' },
+      }),
+    });
+    assert.equal(createAskRes.status, 201);
+    const createAskJson = (await createAskRes.json()) as {
+      ok: boolean;
+      accepted: boolean;
+      mode: string;
+      queryId: string;
+      answer: string;
+      session: { id: string; messages: Array<{ role: string; text: string }> };
+    };
+    assert.equal(createAskJson.ok, true);
+    assert.equal(createAskJson.accepted, true);
+    assert.equal(createAskJson.mode, 'ask');
+    assert.ok(createAskJson.queryId);
+    assert.equal(createAskJson.answer, 'Instant sidecar answer.');
+    assert.ok(Array.isArray(createAskJson.session.messages));
+  });
 });

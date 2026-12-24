@@ -265,12 +265,14 @@ export type ManagedSessionEvent =
       message?: ManagedMessage;
       text?: string;
       stopReason?: string;
+      status?: ManagedSessionStatus;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.failed';
       error?: string;
       message?: string;
       cancelled?: boolean;
+      status?: ManagedSessionStatus;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.heartbeat';

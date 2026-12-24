@@ -1218,7 +1218,7 @@ export function createDurableManagedAgentBackend(
         answer: outcome.answer,
         durationMs: outcome.durationMs,
         ...(outcome.activeTurnId ? { activeTurnId: outcome.activeTurnId } : {}),
-        session: store.getSession(sessionId) ?? existing,
+        session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId) ?? existing,
       };
     },
 
@@ -1312,7 +1312,7 @@ export function createDurableManagedAgentBackend(
         return {
           accepted: true,
           mode: 'steer',
-          session: store.getSession(sessionId)!,
+          session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
         };
       }
 
@@ -1328,14 +1328,14 @@ export function createDurableManagedAgentBackend(
         return {
           accepted: true,
           mode: 'followup',
-          session: store.getSession(sessionId)!,
+          session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
         };
       }
 
       return {
         accepted: true,
         mode: 'prompt',
-        session: store.getSession(sessionId)!,
+        session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
       };
     },
 

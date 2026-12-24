@@ -635,12 +635,154 @@ export function createManagedAgentRouteController(
           });
           return true;
         }
+
+        const hasPrompt = body.prompt !== undefined && body.prompt !== null;
+        const hasAsk = body.ask !== undefined && body.ask !== null;
+        if (hasPrompt && hasAsk) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'CONFLICTING_INITIAL_ACTION',
+            error: 'Cannot specify both prompt and ask in the same session creation request.',
+          });
+          return true;
+        }
+
+        let initialPrompt:
+          | {
+              text: string;
+              mode: ManagedInputMode;
+              images?: ManagedPromptImageInput[];
+              autoRouteAsk?: boolean;
+              includeStageFrame?: boolean;
+            }
+          | undefined;
+
+        if (hasPrompt) {
+          const promptObj =
+            typeof body.prompt === 'string'
+              ? ({ text: body.prompt } as Record<string, unknown>)
+              : typeof body.prompt === 'object' && !Array.isArray(body.prompt)
+                ? (body.prompt as Record<string, unknown>)
+                : null;
+          if (!promptObj) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_PROMPT',
+              error: 'prompt must be a string or object.',
+            });
+            return true;
+          }
+          const text = typeof promptObj.text === 'string' ? promptObj.text : '';
+          const images = parseImagesInput(promptObj.images);
+          if (!text.trim() && !images) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_PROMPT',
+              error: 'text or images is required.',
+            });
+            return true;
+          }
+          const rawMode = promptObj.mode;
+          if (
+            rawMode !== undefined &&
+            (typeof rawMode !== 'string' || !VALID_INPUT_MODES.has(rawMode as ManagedInputMode))
+          ) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_INPUT_MODE',
+              error: 'mode must be one of "auto", "prompt", "steer", "followup", or "ask".',
+            });
+            return true;
+          }
+          initialPrompt = {
+            text,
+            mode: (rawMode as ManagedInputMode | undefined) ?? 'auto',
+            ...(images ? { images } : {}),
+            ...(promptObj.autoRouteAsk === true ? { autoRouteAsk: true } : {}),
+            ...(typeof promptObj.includeStageFrame === 'boolean'
+              ? { includeStageFrame: promptObj.includeStageFrame }
+              : {}),
+          };
+        }
+
+        let initialAsk:
+          | {
+              question: string;
+              images?: ManagedPromptImageInput[];
+              includeStageFrame?: boolean;
+            }
+          | undefined;
+
+        if (hasAsk) {
+          const askObj =
+            typeof body.ask === 'string'
+              ? ({ text: body.ask } as Record<string, unknown>)
+              : typeof body.ask === 'object' && !Array.isArray(body.ask)
+                ? (body.ask as Record<string, unknown>)
+                : null;
+          if (!askObj) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_ASK',
+              error: 'ask must be a string or object.',
+            });
+            return true;
+          }
+          const rawQuestion =
+            typeof askObj.text === 'string' && askObj.text.trim()
+              ? askObj.text
+              : typeof askObj.question === 'string'
+                ? askObj.question
+                : '';
+          if (!rawQuestion.trim()) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_QUESTION',
+              error: 'Non-empty text or question is required for ask.',
+            });
+            return true;
+          }
+          const images = parseImagesInput(askObj.images);
+          const includeStageFrame =
+            typeof askObj.includeStageFrame === 'boolean' ? askObj.includeStageFrame : undefined;
+          initialAsk = {
+            question: rawQuestion,
+            ...(images ? { images } : {}),
+            ...(includeStageFrame !== undefined ? { includeStageFrame } : {}),
+          };
+        }
+
         const session = host.createSession({
           ...(typeof body.title === 'string' ? { title: body.title } : {}),
           ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
           ...(isValidManagedProviderId(body.provider) ? { provider: body.provider } : {}),
           ...(typeof body.model === 'string' ? { model: body.model } : {}),
         });
+
+        if (initialPrompt) {
+          const submitted = await host.submitInput(session.id, initialPrompt.text, {
+            mode: initialPrompt.mode,
+            ...(initialPrompt.images ? { images: initialPrompt.images } : {}),
+            ...(initialPrompt.autoRouteAsk ? { autoRouteAsk: true } : {}),
+            ...(initialPrompt.includeStageFrame !== undefined
+              ? { includeStageFrame: initialPrompt.includeStageFrame }
+              : {}),
+          });
+          sendJson(res, 201, { ok: true, ...submitted });
+          return true;
+        }
+
+        if (initialAsk) {
+          const asked = await host.askSession(session.id, initialAsk.question, {
+            ...(initialAsk.images ? { images: initialAsk.images } : {}),
+            ...(initialAsk.includeStageFrame !== undefined
+              ? { includeStageFrame: initialAsk.includeStageFrame }
+              : {}),
+          });
+          sendJson(res, 201, { ...asked, ok: true });
+          return true;
+        }
+
         sendJson(res, 201, { ok: true, session });
       } catch (err) {
         sendErrorFromException(sendJson, res, err);

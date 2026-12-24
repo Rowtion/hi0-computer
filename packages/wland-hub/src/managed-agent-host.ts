@@ -246,7 +246,7 @@ export interface ManagedSubmitInputOptions {
 export interface ManagedSubmitInputResult {
   accepted: true;
   mode: 'prompt' | 'steer' | 'followup' | 'ask';
-  session: ManagedSessionSummary;
+  session: ManagedSessionDetail | ManagedSessionSummary;
   queryId?: string;
   question?: string;
   answer?: string;
@@ -2034,7 +2034,7 @@ function createDefaultInMemoryBackend(
         question: cleanQuestion,
         answer,
         durationMs,
-        session: toSummary(rec),
+        session: toDetail(rec),
       };
     },
     async submitInput(sessionId, text, options) {
@@ -2097,7 +2097,7 @@ function createDefaultInMemoryBackend(
           return {
             accepted: true,
             mode: 'followup',
-            session: toSummary(rec),
+            session: toDetail(rec),
           };
         }
 
@@ -2131,7 +2131,7 @@ function createDefaultInMemoryBackend(
         return {
           accepted: true,
           mode: 'steer',
-          session: toSummary(rec),
+          session: toDetail(rec),
         };
       }
 
@@ -2156,7 +2156,7 @@ function createDefaultInMemoryBackend(
       return {
         accepted: true,
         mode: 'prompt',
-        session: toSummary(rec),
+        session: toDetail(rec),
       };
     },
     async steerSession(sessionId, text) {
