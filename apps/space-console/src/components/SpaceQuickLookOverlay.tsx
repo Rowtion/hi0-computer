@@ -40,7 +40,7 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent, OverlayDialog, useLiveAnnouncer } from '../ui';
+import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
@@ -643,6 +643,12 @@ const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverl
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (deleteConfirmOpen) return;
+      const target = ev.target as HTMLElement | null;
+      const inTablist = Boolean(
+        target?.closest('[role="tablist"]') ||
+          document.activeElement?.closest('[role="tablist"]'),
+      );
+      if (inTablist) return;
       if (ev.key === 'ArrowLeft' && canStepPrev && onSelectPath) {
         ev.preventDefault();
         onSelectPath(browsableList[currentIdx - 1].rel);
@@ -1217,47 +1223,66 @@ const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverl
                       </div>
                     </div>
                   ) : activeSheet ? (
-                    <>
-                      {activeXlsxSheets && activeXlsxSheets.length > 1 ? (
-                        <div
+                    activeXlsxSheets && activeXlsxSheets.length > 1 ? (
+                      <Tabs.Root
+                        className="hi0-ql-sheet-root"
+                        value={String(Math.min(activeSheetIdx, activeXlsxSheets.length - 1))}
+                        onValueChange={(next) => setActiveSheetIdx(Number(next))}
+                      >
+                        <Tabs.List
                           className="hi0-ql-sheet-tabs"
-                          role="tablist"
                           aria-label={t('quickLook.sheetsAria')}
                         >
                           {activeXlsxSheets.map((sh, idx) => {
                             const selected = idx === Math.min(activeSheetIdx, activeXlsxSheets.length - 1);
                             return (
-                              <button
+                              <Tabs.Trigger
                                 key={`${sh.name}-${idx}`}
-                                type="button"
-                                role="tab"
-                                aria-selected={selected}
+                                value={String(idx)}
                                 className="hi0-ql-sheet-tab"
                                 data-active={selected || undefined}
-                                onClick={() => setActiveSheetIdx(idx)}
                               >
                                 {sh.name}
-                              </button>
+                              </Tabs.Trigger>
                             );
                           })}
-                        </div>
-                      ) : null}
-                      {activeSheet.rows.length > 0 ? (
-                        <SpreadsheetTableView
-                          sheet={activeSheet}
-                          truncatedLabel={
-                            activeSheet.truncatedRows || activeSheet.truncatedCols
-                              ? t('quickLook.sheetTruncated', {
-                                  rows: activeSheet.rows.length,
-                                  totalRows: activeSheet.totalRows,
-                                })
-                              : undefined
-                          }
-                        />
-                      ) : (
-                        <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
-                      )}
-                    </>
+                        </Tabs.List>
+                        <Tabs.Content
+                          value={String(Math.min(activeSheetIdx, activeXlsxSheets.length - 1))}
+                          className="hi0-ql-sheet-panel"
+                        >
+                          {activeSheet.rows.length > 0 ? (
+                            <SpreadsheetTableView
+                              sheet={activeSheet}
+                              truncatedLabel={
+                                activeSheet.truncatedRows || activeSheet.truncatedCols
+                                  ? t('quickLook.sheetTruncated', {
+                                      rows: activeSheet.rows.length,
+                                      totalRows: activeSheet.totalRows,
+                                    })
+                                  : undefined
+                              }
+                            />
+                          ) : (
+                            <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                          )}
+                        </Tabs.Content>
+                      </Tabs.Root>
+                    ) : activeSheet.rows.length > 0 ? (
+                      <SpreadsheetTableView
+                        sheet={activeSheet}
+                        truncatedLabel={
+                          activeSheet.truncatedRows || activeSheet.truncatedCols
+                            ? t('quickLook.sheetTruncated', {
+                                rows: activeSheet.rows.length,
+                                totalRows: activeSheet.totalRows,
+                              })
+                            : undefined
+                        }
+                      />
+                    ) : (
+                      <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                    )
                   ) : (
                     <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
                   )}

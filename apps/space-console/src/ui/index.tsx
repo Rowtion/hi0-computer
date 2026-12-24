@@ -43,6 +43,9 @@ export {
   type AnnounceOptions,
   type AnnouncePoliteness,
 } from "./live-announcer";
+export { Tabs } from "../components/arc/tabs/tabs";
+export { RadioGroup } from "../components/arc/radio-group/radio-group";
+export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
 export type {
   ExpandingSearchItem,
   ExpandingSearchProps,
@@ -103,13 +106,28 @@ export function PasswordField(props: ComponentProps<typeof BasePasswordField>) {
   );
 }
 
-export function Select(props: ComponentProps<typeof BaseSelect>) {
+function SelectField(props: ComponentProps<typeof BaseSelect>) {
   return (
     <div className="arc-ui">
       <BaseSelect {...props} />
     </div>
   );
 }
+
+const Select = Object.assign(SelectField, {
+  Root: BaseSelect.Root,
+  Trigger: BaseSelect.Trigger,
+  Value: BaseSelect.Value,
+  Icon: BaseSelect.Icon,
+  Portal: BaseSelect.Portal,
+  Content: BaseSelect.Content,
+  Viewport: BaseSelect.Viewport,
+  Item: BaseSelect.Item,
+  ItemText: BaseSelect.ItemText,
+  ItemIndicator: BaseSelect.ItemIndicator,
+});
+
+export { Select };
 
 export function Switch(props: ComponentProps<typeof BaseSwitch>) {
   return (

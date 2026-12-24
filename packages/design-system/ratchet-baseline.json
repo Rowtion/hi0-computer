@@ -6,14 +6,11 @@
       "rawButtons": 10,
       "rawInputs": 1
     },
-    "apps/space-console/src/SystemContextMenu.tsx": {
-      "rawButtons": 1
-    },
     "apps/space-console/src/WlandStage.tsx": {
       "rawButtons": 6
     },
     "apps/space-console/src/agent-island/ActivityTimeline.tsx": {
-      "rawButtons": 9
+      "rawButtons": 8
     },
     "apps/space-console/src/agent-island/AgentActivityDrawer.tsx": {
       "rawButtons": 11
@@ -52,7 +49,7 @@
       "rawButtons": 4
     },
     "apps/space-console/src/components/SpaceQuickLookOverlay.tsx": {
-      "rawButtons": 9
+      "rawButtons": 8
     },
     "apps/space-console/src/components/SpatialDeliverableCard.tsx": {
       "rawButtons": 22
@@ -150,7 +147,7 @@
       "pixelRadii": 13
     },
     "apps/space-console/src/onboarding/Hi0Onboarding.tsx": {
-      "rawButtons": 36,
+      "rawButtons": 34,
       "rawInputs": 2
     },
     "apps/space-console/src/onboarding/OnboardingByokBrainForm.tsx": {
@@ -182,7 +179,7 @@
       "rawButtons": 2
     },
     "apps/space-console/src/settings/SettingsModal.tsx": {
-      "rawButtons": 11
+      "rawButtons": 10
     },
     "apps/space-console/src/settings/WallpaperSettingsSection.tsx": {
       "rawButtons": 4,
