@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   createReadStream,
@@ -62,6 +62,12 @@ import {
   type DnsLookupFn,
 } from './egress-proxy.js';
 import {
+  attachServerErrorGuard,
+  guardProxySocket,
+  listenServerSafely,
+  spawnDetachedSafely,
+} from './emitter-lifecycle.js';
+import {
   installHi0Skill,
   removeHi0Skills,
   resolveBundledSkillSourceDir,
@@ -91,6 +97,12 @@ import {
   type HostMcpClientId,
 } from './host-mcp.js';
 import { shutdownJpegWorker } from './image-codec.js';
+import {
+  DEFAULT_TEARDOWN_STEP_TIMEOUT_MS,
+  runIsolatedTeardown,
+  sanitizeDegradedMessage,
+  type DegradedSubsystemEntry,
+} from './lifecycle.js';
 import { shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
@@ -371,6 +383,7 @@ export type VmController = McpVmController & {
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
+  getCachedVmRunning?: () => boolean | undefined;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
@@ -406,7 +419,11 @@ export interface HubServerOptions {
   autoYieldOnAgentTask?: boolean;
   /** Idle grace period (ms) before external MCP AGENT_CONTROL auto-yields back to unlocked Idle state. */
   externalAgentIdleYieldMs?: number;
+  /** Idle timeout (ms) before ShadowCompositor auto-disconnects when no tools or MCP viewers are active (default 45_000). */
+  shadowIdleDisconnectMs?: number;
   vm?: VmController;
+  /** Optional initial VM running-state snapshot from startup probing (avoids redundant vm.status() CLI probe when known). */
+  initialVmRunning?: boolean;
   bootstrap?: RuntimeBootstrapManager;
   appleContainerInstaller?: AppleContainerInstaller;
   /** Optional pinned Chrome for Testing installer (enabled in production CLI; omitted in hermetic tests). */
@@ -417,6 +434,12 @@ export interface HubServerOptions {
   checkForUpdate?: typeof checkForHi0Update;
   /** Optional Host GPU Browser override (pass null to force container-wayland fallback in tests). */
   hostBrowser?: HostBrowserLike | null;
+  /** Optional HostEgressProxy override (used in isolated tests). */
+  egressProxy?: HostEgressProxy;
+  /** Optional orphaned host browser reaper override (used in isolated tests). */
+  reapOrphanedHostBrowserImpl?: typeof reapOrphanedHostBrowser;
+  /** Optional per-step timeout (ms) for awaited teardown steps in `close()` (defaults to 500ms). */
+  closeStepTimeoutMs?: number;
   /** Test-only override enabling loopback targets on HostEgressProxy. */
   allowLoopbackEgressForTest?: boolean;
   /** Test-only DNS lookup override on HostEgressProxy. */
@@ -790,7 +813,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
     activeCodeModeAborts.clear();
   };
-  let mcpAppLiveRef: ReturnType<typeof createMcpAppLiveController> | null = null;
   let shadowRef: ShadowCompositor | undefined;
   const autoYieldOnAgentTask = options.autoYieldOnAgentTask ?? false;
   let seq = 0;
@@ -847,6 +869,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
   const recentMcpClients = new Map<string, number>();
   const activeMcpConsoleSockets = new Set<WebSocket>();
+  const activeMcpViewerDisplaySockets = new Set<WebSocket>();
+  const countOpenSockets = (sockets: Set<WebSocket>): number => {
+    let count = 0;
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        count += 1;
+      } else if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+        sockets.delete(ws);
+      }
+    }
+    return count;
+  };
+  const getActiveMcpViewerCount = (): number =>
+    countOpenSockets(activeMcpConsoleSockets) + countOpenSockets(activeMcpViewerDisplaySockets);
   const sessionTracker = new ActivitySessionTracker();
 
   const controlCoordinator = createControlCoordinator({
@@ -856,8 +892,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     initialControlLocked: options.initialControlLocked,
     autoYieldOnAgentTask,
     getShadow: () => shadowRef,
-    getActiveMcpAppViewerCount: () =>
-      activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getActiveMcpAppViewerCount: () => getActiveMcpViewerCount(),
     getSessionTracker: () => sessionTracker,
     setGuestClipboard: options.vm?.setGuestClipboard
       ? (text) => options.vm!.setGuestClipboard!(text)
@@ -1088,11 +1123,28 @@ export async function createHubServer(options: HubServerOptions = {}) {
   currentTheme = systemPreferences.theme ?? null;
   currentThemePreference = systemPreferences.themePreference ?? null;
   let appliedQuota = { ...systemPreferences.resourceQuota };
+  const degradedSubsystemsMap = new Map<string, DegradedSubsystemEntry>();
+  const getDegradedSubsystems = (): DegradedSubsystemEntry[] =>
+    Array.from(degradedSubsystemsMap.values());
+  const recordDegradedStartup = (subsystem: string, err: unknown): string => {
+    const message = sanitizeDegradedMessage(err);
+    degradedSubsystemsMap.set(subsystem, { subsystem, message });
+    console.warn(
+      `[hi0-hub] startup subsystem degraded ${JSON.stringify({
+        event: 'startup_subsystem_degraded',
+        subsystem,
+        error: message,
+      })}`,
+    );
+    return message;
+  };
+
   let lastEgressStatus: NetworkEgressApplyStatus = {
-    ok: true,
+    ok: false,
     firewallActive: false,
     mode: systemPreferences.network.mode,
     allowedDomains: [...systemPreferences.network.allowedDomains],
+    error: 'Egress proxy initializing',
   };
   options.vm?.setResourceQuota?.({
     cpus: systemPreferences.resourceQuota.cpuCores,
@@ -1153,28 +1205,30 @@ export async function createHubServer(options: HubServerOptions = {}) {
     isAllowedHostBrowserDevPortUrl(u) ||
     isAllowedHostBrowserOAuthCallbackUrl(u);
 
-  const egressProxy = new HostEgressProxy({
-    getPolicy: () => ({
-      mode: systemPreferences.network.mode,
-      allowedDomains: systemPreferences.network.allowedDomains,
-    }),
-    allowLoopbackForTest: options.allowLoopbackEgressForTest,
-    lookupImpl: options.egressProxyLookupImpl,
-    browserLoopbackAllow: (req) =>
-      workspacePreview.isAllowedBrowserLoopbackRequest(req) ||
-      isAllowedHostBrowserDevPortUrl(req.url),
-    browserLoopbackRewrite: (req) => {
-      const hubPort = actualPort ?? port;
-      if (!hubPort || hubPort <= 0) return null;
-      if (!isAllowedHostBrowserOAuthCallbackUrl(req.url)) return null;
-      return {
-        dialHost: '127.0.0.1',
-        dialPort: hubPort,
-        forwardHostHeader: `${req.port}.hi0.localhost:${hubPort}`,
-        stripOrigin: true,
-      };
-    },
-  });
+  const egressProxy =
+    options.egressProxy ??
+    new HostEgressProxy({
+      getPolicy: () => ({
+        mode: systemPreferences.network.mode,
+        allowedDomains: systemPreferences.network.allowedDomains,
+      }),
+      allowLoopbackForTest: options.allowLoopbackEgressForTest,
+      lookupImpl: options.egressProxyLookupImpl,
+      browserLoopbackAllow: (req) =>
+        workspacePreview.isAllowedBrowserLoopbackRequest(req) ||
+        isAllowedHostBrowserDevPortUrl(req.url),
+      browserLoopbackRewrite: (req) => {
+        const hubPort = actualPort ?? port;
+        if (!hubPort || hubPort <= 0) return null;
+        if (!isAllowedHostBrowserOAuthCallbackUrl(req.url)) return null;
+        return {
+          dialHost: '127.0.0.1',
+          dialPort: hubPort,
+          forwardHostHeader: `${req.port}.hi0.localhost:${hubPort}`,
+          stripOrigin: true,
+        };
+      },
+    });
 
   const vmRuntimeForGateway: VmRuntimeKind =
     options.vm?.runtime ??
@@ -1459,8 +1513,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const shadow = options.vm
     ? new ShadowCompositor({
         upstreamWsUrl: upstreamDisplayWsUrl,
-        isBusy: () =>
-          getActiveExternalAgentTools() > 0 || (mcpAppLiveRef?.activeViewerCount() ?? 0) > 0,
+        idleDisconnectMs: options.shadowIdleDisconnectMs,
+        isBusy: () => getActiveExternalAgentTools() > 0 || getActiveMcpViewerCount() > 0,
       })
     : undefined;
   shadowRef = shadow;
@@ -1887,7 +1941,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         kind: 'review',
         reason: takeoverReason,
       });
-      if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
+      if (getActiveMcpViewerCount() === 0) {
         shadow?.disconnect();
       }
       seq += 1;
@@ -2007,7 +2061,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }));
       },
       onTakeoverRequested: (takeoverReq) => {
-        if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
+        if (getActiveMcpViewerCount() === 0) {
           shadow?.disconnect();
         }
         const snap = arbiter.getSnapshot();
@@ -2102,8 +2156,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         });
       }
     },
-    getLiveViewerCount: () =>
-      activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getLiveViewerCount: () => getActiveMcpViewerCount(),
     onRequestShellWindowWake: notifyShellWindowWake,
   });
 
@@ -2178,7 +2231,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     grantStore: mcpViewerGrants,
     getHttpOrigin: getMcpAppHttpOrigin,
   });
-  mcpAppLiveRef = mcpAppLive;
 
   const getMcpAppExtraFrameOrigins = (): string[] => {
     const previewOrigin = workspacePreview.getOrigin();
@@ -2896,8 +2948,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     // Public unauthenticated readiness/health probes (zero secrets)
     if (req.method === 'GET' && url.pathname === '/api/health') {
+      const degradedSubsystems = getDegradedSubsystems();
       sendJson(res, 200, {
         ok: true,
+        degraded: degradedSubsystems.length > 0,
+        degradedSubsystems,
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
       });
@@ -2971,8 +3026,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
         return vm;
       })();
+      const degradedSubsystems = getDegradedSubsystems();
       sendJson(res, 200, {
         ok: true,
+        degraded: degradedSubsystems.length > 0,
+        degradedSubsystems,
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
         spaceInitialized: Boolean(currentSpaceState.initialized),
@@ -3623,12 +3681,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
         for (const exePath of winExes) {
           if (!existsSync(exePath)) continue;
           try {
-            const child = spawn(exePath, [], {
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: false,
-            });
-            child.unref();
+            spawnDetachedSafely(
+              exePath,
+              [],
+              {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: false,
+              },
+              {
+                subsystem: 'hub-server',
+                operation: 'mcp-client-open.exe',
+                detail: `clientId=${clientId}`,
+              },
+            );
             openedApp = exePath;
             break;
           } catch {
@@ -3642,12 +3708,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
           );
           if (pfn) {
             try {
-              const child = spawn('explorer.exe', [`shell:AppsFolder\\${pfn}!App`], {
-                detached: true,
-                stdio: 'ignore',
-                windowsHide: true,
-              });
-              child.unref();
+              spawnDetachedSafely(
+                'explorer.exe',
+                [`shell:AppsFolder\\${pfn}!App`],
+                {
+                  detached: true,
+                  stdio: 'ignore',
+                  windowsHide: true,
+                },
+                {
+                  subsystem: 'hub-server',
+                  operation: 'mcp-client-open.store-app',
+                  detail: `clientId=${clientId}`,
+                },
+              );
               openedApp = pfn;
             } catch {
               // Fall through to manual guidance
@@ -4436,6 +4510,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
+  attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
+  attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });
+  attachServerErrorGuard(activityWss, { subsystem: 'hub-server', operation: 'wss.activity' });
+  attachServerErrorGuard(hostBrowserWss, {
+    subsystem: 'hub-server',
+    operation: 'wss.host-browser',
+  });
+
   activityWss.on('connection', (ws) => {
     ws.on('error', () => {
       activityClients.delete(ws);
@@ -4629,8 +4711,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
   managedLiveWsRef = managedLiveWs;
 
   httpServer.on('upgrade', (req, socket, head) => {
-    socket.on('error', () => {
-      // Prevent unhandled socket errors from crashing Hub
+    guardProxySocket(socket, {
+      subsystem: 'hub-server',
+      operation: 'http-upgrade',
     });
     // Route WebSocket upgrades (e.g. Vite / Next.js HMR) for `<name|port>.hi0.localhost` directly to guest dev server
     const portlessTarget = parsePortlessHost(req.headers.host);
@@ -4708,6 +4791,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
         if (isReadOnlyViewer) {
           displaySocketReadOnly.set(ws, true);
         }
+        if (wsAuth.kind === 'viewer') {
+          activeMcpViewerDisplaySockets.add(ws);
+          const detachViewerDisplay = () => {
+            activeMcpViewerDisplaySockets.delete(ws);
+          };
+          ws.on('close', detachViewerDisplay);
+          ws.on('error', detachViewerDisplay);
+        }
         displayWss.emit('connection', ws, req);
       });
       return;
@@ -4735,9 +4826,35 @@ export async function createHubServer(options: HubServerOptions = {}) {
     socket.destroy();
   });
 
-  await new Promise<void>((resolveListen) => {
-    httpServer.listen(port, host, resolveListen);
-  });
+  try {
+    await listenServerSafely(httpServer, port, host, {
+      subsystem: 'hub-server',
+      operation: 'http-server',
+    });
+  } catch (err) {
+    hubSharedCapabilities.timerManager.dispose();
+    await managedLiveWs.close().catch(() => undefined);
+    await connectorSubsystem.close().catch(() => undefined);
+    managedAgentRoutes.close();
+    await managedAgentHost.close().catch(() => undefined);
+    osUsers.close();
+    await hostBrowserRoutes.close().catch(() => undefined);
+    try {
+      options.vm?.closeShellDispatcher?.();
+    } catch {
+      // Best-effort cleanup on bind failure
+    }
+    controlCoordinator.dispose();
+    shellRuns.dispose();
+    mcpRuntime.close();
+    await devPortProxy.close().catch(() => undefined);
+    displayMux.close();
+    controlWss.close();
+    displayWss.close();
+    activityWss.close();
+    hostBrowserWss.close();
+    throw err;
+  }
 
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
@@ -4759,27 +4876,112 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
   if (options.hostBrowser === undefined) {
-    await reapOrphanedHostBrowser(hostBrowserProfileDir).catch(() => null);
+    const reapFn = options.reapOrphanedHostBrowserImpl ?? reapOrphanedHostBrowser;
+    try {
+      await reapFn(hostBrowserProfileDir);
+    } catch (err) {
+      recordDegradedStartup('reapOrphanedHostBrowser', err);
+    }
   }
-  await egressProxy.start().catch(() => null);
-  await egressProxy.startBrowserListener().catch(() => null);
+
+  const egressProxyStartupErrors: string[] = [];
+  try {
+    await egressProxy.start();
+  } catch (err) {
+    egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.start', err));
+  }
+  try {
+    await egressProxy.startBrowserListener();
+  } catch (err) {
+    egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.startBrowserListener', err));
+  }
+
+  if (egressProxyStartupErrors.length > 0) {
+    lastEgressStatus = {
+      ok: false,
+      firewallActive: false,
+      mode: systemPreferences.network.mode,
+      allowedDomains: [...systemPreferences.network.allowedDomains],
+      error: egressProxyStartupErrors.join('; '),
+    };
+  } else {
+    lastEgressStatus = {
+      ok: true,
+      firewallActive: false,
+      mode: systemPreferences.network.mode,
+      allowedDomains: [...systemPreferences.network.allowedDomains],
+    };
+  }
+
   if (options.vm) {
-    const gwEndpoint = await resolveContainerEgressEndpoint().catch(() => null);
+    let gwEndpoint: ContainerEgressProxyEndpoint | null = null;
+    try {
+      gwEndpoint = await resolveContainerEgressEndpoint();
+    } catch (err) {
+      const msg = recordDegradedStartup('resolveContainerEgressEndpoint', err);
+      lastEgressStatus = {
+        ...lastEgressStatus,
+        ok: false,
+        error: lastEgressStatus.ok ? msg : `${lastEgressStatus.error}; ${msg}`,
+      };
+    }
     if (gwEndpoint) {
       options.vm.setEgressProxyEndpoint?.(gwEndpoint);
     }
     if (options.vm.applyNetworkEgressPolicy) {
-      const st = await options.vm.status().catch(() => null);
-      if (st?.vmRunning === true) {
-        await applyAndRecordEgressPolicy({
-          mode: systemPreferences.network.mode,
-          allowedDomains: systemPreferences.network.allowedDomains,
-        }).catch(() => undefined);
+      const knownRunning =
+        options.initialVmRunning !== undefined
+          ? options.initialVmRunning
+          : options.vm.getCachedVmRunning?.();
+      let st: Awaited<ReturnType<VmController['status']>> | null = null;
+      if (knownRunning === undefined) {
+        try {
+          st = await options.vm.status();
+        } catch (err) {
+          recordDegradedStartup('options.vm.status', err);
+        }
+      }
+      if (knownRunning === true || st?.vmRunning === true) {
+        try {
+          const applyStatus = await applyAndRecordEgressPolicy({
+            mode: systemPreferences.network.mode,
+            allowedDomains: systemPreferences.network.allowedDomains,
+          });
+          if (!applyStatus.ok) {
+            const msg = recordDegradedStartup(
+              'applyAndRecordEgressPolicy',
+              applyStatus.error ?? 'Failed to apply network egress policy',
+            );
+            lastEgressStatus = {
+              ...applyStatus,
+              ok: false,
+              error: msg,
+            };
+          } else if (egressProxyStartupErrors.length > 0) {
+            lastEgressStatus = {
+              ...applyStatus,
+              ok: false,
+              error: egressProxyStartupErrors.join('; '),
+            };
+          }
+        } catch (err) {
+          const msg = recordDegradedStartup('applyAndRecordEgressPolicy', err);
+          lastEgressStatus = {
+            ok: false,
+            firewallActive: false,
+            mode: systemPreferences.network.mode,
+            allowedDomains: [...systemPreferences.network.allowedDomains],
+            error: msg,
+            appliedAt: Date.now(),
+          };
+        }
       }
     }
   }
 
   void getOrCreateCodeModeDispatcher()?.warmup();
+
+  let closePromise: Promise<void> | null = null;
 
   return {
     host,
@@ -4795,39 +4997,113 @@ export async function createHubServer(options: HubServerOptions = {}) {
     connectors: connectorSubsystem,
     syncStaleMcpClients,
     syncExternalAgentAccess,
-    async close() {
-      hubSharedCapabilities.timerManager.dispose();
-      await managedLiveWs.close();
-      await connectorSubsystem.close();
-      managedAgentRoutes.close();
-      await managedAgentHost.close();
-      osUsers.close();
-      await hostBrowserRoutes.close();
-      await workspacePreview.close();
-      await egressProxy.stop();
-      abortActiveCodeModeRuns();
-      codeModeDispatcher?.close();
-      options.vm?.closeShellDispatcher?.();
-      controlCoordinator.dispose();
-      cancelAllPendingFolderLinkRequests('Hub server closing', false);
-      shellRuns.dispose();
-      mcpRuntime.close();
-      await devPortProxy.close();
-      shadow?.disconnect();
-      shutdownJpegWorker();
-      shutdownPngWorker();
-      displayMux.close();
-      for (const client of controlClients) client.close();
-      for (const client of activityClients) client.close();
-      controlWss.close();
-      displayWss.close();
-      activityWss.close();
-      hostBrowserWss.close();
-      httpServer.closeIdleConnections?.();
-      httpServer.closeAllConnections?.();
-      await new Promise<void>((resolveClose, rejectClose) => {
-        httpServer.close((err) => (err ? rejectClose(err) : resolveClose()));
-      });
+    close() {
+      if (!closePromise) {
+        closePromise = runIsolatedTeardown(
+          [
+            {
+              name: 'timerManager.dispose',
+              run: () => hubSharedCapabilities.timerManager.dispose(),
+            },
+            { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
+            { name: 'connectorSubsystem.close', run: () => connectorSubsystem.close() },
+            { name: 'managedAgentRoutes.close', run: () => managedAgentRoutes.close() },
+            { name: 'managedAgentHost.close', run: () => managedAgentHost.close() },
+            { name: 'osUsers.close', run: () => osUsers.close() },
+            { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
+            { name: 'workspacePreview.close', run: () => workspacePreview.close() },
+            { name: 'egressProxy.stop', run: () => egressProxy.stop() },
+            { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
+            { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
+            { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },
+            { name: 'controlCoordinator.dispose', run: () => controlCoordinator.dispose() },
+            {
+              name: 'cancelAllPendingFolderLinkRequests',
+              run: () => cancelAllPendingFolderLinkRequests('Hub server closing', false),
+            },
+            { name: 'shellRuns.dispose', run: () => shellRuns.dispose() },
+            { name: 'mcpRuntime.close', run: () => mcpRuntime.close() },
+            { name: 'devPortProxy.close', run: () => devPortProxy.close() },
+            { name: 'shadow.disconnect', run: () => shadow?.disconnect() },
+            { name: 'shutdownJpegWorker', run: () => shutdownJpegWorker() },
+            { name: 'shutdownPngWorker', run: () => shutdownPngWorker() },
+            { name: 'displayMux.close', run: () => displayMux.close() },
+            {
+              name: 'controlClients.close',
+              run: () => {
+                let firstErr: unknown = null;
+                for (const client of controlClients) {
+                  try {
+                    client.close();
+                  } catch (err) {
+                    if (!firstErr) firstErr = err;
+                  }
+                }
+                if (firstErr) throw firstErr;
+              },
+            },
+            {
+              name: 'activityClients.close',
+              run: () => {
+                let firstErr: unknown = null;
+                for (const client of activityClients) {
+                  try {
+                    client.close();
+                  } catch (err) {
+                    if (!firstErr) firstErr = err;
+                  }
+                }
+                if (firstErr) throw firstErr;
+              },
+            },
+            {
+              name: 'controlWss.close',
+              run: () => {
+                controlWss.close();
+              },
+            },
+            {
+              name: 'displayWss.close',
+              run: () => {
+                displayWss.close();
+              },
+            },
+            {
+              name: 'activityWss.close',
+              run: () => {
+                activityWss.close();
+              },
+            },
+            {
+              name: 'hostBrowserWss.close',
+              run: () => {
+                hostBrowserWss.close();
+              },
+            },
+            {
+              name: 'httpServer.closeIdleConnections',
+              run: () => {
+                httpServer.closeIdleConnections?.();
+              },
+            },
+            {
+              name: 'httpServer.closeAllConnections',
+              run: () => {
+                httpServer.closeAllConnections?.();
+              },
+            },
+            {
+              name: 'httpServer.close',
+              run: () =>
+                new Promise<void>((resolveClose, rejectClose) => {
+                  httpServer.close((err) => (err ? rejectClose(err) : resolveClose()));
+                }),
+            },
+          ],
+          { stepTimeoutMs: options.closeStepTimeoutMs ?? DEFAULT_TEARDOWN_STEP_TIMEOUT_MS },
+        );
+      }
+      return closePromise;
     },
   };
 }

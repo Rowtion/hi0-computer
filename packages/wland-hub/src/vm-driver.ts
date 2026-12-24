@@ -1,20 +1,26 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  createReadStream,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import {
   buildHostToolEnv,
+  execHostCommand,
   getDefaultBaseDataDir,
   getDefaultGuestArch,
   killProcessTree,
@@ -40,6 +46,8 @@ import {
 } from './network-egress.js';
 import {
   buildGuestCapLockedUserExecArgs,
+  buildGuestShellKillArgv,
+  buildGuestTrackedShellArgv,
   DEFAULT_WSL_CGROUP_PATH,
   GUEST_SETPRIV_ARGS,
   GUEST_USER_HOME,
@@ -148,84 +156,6 @@ const ENSURE_CLEAN_SHELL_PROMPT_PY = [
 ].join('\n');
 
 const APP_ID_SAFE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-
-const execFileAsync = promisify(execFile);
-
-/**
- * Spawn a child process and pipe a UTF-8 script/payload via stdin so large
- * scripts (such as `HI0_EGRESS_FIREWALL_APPLY_PY`) never approach Windows
- * `CreateProcessW`'s 32,767-character command-line limit when invoking `wsl.exe`.
- */
-function runProcessWithStdin(
-  command: string,
-  args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; stdin: string; timeoutMs: number; maxBufferBytes: number },
-): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(command, args, {
-      env: options.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    let settled = false;
-    let timedOut = false;
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) {
-        rejectPromise(err);
-      } else {
-        resolvePromise({
-          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-          stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        });
-      }
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child);
-      finish(new Error(`Command timed out after ${options.timeoutMs}ms`));
-    }, options.timeoutMs);
-    timer.unref?.();
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes < options.maxBufferBytes) {
-        const remaining = options.maxBufferBytes - stdoutBytes;
-        stdoutChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
-      }
-      stdoutBytes += chunk.length;
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes < options.maxBufferBytes) {
-        const remaining = options.maxBufferBytes - stderrBytes;
-        stderrChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
-      }
-      stderrBytes += chunk.length;
-    });
-    child.on('error', (err) => finish(err));
-    child.on('close', (code) => {
-      if (timedOut) return;
-      const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
-      if (code !== 0) {
-        finish(new Error(stderrText || `Command exited with code ${code ?? 'null'}`));
-        return;
-      }
-      finish();
-    });
-
-    child.stdin?.on('error', () => {
-      // Ignore async EPIPE if the child exits before draining all stdin
-    });
-    child.stdin?.end(options.stdin, 'utf8');
-  });
-}
 
 export interface GuestAppInfo {
   id: string;
@@ -458,6 +388,11 @@ export interface GuestPythonSpawnOptions {
   interactive?: boolean;
 }
 
+export interface GuestRootSpawnOptions {
+  cwd?: string;
+  interactive?: boolean;
+}
+
 export interface VmStatus {
   runtime: VmRuntimeKind;
   vmName: string;
@@ -516,6 +451,8 @@ export interface VmDriverOptions {
    * Optional override for `/run/hi0-proxy.env` path read by the guest shell dispatcher (for tests).
    */
   shellDispatcherProxyEnvPath?: string;
+  /** Short-lived TTL (ms) for per-boot readiness and running-state probe caching (default: 5000ms). */
+  probeCacheTtlMs?: number;
 }
 
 export const DEFAULT_APPS: GuestAppInfo[] = [
@@ -662,8 +599,8 @@ export abstract class BaseHttpGuestVmDriver {
   readonly guestArch: GuestArch;
   readonly vmName: string;
   readonly image: string;
-  readonly displayPort: number;
-  readonly launcherPort: number;
+  displayPort: number;
+  launcherPort: number;
   memory: string;
   readonly shmSize: string;
   cpus: number;
@@ -676,6 +613,14 @@ export abstract class BaseHttpGuestVmDriver {
   readonly appsDir: string;
   readonly userStateDir: string;
   readonly localMode: boolean;
+
+  private static readonly DEFAULT_PROBE_CACHE_TTL_MS = 5_000;
+  protected readonly probeCacheTtlMs: number;
+  private engineDiagnosticsCache: { value: EngineDiagnostics; expiresAt: number } | null = null;
+  private pendingEngineDiagnostics: Promise<EngineDiagnostics> | null = null;
+  private systemStartedCache: { expiresAt: number } | null = null;
+  private pendingSystemStarted: Promise<void> | null = null;
+  private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
 
   protected appliedCpus: number;
   protected appliedMemory: string;
@@ -697,6 +642,10 @@ export abstract class BaseHttpGuestVmDriver {
       osCpus().length || 4,
       Math.round(osTotalmem() / 1024 ** 3) || 8,
     );
+    this.probeCacheTtlMs =
+      typeof options.probeCacheTtlMs === 'number' && Number.isFinite(options.probeCacheTtlMs)
+        ? Math.max(0, options.probeCacheTtlMs)
+        : BaseHttpGuestVmDriver.DEFAULT_PROBE_CACHE_TTL_MS;
     this.vmName = options.vmName ?? 'hi0-computer';
     this.image = options.image ?? 'hi0-runtime:v1';
     this.guestArch = options.guestArch ?? getDefaultGuestArch();
@@ -885,8 +834,56 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
+  setMappedPorts(displayPort: number, launcherPort: number): void {
+    if (Number.isInteger(displayPort) && displayPort > 0) {
+      this.displayPort = displayPort;
+    }
+    if (Number.isInteger(launcherPort) && launcherPort > 0) {
+      this.launcherPort = launcherPort;
+    }
+  }
+
+  protected isProbeCacheFresh(expiresAt: number): boolean {
+    return this.probeCacheTtlMs > 0 && Date.now() < expiresAt;
+  }
+
+  protected markEngineReady(): void {
+    if (this.probeCacheTtlMs <= 0) return;
+    const expiresAt = Date.now() + this.probeCacheTtlMs;
+    this.engineDiagnosticsCache = { value: { available: true }, expiresAt };
+    this.systemStartedCache = { expiresAt };
+  }
+
+  protected setCachedVmRunning(running: boolean): void {
+    if (this.probeCacheTtlMs <= 0) return;
+    this.vmRunningCache = { value: running, expiresAt: Date.now() + this.probeCacheTtlMs };
+  }
+
+  getCachedVmRunning(): boolean | undefined {
+    if (this.vmRunningCache && this.isProbeCacheFresh(this.vmRunningCache.expiresAt)) {
+      return this.vmRunningCache.value;
+    }
+    return undefined;
+  }
+
+  isEngineKnownActive(): boolean {
+    return Boolean(
+      this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt),
+    );
+  }
+
+  invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
+    this.vmRunningCache = null;
+    if (!opts?.keepEngine) {
+      this.engineDiagnosticsCache = null;
+      this.pendingEngineDiagnostics = null;
+      this.systemStartedCache = null;
+      this.pendingSystemStarted = null;
+    }
+  }
+
   abstract checkContainerCli(): Promise<boolean>;
-  abstract ensureSystemStarted(signal?: AbortSignal): Promise<void>;
+  protected abstract ensureSystemStartedUncached(signal?: AbortSignal): Promise<void>;
   abstract hasImage(imageRef?: string): Promise<boolean>;
   abstract loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
   abstract isVmRunning(): Promise<boolean>;
@@ -898,11 +895,26 @@ export abstract class BaseHttpGuestVmDriver {
   protected abstract restartGuestUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
   protected abstract removeStoppedGuestUnlocked(): Promise<void>;
-  protected abstract buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec;
+  protected abstract buildShellExecSpec(
+    command: string,
+    resolvedCwd: string,
+    execToken?: string,
+  ): GuestExecSpec;
+  protected buildShellKillExecSpec(_execToken: string): GuestExecSpec | null {
+    return null;
+  }
+  protected canUsePersistentShellDispatcher(): boolean {
+    return false;
+  }
+  protected shellPostKillGraceMs = 2_000;
   protected abstract buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec;
   abstract buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
+  ): GuestExecSpec;
+  abstract buildGuestRootSpawnSpec(
+    argv: readonly string[],
+    options?: GuestRootSpawnOptions,
   ): GuestExecSpec;
 
   setEgressProxyEndpoint(endpoint: ContainerEgressProxyEndpoint | null): void {
@@ -1021,52 +1033,28 @@ export abstract class BaseHttpGuestVmDriver {
     const hasStdin = opts.stdin !== undefined;
     try {
       if (this.localMode) {
-        if (hasStdin) {
-          const { stdout, stderr } = await runProcessWithStdin(argv[0]!, argv.slice(1), {
-            env: this.env(),
-            stdin: opts.stdin!,
-            timeoutMs,
-            maxBufferBytes,
-          });
-          return { ok: true, exitCode: 0, stdout, stderr };
-        }
-        const { stdout, stderr } = await execFileAsync(argv[0]!, argv.slice(1), {
+        const { stdout, stderr } = await execHostCommand(argv[0]!, argv.slice(1), {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: maxBufferBytes,
-        });
-        return {
-          ok: true,
-          exitCode: 0,
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-        };
-      }
-      const pythonArgs =
-        argv[0] === 'python3'
-          ? argv.slice(1)
-          : ['-c', 'import os,sys; os.execvp(sys.argv[1], sys.argv[1:])', ...argv];
-      const spec = this.buildGuestPythonSpawnSpec(pythonArgs, {
-        cwd: '/',
-        user: 'root',
-        interactive: hasStdin,
-      });
-      if (hasStdin) {
-        const { stdout, stderr } = await runProcessWithStdin(spec.command, spec.args, {
-          env: spec.env ?? this.env(),
-          stdin: opts.stdin!,
-          timeoutMs,
-          maxBufferBytes,
+          ...(hasStdin ? { stdin: opts.stdin } : {}),
         });
         return { ok: true, exitCode: 0, stdout, stderr };
       }
-      const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
+      const rootArgv =
+        argv[0] === 'python3' && argv[1] !== '-I' ? ['python3', '-I', ...argv.slice(1)] : argv;
+      const spec = this.buildGuestRootSpawnSpec(rootArgv, {
+        cwd: '/',
+        interactive: hasStdin,
+      });
+      const { stdout, stderr } = await execHostCommand(spec.command, spec.args, {
         env: spec.env ?? this.env(),
         timeout: timeoutMs,
         maxBuffer: maxBufferBytes,
         windowsHide: true,
+        ...(hasStdin ? { stdin: opts.stdin } : {}),
       });
-      return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+      return { ok: true, exitCode: 0, stdout, stderr };
     } catch (err) {
       const e = err as {
         code?: number | string;
@@ -1083,9 +1071,105 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
-  async getEngineDiagnostics(): Promise<EngineDiagnostics> {
+  protected async probeEngineDiagnostics(): Promise<EngineDiagnostics> {
     const available = await this.checkContainerCli();
     return { available };
+  }
+
+  async getEngineDiagnostics(): Promise<EngineDiagnostics> {
+    if (this.localMode) return { available: true };
+    if (
+      this.engineDiagnosticsCache &&
+      this.isProbeCacheFresh(this.engineDiagnosticsCache.expiresAt)
+    ) {
+      return this.engineDiagnosticsCache.value;
+    }
+    if (this.pendingEngineDiagnostics) {
+      return this.pendingEngineDiagnostics;
+    }
+    const job = this.probeEngineDiagnostics()
+      .then((diag) => {
+        if (diag.available && this.probeCacheTtlMs > 0) {
+          this.engineDiagnosticsCache = {
+            value: diag,
+            expiresAt: Date.now() + this.probeCacheTtlMs,
+          };
+        } else {
+          this.engineDiagnosticsCache = null;
+        }
+        return diag;
+      })
+      .catch((err) => {
+        this.invalidateProbeCache();
+        throw err;
+      })
+      .finally(() => {
+        if (this.pendingEngineDiagnostics === job) {
+          this.pendingEngineDiagnostics = null;
+        }
+      });
+    this.pendingEngineDiagnostics = job;
+    return job;
+  }
+
+  async ensureSystemStarted(signal?: AbortSignal): Promise<void> {
+    if (this.localMode) return;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error('The operation was aborted'), {
+            name: 'AbortError',
+            code: 'ABORT_ERR',
+          });
+    }
+    if (this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt)) {
+      return;
+    }
+    if (this.pendingSystemStarted) {
+      if (!signal) {
+        return this.pendingSystemStarted;
+      }
+      return await new Promise<void>((resolvePromise, rejectPromise) => {
+        const onAbort = () => {
+          rejectPromise(
+            signal.reason instanceof Error
+              ? signal.reason
+              : Object.assign(new Error('The operation was aborted'), {
+                  name: 'AbortError',
+                  code: 'ABORT_ERR',
+                }),
+          );
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.pendingSystemStarted!.then(
+          () => {
+            signal.removeEventListener('abort', onAbort);
+            resolvePromise();
+          },
+          (err) => {
+            signal.removeEventListener('abort', onAbort);
+            rejectPromise(err);
+          },
+        );
+      });
+    }
+    const job = this.ensureSystemStartedUncached(signal)
+      .then(() => {
+        if (this.probeCacheTtlMs > 0) {
+          this.systemStartedCache = { expiresAt: Date.now() + this.probeCacheTtlMs };
+        }
+      })
+      .catch((err) => {
+        this.invalidateProbeCache();
+        throw err;
+      })
+      .finally(() => {
+        if (this.pendingSystemStarted === job) {
+          this.pendingSystemStarted = null;
+        }
+      });
+    this.pendingSystemStarted = job;
+    return job;
   }
 
   async setLinkedFolders(
@@ -1099,6 +1183,7 @@ export abstract class BaseHttpGuestVmDriver {
       if (!changed) {
         return { changed: false, recreated: false };
       }
+      this.invalidateProbeCache();
       const running = await this.isVmRunning();
       if (running) {
         await this.recreateGuestUnlocked();
@@ -1124,6 +1209,7 @@ export abstract class BaseHttpGuestVmDriver {
       if (!changed) {
         return { changed: false, recreated: false };
       }
+      this.invalidateProbeCache();
       const running = await this.isVmRunning();
       if (running) {
         await this.recreateGuestUnlocked();
@@ -1242,22 +1328,32 @@ export abstract class BaseHttpGuestVmDriver {
 
   protected async ensureRunningUnlocked(): Promise<VmStatus> {
     this.invalidateStatusCache();
-    if (!this.localMode) {
-      this.shellPromptApplied = false;
-      this.ensureHostDirs();
-      await this.ensureSystemStarted();
-      const { recreated } = await this.ensureGuestStartedUnlocked();
-      if (recreated) {
-        this.appliedCpus = this.cpus;
-        this.appliedMemory = this.memory;
+    try {
+      if (!this.localMode) {
+        this.shellPromptApplied = false;
+        this.ensureHostDirs();
+        await this.ensureSystemStarted();
+        const startRes = await this.ensureGuestStartedUnlocked();
+        if (startRes?.recreated) {
+          this.appliedCpus = this.cpus;
+          this.appliedMemory = this.memory;
+        }
       }
-    }
 
-    return this.waitForGuestReadyUnlocked();
+      return await this.waitForGuestReadyUnlocked();
+    } catch (err) {
+      this.invalidateProbeCache();
+      throw err;
+    }
+  }
+
+  protected sleep(ms: number): Promise<void> {
+    return new Promise((r) => setTimeout(r, ms));
   }
 
   protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
     const deadline = Date.now() + 30_000;
+    let pollDelayMs = 50;
     try {
       while (Date.now() < deadline) {
         const health = await this.fetchGuestHealth();
@@ -1268,10 +1364,11 @@ export abstract class BaseHttpGuestVmDriver {
           let firewallActive = health.firewallActive;
           let blockedCidrs = health.blockedCidrs;
           if (!this.localMode) {
-            // Host-authoritative firewall push: always stream Hub's trusted HI0_EGRESS_FIREWALL_APPLY_PY
+            // Host-authoritative firewall push: always stream Hub's trusted firewall.sh
             // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
             const fwStatus = await this.applyNetworkEgressPolicy(
               this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
+              { refreshIfChanged: true, skipRunningCheck: true },
             );
             if (fwStatus.ok) {
               firewallActive = fwStatus.firewallActive;
@@ -1301,7 +1398,10 @@ export abstract class BaseHttpGuestVmDriver {
             apps: health.apps,
           });
         }
-        await new Promise((r) => setTimeout(r, 250));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await this.sleep(Math.min(pollDelayMs, remaining));
+        pollDelayMs = Math.min(250, pollDelayMs * 2);
       }
     } finally {
       if (!this.localMode) {
@@ -1322,6 +1422,7 @@ export abstract class BaseHttpGuestVmDriver {
     }
     this.invalidateStatusCache();
     this.resetShellDispatcher();
+    this.invalidateProbeCache();
     await this.stopAndRemoveGuestUnlocked();
     return this.ensureRunningUnlocked();
   }
@@ -1443,7 +1544,7 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: false,
       });
-      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(
+      await execHostCommand(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(
         () => undefined,
       );
     } catch {
@@ -1459,7 +1560,7 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: false,
       });
-      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 });
+      await execHostCommand(spec.command, spec.args, { env: spec.env, timeout: 4_000 });
       this.shellPromptApplied = true;
     } catch {
       // Non-fatal; retry on next terminal launch
@@ -1611,7 +1712,7 @@ export abstract class BaseHttpGuestVmDriver {
         ? Math.min(64 * 1024 * 1024, Math.floor(options.maxBytes))
         : 4 * 1024 * 1024;
 
-    if (!this.localMode) {
+    if (!this.localMode && this.canUsePersistentShellDispatcher()) {
       try {
         return await this.getOrCreateShellDispatcher().execute(command, {
           cwd: resolvedCwd,
@@ -1637,6 +1738,7 @@ export abstract class BaseHttpGuestVmDriver {
       'pipe',
     ];
     const usePosixProcessGroup = this.localMode && process.platform !== 'win32';
+    const execToken = this.localMode ? null : randomBytes(12).toString('hex');
 
     return new Promise<ShellExecResult>((resolveResult) => {
       const child = this.localMode
@@ -1687,7 +1789,7 @@ export abstract class BaseHttpGuestVmDriver {
             });
           })()
         : (() => {
-            const spec = this.buildShellExecSpec(command, resolvedCwd);
+            const spec = this.buildShellExecSpec(command, resolvedCwd, execToken ?? undefined);
             return spawn(spec.command, spec.args, {
               env: spec.env ?? this.env(),
               stdio: stdioMode,
@@ -1706,8 +1808,101 @@ export abstract class BaseHttpGuestVmDriver {
       let timedOut = false;
       let cancelled = false;
       let settled = false;
+      let killStarted = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let postKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const decodeCollected = () => {
+        if (outDecoder) {
+          const rem = outDecoder.end();
+          if (rem) options.onChunk?.('stdout', rem);
+        }
+        if (errDecoder) {
+          const rem = errDecoder.end();
+          if (rem) options.onChunk?.('stderr', rem);
+        }
+        const rawOut = Buffer.concat(outChunks);
+        const rawErr = Buffer.concat(errChunks);
+        const safeOut = stdoutTruncated ? trimIncompleteUtf8Tail(rawOut) : rawOut;
+        const safeErr = stderrTruncated ? trimIncompleteUtf8Tail(rawErr) : rawErr;
+        return {
+          stdout: safeOut.toString('utf8'),
+          stderr: safeErr.toString('utf8'),
+        };
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (postKillTimer) {
+          clearTimeout(postKillTimer);
+          postKillTimer = null;
+        }
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const settleClosed = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const { stdout, stderr } = decodeCollected();
+        resolveResult({
+          exitCode: cancelled ? 130 : timedOut ? 124 : typeof code === 'number' ? code : 1,
+          stdout,
+          stderr: cancelled
+            ? `${stderr}${stderr ? '\n' : ''}Job cancelled`
+            : timedOut
+              ? `${stderr}${stderr ? '\n' : ''}Command timed out after ${timeoutMs}ms`
+              : stderr,
+          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
+          ...(stderrTruncated ? { stderrTruncated: true } : {}),
+          cwd: resolvedCwd,
+          user: 'guiuser',
+        });
+      };
+
+      const spawnGuestGroupKill = () => {
+        if (this.localMode || !execToken) return;
+        let killSpec: GuestExecSpec | null = null;
+        try {
+          killSpec = this.buildShellKillExecSpec(execToken);
+        } catch {
+          return;
+        }
+        if (!killSpec) return;
+        try {
+          const killer = spawn(killSpec.command, killSpec.args, {
+            env: killSpec.env ?? this.env(),
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => {
+            // Ignore missing binary or transient container exec errors during best-effort cleanup
+          });
+          const killerTimeout = setTimeout(() => {
+            try {
+              killer.kill('SIGKILL');
+            } catch {
+              // Ignore
+            }
+          }, 5_000);
+          killerTimeout.unref();
+          killer.on('exit', () => {
+            clearTimeout(killerTimeout);
+          });
+          killer.unref();
+        } catch {
+          // Best-effort guest PGID cleanup
+        }
+      };
 
       const killChild = () => {
+        if (killStarted) return;
+        killStarted = true;
         if (usePosixProcessGroup && child.pid) {
           const pgid = -child.pid;
           try {
@@ -1724,8 +1919,36 @@ export abstract class BaseHttpGuestVmDriver {
               }
             }
           }, 400).unref();
+        } else {
+          spawnGuestGroupKill();
         }
         killProcessTree(child);
+
+        const graceMs = Math.max(50, this.shellPostKillGraceMs);
+        postKillTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore already exited child
+          }
+          try {
+            child.stdin?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            child.stdout?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            child.stderr?.destroy();
+          } catch {
+            // Ignore
+          }
+          settleClosed(null);
+        }, graceMs);
       };
 
       const onAbort = () => {
@@ -1740,17 +1963,10 @@ export abstract class BaseHttpGuestVmDriver {
         }
       }
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         timedOut = true;
         killChild();
       }, timeoutMs);
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        if (options.signal) {
-          options.signal.removeEventListener('abort', onAbort);
-        }
-      };
 
       if (hasStdin && child.stdin) {
         child.stdin.on('error', () => {
@@ -1805,25 +2021,6 @@ export abstract class BaseHttpGuestVmDriver {
         }
       });
 
-      const decodeCollected = () => {
-        if (outDecoder) {
-          const rem = outDecoder.end();
-          if (rem) options.onChunk?.('stdout', rem);
-        }
-        if (errDecoder) {
-          const rem = errDecoder.end();
-          if (rem) options.onChunk?.('stderr', rem);
-        }
-        const rawOut = Buffer.concat(outChunks);
-        const rawErr = Buffer.concat(errChunks);
-        const safeOut = stdoutTruncated ? trimIncompleteUtf8Tail(rawOut) : rawOut;
-        const safeErr = stderrTruncated ? trimIncompleteUtf8Tail(rawErr) : rawErr;
-        return {
-          stdout: safeOut.toString('utf8'),
-          stderr: safeErr.toString('utf8'),
-        };
-      };
-
       child.on('error', (err) => {
         if (settled) return;
         settled = true;
@@ -1841,23 +2038,7 @@ export abstract class BaseHttpGuestVmDriver {
       });
 
       child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const { stdout, stderr } = decodeCollected();
-        resolveResult({
-          exitCode: cancelled ? 130 : timedOut ? 124 : typeof code === 'number' ? code : 1,
-          stdout,
-          stderr: cancelled
-            ? `${stderr}${stderr ? '\n' : ''}Job cancelled`
-            : timedOut
-              ? `${stderr}${stderr ? '\n' : ''}Command timed out after ${timeoutMs}ms`
-              : stderr,
-          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
-          ...(stderrTruncated ? { stderrTruncated: true } : {}),
-          cwd: resolvedCwd,
-          user: 'guiuser',
-        });
+        settleClosed(code);
       });
     });
   }
@@ -1952,14 +2133,14 @@ export abstract class BaseHttpGuestVmDriver {
 
     try {
       const { stdout } = this.localMode
-        ? await execFileAsync('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
+        ? await execHostCommand('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
             env: this.env(),
             timeout: 8_000,
             maxBuffer: 2 * 1024 * 1024,
           })
         : await (async () => {
             const spec = this.buildGuestPythonExecSpec(APP_ICON_PY_SCRIPT, cleanId);
-            return execFileAsync(spec.command, spec.args, {
+            return execHostCommand(spec.command, spec.args, {
               env: spec.env ?? this.env(),
               timeout: 8_000,
               maxBuffer: 2 * 1024 * 1024,
@@ -1979,8 +2160,13 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   setResourceQuota(quota: { cpus?: number; memoryGb?: number }): void {
+    let changed = false;
     if (typeof quota.cpus === 'number' && Number.isFinite(quota.cpus) && quota.cpus >= 1) {
-      this.cpus = Math.max(1, Math.min(32, Math.round(quota.cpus)));
+      const nextCpus = Math.max(1, Math.min(32, Math.round(quota.cpus)));
+      if (nextCpus !== this.cpus) {
+        this.cpus = nextCpus;
+        changed = true;
+      }
     }
     if (
       typeof quota.memoryGb === 'number' &&
@@ -1988,7 +2174,14 @@ export abstract class BaseHttpGuestVmDriver {
       quota.memoryGb >= 1
     ) {
       const clampedGb = Math.max(2, Math.min(64, Math.round(quota.memoryGb)));
-      this.memory = `${clampedGb}G`;
+      const nextMemory = `${clampedGb}G`;
+      if (nextMemory !== this.memory) {
+        this.memory = nextMemory;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.invalidateProbeCache({ keepEngine: true });
     }
   }
 
@@ -2011,15 +2204,17 @@ export abstract class BaseHttpGuestVmDriver {
         appliedAt: Date.now(),
       };
     }
-    const running = await this.isVmRunning().catch(() => false);
-    if (!running) {
-      return {
-        ok: true,
-        firewallActive: false,
-        mode: normalized.mode,
-        allowedDomains: normalized.allowedDomains,
-        appliedAt: Date.now(),
-      };
+    if (!applyOptions?.skipRunningCheck) {
+      const running = await this.isVmRunning().catch(() => false);
+      if (!running) {
+        return {
+          ok: true,
+          firewallActive: false,
+          mode: normalized.mode,
+          allowedDomains: normalized.allowedDomains,
+          appliedAt: Date.now(),
+        };
+      }
     }
     try {
       await this.refreshEgressProxyEndpoint();
@@ -2174,13 +2369,21 @@ export abstract class BaseHttpGuestVmDriver {
     }
     this.invalidateStatusCache();
     this.resetShellDispatcher();
-    this.shellPromptApplied = false;
-    this.ensureHostDirs();
-    await this.ensureSystemStarted();
-    await this.restartGuestUnlocked();
-    this.appliedCpus = this.cpus;
-    this.appliedMemory = this.memory;
-    return this.waitForGuestReadyUnlocked();
+    this.invalidateProbeCache();
+    try {
+      this.shellPromptApplied = false;
+      this.ensureHostDirs();
+      await this.ensureSystemStarted();
+      await this.restartGuestUnlocked();
+      this.appliedCpus = this.cpus;
+      this.appliedMemory = this.memory;
+      return await this.waitForGuestReadyUnlocked();
+    } catch (err) {
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      this.invalidateProbeCache();
+      throw err;
+    }
   }
 
   async reset(): Promise<VmStatus> {
@@ -2193,8 +2396,16 @@ export abstract class BaseHttpGuestVmDriver {
     }
     this.invalidateStatusCache();
     this.resetShellDispatcher();
-    await this.stopAndRemoveGuestUnlocked();
-    return this.ensureRunningUnlocked();
+    this.invalidateProbeCache();
+    try {
+      await this.stopAndRemoveGuestUnlocked();
+      return await this.ensureRunningUnlocked();
+    } catch (err) {
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      this.invalidateProbeCache();
+      throw err;
+    }
   }
 }
 
@@ -2233,6 +2444,19 @@ function isContainerNotFoundError(err: unknown): boolean {
   );
 }
 
+export interface OciContainerState {
+  exists: boolean;
+  running: boolean;
+  mappedPorts: { displayPort: number; launcherPort: number } | null;
+}
+
+export interface OciContainerProbeResult {
+  state: OciContainerState;
+  cacheable: boolean;
+  engineActive?: boolean;
+}
+
+const CONTAINER_CONFIG_FINGERPRINT_FILENAME = '.container-config-fingerprint.json';
 /**
  * Shared intermediate base class for OCI container CLI drivers
  * (`AppleContainerVmDriver` and `DockerVmDriver`).
@@ -2240,10 +2464,163 @@ function isContainerNotFoundError(err: unknown): boolean {
 export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   protected abstract readonly stopCommandArgs: readonly string[];
   protected abstract readonly removeCommandArgs: readonly string[];
+  private containerStateCache: { value: OciContainerState; expiresAt: number } | null = null;
+  private pendingContainerState: Promise<OciContainerState> | null = null;
 
   protected abstract getContainerCliBin(): string;
   protected abstract execContainerCli(args: string[], timeoutMs?: number): Promise<string>;
+  protected abstract inspectContainerStateUncached(): Promise<OciContainerProbeResult>;
+  protected abstract getContainerEnvArgs(): string[];
+  protected abstract getEffectiveLinkedFolders(): Array<{
+    mountName: string;
+    hostPath: string;
+    readOnly: boolean;
+  }>;
   abstract buildContainerRunArgs(): string[];
+
+  override invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
+    super.invalidateProbeCache(opts);
+    this.containerStateCache = null;
+    this.pendingContainerState = null;
+  }
+
+  protected invalidateContainerStateCache(): void {
+    this.invalidateProbeCache({ keepEngine: true });
+  }
+
+  async inspectContainerState(opts?: { bypassCache?: boolean }): Promise<OciContainerState> {
+    if (this.localMode) {
+      const running = (await this.fetchGuestHealth()) !== null;
+      return {
+        exists: running,
+        running,
+        mappedPorts: { displayPort: this.displayPort, launcherPort: this.launcherPort },
+      };
+    }
+    if (
+      !opts?.bypassCache &&
+      this.containerStateCache &&
+      this.isProbeCacheFresh(this.containerStateCache.expiresAt)
+    ) {
+      return this.containerStateCache.value;
+    }
+    if (!opts?.bypassCache && this.pendingContainerState) {
+      return this.pendingContainerState;
+    }
+    const job = this.inspectContainerStateUncached()
+      .then((probe) => {
+        if (probe.engineActive) {
+          this.markEngineReady();
+        }
+        if (probe.cacheable && this.probeCacheTtlMs > 0) {
+          this.containerStateCache = {
+            value: probe.state,
+            expiresAt: Date.now() + this.probeCacheTtlMs,
+          };
+          this.setCachedVmRunning(probe.state.running);
+        }
+        return probe.state;
+      })
+      .finally(() => {
+        if (this.pendingContainerState === job) {
+          this.pendingContainerState = null;
+        }
+      });
+    this.pendingContainerState = job;
+    return job;
+  }
+
+  async isVmRunning(): Promise<boolean> {
+    const state = await this.inspectContainerState();
+    return state.running;
+  }
+
+  async inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null> {
+    if (this.localMode) {
+      return { displayPort: this.displayPort, launcherPort: this.launcherPort };
+    }
+    const state = await this.inspectContainerState();
+    return state.running ? state.mappedPorts : null;
+  }
+
+  protected getContainerConfigFingerprintPath(): string {
+    return join(this.baseDataDir, CONTAINER_CONFIG_FINGERPRINT_FILENAME);
+  }
+
+  computeContainerConfigFingerprint(): string {
+    const payload = {
+      version: 1,
+      runtime: this.runtime,
+      vmName: this.vmName,
+      image: this.image,
+      cpus: this.cpus,
+      memory: this.memory,
+      shmSize: this.shmSize,
+      displayPort: this.displayPort,
+      launcherPort: this.launcherPort,
+      workspaceDir: this.workspaceDir,
+      appsDir: this.appsDir,
+      userStateDir: this.userStateDir,
+      launcherSecretDir: this.getLauncherSecretDirPath(),
+      linkedFolders: this.getEffectiveLinkedFolders().map((f) => ({
+        mountName: f.mountName,
+        hostPath: f.hostPath,
+        readOnly: Boolean(f.readOnly),
+      })),
+      env: this.getContainerEnvArgs(),
+    };
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  }
+
+  protected readPersistedContainerConfigFingerprint(): string | null {
+    try {
+      const fpPath = this.getContainerConfigFingerprintPath();
+      if (!existsSync(fpPath)) return null;
+      const raw = JSON.parse(readFileSync(fpPath, 'utf8')) as {
+        version?: number;
+        fingerprint?: unknown;
+      };
+      if (raw.version !== 1 || typeof raw.fingerprint !== 'string') return null;
+      return /^[a-f0-9]{64}$/i.test(raw.fingerprint) ? raw.fingerprint : null;
+    } catch {
+      return null;
+    }
+  }
+
+  protected writePersistedContainerConfigFingerprint(fingerprint: string): void {
+    try {
+      mkdirSync(this.baseDataDir, { recursive: true });
+      const fpPath = this.getContainerConfigFingerprintPath();
+      writeFileSync(
+        fpPath,
+        `${JSON.stringify({
+          version: 1,
+          runtime: this.runtime,
+          vmName: this.vmName,
+          fingerprint,
+          updatedAt: new Date().toISOString(),
+        })}\n`,
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(fpPath, 0o600);
+        } catch {
+          // Non-fatal
+        }
+      }
+    } catch {
+      // Non-fatal in read-only or ephemeral test contexts
+    }
+  }
+
+  protected clearPersistedContainerConfigFingerprint(): void {
+    try {
+      rmSync(this.getContainerConfigFingerprintPath(), { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
 
   protected buildSharedContainerEnvArgs(options: {
     fallbackUid?: number;
@@ -2314,10 +2691,11 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
-    const wasRunning = await this.isVmRunning();
+    const containerState = await this.inspectContainerState();
+    const wasRunning = containerState.running;
     let already = wasRunning;
     if (already) {
-      const mapped = await this.inspectRunningMappedPorts();
+      const mapped = containerState.mappedPorts;
       if (
         !mapped ||
         mapped.displayPort !== this.displayPort ||
@@ -2357,16 +2735,47 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       } catch {
         // Proceed to forced remove even if stop fails on a wedged or already-stopped container
       }
+      this.invalidateContainerStateCache();
     }
     if (!already) {
+      await this.refreshEgressProxyEndpoint();
+      const currentFingerprint = this.computeContainerConfigFingerprint();
+      const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
+
+      if (
+        !wasRunning &&
+        containerState.exists &&
+        persistedFingerprint !== null &&
+        persistedFingerprint === currentFingerprint
+      ) {
+        this.rotateLauncherToken();
+        this.writeLauncherSecretFile();
+        try {
+          await this.execContainerCli(['start', this.vmName], 60_000);
+          this.appliedCpus = this.cpus;
+          this.appliedMemory = this.memory;
+          this.invalidateContainerStateCache();
+          return { recreated: false };
+        } catch {
+          this.cleanupLauncherSecretFile();
+          this.clearPersistedContainerConfigFingerprint();
+          this.invalidateContainerStateCache();
+        }
+      }
+
       await this.removeContainerUnlocked();
+      this.clearPersistedContainerConfigFingerprint();
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
-      await this.refreshEgressProxyEndpoint();
+      const createdFingerprint = this.computeContainerConfigFingerprint();
       try {
         await this.execContainerCli(this.buildContainerRunArgs(), 60_000);
+        this.writePersistedContainerConfigFingerprint(createdFingerprint);
+        this.invalidateContainerStateCache();
       } catch (err) {
         this.cleanupLauncherSecretFile();
+        this.clearPersistedContainerConfigFingerprint();
+        this.invalidateProbeCache();
         throw err;
       }
       return { recreated: true };
@@ -2386,11 +2795,15 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     } catch {
       // Ignore if already stopped
     }
+    this.invalidateContainerStateCache();
     this.writeLauncherSecretFile();
     try {
       await this.execContainerCli(['start', this.vmName], 60_000);
+      this.invalidateContainerStateCache();
     } catch {
       this.cleanupLauncherSecretFile();
+      this.clearPersistedContainerConfigFingerprint();
+      this.invalidateContainerStateCache();
       // Existing container missing or cannot be started in-place; recreate cleanly while preserving mounts
       await this.ensureGuestStartedUnlocked();
     }
@@ -2400,6 +2813,8 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.cleanupLauncherSecretFile();
+    this.clearPersistedContainerConfigFingerprint();
+    this.invalidateContainerStateCache();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
     } catch {
@@ -2411,10 +2826,23 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   protected async removeStoppedGuestUnlocked(): Promise<void> {
     this.invalidateStatusCache();
     this.resetShellDispatcher();
+    this.clearPersistedContainerConfigFingerprint();
+    this.invalidateContainerStateCache();
     await this.removeContainerUnlocked();
   }
 
-  protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
+  protected override canUsePersistentShellDispatcher(): boolean {
+    return this.buildShellExecSpec === BaseOciContainerVmDriver.prototype.buildShellExecSpec;
+  }
+
+  protected buildShellExecSpec(
+    command: string,
+    resolvedCwd: string,
+    execToken?: string,
+  ): GuestExecSpec {
+    const shellArgv = execToken
+      ? buildGuestTrackedShellArgv(command, execToken)
+      : ['/bin/bash', '-lc', command];
     return {
       command: this.getContainerCliBin(),
       args: [
@@ -2424,7 +2852,21 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         '-w',
         resolvedCwd,
         this.vmName,
-        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
+        ...buildGuestCapLockedUserExecArgs(shellArgv),
+      ],
+      env: this.env(),
+    };
+  }
+
+  protected override buildShellKillExecSpec(execToken: string): GuestExecSpec {
+    return {
+      command: this.getContainerCliBin(),
+      args: [
+        'exec',
+        '-u',
+        'root',
+        this.vmName,
+        ...buildGuestCapLockedUserExecArgs(buildGuestShellKillArgv(execToken)),
       ],
       env: this.env(),
     };
@@ -2466,6 +2908,19 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       env: this.env(),
     };
   }
+
+  buildGuestRootSpawnSpec(argv: readonly string[], options?: GuestRootSpawnOptions): GuestExecSpec {
+    const args = ['exec'];
+    if (options?.interactive) {
+      args.push('-i');
+    }
+    args.push('-u', 'root', '-w', options?.cwd || '/', this.vmName, ...argv);
+    return {
+      command: this.getContainerCliBin(),
+      args,
+      env: this.env(),
+    };
+  }
 }
 
 export type AppleContainerExecFn = (
@@ -2473,17 +2928,48 @@ export type AppleContainerExecFn = (
   timeoutMs?: number,
   signal?: AbortSignal,
 ) => Promise<string>;
+export type AppleContainerSpawnFn = (args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
 
 export interface AppleContainerVmDriverOptions extends VmDriverOptions {
   /** Optional runner override for unit testing. */
   execContainer?: AppleContainerExecFn;
+  /** Optional spawn override for unit testing streaming image loads. */
+  spawnContainer?: AppleContainerSpawnFn;
+}
+
+function isGzipArchiveFile(filePath: string): boolean {
+  if (existsSync(filePath)) {
+    let fd: number | null = null;
+    try {
+      fd = openSync(filePath, 'r');
+      const header = Buffer.alloc(2);
+      const bytesRead = readSync(fd, header, 0, 2, 0);
+      if (bytesRead === 2) {
+        return header[0] === 0x1f && header[1] === 0x8b;
+      }
+      return false;
+    } catch {
+      // Fall back to filename heuristic below
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+  return /\.(tar\.gz|tgz)(\.part)?$/i.test(filePath);
 }
 
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
+  readonly supportsGzipArchive = true as const;
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['delete', '--force'] as const;
   private readonly execContainerFn: AppleContainerExecFn;
+  private readonly spawnContainerFn: AppleContainerSpawnFn;
 
   constructor(options: AppleContainerVmDriverOptions = {}) {
     super({
@@ -2493,7 +2979,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     this.execContainerFn =
       options.execContainer ??
       (async (args, timeoutMs = 60_000, signal) => {
-        const { stdout } = await execFileAsync('container', args, {
+        const { stdout } = await execHostCommand('container', args, {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
@@ -2501,6 +2987,13 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         });
         return stdout;
       });
+    this.spawnContainerFn =
+      options.spawnContainer ??
+      ((args, env) =>
+        spawn(this.getContainerCliBin(), args, {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }));
   }
 
   protected getContainerCliBin(): string {
@@ -2513,6 +3006,47 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     signal?: AbortSignal,
   ): Promise<string> {
     return this.execContainerFn(args, timeoutMs, signal);
+  }
+
+  protected getContainerEnvArgs(): string[] {
+    return this.buildSharedContainerEnvArgs({
+      fallbackUid: 501,
+      fallbackGid: 20,
+      defaultChromiumLodpi: '1',
+    });
+  }
+
+  protected getEffectiveLinkedFolders(): Array<{
+    mountName: string;
+    hostPath: string;
+    readOnly: boolean;
+  }> {
+    const result: Array<{ mountName: string; hostPath: string; readOnly: boolean }> = [];
+    for (const folder of this.linkedFolders) {
+      if (!folder.hostPath || !folder.mountName) continue;
+      // Reject characters that could inject options into Apple Container `--mount` CSV syntax
+      if (
+        /[,;\r\n\0]/.test(folder.hostPath) ||
+        folder.mountName === '.' ||
+        folder.mountName === '..' ||
+        !/^[a-zA-Z0-9._-]+$/.test(folder.mountName)
+      ) {
+        continue;
+      }
+      try {
+        if (!statSync(folder.hostPath).isDirectory()) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      result.push({
+        mountName: folder.mountName,
+        hostPath: folder.hostPath,
+        readOnly: Boolean(folder.readOnly),
+      });
+    }
+    return result;
   }
 
   buildContainerRunArgs(): string[] {
@@ -2550,11 +3084,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       `127.0.0.1:${this.displayPort}:48080`,
       '-p',
       `127.0.0.1:${this.launcherPort}:48081`,
-      ...this.buildSharedContainerEnvArgs({
-        fallbackUid: 501,
-        fallbackGid: 20,
-        defaultChromiumLodpi: '1',
-      }),
+      ...this.getContainerEnvArgs(),
       '--mount',
       `type=virtiofs,source=${this.workspaceDir},target=/workspace`,
       '--mount',
@@ -2568,24 +3098,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
           ]
         : []),
     ];
-    for (const folder of this.linkedFolders) {
-      if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
-      // Reject characters that could inject options into Apple Container `--mount` CSV syntax
-      if (
-        /[,;\r\n\0]/.test(folder.hostPath) ||
-        folder.mountName === '.' ||
-        folder.mountName === '..' ||
-        !/^[a-zA-Z0-9._-]+$/.test(folder.mountName)
-      ) {
-        continue;
-      }
-      try {
-        if (!statSync(folder.hostPath).isDirectory()) {
-          continue;
-        }
-      } catch {
-        continue;
-      }
+    for (const folder of this.getEffectiveLinkedFolders()) {
       args.push(
         '--mount',
         `type=virtiofs,source=${folder.hostPath},target=/projects/${folder.mountName}${folder.readOnly ? ',readonly' : ''}`,
@@ -2595,7 +3108,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return args;
   }
 
-  async ensureSystemStarted(signal?: AbortSignal): Promise<void> {
+  protected async ensureSystemStartedUncached(signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
     signal?.throwIfAborted();
     try {
@@ -2624,37 +3137,103 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
   async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    signal?.throwIfAborted();
-    await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
+    const toAbortError = (reason: unknown): Error =>
+      reason instanceof Error
+        ? reason
+        : Object.assign(new Error('The operation was aborted'), {
+            name: 'AbortError',
+            code: 'ABORT_ERR',
+          });
+    if (signal?.aborted) {
+      throw toAbortError(signal.reason);
+    }
+    if (!isGzipArchiveFile(tarPath)) {
+      await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
+      return;
+    }
+
+    // Stream decompressed OCI tar bytes directly into `container image load` stdin
+    // so compressed `.tar.gz` archives never write a second uncompressed `.tar` file to disk.
+    const timeoutMs = 300_000;
+    const child = this.spawnContainerFn(['image', 'load'], this.env());
+    if (!child.stdin) {
+      child.kill('SIGKILL');
+      throw new Error('container image load process missing writable stdin');
+    }
+
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderr.length < 16_384) {
+        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      }
+    });
+    // Drain stdout so the child process never blocks on a full pipe buffer
+    child.stdout?.resume();
+
+    let timedOut = false;
+    let aborted = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
+      },
+    );
+
+    let pipeError: Error | null = null;
+    try {
+      await pipeline(
+        createReadStream(tarPath),
+        createGunzip(),
+        child.stdin,
+        ...(signal ? [{ signal }] : []),
+      );
+    } catch (err) {
+      pipeError = err instanceof Error ? err : new Error(String(err));
+      if (child.exitCode === null && !child.killed) {
+        killProcessTree(child, process.platform, { graceMs: 200 });
+      }
+    }
+
+    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
+    try {
+      exitResult = await exitPromise;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (aborted || signal?.aborted) {
+      throw toAbortError(signal?.reason);
+    }
+    if (timedOut) {
+      throw new Error(`container image load timed out after ${timeoutMs}ms`);
+    }
+    if (exitResult.code !== 0) {
+      const detail =
+        stderr.trim() ||
+        pipeError?.message ||
+        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
+      throw new Error(`container image load failed: ${detail}`);
+    }
+    if (pipeError) {
+      throw pipeError;
+    }
   }
 
-  async isVmRunning(): Promise<boolean> {
-    if (this.localMode) {
-      return (await this.fetchGuestHealth()) !== null;
-    }
+  protected async inspectContainerStateUncached(): Promise<OciContainerProbeResult> {
     try {
-      const out = await this.execContainerCli(['list', '--format', 'json'], 10_000);
-      const parsed = JSON.parse(out) as Array<{
-        id?: string;
-        status?: string | { state?: string };
-        configuration?: { id?: string };
-      }>;
-      return parsed.some((item) => {
-        const id = item.id ?? item.configuration?.id;
-        const state = typeof item.status === 'string' ? item.status : item.status?.state;
-        return id === this.vmName && state === 'running';
-      });
-    } catch {
-      return false;
-    }
-  }
-
-  async inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null> {
-    if (this.localMode) {
-      return { displayPort: this.displayPort, launcherPort: this.launcherPort };
-    }
-    try {
-      const out = await this.execContainerCli(['list', '--format', 'json'], 10_000);
+      const out = await this.execContainerCli(['list', '-a', '--format', 'json'], 10_000);
       const parsed = JSON.parse(out) as Array<{
         id?: string;
         status?: string | { state?: string };
@@ -2663,27 +3242,50 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
           publishedPorts?: Array<{ hostPort?: number; containerPort?: number }>;
         };
       }>;
-      const entry = parsed.find((item) => {
-        const id = item.id ?? item.configuration?.id;
-        const state = typeof item.status === 'string' ? item.status : item.status?.state;
-        return id === this.vmName && state === 'running';
-      });
-      if (!entry) return null;
-      const ports = entry.configuration?.publishedPorts;
-      if (!Array.isArray(ports)) return null;
-      const displayEntry = ports.find(
-        (p) => p.containerPort === 48080 && typeof p.hostPort === 'number' && p.hostPort > 0,
-      );
-      const launcherEntry = ports.find(
-        (p) => p.containerPort === 48081 && typeof p.hostPort === 'number' && p.hostPort > 0,
-      );
-      if (!displayEntry?.hostPort || !launcherEntry?.hostPort) return null;
+      if (!Array.isArray(parsed)) {
+        return {
+          state: { exists: false, running: false, mappedPorts: null },
+          cacheable: false,
+        };
+      }
+      const entry = parsed.find((item) => (item.id ?? item.configuration?.id) === this.vmName);
+      if (!entry) {
+        return {
+          state: { exists: false, running: false, mappedPorts: null },
+          cacheable: true,
+          engineActive: true,
+        };
+      }
+      const stateStr = typeof entry.status === 'string' ? entry.status : entry.status?.state;
+      const running = stateStr === 'running';
+      let mappedPorts: { displayPort: number; launcherPort: number } | null = null;
+      if (running) {
+        const ports = entry.configuration?.publishedPorts;
+        if (Array.isArray(ports)) {
+          const displayEntry = ports.find(
+            (p) => p.containerPort === 48080 && typeof p.hostPort === 'number' && p.hostPort > 0,
+          );
+          const launcherEntry = ports.find(
+            (p) => p.containerPort === 48081 && typeof p.hostPort === 'number' && p.hostPort > 0,
+          );
+          if (displayEntry?.hostPort && launcherEntry?.hostPort) {
+            mappedPorts = {
+              displayPort: displayEntry.hostPort,
+              launcherPort: launcherEntry.hostPort,
+            };
+          }
+        }
+      }
       return {
-        displayPort: displayEntry.hostPort,
-        launcherPort: launcherEntry.hostPort,
+        state: { exists: true, running, mappedPorts },
+        cacheable: true,
+        engineActive: true,
       };
     } catch {
-      return null;
+      return {
+        state: { exists: false, running: false, mappedPorts: null },
+        cacheable: false,
+      };
     }
   }
 }

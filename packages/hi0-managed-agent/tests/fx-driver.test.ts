@@ -5,7 +5,7 @@ import { after, describe, it } from 'node:test';
 import { AdaptiveEffortPolicy } from '../src/adaptive-effort.js';
 import { ManagedFxDriver } from '../src/fx-driver.js';
 import { composeManagedAgentInstructions } from '../src/prompts.js';
-import type { ManagedResolvedProviderConfig, ManagedSessionEvent } from '../src/types.js';
+import type { ManagedDriverEvent, ManagedResolvedProviderConfig } from '../src/types.js';
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -314,7 +314,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       apiKey: 'test-openai-key',
     };
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const effortPolicy = new AdaptiveEffortPolicy();
 
     const driver = new ManagedFxDriver({
@@ -477,7 +477,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
     const port = (server.address() as AddressInfo).port;
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const driver = new ManagedFxDriver({
       agentName: 'test-driver-steer-followup',
       resolveProviderConfig: () => ({
@@ -609,7 +609,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       questionAskedResolver = r;
     });
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const driver = new ManagedFxDriver({
       agentName: 'test-driver-questions',
       resolveProviderConfig: () => ({

@@ -3,15 +3,18 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
+import { InputArbiter } from '../src/arbiter.js';
+import { FRAME_EVENT, FRAME_FEATURE } from '../src/display-mux.js';
 import {
+  createMcpAppLiveController,
   detectMcpAppHostProfile,
   HI0_MCP_APP_RESOURCE_URI,
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   McpViewerGrantStore,
 } from '../src/mcp-app.js';
-import { createHubServer } from '../src/server.js';
+import { createHubServer, type VmController } from '../src/server.js';
 import {
   applyDocumentTheme,
   applyHostStyleVariables,
@@ -770,4 +773,337 @@ test('Bundled mcp-app-live.html stays under 30 KB without @modelcontextprotocol/
   );
   assert.match(html, /ui\/initialize/);
   assert.match(html, /2026-01-26/);
+});
+
+function encodeDisplayFeature(id = 4): Buffer {
+  const b = Buffer.alloc(9);
+  b[0] = FRAME_FEATURE;
+  b.writeUInt32LE(id, 1);
+  b.writeUInt32LE(0, 5);
+  return b;
+}
+
+function encodeDisplayEvent(op: number, payload: Buffer = Buffer.alloc(0)): Buffer {
+  const b = Buffer.alloc(7 + payload.length);
+  b[0] = FRAME_EVENT;
+  b.writeUInt16LE(op, 1);
+  b.writeUInt32LE(payload.length, 3);
+  payload.copy(b, 7);
+  return b;
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 4000,
+  label = 'condition',
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+async function openWs(url: string): Promise<WebSocket> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const timer = setTimeout(() => {
+      ws.terminate();
+      reject(new Error(`Timed out opening WS: ${url}`));
+    }, 4000);
+    ws.once('open', () => {
+      clearTimeout(timer);
+      resolve(ws);
+    });
+    ws.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+async function closeWs(ws: WebSocket): Promise<void> {
+  if (ws.readyState === WebSocket.CLOSED) return;
+  await new Promise<void>((resolve) => {
+    ws.once('close', () => resolve());
+    ws.close();
+  });
+}
+
+test('createMcpAppLiveController exposes activeGrantCount for unexpired grants without conflating with live sockets', () => {
+  const grantStore = new McpViewerGrantStore();
+  const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+  const live = createMcpAppLiveController({
+    arbiter,
+    grantStore,
+    getHttpOrigin: () => 'http://127.0.0.1:43100',
+  });
+
+  assert.equal(live.activeGrantCount(), 0);
+  assert.equal('activeViewerCount' in live, false);
+
+  live.buildViewerMeta('sess-1', 'codex', true);
+  assert.equal(live.activeGrantCount(), 1);
+
+  live.revokeSession('sess-1');
+  assert.equal(live.activeGrantCount(), 0);
+});
+
+test('Live viewer WebSockets (not unexpired grants) control liveViewerOpen, ShadowCompositor idle disconnect, and takeover teardown', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-live-ws-'));
+
+  // Fake upstream wlandr WebSocket server that immediately sends a synced v2 frame
+  const upstreamSockets = new Set<WebSocket>();
+  const upstreamWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+  const upstreamAddr = upstreamWss.address();
+  const upstreamPort = typeof upstreamAddr === 'object' && upstreamAddr ? upstreamAddr.port : 0;
+  upstreamWss.on('connection', (sock) => {
+    upstreamSockets.add(sock);
+    sock.on('close', () => {
+      upstreamSockets.delete(sock);
+    });
+    // Send FEATURE + SYNCED (op 13) so DisplayMux and ShadowCompositor complete sync
+    sock.send(Buffer.concat([encodeDisplayFeature(4), encodeDisplayEvent(13)]));
+  });
+
+  const stubVm: VmController = {
+    async status() {
+      return {
+        runtime: 'apple-container' as const,
+        vmName: 'hi0-test',
+        image: 'hi0-test:latest',
+        workspaceDir: wsDir,
+        vmRunning: true,
+        waylandReady: true,
+        wlandrPort: upstreamPort,
+        launcherPort: 0,
+        apps: [],
+      };
+    },
+    async ensureRunning() {
+      return this.status();
+    },
+    async launchApp() {
+      return { ok: true };
+    },
+    async reset() {
+      return this.status();
+    },
+    async execShell() {
+      return {
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        cwd: '/workspace',
+        user: 'guiuser' as const,
+      };
+    },
+  };
+
+  const idleDisconnectMs = 300;
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    upstreamDisplayWsUrl: `ws://127.0.0.1:${upstreamPort}/ws`,
+    initialControlState: 'AGENT_CONTROL',
+    shadowIdleDisconnectMs: idleDisconnectMs,
+    hostBrowser: null,
+    vm: stubVm,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const regRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ id: 'live-viewer-test', displayName: 'Live Viewer Test' }),
+    });
+    assert.equal(regRes.status, 200);
+    const { token: userToken } = (await regRes.json()) as { token?: string };
+    assert.ok(userToken);
+    const mcpAuth = { Authorization: `Bearer ${userToken}` };
+
+    const initRes = await fetch(`${hub.url}/mcp?user=live-viewer-test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...mcpAuth },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity-ui' },
+          capabilities: {
+            extensions: {
+              [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] },
+            },
+          },
+        },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const uiSid = initRes.headers.get('mcp-session-id')!;
+
+    // 1. Mint a 60-minute viewer grant WITHOUT opening any viewer WebSocket
+    const launchRes = await fetch(`${hub.url}/mcp?user=live-viewer-test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': uiSid, ...mcpAuth },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: {} },
+      }),
+    });
+    const launchBody = (await launchRes.json()) as {
+      result: { _meta?: { 'hi0/viewer'?: { token: string } } };
+    };
+    const viewerToken = launchBody.result._meta?.['hi0/viewer']?.token;
+    assert.ok(viewerToken && viewerToken.length >= 32);
+
+    const checkLiveViewerOpen = async (): Promise<boolean> => {
+      const res = await hub.runMcpTool('hi0_search', {}, { userId: 'live-viewer-test' });
+      assert.equal(res.ok, true);
+      return Boolean((res.data as { liveViewerOpen?: boolean } | undefined)?.liveViewerOpen);
+    };
+
+    // With only an unexpired grant and zero open sockets, liveViewerOpen must be false.
+    // hi0_search also connects ShadowCompositor -> DisplayMux opens upstream wlandr.
+    assert.equal(await checkLiveViewerOpen(), false);
+    await waitForCondition(() => upstreamSockets.size === 1, 2000, 'upstream wlandr connect');
+
+    // ShadowCompositor must disconnect after idleDisconnectMs and DisplayMux must close upstream wlandr
+    await waitForCondition(
+      () => upstreamSockets.size === 0,
+      2000,
+      'ShadowCompositor idle disconnect and upstream wlandr close',
+    );
+
+    // Reconnect ShadowCompositor and verify human takeover disconnects it immediately despite the unexpired grant
+    assert.equal(await checkLiveViewerOpen(), false);
+    await waitForCondition(() => upstreamSockets.size === 1, 2000, 'upstream wlandr reconnect');
+
+    const takeoverRes = await fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ locked: true }),
+    });
+    assert.equal(takeoverRes.status, 200);
+    await waitForCondition(
+      () => upstreamSockets.size === 0,
+      1000,
+      'immediate ShadowCompositor disconnect on takeover',
+    );
+
+    // Hand back to AGENT_CONTROL for socket-liveness checks
+    const handbackRes = await fetch(`${hub.url}/api/control/handback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({}),
+    });
+    assert.equal(handbackRes.status, 200);
+
+    // 2. Opening a viewer /ws/control socket keeps liveViewerOpen true and ShadowCompositor busy past idleDisconnectMs
+    const controlWs = await openWs(
+      `ws://127.0.0.1:${hub.port}/ws/control?viewerToken=${encodeURIComponent(viewerToken)}`,
+    );
+    try {
+      assert.equal(await checkLiveViewerOpen(), true);
+      await waitForCondition(
+        () => upstreamSockets.size === 1,
+        2000,
+        'upstream connect with /ws/control',
+      );
+
+      // Wait longer than 2x idleDisconnectMs — ShadowCompositor must stay connected while viewer socket is open
+      await new Promise((r) => setTimeout(r, idleDisconnectMs * 2 + 80));
+      assert.equal(
+        upstreamSockets.size,
+        1,
+        'ShadowCompositor and upstream wlandr must remain connected while viewer /ws/control socket is open',
+      );
+    } finally {
+      await closeWs(controlWs);
+    }
+
+    // Closing the viewer /ws/control socket restores liveViewerOpen=false and idle disconnect
+    await waitForCondition(
+      () => upstreamSockets.size === 0,
+      2000,
+      'idle disconnect after /ws/control close',
+    );
+    assert.equal(await checkLiveViewerOpen(), false);
+    await waitForCondition(
+      () => upstreamSockets.size === 0,
+      2000,
+      'idle disconnect after post-close hi0_search',
+    );
+
+    // Grant must still be valid for reconnect after socket close
+    const statusAfterControlClose = await fetch(`${hub.url}/api/status`, {
+      headers: { 'X-Hi0-Viewer-Token': viewerToken },
+    });
+    assert.equal(statusAfterControlClose.status, 200);
+
+    // 3. Opening a viewer /ws/display socket also keeps liveViewerOpen true and ShadowCompositor busy
+    const displayWs = await openWs(
+      `ws://127.0.0.1:${hub.port}/ws/display?viewerToken=${encodeURIComponent(viewerToken)}`,
+    );
+    try {
+      assert.equal(await checkLiveViewerOpen(), true);
+      await waitForCondition(
+        () => upstreamSockets.size === 1,
+        2000,
+        'upstream connect with /ws/display',
+      );
+
+      await new Promise((r) => setTimeout(r, idleDisconnectMs * 2 + 80));
+      assert.equal(
+        upstreamSockets.size,
+        1,
+        'Upstream wlandr must remain connected while viewer /ws/display socket is open',
+      );
+    } finally {
+      await closeWs(displayWs);
+    }
+
+    // Closing /ws/display restores liveViewerOpen=false and ShadowCompositor idle disconnect
+    await waitForCondition(
+      () => upstreamSockets.size === 0,
+      2000,
+      'idle disconnect after /ws/display close',
+    );
+    assert.equal(await checkLiveViewerOpen(), false);
+    await waitForCondition(
+      () => upstreamSockets.size === 0,
+      2000,
+      'idle disconnect after post-display-close hi0_search',
+    );
+
+    // Grant remains valid for reconnecting a fresh viewer /ws/display socket
+    const reconnectDisplayWs = await openWs(
+      `ws://127.0.0.1:${hub.port}/ws/display?viewerToken=${encodeURIComponent(viewerToken)}`,
+    );
+    try {
+      assert.equal(await checkLiveViewerOpen(), true);
+    } finally {
+      await closeWs(reconnectDisplayWs);
+    }
+    await waitForCondition(
+      () => upstreamSockets.size === 0,
+      2000,
+      'idle disconnect after reconnect close',
+    );
+    assert.equal(await checkLiveViewerOpen(), false);
+  } finally {
+    await hub.close();
+    for (const sock of upstreamSockets) {
+      sock.terminate();
+    }
+    await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    rmSync(wsDir, { recursive: true, force: true });
+  }
 });

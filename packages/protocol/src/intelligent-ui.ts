@@ -557,7 +557,7 @@ function cleanStr(raw: unknown, maxLen = 240): string | undefined {
   return trimmed.slice(0, maxLen);
 }
 
-function cleanStateKey(raw: unknown): string | undefined {
+export function cleanStateKey(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 64) return undefined;

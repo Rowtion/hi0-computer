@@ -5,6 +5,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { McpToolName } from '@hi0/protocol';
 import type { GuestExecSpec } from './vm-driver.js';
 import { CODE_MODE_DEFAULT_TIMEOUT_MS, CODE_MODE_MAX_TIMEOUT_MS } from './code-mode-mcp.js';
+import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import {
   CODE_MODE_DISPATCHER_PY,
   CODE_MODE_EXIT_PREFIX,
@@ -96,10 +97,19 @@ function killChildHard(child: ChildProcess, sendAbort = true): void {
     try {
       if (child.exitCode === null && child.signalCode === null) {
         if (process.platform === 'win32' && child.pid) {
-          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          }).unref();
+          spawnDetachedSafely(
+            'taskkill',
+            ['/PID', String(child.pid), '/T', '/F'],
+            {
+              stdio: 'ignore',
+              windowsHide: true,
+            },
+            {
+              subsystem: 'code-mode-bridge',
+              operation: 'terminate-child-taskkill',
+              detail: `pid=${child.pid}`,
+            },
+          );
         } else {
           child.kill('SIGTERM');
         }

@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { computeFileSha256, downloadSingleStream } from './download-manager.js';
+import { spawnDetachedSafely } from './emitter-lifecycle.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -330,11 +331,18 @@ function defaultSpawnDetached(
   if (platform === 'win32') {
     throw new Error('Windows in-app updates must use the Rust hi0-updater.exe handoff runner');
   }
-  const child = spawn('/bin/sh', [scriptPath], {
-    detached: true,
-    stdio: 'ignore',
-  });
-  child.unref();
+  spawnDetachedSafely(
+    '/bin/sh',
+    [scriptPath],
+    {
+      detached: true,
+      stdio: 'ignore',
+    },
+    {
+      subsystem: 'app-updater',
+      operation: 'spawn-mac-update-script',
+    },
+  );
 }
 
 export class MacAppUpdater {
@@ -881,12 +889,19 @@ export class MacAppUpdater {
           }
           const stagedUpdater = join(this.stagingRootDir, 'hi0-updater.exe');
           copyFileSync(sourceUpdater, stagedUpdater);
-          const child = spawn(stagedUpdater, ['--manifest', manifestPath], {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          child.unref();
+          spawnDetachedSafely(
+            stagedUpdater,
+            ['--manifest', manifestPath],
+            {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+            },
+            {
+              subsystem: 'app-updater',
+              operation: 'spawn-win-updater',
+            },
+          );
         }
       }
     } else {

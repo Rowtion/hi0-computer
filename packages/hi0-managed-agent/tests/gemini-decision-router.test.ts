@@ -13,7 +13,7 @@ import {
   ManagedFxDriver,
   probeProviderConnection,
   type ManagedResolvedProviderConfig,
-  type ManagedSessionEvent,
+  type ManagedDriverEvent,
 } from '../src/index.js';
 
 function makeDecisionsResponse(answers: {
@@ -430,7 +430,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       apiKey: 'test-official-key',
     };
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const driver = new ManagedFxDriver({
       resolveProviderConfig: () => activeConfig,
       onEvent: (ev) => events.push(ev),
@@ -517,7 +517,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
 
       const startedModels = events
         .filter(
-          (e): e is Extract<ManagedSessionEvent, { type: 'turn.started' }> =>
+          (e): e is Extract<ManagedDriverEvent, { type: 'turn.started' }> =>
             e.type === 'turn.started',
         )
         .map((e) => e.model);

@@ -17,6 +17,7 @@ import {
   type ManagedLiveToolActivitySnapshot,
   type ManagedPcmAudioFrame,
   type ManagedResolvedProviderConfig,
+  type ManagedDriverEvent,
   type ManagedSessionEvent,
 } from '../src/index.js';
 
@@ -300,7 +301,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     const emitToStore = (
       sessionId: string,
       payload: Parameters<ManagedSessionStore['appendEvent']>[0] | Record<string, unknown>,
-    ) => {
+    ): void => {
       const p = payload as Record<string, unknown> & { type: string };
       if (p.type === 'session.updated' && !('session' in p)) {
         const cur = store.getSession(sessionId);
@@ -311,7 +312,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
           session: cur,
         });
         events.push(ev);
-        return ev;
+        return;
       }
       if (p.type === 'tool.started' && 'toolName' in p) {
         const ev = store.appendEvent({
@@ -327,7 +328,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
           },
         });
         events.push(ev);
-        return ev;
+        return;
       }
       if (p.type === 'tool.completed' && 'toolName' in p) {
         const ev = store.appendEvent({
@@ -344,14 +345,13 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
           },
         });
         events.push(ev);
-        return ev;
+        return;
       }
       const ev = store.appendEvent({
         ...(p as object),
         sessionId,
       } as Parameters<ManagedSessionStore['appendEvent']>[0]);
       events.push(ev);
-      return ev;
     };
 
     const driver = new ManagedFxDriver({
@@ -558,7 +558,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     );
     const port = (mockServer.address() as AddressInfo).port;
 
-    const heartbeats: Array<Extract<ManagedSessionEvent, { type: 'turn.heartbeat' }>> = [];
+    const heartbeats: Array<Extract<ManagedDriverEvent, { type: 'turn.heartbeat' }>> = [];
     const driver = new ManagedFxDriver({
       heartbeatIntervalMs: 65,
       resolveProviderConfig: () => ({

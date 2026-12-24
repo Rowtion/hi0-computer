@@ -106,7 +106,7 @@ test('December 2026 frontier presets, capability inference, latency tone, and re
   assert.equal(gpt63.vision, true);
 
   const glm54 = inferModelCapabilities('glm-5.4');
-  assert.equal(formatContextWindowTag(glm54.contextWindow), '200K');
+  assert.equal(formatContextWindowTag(glm54.contextWindow), '1M');
   assert.equal(glm54.reasoning, true);
 
   assert.equal(classifyLatencyTone(138), 'success');
@@ -207,7 +207,14 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
     sessionId: 's1',
     timestamp: 1010,
     type: 'turn.started',
-    prompt: 'Audit workspace',
+    userMessage: {
+      id: 'u1',
+      sessionId: 's1',
+      role: 'user',
+      text: 'Audit workspace',
+      mode: 'prompt',
+      createdAt: 1010,
+    },
   });
   assert.equal(snap.activeSession?.status, 'running');
   assert.equal(snap.stageSessionId, 's1');
@@ -234,9 +241,13 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
     sessionId: 's1',
     timestamp: 1030,
     type: 'tool.started',
-    callId: 'c1',
-    toolName: 'glob_files',
-    inputPreview: '{"pattern":"**/*.ts"}',
+    tool: {
+      callId: 'c1',
+      toolName: 'glob_files',
+      status: 'running',
+      startedAt: 1030,
+      inputPreview: '{"pattern":"**/*.ts"}',
+    },
   });
   assert.equal(snap.streamingBySession.s1?.tools.length, 1);
   assert.equal(snap.streamingBySession.s1?.tools[0].status, 'running');
@@ -246,8 +257,14 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
     sessionId: 's1',
     timestamp: 1065,
     type: 'tool.completed',
-    callId: 'c1',
-    outputPreview: '12 files matched',
+    tool: {
+      callId: 'c1',
+      toolName: 'glob_files',
+      status: 'completed',
+      startedAt: 1030,
+      endedAt: 1065,
+      outputPreview: '12 files matched',
+    },
   });
   assert.equal(snap.streamingBySession.s1?.tools[0].status, 'completed');
   assert.equal(snap.streamingBySession.s1?.tools[0].endedAt, 1065);
@@ -1748,7 +1765,14 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
     timestamp: 1000,
     type: 'turn.started',
     turnId: 'turn_1',
-    prompt: 'Run multi-phase task',
+    userMessage: {
+      id: 'u_dup_1',
+      sessionId: 'sess_dup_1',
+      role: 'user',
+      text: 'Run multi-phase task',
+      mode: 'prompt',
+      createdAt: 1000,
+    },
   });
   snap = applyManagedEventToSnapshot(snap, {
     seq: 2,
@@ -1801,7 +1825,13 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
     sessionId: 'sess_dup_1',
     timestamp: 6000,
     type: 'turn.completed',
-    text: 'All phases done.',
+    message: {
+      id: 'asst_dup_1',
+      sessionId: 'sess_dup_1',
+      role: 'assistant',
+      text: 'All phases done.',
+      createdAt: 6000,
+    },
   });
   assert.equal(snap.heartbeatsBySession.sess_dup_1, undefined);
   assert.equal(snap.sessions[0]?.status, 'idle');

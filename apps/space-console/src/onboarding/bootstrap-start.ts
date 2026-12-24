@@ -10,6 +10,9 @@ export type RuntimeBootstrapPhase =
   | 'ready'
   | 'error';
 
+export type RuntimeBackgroundUpdateStatus =
+  'idle' | 'checking' | 'downloading' | 'verifying' | 'staged' | 'up_to_date' | 'error';
+
 export interface RuntimeBootstrapSnapshot {
   phase: RuntimeBootstrapPhase;
   ready: boolean;
@@ -25,6 +28,12 @@ export interface RuntimeBootstrapSnapshot {
   containerDownloadUrl?: string;
   error: string | null;
   errorCode?: string | null;
+  installedImageVersion?: string | null;
+  installedImageSha256?: string | null;
+  backgroundUpdateStatus?: RuntimeBackgroundUpdateStatus;
+  stagedUpdateReady?: boolean;
+  stagedUpdateVersion?: string | null;
+  stagedUpdateSha256?: string | null;
 }
 
 export type BootstrapStartResult =

@@ -38,6 +38,7 @@ import {
   isNativeGoogleGeminiUrl,
 } from './providers.js';
 import type {
+  ManagedDriverEvent,
   ManagedInputImage,
   ManagedInputMode,
   ManagedOAuthCredentials,
@@ -48,7 +49,6 @@ import type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedResolvedProviderConfig,
-  ManagedSessionEvent,
   ManagedSessionEventPayload,
   ManagedTurnHeartbeatPhase,
   ManagedTurnUsage,
@@ -205,9 +205,9 @@ export interface ManagedFxDriverOptions {
   emitEvent?: (
     sessionId: string,
     payload: ManagedSessionEventPayload,
-  ) => ManagedSessionEvent | void | Promise<ManagedSessionEvent | void>;
+  ) => ManagedDriverEvent | void | Promise<ManagedDriverEvent | void>;
   /** Direct synchronous event observer. */
-  onEvent?: (event: ManagedSessionEvent) => void;
+  onEvent?: (event: ManagedDriverEvent) => void;
   /** Optional persisted `sessionId -> fxSessionId` lookup (for `wrun_...` durable world IDs across restarts). */
   resolveFxSessionId?: (
     sessionId: string,
@@ -369,7 +369,7 @@ export class ManagedFxDriver {
   private readonly googleToolImages = new GoogleToolImageRegistry();
   private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
   private readonly activeGoogleWireModels = new Map<string, { model: string; startedAt: number }>();
-  private readonly listeners = new Set<(event: ManagedSessionEvent) => void>();
+  private readonly listeners = new Set<(event: ManagedDriverEvent) => void>();
   private localSeq = 0;
 
   constructor(options: ManagedFxDriverOptions) {
@@ -413,7 +413,7 @@ export class ManagedFxDriver {
     return this.effortPolicy;
   }
 
-  subscribe(listener: (event: ManagedSessionEvent) => void): () => void {
+  subscribe(listener: (event: ManagedDriverEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -491,8 +491,8 @@ export class ManagedFxDriver {
   private async emit(
     sessionId: string,
     payload: ManagedSessionEventPayload,
-  ): Promise<ManagedSessionEvent> {
-    let fullEvent: ManagedSessionEvent | undefined;
+  ): Promise<ManagedDriverEvent> {
+    let fullEvent: ManagedDriverEvent | undefined;
     if (this.options.emitEvent) {
       const maybe = await this.options.emitEvent(sessionId, payload);
       if (maybe && typeof maybe === 'object' && typeof maybe.seq === 'number') {

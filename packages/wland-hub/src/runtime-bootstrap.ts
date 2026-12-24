@@ -62,6 +62,9 @@ export interface RuntimeImageManifest {
   platforms?: Record<string, Partial<RuntimeImageManifest>>;
 }
 
+export type RuntimeBackgroundUpdateStatus =
+  'idle' | 'checking' | 'downloading' | 'verifying' | 'staged' | 'up_to_date' | 'error';
+
 export interface RuntimeBootstrapSnapshot {
   phase: RuntimeBootstrapPhase;
   image: string;
@@ -86,6 +89,10 @@ export interface RuntimeBootstrapSnapshot {
   canRetry: boolean;
   installedImageVersion?: string | null;
   installedImageSha256?: string | null;
+  backgroundUpdateStatus?: RuntimeBackgroundUpdateStatus;
+  stagedUpdateReady?: boolean;
+  stagedUpdateVersion?: string | null;
+  stagedUpdateSha256?: string | null;
   updatedAt: number;
 }
 
@@ -96,6 +103,18 @@ export interface InstalledRuntimeImageState {
   version: string | null;
   sha256: string | null;
   importedAt: string;
+}
+
+export interface StagedRuntimeUpdateState {
+  image: string;
+  arch: string;
+  format: 'oci' | 'wsl-rootfs';
+  version: string | null;
+  sha256: string;
+  archiveFilename: string;
+  sizeBytes: number | null;
+  compression: 'none' | 'gzip';
+  stagedAt: string;
 }
 
 export interface RuntimeBootstrapStartOptions {
@@ -113,6 +132,8 @@ export interface RuntimeBootstrapDriver {
   readonly supportsGzipArchive?: boolean;
   checkContainerCli(): Promise<boolean>;
   getEngineDiagnostics?(): Promise<EngineDiagnostics>;
+  isEngineKnownActive?(): boolean;
+  invalidateProbeCache?(opts?: { keepEngine?: boolean }): void;
   ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   hasImage(imageRef?: string): Promise<boolean>;
   loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
@@ -144,6 +165,7 @@ export interface RuntimeBootstrapManagerOptions {
 
 export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.app/runtime/v1/manifest.json';
 export const RUNTIME_IMAGE_STATE_FILENAME = 'runtime-image-state.json';
+export const STAGED_RUNTIME_UPDATE_FILENAME = 'runtime-staged-update.json';
 export const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
 export const APPLE_CONTAINER_RELEASES_URL = 'https://github.com/apple/container/releases';
 export const WSL2_INSTALL_DOCS_URL = 'https://learn.microsoft.com/windows/wsl/install';
@@ -317,6 +339,9 @@ export class RuntimeBootstrapManager {
   private activeAbortController: AbortController | null = null;
   private runGeneration = 0;
   private vmReconfiguring = false;
+  private backgroundUpdateAbortController: AbortController | null = null;
+  private backgroundUpdatePromise: Promise<void> | null = null;
+  private backgroundUpdateGeneration = 0;
 
   constructor(options: RuntimeBootstrapManagerOptions) {
     this.driver = options.driver;
@@ -367,6 +392,11 @@ export class RuntimeBootstrapManager {
       this.driver.imageFormat ?? (runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci');
     const guestArch: GuestArch = this.driver.guestArch ?? getDefaultGuestArch();
     const persistedImageState = this.readInstalledImageState();
+    const persistedStagedUpdate = this.readMatchingStagedUpdateState(
+      this.driver.image,
+      guestArch,
+      runtimeImageFormat,
+    );
 
     this.state = {
       phase: 'idle',
@@ -396,6 +426,10 @@ export class RuntimeBootstrapManager {
             installedImageSha256: persistedImageState.sha256,
           }
         : {}),
+      backgroundUpdateStatus: persistedStagedUpdate ? 'staged' : 'idle',
+      stagedUpdateReady: Boolean(persistedStagedUpdate),
+      stagedUpdateVersion: persistedStagedUpdate?.version ?? null,
+      stagedUpdateSha256: persistedStagedUpdate?.sha256 ?? null,
       updatedAt: Date.now(),
     };
   }
@@ -404,8 +438,106 @@ export class RuntimeBootstrapManager {
     return { ...this.state };
   }
 
+  waitForBackgroundUpdate(): Promise<void> {
+    return this.backgroundUpdatePromise ?? Promise.resolve();
+  }
+
   getImageStatePath(): string {
     return join(this.cacheDir, RUNTIME_IMAGE_STATE_FILENAME);
+  }
+
+  getStagedUpdateStatePath(): string {
+    return join(this.cacheDir, STAGED_RUNTIME_UPDATE_FILENAME);
+  }
+
+  readStagedUpdateState(): StagedRuntimeUpdateState | null {
+    const statePath = this.getStagedUpdateStatePath();
+    if (!existsSync(statePath)) return null;
+    try {
+      const parsed = JSON.parse(
+        readFileSync(statePath, 'utf8'),
+      ) as Partial<StagedRuntimeUpdateState>;
+      const sha256 = typeof parsed.sha256 === 'string' ? parsed.sha256.trim().toLowerCase() : '';
+      const archiveFilename =
+        typeof parsed.archiveFilename === 'string' ? parsed.archiveFilename.trim() : '';
+      const isSafeFilename =
+        archiveFilename.length > 0 &&
+        !archiveFilename.includes('/') &&
+        !archiveFilename.includes('\\') &&
+        !archiveFilename.includes('..');
+      if (
+        typeof parsed.image !== 'string' ||
+        typeof parsed.arch !== 'string' ||
+        (parsed.format !== 'oci' && parsed.format !== 'wsl-rootfs') ||
+        !sha256 ||
+        !isSafeFilename
+      ) {
+        return null;
+      }
+      return {
+        image: parsed.image,
+        arch: parsed.arch,
+        format: parsed.format,
+        version:
+          typeof parsed.version === 'string' && parsed.version.trim()
+            ? parsed.version.trim()
+            : null,
+        sha256,
+        archiveFilename,
+        sizeBytes:
+          typeof parsed.sizeBytes === 'number' && parsed.sizeBytes > 0 ? parsed.sizeBytes : null,
+        compression: parsed.compression === 'gzip' ? 'gzip' : 'none',
+        stagedAt: typeof parsed.stagedAt === 'string' ? parsed.stagedAt : new Date(0).toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private readMatchingStagedUpdateState(
+    image: string,
+    arch: string,
+    format: 'oci' | 'wsl-rootfs',
+  ): StagedRuntimeUpdateState | null {
+    const staged = this.readStagedUpdateState();
+    if (!staged) return null;
+    if (staged.image !== image || staged.arch !== arch || staged.format !== format) {
+      return null;
+    }
+    const archivePath = join(this.cacheDir, staged.archiveFilename);
+    if (!existsSync(archivePath)) {
+      return null;
+    }
+    return staged;
+  }
+
+  private writeStagedUpdateState(record: StagedRuntimeUpdateState): void {
+    mkdirSync(this.cacheDir, { recursive: true });
+    const statePath = this.getStagedUpdateStatePath();
+    const tmpPath = `${statePath}.tmp.${process.pid}`;
+    writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+    renameSync(tmpPath, statePath);
+  }
+
+  private clearStagedUpdateFiles(staged?: StagedRuntimeUpdateState | null): void {
+    const metaPath = this.getStagedUpdateStatePath();
+    const existing = staged ?? this.readStagedUpdateState();
+    if (existing?.archiveFilename) {
+      const archivePath = join(this.cacheDir, existing.archiveFilename);
+      try {
+        rmSync(archivePath, { force: true });
+        rmSync(`${archivePath}.part`, { force: true });
+        rmSync(`${archivePath}.part.chunks.json`, { force: true });
+        rmSync(`${archivePath}.chunks.json`, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    try {
+      rmSync(metaPath, { force: true });
+    } catch {
+      // Ignore cleanup failure
+    }
   }
 
   readInstalledImageState(): InstalledRuntimeImageState | null {
@@ -472,11 +604,20 @@ export class RuntimeBootstrapManager {
     this.onChange?.(this.getSnapshot());
   }
 
+  private cancelBackgroundUpdate(): void {
+    this.backgroundUpdateGeneration += 1;
+    if (this.backgroundUpdateAbortController) {
+      this.backgroundUpdateAbortController.abort(new Error('Background update cancelled'));
+      this.backgroundUpdateAbortController = null;
+    }
+  }
+
   cancel(): void {
     if (this.activeAbortController) {
       this.activeAbortController.abort(new Error('Bootstrap cancelled'));
       this.activeAbortController = null;
     }
+    this.cancelBackgroundUpdate();
   }
 
   setVmReconfiguring(active: boolean): void {
@@ -499,6 +640,11 @@ export class RuntimeBootstrapManager {
     this.cancel();
     this.runGeneration += 1;
     this.vmReconfiguring = false;
+    const staged = this.readMatchingStagedUpdateState(
+      this.driver.image,
+      this.state.guestArch,
+      this.state.runtimeImageFormat,
+    );
     this.patch({
       phase: 'idle',
       ready: false,
@@ -517,6 +663,10 @@ export class RuntimeBootstrapManager {
       error: null,
       errorCode: null,
       canRetry: false,
+      backgroundUpdateStatus: staged ? 'staged' : 'idle',
+      stagedUpdateReady: Boolean(staged),
+      stagedUpdateVersion: staged?.version ?? null,
+      stagedUpdateSha256: staged?.sha256 ?? null,
     });
     return this.getSnapshot();
   }
@@ -564,6 +714,13 @@ export class RuntimeBootstrapManager {
     }
     if (this.state.phase === 'ready' && !opts.forceRetry) {
       return this.getSnapshot();
+    }
+    if (this.backgroundUpdatePromise) {
+      this.cancelBackgroundUpdate();
+      await this.backgroundUpdatePromise.catch(() => undefined);
+    }
+    if (opts.forceRetry) {
+      this.driver.invalidateProbeCache?.();
     }
     const gen = ++this.runGeneration;
     const controller = new AbortController();
@@ -636,100 +793,230 @@ export class RuntimeBootstrapManager {
         return this.getSnapshot();
       }
 
-      // 2. Ensure container/VM engine is started & initialized
+      // 2 & 3. Ensure container/VM engine is started & check local image presence.
+      // When the engine is already active (or on WSL2 where `--list --quiet` does not depend on
+      // `--set-default-version 2`), overlap both read-only checks in parallel.
       this.patch({ phase: 'starting_engine' });
-      try {
-        await this.driver.ensureSystemStarted(signal);
-      } catch (err) {
-        if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
-          errorCode: 'ENGINE_START_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
-      }
-      if (isStale()) return this.getSnapshot();
-
-      // 3. Check local image presence & offline-safe remote manifest freshness
       let imageExists: boolean;
-      try {
-        imageExists = await this.driver.hasImage(this.driver.image);
-      } catch (err) {
+      const canOverlapImageCheck =
+        Boolean(this.driver.isEngineKnownActive?.()) || this.state.runtimeEngine === 'wsl2';
+      if (canOverlapImageCheck) {
+        const [engineRes, imageRes] = await Promise.allSettled([
+          this.driver.ensureSystemStarted(signal),
+          this.driver.hasImage(this.driver.image),
+        ]);
         if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `检查本地运行环境镜像失败：${formatErrorMessage(err)}`,
-          errorCode: 'ENGINE_START_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
+        if (engineRes.status === 'rejected') {
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(engineRes.reason)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        if (imageRes.status === 'rejected') {
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `检查本地运行环境镜像失败：${formatErrorMessage(imageRes.reason)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        imageExists = imageRes.value;
+      } else {
+        try {
+          await this.driver.ensureSystemStarted(signal);
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        if (isStale()) return this.getSnapshot();
+
+        try {
+          imageExists = await this.driver.hasImage(this.driver.image);
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `检查本地运行环境镜像失败：${formatErrorMessage(err)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
       }
       if (isStale()) return this.getSnapshot();
       this.patch({ imagePresent: imageExists });
 
-      let preFetchedManifest: RuntimeImageManifest | null = null;
       let needsImageImport = !imageExists;
       let upgradingExistingImage = false;
+      let appliedStagedUpdate = false;
 
-      if (imageExists && this.checkRemoteFreshness && !this.directTarballUrl) {
+      // 3b. If local image exists and a staged update is pending in cacheDir, re-verify SHA-256 and import it
+      //     with zero network requests. Corrupted or mismatched staged archives are deleted immediately and
+      //     never block the existing local image from booting.
+      if (imageExists && existsSync(this.getStagedUpdateStatePath())) {
+        const staged = this.readStagedUpdateState();
         const installedState = this.readInstalledImageState();
-        try {
-          const remoteManifest = await this.resolveManifest(
-            opts,
-            signal,
-            this.freshnessCheckTimeoutMs,
-          );
-          if (isStale()) return this.getSnapshot();
-          if (
-            isRuntimeImageOutdated(installedState, remoteManifest, {
-              image: this.driver.image,
-              arch: this.state.guestArch,
-              format: this.state.runtimeImageFormat,
-            })
-          ) {
-            preFetchedManifest = remoteManifest;
-            needsImageImport = true;
-            upgradingExistingImage = true;
-          } else if (installedState) {
-            this.patch({
-              installedImageVersion: installedState.version,
-              installedImageSha256: installedState.sha256,
-            });
+        const matchesTarget =
+          staged !== null &&
+          staged.image === this.driver.image &&
+          staged.arch === this.state.guestArch &&
+          staged.format === this.state.runtimeImageFormat;
+        const stagedArchivePath = staged ? join(this.cacheDir, staged.archiveFilename) : '';
+
+        if (!staged || !matchesTarget || !existsSync(stagedArchivePath)) {
+          this.clearStagedUpdateFiles(staged);
+          this.patch({
+            backgroundUpdateStatus: 'idle',
+            stagedUpdateReady: false,
+            stagedUpdateVersion: null,
+            stagedUpdateSha256: null,
+          });
+        } else if (
+          installedState &&
+          installedState.image === staged.image &&
+          installedState.arch === staged.arch &&
+          installedState.format === staged.format &&
+          installedState.sha256 &&
+          installedState.sha256 === staged.sha256
+        ) {
+          // Already applied in an earlier run; clean up leftover staged files and boot local image
+          this.clearStagedUpdateFiles(staged);
+          this.patch({
+            installedImageVersion: installedState.version,
+            installedImageSha256: installedState.sha256,
+            backgroundUpdateStatus: 'idle',
+            stagedUpdateReady: false,
+            stagedUpdateVersion: null,
+            stagedUpdateSha256: null,
+          });
+        } else {
+          this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
+          let actualSha = '';
+          try {
+            actualSha = (await computeFileSha256(stagedArchivePath)).toLowerCase();
+          } catch {
+            actualSha = '';
           }
-        } catch {
-          // Offline-safe: if remote manifest is unreachable and local image exists, boot local image.
+          if (isStale()) return this.getSnapshot();
+
+          if (!actualSha || actualSha !== staged.sha256) {
+            // Corrupted or tampered staged archive: delete immediately and fall back to local image
+            this.clearStagedUpdateFiles(staged);
+            this.patch({
+              backgroundUpdateStatus: 'idle',
+              stagedUpdateReady: false,
+              stagedUpdateVersion: null,
+              stagedUpdateSha256: null,
+            });
+          } else {
+            this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
+            const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+            const stem = sanitizeFileStem(`${staged.image}-${staged.arch}`);
+            const tarPath = join(this.cacheDir, `${stem}.staged.tar`);
+            let importInputPath = stagedArchivePath;
+            let createdDecompressedTar = false;
+            let importSucceeded = false;
+            try {
+              if (staged.compression === 'gzip' && !supportsGzipArchive) {
+                createdDecompressedTar = true;
+                await pipeline(
+                  createReadStream(stagedArchivePath),
+                  createGunzip(),
+                  createWriteStream(tarPath),
+                  { signal },
+                );
+                importInputPath = tarPath;
+              }
+              await this.driver.loadImageArchive(importInputPath, signal);
+              importSucceeded = true;
+              const persisted = this.writeInstalledImageState({
+                image: staged.image,
+                arch: staged.arch,
+                format: staged.format,
+                version: staged.version ?? undefined,
+                sha256: staged.sha256,
+                url: stagedArchivePath,
+                compression: staged.compression,
+                sizeBytes: staged.sizeBytes ?? undefined,
+              });
+              upgradingExistingImage = true;
+              appliedStagedUpdate = true;
+              this.patch({
+                imagePresent: true,
+                installedImageVersion: persisted.version,
+                installedImageSha256: persisted.sha256,
+                backgroundUpdateStatus: 'idle',
+                stagedUpdateReady: false,
+                stagedUpdateVersion: null,
+                stagedUpdateSha256: null,
+              });
+            } catch (err) {
+              if (isStale()) return this.getSnapshot();
+              this.patch({
+                phase: 'error',
+                ready: false,
+                error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
+                errorCode: 'IMPORT_FAILED',
+                canRetry: true,
+                speedBps: 0,
+                etaSec: null,
+              });
+              return this.getSnapshot();
+            } finally {
+              if (createdDecompressedTar) {
+                try {
+                  rmSync(tarPath, { force: true });
+                } catch {
+                  // Ignore
+                }
+              }
+              if (importSucceeded) {
+                this.clearStagedUpdateFiles(staged);
+              }
+            }
+          }
         }
       }
 
       if (needsImageImport) {
         // 4. Resolve manifest & download runtime archive with HTTP Range resume
         let manifest: RuntimeImageManifest;
-        if (preFetchedManifest) {
-          manifest = preFetchedManifest;
-        } else {
-          try {
-            manifest = await this.resolveManifest(opts, signal);
-          } catch (err) {
-            if (isStale()) return this.getSnapshot();
-            this.patch({
-              phase: 'error',
-              ready: false,
-              error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
-              errorCode: 'MANIFEST_FETCH_FAILED',
-              canRetry: true,
-              speedBps: 0,
-              etaSec: null,
-            });
-            return this.getSnapshot();
-          }
+        try {
+          manifest = await this.resolveManifest(opts, signal);
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
+            errorCode: 'MANIFEST_FETCH_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
         }
         if (isStale()) return this.getSnapshot();
 
@@ -845,6 +1132,8 @@ export class RuntimeBootstrapManager {
         const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
         let downloaded = false;
         let verifiedCachedPart = false;
+        let inlineSha256: string | undefined;
+        let inlineDownloadedBytes = 0;
         let lastDownloadError: Error | null = null;
 
         // Reuse an already-downloaded and SHA-256-verified cached archive on retry without network fetches
@@ -887,6 +1176,8 @@ export class RuntimeBootstrapManager {
               if (isStale() || signal.aborted) break;
               const beforeBytes = readPartProgressBytes();
               try {
+                inlineSha256 = undefined;
+                inlineDownloadedBytes = 0;
                 const usedParallel = await this.tryDownloadParallel(
                   url,
                   partPath,
@@ -894,7 +1185,14 @@ export class RuntimeBootstrapManager {
                   signal,
                 );
                 if (!usedParallel) {
-                  await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
+                  const streamRes = await this.downloadWithResume(
+                    url,
+                    partPath,
+                    manifest.sizeBytes ?? 0,
+                    signal,
+                  );
+                  inlineSha256 = streamRes.sha256;
+                  inlineDownloadedBytes = streamRes.downloadedBytes;
                 }
                 downloaded = true;
                 break;
@@ -937,7 +1235,11 @@ export class RuntimeBootstrapManager {
           this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
           let actualSha: string;
           try {
-            actualSha = (await computeFileSha256(partPath)).toLowerCase();
+            if (inlineSha256 && statSync(partPath).size === inlineDownloadedBytes) {
+              actualSha = inlineSha256;
+            } else {
+              actualSha = (await computeFileSha256(partPath)).toLowerCase();
+            }
           } catch (err) {
             if (isStale()) return this.getSnapshot();
             this.patch({
@@ -1050,6 +1352,14 @@ export class RuntimeBootstrapManager {
           errorCode: null,
           canRetry: false,
         });
+        if (
+          imageExists &&
+          !appliedStagedUpdate &&
+          this.checkRemoteFreshness &&
+          !this.directTarballUrl
+        ) {
+          this.startBackgroundFreshnessCheck(opts);
+        }
         return this.getSnapshot();
       } catch (err) {
         if (isStale()) return this.getSnapshot();
@@ -1191,7 +1501,7 @@ export class RuntimeBootstrapManager {
     partPath: string,
     manifestSizeBytes: number,
     outerSignal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<{ downloadedBytes: number; sha256?: string }> {
     const res = await downloadSingleStream({
       url,
       destPath: partPath,
@@ -1224,5 +1534,290 @@ export class RuntimeBootstrapManager {
       speedBps: 0,
       etaSec: 0,
     });
+    return {
+      downloadedBytes: res.downloadedBytes,
+      ...(res.sha256 ? { sha256: res.sha256 } : {}),
+    };
+  }
+
+  private startBackgroundFreshnessCheck(opts: RuntimeBootstrapStartOptions): void {
+    this.cancelBackgroundUpdate();
+    const bgGen = ++this.backgroundUpdateGeneration;
+    const controller = new AbortController();
+    this.backgroundUpdateAbortController = controller;
+    const job = this.runBackgroundFreshnessCheck(opts, controller.signal, bgGen).finally(() => {
+      if (this.backgroundUpdatePromise === job) {
+        this.backgroundUpdatePromise = null;
+      }
+      if (this.backgroundUpdateAbortController === controller) {
+        this.backgroundUpdateAbortController = null;
+      }
+    });
+    this.backgroundUpdatePromise = job;
+  }
+
+  private async runBackgroundFreshnessCheck(
+    opts: RuntimeBootstrapStartOptions,
+    signal: AbortSignal,
+    bgGen: number,
+  ): Promise<void> {
+    const isBgStale = () => signal.aborted || bgGen !== this.backgroundUpdateGeneration;
+    const restoreOrIdle = (status: RuntimeBackgroundUpdateStatus) => {
+      if (isBgStale()) return;
+      const existing = this.readMatchingStagedUpdateState(
+        this.driver.image,
+        this.state.guestArch,
+        this.state.runtimeImageFormat,
+      );
+      if (existing) {
+        this.patch({
+          backgroundUpdateStatus: 'staged',
+          stagedUpdateReady: true,
+          stagedUpdateVersion: existing.version,
+          stagedUpdateSha256: existing.sha256,
+        });
+      } else {
+        this.patch({
+          backgroundUpdateStatus: status,
+          stagedUpdateReady: false,
+          stagedUpdateVersion: null,
+          stagedUpdateSha256: null,
+        });
+      }
+    };
+
+    try {
+      this.patch({ backgroundUpdateStatus: 'checking' });
+      const installedState = this.readInstalledImageState();
+      let remoteManifest: RuntimeImageManifest;
+      try {
+        remoteManifest = await this.resolveManifest(opts, signal, this.freshnessCheckTimeoutMs);
+      } catch {
+        // Offline-safe: silently ignore remote manifest failures in background
+        restoreOrIdle('idle');
+        return;
+      }
+      if (isBgStale()) return;
+
+      if (
+        !isRuntimeImageOutdated(installedState, remoteManifest, {
+          image: this.driver.image,
+          arch: this.state.guestArch,
+          format: this.state.runtimeImageFormat,
+        })
+      ) {
+        if (installedState) {
+          this.patch({
+            installedImageVersion: installedState.version,
+            installedImageSha256: installedState.sha256,
+          });
+        }
+        restoreOrIdle('up_to_date');
+        return;
+      }
+
+      const expectedSha = remoteManifest.sha256?.trim().toLowerCase() || '';
+      if (!expectedSha) {
+        // Never stage an archive without a cryptographic SHA-256 digest
+        restoreOrIdle('idle');
+        return;
+      }
+
+      const existingStaged = this.readMatchingStagedUpdateState(
+        this.driver.image,
+        this.state.guestArch,
+        this.state.runtimeImageFormat,
+      );
+      if (existingStaged && existingStaged.sha256 === expectedSha) {
+        this.patch({
+          backgroundUpdateStatus: 'staged',
+          stagedUpdateReady: true,
+          stagedUpdateVersion: existingStaged.version,
+          stagedUpdateSha256: existingStaged.sha256,
+        });
+        return;
+      }
+
+      const mirrors = (remoteManifest.mirrors ?? []).filter(
+        (u): u is string => typeof u === 'string' && u.trim().length > 0,
+      );
+      const primary = remoteManifest.url?.trim() || '';
+      const rawUrls =
+        opts.cnMirror && mirrors.length > 0 ? [...mirrors, primary] : [primary, ...mirrors];
+      const candidateUrls = Array.from(new Set(rawUrls.filter((u) => u.length > 0)));
+      if (candidateUrls.length === 0) {
+        restoreOrIdle('idle');
+        return;
+      }
+
+      try {
+        mkdirSync(this.cacheDir, { recursive: true });
+      } catch {
+        restoreOrIdle('error');
+        return;
+      }
+
+      const targetArch = remoteManifest.arch || this.state.guestArch;
+      const targetFormat = remoteManifest.format ?? this.state.runtimeImageFormat;
+      const stem = sanitizeFileStem(`${remoteManifest.image || this.driver.image}-${targetArch}`);
+      const isGzip =
+        remoteManifest.compression === 'gzip' ||
+        /\.tar\.gz($|\?)/i.test(remoteManifest.url) ||
+        /\.tgz($|\?)/i.test(remoteManifest.url);
+      const ext = isGzip ? 'tar.gz' : 'tar';
+      const stagedFilename = `${stem}.staged.${ext}`;
+      const stagedPath = join(this.cacheDir, stagedFilename);
+      const partPath = `${stagedPath}.part`;
+      const chunksMetaPath = `${partPath}.chunks.json`;
+      const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+
+      // Disk space preflight before downloading a background update
+      if (remoteManifest.sizeBytes && remoteManifest.sizeBytes > 0) {
+        try {
+          const fsStats = statfsSync(this.cacheDir);
+          const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+          const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+          const requiredBytes = computeRuntimeDiskPreflightBytes({
+            sizeBytes: remoteManifest.sizeBytes,
+            isGzip,
+            supportsGzipArchive,
+            upgradingExistingImage: true,
+            runtimeEngine: this.state.runtimeEngine,
+            existingPartBytes,
+          });
+          if (Number.isFinite(freeBytes) && freeBytes > 0 && requiredBytes > freeBytes) {
+            restoreOrIdle('error');
+            return;
+          }
+        } catch {
+          // Ignore statfs failures on virtual/unsupported filesystems
+        }
+      }
+
+      if (isBgStale()) return;
+      this.patch({ backgroundUpdateStatus: 'downloading' });
+
+      let downloaded = false;
+      const MAX_URL_AUTO_RESUMES = 4;
+      for (const url of candidateUrls) {
+        if (isBgStale()) return;
+        for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
+          if (isBgStale()) return;
+          const beforeBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+          try {
+            const usedParallel = await downloadParallelRanges({
+              url,
+              destPath: partPath,
+              fetchFn: this.fetchFn,
+              stallTimeoutMs: this.stallTimeoutMs,
+              signal,
+              expectedSizeBytes: remoteManifest.sizeBytes ?? 0,
+              minParallelBytes: 16 * 1024 * 1024,
+              chunkSizeBytes: 8 * 1024 * 1024,
+              concurrency: 6,
+              maxChunkRetries: 6,
+              matchUrlInMeta: false,
+            });
+            if (!usedParallel) {
+              const res = await downloadSingleStream({
+                url,
+                destPath: partPath,
+                fetchFn: this.fetchFn,
+                stallTimeoutMs: this.stallTimeoutMs,
+                signal,
+                expectedSizeBytes: remoteManifest.sizeBytes ?? 0,
+                resume: true,
+              });
+              if (res.totalBytes > 0 && res.downloadedBytes < res.totalBytes) {
+                throw new Error(
+                  `Incomplete background download (${res.downloadedBytes}/${res.totalBytes})`,
+                );
+              }
+            }
+            downloaded = true;
+            break;
+          } catch {
+            if (isBgStale()) return;
+            const afterBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+            const madeProgress = afterBytes > beforeBytes;
+            if (
+              attempt < MAX_URL_AUTO_RESUMES &&
+              (madeProgress || (candidateUrls.length === 1 && attempt === 1))
+            ) {
+              await new Promise((r) => setTimeout(r, 400 * attempt));
+              continue;
+            }
+            break;
+          }
+        }
+        if (downloaded) break;
+      }
+
+      if (isBgStale()) return;
+      if (!downloaded) {
+        restoreOrIdle('error');
+        return;
+      }
+
+      this.patch({ backgroundUpdateStatus: 'verifying' });
+      let actualSha = '';
+      try {
+        actualSha = (await computeFileSha256(partPath)).toLowerCase();
+      } catch {
+        actualSha = '';
+      }
+      if (isBgStale()) return;
+
+      if (!actualSha || actualSha !== expectedSha) {
+        try {
+          rmSync(partPath, { force: true });
+          rmSync(chunksMetaPath, { force: true });
+        } catch {
+          // Ignore cleanup failure
+        }
+        restoreOrIdle('error');
+        return;
+      }
+
+      // Atomically promote verified .part file to staged archive and write metadata
+      const previousArchiveFilename = existingStaged?.archiveFilename ?? null;
+      renameSync(partPath, stagedPath);
+      try {
+        rmSync(chunksMetaPath, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+
+      const stagedRecord: StagedRuntimeUpdateState = {
+        image: remoteManifest.image || this.driver.image,
+        arch: targetArch,
+        format: targetFormat,
+        version: remoteManifest.version?.trim() || null,
+        sha256: expectedSha,
+        archiveFilename: stagedFilename,
+        sizeBytes: remoteManifest.sizeBytes ?? statSync(stagedPath).size,
+        compression: isGzip ? 'gzip' : 'none',
+        stagedAt: new Date().toISOString(),
+      };
+      this.writeStagedUpdateState(stagedRecord);
+
+      if (previousArchiveFilename && previousArchiveFilename !== stagedFilename) {
+        try {
+          rmSync(join(this.cacheDir, previousArchiveFilename), { force: true });
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+
+      if (isBgStale()) return;
+      this.patch({
+        backgroundUpdateStatus: 'staged',
+        stagedUpdateReady: true,
+        stagedUpdateVersion: stagedRecord.version,
+        stagedUpdateSha256: stagedRecord.sha256,
+      });
+    } catch {
+      restoreOrIdle('error');
+    }
   }
 }

@@ -3,6 +3,7 @@
   "version": "0.4.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "files": [
     "dist"
   ],
@@ -11,6 +12,11 @@
       "hi0-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./intelligent-ui": {
+      "hi0-source": "./src/intelligent-ui.ts",
+      "types": "./dist/intelligent-ui.d.ts",
+      "import": "./dist/intelligent-ui.js"
     }
   },
   "scripts": {

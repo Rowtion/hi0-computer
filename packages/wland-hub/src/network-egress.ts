@@ -28,6 +28,8 @@ export interface NetworkEgressPolicy {
 export interface NetworkEgressApplyOptions {
   /** Skip rewriting iptables when the effective policy, proxy, and hooks are unchanged. */
   refreshIfChanged?: boolean;
+  /** Skip the redundant isVmRunning() check when the caller has already verified the guest is running. */
+  skipRunningCheck?: boolean;
 }
 
 export interface NetworkEgressApplyStatus {

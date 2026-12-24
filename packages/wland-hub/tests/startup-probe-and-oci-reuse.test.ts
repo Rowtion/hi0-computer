@@ -1,0 +1,780 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { DockerVmDriver } from '../src/docker-vm-driver.js';
+import { RuntimeBootstrapManager } from '../src/runtime-bootstrap.js';
+import { createHubServer } from '../src/server.js';
+import { SpaceConfigManager } from '../src/space-config.js';
+import { AppleContainerVmDriver } from '../src/vm-driver.js';
+import { WslVmDriver } from '../src/wsl-vm-driver.js';
+
+async function startFakeGuestLauncher(
+  getExpectedToken: () => string,
+): Promise<{ server: Server; port: number; close: () => Promise<void> }> {
+  const server = createServer((req, res) => {
+    const auth = req.headers['x-hi0-launcher-token'];
+    const actual = Array.isArray(auth) ? auth[0] : auth;
+    const expected = getExpectedToken();
+    if (expected && actual !== expected) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        waylandReady: true,
+        firewallActive: true,
+        blockedCidrs: ['10.0.0.0/8'],
+        apps: [],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  return {
+    server,
+    port: addr.port,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test('AppleContainerVmDriver: cold start deduplicates probes, persists fingerprint, and reuses stopped container via start', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-cold-reuse-'));
+  let activeToken = '';
+  const launcher = await startFakeGuestLauncher(() => activeToken);
+  const secretFile = join(dir, '.launcher-secrets', 'token');
+  const fingerprintFile = join(dir, '.container-config-fingerprint.json');
+
+  let containerExists = false;
+  let containerRunning = false;
+  const calls: string[][] = [];
+  let secretPresentAtRun = false;
+  let secretPresentAtStart = false;
+  let egressAppliedCount = 0;
+
+  const makeDriver = (): AppleContainerVmDriver => {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      displayPort: 18080,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === '--version') return 'container 0.3.0\n';
+        if (args[0] === 'system' && args[1] === 'status') return 'running\n';
+        if (args[0] === 'image' && args[1] === 'inspect') return '[{"id":"hi0-runtime:v1"}]';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: 18080, containerPort: 48080 },
+                  { hostPort: launcher.port, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'run') {
+          secretPresentAtRun = existsSync(secretFile);
+          activeToken = vm.getLauncherToken();
+          containerExists = true;
+          containerRunning = true;
+          return 'cid-1\n';
+        }
+        if (args[0] === 'start') {
+          secretPresentAtStart = existsSync(secretFile);
+          activeToken = vm.getLauncherToken();
+          containerRunning = true;
+          return '';
+        }
+        if (args[0] === 'delete') {
+          containerExists = false;
+          containerRunning = false;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => {
+      egressAppliedCount += 1;
+      return {
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        appliedAt: Date.now(),
+      };
+    };
+    return vm;
+  };
+
+  try {
+    // 1. First cold start: container does not exist yet -> creates via `run -d` and persists fingerprint
+    const vm1 = makeDriver();
+    const live1 = await vm1.inspectRunningMappedPorts();
+    assert.equal(live1, null);
+    assert.equal(vm1.getCachedVmRunning(), false);
+
+    const bs1 = new RuntimeBootstrapManager({
+      driver: vm1,
+      cacheDir: join(dir, 'runtime-cache'),
+      checkRemoteFreshness: false,
+    });
+    const snap1 = await bs1.start();
+    assert.equal(snap1.phase, 'ready');
+    assert.equal(snap1.ready, true);
+    assert.equal(secretPresentAtRun, true, 'secret file must be staged before run -d');
+    assert.equal(
+      existsSync(secretFile),
+      false,
+      'secret file must be cleaned up after waylandReady',
+    );
+    assert.equal(
+      existsSync(fingerprintFile),
+      true,
+      'config fingerprint must be persisted after run -d',
+    );
+    assert.equal(
+      egressAppliedCount,
+      1,
+      'host-authoritative egress firewall must be pushed on boot',
+    );
+
+    // Verify no duplicate list/engine/image subprocesses during boot 1
+    assert.equal(
+      calls.filter((c) => c[0] === 'list').length,
+      1,
+      'container list must run once per boot',
+    );
+    assert.equal(
+      calls.filter((c) => c[0] === 'image' && c[1] === 'inspect').length,
+      1,
+      'image inspect must run once per boot',
+    );
+    assert.ok(
+      calls.filter((c) => c[0] === 'system' && c[1] === 'status').length <= 1,
+      'system status must run at most once per boot',
+    );
+    assert.equal(calls.filter((c) => c[0] === 'run').length, 1);
+
+    // 2. Simulate container stopped between Hub sessions, then second cold start with unchanged config
+    containerRunning = false;
+    calls.length = 0;
+    const tokenBeforeReuse = activeToken;
+
+    const vm2 = makeDriver();
+    const live2 = await vm2.inspectRunningMappedPorts();
+    assert.equal(live2, null);
+    assert.equal(vm2.getCachedVmRunning(), false);
+
+    const bs2 = new RuntimeBootstrapManager({
+      driver: vm2,
+      cacheDir: join(dir, 'runtime-cache'),
+      checkRemoteFreshness: false,
+    });
+    const snap2 = await bs2.start();
+    assert.equal(snap2.phase, 'ready');
+    assert.equal(snap2.ready, true);
+
+    assert.equal(
+      calls.filter((c) => c[0] === 'list').length,
+      1,
+      'second cold start must list containers once',
+    );
+    assert.equal(
+      calls.filter((c) => c[0] === 'start').length,
+      1,
+      'matching stopped container must resume via start',
+    );
+    assert.equal(
+      calls.filter((c) => c[0] === 'delete').length,
+      0,
+      'matching stopped container must not be deleted',
+    );
+    assert.equal(
+      calls.filter((c) => c[0] === 'run').length,
+      0,
+      'matching stopped container must not run -d',
+    );
+    assert.equal(secretPresentAtStart, true, 'secret file must be staged before in-place start');
+    assert.equal(
+      existsSync(secretFile),
+      false,
+      'secret file must be cleaned up after in-place start',
+    );
+    assert.notEqual(
+      activeToken,
+      tokenBeforeReuse,
+      'launcher token must be rotated on in-place start',
+    );
+    assert.equal(
+      egressAppliedCount,
+      2,
+      'host-authoritative egress firewall must be pushed after in-place start',
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: reuses stopped container when fingerprint matches, recreates on any config change, and recovers if start fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-reuse-'));
+  const linkedA = join(dir, 'linked-a');
+  const linkedB = join(dir, 'linked-b');
+  mkdirSync(linkedA, { recursive: true });
+  mkdirSync(linkedB, { recursive: true });
+
+  let activeToken = '';
+  const launcher = await startFakeGuestLauncher(() => activeToken);
+  const secretFile = join(dir, '.launcher-secrets', 'token');
+
+  let containerExists = false;
+  let containerRunning = false;
+  let failNextStart = false;
+  let secretPresentAtStart = false;
+  const calls: string[][] = [];
+
+  const createDriver = (
+    overrides: Partial<ConstructorParameters<typeof DockerVmDriver>[0]> = {},
+  ): DockerVmDriver => {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      displayPort: 19080,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      shmSize: '512M',
+      egressPolicy: { mode: 'none', allowedDomains: [] },
+      egressProxyEndpoint: {
+        url: 'http://172.17.0.1:41234',
+        hostGatewayIp: '172.17.0.1',
+        port: 41234,
+      },
+      linkedFolders: [
+        {
+          id: 'linked-a',
+          name: 'linked-a',
+          hostPath: linkedA,
+          mountName: 'linked-a',
+          readOnly: false,
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      ...overrides,
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === '--version') return 'Docker version 27.0.0\n';
+        if (args[0] === 'info') return '27.0.0\n';
+        if (args[0] === 'image' && args[1] === 'inspect') return '[{"Id":"sha256:abc"}]';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error(`Error: No such object: ${vm.vmName}`), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: { Running: containerRunning },
+              NetworkSettings: {
+                Ports: containerRunning
+                  ? {
+                      '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                      '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                    }
+                  : {},
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'start') {
+          secretPresentAtStart = existsSync(secretFile);
+          if (failNextStart) {
+            failNextStart = false;
+            throw new Error('container rootfs corrupted');
+          }
+          activeToken = vm.getLauncherToken();
+          containerRunning = true;
+          return '';
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          activeToken = vm.getLauncherToken();
+          containerExists = true;
+          containerRunning = true;
+          return 'cid-docker\n';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+    return vm;
+  };
+
+  try {
+    // 1. Initial cold boot creates container via run -d
+    const vmBase = createDriver();
+    assert.equal(await vmBase.inspectRunningMappedPorts(), null);
+    const st1 = await vmBase.ensureRunning();
+    assert.equal(st1.waylandReady, true);
+    assert.equal(calls.filter((c) => c[0] === 'inspect').length, 1);
+    assert.equal(
+      calls.filter((c) => c[0] === 'info').length,
+      0,
+      'daemon-responded inspect avoids duplicate docker info',
+    );
+    assert.equal(calls.filter((c) => c[0] === 'run').length, 1);
+
+    // Verify every security-relevant dimension changes the canonical fingerprint
+    const baseFp = vmBase.computeContainerConfigFingerprint();
+    const mutations: Array<{ label: string; driver: DockerVmDriver }> = [
+      { label: 'image', driver: createDriver({ image: 'hi0-runtime:v2' }) },
+      { label: 'cpus', driver: createDriver({ cpus: 6 }) },
+      { label: 'memory', driver: createDriver({ memory: '8G' }) },
+      { label: 'shmSize', driver: createDriver({ shmSize: '1G' }) },
+      { label: 'displayPort', driver: createDriver({ displayPort: 19999 }) },
+      { label: 'workspaceDir', driver: createDriver({ workspaceDir: join(dir, 'other-ws') }) },
+      {
+        label: 'linkedFolder readOnly',
+        driver: createDriver({
+          linkedFolders: [
+            {
+              id: 'linked-a',
+              name: 'linked-a',
+              hostPath: linkedA,
+              mountName: 'linked-a',
+              readOnly: true,
+              addedAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+        }),
+      },
+      {
+        label: 'linkedFolder path',
+        driver: createDriver({
+          linkedFolders: [
+            {
+              id: 'linked-b',
+              name: 'linked-b',
+              hostPath: linkedB,
+              mountName: 'linked-b',
+              readOnly: false,
+              addedAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+        }),
+      },
+      {
+        label: 'egressPolicy',
+        driver: createDriver({
+          egressPolicy: { mode: 'allowlist', allowedDomains: ['example.com'] },
+        }),
+      },
+      {
+        label: 'egressProxyEndpoint',
+        driver: createDriver({
+          egressProxyEndpoint: {
+            url: 'http://172.17.0.1:49999',
+            hostGatewayIp: '172.17.0.1',
+            port: 49999,
+          },
+        }),
+      },
+    ];
+    for (const m of mutations) {
+      assert.notEqual(
+        m.driver.computeContainerConfigFingerprint(),
+        baseFp,
+        `Changing ${m.label} must invalidate container config fingerprint`,
+      );
+    }
+
+    // 2. Unchanged stopped container resumes via `start`
+    containerRunning = false;
+    calls.length = 0;
+    const vmReuse = createDriver();
+    const st2 = await vmReuse.ensureRunning();
+    assert.equal(st2.waylandReady, true);
+    assert.equal(secretPresentAtStart, true);
+    assert.equal(existsSync(secretFile), false);
+    assert.equal(calls.filter((c) => c[0] === 'start').length, 1);
+    assert.equal(calls.filter((c) => c[0] === 'rm').length, 0);
+    assert.equal(calls.filter((c) => c[0] === 'run').length, 0);
+
+    // 3. Changed linked folder readOnly flag -> must rm -f and run -d (never `start`)
+    containerRunning = false;
+    calls.length = 0;
+    const vmChanged = createDriver({
+      linkedFolders: [
+        {
+          id: 'linked-a',
+          name: 'linked-a',
+          hostPath: linkedA,
+          mountName: 'linked-a',
+          readOnly: true,
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    const st3 = await vmChanged.ensureRunning();
+    assert.equal(st3.waylandReady, true);
+    assert.equal(
+      calls.filter((c) => c[0] === 'start').length,
+      0,
+      'mismatched fingerprint must not call start',
+    );
+    assert.equal(calls.filter((c) => c[0] === 'rm').length, 1);
+    const runCall = calls.find((c) => c[0] === 'run');
+    assert.ok(runCall && runCall.includes(`${linkedA}:/projects/linked-a:ro`));
+
+    // 4. In-place `start` failure -> cleans up secret file and automatically recovers via rm -f + run -d
+    containerRunning = false;
+    failNextStart = true;
+    calls.length = 0;
+    const vmRecover = createDriver({
+      linkedFolders: [
+        {
+          id: 'linked-a',
+          name: 'linked-a',
+          hostPath: linkedA,
+          mountName: 'linked-a',
+          readOnly: true,
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    const st4 = await vmRecover.ensureRunning();
+    assert.equal(st4.waylandReady, true);
+    assert.equal(existsSync(secretFile), false, 'secret file must be cleaned up after recovery');
+    assert.equal(calls.filter((c) => c[0] === 'start').length, 1);
+    assert.equal(calls.filter((c) => c[0] === 'rm').length, 1);
+    assert.equal(calls.filter((c) => c[0] === 'run').length, 1);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BaseHttpGuestVmDriver: probe cache deduplicates ensureSystemStarted and invalidates on error, mutation, or TTL expiry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-probe-cache-'));
+  let infoCalls = 0;
+  let versionCalls = 0;
+  let failInfo = false;
+
+  try {
+    const vm = new DockerVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 40,
+      execCli: async (args) => {
+        if (args[0] === '--version') {
+          versionCalls += 1;
+          return 'Docker version 27.0.0\n';
+        }
+        if (args[0] === 'info') {
+          infoCalls += 1;
+          if (failInfo) throw new Error('daemon offline');
+          return '27.0.0\n';
+        }
+        if (args[0] === 'inspect') {
+          throw Object.assign(new Error('Error: No such object: hi0-computer'), {
+            stderr: 'Error: No such object: hi0-computer',
+          });
+        }
+        return '';
+      },
+    });
+
+    // Cached within TTL
+    assert.equal((await vm.getEngineDiagnostics()).available, true);
+    assert.equal((await vm.getEngineDiagnostics()).available, true);
+    assert.equal(versionCalls, 1);
+
+    await vm.ensureSystemStarted();
+    await vm.ensureSystemStarted();
+    assert.equal(infoCalls, 1);
+
+    // Invalidated by TTL expiry
+    await new Promise((r) => setTimeout(r, 55));
+    await vm.ensureSystemStarted();
+    assert.equal(infoCalls, 2);
+
+    // Invalidated by mutation (setLinkedFolders)
+    const linked = join(dir, 'proj');
+    mkdirSync(linked, { recursive: true });
+    await vm.setLinkedFolders([
+      {
+        id: 'proj',
+        name: 'proj',
+        hostPath: linked,
+        mountName: 'proj',
+        readOnly: true,
+        addedAt: '2026-01-01T00:00:00Z',
+      },
+    ]);
+    // setLinkedFolders calls isVmRunning() which hits daemon-responded inspect (marks engine active),
+    // so invalidate explicitly and verify failure is never cached:
+    vm.invalidateProbeCache();
+    failInfo = true;
+    await assert.rejects(() => vm.ensureSystemStarted(), /daemon offline/);
+    assert.equal(infoCalls, 3);
+    failInfo = false;
+    await vm.ensureSystemStarted();
+    assert.equal(infoCalls, 4, 'failed ensureSystemStarted must not be cached');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createHubServer: skips vm.status() when initialVmRunning is known false or true', async () => {
+  const dir1 = mkdtempSync(join(tmpdir(), 'hi0-hub-skip-stopped-'));
+  const dir2 = mkdtempSync(join(tmpdir(), 'hi0-hub-skip-running-'));
+
+  let statusCallsStopped = 0;
+  let egressCallsStopped = 0;
+  const spaceConfig1 = new SpaceConfigManager(dir1);
+  const hubStopped = await createHubServer({
+    port: 0,
+    baseDataDir: dir1,
+    spaceConfig: spaceConfig1,
+    workspaceDir: spaceConfig1.getState().spaceDir,
+    initialVmRunning: false,
+    vm: {
+      status: async () => {
+        statusCallsStopped += 1;
+        return {
+          runtime: 'apple-container',
+          vmName: 'hi0-computer',
+          image: 'hi0-runtime:v1',
+          vmRunning: false,
+          waylandReady: false,
+          workspaceDir: spaceConfig1.getState().spaceDir,
+          apps: [],
+        };
+      },
+      ensureRunning: async () => {
+        throw new Error('not expected');
+      },
+      reset: async () => {
+        throw new Error('not expected');
+      },
+      launchApp: async () => ({ ok: true }),
+      applyNetworkEgressPolicy: async (policy) => {
+        egressCallsStopped += 1;
+        return {
+          ok: true,
+          firewallActive: true,
+          mode: policy.mode,
+          allowedDomains: policy.allowedDomains,
+          appliedAt: Date.now(),
+        };
+      },
+    },
+  });
+
+  let statusCallsRunning = 0;
+  let egressCallsRunning = 0;
+  const spaceConfig2 = new SpaceConfigManager(dir2);
+  const hubRunning = await createHubServer({
+    port: 0,
+    baseDataDir: dir2,
+    spaceConfig: spaceConfig2,
+    workspaceDir: spaceConfig2.getState().spaceDir,
+    initialVmRunning: true,
+    vm: {
+      status: async () => {
+        statusCallsRunning += 1;
+        return {
+          runtime: 'apple-container',
+          vmName: 'hi0-computer',
+          image: 'hi0-runtime:v1',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: spaceConfig2.getState().spaceDir,
+          apps: [],
+        };
+      },
+      ensureRunning: async () => {
+        throw new Error('not expected');
+      },
+      reset: async () => {
+        throw new Error('not expected');
+      },
+      launchApp: async () => ({ ok: true }),
+      applyNetworkEgressPolicy: async (policy) => {
+        egressCallsRunning += 1;
+        return {
+          ok: true,
+          firewallActive: true,
+          mode: policy.mode,
+          allowedDomains: policy.allowedDomains,
+          appliedAt: Date.now(),
+        };
+      },
+    },
+  });
+
+  try {
+    assert.equal(
+      statusCallsStopped,
+      0,
+      'createHubServer must skip vm.status() when initialVmRunning is false',
+    );
+    assert.equal(
+      egressCallsStopped,
+      0,
+      'egress policy must wait for guest boot when VM is stopped',
+    );
+
+    assert.equal(
+      statusCallsRunning,
+      0,
+      'createHubServer must skip vm.status() when initialVmRunning is true',
+    );
+    assert.equal(
+      egressCallsRunning,
+      1,
+      'reconnect to running VM must immediately apply egress policy',
+    );
+  } finally {
+    await hubStopped.close();
+    await hubRunning.close();
+    rmSync(dir1, { recursive: true, force: true });
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: cold boot via RuntimeBootstrapManager runs wsl --status once and --set-default-version 2 once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-single-probe-'));
+  let activeToken = '';
+  const launcher = await startFakeGuestLauncher(() => activeToken);
+  const wslCalls: string[][] = [];
+  let running = false;
+
+  try {
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execWsl: async (args): Promise<{ stdout: string; stderr: string }> => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--set-default-version') return { stdout: '', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${driver.distroName}\n`, stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        running = true;
+        activeToken = driver.getLauncherToken();
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 54321,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // Make first health check return null (guest not started yet), then healthy after spawnWsl
+    const origFetchHealth = (
+      driver as unknown as { fetchGuestHealth: () => Promise<unknown> }
+    ).fetchGuestHealth.bind(driver);
+    (driver as unknown as { fetchGuestHealth: () => Promise<unknown> }).fetchGuestHealth =
+      async () => {
+        if (!running) return null;
+        return origFetchHealth();
+      };
+
+    const bootstrap = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: join(dir, 'runtime-cache'),
+      checkRemoteFreshness: false,
+    });
+    const snap = await bootstrap.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+
+    assert.equal(
+      wslCalls.filter((c) => c[0] === '--status').length,
+      1,
+      'WSL2 cold start must run wsl --status exactly once',
+    );
+    assert.equal(
+      wslCalls.filter((c) => c[0] === '--set-default-version' && c[1] === '2').length,
+      1,
+      'WSL2 cold start must run wsl --set-default-version 2 at most once',
+    );
+    assert.equal(
+      wslCalls.filter((c) => c[0] === '--list' && c[1] === '--quiet').length,
+      1,
+      'WSL2 cold start must run wsl --list --quiet once',
+    );
+    assert.equal(
+      wslCalls.filter((c) => c[0] === '--list' && c[1] === '--running').length,
+      1,
+      'WSL2 cold start must run wsl --list --running --quiet once',
+    );
+
+    // Negative diagnostics must NOT be cached across retries
+    let failStatusCalls = 0;
+    const failingDriver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        if (args[0] === '--status') {
+          failStatusCalls += 1;
+          if (failStatusCalls === 1) {
+            return { stdout: 'WSL 2 requires an update to its kernel component.', stderr: '' };
+          }
+          return { stdout: 'Default Version: 2\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const d1 = await failingDriver.getEngineDiagnostics();
+    assert.equal(d1.available, false);
+    assert.equal(d1.needsKernelUpdate, true);
+    const d2 = await failingDriver.getEngineDiagnostics();
+    assert.equal(d2.available, true);
+    assert.equal(failStatusCalls, 2, 'unavailable WSL diagnostics must not be cached');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

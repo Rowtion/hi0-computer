@@ -23,6 +23,7 @@ import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
+import { ShadowCompositor } from '../src/shadow-compositor.js';
 import { ShellRunRegistry } from '../src/shell-stream.js';
 import {
   spillJsonPayloadToWorkspace,
@@ -931,6 +932,501 @@ hi0.result({"c1": c1, "c2": c2, "p1": p1})
     assert.equal(blockedEval.ok, false);
     assert.equal(blockedEval.error?.code, 'HUMAN_IN_CONTROL');
     runtime.close();
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('ShadowCompositor.getDesktopFrameDigest caches by commitSeq and hashes raw downscaled RGBA bytes', () => {
+  const shadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+    idleDisconnectMs: 0,
+  });
+  assert.equal(shadow.getDesktopFrameDigest(), null);
+
+  let screenshotCalls = 0;
+  let tickCalls = 0;
+  const scales: number[] = [];
+  let frameBytes = new Uint8Array([10, 20, 30, 255, 40, 50, 60, 255]);
+
+  const shadowInternal = shadow as unknown as {
+    headless: {
+      tick: () => void;
+      screenshot: (opts?: { scale?: number }) => {
+        width: number;
+        height: number;
+        data: Uint8Array;
+      };
+      setOutput: (w: number, h: number) => void;
+      dispose: () => void;
+      windows: () => unknown[];
+    } | null;
+    synced: boolean;
+    commitSeq: number;
+  };
+  shadowInternal.headless = {
+    tick: () => {
+      tickCalls += 1;
+    },
+    screenshot: (opts) => {
+      screenshotCalls += 1;
+      scales.push(opts?.scale ?? 1);
+      return { width: 2, height: 1, data: new Uint8Array(frameBytes) };
+    },
+    setOutput: () => {},
+    dispose: () => {},
+    windows: () => [],
+  };
+  shadowInternal.synced = true;
+  shadowInternal.commitSeq = 1;
+
+  const first = shadow.getDesktopFrameDigest();
+  assert.ok(first);
+  assert.equal(first.commitSeq, 1);
+  assert.equal(screenshotCalls, 1);
+  assert.deepEqual(scales, [0.25]);
+  assert.equal(tickCalls, 1);
+
+  // Same commitSeq returns cached digest without re-capturing
+  const cached = shadow.getDesktopFrameDigest();
+  assert.deepEqual(cached, first);
+  assert.equal(screenshotCalls, 1);
+  assert.equal(tickCalls, 2);
+
+  // Advancing commitSeq with identical pixels (e.g. blinking cursor / repaint) recomputes same hash
+  shadowInternal.commitSeq = 2;
+  const samePixels = shadow.getDesktopFrameDigest();
+  assert.ok(samePixels);
+  assert.equal(samePixels.commitSeq, 2);
+  assert.equal(samePixels.hash, first.hash);
+  assert.equal(screenshotCalls, 2);
+
+  // Advancing commitSeq with different pixels produces a new hash
+  frameBytes = new Uint8Array([99, 88, 77, 255, 11, 22, 33, 255]);
+  shadowInternal.commitSeq = 3;
+  const changed = shadow.getDesktopFrameDigest();
+  assert.ok(changed);
+  assert.equal(changed.commitSeq, 3);
+  assert.notEqual(changed.hash, first.hash);
+  assert.equal(screenshotCalls, 3);
+
+  // Viewport change clears cache even if commitSeq did not advance
+  assert.equal(shadow.setViewport(1024, 768), true);
+  const afterResize = shadow.getDesktopFrameDigest();
+  assert.ok(afterResize);
+  assert.equal(afterResize.commitSeq, 3);
+  assert.equal(screenshotCalls, 4);
+
+  // Disconnect clears state and returns null
+  shadow.disconnect();
+  assert.equal(shadow.getDesktopFrameDigest(), null);
+});
+
+test('createMcpRuntime.getDesktopFrameSignature enforces arbiter fence and hostBrowser preference', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-sig-'));
+  try {
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    let connected = true;
+    let preferHostBrowser = false;
+    let digestCalls = 0;
+
+    const fakeShadow = {
+      isConnected: () => connected,
+      windows: () => [{ key: 'w1', minimized: false, width: 1280, height: 800 }],
+      getDesktopFrameDigest: () => {
+        digestCalls += 1;
+        return { commitSeq: 7, hash: 'deadbeef' };
+      },
+    };
+    const fakeHostBrowser = {
+      isRunning: () => true,
+      shouldPreferForDesktopScreenshot: () => preferHostBrowser,
+    };
+
+    const runtime = createMcpRuntime({
+      arbiter,
+      workspaceDir: tmp,
+      shadow: fakeShadow as unknown as ShadowCompositor,
+      hostBrowser: fakeHostBrowser as unknown as Parameters<
+        typeof createMcpRuntime
+      >[0]['hostBrowser'],
+    });
+    try {
+      assert.deepEqual(runtime.getDesktopFrameSignature(), {
+        status: 'ok',
+        commitSeq: 7,
+        hash: 'deadbeef',
+      });
+      assert.equal(digestCalls, 1);
+
+      // Host browser desktop preference falls back to unavailable
+      preferHostBrowser = true;
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+      assert.equal(digestCalls, 1);
+      preferHostBrowser = false;
+
+      // Disconnected shadow falls back to unavailable
+      connected = false;
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+      assert.equal(digestCalls, 1);
+      connected = true;
+
+      // HUMAN_TAKEOVER privacy fence blocks observation without touching shadow
+      arbiter.takeover('human');
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'blocked' });
+      assert.equal(digestCalls, 1);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute uses lightweight frame signatures with zero ui_screenshot calls on changing Wayland runs, single post-run screenshot when stuck or requested, and blocks under HUMAN_TAKEOVER', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-framesig-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    let commitSeq = 1;
+    let frameCounter = 0;
+    let frameHash = 'hash-initial';
+    let screenshotCalls = 0;
+    let signatureCalls = 0;
+    let mode: 'changing' | 'stuck-seq' | 'stuck-repaint' = 'changing';
+    let triggerTakeoverOnAction: number | null = null;
+    let actionCount = 0;
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+
+    const fakeMcpRuntime = {
+      getDesktopFrameSignature: () => {
+        signatureCalls += 1;
+        if (arbiter.guardMcpTool('ui_screenshot')) {
+          return { status: 'blocked' as const };
+        }
+        return { status: 'ok' as const, commitSeq, hash: frameHash };
+      },
+      executeTool: async (tool: string) => {
+        if (tool === 'ui_screenshot') {
+          screenshotCalls += 1;
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: {
+              dataBase64: 'U0hPVF9EQVRB',
+              mimeType: 'image/jpeg',
+              width: 1280,
+              height: 800,
+            },
+          };
+        }
+        if (tool === 'ui_act' || tool === 'ui_pointer' || tool === 'ui_type') {
+          actionCount += 1;
+          if (mode === 'changing') {
+            commitSeq += 1;
+            frameCounter += 1;
+            frameHash = `hash-after-${frameCounter}`;
+          } else if (mode === 'stuck-repaint') {
+            // commitSeq advances (e.g. blinking cursor) while pixels/hash stay identical
+            commitSeq += 1;
+          }
+          if (triggerTakeoverOnAction === actionCount) {
+            arbiter.takeover('human');
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true },
+          };
+        }
+        return {
+          ok: true as const,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {},
+        };
+      },
+    };
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: tmp,
+        defaultSpaceDir: tmp,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    const sixActionsCode = `
+for _ in range(6):
+    hi0.ui.act("press", key="ArrowRight", app="chromium")
+hi0.result({"moves": 6})
+`;
+
+    // 1. Changing Wayland run with includeScreenshot: false -> ZERO ui_screenshot calls
+    mode = 'changing';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const changingRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(changingRes.ok, true, JSON.stringify(changingRes));
+    const changingData = changingRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 0);
+    assert.equal(signatureCalls, 3);
+    assert.equal(changingData.uiChanged, true);
+    assert.equal(changingData.uiActionCount, 6);
+    assert.equal(changingData.warning, undefined);
+    assert.equal(changingData.screenshotBase64, undefined);
+
+    // 2. Stuck Wayland run (unchanged commitSeq) with includeScreenshot: false -> 1 post-run ui_screenshot
+    mode = 'stuck-seq';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const stuckSeqRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(stuckSeqRes.ok, true, JSON.stringify(stuckSeqRes));
+    const stuckSeqData = stuckSeqRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(stuckSeqData.uiChanged, false);
+    assert.equal(stuckSeqData.unchangedUiActions, 6);
+    assert.match(String(stuckSeqData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(stuckSeqData.screenshotBase64, 'U0hPVF9EQVRB');
+
+    // 3. Stuck Wayland run (advancing commitSeq with identical raw hash) -> 1 post-run ui_screenshot
+    mode = 'stuck-repaint';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const stuckRepaintRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(stuckRepaintRes.ok, true, JSON.stringify(stuckRepaintRes));
+    const stuckRepaintData = stuckRepaintRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(stuckRepaintData.uiChanged, false);
+    assert.equal(stuckRepaintData.unchangedUiActions, 6);
+    assert.match(String(stuckRepaintData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(stuckRepaintData.screenshotBase64, 'U0hPVF9EQVRB');
+
+    // 4. Changing Wayland run with includeScreenshot: true -> 1 post-run ui_screenshot
+    mode = 'changing';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const includeShotRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: true, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(includeShotRes.ok, true, JSON.stringify(includeShotRes));
+    const includeShotData = includeShotRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(includeShotData.uiChanged, true);
+    assert.equal(includeShotData.warning, undefined);
+    assert.equal(includeShotData.screenshotBase64, 'U0hPVF9EQVRB');
+
+    // 5. HUMAN_TAKEOVER privacy fence: when human takes over before post-run check,
+    // no post-run signature probe or ui_screenshot call is executed.
+    mode = 'stuck-seq';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    triggerTakeoverOnAction = 6;
+    const fencedRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: true, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(fencedRes.ok, true, JSON.stringify(fencedRes));
+    const fencedData = fencedRes.data as Record<string, unknown>;
+    // Only the 2 inline checkpoints (before action 1 and action 5) ran before takeover on action 6;
+    // post-run check was blocked by arbiter.guardMcpTool('ui_screenshot').
+    assert.equal(signatureCalls, 2);
+    assert.equal(screenshotCalls, 0);
+    assert.equal(fencedData.screenshotBase64, undefined);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('benchmark: 5-action hi0_execute with includeScreenshot: false eliminates ui_screenshot stalls via frame signatures', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-bench-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    const fiveActionsCode = `
+for _ in range(5):
+    hi0.ui.act("press", key="ArrowDown", app="chromium")
+hi0.result({"moves": 5})
+`;
+    const runScenario = async (useSignatures: boolean) => {
+      let commitSeq = 1;
+      let frameIdx = 0;
+      let screenshotCalls = 0;
+      const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+      const fakeMcpRuntime = {
+        getDesktopFrameSignature: () =>
+          useSignatures
+            ? { status: 'ok' as const, commitSeq, hash: `sig-${frameIdx}` }
+            : { status: 'unavailable' as const },
+        executeTool: async (tool: string) => {
+          if (tool === 'ui_screenshot') {
+            screenshotCalls += 1;
+            // Simulate realistic full-desktop screenshot encode + base64 latency (35ms)
+            await new Promise((r) => setTimeout(r, 35));
+            return {
+              ok: true as const,
+              epoch: 0,
+              controlState: 'AGENT_CONTROL' as const,
+              data: {
+                dataBase64: Buffer.from(`frame-${frameIdx}`).toString('base64'),
+                mimeType: 'image/jpeg',
+                width: 1280,
+                height: 800,
+              },
+            };
+          }
+          if (tool === 'ui_act') {
+            commitSeq += 1;
+            frameIdx += 1;
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true },
+          };
+        },
+      };
+
+      const { runMcpTool } = createMcpActionRunner({
+        autoYieldOnAgentTask: false,
+        workspaceDir: tmp,
+        arbiter,
+        osUsers: new OsUserManager(),
+        shellRuns: new ShellRunRegistry(),
+        declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+        outputOwners: new Map(),
+        activityLog: [],
+        activeCodeModeAborts: new Set(),
+        getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+        getShadow: () => undefined,
+        getSessionTracker: () => null,
+        getCurrentSpaceState: () => ({
+          initialized: true,
+          spaceDir: tmp,
+          defaultSpaceDir: tmp,
+          linkedFolders: [],
+        }),
+        getEffectiveSpaceRoots: () => [],
+        getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+        getOrCreateCodeModeDispatcher: () => dispatcher,
+        recordMcpClient: () => 'bench-client',
+        listOutputsWithOwners: async () => [],
+        findLinkedFolderForHostPath: () => ({ approved: false }),
+        requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+        isFolderApprovalTakeoverActive: () => false,
+        setFolderApprovalTakeoverActive: () => {},
+        hasPendingFolderLinkRequests: () => false,
+        cancelAllPendingFolderLinkRequests: () => {},
+        getLastHumanClientId: () => 'human',
+        setLastHumanClientId: () => {},
+        clearExternalAgentIdleTimer: () => {},
+        incrementActiveExternalAgentTools: () => {},
+        decrementActiveExternalAgentTools: () => 0,
+        scheduleExternalAgentIdleYield: () => {},
+        nextSeq: () => 1,
+        makeStateEvent: () => ({
+          type: 'session.state',
+          seq: 1,
+          state: 'AGENT_CONTROL',
+          epoch: 0,
+          controllerClientId: null,
+          locked: false,
+        }),
+        broadcastControlEvent: () => {},
+        broadcastActivityEvent: () => {},
+      });
+
+      const t0 = performance.now();
+      const res = await runMcpTool(
+        'hi0_execute',
+        { language: 'python', includeScreenshot: false, code: fiveActionsCode },
+        { userId: 'admin', trustedInternalAdmin: true },
+      );
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.ok, true, JSON.stringify(res));
+      return { elapsedMs, screenshotCalls, data: res.data as Record<string, unknown> };
+    };
+
+    // Warm up dispatcher before measuring
+    await runScenario(true);
+
+    const before = await runScenario(false);
+    const after = await runScenario(true);
+
+    assert.equal(before.screenshotCalls, 3);
+    assert.equal(after.screenshotCalls, 0);
+    assert.equal(before.data.uiChanged, true);
+    assert.equal(after.data.uiChanged, true);
+    assert.ok(
+      after.elapsedMs < before.elapsedMs,
+      `Expected signature path (${after.elapsedMs.toFixed(1)}ms) to be faster than fallback (${before.elapsedMs.toFixed(1)}ms)`,
+    );
   } finally {
     dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

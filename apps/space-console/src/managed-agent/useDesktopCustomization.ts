@@ -1,41 +1,18 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import type {
+  DesktopWidgetFeedEntry,
+  DesktopWidgetItem as ProtocolDesktopWidgetItem,
+  DesktopWidgetKind,
+  DesktopWidgetSlot,
+  DesktopWidgetTone,
+} from '@hi0/protocol';
 import { appendViewerTokenToUrl, hubFetch, onMcpViewerTokenChange } from '../lib/hub-auth';
 import { DEFAULT_ORB_STYLE, normalizeClientOrbStyle, type AgentOrbStyle } from './orb-style';
 import type { Hi0UiDocument } from './intelligent-ui-compiler';
 
-export type DesktopWidgetKind =
-  'system-stats' | 'quick-apps' | 'feed-card' | 'clock-card' | 'custom-html' | 'intelligent-ui';
+export type { DesktopWidgetFeedEntry, DesktopWidgetKind, DesktopWidgetSlot, DesktopWidgetTone };
 
-export type DesktopWidgetSlot =
-  'top-left' | 'middle-left' | 'bottom-left' | 'top-right' | 'middle-right' | 'bottom-right';
-
-export type DesktopWidgetTone = 'auto' | 'dark' | 'light';
-
-export interface DesktopWidgetFeedEntry {
-  label: string;
-  meta?: string;
-  url?: string;
-  highlight?: boolean;
-}
-
-export interface DesktopWidgetItem {
-  id: string;
-  kind: DesktopWidgetKind;
-  slot: DesktopWidgetSlot;
-  tone: DesktopWidgetTone;
-  title?: string;
-  subtitle?: string;
-  badge?: string;
-  width?: number;
-  height?: number;
-  offsetX?: number;
-  offsetY?: number;
-  apps?: string[];
-  items?: DesktopWidgetFeedEntry[];
-  html?: string;
-  ui?: Hi0UiDocument;
-  updatedAt: number;
-}
+export type DesktopWidgetItem = ProtocolDesktopWidgetItem<Hi0UiDocument>;
 
 export interface DesktopCustomizationSnapshot {
   loaded: boolean;

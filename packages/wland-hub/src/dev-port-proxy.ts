@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as net from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Duplex } from 'node:stream';
+import { guardProxySocket, listenServerSafely } from './emitter-lifecycle.js';
 
 export interface DiscoveredGuestPort {
   port: number;
@@ -708,15 +709,32 @@ export class DevPortProxyManager {
     head: Buffer,
     parsed: ParsedPortlessHost,
   ): Promise<void> {
+    const clientGuard = guardProxySocket(clientSocket, {
+      subsystem: 'dev-port-proxy',
+      operation: 'portless-upgrade.client-socket',
+    });
+
     if (!this.isAllowedPortlessOrigin(req.headers.origin, req.headers.host)) {
-      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        } catch {
+          // Ignore write failure on closing socket
+        }
+      }
       clientSocket.destroy();
       return;
     }
     const guestPort = await this.resolvePortForHost(parsed);
     if (clientSocket.destroyed) return;
     if (!guestPort) {
-      clientSocket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        } catch {
+          // Ignore write failure on closing socket
+        }
+      }
       clientSocket.destroy();
       return;
     }
@@ -726,7 +744,11 @@ export class DevPortProxyManager {
       tunnel = await this.openTunnel(guestPort);
     } catch {
       if (!clientSocket.destroyed) {
-        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        try {
+          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        } catch {
+          // Ignore write failure on closing socket
+        }
         clientSocket.destroy();
       }
       return;
@@ -737,6 +759,17 @@ export class DevPortProxyManager {
     }
 
     const upstream = tunnel.socket;
+    clientGuard.setPeer(upstream);
+    guardProxySocket(
+      upstream,
+      {
+        subsystem: 'dev-port-proxy',
+        operation: 'portless-upgrade.upstream-socket',
+        detail: `guestPort=${guestPort}`,
+      },
+      { peer: clientSocket },
+    );
+
     upstream.write(buildForwardedRawHeaders(req, guestPort, true));
     if (head && head.length > 0) {
       upstream.write(head);
@@ -749,8 +782,6 @@ export class DevPortProxyManager {
     clientSocket.resume();
     upstream.resume();
 
-    upstream.on('error', () => clientSocket.destroy());
-    clientSocket.on('error', () => upstream.destroy());
     upstream.on('close', () => clientSocket.destroy());
     clientSocket.on('close', () => upstream.destroy());
   }
@@ -798,17 +829,34 @@ export class DevPortProxyManager {
     const server = net.createServer((clientSock) => {
       sockets.add(clientSock);
       clientSock.once('close', () => sockets.delete(clientSock));
+      const clientGuard = guardProxySocket(clientSock, {
+        subsystem: 'dev-port-proxy',
+        operation: 'host-forward.client-socket',
+        detail: `guestPort=${guestPort}`,
+      });
       void this.openTunnel(guestPort)
         .then(({ socket: upstream, initialData }) => {
+          if (clientSock.destroyed) {
+            upstream.destroy();
+            return;
+          }
           sockets.add(upstream);
           upstream.once('close', () => sockets.delete(upstream));
+          clientGuard.setPeer(upstream);
+          guardProxySocket(
+            upstream,
+            {
+              subsystem: 'dev-port-proxy',
+              operation: 'host-forward.upstream-socket',
+              detail: `guestPort=${guestPort}`,
+            },
+            { peer: clientSock },
+          );
           if (initialData.length > 0) {
             clientSock.write(initialData);
           }
           upstream.pipe(clientSock);
           clientSock.pipe(upstream);
-          upstream.on('error', () => clientSock.destroy());
-          clientSock.on('error', () => upstream.destroy());
           upstream.on('close', () => clientSock.destroy());
           clientSock.on('close', () => upstream.destroy());
         })
@@ -818,18 +866,16 @@ export class DevPortProxyManager {
     });
 
     try {
-      const boundPort = await new Promise<number>((resolveBind, rejectBind) => {
-        server.once('error', rejectBind);
-        server.listen(desiredHostPort, '127.0.0.1', () => {
-          server.removeListener('error', rejectBind);
-          const addr = server.address();
-          if (!addr || typeof addr === 'string') {
-            rejectBind(new Error('Failed to obtain bound TCP port'));
-            return;
-          }
-          resolveBind(addr.port);
-        });
+      await listenServerSafely(server, desiredHostPort, '127.0.0.1', {
+        subsystem: 'dev-port-proxy',
+        operation: 'host-forward-server',
+        detail: `guestPort=${guestPort}`,
       });
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        throw new Error('Failed to obtain bound TCP port');
+      }
+      const boundPort = addr.port;
       this.forwards.set(boundPort, { hostPort: boundPort, guestPort, server, sockets });
       return {
         ok: true,
