@@ -1,19 +1,34 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { ActivitySessionTracker } from '../src/activity.js';
 import { MacAppUpdater } from '../src/app-updater.js';
+import { InputArbiter } from '../src/arbiter.js';
 import { applyTargetedFileEdits } from '../src/file-edit.js';
+import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
+import { pruneThumbCacheDir } from '../src/routes/space-routes.js';
 import { createHubServer } from '../src/server.js';
+import type { ShadowCompositor } from '../src/shadow-compositor.js';
 import { isSensitiveHostRoot, resolveSafeSpacePath, SpaceConfigManager } from '../src/space-config.js';
 import { OsUserManager } from '../src/users.js';
 import {
   RuntimeBootstrapManager,
   type RuntimeBootstrapDriver,
 } from '../src/runtime-bootstrap.js';
+import type { VmController } from '../src/vm-driver.js';
 
 test('resolveSafeSpacePath rejects symlink parent escape even when target file does not exist yet', () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-sec-space-'));
@@ -438,6 +453,456 @@ test('P0-5/P0-8/P1-4/P2: APFS case blacklist, codesign anchor, readonly RBAC, ed
     );
     assert.equal(tracker.listRecentSessions(5).length, 1);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ui_screenshot saveAs rejects symlink escapes, dangling symlinks, directory targets, and traversal segments while allowing valid paths', async () => {
+  const dirType = process.platform === 'win32' ? 'junction' : 'dir';
+  const root = mkdtempSync(join(tmpdir(), 'hi0-saveas-sec-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'hi0-saveas-outside-'));
+  const wsRoot = join(root, 'workspace');
+  mkdirSync(wsRoot, { recursive: true });
+
+  const pngBytes = Buffer.from('fake-png-bytes');
+  const arbiter = new InputArbiter();
+  const vm: McpVmController = {
+    async status() {
+      return {
+        runtime: 'container',
+        vmName: 'hi0-test',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: wsRoot,
+        apps: [],
+      };
+    },
+    async ensureRunning() {
+      return this.status();
+    },
+    async launchApp(app) {
+      return { ok: true, app };
+    },
+    async reset() {
+      return this.status();
+    },
+    async cdpTargets() {
+      return [{ targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.org' }];
+    },
+    async atspiApps() {
+      return [];
+    },
+    async cdpCommand<T>(method: string) {
+      if (method === 'Page.captureScreenshot') {
+        return {
+          ok: true,
+          targetId: 'T1',
+          result: { data: pngBytes.toString('base64') } as T,
+        };
+      }
+      return { ok: true, targetId: 'T1', result: {} as T };
+    },
+  };
+  const fakeShadow = {
+    async ensureConnected() {
+      return null;
+    },
+    windows() {
+      return [];
+    },
+    async screenshotPng() {
+      return {
+        png: pngBytes,
+        width: 100,
+        height: 100,
+      };
+    },
+  } as unknown as ShadowCompositor;
+
+  const runtime = createMcpRuntime({ arbiter, vm, shadow: fakeShadow, workspaceDir: wsRoot });
+
+  try {
+    // 1. Symlinked <wsRoot>/out pointing outside wsRoot must fail closed
+    symlinkSync(outsideDir, join(wsRoot, 'out'), dirType);
+    const outEscapeRel = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'nested/canary.png',
+    });
+    assert.equal(outEscapeRel.ok, false);
+    assert.match(outEscapeRel.error?.message ?? '', /symlink|ELOOP|escapes/i);
+    assert.equal(existsSync(join(outsideDir, 'nested', 'canary.png')), false);
+
+    const outEscapeShadow = await runtime.executeTool('ui_screenshot', {
+      scope: 'desktop',
+      format: 'png',
+      saveAs: 'desktop-canary.png',
+    });
+    assert.equal(outEscapeShadow.ok, false);
+    assert.match(outEscapeShadow.error?.message ?? '', /symlink|ELOOP|escapes/i);
+    assert.equal(existsSync(join(outsideDir, 'desktop-canary.png')), false);
+
+    const outEscapeAbs = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: '/workspace/out/abs-canary.png',
+    });
+    assert.equal(outEscapeAbs.ok, false);
+    assert.equal(existsSync(join(outsideDir, 'abs-canary.png')), false);
+    unlinkSync(join(wsRoot, 'out'));
+
+    // 2. Symlinked <wsRoot>/out pointing to an in-workspace dir must also be rejected (no symlink following)
+    const innerDir = join(wsRoot, 'inner');
+    mkdirSync(innerDir, { recursive: true });
+    symlinkSync(innerDir, join(wsRoot, 'out'), dirType);
+    const outInWsLink = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'in-ws.png',
+    });
+    assert.equal(outInWsLink.ok, false);
+    assert.equal(existsSync(join(innerDir, 'in-ws.png')), false);
+    unlinkSync(join(wsRoot, 'out'));
+
+    // 3. Dangling symlink at <wsRoot>/out must fail closed
+    symlinkSync(join(outsideDir, 'nonexistent-out-target'), join(wsRoot, 'out'), dirType);
+    const outDangling = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'dangling-out.png',
+    });
+    assert.equal(outDangling.ok, false);
+    assert.equal(existsSync(join(outsideDir, 'nonexistent-out-target')), false);
+    unlinkSync(join(wsRoot, 'out'));
+
+    // 4. Real <wsRoot>/out with symlinked nested subdirectory pointing outside wsRoot
+    mkdirSync(join(wsRoot, 'out'), { recursive: true });
+    symlinkSync(outsideDir, join(wsRoot, 'out', 'nested-link'), dirType);
+    const nestedEscape = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'nested-link/sub/canary.png',
+    });
+    assert.equal(nestedEscape.ok, false);
+    assert.equal(existsSync(join(outsideDir, 'sub', 'canary.png')), false);
+
+    // 5. Symlinked target file pointing to an external file must fail closed without modifying target
+    const outsideFile = join(outsideDir, 'secret.txt');
+    writeFileSync(outsideFile, 'original-secret', 'utf8');
+    symlinkSync(outsideFile, join(wsRoot, 'out', 'file-link.png'));
+    const fileLinkRes = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'file-link.png',
+    });
+    assert.equal(fileLinkRes.ok, false);
+    assert.equal(readFileSync(outsideFile, 'utf8'), 'original-secret');
+
+    // 6. Dangling symlink at target filename must fail closed
+    symlinkSync(join(outsideDir, 'new-target.png'), join(wsRoot, 'out', 'dangling-file.png'));
+    const danglingFileRes = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'dangling-file.png',
+    });
+    assert.equal(danglingFileRes.ok, false);
+    assert.equal(existsSync(join(outsideDir, 'new-target.png')), false);
+
+    // 7. Existing directory at target path must fail closed
+    mkdirSync(join(wsRoot, 'out', 'existing-dir'), { recursive: true });
+    const dirTargetRes = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'existing-dir',
+    });
+    assert.equal(dirTargetRes.ok, false);
+
+    // 8. Traversal and malformed segments must fail closed
+    for (const badSaveAs of [
+      '../escape.png',
+      '/workspace/../escape.png',
+      'nested/../../escape.png',
+      './shot.png',
+      'nested//shot.png',
+      'nested/',
+      '/workspace/',
+    ]) {
+      const res = await runtime.executeTool('ui_screenshot', {
+        scope: 'cdp',
+        format: 'png',
+        saveAs: badSaveAs,
+      });
+      assert.equal(res.ok, false, `Expected saveAs="${badSaveAs}" to be rejected`);
+    }
+    assert.equal(existsSync(join(root, 'escape.png')), false);
+    assert.equal(existsSync(join(wsRoot, 'escape.png')), false);
+
+    // 9. Valid relative and /workspace/... paths succeed for both CDP and shadow branches
+    const validRel = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'shot.png',
+    });
+    assert.equal(validRel.ok, true);
+    assert.equal((validRel.data as { savedPath: string }).savedPath, '/workspace/out/shot.png');
+    assert.deepEqual(readFileSync(join(wsRoot, 'out', 'shot.png')), pngBytes);
+
+    const validNested = await runtime.executeTool('ui_screenshot', {
+      scope: 'desktop',
+      format: 'png',
+      saveAs: 'nested/shot.png',
+    });
+    assert.equal(validNested.ok, true);
+    assert.equal(
+      (validNested.data as { savedPath: string }).savedPath,
+      '/workspace/out/nested/shot.png',
+    );
+    assert.deepEqual(readFileSync(join(wsRoot, 'out', 'nested', 'shot.png')), pngBytes);
+
+    const validAbs = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: '/workspace/custom/abs.png',
+    });
+    assert.equal(validAbs.ok, true);
+    assert.equal((validAbs.data as { savedPath: string }).savedPath, '/workspace/custom/abs.png');
+    assert.deepEqual(readFileSync(join(wsRoot, 'custom', 'abs.png')), pngBytes);
+  } finally {
+    runtime.close();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('Hub runMcpTool ui_screenshot rejects symlinked workspace/out directory', async () => {
+  const dirType = process.platform === 'win32' ? 'junction' : 'dir';
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-hub-saveas-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'hi0-hub-saveas-outside-'));
+  const wsRoot = join(dir, 'space');
+  const spaceConfig = new SpaceConfigManager(dir);
+  spaceConfig.selectSpace(wsRoot);
+
+  const mockBootstrap = new RuntimeBootstrapManager({
+    driver: {
+      image: 'hi0-runtime:v1',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    },
+    cacheDir: join(dir, 'cache'),
+  });
+
+  const vm = {
+    async status() {
+      return {
+        runtime: 'container' as const,
+        vmName: 'hi0-test',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: wsRoot,
+        apps: [],
+      };
+    },
+    async ensureRunning() {
+      return this.status();
+    },
+    async launchApp(app: string) {
+      return { ok: true, app };
+    },
+    async reset() {
+      return this.status();
+    },
+    async cdpTargets() {
+      return [{ targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.org' }];
+    },
+    async atspiApps() {
+      return [];
+    },
+    async cdpCommand<T>(method: string) {
+      if (method === 'Page.captureScreenshot') {
+        return {
+          ok: true,
+          targetId: 'T1',
+          result: { data: Buffer.from('canary-png').toString('base64') } as T,
+        };
+      }
+      return { ok: true, targetId: 'T1', result: {} as T };
+    },
+  } as unknown as VmController;
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir: dir,
+    spaceConfig,
+    workspaceDir: wsRoot,
+    bootstrap: mockBootstrap,
+    vm,
+  });
+
+  try {
+    // Remove default out dir if created by spaceConfig, then symlink <wsRoot>/out -> outsideDir
+    rmSync(join(wsRoot, 'out'), { recursive: true, force: true });
+    symlinkSync(outsideDir, join(wsRoot, 'out'), dirType);
+
+    const result = await hub.runMcpTool(
+      'ui_screenshot',
+      { scope: 'cdp', format: 'png', saveAs: 'nested/canary.png' },
+      { client: 'verifier-client', userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(result.ok, false);
+    assert.equal(existsSync(join(outsideDir, 'nested', 'canary.png')), false);
+  } finally {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('/api/space/thumb stages pinned fd bytes into private temp file before sips, cleans up, and falls back on sips error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sec-thumb-sips-'));
+  const spaceDir = join(dir, 'space');
+  const spaceConfig = new SpaceConfigManager(dir);
+  spaceConfig.selectSpace(spaceDir);
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+
+  // > 48 KiB so thumbCapable triggers
+  const okPayload = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(60 * 1024, 0x41),
+  ]);
+  const okTargetPath = join(spaceDir, 'out', 'large.png');
+  writeFileSync(okTargetPath, okPayload);
+
+  const failPayload = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(60 * 1024, 0x42),
+  ]);
+  const failTargetPath = join(spaceDir, 'out', 'fail.png');
+  writeFileSync(failTargetPath, failPayload);
+
+  const fakeThumbBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xde, 0xad, 0xbe, 0xef]);
+  const sipsInvocations: Array<{
+    args: string[];
+    inputPath: string;
+    outputPath: string;
+    stagedBytes: Buffer;
+    inputMode: number;
+    stagingDirMode: number;
+    thumbDirMode: number;
+  }> = [];
+
+  const mockBootstrap = new RuntimeBootstrapManager({
+    driver: {
+      image: 'hi0-runtime:v1',
+      async checkContainerCli() { return true; },
+      async ensureSystemStarted() {},
+      async hasImage() { return true; },
+      async loadImageArchive() {},
+      async ensureRunning() { return { vmRunning: true, waylandReady: true }; },
+    },
+    cacheDir: join(dir, 'cache'),
+  });
+
+  let shouldFailSips = false;
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir: dir,
+    spaceConfig,
+    workspaceDir: spaceDir,
+    bootstrap: mockBootstrap,
+    runSips: async (args) => {
+      const inputPath = args[2];
+      const outputPath = args[4];
+      const inputStat = lstatSync(inputPath);
+      const stagingDirStat = lstatSync(dirname(inputPath));
+      const thumbDirStat = lstatSync(dirname(dirname(inputPath)));
+      sipsInvocations.push({
+        args,
+        inputPath,
+        outputPath,
+        stagedBytes: readFileSync(inputPath),
+        inputMode: inputStat.mode & 0o777,
+        stagingDirMode: stagingDirStat.mode & 0o777,
+        thumbDirMode: thumbDirStat.mode & 0o777,
+      });
+      if (shouldFailSips) {
+        // Simulate partial output left behind before sips crashes
+        writeFileSync(outputPath, Buffer.from('partial'));
+        throw new Error('simulated sips failure');
+      }
+      writeFileSync(outputPath, fakeThumbBytes);
+    },
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const resolvedSpaceDir = resolve(spaceDir);
+    const resolvedThumbDir = join(resolve(dir), 'thumb-cache');
+
+    // 1. Happy path: sips receives private staging input outside spaceDir and temp files are cleaned up
+    const res1 = await fetch(`${hub.url}/api/space/thumb?path=out/large.png&w=240`, {
+      headers: authHeaders,
+    });
+    assert.equal(res1.status, 200);
+    const body1 = Buffer.from(await res1.arrayBuffer());
+    assert.deepEqual(body1, fakeThumbBytes);
+    assert.equal(sipsInvocations.length, 1);
+
+    const inv1 = sipsInvocations[0];
+    assert.equal(inv1.args[0], '-Z');
+    assert.equal(inv1.args[1], '240');
+    assert.equal(inv1.args[3], '--out');
+    assert.notEqual(resolve(inv1.inputPath), resolve(okTargetPath));
+    assert.equal(resolve(inv1.inputPath).startsWith(resolvedSpaceDir), false);
+    assert.equal(resolve(inv1.inputPath).startsWith(join(resolvedThumbDir, '.staging')), true);
+    assert.equal(inv1.inputPath.endsWith('.png'), true);
+    assert.equal(resolve(inv1.outputPath).startsWith(join(resolvedThumbDir, '.staging')), true);
+    assert.deepEqual(inv1.stagedBytes, okPayload);
+    if (process.platform !== 'win32') {
+      assert.equal(inv1.inputMode, 0o600);
+      assert.equal(inv1.stagingDirMode, 0o700);
+      assert.equal(inv1.thumbDirMode, 0o700);
+    }
+    assert.equal(existsSync(inv1.inputPath), false, 'staging input temp file must be deleted after sips');
+    assert.equal(existsSync(inv1.outputPath), false, 'staging output temp file must be moved/deleted');
+
+    // 2. Error fallback path: sips failure still deletes staging files and streams full original targetFd
+    shouldFailSips = true;
+    const res2 = await fetch(`${hub.url}/api/space/thumb?path=out/fail.png&w=240`, {
+      headers: authHeaders,
+    });
+    assert.equal(res2.status, 200);
+    const body2 = Buffer.from(await res2.arrayBuffer());
+    assert.deepEqual(body2, failPayload);
+    assert.equal(sipsInvocations.length, 2);
+
+    const inv2 = sipsInvocations[1];
+    assert.notEqual(resolve(inv2.inputPath), resolve(failTargetPath));
+    assert.equal(existsSync(inv2.inputPath), false, 'staging input temp file must be deleted on sips error');
+    assert.equal(existsSync(inv2.outputPath), false, 'partial staging output must be deleted on sips error');
+
+    // 3. pruneThumbCacheDir ignores .staging directory and .tmp files
+    const stagingFile = join(resolvedThumbDir, '.staging', 'active-in.png');
+    const tmpFile = join(resolvedThumbDir, 'inflight.png.tmp');
+    writeFileSync(stagingFile, Buffer.alloc(512, 1));
+    writeFileSync(tmpFile, Buffer.alloc(512, 2));
+    pruneThumbCacheDir(resolvedThumbDir, 0, 0);
+    assert.equal(existsSync(stagingFile), true, 'pruneThumbCacheDir must not delete files inside .staging');
+    assert.equal(existsSync(tmpFile), true, 'pruneThumbCacheDir must not delete .tmp files');
+  } finally {
+    await hub.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

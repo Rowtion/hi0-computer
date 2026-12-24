@@ -91,6 +91,136 @@
   color: var(--signal-down);
 }
 
+.hi0-handoff-bar__timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgb(253 224 71 / 24%);
+  background: rgb(251 191 36 / 12%);
+  color: #fde68a;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.hi0-handoff-bar__timer--warn {
+  border-color: rgb(251 146 60 / 50%);
+  background: rgb(249 115 22 / 20%);
+  color: #fdba74;
+}
+
+.hi0-handoff-bar__timer--expired {
+  border-color: rgb(248 113 113 / 52%);
+  background: rgb(239 68 68 / 20%);
+  color: #fca5a5;
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+}
+
+.hi0-handoff-actions {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hi0-handoff-action {
+  pointer-events: auto;
+  height: 36px;
+  padding: 0 13px;
+  border: none;
+  border-radius: 999px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  transition: background-color 140ms ease, box-shadow 180ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.hi0-handoff-action svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.hi0-handoff-action:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.hi0-handoff-action:disabled {
+  opacity: 0.68;
+  cursor: default;
+}
+
+.hi0-handoff-action--primary {
+  background:
+    radial-gradient(85% 92% at 50% -26%, rgb(251 191 36 / 22%), transparent 68%),
+    linear-gradient(180deg, #1b160e 0%, #0e0c09 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(253 224 71 / 28%),
+    inset 0 0 0 1px rgb(251 191 36 / 46%),
+    0 0 0 0.5px rgb(0 0 0 / 82%),
+    0 10px 24px rgb(0 0 0 / 48%),
+    0 0 20px rgb(245 158 11 / 16%);
+  color: #fef3c7;
+}
+
+.hi0-handoff-action--primary:hover:not(:disabled) {
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgb(254 240 138 / 36%),
+    inset 0 0 0 1px rgb(251 191 36 / 68%),
+    0 0 0 0.5px rgb(0 0 0 / 82%),
+    0 10px 26px rgb(0 0 0 / 52%),
+    0 0 24px rgb(251 191 36 / 26%);
+}
+
+.hi0-handoff-action--primary:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1.5px #fbbf24,
+    0 10px 24px rgb(0 0 0 / 48%);
+}
+
+.hi0-handoff-action--secondary {
+  background: linear-gradient(180deg, #17181c 0%, #0d0e11 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%),
+    inset 0 0 0 1px rgb(148 163 184 / 28%),
+    0 0 0 0.5px rgb(0 0 0 / 82%),
+    0 10px 24px rgb(0 0 0 / 46%);
+  color: #cbd5e1;
+}
+
+.hi0-handoff-action--secondary:hover:not(:disabled) {
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 20%),
+    inset 0 0 0 1px rgb(248 113 113 / 52%),
+    0 0 0 0.5px rgb(0 0 0 / 82%),
+    0 10px 26px rgb(0 0 0 / 52%);
+}
+
+.hi0-handoff-action--secondary:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1.5px #f87171,
+    0 10px 24px rgb(0 0 0 / 46%);
+}
+
 /* Detached Handback Satellite Orb (matches .hi0-di-lock-orb geometry & elevation) */
 .hi0-handoff-orb {
   pointer-events: auto;
@@ -227,6 +357,61 @@
 }
 
 :root[data-theme="light"] .hi0-handoff-orb--secondary:hover:not(:disabled) {
+  background: #fef2f2;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 90%),
+    inset 0 0 0 1px rgb(220 38 38 / 38%),
+    0 8px 20px rgb(220 38 38 / 12%);
+  color: #991b1b;
+}
+
+:root[data-theme="light"] .hi0-handoff-bar__timer {
+  border-color: rgb(217 119 6 / 28%);
+  background: rgb(217 119 6 / 10%);
+  color: #92400e;
+}
+
+:root[data-theme="light"] .hi0-handoff-bar__timer--warn {
+  border-color: rgb(234 88 12 / 42%);
+  background: rgb(234 88 12 / 14%);
+  color: #9a3412;
+}
+
+:root[data-theme="light"] .hi0-handoff-bar__timer--expired {
+  border-color: rgb(220 38 38 / 38%);
+  background: rgb(220 38 38 / 12%);
+  color: #991b1b;
+}
+
+:root[data-theme="light"] .hi0-handoff-action--primary {
+  background: #fffbf2;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 95%),
+    inset 0 0 0 1px rgb(217 119 6 / 38%),
+    0 6px 18px rgb(180 83 9 / 12%),
+    0 12px 28px rgb(17 19 24 / 8%);
+  color: #92400e;
+}
+
+:root[data-theme="light"] .hi0-handoff-action--primary:hover:not(:disabled) {
+  background: #fef3c7;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 90%),
+    inset 0 0 0 1px rgb(180 83 9 / 52%),
+    0 8px 20px rgb(180 83 9 / 16%);
+  color: #78350f;
+}
+
+:root[data-theme="light"] .hi0-handoff-action--secondary {
+  background: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 95%),
+    inset 0 0 0 1px rgb(100 116 139 / 28%),
+    0 6px 18px rgb(17 19 24 / 8%);
+  color: #475569;
+}
+
+:root[data-theme="light"] .hi0-handoff-action--secondary:hover:not(:disabled) {
   background: #fef2f2;
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 90%),

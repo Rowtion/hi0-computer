@@ -1,6 +1,14 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { release, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -13,7 +21,9 @@ import {
   BaseHttpGuestVmDriver,
   type EngineDiagnostics,
   type GuestExecSpec,
+  type GuestPythonSpawnOptions,
   type VmDriverOptions,
+  type VmStatus,
 } from './vm-driver.js';
 import {
   buildWslCgroupCapLockedUserExecArgs,
@@ -422,16 +432,16 @@ export function buildWslInstallPowerShellScript(options: {
     '    $method = "existing-wsl-service"',
     '  }',
     '',
-    '  $preMsiHandled = $false',
-    '  if (-not $kernelOk -and $preDownloadedMsi.Length -gt 0 -and (Test-Path $preDownloadedMsi)) {',
+    '  if (-not $kernelOk -and $preDownloadedMsi.Length -gt 0 -and (Test-Path -LiteralPath $preDownloadedMsi)) {',
     '    try {',
-    '      Add-Log ("==> Verifying pre-downloaded WSL 2 MSI: " + $preDownloadedMsi)',
-    '      $actualHash = (Get-FileHash -Path $preDownloadedMsi -Algorithm SHA256).Hash.ToLowerInvariant()',
+    '      Add-Log ("==> Staging and verifying pre-downloaded WSL 2 MSI: " + $preDownloadedMsi)',
+    '      Copy-Item -LiteralPath $preDownloadedMsi -Destination $msiPath -Force -ErrorAction Stop',
+    '      $actualHash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()',
     '      if ($actualHash -ne $modernMsiSha256.ToLowerInvariant()) {',
     '        Add-Log ("Pre-downloaded MSI SHA-256 mismatch: " + $actualHash)',
     '      } else {',
-    '        $preMsiHandled = $true',
-    '        $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $preDownloadedMsi, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
+    '        $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
+    '        $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '        $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '        Add-Log ("pre-downloaded WSL msiexec exit code: " + $mCode)',
     '        if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -445,21 +455,24 @@ export function buildWslInstallPowerShellScript(options: {
     '    } catch {',
     '      Add-Log ("Pre-downloaded WSL MSI install failed: " + $_.Exception.Message)',
     '      $finalCode = 1',
+    '    } finally {',
+    '      if (Test-Path -LiteralPath $msiPath) { Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue }',
     '    }',
     '  }',
     '',
-    '  if (-not $kernelOk -and -not $preMsiHandled) {',
+    '  if (-not $kernelOk) {',
     '    foreach ($url in $modernMsiUrls) {',
     '      Add-Log ("==> Downloading official Microsoft WSL 2 MSI: " + $url)',
     '      if (Download-FileFast $url $msiPath) {',
     '        try {',
-    '          $actualHash = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()',
+    '          $actualHash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()',
     '          if ($actualHash -ne $modernMsiSha256.ToLowerInvariant()) {',
     '            Add-Log ("SHA-256 mismatch for " + $url + ": " + $actualHash)',
-    '            Remove-Item -Force $msiPath -ErrorAction SilentlyContinue',
+    '            Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue',
     '            continue',
     '          }',
-    '          $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $msiPath, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
+    '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
+    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '          Add-Log ("modern WSL msiexec exit code: " + $mCode)',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -490,7 +503,13 @@ export function buildWslInstallPowerShellScript(options: {
     '    }',
     '  }',
     '',
-    '  if (-not $kernelOk) {',
+    '  $osBuild = 0',
+    '  try {',
+    '    $osBuild = [int][System.Environment]::OSVersion.Version.Build',
+    '  } catch {',
+    '    $osBuild = 0',
+    '  }',
+    '  if (-not $kernelOk -and $osBuild -gt 0 -and $osBuild -lt 22000) {',
     '    Add-Log ("==> Fallback: downloading legacy Microsoft Azure CDN WSL2 kernel update: " + $legacyMsiUrl)',
     '    try {',
     '      if (Download-FileFast $legacyMsiUrl $msiPath) {',
@@ -503,7 +522,7 @@ export function buildWslInstallPowerShellScript(options: {
     '          $finalCode = 1',
     '        } else {',
     '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList @("/i", $msiPath, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
+    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '          Add-Log ("legacy msiexec exit code: " + $mCode)',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -521,6 +540,8 @@ export function buildWslInstallPowerShellScript(options: {
     '    } finally {',
     '      if (Test-Path $msiPath) { Remove-Item -Force $msiPath -ErrorAction SilentlyContinue }',
     '    }',
+    '  } elseif (-not $kernelOk) {',
+    '    Add-Log ("Skipping legacy Windows 10 WSL2 kernel fallback on OS build " + $osBuild)',
     '  }',
     '',
     '  if ($kernelOk -and -not $needsReboot -and (Test-ModernWslInstalled)) {',
@@ -574,12 +595,69 @@ export function parseWslInstallScriptResult(rawJson: string): WslInstallScriptRe
   }
 }
 
+export function evaluateWslInstallOutcome(
+  report: WslInstallScriptResult,
+  postDiag: EngineDiagnostics,
+): { ok: boolean; needsReboot: boolean; output: string } {
+  if (postDiag.available) {
+    return {
+      ok: true,
+      needsReboot: false,
+      output: 'Windows 隔离沙盒已就绪。',
+    };
+  }
+
+  const combinedText = [postDiag.message, report.output].filter(Boolean).join('\n');
+
+  if (
+    /0x80370102|HCS_E_HYPERV_NOT_INSTALLED|virtualization.*bios|BIOS.*虚拟化|BIOS/i.test(
+      combinedText,
+    )
+  ) {
+    return {
+      ok: false,
+      needsReboot: false,
+      output: '当前电脑尚未开启硬件虚拟化，请在 BIOS 中启用虚拟化后重试。',
+    };
+  }
+
+  const rebootTextPresent = /\brestart|\breboot|\b3010\b|重新启动|重启/i.test(combinedText);
+  if (report.needsReboot || postDiag.needsReboot || rebootTextPresent) {
+    return {
+      ok: true,
+      needsReboot: true,
+      output: '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。',
+    };
+  }
+
+  return {
+    ok: false,
+    needsReboot: false,
+    output:
+      postDiag.message ||
+      '自动配置未完成，请重新运行 Hi0 安装程序或点击托盘「打开日志目录」查看详情。',
+  };
+}
+
+export const WSL_ACTIVE_DISTRO_FILENAME = 'wsl-active-distro.json';
+
+interface ActiveWslDistroPointer {
+  distroName: string;
+  installDir: string;
+  updatedAt: string;
+}
+
 export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
   override readonly imageFormat = 'wsl-rootfs' as const;
-  readonly distroName: string;
+  readonly supportsGzipArchive = true as const;
   readonly wslBin: string;
-  readonly wslInstallDir: string;
+
+  private readonly baseDistroName: string;
+  private readonly baseWslInstallDir: string;
+  private readonly hasExplicitInstallDir: boolean;
+  private _activeDistroName: string;
+  private _activeInstallDir: string;
 
   private readonly execWslFn: WslExecFn;
   private readonly usesCustomExecWsl: boolean;
@@ -593,15 +671,26 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private guestEntryProc: ChildProcess | null = null;
   private activeMappedPorts: { displayPort: number; launcherPort: number } | null = null;
   private lastEntryStderr = '';
+  private lastImportedArchivePath: string | null = null;
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
       ...options,
       guestArch: options.guestArch ?? getDefaultGuestArch(process.arch, 'win32'),
     });
-    this.distroName = options.distroName ?? (options.vmName ? toWslDistroName(options.vmName) : 'Hi0Computer');
+    this.baseDistroName =
+      options.distroName ?? (options.vmName ? toWslDistroName(options.vmName) : 'Hi0Computer');
     this.wslBin = options.wslBin ?? 'wsl.exe';
-    this.wslInstallDir = options.wslInstallDir ?? join(this.baseDataDir, 'wsl', this.distroName);
+    this.hasExplicitInstallDir = Boolean(options.wslInstallDir);
+    this.baseWslInstallDir =
+      options.wslInstallDir ?? join(this.baseDataDir, 'wsl', this.baseDistroName);
+    this._activeDistroName = this.baseDistroName;
+    this._activeInstallDir = this.baseWslInstallDir;
+    const persisted = this.readActiveDistroPointer();
+    if (persisted) {
+      this._activeDistroName = persisted.distroName;
+      this._activeInstallDir = persisted.installDir;
+    }
     this.usesCustomExecWsl = typeof options.execWsl === 'function';
     this.precheckWslRuntimeFn = options.precheckWslRuntime;
     this.execWslFn =
@@ -613,9 +702,98 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       ((command, args, env) =>
         spawn(command, args, {
           env,
-          stdio: ['ignore', 'ignore', 'pipe'],
+          stdio: ['pipe', 'ignore', 'pipe'],
           windowsHide: true,
         }));
+  }
+
+  get distroName(): string {
+    return this._activeDistroName;
+  }
+
+  get wslInstallDir(): string {
+    return this._activeInstallDir;
+  }
+
+  getActiveDistroPointerPath(): string {
+    return join(this.baseDataDir, WSL_ACTIVE_DISTRO_FILENAME);
+  }
+
+  private isManagedDistroName(name: string): boolean {
+    const lower = name.trim().toLowerCase();
+    if (!lower) return false;
+    const baseLower = this.baseDistroName.toLowerCase();
+    if (lower === baseLower || lower.startsWith(`${baseLower}-`)) {
+      return true;
+    }
+    if (baseLower === 'hi0computer') {
+      return (
+        lower === 'hi0-computer' ||
+        lower === 'hi0-space' ||
+        lower.startsWith('hi0computer-')
+      );
+    }
+    return false;
+  }
+
+  private isManagedInstallDirName(dirName: string): boolean {
+    const lower = dirName.trim().toLowerCase();
+    if (!lower) return false;
+    const baseLower = this.baseDistroName.toLowerCase();
+    return lower === baseLower || lower.startsWith(`${baseLower}-`);
+  }
+
+  private samePath(a: string, b: string): boolean {
+    return process.platform === 'win32'
+      ? a.toLowerCase() === b.toLowerCase()
+      : a === b;
+  }
+
+  private readActiveDistroPointer(): ActiveWslDistroPointer | null {
+    const pointerPath = this.getActiveDistroPointerPath();
+    if (!existsSync(pointerPath)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(pointerPath, 'utf8')) as Partial<ActiveWslDistroPointer>;
+      if (
+        typeof parsed.distroName !== 'string' ||
+        !parsed.distroName.trim() ||
+        typeof parsed.installDir !== 'string' ||
+        !parsed.installDir.trim()
+      ) {
+        return null;
+      }
+      const distroName = parsed.distroName.trim();
+      const installDir = parsed.installDir.trim();
+      if (!this.isManagedDistroName(distroName)) {
+        return null;
+      }
+      if (
+        this.hasExplicitInstallDir &&
+        !this.samePath(dirname(installDir), dirname(this.baseWslInstallDir))
+      ) {
+        return null;
+      }
+      return {
+        distroName,
+        installDir,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(0).toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writeActiveDistroPointer(distroName: string, installDir: string): void {
+    mkdirSync(this.baseDataDir, { recursive: true });
+    const pointerPath = this.getActiveDistroPointerPath();
+    const tmpPath = `${pointerPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    const payload: ActiveWslDistroPointer = {
+      distroName,
+      installDir,
+      updatedAt: new Date().toISOString(),
+    };
+    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    renameSync(tmpPath, pointerPath);
   }
 
   private portStateFilePath(): string {
@@ -889,32 +1067,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           const postDiag = await this.getEngineDiagnostics().catch(
             (): EngineDiagnostics => ({ available: false, needsReboot: report.needsReboot }),
           );
-          if (report.ok || postDiag.available) {
-            const needsReboot = Boolean(report.needsReboot || postDiag.needsReboot || !postDiag.available);
-            return {
-              ok: true,
-              needsReboot,
-              output: needsReboot
-                ? '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。'
-                : 'Windows 隔离沙盒已就绪。',
-            };
-          }
-          const rawOutput = report.output || postDiag.message || '';
-          const needsReboot = /restart|reboot|重新启动|重启|3010/i.test(rawOutput);
-          if (needsReboot) {
-            return {
-              ok: true,
-              needsReboot: true,
-              output: '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。',
-            };
-          }
-          return {
-            ok: false,
-            needsReboot: false,
-            output: /0x80370102|HCS_E_HYPERV_NOT_INSTALLED|BIOS/i.test(rawOutput)
-              ? '当前电脑尚未开启硬件虚拟化，请在 BIOS 中启用虚拟化后重试。'
-              : '自动配置未完成，请重新运行 Hi0 安装程序或点击托盘「打开日志目录」查看详情。',
-          };
+          return evaluateWslInstallOutcome(report, postDiag);
         }
 
         const rawLaunchErr = launchOutcome.stderr || launchOutcome.stdout;
@@ -944,9 +1097,13 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           output: msg,
         };
       } finally {
-        rmSync(scriptPath, { force: true });
-        rmSync(resultPath, { force: true });
-        rmSync(msiTempPath, { force: true });
+        for (const tempPath of [scriptPath, resultPath, msiTempPath]) {
+          try {
+            rmSync(tempPath, { force: true });
+          } catch {
+            // Best-effort cleanup: ignore EPERM on Administrators-only %SystemRoot%\Temp
+          }
+        }
       }
     }
 
@@ -976,118 +1133,163 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
-  private isDirEmpty(dirPath: string): boolean {
-    if (!existsSync(dirPath)) return false;
-    try {
-      return readdirSync(dirPath).length === 0;
-    } catch {
-      return false;
-    }
-  }
-
-  private allocateFreshInstallDir(): string {
-    const parentDir = dirname(this.wslInstallDir);
+  private allocateStagedSlot(
+    existingDistroNamesLower: ReadonlySet<string>,
+  ): { distroName: string; installDir: string } {
+    const parentDir = dirname(this.baseWslInstallDir);
     mkdirSync(parentDir, { recursive: true });
     let suffix = Date.now();
-    let candidate = join(parentDir, `${this.distroName}-${suffix}`);
-    while (existsSync(candidate)) {
+    let candidateName = `${this.baseDistroName}-${suffix}`;
+    let candidateDir = join(parentDir, candidateName);
+    while (
+      existsSync(candidateDir) ||
+      existingDistroNamesLower.has(candidateName.toLowerCase()) ||
+      candidateName.toLowerCase() === this._activeDistroName.toLowerCase()
+    ) {
       suffix += 1;
-      candidate = join(parentDir, `${this.distroName}-${suffix}`);
+      candidateName = `${this.baseDistroName}-${suffix}`;
+      candidateDir = join(parentDir, candidateName);
     }
-    mkdirSync(candidate, { recursive: true });
-    return candidate;
+    mkdirSync(candidateDir, { recursive: true });
+    return { distroName: candidateName, installDir: candidateDir };
   }
 
-  async loadImageArchive(tarPath: string): Promise<void> {
-    if (this.localMode) return;
-
-    // Always clean up any existing or legacy Hi0 WSL distro registration, even if `hasImage()` is false
-    const legacyCandidates = new Set(
-      [this.distroName, 'Hi0Computer', 'hi0-computer', 'hi0-space'].map((n) => n.toLowerCase()),
-    );
-    let existingDistros: string[] = [];
+  private async terminateAndUnregisterDistro(distro: string): Promise<void> {
     try {
-      const { stdout } = await this.execWslFn(['--list', '--quiet'], 10_000);
-      existingDistros = parseWslDistroList(stdout);
+      await this.execWslFn(['--terminate', distro], 15_000);
     } catch {
-      // Ignore if WSL list fails
+      // Ignore
     }
-
-    const toRemoveMap = new Map<string, string>();
-    for (const d of existingDistros) {
-      if (legacyCandidates.has(d.toLowerCase()) && !toRemoveMap.has(d.toLowerCase())) {
-        toRemoveMap.set(d.toLowerCase(), d);
-      }
+    let unregOk = false;
+    try {
+      await this.execWslFn(['--unregister', distro], 30_000);
+      unregOk = true;
+    } catch {
+      // Retry once after a short settle delay
     }
-    if (!toRemoveMap.has(this.distroName.toLowerCase())) {
-      toRemoveMap.set(this.distroName.toLowerCase(), this.distroName);
-    }
-
-    for (const distro of toRemoveMap.values()) {
+    if (!unregOk) {
+      await new Promise((r) => setTimeout(r, 500));
       try {
-        await this.execWslFn(['--terminate', distro], 15_000);
+        await this.execWslFn(['--unregister', distro], 30_000);
       } catch {
         // Ignore
       }
-      let unregOk = false;
-      try {
-        await this.execWslFn(['--unregister', distro], 30_000);
-        unregOk = true;
-      } catch {
-        // Retry once after a short settle delay
-      }
-      if (!unregOk) {
-        await new Promise((r) => setTimeout(r, 500));
-        try {
-          await this.execWslFn(['--unregister', distro], 30_000);
-        } catch {
-          // Ignore
-        }
-      }
     }
+  }
 
-    // Clear target install dir before --import to eliminate orphaned ext4.vhdx ERROR_FILE_EXISTS
+  private removeDirBestEffort(dirPath: string): void {
     try {
-      rmSync(this.wslInstallDir, {
+      rmSync(dirPath, {
         recursive: true,
         force: true,
         maxRetries: 6,
         retryDelay: 300,
       });
     } catch {
-      // Fallback below
+      // Best-effort cleanup
     }
+  }
+
+  private async cleanupFailedStagedImport(stagedDistro: string, stagedDir: string): Promise<void> {
+    await this.terminateAndUnregisterDistro(stagedDistro);
+    this.removeDirBestEffort(stagedDir);
+  }
+
+  private cleanupOrphanedInstallDirs(activeDir: string, previousInstallDir?: string): void {
+    const parentDir = dirname(this.baseWslInstallDir);
+    if (existsSync(parentDir)) {
+      try {
+        for (const entry of readdirSync(parentDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          if (!this.isManagedInstallDirName(entry.name)) continue;
+          const fullPath = join(parentDir, entry.name);
+          if (this.samePath(fullPath, activeDir)) continue;
+          this.removeDirBestEffort(fullPath);
+        }
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    if (previousInstallDir && !this.samePath(previousInstallDir, activeDir)) {
+      this.removeDirBestEffort(previousInstallDir);
+    }
+  }
+
+  async loadImageArchive(archivePath: string): Promise<void> {
+    if (this.localMode) return;
+    this.lastImportedArchivePath = archivePath;
+
+    const previousDistro = this._activeDistroName;
+    const previousInstallDir = this._activeInstallDir;
+
+    let existingDistros: string[] = [];
+    let listSucceeded = false;
     try {
-      mkdirSync(this.wslInstallDir, { recursive: true });
+      const { stdout } = await this.execWslFn(['--list', '--quiet'], 10_000);
+      existingDistros = parseWslDistroList(stdout);
+      listSucceeded = true;
     } catch {
-      // Fallback below
+      // Ignore if WSL list fails
     }
 
-    const targetDir = this.isDirEmpty(this.wslInstallDir)
-      ? this.wslInstallDir
-      : this.allocateFreshInstallDir();
+    const existingDistrosLower = new Set(existingDistros.map((d) => d.toLowerCase()));
+    let staged = this.allocateStagedSlot(existingDistrosLower);
 
     try {
       await this.execWslFn(
-        ['--import', this.distroName, targetDir, tarPath, '--version', '2'],
+        ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
         300_000,
       );
     } catch (err) {
       const msg = (err as Error)?.message ?? String(err);
+      await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
       if (!/ERROR_FILE_EXISTS|install location is already in use/i.test(msg)) {
         throw err;
       }
+      existingDistrosLower.add(staged.distroName.toLowerCase());
+      staged = this.allocateStagedSlot(existingDistrosLower);
       try {
-        await this.execWslFn(['--unregister', this.distroName], 30_000);
-      } catch {
-        // Ignore
+        await this.execWslFn(
+          ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
+          300_000,
+        );
+      } catch (retryErr) {
+        await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+        throw retryErr;
       }
-      const fallbackDir = this.allocateFreshInstallDir();
-      await this.execWslFn(
-        ['--import', this.distroName, fallbackDir, tarPath, '--version', '2'],
-        300_000,
-      );
     }
+
+    // Atomically swap active distro pointer before retiring the old distro
+    this.writeActiveDistroPointer(staged.distroName, staged.installDir);
+    this._activeDistroName = staged.distroName;
+    this._activeInstallDir = staged.installDir;
+
+    // Best-effort retire old managed distros and orphaned timestamped directories
+    const toRetireMap = new Map<string, string>();
+    for (const d of existingDistros) {
+      const lower = d.toLowerCase();
+      if (
+        lower !== staged.distroName.toLowerCase() &&
+        this.isManagedDistroName(d) &&
+        !toRetireMap.has(lower)
+      ) {
+        toRetireMap.set(lower, d);
+      }
+    }
+    if (
+      !listSucceeded &&
+      previousDistro.toLowerCase() !== staged.distroName.toLowerCase() &&
+      this.isManagedDistroName(previousDistro) &&
+      !toRetireMap.has(previousDistro.toLowerCase())
+    ) {
+      toRetireMap.set(previousDistro.toLowerCase(), previousDistro);
+    }
+
+    for (const distro of toRetireMap.values()) {
+      await this.terminateAndUnregisterDistro(distro);
+    }
+
+    this.cleanupOrphanedInstallDirs(staged.installDir, previousInstallDir);
   }
 
   async isVmRunning(): Promise<boolean> {
@@ -1156,7 +1358,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       `HI0_CHROMIUM_LODPI=${chromiumLodpi}`,
       `HI0_DISPLAY_PORT=${this.displayPort}`,
       `HI0_LAUNCHER_PORT=${this.launcherPort}`,
-      ...(this.launcherToken ? [`HI0_LAUNCHER_TOKEN=${this.launcherToken}`] : []),
+      ...(this.launcherToken ? ['HI0_LAUNCHER_TOKEN_STDIN=1'] : []),
       `HI0_SHM_SIZE=${this.shmSize}`,
       ...(this.egressPolicy
         ? [
@@ -1199,6 +1401,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await this.refreshEgressProxyEndpoint();
     const args = this.buildEntrypointCommandArgs();
     const proc = this.spawnWslFn(this.activeWslBin(), args, this.wslEnv());
+    if (this.launcherToken && proc.stdin) {
+      proc.stdin.on('error', () => {
+        // Ignore EPIPE if WSL exits before reading stdin
+      });
+      proc.stdin.end(`${this.launcherToken}\n`);
+    }
     this.guestEntryProc = proc;
     this.activeMappedPorts = { displayPort: this.displayPort, launcherPort: this.launcherPort };
     this.writePersistedPorts(this.displayPort, this.launcherPort);
@@ -1222,6 +1430,25 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     });
   }
 
+  protected async restartGuestUnlocked(): Promise<void> {
+    await this.stopAndRemoveGuestUnlocked();
+    await this.ensureGuestStartedUnlocked();
+  }
+
+  protected override async resetUnlocked(): Promise<VmStatus> {
+    if (this.localMode) {
+      throw new Error('Container reset is disabled in cloud local mode');
+    }
+    await this.unregisterDistro();
+    this.appliedCpus = this.cpus;
+    this.appliedMemory = this.memory;
+    if (this.lastImportedArchivePath && existsSync(this.lastImportedArchivePath)) {
+      await this.loadImageArchive(this.lastImportedArchivePath);
+      return this.ensureRunningUnlocked();
+    }
+    return this.status();
+  }
+
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
@@ -1242,21 +1469,31 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   /**
-   * Hard factory reset: unregister the WSL2 distro and remove its VHDX so bootstrap can re-import cleanly.
+   * Hard factory reset: unregister all Hi0-managed WSL2 distros and remove their VHDX directories so bootstrap can re-import cleanly.
    */
   async unregisterDistro(): Promise<void> {
     await this.stopAndRemoveGuestUnlocked();
+
+    const toRemoveMap = new Map<string, string>();
+    toRemoveMap.set(this.distroName.toLowerCase(), this.distroName);
     try {
-      await this.execWslFn(['--unregister', this.distroName], 30_000);
+      const { stdout } = await this.execWslFn(['--list', '--quiet'], 10_000);
+      for (const d of parseWslDistroList(stdout)) {
+        if (this.isManagedDistroName(d) && !toRemoveMap.has(d.toLowerCase())) {
+          toRemoveMap.set(d.toLowerCase(), d);
+        }
+      }
     } catch {
-      // Ignore
+      // Best-effort list
     }
-    try {
-      rmSync(this.wslInstallDir, { recursive: true, force: true });
-    } catch {
-      // Ignore
+
+    for (const distro of toRemoveMap.values()) {
+      await this.terminateAndUnregisterDistro(distro);
     }
-    const parentDir = dirname(this.wslInstallDir);
+
+    this.removeDirBestEffort(this.wslInstallDir);
+    this.cleanupOrphanedInstallDirs('', this.baseWslInstallDir);
+    const parentDir = dirname(this.baseWslInstallDir);
     if (basename(parentDir).toLowerCase() === 'wsl') {
       try {
         rmSync(parentDir, { recursive: true, force: true });
@@ -1264,6 +1501,13 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         // Ignore
       }
     }
+    try {
+      rmSync(this.getActiveDistroPointerPath(), { force: true });
+    } catch {
+      // Ignore
+    }
+    this._activeDistroName = this.baseDistroName;
+    this._activeInstallDir = this.baseWslInstallDir;
   }
 
   protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
@@ -1300,21 +1544,21 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ): GuestExecSpec {
-    const requestedUser = options?.user ?? 'root';
-    const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
+    const targetUser = options?.user ?? 'root';
+    const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
     const args = [
       '-d',
       this.distroName,
       '-u',
       'root',
       '--cd',
-      options?.cwd || '/workspace',
+      options?.cwd || defaultCwd,
       '--',
     ];
     if (targetUser === 'root') {
-      args.push('python3', ...pythonArgs);
+      args.push('python3', '-I', ...pythonArgs);
     } else {
       args.push(...buildWslCgroupCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }

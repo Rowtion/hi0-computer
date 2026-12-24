@@ -1,0 +1,464 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { DockerVmDriver } from '../src/docker-vm-driver.js';
+import { createHubServer } from '../src/server.js';
+import { SpaceConfigManager } from '../src/space-config.js';
+import { AppleContainerVmDriver, type VmStatus } from '../src/vm-driver.js';
+import { WslVmDriver } from '../src/wsl-vm-driver.js';
+
+async function startFakeGuestLauncher(token: string): Promise<{ server: Server; port: number; close: () => Promise<void> }> {
+  const server = createServer((req, res) => {
+    const auth = req.headers['x-hi0-launcher-token'];
+    const actual = Array.isArray(auth) ? auth[0] : auth;
+    if (token && actual !== token) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        waylandReady: true,
+        firewallActive: true,
+        blockedCidrs: [],
+        apps: [],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  return {
+    server,
+    port: addr.port,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test('AppleContainerVmDriver: restart() preserves container when quota unchanged, recreates with /var/lib/hi0-state when quota changes, and reset() wipes & rebuilds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-restart-'));
+  const launcher = await startFakeGuestLauncher('');
+  const calls: string[][] = [];
+  let secretPresentAtStart = false;
+  const secretFile = join(dir, '.launcher-secrets', 'token');
+
+  try {
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execContainer: async (args) => {
+        calls.push([...args]);
+        if (args[0] === 'start') {
+          secretPresentAtStart = existsSync(secretFile);
+        }
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') return '[]';
+        return '';
+      },
+    });
+    // Stub applyNetworkEgressPolicy so root exec is not spawned in unit test
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const initialRunArgs = vm.buildContainerRunArgs();
+    assert.ok(
+      initialRunArgs.includes(`type=virtiofs,source=${vm.userStateDir},target=/var/lib/hi0-state`),
+      'AppleContainerVmDriver must mount userStateDir at /var/lib/hi0-state',
+    );
+
+    // 1. Soft restart with unchanged quota -> stop + start in-place, NO delete, NO run
+    const softStatus = await vm.restart();
+    assert.equal(softStatus.vmRunning, true);
+    assert.equal(softStatus.waylandReady, true);
+    assert.ok(existsSync(vm.userStateDir), 'ensureHostDirs must create userStateDir');
+    assert.ok(calls.some((c) => c[0] === 'stop' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    assert.equal(calls.some((c) => c[0] === 'delete'), false, 'Soft restart without quota change must not delete container');
+    assert.equal(calls.some((c) => c[0] === 'run'), false, 'Soft restart without quota change must not recreate container');
+    assert.equal(secretPresentAtStart, true, 'In-place soft restart must stage launcher secret file before container start');
+    assert.equal(existsSync(secretFile), false, 'Launcher secret file must be cleaned up once guest is ready');
+
+    // 2. Soft restart after quota change -> stop + delete + run with updated -c/-m and /var/lib/hi0-state mount
+    calls.length = 0;
+    vm.setResourceQuota({ cpus: 6, memoryGb: 8 });
+    const quotaStatus = await vm.restart();
+    assert.equal(quotaStatus.vmRunning, true);
+    assert.ok(calls.some((c) => c[0] === 'stop' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c[0] === 'delete' && c[1] === vm.vmName));
+    const quotaRunCall = calls.find((c) => c[0] === 'run');
+    assert.ok(quotaRunCall, 'Quota change restart must recreate container with updated resource flags');
+    assert.equal(quotaRunCall[quotaRunCall.indexOf('-c') + 1], '6');
+    assert.equal(quotaRunCall[quotaRunCall.indexOf('-m') + 1], '8G');
+    assert.ok(quotaRunCall.includes(`type=virtiofs,source=${vm.userStateDir},target=/var/lib/hi0-state`));
+
+    // 3. Subsequent soft restart (quota now applied) -> back to in-place stop + start
+    calls.length = 0;
+    await vm.restart();
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    assert.equal(calls.some((c) => c[0] === 'delete'), false);
+
+    // 4. Factory reset -> always stops, deletes, and runs fresh container
+    calls.length = 0;
+    const resetStatus = await vm.reset();
+    assert.equal(resetStatus.vmRunning, true);
+    assert.ok(calls.some((c) => c[0] === 'stop' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c[0] === 'delete' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: restart() preserves container when quota unchanged, recreates with /var/lib/hi0-state when quota changes, and reset() removes & rebuilds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-restart-'));
+  const launcher = await startFakeGuestLauncher('');
+  const calls: string[][] = [];
+  let secretPresentAtStart = false;
+  const secretFile = join(dir, '.launcher-secrets', 'token');
+
+  try {
+    const vm = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execCli: async (args) => {
+        calls.push([...args]);
+        if (args[0] === 'start') {
+          secretPresentAtStart = existsSync(secretFile);
+        }
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') return 'false';
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const initialRunArgs = vm.buildContainerRunArgs();
+    assert.ok(
+      initialRunArgs.includes(`${vm.userStateDir}:/var/lib/hi0-state`),
+      'DockerVmDriver must mount userStateDir at /var/lib/hi0-state',
+    );
+
+    // 1. Soft restart with unchanged quota -> stop + start, NO rm, NO run
+    const softStatus = await vm.restart();
+    assert.equal(softStatus.vmRunning, true);
+    assert.ok(calls.some((c) => c[0] === 'stop' && c.includes(vm.vmName)));
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    assert.equal(calls.some((c) => c[0] === 'rm'), false);
+    assert.equal(calls.some((c) => c[0] === 'run'), false);
+    assert.equal(secretPresentAtStart, true, 'Docker in-place soft restart must stage launcher secret file before start');
+    assert.equal(existsSync(secretFile), false, 'Docker launcher secret file must be cleaned up once guest is ready');
+
+    // 2. Soft restart after quota change -> stop + rm + run with new --cpus/--memory and /var/lib/hi0-state
+    calls.length = 0;
+    vm.setResourceQuota({ cpus: 8, memoryGb: 12 });
+    await vm.restart();
+    assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(vm.vmName)));
+    const quotaRunCall = calls.find((c) => c[0] === 'run');
+    assert.ok(quotaRunCall);
+    assert.equal(quotaRunCall[quotaRunCall.indexOf('--cpus') + 1], '8');
+    assert.equal(quotaRunCall[quotaRunCall.indexOf('--memory') + 1], '12G');
+    assert.ok(quotaRunCall.includes(`${vm.userStateDir}:/var/lib/hi0-state`));
+
+    // 3. Factory reset -> stop + rm + run
+    calls.length = 0;
+    await vm.reset();
+    assert.ok(calls.some((c) => c[0] === 'stop' && c.includes(vm.vmName)));
+    assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(vm.vmName)));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: restart() terminates and re-enters without unregistering VHDX, while reset() invokes factory unregisterDistro()', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-restart-'));
+  const launcher = await startFakeGuestLauncher('');
+  const wslCalls: string[][] = [];
+  const spawnCalls: string[][] = [];
+  let running = true;
+
+  try {
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          running = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          running = false;
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: (_cmd, args) => {
+        spawnCalls.push([...args]);
+        running = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 12345,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]['spawnWsl']>>;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // Seed fake VHDX dir so we can verify restart keeps it and reset removes it
+    mkdirSync(driver.wslInstallDir, { recursive: true });
+    writeFileSync(join(driver.wslInstallDir, 'ext4.vhdx'), 'fake-vhdx', 'utf8');
+
+    // Make fetchGuestHealth return null on the first check inside ensureGuestStartedUnlocked so spawnWsl runs,
+    // then healthy during waitForGuestReadyUnlocked.
+    let healthChecks = 0;
+    const origFetchHealth = (driver as unknown as { fetchGuestHealth: () => Promise<unknown> }).fetchGuestHealth.bind(driver);
+    (driver as unknown as { fetchGuestHealth: () => Promise<unknown> }).fetchGuestHealth = async () => {
+      healthChecks += 1;
+      if (healthChecks === 1) return null;
+      return origFetchHealth();
+    };
+
+    // 1. Soft restart: terminates + re-enters, NEVER calls --unregister, VHDX stays intact
+    const softStatus = await driver.restart();
+    assert.equal(softStatus.vmRunning, true);
+    assert.ok(wslCalls.some((c) => c[0] === '--terminate' && c[1] === driver.distroName));
+    assert.equal(wslCalls.some((c) => c[0] === '--unregister'), false, 'WslVmDriver.restart() must not unregister distro');
+    assert.equal(spawnCalls.length, 1, 'WslVmDriver.restart() must re-enter distro entrypoint');
+    assert.equal(existsSync(join(driver.wslInstallDir, 'ext4.vhdx')), true, 'ext4 VHDX must persist across soft restart');
+
+    // 2. Factory reset: calls --unregister and removes VHDX install dir
+    wslCalls.length = 0;
+    spawnCalls.length = 0;
+    await driver.reset();
+    assert.ok(wslCalls.some((c) => c[0] === '--terminate' && c[1] === driver.distroName));
+    assert.ok(wslCalls.some((c) => c[0] === '--unregister' && c[1] === driver.distroName));
+    assert.equal(existsSync(join(driver.wslInstallDir, 'ext4.vhdx')), false, 'Factory reset must remove ext4 VHDX');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BaseHttpGuestVmDriver: localMode rejects restart() and reset(), and concurrent restart/reset calls are serialized', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-local-serial-'));
+  const launcher = await startFakeGuestLauncher('');
+
+  try {
+    const localVm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      localMode: true,
+    });
+    await assert.rejects(() => localVm.restart(), /Container restart is disabled in cloud local mode/);
+    await assert.rejects(() => localVm.reset(), /Container reset is disabled in cloud local mode/);
+
+    // Verify lifecycle serialization between concurrent restart() and reset()
+    const events: string[] = [];
+    let releaseFirstStop!: () => void;
+    const firstStopGate = new Promise<void>((resolve) => {
+      releaseFirstStop = resolve;
+    });
+    let stopCount = 0;
+
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args) => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') return '[]';
+        if (args[0] === 'stop') {
+          stopCount += 1;
+          const idx = stopCount;
+          events.push(`stop-start-${idx}`);
+          if (idx === 1) {
+            await firstStopGate;
+          }
+          events.push(`stop-end-${idx}`);
+          return '';
+        }
+        if (args[0] === 'start') {
+          events.push('start');
+          return '';
+        }
+        if (args[0] === 'delete') {
+          events.push('delete');
+          return '';
+        }
+        if (args[0] === 'run') {
+          events.push('run');
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const pRestart = vm.restart();
+    const pReset = vm.reset();
+    // Yield briefly so pRestart reaches stop-start-1 while pReset must wait in runSerializedLifecycle
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(events, ['stop-start-1'], 'Second lifecycle op must not interleave before first finishes');
+    releaseFirstStop();
+
+    await Promise.all([pRestart, pReset]);
+    const restartStartIdx = events.indexOf('start');
+    const resetStopIdx = events.indexOf('stop-start-2');
+    assert.ok(restartStartIdx !== -1 && resetStopIdx !== -1);
+    assert.ok(restartStartIdx < resetStopIdx, 'restart() must complete before serialized reset() starts');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Hub server: POST /api/session/restart invokes vm.restart(), updates appliedQuota, and preserves POST /api/session/reset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-hub-restart-route-'));
+  const baseDataDir = join(dir, 'app-support');
+  const agentDir = join(baseDataDir, 'agent');
+  const spaceConfig = new SpaceConfigManager(baseDataDir);
+
+  let restartCalls = 0;
+  let resetCalls = 0;
+  const makeStatus = (): VmStatus => ({
+    runtime: 'apple-container',
+    vmName: 'hi0-computer',
+    image: 'hi0-runtime:v1',
+    vmRunning: true,
+    waylandReady: true,
+    workspaceDir: spaceConfig.getState().spaceDir,
+    apps: [],
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir,
+    spaceConfig,
+    agentDir,
+    workspaceDir: spaceConfig.getState().spaceDir,
+    vm: {
+      status: async () => makeStatus(),
+      ensureRunning: async () => makeStatus(),
+      launchApp: async () => ({ ok: true }),
+      restart: async () => {
+        restartCalls += 1;
+        return makeStatus();
+      },
+      reset: async () => {
+        resetCalls += 1;
+        return makeStatus();
+      },
+    },
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${hub.port}`;
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. Change resource quota -> restartRequired becomes true
+    const initPrefsRes = await fetch(`${baseUrl}/api/system/preferences`, { headers: authHeaders });
+    const initPrefs = (await initPrefsRes.json()) as {
+      ok: boolean;
+      restartRequired: boolean;
+      preferences: { resourceQuota: { cpuCores: number; memoryGb: number } };
+    };
+    assert.equal(initPrefs.ok, true);
+    assert.equal(initPrefs.restartRequired, false);
+
+    const origCpu = initPrefs.preferences.resourceQuota.cpuCores;
+    const nextCpu = origCpu > 1 ? origCpu - 1 : 2;
+    const putPrefsRes = await fetch(`${baseUrl}/api/system/preferences`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        language: 'en-US',
+        resourceQuota: {
+          cpuCores: nextCpu,
+          memoryGb: initPrefs.preferences.resourceQuota.memoryGb,
+        },
+      }),
+    });
+    const putPrefs = (await putPrefsRes.json()) as { ok: boolean; restartRequired: boolean };
+    assert.equal(putPrefs.ok, true);
+    assert.equal(putPrefs.restartRequired, true);
+
+    // 2. Call POST /api/session/restart -> invokes vm.restart(), NOT vm.reset(), and clears restartRequired
+    const restartRes = await fetch(`${baseUrl}/api/session/restart`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(restartRes.status, 200);
+    const restartJson = (await restartRes.json()) as { ok: boolean; vm: VmStatus; control: Record<string, unknown> };
+    assert.equal(restartJson.ok, true);
+    assert.equal(restartJson.vm.vmRunning, true);
+    assert.ok(restartJson.control);
+    assert.equal(restartCalls, 1);
+    assert.equal(resetCalls, 0);
+
+    const afterRestartPrefsRes = await fetch(`${baseUrl}/api/system/preferences`, { headers: authHeaders });
+    const afterRestartPrefs = (await afterRestartPrefsRes.json()) as {
+      ok: boolean;
+      restartRequired: boolean;
+      appliedQuota: { cpuCores: number; memoryGb: number };
+    };
+    assert.equal(afterRestartPrefs.restartRequired, false, 'POST /api/session/restart must update appliedQuota');
+    assert.equal(afterRestartPrefs.appliedQuota.cpuCores, nextCpu);
+
+    // 3. Call POST /api/session/reset -> invokes vm.reset(), NOT vm.restart()
+    const resetRes = await fetch(`${baseUrl}/api/session/reset`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = (await resetRes.json()) as { ok: boolean };
+    assert.equal(resetJson.ok, true);
+    assert.equal(restartCalls, 1);
+    assert.equal(resetCalls, 1);
+  } finally {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

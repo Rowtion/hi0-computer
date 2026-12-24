@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-exec python3 - "$@" <<'PY'
+cd /
+exec python3 -I - "$@" <<'PY'
 import hashlib, ipaddress, json, os, pwd, re, shlex, shutil, struct, subprocess, sys, urllib.parse
 try:
     import fcntl

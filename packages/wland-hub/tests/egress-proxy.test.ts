@@ -2,14 +2,19 @@ import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir, type NetworkInterfaceInfo } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   classifyResolvedAddress,
+  compileAllowedDomains,
   getBlockedLocalOrRebindHostnameReason,
+  hasActiveFakeIpTunInterface,
   HostEgressProxy,
   matchesAllowedDomain,
+  matchesCompiledAllowlist,
+  NETWORK_INTERFACE_SNAPSHOT_TTL_MS,
+  resetNetworkInterfaceSnapshotCacheForTest,
   resolveAndGuardHost,
   sanitizeViolationText,
 } from '../src/egress-proxy.js';
@@ -550,5 +555,224 @@ test('HostEgressProxy.ensureContainerGatewayListener uses preferredPort when fre
     assert.ok(ep.port > 0);
   } finally {
     await proxy.stop();
+  }
+});
+
+test('network interface snapshot cache reuses one snapshot within TTL, refreshes after expiry, handles errors, and respects detectFakeIpTun override', async () => {
+  let now = 10_000;
+  let callCount = 0;
+  let currentIfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {
+    eth0: [
+      {
+        address: '93.184.216.34',
+        netmask: '255.255.255.0',
+        family: 'IPv4',
+        mac: '00:00:00:00:00:01',
+        internal: false,
+        cidr: '93.184.216.34/24',
+      },
+    ],
+  };
+
+  resetNetworkInterfaceSnapshotCacheForTest({
+    networkInterfacesImpl: () => {
+      callCount += 1;
+      return currentIfaces;
+    },
+    nowImpl: () => now,
+  });
+
+  try {
+    const proxy = new HostEgressProxy({
+      getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    });
+
+    // Burst calls within TTL should share a single networkInterfaces() call
+    assert.equal(hasActiveFakeIpTunInterface(), false);
+    assert.equal(proxy.getStatus().fakeIpTunDetected, false);
+    assert.equal(classifyResolvedAddress('93.184.216.34').allowed, false);
+    const guardRes = await resolveAndGuardHost('pub.example.com', {
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    assert.equal(guardRes.ok, false);
+    assert.equal(callCount, 1);
+
+    // Still within TTL (2999 ms later): cached snapshot is reused
+    now += NETWORK_INTERFACE_SNAPSHOT_TTL_MS - 1;
+    assert.equal(hasActiveFakeIpTunInterface(), false);
+    assert.equal(callCount, 1);
+
+    // After TTL expiry (3000 ms elapsed): snapshot refreshes both Fake-IP TUN and localIps
+    currentIfaces = {
+      eth0: [
+        {
+          address: '93.184.216.35',
+          netmask: '255.255.255.0',
+          family: 'IPv4',
+          mac: '00:00:00:00:00:01',
+          internal: false,
+          cidr: '93.184.216.35/24',
+        },
+      ],
+      utun4: [
+        {
+          address: '198.18.0.1',
+          netmask: '255.254.0.0',
+          family: 'IPv4',
+          mac: '00:00:00:00:00:02',
+          internal: false,
+          cidr: '198.18.0.1/15',
+        },
+      ],
+    };
+    now += 1;
+
+    assert.equal(hasActiveFakeIpTunInterface(), true);
+    assert.equal(proxy.getStatus().fakeIpTunDetected, true);
+    assert.equal(classifyResolvedAddress('93.184.216.34').allowed, true);
+    assert.equal(classifyResolvedAddress('93.184.216.35').allowed, false);
+    assert.equal(callCount, 2);
+
+    // Injected detectFakeIpTun override bypasses cached detector completely
+    let overrideCalls = 0;
+    const proxyOverride = new HostEgressProxy({
+      getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      detectFakeIpTun: () => {
+        overrideCalls += 1;
+        return false;
+      },
+    });
+    assert.equal(proxyOverride.getStatus().fakeIpTunDetected, false);
+    assert.equal(overrideCalls, 1);
+    assert.equal(callCount, 2);
+
+    // Restricted environment where networkInterfaces() throws returns empty localIps and false without throwing
+    resetNetworkInterfaceSnapshotCacheForTest({
+      networkInterfacesImpl: () => {
+        throw new Error('EPERM: networkInterfaces restricted');
+      },
+      nowImpl: () => now,
+    });
+    assert.equal(hasActiveFakeIpTunInterface(), false);
+    assert.equal(classifyResolvedAddress('93.184.216.34').allowed, true);
+  } finally {
+    resetNetworkInterfaceSnapshotCacheForTest();
+  }
+});
+
+test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildcard, apex, trailing-dot, IP-literal rejection, and dynamic/in-place updates', async () => {
+  const compiled = compileAllowedDomains([
+    ' *.GitHub.COM.. ',
+    'pypi.org',
+    '127.0.0.1',
+    '',
+    '*.',
+    '   ',
+    '*.github.com',
+  ]);
+  assert.equal(compiled.exactHosts.has('github.com'), true);
+  assert.equal(compiled.exactHosts.has('pypi.org'), true);
+  assert.deepEqual(compiled.wildcardSuffixes, ['.github.com']);
+
+  assert.equal(matchesCompiledAllowlist('api.github.com', compiled), true);
+  assert.equal(matchesCompiledAllowlist('a.b.github.com', compiled), true);
+  assert.equal(matchesCompiledAllowlist('github.com', compiled), true);
+  assert.equal(matchesCompiledAllowlist('GITHUB.COM.', compiled), true);
+  assert.equal(matchesCompiledAllowlist('evilgithub.com', compiled), false);
+  assert.equal(matchesCompiledAllowlist('PYPI.ORG.', compiled), true);
+  assert.equal(matchesCompiledAllowlist('sub.pypi.org', compiled), false);
+  assert.equal(matchesCompiledAllowlist('127.0.0.1', compiled), false);
+  assert.equal(matchesCompiledAllowlist('::1', compiled), false);
+
+  // Verify HostEgressProxy recompiles immediately on both in-place mutation and array replacement
+  const allowedDomains = ['*.first.example'];
+  let policy: NetworkEgressPolicy = { mode: 'allowlist', allowedDomains };
+  const proxy = new HostEgressProxy({
+    getPolicy: () => policy,
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  const evaluateDestination = (
+    proxy as unknown as {
+      evaluateDestination: (
+        method: 'CONNECT' | 'HTTP',
+        rawHost: string,
+        port: number,
+        source?: 'container' | 'browser',
+      ) => Promise<{ ok: boolean; status?: number }>;
+    }
+  ).evaluateDestination.bind(proxy);
+
+  assert.equal((await evaluateDestination('CONNECT', 'api.first.example', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'first.example.', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'api.second.example', 443)).ok, false);
+
+  // In-place push mutation (same array reference)
+  allowedDomains.push('*.second.example');
+  assert.equal((await evaluateDestination('CONNECT', 'api.second.example', 443)).ok, true);
+
+  // In-place element replacement (same length and same array reference)
+  allowedDomains[0] = 'only.third.example';
+  assert.equal((await evaluateDestination('CONNECT', 'api.first.example', 443)).ok, false);
+  assert.equal((await evaluateDestination('CONNECT', 'only.third.example', 443)).ok, true);
+
+  // Browser housekeeping host suppressed when not allowlisted, allowed when allowlisted
+  const prevViolations = proxy.getViolations().length;
+  const suppressed = await evaluateDestination('CONNECT', 'update.googleapis.com', 443, 'browser');
+  assert.equal(suppressed.ok, false);
+  assert.equal(proxy.getViolations().length, prevViolations);
+
+  policy = { mode: 'allowlist', allowedDomains: ['update.googleapis.com'] };
+  const allowedHousekeeping = await evaluateDestination('CONNECT', 'update.googleapis.com', 443, 'browser');
+  assert.equal(allowedHousekeeping.ok, true);
+});
+
+test('HostEgressProxy.evaluateDestination 1000-call burst with 64 allowlist domains reuses cached snapshot and compiled allowlist', async () => {
+  const domains = Array.from({ length: 63 }, (_, i) => `*.domain${i}.example.com`).concat([
+    'api.target.example.com',
+  ]);
+  let ifacesCallCount = 0;
+  resetNetworkInterfaceSnapshotCacheForTest({
+    networkInterfacesImpl: () => {
+      ifacesCallCount += 1;
+      return networkInterfaces();
+    },
+    nowImpl: () => 1_000,
+  });
+
+  try {
+    const proxy = new HostEgressProxy({
+      getPolicy: () => ({ mode: 'allowlist', allowedDomains: domains }),
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    const proxyInternals = proxy as unknown as {
+      evaluateDestination: (
+        method: 'CONNECT' | 'HTTP',
+        rawHost: string,
+        port: number,
+        source?: 'container' | 'browser',
+      ) => Promise<{ ok: boolean }>;
+      cachedCompiledAllowlist: unknown;
+    };
+    const evaluateDestination = proxyInternals.evaluateDestination.bind(proxy);
+
+    // Warmup populates the interface snapshot and compiled allowlist caches
+    const warmupRes = await evaluateDestination('CONNECT', 'api.target.example.com', 443, 'browser');
+    assert.equal(warmupRes.ok, true);
+    hasActiveFakeIpTunInterface();
+    const compiledAfterWarmup = proxyInternals.cachedCompiledAllowlist;
+    assert.ok(compiledAfterWarmup !== null);
+    assert.equal(ifacesCallCount, 1);
+
+    for (let i = 0; i < 1000; i += 1) {
+      const res = await evaluateDestination('CONNECT', 'api.target.example.com', 443, 'browser');
+      assert.equal(res.ok, true);
+      hasActiveFakeIpTunInterface();
+    }
+
+    // 1000 burst checks must reuse the single cached networkInterfaces() snapshot and compiled allowlist.
+    assert.equal(ifacesCallCount, 1);
+    assert.strictEqual(proxyInternals.cachedCompiledAllowlist, compiledAfterWarmup);
+  } finally {
+    resetNetworkInterfaceSnapshotCacheForTest();
   }
 });

@@ -120,9 +120,26 @@ test('runInit supports --clients, --no-skill, --skill-only, and rejects unknown 
     assert.equal(noSkill.clients[0]?.id, 'cursor');
     assert.equal(noSkill.clients[0]?.status, 'configured');
 
+    // --clients gemini-cli succeeds and provisions the gemini-cli OS user and ~/.gemini/settings.json
+    const geminiCliRes = await runCli(
+      ['init', '--clients', 'gemini-cli', '--no-skill', '--url', 'http://127.0.0.1:1108'],
+      { homeDir: home, baseDataDir: join(home, '.hi0-data') },
+    );
+    assert.equal(geminiCliRes.exitCode, 0);
+    const geminiSettings = JSON.parse(readFileSync(join(home, '.gemini', 'settings.json'), 'utf8'));
+    assert.equal(geminiSettings.mcpServers.hi0.env.HI0_USER, 'gemini-cli');
+    assert.match(geminiSettings.mcpServers.hi0.env.HI0_TOKEN, /^hi0_u_/);
+    const usersJson = JSON.parse(readFileSync(join(home, '.hi0-data', 'users.json'), 'utf8')) as {
+      users: Array<{ id: string; displayName: string }>;
+    };
+    assert.ok(
+      usersJson.users.some((u) => u.id === 'gemini-cli' && u.displayName === 'Gemini CLI'),
+    );
+
     const bad = await runCli(['init', '--clients', 'nonexistent-client'], { homeDir: home });
     assert.equal(bad.exitCode, 1);
     assert.match(bad.stderr, /Unknown client id\(s\): nonexistent-client/);
+    assert.match(bad.stderr, /gemini-cli/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -355,6 +372,49 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
   }
 });
 
+test('hi0 uninstall --external-uninstall removes webview2 and %LOCALAPPDATA%\\Hi0 on Windows while default preserves webview2', async () => {
+  const home = makeTempHome();
+  try {
+    const parsedExternal = parseCliArgs(['uninstall', '--yes', '--external-uninstall']);
+    assert.equal(parsedExternal.command, 'uninstall');
+    assert.equal(parsedExternal.yes, true);
+    assert.equal(parsedExternal.externalUninstall, true);
+
+    const parsedDefault = parseCliArgs(['uninstall', '--yes']);
+    assert.equal(parsedDefault.externalUninstall, false);
+
+    const baseDataDir = join(home, 'AppData', 'Local', 'Hi0');
+    const webviewDir = join(baseDataDir, 'webview2', 'EBWebView');
+    mkdirSync(webviewDir, { recursive: true });
+
+    const mockExec = async (): Promise<ExecResult> => ({ ok: true, stdout: '', stderr: '' });
+
+    const defaultRes = await runCli(['uninstall', '--yes', '--json'], {
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      execFn: mockExec,
+    });
+    assert.equal(defaultRes.exitCode, 0);
+    assert.equal(existsSync(webviewDir), true);
+    assert.equal(existsSync(baseDataDir), true);
+
+    const externalRes = await runCli(['uninstall', '--yes', '--external-uninstall', '--json'], {
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      execFn: mockExec,
+    });
+    assert.equal(externalRes.exitCode, 0);
+    assert.equal(existsSync(webviewDir), false);
+    assert.equal(existsSync(baseDataDir), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mcp/clients syncs CLI-configured clients', async () => {
   const home = makeTempHome();
   const baseDataDir = join(home, 'data');
@@ -411,3 +471,56 @@ test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mc
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('GET /api/system/doctor requires Hub auth and returns all five runDoctor checks', async () => {
+  const home = makeTempHome();
+  const baseDataDir = join(home, 'data');
+  mkdirSync(baseDataDir, { recursive: true });
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir,
+    hostHomeDir: home,
+  });
+
+  try {
+    // Unauthenticated requests must be rejected by Hub auth middleware
+    const unauthRes = await fetch(`${hub.url}/api/system/doctor`);
+    assert.equal(unauthRes.status, 401);
+
+    // Authenticated request returns HTTP 200 with DoctorReport payload
+    const authRes = await fetch(`${hub.url}/api/system/doctor`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(authRes.status, 200);
+    const report = (await authRes.json()) as {
+      ok: boolean;
+      version: string;
+      platform: string;
+      arch: string;
+      runtimeKind: string;
+      hubUrl: string;
+      checks: Array<{ id: string; label: string; status: string; detail: string }>;
+    };
+
+    assert.equal(typeof report.ok, 'boolean');
+    assert.equal(typeof report.version, 'string');
+    assert.ok(report.version.length > 0);
+    assert.equal(report.platform, process.platform);
+    assert.equal(report.arch, process.arch);
+    assert.equal(typeof report.runtimeKind, 'string');
+    assert.equal(report.hubUrl, hub.url);
+    assert.equal(report.checks.length, 5);
+    assert.deepEqual(
+      report.checks.map((c) => c.id),
+      ['node-version', 'vm-runtime', 'hub-health', 'mcp-clients', 'agent-skill'],
+    );
+    // Ensure Hub auth token is never leaked in DoctorReport
+    assert.equal(JSON.stringify(report).includes(hub.sessionToken), false);
+  } finally {
+    await hub.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+

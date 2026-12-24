@@ -3,13 +3,14 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Info,
+  ExternalLink,
   Link2,
   Moon,
   Palette,
   PlugZap,
   RotateCcw,
   Settings,
+  Shield,
   Sun,
   SunMoon,
   Trash2,
@@ -17,7 +18,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Badge, Button, RadioGroup } from '../ui';
+import { Badge, Button, RadioGroup, SegmentedControl } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { RollingNumber } from '../agent-island';
 import { hubFetch } from '../lib/hub-auth';
@@ -31,7 +32,10 @@ import { useI18n, type LocaleId, type MessageKey } from '../i18n';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
+import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
+import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
+import { NetworkSettingsSection } from './NetworkSettingsSection';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
@@ -46,18 +50,22 @@ export type SettingsCategoryId =
   | 'agent'
   | 'connectors'
   | 'mcp'
-  | 'resources';
+  | 'resources'
+  | 'network';
 
 export type SettingsRouteId =
   | 'general'
   | 'general/about'
+  | 'general/diagnostics'
   | 'general/licenses'
   | 'general/language'
+  | 'general/maintenance'
   | 'appearance'
   | 'agent'
   | 'connectors'
   | 'mcp'
-  | 'resources';
+  | 'resources'
+  | 'network';
 
 export interface RuntimeResourcesInfo {
   cpuCores: number;
@@ -135,18 +143,42 @@ const NAV_CATEGORIES: readonly NavCategoryItem[] = [
     subKey: 'settings.sidebar.systemSub',
     icon: <Settings size={16} aria-hidden="true" />,
   },
+  {
+    id: 'network',
+    labelKey: 'settings.cat.network',
+    subKey: 'settings.sidebar.networkSub',
+    icon: <Shield size={16} aria-hidden="true" />,
+  },
 ];
 
 const ROUTE_TITLE_KEYS: Record<Exclude<SettingsRouteId, 'resources'>, MessageKey> = {
   general: 'settings.route.general',
   'general/about': 'settings.route.generalAbout',
+  'general/diagnostics': 'settings.route.generalDiagnostics',
   'general/licenses': 'settings.route.generalLicenses',
   'general/language': 'settings.route.generalLanguage',
+  'general/maintenance': 'settings.route.generalMaintenance',
   appearance: 'settings.route.appearance',
   agent: 'settings.route.agent',
   connectors: 'settings.route.connectors',
   mcp: 'settings.cat.mcp',
+  network: 'settings.route.network',
 };
+
+function resolveVisibleRoute(
+  target: SettingsRouteId | undefined,
+): Exclude<SettingsRouteId, 'resources'> {
+  if (
+    !target ||
+    target === 'resources' ||
+    (!ENABLE_CONNECTORS_SETTINGS_TAB && target === 'connectors') ||
+    (!ENABLE_LEGACY_GUI_PREFS &&
+      (target === 'appearance' || target === 'general/about' || target === 'general/language'))
+  ) {
+    return 'general';
+  }
+  return target;
+}
 
 function categoryOfRoute(route: SettingsRouteId): SettingsCategoryId {
   return route.split('/')[0] as SettingsCategoryId;
@@ -164,9 +196,12 @@ export interface SettingsModalProps {
   uploadingWallpaper: boolean;
   onUploadWallpaper: (file: File | undefined) => void;
   onRemoveCustomWallpaper: () => void;
+  restarting?: boolean;
+  onRestartVm?: () => void;
   resetting: boolean;
   onResetVm: () => void;
   workspaceDir?: string;
+  egressMode?: 'all' | 'allowlist' | 'none';
   vmResources?: RuntimeResourcesInfo | null;
   vmGpu?: RuntimeGpuInfo | null;
   onAgentChanged?: () => void;
@@ -190,9 +225,12 @@ export function SettingsModal({
   uploadingWallpaper,
   onUploadWallpaper,
   onRemoveCustomWallpaper,
+  restarting = false,
+  onRestartVm,
   resetting,
   onResetVm,
   workspaceDir = '',
+  egressMode = 'all',
   onAgentChanged,
   onOpenOnboarding,
   onOpenSpaceFinder,
@@ -202,7 +240,9 @@ export function SettingsModal({
   onUninstalled,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales } = useI18n();
-  const [route, setRoute] = useState<Exclude<SettingsRouteId, 'resources'>>('agent');
+  const [route, setRoute] = useState<Exclude<SettingsRouteId, 'resources'>>(() =>
+    resolveVisibleRoute(requestedRoute?.route),
+  );
   const [savingLang, setSavingLang] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
@@ -217,17 +257,7 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!requestedRoute) return;
-    const target = requestedRoute.route;
-    if (
-      target === 'resources' ||
-      (!ENABLE_CONNECTORS_SETTINGS_TAB && target === 'connectors') ||
-      (!ENABLE_LEGACY_GUI_PREFS &&
-        (target === 'appearance' || target === 'general/about' || target === 'general/language'))
-    ) {
-      setRoute('general');
-      return;
-    }
-    setRoute(target);
+    setRoute(resolveVisibleRoute(requestedRoute.route));
   }, [requestedRoute]);
 
   useEffect(() => {
@@ -330,23 +360,10 @@ export function SettingsModal({
 
   const currentRoute = route;
   const activeCategory = categoryOfRoute(currentRoute);
-  const isSubpage = currentRoute.includes('/');
-  const parentRoute: Exclude<SettingsRouteId, 'resources'> =
-    ENABLE_LEGACY_GUI_PREFS && currentRoute === 'general/licenses'
-      ? 'general/about'
-      : (activeCategory as Exclude<SettingsRouteId, 'resources'>);
+  const isDetailRoute = currentRoute.includes('/') || currentRoute === 'network';
 
   const navigate = useCallback((next: SettingsRouteId) => {
-    if (
-      next === 'resources' ||
-      (!ENABLE_CONNECTORS_SETTINGS_TAB && next === 'connectors') ||
-      (!ENABLE_LEGACY_GUI_PREFS &&
-        (next === 'appearance' || next === 'general/about' || next === 'general/language'))
-    ) {
-      setRoute('general');
-      return;
-    }
-    setRoute(next);
+    setRoute(resolveVisibleRoute(next));
   }, []);
 
   const effectiveThemePref: ThemePreference = themePreference ?? theme;
@@ -391,9 +408,6 @@ export function SettingsModal({
       setClearingBrowserData(false);
     }
   };
-
-  const activeLangLabel =
-    locales.find((l) => l.id === locale)?.autonym ?? locales[0]?.autonym ?? '';
 
   if (!open) return null;
 
@@ -446,7 +460,7 @@ export function SettingsModal({
           {/* Unified Single-Column Preferences Sheet */}
           <div className="hi0-macset__main">
             <header className="hi0-macset__topbar">
-              {isSubpage ? (
+              {isDetailRoute ? (
                 <button
                   type="button"
                   className="hi0-macset__back-crumb"
@@ -457,7 +471,7 @@ export function SettingsModal({
                 </button>
               ) : null}
               <h2 className="hi0-macset__title">
-                {isSubpage ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')}
+                {isDetailRoute ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')}
               </h2>
               <button
                 type="button"
@@ -471,10 +485,10 @@ export function SettingsModal({
 
             <div className="hi0-macset__scroll" ref={scrollRef}>
               <div
-                key={isSubpage ? currentRoute : 'unified'}
+                key={isDetailRoute ? currentRoute : 'unified'}
                 className="hi0-macset__stack hi0-macset__stack--enter"
               >
-                {!isSubpage ? (
+                {!isDetailRoute ? (
                   <>
                     {/* 1. Account & Built-in Models */}
                     <section className="hi0-macset__section">
@@ -482,7 +496,7 @@ export function SettingsModal({
                         {t('settings.section.account')}
                       </h3>
                       <AgentModelsSettingsSection
-                        active={open && !isSubpage}
+                        active={open && !isDetailRoute}
                         onChanged={onAgentChanged}
                         onOpenOnboarding={(step) => {
                           onOpenChange(false);
@@ -491,16 +505,91 @@ export function SettingsModal({
                       />
                     </section>
 
-                    {/* 2. System (External Agent Access + Workspace + Updates + Licenses) */}
+                    {/* 2. System (External Agent Access + Language + Network & Firewall + Workspace + Updates + Licenses + Maintenance) */}
                     <section className="hi0-macset__section">
                       <h3 className="hi0-macset__section-label">
                         {t('settings.section.system')}
                       </h3>
                       <div className="hi0-macset__group">
                       <ExternalAgentAccessRow
-                        active={open && !isSubpage}
+                        active={open && !isDetailRoute}
                         onChanged={onAgentChanged}
                       />
+
+                      <div className="hi0-macset__row" data-setting-row="language">
+                        <div className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.language')}
+                          </span>
+                        </div>
+                        <div className="hi0-macset__row-right">
+                          {locales.length <= 3 ? (
+                            <SegmentedControl
+                              label={t('settings.general.language')}
+                              value={locale}
+                              options={locales.map((opt) => ({
+                                value: opt.id,
+                                label: opt.autonym,
+                              }))}
+                              onValueChange={(next) => {
+                                if (!savingLang && next !== locale) {
+                                  void handleSelectLanguage(next as LocaleId);
+                                }
+                              }}
+                            />
+                          ) : (
+                            <select
+                              aria-label={t('settings.general.language')}
+                              value={locale}
+                              disabled={savingLang}
+                              onChange={(ev) =>
+                                void handleSelectLanguage(ev.currentTarget.value as LocaleId)
+                              }
+                            >
+                              {locales.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.autonym}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        data-route-link="network"
+                        onClick={() => navigate('network')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.cat.network')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.network.desc')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <Badge
+                            size="sm"
+                            tone={
+                              egressMode === 'none'
+                                ? 'warning'
+                                : egressMode === 'allowlist'
+                                  ? 'info'
+                                  : 'success'
+                            }
+                          >
+                            {egressMode === 'none'
+                              ? t('settings.network.modeNone')
+                              : egressMode === 'allowlist'
+                                ? t('settings.network.modeAllowlist')
+                                : t('settings.network.modeAll')}
+                          </Badge>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
 
                       {ENABLE_LEGACY_GUI_PREFS ? (
                         <button
@@ -703,7 +792,25 @@ export function SettingsModal({
                       <button
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => setRoute('general/licenses')}
+                        onClick={() => navigate('general/diagnostics')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.diagnostics')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.general.diagnosticsDesc')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => navigate('general/licenses')}
                       >
                         <span className="hi0-macset__row-text">
                           <span className="hi0-macset__row-title">
@@ -717,19 +824,51 @@ export function SettingsModal({
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
                       </button>
+
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        data-route-link="general/maintenance"
+                        onClick={() => navigate('general/maintenance')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.maintenanceTitle')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.general.maintenanceDesc')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
                       </div>
                     </section>
 
                     {ENABLE_LEGACY_GUI_PREFS ? (
-                      <ResourcesSettingsSection active={open && currentRoute === 'general'} />
+                      <ResourcesSettingsSection
+                        active={open && currentRoute === 'general'}
+                        restarting={restarting}
+                        onRestartVm={onRestartVm}
+                      />
                     ) : null}
+                  </>
+                ) : null}
 
-                    {/* 3. Maintenance & Reset */}
-                    <section className="hi0-macset__section">
-                      <h3 className="hi0-macset__section-label">
-                        {t('settings.general.sectionMaintenance')}
-                      </h3>
-                      <div className="hi0-macset__group">
+                {/* Network & Firewall */}
+                {currentRoute === 'network' ? (
+                  <NetworkSettingsSection
+                    active={open && currentRoute === 'network'}
+                    restarting={restarting}
+                    onRestartVm={onRestartVm}
+                  />
+                ) : null}
+
+                {/* General -> Reset & Maintenance */}
+                {currentRoute === 'general/maintenance' ? (
+                  <section className="hi0-macset__section" data-section="general-maintenance">
+                    <div className="hi0-macset__group">
                       <div className="hi0-macset__row">
                         <div className="hi0-macset__row-text">
                           <span className="hi0-macset__row-title">
@@ -743,7 +882,7 @@ export function SettingsModal({
                           <Button
                             size="sm"
                             variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
-                            disabled={clearingBrowserData || resetting}
+                            disabled={clearingBrowserData || resetting || restarting}
                             onClick={() => {
                               setBrowserClearStatus('idle');
                               setClearBrowserConfirmOpen((prev) => !prev);
@@ -829,6 +968,37 @@ export function SettingsModal({
                         ) : null}
                       </AnimatePresence>
 
+                      {onRestartVm ? (
+                        <div className="hi0-macset__row">
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title">
+                              {t('settings.general.restartContainer')}
+                            </span>
+                            <span className="hi0-macset__row-sub">
+                              {t('settings.general.restartContainerDesc')}
+                            </span>
+                          </div>
+                          <div className="hi0-macset__row-right">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              loading={restarting}
+                              disabled={resetting || restarting}
+                              onClick={() => {
+                                setResetConfirmOpen(false);
+                                onRestartVm();
+                              }}
+                            >
+                              <span>
+                                {restarting
+                                  ? t('settings.general.restarting')
+                                  : t('settings.general.restartButton')}
+                              </span>
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
+
                       <div className="hi0-macset__row">
                         <div className="hi0-macset__row-text">
                           <span className="hi0-macset__row-title">
@@ -842,7 +1012,7 @@ export function SettingsModal({
                           <Button
                             size="sm"
                             variant="danger"
-                            disabled={resetting}
+                            disabled={resetting || restarting}
                             onClick={() => setResetConfirmOpen((prev) => !prev)}
                           >
                             <span>
@@ -921,10 +1091,16 @@ export function SettingsModal({
                         ) : null}
                       </AnimatePresence>
 
-                      <UninstallSection disabled={resetting} onUninstalled={onUninstalled} />
-                      </div>
-                    </section>
-                  </>
+                      <UninstallSection disabled={resetting || restarting} onUninstalled={onUninstalled} />
+                    </div>
+                  </section>
+                ) : null}
+
+                {/* General -> Diagnostics & Support */}
+                {currentRoute === 'general/diagnostics' ? (
+                  <DiagnosticsSettingsSection
+                    active={open && currentRoute === 'general/diagnostics'}
+                  />
                 ) : null}
 
                 {/* General -> About */}
@@ -953,6 +1129,30 @@ export function SettingsModal({
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
                       </button>
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
+                      >
+                        <span className="hi0-macset__row-title">
+                          {t('settings.support.documentation')}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ExternalLink size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => void openUpdateExternalUrl(HI0_ISSUES_URL)}
+                      >
+                        <span className="hi0-macset__row-title">
+                          {t('settings.support.reportIssue')}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ExternalLink size={14} aria-hidden="true" />
+                        </span>
+                      </button>
                     </div>
                   </>
                 ) : null}
@@ -961,35 +1161,6 @@ export function SettingsModal({
                 {currentRoute === 'general/licenses' ? (
                   <div className="hi0-macset__group hi0-macset__notice-card">
                     <pre className="hi0-macset__notice-pre">{thirdPartyNoticesRaw}</pre>
-                  </div>
-                ) : null}
-
-                {/* General -> Language */}
-                {currentRoute === 'general/language' ? (
-                  <div className="hi0-macset__group">
-                    {locales.map((opt) => {
-                      const active = locale === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          className="hi0-macset__row hi0-macset__row--drill"
-                          disabled={savingLang}
-                          onClick={() => void handleSelectLanguage(opt.id)}
-                        >
-                          <span className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title" lang={opt.id}>
-                              {opt.autonym}
-                            </span>
-                          </span>
-                          <span className="hi0-macset__row-right">
-                            {active ? (
-                              <Check size={15} color="var(--hi0-accent)" aria-hidden="true" />
-                            ) : null}
-                          </span>
-                        </button>
-                      );
-                    })}
                   </div>
                 ) : null}
 
