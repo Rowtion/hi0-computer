@@ -279,3 +279,436 @@ test('MCP HTTP route handler enforces method/auth/Code-Mode-only rules, evicts s
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('DELETE /mcp requires authentication and enforces session ownership', async () => {
+  const victimUser = {
+    id: 'victim',
+    name: 'Victim Agent',
+    displayName: 'Victim Agent',
+    role: 'agent' as const,
+    source: 'mcp-host' as const,
+    enabled: true,
+    readonly: false,
+    color: '#10b981',
+    token: 'victim-tok',
+    tokenPreview: 'victim-tok',
+    createdAt: 1,
+    lastSeenAt: 1,
+    actionCount: 0,
+    permissions: { desktopControl: true, shellExec: true, systemAdmin: false },
+    trustLevel: 'collaborator' as const,
+  };
+  const attackerUser = {
+    ...victimUser,
+    id: 'attacker',
+    name: 'Attacker Agent',
+    displayName: 'Attacker Agent',
+    token: 'attacker-tok',
+    tokenPreview: 'attacker-tok',
+  };
+  const adminUser = {
+    ...victimUser,
+    id: 'admin',
+    name: 'Admin',
+    displayName: 'Admin',
+    role: 'admin' as const,
+    token: 'admin-tok',
+    tokenPreview: 'admin-tok',
+    permissions: { desktopControl: true, shellExec: true, systemAdmin: true },
+  };
+  const usersById = new Map([
+    [victimUser.id, victimUser],
+    [attackerUser.id, attackerUser],
+    [adminUser.id, adminUser],
+  ]);
+  const usersByToken = new Map([
+    [victimUser.token, victimUser],
+    [attackerUser.token, attackerUser],
+    [adminUser.token, adminUser],
+  ]);
+
+  const revokedSessions: string[] = [];
+  const { handler, endedSessions } = createHarness({
+    maxSessions: 10,
+    isTrustedHubSession: (req) => req.headers['x-hub-session'] === 'trusted',
+    mcpApp: {
+      buildViewerMeta: () => {
+        throw new Error('not used');
+      },
+      buildResourceDescriptors: () => [],
+      readAppResource: () => null,
+      handleEntrypointLaunch: async () => {
+        throw new Error('not used');
+      },
+      revokeSession: (sid) => {
+        revokedSessions.push(sid);
+      },
+    },
+    osUsers: {
+      resolveByToken: (tok) => usersByToken.get(tok) ?? null,
+      resolveExisting: (id) => usersById.get(id) ?? null,
+      touch: () => {},
+      get: (id) => usersById.get(id),
+    },
+  });
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const handled = await handler.handleRequest(req, res, url);
+    if (!handled) {
+      res.writeHead(404);
+      res.end('not handled');
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Victim creates an active MCP session
+    const initRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer victim-tok' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(initRes.status, 200);
+    const victimSid = initRes.headers.get('mcp-session-id')!;
+    assert.ok(victimSid);
+    assert.equal(handler.sessionCount(), 1);
+
+    // Unauthenticated DELETE /mcp -> 401 and preserves session + viewer grant
+    const unauthDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimSid },
+    });
+    assert.equal(unauthDel.status, 401);
+    assert.equal(handler.sessionCount(), 1);
+    assert.deepEqual(revokedSessions, []);
+    assert.deepEqual(endedSessions, []);
+
+    // Invalid token DELETE /mcp -> 403 and preserves session
+    const badTokDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimSid, Authorization: 'Bearer wrong-tok' },
+    });
+    assert.equal(badTokDel.status, 403);
+    assert.equal(handler.sessionCount(), 1);
+    assert.deepEqual(revokedSessions, []);
+
+    // Cross-user DELETE /mcp targeting victim's active session -> 403 and preserves session
+    const crossUserDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimSid, Authorization: 'Bearer attacker-tok' },
+    });
+    assert.equal(crossUserDel.status, 403);
+    assert.equal(handler.sessionCount(), 1);
+    assert.deepEqual(revokedSessions, []);
+    assert.deepEqual(endedSessions, []);
+
+    // Cross-user DELETE /mcp targeting victim's sessionless viewer key -> 403 and does not revoke
+    const crossUserSessionlessDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': 'victim', Authorization: 'Bearer attacker-tok' },
+    });
+    assert.equal(crossUserSessionlessDel.status, 403);
+    assert.deepEqual(revokedSessions, []);
+    assert.deepEqual(endedSessions, []);
+
+    // Authenticated DELETE /mcp for unknown/expired session ID -> idempotent 204 without revoking
+    const unknownDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': 'expired-unknown-sid', Authorization: 'Bearer attacker-tok' },
+    });
+    assert.equal(unknownDel.status, 204);
+    assert.deepEqual(revokedSessions, []);
+    assert.deepEqual(endedSessions, []);
+
+    // Owner DELETE /mcp for own sessionless viewer key -> 204 and revokes
+    const ownSessionlessDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': 'victim', Authorization: 'Bearer victim-tok' },
+    });
+    assert.equal(ownSessionlessDel.status, 204);
+    assert.deepEqual(revokedSessions, ['victim']);
+    assert.deepEqual(endedSessions, ['victim']);
+
+    // Owner DELETE /mcp for own active session -> 204 and revokes
+    const ownerDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimSid, Authorization: 'Bearer victim-tok' },
+    });
+    assert.equal(ownerDel.status, 204);
+    assert.equal(handler.sessionCount(), 0);
+    assert.deepEqual(revokedSessions, ['victim', victimSid]);
+    assert.deepEqual(endedSessions, ['victim', victimSid]);
+
+    // Trusted Hub admin session can revoke another user's active session -> 204
+    const initRes2 = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer victim-tok' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }),
+    });
+    const victimSid2 = initRes2.headers.get('mcp-session-id')!;
+    const adminDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimSid2, 'x-hub-session': 'trusted' },
+    });
+    assert.equal(adminDel.status, 204);
+    assert.equal(handler.sessionCount(), 0);
+    assert.ok(revokedSessions.includes(victimSid2));
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('POST /mcp notifications/cancelled requires auth, enforces session ownership, and scopes cancellation by user', async () => {
+  const victimUser = {
+    id: 'victim',
+    name: 'Victim Agent',
+    displayName: 'Victim Agent',
+    role: 'agent' as const,
+    source: 'mcp-host' as const,
+    enabled: true,
+    readonly: false,
+    color: '#10b981',
+    token: 'victim-tok',
+    tokenPreview: 'victim-tok',
+    createdAt: 1,
+    lastSeenAt: 1,
+    actionCount: 0,
+    permissions: { desktopControl: true, shellExec: true, systemAdmin: false },
+    trustLevel: 'collaborator' as const,
+  };
+  const attackerUser = {
+    ...victimUser,
+    id: 'attacker',
+    name: 'Attacker Agent',
+    displayName: 'Attacker Agent',
+    token: 'attacker-tok',
+    tokenPreview: 'attacker-tok',
+  };
+  const usersById = new Map([
+    [victimUser.id, victimUser],
+    [attackerUser.id, attackerUser],
+  ]);
+  const usersByToken = new Map([
+    [victimUser.token, victimUser],
+    [attackerUser.token, attackerUser],
+  ]);
+
+  const inFlightSignals = new Map<string, AbortSignal>();
+  const resolvers = new Map<string, () => void>();
+  const startedResolvers = new Map<string, () => void>();
+  const waitCallStarted = (tag: string) =>
+    new Promise<void>((resolve) => {
+      if (inFlightSignals.has(tag)) {
+        resolve();
+      } else {
+        startedResolvers.set(tag, resolve);
+      }
+    });
+
+  const { handler } = createHarness({
+    maxSessions: 10,
+    osUsers: {
+      resolveByToken: (tok) => usersByToken.get(tok) ?? null,
+      resolveExisting: (id) => usersById.get(id) ?? null,
+      touch: () => {},
+      get: (id) => usersById.get(id),
+    },
+    runMcpTool: async (_tool, args, ctx) => {
+      const tag = String(args.tag ?? 'default');
+      if (ctx.signal) {
+        inFlightSignals.set(tag, ctx.signal);
+      }
+      startedResolvers.get(tag)?.();
+      startedResolvers.delete(tag);
+      await new Promise<void>((resolve) => {
+        resolvers.set(tag, resolve);
+        ctx.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return {
+        ok: true,
+        epoch: 1,
+        controlState: 'AGENT_CONTROL',
+        disposition: { delivery: 'confirmed', retry: 'safe' },
+        data: { tag },
+      } satisfies ToolResponse<unknown>;
+    },
+  });
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const handled = await handler.handleRequest(req, res, url);
+    if (!handled) {
+      res.writeHead(404);
+      res.end('not handled');
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Sessioned tools/call by victim (id=10)
+    const initRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer victim-tok' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(initRes.status, 200);
+    const victimSid = initRes.headers.get('mcp-session-id')!;
+
+    const sessionedCallPromise = fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer victim-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'hi0_search', arguments: { tag: 'sessioned' } },
+      }),
+    });
+    await waitCallStarted('sessioned');
+    const sessionedSignal = inFlightSignals.get('sessioned')!;
+    assert.equal(sessionedSignal.aborted, false);
+
+    // Unauthenticated notifications/cancelled -> 401 (-32001), victim call not aborted
+    const unauthCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': victimSid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 10 },
+      }),
+    });
+    assert.equal(unauthCancel.status, 401);
+    const unauthCancelJson = (await unauthCancel.json()) as { error: { code: number } };
+    assert.equal(unauthCancelJson.error.code, -32001);
+    assert.equal(sessionedSignal.aborted, false);
+
+    // Cross-user notifications/cancelled with victim's Mcp-Session-Id -> 403 (-32001), victim call not aborted
+    const crossUserCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer attacker-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 10 },
+      }),
+    });
+    assert.equal(crossUserCancel.status, 403);
+    const crossUserCancelJson = (await crossUserCancel.json()) as { error: { code: number } };
+    assert.equal(crossUserCancelJson.error.code, -32001);
+    assert.equal(sessionedSignal.aborted, false);
+
+    // Owner notifications/cancelled with matching session -> 202 and aborts own call
+    const ownerCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer victim-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 10 },
+      }),
+    });
+    assert.equal(ownerCancel.status, 202);
+    assert.equal(sessionedSignal.aborted, true);
+    const sessionedCallRes = await sessionedCallPromise;
+    assert.equal(sessionedCallRes.status, 202);
+
+    // Authenticated notifications/cancelled for already-finished requestId -> 202
+    const finishedCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer victim-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 10 },
+      }),
+    });
+    assert.equal(finishedCancel.status, 202);
+
+    // 2. Sessionless tools/call by victim (id=1, no Mcp-Session-Id)
+    const sessionlessCallPromise = fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer victim-tok' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'hi0_search', arguments: { tag: 'sessionless' } },
+      }),
+    });
+    await waitCallStarted('sessionless');
+    const sessionlessSignal = inFlightSignals.get('sessionless')!;
+    assert.equal(sessionlessSignal.aborted, false);
+
+    // Unauthenticated sessionless notifications/cancelled -> 401, victim call not aborted
+    const unauthSessionlessCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 1 },
+      }),
+    });
+    assert.equal(unauthSessionlessCancel.status, 401);
+    assert.equal(sessionlessSignal.aborted, false);
+
+    // Cross-user sessionless notifications/cancelled with same requestId -> 202, victim call NOT aborted
+    const crossUserSessionlessCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer attacker-tok' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 1 },
+      }),
+    });
+    assert.equal(crossUserSessionlessCancel.status, 202);
+    assert.equal(sessionlessSignal.aborted, false);
+
+    // Owner sessionless notifications/cancelled -> 202 and aborts own sessionless call
+    const ownerSessionlessCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer victim-tok' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 1 },
+      }),
+    });
+    assert.equal(ownerSessionlessCancel.status, 202);
+    assert.equal(sessionlessSignal.aborted, true);
+    const sessionlessCallRes = await sessionlessCallPromise;
+    assert.equal(sessionlessCallRes.status, 202);
+  } finally {
+    for (const resolve of resolvers.values()) resolve();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

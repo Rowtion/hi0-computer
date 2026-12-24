@@ -32,6 +32,7 @@ $InstallDir = Join-Path $env:ProgramFiles 'Hi0'
 $RegKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer_is1'
 $InstallDirRegKey = 'HKLM:\Software\Hi0Computer'
 $Hi0Exe = Join-Path $InstallDir 'Hi0.exe'
+$UpdaterExe = Join-Path $InstallDir 'hi0-updater.exe'
 $UninstallExe = Join-Path $InstallDir 'unins000.exe'
 $BundledNode = Join-Path $InstallDir 'runtime\node.exe'
 $BundledCli = Join-Path $InstallDir 'runtime\packages\wland-hub\dist\cli.js'
@@ -57,9 +58,17 @@ if ($installProc.ExitCode -ne 0) {
   throw "Inno Setup silent install failed with exit code $($installProc.ExitCode)"
 }
 
-foreach ($required in @($Hi0Exe, $UninstallExe, $BundledNode, $BundledCli, $BundledHi0Cli, $BundledMcp, $BundledConsole)) {
+foreach ($required in @($Hi0Exe, $UpdaterExe, $UninstallExe, $BundledNode, $BundledCli, $BundledHi0Cli, $BundledMcp, $BundledConsole)) {
   if (-not (Test-Path $required)) {
     throw "Expected installed file missing: $required"
+  }
+}
+foreach ($forbidden in @(
+  (Join-Path $InstallDir 'runtime\packages\wland-hub\dist\dist'),
+  (Join-Path $InstallDir 'runtime\packages\mcp-server\dist\dist')
+)) {
+  if (Test-Path $forbidden) {
+    throw "Unexpected nested dist directory found after install: $forbidden"
   }
 }
 $reg = Get-ItemProperty -Path $RegKey -ErrorAction Stop
@@ -241,15 +250,19 @@ $uninstProc = Start-Process -FilePath $UninstallExe -ArgumentList '/VERYSILENT',
 if ($uninstProc.ExitCode -ne 0) {
   throw "Inno Setup silent uninstall failed with exit code $($uninstProc.ExitCode)"
 }
+$LocalAppDataHi0 = Join-Path $env:LOCALAPPDATA 'Hi0'
 # Inno Setup uninstaller stages a temporary copy to remove unins000.exe cleanly; wait briefly for files to clear
 for ($i = 0; $i -lt 25; $i++) {
-  if (-not (Test-Path $Hi0Exe) -and -not (Test-Path $RegKey) -and -not (Test-Path $InstallDirRegKey)) {
+  if (-not (Test-Path $Hi0Exe) -and -not (Test-Path $RegKey) -and -not (Test-Path $InstallDirRegKey) -and -not (Test-Path $LocalAppDataHi0)) {
     break
   }
   Start-Sleep -Milliseconds 300
 }
 if (Test-Path $Hi0Exe) {
   throw "Hi0.exe still exists after uninstall: $Hi0Exe"
+}
+if (Test-Path $UpdaterExe) {
+  throw "hi0-updater.exe still exists after uninstall: $UpdaterExe"
 }
 if (Test-Path (Join-Path $InstallDir 'runtime')) {
   throw "runtime directory still exists after uninstall"
@@ -264,5 +277,8 @@ $ProgramDataHi0 = Join-Path $env:ProgramData 'Hi0'
 if (Test-Path $ProgramDataHi0) {
   throw "ProgramData Hi0 directory still exists after uninstall: $ProgramDataHi0"
 }
-Write-Host '  OK: Cleanly uninstalled files, ProgramData, and registry metadata'
+if (Test-Path $LocalAppDataHi0) {
+  throw "LocalAppData Hi0 directory still exists after uninstall: $LocalAppDataHi0"
+}
+Write-Host '  OK: Cleanly uninstalled files, LocalAppData, ProgramData, and registry metadata'
 Write-Host 'ALL WINDOWS E2E SMOKE CHECKS PASSED!'

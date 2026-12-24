@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  buildWindowsApplyUpdateScript,
   isValidSelfUpdateTargetApp,
   MacAppUpdater,
   verifyWindowsInstallerPe,
+  type WindowsUpdateHandoffManifest,
 } from '../src/app-updater.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import {
@@ -730,7 +730,7 @@ test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization err
   assert.match(genericFail.output, /自动配置未完成/);
 });
 
-test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and Inno Setup apply script', async () => {
+test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and JSON handoff manifest', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-win-updater-'));
   const installDir = join(dir, 'Hi0');
   const cacheDir = join(dir, 'cache');
@@ -757,7 +757,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     const peBytes = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(1024, 0x90)]);
     const sha256 = createHash('sha256').update(peBytes).digest('hex');
 
-    let spawnedScriptPath: string | null = null;
+    let spawnedManifestPath: string | null = null;
     const updater = new MacAppUpdater({
       cacheDir,
       targetAppPath: installDir,
@@ -769,8 +769,8 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
           status: 200,
           headers: { 'content-length': String(peBytes.length) },
         }),
-      spawnDetachedFn: (scriptPath) => {
-        spawnedScriptPath = scriptPath;
+      spawnDetachedFn: (manifestPath) => {
+        spawnedManifestPath = manifestPath;
       },
     });
 
@@ -785,7 +785,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     assert.equal(missingShaSnap.phase, 'error');
     assert.match(missingShaSnap.error ?? '', /SHA-256/i);
 
-    // Valid Cloudflare R2 download + SHA-256 + PE MZ verification succeeds
+    // Valid Cloudflare R2 download + SHA-256 + PE MZ verification succeeds and stages in cacheDir/updates
     const readySnap = await updater.downloadAndStage({
       version: '0.1.8',
       url: 'https://dl.hi0.app/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
@@ -794,46 +794,22 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     });
     assert.equal(readySnap.phase, 'ready_to_restart');
     assert.ok(readySnap.stagedAppPath);
+    assert.ok(readySnap.stagedAppPath!.startsWith(join(cacheDir, 'updates')));
     verifyWindowsInstallerPe(readySnap.stagedAppPath!);
 
-    // Apply emits UTF-8 PowerShell script invoking Inno Setup silent args
+    // Apply emits JSON handoff manifest (no PowerShell script)
     const applyingSnap = updater.applyUpdateAndRestart();
     assert.equal(applyingSnap.phase, 'applying');
-    assert.ok(spawnedScriptPath);
-    const psBody = readFileSync(spawnedScriptPath!, 'utf8');
-    assert.match(psBody, /\/VERYSILENT/);
-    assert.match(psBody, /\/SUPPRESSMSGBOXES/);
-    assert.match(psBody, /\/NORESTART/);
-    assert.match(psBody, /\/SP-/);
-    assert.ok(psBody.includes("'/DIR=\"' + $cleanTargetDir + '\"'"));
-    assert.match(psBody, /\/RELAUNCH/);
-    assert.match(psBody, /-Verb RunAs -Wait/);
-
-    const customPs = buildWindowsApplyUpdateScript({
-      stagedExePath: "C:\\Temp\\O'Brien\\setup.exe",
-      targetInstallDir: 'C:\\Program Files\\Hi0',
-      stagingRootDir: 'C:\\Temp\\stage',
-      shellPid: 9999,
-    });
-    assert.ok(customPs.includes("O''Brien"));
-
-    if (process.platform === 'win32') {
-      const checkOut = execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          `$t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseFile('${spawnedScriptPath!.replace(/'/g, "''")}', [ref]$t, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }`,
-        ],
-        { encoding: 'utf8' },
-      );
-      assert.equal(checkOut.trim(), '');
-    }
-    rmSync(join(spawnedScriptPath!, '..'), { recursive: true, force: true });
-    if (readySnap.stagedAppPath) {
-      rmSync(join(readySnap.stagedAppPath, '..'), { recursive: true, force: true });
-    }
+    assert.ok(spawnedManifestPath);
+    assert.ok(spawnedManifestPath!.endsWith('update-handoff.json'));
+    const manifest = JSON.parse(
+      readFileSync(spawnedManifestPath!, 'utf8'),
+    ) as WindowsUpdateHandoffManifest;
+    assert.equal(manifest.stagedExePath, readySnap.stagedAppPath);
+    assert.ok(manifest.stagingRootDir.startsWith(join(cacheDir, 'updates')));
+    assert.equal(manifest.targetInstallDir, installDir);
+    assert.equal(manifest.shellPid, 4321);
+    assert.equal(typeof manifest.createdAt, 'number');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1207,8 +1183,12 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.ok(installDeleteMatch, 'expected [InstallDelete] section');
   assert.match(installDeleteMatch[1], /Type:\s*filesandordirs;\s*Name:\s*"\{app\}\\runtime"/);
 
-  // [UninstallRun] must still run hi0-cli.js uninstall --yes before [UninstallDelete]
-  assert.match(iss, /\[UninstallRun\][\s\S]*hi0-cli\.js""\s+uninstall\s+--yes[\s\S]*\[UninstallDelete\]/);
+  // [UninstallRun] is replaced by RunUnifiedUninstallCleanup delegating hi0-cli.js uninstall --yes --external-uninstall
+  assert.doesNotMatch(iss, /^\[UninstallRun\]/m);
+  assert.match(
+    iss,
+    /procedure\s+RunUnifiedUninstallCleanup[\s\S]*hi0-cli\.js[\s\S]*uninstall\s+--yes\s+--external-uninstall/,
+  );
 
   // Bilingual wizard messages and silent /RELAUNCH de-elevated launch remain intact
   assert.match(iss, /english\.LaunchHi0=/);
@@ -1225,7 +1205,10 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.match(iss, /if\s+WizardSilent\s+then[\s\S]*StopRunningHi0Processes/);
   assert.match(iss, /if\s+UninstallSilent\s+then[\s\S]*StopRunningHi0Processes/);
   assert.match(iss, /procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses/);
-  assert.match(iss, /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses/);
+  assert.match(
+    iss,
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses[\s\S]*RunUnifiedUninstallCleanup/,
+  );
 
   // README documents Restart Manager shutdown, scoped runtime\node.exe teardown, and {app}\runtime cleanup
   assert.match(readme, /Restart Manager/i);
