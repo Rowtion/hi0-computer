@@ -3,20 +3,16 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, posix } from 'node:path';
 import {
-  BUILTIN_DEC_2026_CATALOG_MODELS,
   classifyRunningInputIntent,
   createCoreSharedCapabilities,
   createDesktopCustomizationTools,
   createSandboxKernelTools,
   DesktopCustomizationStore,
-  fetchProviderModels as fetchUpstreamProviderModels,
   forgetUserProfileFact,
   type DesktopCustomizationPatch,
   type DesktopCustomizationState,
   type ForgetUserProfileResult,
-  getExternalCatalogSnapshot,
   getManagedProviderPreset,
-  inferModelCapabilities,
   isCustomProfileId,
   isLoopbackUrl,
   isNativeGoogleGeminiUrl,
@@ -25,7 +21,6 @@ import {
   MAX_IMAGE_FILE_BYTES,
   mintCustomProfileId,
   normalizeRelayProtocol,
-  probeProviderConnection,
   rememberUserProfileFact,
   syncExternalModelCatalog,
   type FxAgentHostTool,
@@ -73,6 +68,12 @@ import type {
   ToolResponse,
 } from '@hi0/protocol';
 import {
+  createSharedManagedProviderOps,
+  formatManagedTurnTitle,
+  formatOAuthStartResult,
+  isValidManagedEffortMode,
+} from './managed-agent-backend-helpers.js';
+import {
   createDurableManagedAgentBackend,
   type DurableManagedAgentBackendOptions,
 } from './managed-agent-durable-backend.js';
@@ -102,7 +103,11 @@ import { resolveSafeSpacePath, type LinkedHostFolder, type SpaceState } from './
 import type { OsUserManager } from './users.js';
 import type { LaunchAppResult, ShellExecResult, VmStatus } from './vm-driver.js';
 
-export { createDurableManagedAgentBackend, type DurableManagedAgentBackendOptions };
+export {
+  createDurableManagedAgentBackend,
+  isValidManagedEffortMode,
+  type DurableManagedAgentBackendOptions,
+};
 const MAX_ACTIVITY_ENTRIES = 500;
 const MAX_OUTPUT_TAIL_CHARS = 16_000;
 const MAX_IN_MEMORY_EVENTS = 4_000;
@@ -122,14 +127,8 @@ export type ManagedWholeComputerToolName = (typeof MANAGED_WHOLE_COMPUTER_TOOL_N
 export const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] =
   MANAGED_PROVIDER_PRESETS;
 
-const VALID_EFFORT_MODES = new Set<ManagedEffortMode>(['auto_fast', 'low', 'medium', 'high']);
-
 export function isValidManagedProviderId(value: unknown): value is ManagedProviderId {
   return isValidManagedProviderIdCore(value);
-}
-
-export function isValidManagedEffortMode(value: unknown): value is ManagedEffortMode {
-  return typeof value === 'string' && VALID_EFFORT_MODES.has(value as ManagedEffortMode);
 }
 
 export function maskSecretKey(rawKey: string): string {
@@ -1026,12 +1025,6 @@ function createDefaultInMemoryBackend(
     return ev;
   }
 
-  function deriveTitle(rawText: string): string {
-    const oneLine = scrubInMemoryText(rawText).replace(/\s+/g, ' ').trim();
-    if (!oneLine) return 'New Session';
-    return oneLine.length <= 56 ? oneLine : `${oneLine.slice(0, 55)}…`;
-  }
-
   async function runTurnLoop(
     rec: InternalSessionRecord,
     initialText: string,
@@ -1060,13 +1053,13 @@ function createDefaultInMemoryBackend(
       rec.status = 'running';
       rec.updatedAt = Date.now();
       if (rec.messages.length <= 1 && rec.title === 'New Session' && currentPrompt.text.trim()) {
-        rec.title = deriveTitle(currentPrompt.text);
+        rec.title = formatManagedTurnTitle(currentPrompt.text, 'New Session', scrubInMemoryText);
       }
 
       factoryCtx.onTurnStarted({
         sessionId: rec.id,
         sessionTitle: rec.title,
-        turnTitle: deriveTitle(currentPrompt.text),
+        turnTitle: formatManagedTurnTitle(currentPrompt.text, 'New Session', scrubInMemoryText),
       });
 
       const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
@@ -1364,6 +1357,110 @@ function createDefaultInMemoryBackend(
     }
   }
 
+  const sharedProviderOps = createSharedManagedProviderOps({
+    presets,
+    hooks,
+    getActiveProvider: () => activeProvider,
+    getPublicConfig,
+    syncCatalog: async (refresh) => {
+      if (refresh) await syncExternalModelCatalog({ force: true, timeoutMs: 4_000 });
+    },
+    getProviderProbeState: (targetProvider, createIfMissing) => {
+      const preset = resolvePresetSafe(targetProvider);
+      const saved = createIfMissing
+        ? ensureProviderRecord(targetProvider)
+        : providerStore.get(targetProvider);
+      return {
+        preset,
+        protocol: saved?.protocol ?? preset.protocol,
+        model: saved?.model ?? preset.defaultModel,
+        baseUrl: saved?.baseUrl ?? preset.defaultBaseUrl,
+        apiKey: saved?.apiKey,
+        oauthConnected: Boolean(saved?.oauthConnected),
+        oauthCredentials: saved?.oauthConnected
+          ? { accessToken: 'in_memory_oauth_token', accountId: saved.oauthAccountLabel }
+          : null,
+      };
+    },
+    recordProbeResult: (targetProvider, result) => {
+      const saved = providerStore.get(targetProvider);
+      if (saved) {
+        if (!result.fromHook && result.models && result.models.length > 0 && result.modelInfos) {
+          saved.models = result.models;
+          saved.modelInfos = result.modelInfos;
+        }
+        if (result.ok && result.latencyMs !== undefined) {
+          saved.lastLatencyMs = result.latencyMs;
+          saved.lastTestedAt = Date.now();
+        }
+      }
+      return getPublicConfig();
+    },
+    startNativeOAuth: async (providerId, mode) => {
+      const flowId = `oauth_${randomBytes(10).toString('hex')}`;
+      const effectiveMode: 'pkce' | 'device' =
+        mode ?? (providerId === 'grok' ? 'device' : 'pkce');
+      pendingOAuthFlows.set(flowId, {
+        flowId,
+        providerId,
+        mode: effectiveMode,
+        createdAt: Date.now(),
+      });
+      if (effectiveMode === 'device') {
+        const verificationUrl =
+          providerId === 'grok' ? 'https://accounts.x.ai/device' : 'https://auth.openai.com/device';
+        return formatOAuthStartResult(providerId, {
+          flowId,
+          mode: 'device',
+          verificationUrl,
+          userCode: 'HI0-DEVICE',
+          intervalMs: 5_000,
+          expiresAt: Date.now() + 10 * 60_000,
+        });
+      }
+      const url =
+        providerId === 'codex'
+          ? `https://auth.openai.com/oauth/authorize?state=${flowId}`
+          : `https://accounts.x.ai/oauth/authorize?state=${flowId}`;
+      return formatOAuthStartResult(providerId, { flowId, mode: 'pkce', url });
+    },
+    saveHookOAuthAuthorized: (providerId, accountLabel) => {
+      const rec = ensureProviderRecord(providerId);
+      rec.oauthConnected = true;
+      rec.oauthAccountLabel = accountLabel ?? undefined;
+      activeProvider = providerId;
+    },
+    completeNativeOAuth: async (input, hookFlow, clearHookFlow) => {
+      const flow = hookFlow ?? pendingOAuthFlows.get(input.flowId);
+      if (!flow) {
+        throw new Error('OAuth sign-in flow expired or not found. Start sign-in again.');
+      }
+      if (flow.mode === 'pkce' && (!input.callbackUrl || !input.callbackUrl.trim())) {
+        throw new Error('callbackUrl is required to complete PKCE OAuth sign-in.');
+      }
+      const accountLabel = `${flow.providerId}-plan`;
+      const rec = ensureProviderRecord(flow.providerId);
+      rec.oauthConnected = true;
+      rec.oauthAccountLabel = accountLabel;
+      activeProvider = flow.providerId;
+      pendingOAuthFlows.delete(flow.flowId);
+      clearHookFlow?.();
+      return {
+        ok: true,
+        status: 'authorized',
+        provider: flow.providerId,
+        providerId: flow.providerId,
+        accountLabel,
+        config: getPublicConfig(),
+      };
+    },
+    clearOAuth: (providerId) => {
+      const rec = ensureProviderRecord(providerId);
+      rec.oauthConnected = false;
+      delete rec.oauthAccountLabel;
+    },
+  });
+
   return {
     getPresets: () => presets,
     getPublicConfig,
@@ -1467,293 +1564,7 @@ function createDefaultInMemoryBackend(
       }
       return { deleted, config: getPublicConfig() };
     },
-    async fetchProviderModels(input) {
-      const targetProvider =
-        input.provider ?? input.providerId ?? input.activeProvider ?? activeProvider;
-      if (!isValidManagedProviderId(targetProvider)) {
-        return {
-          ok: false,
-          provider: activeProvider,
-          providerId: activeProvider,
-          models: [],
-          modelInfos: [],
-          latencyMs: 0,
-          source: 'preset',
-          error: `Unsupported provider: ${String(targetProvider)}`,
-        };
-      }
-      const saved = providerStore.get(targetProvider);
-      const protocol =
-        input.protocol ??
-        saved?.protocol ??
-        resolvePresetSafe(targetProvider).protocol;
-      const savedBaseUrl = saved?.baseUrl ?? resolvePresetSafe(targetProvider).defaultBaseUrl;
-      const requestedBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
-      const baseUrl = requestedBaseUrl || savedBaseUrl;
-      const baseUrlOverridden =
-        Boolean(requestedBaseUrl) &&
-        requestedBaseUrl.replace(/\/+$/, '').toLowerCase() !==
-          savedBaseUrl.replace(/\/+$/, '').toLowerCase();
-      const explicitApiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
-      const apiKey = explicitApiKey || (baseUrlOverridden ? undefined : saved?.apiKey);
-      const fetched = await fetchUpstreamProviderModels({
-        providerId: targetProvider,
-        protocol,
-        baseUrl,
-        ...(apiKey ? { apiKey } : {}),
-      });
-      if (fetched.ok && saved) {
-        saved.models = fetched.models;
-        saved.modelInfos = fetched.modelInfos;
-      }
-      return {
-        ok: fetched.ok,
-        provider: targetProvider,
-        providerId: targetProvider,
-        models: fetched.models,
-        modelInfos: fetched.modelInfos,
-        latencyMs: fetched.latencyMs,
-        source: fetched.source,
-        config: getPublicConfig(),
-        ...(fetched.error ? { error: fetched.error } : {}),
-      };
-    },
-    async getCatalog(options) {
-      if (options?.refresh) {
-        await syncExternalModelCatalog({ force: true, timeoutMs: 4_000 });
-      }
-      const ext = getExternalCatalogSnapshot();
-      const modelsByProvider: ManagedCatalogResponse['modelsByProvider'] = {};
-      for (const preset of presets) {
-        modelsByProvider[preset.id] =
-          preset.modelInfos ??
-          preset.suggestedModels.map((m) =>
-            inferModelCapabilities(m, preset.id, preset.protocol, 'preset'),
-          );
-      }
-      return {
-        ok: true,
-        updatedAt: ext.updatedAt || Date.now(),
-        source: ext.hasSyncedData ? 'synced' : 'builtin',
-        presets,
-        modelsByProvider,
-        catalogModels:
-          ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
-      };
-    },
-    async testProviderConnection(input) {
-      const started = Date.now();
-      const targetProvider =
-        input.provider ?? input.providerId ?? input.activeProvider ?? activeProvider;
-      if (!isValidManagedProviderId(targetProvider)) {
-        return {
-          ok: false,
-          provider: activeProvider,
-          providerId: activeProvider,
-          model: '',
-          verifiedModel: '',
-          latencyMs: Math.max(0, Date.now() - started),
-          models: [],
-          modelInfos: [],
-          stage: 'models',
-          error: `Unsupported provider: ${String(targetProvider)}`,
-        };
-      }
-      const saved = ensureProviderRecord(targetProvider);
-      const preset = resolvePresetSafe(targetProvider);
-      const protocol = input.protocol ?? saved.protocol ?? preset.protocol;
-      const model =
-        typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
-      const requestedBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
-      const baseUrl = requestedBaseUrl || saved.baseUrl;
-      const baseUrlOverridden =
-        Boolean(requestedBaseUrl) &&
-        requestedBaseUrl.replace(/\/+$/, '').toLowerCase() !==
-          saved.baseUrl.replace(/\/+$/, '').toLowerCase();
-      const explicitApiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
-      const apiKey = explicitApiKey || (baseUrlOverridden ? undefined : saved.apiKey);
-
-      if (hooks?.probeProvider) {
-        const probeRes = await hooks.probeProvider({
-          provider: targetProvider,
-          model,
-          baseUrl,
-          apiKey: apiKey || undefined,
-          oauthConnected: !baseUrlOverridden && saved.oauthConnected,
-        });
-        const latencyMs = Math.max(1, Date.now() - started);
-        const fallbackInfos =
-          preset.modelInfos ??
-          preset.suggestedModels.map((m) =>
-            inferModelCapabilities(m, targetProvider, protocol, 'preset'),
-          );
-        if (probeRes.ok) {
-          saved.lastLatencyMs = latencyMs;
-          saved.lastTestedAt = Date.now();
-        }
-        return {
-          ok: probeRes.ok,
-          provider: targetProvider,
-          providerId: targetProvider,
-          model,
-          verifiedModel: model,
-          latencyMs,
-          models: fallbackInfos.map((m) => m.id),
-          modelInfos: fallbackInfos,
-          stage: preset.authKind === 'oauth' ? 'oauth' : 'inference',
-          config: getPublicConfig(),
-          ...(probeRes.message ? { message: probeRes.message } : {}),
-          ...(probeRes.error ? { error: probeRes.error } : {}),
-        };
-      }
-
-      const probe = await probeProviderConnection({
-        providerId: targetProvider,
-        protocol,
-        model,
-        baseUrl,
-        ...(apiKey ? { apiKey } : {}),
-        verifyInference: input.verifyInference,
-        oauthCredentials:
-          !baseUrlOverridden && saved.oauthConnected
-            ? { accessToken: 'in_memory_oauth_token', accountId: saved.oauthAccountLabel }
-            : null,
-      });
-
-      if (probe.models.length > 0) {
-        saved.models = probe.models;
-        saved.modelInfos = probe.modelInfos;
-      }
-      if (probe.ok) {
-        saved.lastLatencyMs = Math.max(1, probe.latencyMs);
-        saved.lastTestedAt = Date.now();
-      }
-
-      return {
-        ok: probe.ok,
-        provider: targetProvider,
-        providerId: targetProvider,
-        model: probe.verifiedModel || model,
-        verifiedModel: probe.verifiedModel || model,
-        latencyMs: Math.max(1, probe.latencyMs),
-        models: probe.models,
-        modelInfos: probe.modelInfos,
-        stage: probe.stage,
-        config: getPublicConfig(),
-        ...(probe.ok ? { message: 'Connection verified.' } : {}),
-        ...(probe.error ? { error: probe.error } : {}),
-      };
-    },
-    async startOAuth(providerId, mode) {
-      if (providerId !== 'codex' && providerId !== 'grok') {
-        throw new Error(`Provider "${String(providerId)}" does not use OAuth sign-in.`);
-      }
-      if (hooks?.oauthDriver?.start) {
-        const custom = await hooks.oauthDriver.start(providerId, mode);
-        pendingOAuthFlows.set(custom.flowId, {
-          flowId: custom.flowId,
-          providerId,
-          mode: custom.mode,
-          createdAt: Date.now(),
-        });
-        return {
-          ok: true,
-          provider: providerId,
-          providerId,
-          ...custom,
-        } as ManagedOAuthStartResult;
-      }
-
-      const flowId = `oauth_${randomBytes(10).toString('hex')}`;
-      const effectiveMode: 'pkce' | 'device' =
-        mode ?? (providerId === 'grok' ? 'device' : 'pkce');
-      pendingOAuthFlows.set(flowId, {
-        flowId,
-        providerId,
-        mode: effectiveMode,
-        createdAt: Date.now(),
-      });
-
-      if (effectiveMode === 'device') {
-        const verificationUrl =
-          providerId === 'grok' ? 'https://accounts.x.ai/device' : 'https://auth.openai.com/device';
-        return {
-          ok: true,
-          flowId,
-          provider: providerId,
-          providerId,
-          mode: 'device',
-          verificationUrl,
-          url: verificationUrl,
-          authUrl: verificationUrl,
-          userCode: 'HI0-DEVICE',
-          intervalMs: 5_000,
-          expiresAt: Date.now() + 10 * 60_000,
-        };
-      }
-
-      const url =
-        providerId === 'codex'
-          ? `https://auth.openai.com/oauth/authorize?state=${flowId}`
-          : `https://accounts.x.ai/oauth/authorize?state=${flowId}`;
-      return {
-        ok: true,
-        flowId,
-        provider: providerId,
-        providerId,
-        mode: 'pkce',
-        url,
-        authUrl: url,
-      };
-    },
-    async completeOAuth(input) {
-      const flow = pendingOAuthFlows.get(input.flowId);
-      if (!flow) {
-        throw new Error('OAuth sign-in flow expired or not found. Start sign-in again.');
-      }
-      if (flow.mode === 'pkce' && (!input.callbackUrl || !input.callbackUrl.trim())) {
-        throw new Error('callbackUrl is required to complete PKCE OAuth sign-in.');
-      }
-
-      let status: 'authorized' | 'pending' = 'authorized';
-      let accountLabel: string | null = `${flow.providerId}-plan`;
-      if (hooks?.oauthDriver?.complete) {
-        const res = await hooks.oauthDriver.complete({
-          flowId: flow.flowId,
-          providerId: flow.providerId,
-          mode: flow.mode,
-          callbackUrl: input.callbackUrl,
-        });
-        status = res.status;
-        accountLabel = res.accountLabel ?? null;
-      }
-
-      if (status === 'authorized') {
-        const rec = ensureProviderRecord(flow.providerId);
-        rec.oauthConnected = true;
-        rec.oauthAccountLabel = accountLabel ?? undefined;
-        activeProvider = flow.providerId;
-        pendingOAuthFlows.delete(flow.flowId);
-      }
-
-      return {
-        ok: true,
-        status,
-        provider: flow.providerId,
-        providerId: flow.providerId,
-        accountLabel,
-        config: getPublicConfig(),
-      };
-    },
-    async logoutOAuth(providerId) {
-      if (providerId !== 'codex' && providerId !== 'grok') {
-        throw new Error(`Provider "${String(providerId)}" is not an OAuth provider.`);
-      }
-      const rec = ensureProviderRecord(providerId);
-      rec.oauthConnected = false;
-      delete rec.oauthAccountLabel;
-      return getPublicConfig();
-    },
+    ...sharedProviderOps,
     listSessions(limit = 50) {
       const ordered = Array.from(sessions.values())
         .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -2149,7 +1960,7 @@ function createDefaultInMemoryBackend(
       rec.status = 'running';
       rec.updatedAt = Date.now();
       if (rec.messages.length === 1 && rec.title === 'New Session' && text.trim()) {
-        rec.title = deriveTitle(text);
+        rec.title = formatManagedTurnTitle(text, 'New Session', scrubInMemoryText);
       }
 
       void runTurnLoop(rec, text, options?.images);
