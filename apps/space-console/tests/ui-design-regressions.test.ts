@@ -1349,3 +1349,50 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(blockedHtml, /data-action="manage-firewall"/);
   assert.match(blockedHtml, /data-action="allow-domain"/);
 });
+
+test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const dynamicIslandCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
+  );
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+
+  // Shared Windows caption safe-area tokens defined on :root and overridden on Windows
+  assert.match(
+    consoleCss,
+    /:root\s*\{[^}]*--hi0-win-caption-height:\s*0px;[^}]*--hi0-win-caption-width:\s*0px;/s,
+  );
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s*\{[^}]*--hi0-win-caption-height:\s*36px;[^}]*--hi0-win-caption-width:\s*138px;/s,
+  );
+
+  // Caption drag strip and window controls reuse the shared tokens as a single source of truth
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-shell-drag-strip\s*\{[^}]*right:\s*var\(--hi0-win-caption-width\);/s,
+  );
+  assert.match(
+    consoleCss,
+    /\.hi0-shell-win-controls\s*\{[^}]*height:\s*var\(--hi0-win-caption-height\);/s,
+  );
+
+  // All three top-pinned overlays define :root[data-hi0-shell='windows'] top clearance
+  assert.match(
+    dynamicIslandCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-di-anchor\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*6px\);/s,
+  );
+  assert.match(
+    dynamicIslandCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-di-anchor\[data-handoff-active='true'\]\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*58px\);/s,
+  );
+  assert.match(
+    handoffCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-handoff-cluster\s*\{[^}]*top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*6px\);/s,
+  );
+  assert.match(
+    consoleCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-fs-exit-zone\s*\{[^}]*top:\s*var\(--hi0-win-caption-height\);/s,
+  );
+});
