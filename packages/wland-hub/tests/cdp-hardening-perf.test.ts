@@ -750,3 +750,183 @@ test('SCROLL_REF_INTO_VIEW_EXPRESSION shares identical accessible name resolutio
   assert.equal(badRes.mismatch, true);
   assert.equal(badRes.actualName, 'Save Draft');
 });
+
+test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on includeTextSample while preserving empty-page fallback', () => {
+  const createObserveHarness = (opts: { interactiveNodes: boolean; bodyText: string }) => {
+    let treeWalkerCalls = 0;
+
+    const fakeButton = {
+      tagName: 'BUTTON',
+      id: 'btn-ok',
+      innerText: 'Continue',
+      textContent: 'Continue',
+      getAttribute: () => null,
+      hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 20, top: 20, width: 100, height: 32, right: 120, bottom: 52 }),
+      children: [],
+    };
+
+    const fakeBody = {
+      tagName: 'BODY',
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 }),
+    };
+
+    const fakeWindow = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      __hi0Refs: {} as Record<string, Record<string, unknown>>,
+      getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
+    };
+
+    const fakeDocument = {
+      title: 'Test Page',
+      body: fakeBody,
+      documentElement: fakeBody,
+      querySelectorAll: (sel: string) => {
+        if (sel === '*') return [];
+        return opts.interactiveNodes ? [fakeButton] : [];
+      },
+      querySelector: () => null,
+      getElementById: () => null,
+      createTreeWalker: () => {
+        treeWalkerCalls += 1;
+        let done = false;
+        return {
+          nextNode: () => {
+            if (done) return null;
+            done = true;
+            return { nodeType: 3, nodeValue: opts.bodyText };
+          },
+        };
+      },
+    };
+
+    const runObserve = new Function(
+      'window',
+      'document',
+      'location',
+      'Node',
+      'NodeFilter',
+      'CSS',
+      `return (${OBSERVE_EXPRESSION});`,
+    )(
+      fakeWindow,
+      fakeDocument,
+      { href: 'https://example.com/test', pathname: '/test' },
+      { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+      { escape: (s: string) => s },
+    ) as (
+      snapId: string,
+      maxNodes: number,
+      rawQuery: string,
+      includeTextSample?: boolean,
+    ) => {
+      url: string;
+      title: string;
+      textSample?: string;
+      nodes: Array<{ role: string; name: string; text: string }>;
+    };
+
+    return { runObserve, getTreeWalkerCalls: () => treeWalkerCalls };
+  };
+
+  // 1. Default 3-argument call collects body text and returns textSample
+  const defaultHarness = createObserveHarness({ interactiveNodes: true, bodyText: 'Visible page body content' });
+  const defaultRes = defaultHarness.runObserve('s1', 60, '');
+  assert.equal(defaultHarness.getTreeWalkerCalls(), 1);
+  assert.equal(defaultRes.textSample, 'Visible page body content');
+  assert.equal(defaultRes.nodes.length, 1);
+
+  // 2. Explicit includeTextSample = true collects body text and returns textSample
+  const explicitTrueHarness = createObserveHarness({ interactiveNodes: true, bodyText: 'Explicit full sample' });
+  const explicitTrueRes = explicitTrueHarness.runObserve('s2', 60, '', true);
+  assert.equal(explicitTrueHarness.getTreeWalkerCalls(), 1);
+  assert.equal(explicitTrueRes.textSample, 'Explicit full sample');
+  assert.equal(explicitTrueRes.nodes.length, 1);
+
+  // 3. includeTextSample = false with interactive nodes skips TreeWalker and omits textSample
+  const compactWithNodes = createObserveHarness({ interactiveNodes: true, bodyText: 'Should not be walked' });
+  const compactWithNodesRes = compactWithNodes.runObserve('s3', 60, '', false);
+  assert.equal(compactWithNodes.getTreeWalkerCalls(), 0);
+  assert.equal('textSample' in compactWithNodesRes, false);
+  assert.equal(compactWithNodesRes.nodes.length, 1);
+  assert.equal(compactWithNodesRes.nodes[0].name, 'Continue');
+
+  // 4. includeTextSample = false with zero interactive nodes still builds fallback document node, but omits textSample
+  const longBody = 'A'.repeat(600);
+  const compactEmpty = createObserveHarness({ interactiveNodes: false, bodyText: longBody });
+  const compactEmptyRes = compactEmpty.runObserve('s4', 60, '', false);
+  assert.equal(compactEmpty.getTreeWalkerCalls(), 1);
+  assert.equal('textSample' in compactEmptyRes, false);
+  assert.equal(compactEmptyRes.nodes.length, 1);
+  assert.equal(compactEmptyRes.nodes[0].role, 'document');
+  assert.equal(compactEmptyRes.nodes[0].text.length, 400);
+  assert.equal(compactEmptyRes.nodes[0].text, 'A'.repeat(400));
+});
+
+test('ui_observe passes includeTextSample=false in compact mode and preserves redacted textSample in full mode', async () => {
+  const arbiter = new InputArbiter();
+  const seenExpressions: string[] = [];
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-obs', type: 'page', title: 'App', url: 'https://example.com', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        seenExpressions.push(expr);
+        const includeTextSample = !expr.endsWith(', false)');
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-obs',
+          result: {
+            result: {
+              value: {
+                url: 'https://example.com',
+                title: 'App',
+                ...(includeTextSample ? { textSample: 'Token: sk-1234567890abcdef1234567890abcdef' } : {}),
+                viewport: { width: 1280, height: 800 },
+                nodes: [
+                  {
+                    tag: 'button',
+                    role: 'button',
+                    name: 'Save',
+                    text: 'Save',
+                    inViewport: true,
+                    x: 100,
+                    y: 60,
+                    width: 80,
+                    height: 32,
+                  },
+                ],
+              },
+            },
+          } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-obs', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  const compactRes = await runtime.executeTool('ui_observe', {
+    targetId: 'tab-obs',
+    format: 'compact',
+  });
+  assert.equal(compactRes.ok, true);
+  assert.ok(seenExpressions[0]?.endsWith(', false)'), `Expected compact observe to pass false, got: ${seenExpressions[0]?.slice(-40)}`);
+  assert.equal('textSample' in (compactRes.data as Record<string, unknown>), false);
+
+  const fullRes = await runtime.executeTool('ui_observe', {
+    targetId: 'tab-obs',
+  });
+  assert.equal(fullRes.ok, true);
+  assert.ok(seenExpressions[1]?.endsWith(', true)'), `Expected full observe to pass true, got: ${seenExpressions[1]?.slice(-40)}`);
+  const fullData = fullRes.data as { textSample?: string };
+  assert.ok(fullData.textSample);
+  assert.equal(fullData.textSample?.includes('sk-1234567890abcdef1234567890abcdef'), false);
+});
+
