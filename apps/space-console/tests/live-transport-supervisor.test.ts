@@ -1,0 +1,571 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  GeminiLiveWebRtcClient,
+  GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL,
+} from '../src/managed-agent/gemini-live-webrtc-client';
+import { WebRtcAudioPlaybackSink } from '../src/managed-agent/live-audio-output';
+import {
+  computeRetryBackoffDelayMs,
+  dispatchWebRtcDataChannelSend,
+  isFatalLiveErrorCode,
+  isNormalWebSocketCloseCode,
+  LiveTransportSupervisor,
+} from '../src/managed-agent/live-transport-supervisor';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class MockDataChannel {
+  label: string;
+  readyState: RTCDataChannelState = 'connecting';
+  binaryType: BinaryType = 'arraybuffer';
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  sent: string[] = [];
+
+  constructor(label: string) {
+    this.label = label;
+  }
+
+  send(data: string) {
+    if (this.readyState !== 'open') {
+      throw new Error('DataChannel is not open');
+    }
+    this.sent.push(data);
+  }
+
+  close() {
+    this.readyState = 'closed';
+  }
+
+  simulateOpen() {
+    this.readyState = 'open';
+    this.onopen?.();
+  }
+
+  simulateClose() {
+    this.readyState = 'closed';
+    this.onclose?.();
+  }
+
+  simulateError() {
+    this.onerror?.();
+  }
+}
+
+interface MockPcRecord {
+  dc: MockDataChannel | null;
+  connectionState: RTCPeerConnectionState;
+  iceConnectionState: RTCIceConnectionState;
+  localDescription: RTCSessionDescriptionInit | null;
+  remoteDesc: RTCSessionDescriptionInit | null;
+  onconnectionstatechange: (() => void) | null;
+  oniceconnectionstatechange: (() => void) | null;
+  closed: boolean;
+  setStates: (conn: RTCPeerConnectionState, ice: RTCIceConnectionState) => void;
+}
+
+function createMockWebRtcEnv(hooks?: {
+  onCreateOffer?: (pcIndex: number) => Promise<RTCSessionDescriptionInit>;
+  onSetRemoteDescription?: (pcIndex: number, desc: RTCSessionDescriptionInit) => Promise<void>;
+}) {
+  const pcs: MockPcRecord[] = [];
+  const factory = () => {
+    const idx = pcs.length;
+    const rec: MockPcRecord & Record<string, unknown> = {
+      dc: null,
+      connectionState: 'new',
+      iceConnectionState: 'new',
+      localDescription: null,
+      remoteDesc: null,
+      sctp: { maxMessageSize: 65_536 },
+      ontrack: null,
+      ondatachannel: null,
+      onconnectionstatechange: null,
+      oniceconnectionstatechange: null,
+      closed: false,
+      addTrack() {
+        return {};
+      },
+      addTransceiver() {
+        return {};
+      },
+      createDataChannel(label: string) {
+        const ch = new MockDataChannel(label);
+        rec.dc = ch;
+        return ch;
+      },
+      async createOffer() {
+        if (hooks?.onCreateOffer) {
+          return hooks.onCreateOffer(idx);
+        }
+        return { type: 'offer' as const, sdp: `v=0\r\n#offer-${idx}\r\n` };
+      },
+      async setLocalDescription(desc: RTCSessionDescriptionInit) {
+        rec.localDescription = desc;
+      },
+      async setRemoteDescription(desc: RTCSessionDescriptionInit) {
+        if (hooks?.onSetRemoteDescription) {
+          await hooks.onSetRemoteDescription(idx, desc);
+        }
+        rec.remoteDesc = desc;
+      },
+      close() {
+        rec.closed = true;
+        rec.connectionState = 'closed';
+        rec.iceConnectionState = 'closed';
+      },
+      setStates(conn: RTCPeerConnectionState, ice: RTCIceConnectionState) {
+        rec.connectionState = conn;
+        rec.iceConnectionState = ice;
+        rec.onconnectionstatechange?.();
+      },
+    };
+    pcs.push(rec);
+    return rec as unknown as RTCPeerConnection;
+  };
+
+  const mockStream = {
+    getTracks: () => [{ kind: 'audio', enabled: true }],
+  } as unknown as MediaStream;
+
+  const mockSink = new WebRtcAudioPlaybackSink(1.0);
+  mockSink.attachRemoteStream = () => undefined;
+
+  return { pcs, factory, mockStream, mockSink };
+}
+
+test('LiveTransportSupervisor enforces ws_open and live.ready handshake timeouts on primary and fallback paths', async () => {
+  const timeouts: Array<{ phase: string; timeoutMs: number; attempt: number }> = [];
+  const exhausted: Array<{ attempt: number; reason: string; code?: string }> = [];
+
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 1,
+    wsOpenTimeoutMs: 60,
+    liveReadyTimeoutMs: 60,
+    maxRetries: 0,
+    onHandshakeTimeout: (info) => {
+      timeouts.push(info);
+      supervisor.handleWebSocketDisconnect({
+        code: 4008,
+        reason: `timeout:${info.phase}`,
+        isTimeout: true,
+        errorCode: info.phase === 'ws_open' ? 'ws_open_timeout' : 'live_ready_timeout',
+      });
+    },
+    onExhausted: (info) => exhausted.push(info),
+  });
+
+  // 1. Stalled ws_open fires within deadline and exits connecting -> error when retries exhausted
+  supervisor.beginWsOpenDeadline(60);
+  await sleep(95);
+  assert.equal(timeouts.length, 1);
+  assert.equal(timeouts[0]?.phase, 'ws_open');
+  assert.equal(exhausted.length, 1);
+  assert.equal(exhausted[0]?.code, 'ws_open_timeout');
+
+  // 2. Stalled live.ready after WS open fires live_ready deadline
+  supervisor.markWsOpened({ startReadyDeadline: true, readyTimeoutMs: 60 });
+  await sleep(95);
+  assert.equal(timeouts.length, 2);
+  assert.equal(timeouts[1]?.phase, 'live_ready');
+  assert.equal(exhausted.length, 2);
+  assert.equal(exhausted[1]?.code, 'live_ready_timeout');
+
+  // 3. Fallback path live.ready deadline cancels cleanly once markLiveReady() arrives
+  supervisor.beginLiveReadyDeadline(60);
+  await sleep(20);
+  supervisor.markLiveReady();
+  await sleep(75);
+  assert.equal(timeouts.length, 2, 'markLiveReady must cancel pending live.ready deadline');
+
+  supervisor.dispose();
+});
+
+test('LiveTransportSupervisor retries abnormal WebSocket closes with bounded backoff + jitter, resets on recovery, and skips normal/fatal closes', async () => {
+  // Verify exponential backoff + jitter bounds
+  const d1Low = computeRetryBackoffDelayMs(1, {
+    baseDelayMs: 500,
+    maxDelayMs: 4_000,
+    jitterRatio: 0.25,
+    random: () => 0,
+  });
+  const d1High = computeRetryBackoffDelayMs(1, {
+    baseDelayMs: 500,
+    maxDelayMs: 4_000,
+    jitterRatio: 0.25,
+    random: () => 1,
+  });
+  const d3Capped = computeRetryBackoffDelayMs(5, {
+    baseDelayMs: 500,
+    maxDelayMs: 2_000,
+    jitterRatio: 0.25,
+    random: () => 1,
+  });
+  assert.equal(d1Low, 375);
+  assert.equal(d1High, 625);
+  assert.equal(d3Capped, 2_000);
+  assert.equal(isNormalWebSocketCloseCode(1000), true);
+  assert.equal(isNormalWebSocketCloseCode(1006), false);
+  assert.equal(isFatalLiveErrorCode('gemini_api_key_required'), true);
+  assert.equal(isFatalLiveErrorCode('transient_upstream_reset'), false);
+
+  const scheduled: Array<{ attempt: number; delayMs: number }> = [];
+  const due: number[] = [];
+  const exhausted: Array<{ attempt: number; reason: string }> = [];
+
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 2,
+    maxRetries: 2,
+    retryBaseDelayMs: 20,
+    retryMaxDelayMs: 60,
+    retryJitterRatio: 0,
+    onScheduleRetry: (info) => scheduled.push({ attempt: info.attempt, delayMs: info.delayMs }),
+    onRetryDue: (info) => due.push(info.attempt),
+    onExhausted: (info) => exhausted.push({ attempt: info.attempt, reason: info.reason }),
+  });
+
+  // 1. Transient abnormal drop -> schedules retry #1 -> recovers via markLiveReady() -> resets budget
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'Abnormal closure' }),
+    'retrying',
+  );
+  assert.equal(supervisor.retryCount, 1);
+  await sleep(40);
+  assert.deepEqual(due, [1]);
+  supervisor.markLiveReady();
+  assert.equal(supervisor.retryCount, 0, 'markLiveReady must reset retry budget');
+
+  // 2. Bounded retry exhaustion after maxRetries=2 abnormal drops
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'Drop 1' }),
+    'retrying',
+  );
+  await sleep(35);
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'Drop 2' }),
+    'retrying',
+  );
+  await sleep(60);
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'Drop 3' }),
+    'exhausted',
+  );
+  assert.equal(exhausted.length, 1);
+  assert.equal(exhausted[0]?.attempt, 2);
+  assert.deepEqual(due, [1, 1, 2]);
+  assert.equal(scheduled.length, 3);
+
+  // 3. Normal close (1000) skips retries
+  supervisor.markLiveReady();
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1000, reason: 'Normal close' }),
+    'normal_close',
+  );
+
+  // 4. Fatal live.error (gemini_api_key_required) skips retries
+  supervisor.markFatalError('gemini_api_key_required');
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 4400, reason: 'Gemini API key required' }),
+    'fatal',
+  );
+
+  // 5. Disposed supervisor never fires orphan retries
+  const orphanFires: number[] = [];
+  const cancelled = new LiveTransportSupervisor({
+    epoch: 3,
+    maxRetries: 3,
+    retryBaseDelayMs: 25,
+    retryJitterRatio: 0,
+    onRetryDue: (info) => orphanFires.push(info.attempt),
+  });
+  assert.equal(
+    cancelled.handleWebSocketDisconnect({ code: 1006, reason: 'Cancelled mid-backoff' }),
+    'retrying',
+  );
+  cancelled.dispose();
+  await sleep(50);
+  assert.deepEqual(orphanFires, [], 'Disposed supervisor must never fire orphan retry callbacks');
+
+  supervisor.dispose();
+});
+
+test('GeminiLiveWebRtcClient reproduces [repro:webrtc-post-open-dc-close] and triggers onFallbackNeeded on post-open DC close, error, and renegotiation failure', async () => {
+  const { pcs, factory, mockStream, mockSink } = createMockWebRtcEnv();
+  const fallbacks: string[] = [];
+  const runtimeErrors: string[] = [];
+
+  const client = new GeminiLiveWebRtcClient({
+    mediaStream: mockStream,
+    audioSink: mockSink,
+    sendSignaling: () => true,
+    onFallbackNeeded: (reason) => fallbacks.push(reason),
+    onRuntimeError: (reason) => runtimeErrors.push(reason),
+    peerConnectionFactory: factory,
+    connectTimeoutMs: 2_000,
+  });
+
+  await client.start();
+  await client.handleAnswer({ interactionId: 'int_1', answerSdp: 'v=0\r\n' });
+  pcs[0]?.dc?.simulateOpen();
+  assert.equal(client.isOpen, true);
+
+  // Post-open DataChannel close must trigger onFallbackNeeded (NOT silent drop)
+  pcs[0]?.dc?.simulateClose();
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0], 'datachannel_closed_after_open');
+  assert.equal(runtimeErrors.length, 0);
+  assert.equal(client.sendEvent({ event_type: 'function_result', call_id: 'c1' }), false);
+  client.close();
+
+  // Post-open DataChannel error also triggers onFallbackNeeded
+  const errEnv = createMockWebRtcEnv();
+  const errFallbacks: string[] = [];
+  const errClient = new GeminiLiveWebRtcClient({
+    mediaStream: errEnv.mockStream,
+    audioSink: errEnv.mockSink,
+    sendSignaling: () => true,
+    onFallbackNeeded: (reason) => errFallbacks.push(reason),
+    peerConnectionFactory: errEnv.factory,
+    connectTimeoutMs: 2_000,
+  });
+  await errClient.start();
+  await errClient.handleAnswer({ interactionId: 'int_err', answerSdp: 'v=0\r\n' });
+  errEnv.pcs[0]?.dc?.simulateOpen();
+  errEnv.pcs[0]?.dc?.simulateError();
+  assert.deepEqual(errFallbacks, ['datachannel_error_after_open']);
+  errClient.close();
+  errEnv.mockSink.dispose();
+
+  // Post-open renegotiation failure also routes to onFallbackNeeded when fallback has not yet run
+  const renegEnv = createMockWebRtcEnv();
+  const renegFallbacks: string[] = [];
+  const renegErrors: string[] = [];
+  const renegClient = new GeminiLiveWebRtcClient({
+    mediaStream: renegEnv.mockStream,
+    audioSink: renegEnv.mockSink,
+    sendSignaling: () => true,
+    onFallbackNeeded: (reason) => renegFallbacks.push(reason),
+    onRuntimeError: (reason) => renegErrors.push(reason),
+    peerConnectionFactory: renegEnv.factory,
+    connectTimeoutMs: 2_000,
+  });
+  await renegClient.start();
+  await renegClient.handleAnswer({ interactionId: 'int_a', answerSdp: 'v=0\r\n' });
+  renegEnv.pcs[0]?.dc?.simulateOpen();
+
+  await renegClient.renegotiate({ interactionId: 'int_b' });
+  renegClient.handleSignalingError('renegotiation_http_502');
+  assert.equal(renegFallbacks.length, 1);
+  assert.match(renegFallbacks[0]!, /signaling_error:renegotiation_http_502/);
+  assert.equal(renegErrors.length, 0);
+
+  // If a second failure happens after fallback was already signaled, it routes to onRuntimeError
+  renegClient.handleSignalingError('second_failure');
+  assert.equal(renegErrors.length, 1);
+  assert.match(renegErrors[0]!, /signaling_error:second_failure/);
+  renegClient.close();
+  mockSink.dispose();
+  renegEnv.mockSink.dispose();
+});
+
+test('GeminiLiveWebRtcClient handles ICE disconnected grace timer recovery, expiry, and closed peer state', async () => {
+  // 1. Transient ICE disconnected recovers if connected arrives before grace timer expires
+  const env1 = createMockWebRtcEnv();
+  const fallbacks1: string[] = [];
+  const client1 = new GeminiLiveWebRtcClient({
+    mediaStream: env1.mockStream,
+    audioSink: env1.mockSink,
+    sendSignaling: () => true,
+    onFallbackNeeded: (reason) => fallbacks1.push(reason),
+    peerConnectionFactory: env1.factory,
+    iceDisconnectedGraceMs: 70,
+  });
+  await client1.start();
+  await client1.handleAnswer({ interactionId: 'int_ice_1', answerSdp: 'v=0\r\n' });
+  env1.pcs[0]?.dc?.simulateOpen();
+
+  env1.pcs[0]?.setStates('disconnected', 'disconnected');
+  await sleep(25);
+  env1.pcs[0]?.setStates('connected', 'connected');
+  await sleep(80);
+  assert.equal(fallbacks1.length, 0, 'Transient ICE disconnected that recovers must not trigger fallback');
+
+  // 2. Persistent ICE disconnected triggers fallback after grace timer expires
+  env1.pcs[0]?.setStates('disconnected', 'disconnected');
+  await sleep(105);
+  assert.equal(fallbacks1.length, 1);
+  assert.match(fallbacks1[0]!, /ice_disconnected_grace_expired/);
+  client1.close();
+  env1.mockSink.dispose();
+
+  // 3. PeerConnection closed state triggers immediate fallback
+  const env2 = createMockWebRtcEnv();
+  const fallbacks2: string[] = [];
+  const client2 = new GeminiLiveWebRtcClient({
+    mediaStream: env2.mockStream,
+    audioSink: env2.mockSink,
+    sendSignaling: () => true,
+    onFallbackNeeded: (reason) => fallbacks2.push(reason),
+    peerConnectionFactory: env2.factory,
+  });
+  await client2.start();
+  await client2.handleAnswer({ interactionId: 'int_ice_2', answerSdp: 'v=0\r\n' });
+  env2.pcs[0]?.dc?.simulateOpen();
+  env2.pcs[0]?.setStates('closed', 'closed');
+  assert.equal(fallbacks2.length, 1);
+  assert.match(fallbacks2[0]!, /ice_or_connection_closed/);
+  client2.close();
+  env2.mockSink.dispose();
+});
+
+test('GeminiLiveWebRtcClient generation guards prevent stale handleAnswer and beginNegotiation rejections from tearing down newer peer connections', async () => {
+  // 1. Stale handleAnswer rejection from gen 1 must NOT tear down gen 2
+  const gen1RemoteDescDeferred: { reject?: (err: Error) => void } = {};
+  const env1 = createMockWebRtcEnv({
+    onSetRemoteDescription: (pcIndex) => {
+      if (pcIndex === 0) {
+        return new Promise<void>((_, reject) => {
+          gen1RemoteDescDeferred.reject = reject;
+        });
+      }
+      return Promise.resolve();
+    },
+  });
+  const fallbacks1: string[] = [];
+  const errors1: string[] = [];
+  const client1 = new GeminiLiveWebRtcClient({
+    mediaStream: env1.mockStream,
+    audioSink: env1.mockSink,
+    sendSignaling: () => true,
+    onFallbackNeeded: (r) => fallbacks1.push(r),
+    onRuntimeError: (r) => errors1.push(r),
+    peerConnectionFactory: env1.factory,
+  });
+
+  await client1.start();
+  const staleAnswerPromise = client1.handleAnswer({
+    interactionId: 'int_gen1',
+    answerSdp: 'v=0\r\n',
+  });
+
+  // Renegotiate into gen 2 while gen 1 setRemoteDescription is still pending
+  await client1.renegotiate({ interactionId: 'int_gen2' });
+  await client1.handleAnswer({ interactionId: 'int_gen2', answerSdp: 'v=0\r\n' });
+  env1.pcs[1]?.dc?.simulateOpen();
+  assert.equal(client1.isOpen, true);
+
+  // Now reject gen 1's pending setRemoteDescription
+  gen1RemoteDescDeferred.reject?.(new Error('stale_answer_sdp_error'));
+  await staleAnswerPromise;
+
+  assert.equal(client1.isOpen, true, 'Stale handleAnswer rejection must not tear down active gen 2');
+  assert.equal(env1.pcs[1]?.closed, false);
+  assert.equal(fallbacks1.length, 0);
+  assert.equal(errors1.length, 0);
+  client1.close();
+  env1.mockSink.dispose();
+
+  // 2. Stale beginNegotiation (createOffer) rejection from gen 1 must NOT tear down gen 2
+  const gen1OfferDeferred: { reject?: (err: Error) => void } = {};
+  const env2 = createMockWebRtcEnv({
+    onCreateOffer: (pcIndex) => {
+      if (pcIndex === 0) {
+        return new Promise<RTCSessionDescriptionInit>((_, reject) => {
+          gen1OfferDeferred.reject = reject;
+        });
+      }
+      return Promise.resolve({ type: 'offer' as const, sdp: 'v=0\r\n#gen2\r\n' });
+    },
+  });
+  const fallbacks2: string[] = [];
+  const errors2: string[] = [];
+  const client2 = new GeminiLiveWebRtcClient({
+    mediaStream: env2.mockStream,
+    audioSink: env2.mockSink,
+    sendSignaling: () => true,
+    onFallbackNeeded: (r) => fallbacks2.push(r),
+    onRuntimeError: (r) => errors2.push(r),
+    peerConnectionFactory: env2.factory,
+  });
+
+  const staleStartPromise = client2.start();
+  await client2.renegotiate({ interactionId: 'int_gen2_offer' });
+  await client2.handleAnswer({ interactionId: 'int_gen2_offer', answerSdp: 'v=0\r\n' });
+  env2.pcs[1]?.dc?.simulateOpen();
+  assert.equal(client2.isOpen, true);
+
+  gen1OfferDeferred.reject?.(new Error('stale_offer_error'));
+  await staleStartPromise;
+
+  assert.equal(client2.isOpen, true, 'Stale createOffer rejection must not tear down active gen 2');
+  assert.equal(env2.pcs[1]?.closed, false);
+  assert.equal(fallbacks2.length, 0);
+  assert.equal(errors2.length, 0);
+  client2.close();
+  env2.mockSink.dispose();
+});
+
+test('dispatchWebRtcDataChannelSend detects false sendEvent return after DC drop and triggers fallback or explicit failure', () => {
+  const supervisor = new LiveTransportSupervisor({ epoch: 10 });
+  const fallbackReasons: string[] = [];
+  const failures: Array<{ code: string; message: string }> = [];
+
+  // 1. Healthy DC write returns 'sent'
+  assert.equal(
+    dispatchWebRtcDataChannelSend({
+      sendEvent: () => true,
+      payload: { event_type: 'function_result', call_id: 'c_ok' },
+      onFallback: (reason) => {
+        fallbackReasons.push(reason);
+        return supervisor.beginFallbackToWebSocket(reason);
+      },
+      onFailure: (code, message) => failures.push({ code, message }),
+    }),
+    'sent',
+  );
+  assert.equal(fallbackReasons.length, 0);
+  assert.equal(failures.length, 0);
+
+  // 2. Closed DC write (sendEvent === false) triggers WebSocket fallback
+  assert.equal(
+    dispatchWebRtcDataChannelSend({
+      sendEvent: () => false,
+      payload: { event_type: 'function_result', call_id: 'c_drop' },
+      onFallback: (reason) => {
+        if (!supervisor.beginFallbackToWebSocket(reason)) return false;
+        fallbackReasons.push(reason);
+        return true;
+      },
+      onFailure: (code, message) => failures.push({ code, message }),
+    }),
+    'fallback',
+  );
+  assert.deepEqual(fallbackReasons, ['webrtc_dc_send_failed']);
+  assert.equal(failures.length, 0);
+
+  // 3. Subsequent failed write after fallback already ran reports explicit failure
+  assert.equal(
+    dispatchWebRtcDataChannelSend({
+      sendEvent: () => false,
+      payload: { event_type: 'function_result', call_id: 'c_drop_2' },
+      onFallback: (reason) => {
+        if (!supervisor.beginFallbackToWebSocket(reason)) return false;
+        fallbackReasons.push(reason);
+        return true;
+      },
+      onFailure: (code, message) => failures.push({ code, message }),
+    }),
+    'failed',
+  );
+  assert.equal(fallbackReasons.length, 1);
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0]?.code, 'webrtc_dc_send_failed');
+  assert.equal(GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL, 'events');
+
+  supervisor.dispose();
+});

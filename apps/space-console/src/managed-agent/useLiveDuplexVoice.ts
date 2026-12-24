@@ -12,6 +12,11 @@ import {
   resolveVisibleDualTrackCaptions,
 } from './live-duplex-timeline';
 import {
+  dispatchWebRtcDataChannelSend,
+  isFatalLiveErrorCode,
+  LiveTransportSupervisor,
+} from './live-transport-supervisor';
+import {
   getPreferredLiveVoice,
   normalizeClientLiveVoiceId,
   patchLiveSubtitleStyle,
@@ -521,6 +526,7 @@ export function useLiveDuplexVoice(
   const subtitleStyle = useLiveSubtitleStyle();
 
   const wsRef = useRef<WebSocket | null>(null);
+  const transportSupervisorRef = useRef<LiveTransportSupervisor | null>(null);
   const upstreamReadyRef = useRef<boolean>(false);
   const transportModeRef = useRef<LiveVoiceTransportMode>('webrtc');
 
@@ -915,6 +921,10 @@ export function useLiveDuplexVoice(
   const releaseAllResources = useCallback(
     (opts?: { closeAudioContext?: boolean; playStopChime?: boolean }) => {
       startEpochRef.current += 1;
+      if (transportSupervisorRef.current) {
+        transportSupervisorRef.current.dispose();
+        transportSupervisorRef.current = null;
+      }
       cancelPrewarmMic();
       if (closingAudioCtxRef.current) {
         clearTimeout(closingAudioCtxRef.current.timer);
@@ -1177,16 +1187,18 @@ export function useLiveDuplexVoice(
       // Open Hub Live control/signaling WebSocket immediately at t=0ms in parallel with mic wake
       const initialVoice = getPreferredLiveVoice();
       serverConfirmedVoiceRef.current = initialVoice;
-      const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, {
-        sessionId,
-        voice: initialVoice,
-        model: targetModel,
-        binary: true,
-        transport: useWebRtcPrimary ? 'webrtc' : 'websocket',
-      });
-      const ws = new WebSocket(wsUrl);
-      ws.binaryType = 'arraybuffer';
-      wsRef.current = ws;
+
+      const reportTerminalTransportError = (code: string, message: string) => {
+        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        releaseAllResources();
+        abortUnfinishedSpatialDeliverable();
+        setLiveCanvasActivity({ phase: 'idle' });
+        setStatus('error');
+        setVoiceLevel(0);
+        setActiveTransport(null);
+        setErrorCode(code);
+        setError(message);
+      };
 
       const sendJsonSafe = (payload: Record<string, unknown>): boolean => {
         const sock = wsRef.current;
@@ -1266,12 +1278,79 @@ export function useLiveDuplexVoice(
         }
       };
 
+      let fallbackActivated = false;
+      let openLiveWebSocket!: (transportForAttempt: LiveVoiceTransportMode) => WebSocket;
+
+      const supervisor = new LiveTransportSupervisor({
+        epoch: myEpoch,
+        onHandshakeTimeout: ({ phase, timeoutMs }) => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          const stalledSock = wsRef.current;
+          if (stalledSock) {
+            wsRef.current = null;
+            try {
+              stalledSock.onopen = null;
+              stalledSock.onmessage = null;
+              stalledSock.onerror = null;
+              stalledSock.onclose = null;
+              if (
+                stalledSock.readyState === WebSocket.OPEN ||
+                stalledSock.readyState === WebSocket.CONNECTING
+              ) {
+                stalledSock.close(4008, 'Handshake timeout');
+              }
+            } catch {
+              // Ignore close race
+            }
+          }
+          finishWsOpen(false);
+          const errCode = phase === 'ws_open' ? 'ws_open_timeout' : 'live_ready_timeout';
+          const reason =
+            phase === 'ws_open'
+              ? `Live voice WebSocket open timed out after ${timeoutMs}ms.`
+              : `Live voice handshake timed out waiting for live.ready after ${timeoutMs}ms.`;
+          supervisor.handleWebSocketDisconnect({
+            code: 4008,
+            reason,
+            isTimeout: true,
+            errorCode: errCode,
+          });
+        },
+        onScheduleRetry: () => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          upstreamReadyRef.current = false;
+          fallbackSinkRef.current?.flush();
+          webrtcSinkRef.current?.suppressForBargeIn();
+          setStatus('connecting');
+        },
+        onRetryDue: ({ attempt, maxRetries, reason }) => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          if (transportModeRef.current === 'webrtc') {
+            openLiveWebSocket('websocket');
+            if (!fallbackActivated && mediaStreamRef.current) {
+              void activateWebSocketFallback(
+                `ws_retry_${attempt}/${maxRetries}:${reason}`,
+                false,
+              );
+            }
+            return;
+          }
+          openLiveWebSocket('websocket');
+        },
+        onExhausted: ({ reason, code }) => {
+          reportTerminalTransportError(code ?? 'ws_reconnect_exhausted', reason);
+        },
+      });
+      transportSupervisorRef.current = supervisor;
+
       // Starts WebSocket + AudioWorklet + Local WebRTC Loopback (<audio> AEC3) fallback cleanly
       // reusing the already-acquired MediaStream & open Hub WebSocket.
-      let fallbackActivated = false;
       const activateWebSocketFallback = async (reason: string, notifyServer: boolean) => {
         if (fallbackActivated || startEpochRef.current !== myEpoch || !mountedRef.current) return;
         fallbackActivated = true;
+        if (notifyServer) {
+          supervisor.beginFallbackToWebSocket(reason);
+        }
         transportModeRef.current = 'websocket';
         setActiveTransport('websocket');
         // Preserve any speech already spoken during WebRTC handshake into WebSocket pre-open buffer
@@ -1282,14 +1361,21 @@ export function useLiveDuplexVoice(
         teardownWebRtcPrimaryOnly();
 
         if (notifyServer) {
-          sendJsonSafe({ type: 'webrtc.fallback', reason });
+          upstreamReadyRef.current = false;
+          const sentFallback = sendJsonSafe({ type: 'webrtc.fallback', reason });
+          if (sentFallback) {
+            supervisor.beginLiveReadyDeadline();
+          } else {
+            openLiveWebSocket('websocket');
+          }
         }
 
         const stream = mediaStreamRef.current;
         if (!stream || !AudioCtxCtor) {
-          setStatus('error');
-          setErrorCode('webaudio_unavailable');
-          setError('WebAudio fallback is unavailable in this environment.');
+          reportTerminalTransportError(
+            'webaudio_unavailable',
+            'WebAudio fallback is unavailable in this environment.',
+          );
           return;
         }
 
@@ -1460,24 +1546,64 @@ export function useLiveDuplexVoice(
         );
       };
 
-      ws.onopen = () => {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-        finishWsOpen(true);
-        if (transportModeRef.current === 'websocket') {
-          flushPreOpenMicBuffer();
-        } else if (pendingEarlyPreRollWavRef.current) {
-          const queuedWav = pendingEarlyPreRollWavRef.current;
-          pendingEarlyPreRollWavRef.current = null;
-          sendJsonSafe({
-            type: 'webrtc.preroll_audio',
-            audioBase64: queuedWav,
-          });
+      openLiveWebSocket = (transportForAttempt: LiveVoiceTransportMode): WebSocket => {
+        if (wsRef.current) {
+          const prevSock = wsRef.current;
+          wsRef.current = null;
+          try {
+            prevSock.onopen = null;
+            prevSock.onmessage = null;
+            prevSock.onerror = null;
+            prevSock.onclose = null;
+            if (
+              prevSock.readyState === WebSocket.OPEN ||
+              prevSock.readyState === WebSocket.CONNECTING
+            ) {
+              prevSock.close(1000, 'Reconnecting Live Voice');
+            }
+          } catch {
+            // Ignore close race
+          }
         }
-        sendActiveDeliverableContext();
-      };
 
-      ws.onmessage = (ev: MessageEvent) => {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        upstreamReadyRef.current = false;
+        const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, {
+          sessionId,
+          voice: serverConfirmedVoiceRef.current,
+          model: targetModel,
+          binary: true,
+          transport: transportForAttempt,
+        });
+        const nextWs = new WebSocket(wsUrl);
+        nextWs.binaryType = 'arraybuffer';
+        wsRef.current = nextWs;
+        supervisor.beginWsOpenDeadline();
+
+        nextWs.onopen = () => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current || wsRef.current !== nextWs) {
+            return;
+          }
+          finishWsOpen(true);
+          supervisor.markWsOpened({
+            startReadyDeadline: transportModeRef.current === 'websocket',
+          });
+          if (transportModeRef.current === 'websocket') {
+            flushPreOpenMicBuffer();
+          } else if (pendingEarlyPreRollWavRef.current) {
+            const queuedWav = pendingEarlyPreRollWavRef.current;
+            pendingEarlyPreRollWavRef.current = null;
+            sendJsonSafe({
+              type: 'webrtc.preroll_audio',
+              audioBase64: queuedWav,
+            });
+          }
+          sendActiveDeliverableContext();
+        };
+
+        nextWs.onmessage = (ev: MessageEvent) => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current || wsRef.current !== nextWs) {
+            return;
+          }
 
         if (ev.data instanceof ArrayBuffer) {
           if (transportModeRef.current === 'websocket') {
@@ -1529,7 +1655,21 @@ export function useLiveDuplexVoice(
               typeof msg.payload === 'object' &&
               !Array.isArray(msg.payload)
             ) {
-              webrtcClientRef.current.sendEvent(msg.payload as Record<string, unknown>);
+              const client = webrtcClientRef.current;
+              dispatchWebRtcDataChannelSend({
+                sendEvent: (payload) => client.sendEvent(payload),
+                payload: msg.payload as Record<string, unknown>,
+                onFallback: (reason) => {
+                  if (fallbackActivated || !supervisor.beginFallbackToWebSocket(reason)) {
+                    return false;
+                  }
+                  void activateWebSocketFallback(reason, true);
+                  return true;
+                },
+                onFailure: (code, message) => {
+                  reportTerminalTransportError(code, message);
+                },
+              });
             }
             return;
           }
@@ -1549,6 +1689,7 @@ export function useLiveDuplexVoice(
           }
           case 'live.ready': {
             upstreamReadyRef.current = true;
+            supervisor.markLiveReady();
             const confirmedTransport: LiveVoiceTransportMode =
               msg.transport === 'webrtc' ? 'webrtc' : 'websocket';
             setActiveTransport(confirmedTransport);
@@ -1911,6 +2052,9 @@ export function useLiveDuplexVoice(
               typeof msg.error === 'string' && msg.error
                 ? msg.error
                 : 'Live Duplex Voice encountered an error.';
+            if (isFatalLiveErrorCode(code)) {
+              supervisor.markFatalError(code);
+            }
             releaseAllResources();
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
@@ -1936,28 +2080,43 @@ export function useLiveDuplexVoice(
         }
       };
 
-      ws.onerror = () => {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-        finishWsOpen(false);
+        nextWs.onerror = () => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current || wsRef.current !== nextWs) {
+            return;
+          }
+          finishWsOpen(false);
+        };
+
+        nextWs.onclose = (ev: CloseEvent) => {
+          finishWsOpen(false);
+          if (startEpochRef.current !== myEpoch || !mountedRef.current || wsRef.current !== nextWs) {
+            return;
+          }
+          wsRef.current = null;
+          const closeReason = ev.reason || `Live voice disconnected (${ev.code})`;
+          const outcome = supervisor.handleWebSocketDisconnect({
+            code: ev.code,
+            reason: closeReason,
+          });
+          if (outcome === 'retrying' || outcome === 'ignored' || outcome === 'exhausted') {
+            return;
+          }
+          if (outcome === 'fatal') {
+            reportTerminalTransportError('live_error', closeReason);
+            return;
+          }
+          releaseAllResources();
+          abortUnfinishedSpatialDeliverable();
+          setLiveCanvasActivity({ phase: 'idle' });
+          setVoiceLevel(0);
+          setActiveTransport(null);
+          setStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
+        };
+
+        return nextWs;
       };
 
-      ws.onclose = (ev: CloseEvent) => {
-        finishWsOpen(false);
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-        releaseAllResources();
-        abortUnfinishedSpatialDeliverable();
-        setLiveCanvasActivity({ phase: 'idle' });
-        setVoiceLevel(0);
-        setActiveTransport(null);
-        setStatus((prev) => {
-          if (prev === 'error') return 'error';
-          if (ev.code !== 1000 && ev.code !== 1005) {
-            setError(ev.reason || `Live voice disconnected (${ev.code})`);
-            return 'error';
-          }
-          return 'idle';
-        });
-      };
+      const ws = openLiveWebSocket(useWebRtcPrimary ? 'webrtc' : 'websocket');
 
       // Wait briefly for any previous AudioContext.close() to settle before calling getUserMedia()
       if (!claimedPrewarm && closingAudioCtxPromiseRef.current) {
@@ -2107,6 +2266,7 @@ export function useLiveDuplexVoice(
           },
           onFallbackNeeded: (reason) => {
             if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+            supervisor.beginFallbackToWebSocket(reason);
             void activateWebSocketFallback(reason, true);
           },
           onRuntimeError: (reason) => {
