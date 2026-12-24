@@ -3,12 +3,15 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { open as fsOpen } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
 
 export interface DownloadProgressInfo {
@@ -16,6 +19,10 @@ export interface DownloadProgressInfo {
   totalBytes: number;
   speedBps: number;
   etaSec: number | null;
+}
+
+export interface DownloadProgressMetrics extends DownloadProgressInfo {
+  percent: number;
 }
 
 export interface DownloadSingleStreamOptions {
@@ -47,6 +54,48 @@ export interface DownloadParallelRangesOptions {
   /** Include URL match check in `.chunks.json` resume metadata (defaults to true). */
   matchUrlInMeta?: boolean;
   onProgress?: (info: DownloadProgressInfo) => void;
+}
+
+export interface DownloadVerifiedFileOptions {
+  urls: string[];
+  destPath: string;
+  expectedSha256: string;
+  expectedSizeBytes?: number;
+  fetchFn?: typeof fetch;
+  stallTimeoutMs?: number;
+  signal?: AbortSignal;
+  parallel?: Omit<
+    DownloadParallelRangesOptions,
+    'url' | 'destPath' | 'fetchFn' | 'stallTimeoutMs' | 'signal' | 'expectedSizeBytes' | 'onProgress'
+  >;
+  label?: string;
+  onSourceSelected?: (info: { url: string; totalBytes: number }) => void;
+  onProgress?: (info: DownloadProgressMetrics) => void;
+  onVerifying?: (info: {
+    source: 'cache' | 'download';
+    filePath: string;
+    downloadedBytes: number;
+    totalBytes: number;
+  }) => void;
+}
+
+export interface DownloadVerifiedFileResult {
+  filePath: string;
+  fromCache: boolean;
+  sourceUrl: string | null;
+  sizeBytes: number;
+  sha256: string;
+}
+
+/** Compute normalized progress metrics with fallback total size and a 0-99% download cap. */
+export function computeDownloadProgress(
+  info: DownloadProgressInfo,
+  expectedSizeBytes = 0,
+): DownloadProgressMetrics {
+  const totalBytes = info.totalBytes > 0 ? info.totalBytes : expectedSizeBytes;
+  const percent =
+    totalBytes > 0 ? Math.max(0, Math.min(99, Math.floor((info.downloadedBytes / totalBytes) * 100))) : 0;
+  return { ...info, totalBytes, percent };
 }
 
 /**
@@ -583,4 +632,95 @@ export async function downloadParallelRanges(
   } finally {
     await fh.close().catch(() => undefined);
   }
+}
+
+/**
+ * Reuse a SHA-256-verified cached file or download across fallback URLs with
+ * optional parallel HTTP Range support, checksum verification, `.part` cleanup,
+ * and atomic promotion into `destPath`.
+ */
+export async function downloadVerifiedFile(
+  options: DownloadVerifiedFileOptions,
+): Promise<DownloadVerifiedFileResult> {
+  mkdirSync(dirname(options.destPath), { recursive: true });
+  const expectedSha256 = options.expectedSha256.toLowerCase();
+  const expectedSizeBytes = options.expectedSizeBytes ?? 0;
+  const partPath = `${options.destPath}.part`;
+  const chunksMetaPath = `${partPath}.chunks.json`;
+  const label = options.label ?? 'File';
+  const cleanupPart = () => {
+    rmSync(partPath, { force: true });
+    rmSync(chunksMetaPath, { force: true });
+  };
+
+  if (existsSync(options.destPath)) {
+    const size = statSync(options.destPath).size;
+    options.onVerifying?.({
+      source: 'cache',
+      filePath: options.destPath,
+      downloadedBytes: size,
+      totalBytes: size || expectedSizeBytes,
+    });
+    const actual = await computeFileSha256(options.destPath);
+    if (actual === expectedSha256) {
+      return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
+    }
+    rmSync(options.destPath, { force: true });
+  }
+
+  const candidates = Array.from(new Set(options.urls.filter(Boolean)));
+  let lastError: Error | null = null;
+  const onProgress = (info: DownloadProgressInfo) => {
+    options.onProgress?.(computeDownloadProgress(info, expectedSizeBytes));
+  };
+
+  for (const url of candidates) {
+    cleanupPart();
+    options.onSourceSelected?.({ url, totalBytes: expectedSizeBytes });
+
+    try {
+      const common = {
+        url,
+        destPath: partPath,
+        fetchFn: options.fetchFn,
+        stallTimeoutMs: options.stallTimeoutMs,
+        signal: options.signal,
+        expectedSizeBytes,
+        onProgress,
+      };
+      const usedParallel = options.parallel
+        ? await downloadParallelRanges({ ...common, ...options.parallel })
+        : false;
+      if (!usedParallel) {
+        cleanupPart();
+        await downloadSingleStream(common);
+      }
+
+      const finalSize = statSync(partPath).size;
+      options.onVerifying?.({
+        source: 'download',
+        filePath: partPath,
+        downloadedBytes: finalSize,
+        totalBytes: finalSize || expectedSizeBytes,
+      });
+
+      const actualSha = await computeFileSha256(partPath);
+      if (actualSha !== expectedSha256) {
+        throw new Error(
+          `${label} checksum mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
+        );
+      }
+
+      rmSync(options.destPath, { force: true });
+      renameSync(partPath, options.destPath);
+      rmSync(chunksMetaPath, { force: true });
+      return { filePath: options.destPath, fromCache: false, sourceUrl: url, sizeBytes: finalSize, sha256: actualSha };
+    } catch (err) {
+      cleanupPart();
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (options.signal?.aborted) throw lastError;
+    }
+  }
+
+  throw lastError ?? new Error(`Failed to download ${label}`);
 }
