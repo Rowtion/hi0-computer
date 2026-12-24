@@ -248,7 +248,7 @@ export function App() {
     document.documentElement.dataset.theme = theme;
     document.documentElement.dataset.hi0Theme = theme;
     document.documentElement.style.colorScheme = theme;
-    window.hi0Native?.setTheme?.(theme);
+    window.hi0Native?.setTheme?.(themePreference);
     if (!mcpEmbedMode) {
       try {
         localStorage.setItem('hi0.theme', themePreference);

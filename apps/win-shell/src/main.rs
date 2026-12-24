@@ -248,7 +248,11 @@ enum IpcMessage {
     #[serde(rename = "setLocale")]
     SetLocale { locale: String },
     #[serde(rename = "setTheme")]
-    SetTheme { theme: String },
+    SetTheme {
+        theme: String,
+        #[serde(default)]
+        resolved: Option<String>,
+    },
     #[serde(rename = "retry")]
     Retry,
     #[serde(rename = "quitForUpdate")]
@@ -283,6 +287,58 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
     delete pending[id];
     entry.reject(new Error(reason || 'pickFolder failed'));
   };
+  var themeMode = 'system';
+  var themeMediaQuery = null;
+  function readSystemDark() {
+    try {
+      if (themeMediaQuery) return Boolean(themeMediaQuery.matches);
+      return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch (_) {
+      return false;
+    }
+  }
+  function onSystemThemeChange(ev) {
+    if (themeMode !== 'system') return;
+    var isDark = ev && typeof ev.matches === 'boolean' ? ev.matches : readSystemDark();
+    post({ type: 'setTheme', theme: 'system', resolved: isDark ? 'dark' : 'light' });
+  }
+  function setSystemThemeTracking(enabled) {
+    try {
+      if (!window.matchMedia) return;
+      if (!themeMediaQuery) {
+        themeMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      }
+      if (!themeMediaQuery) return;
+      if (enabled) {
+        if (typeof themeMediaQuery.addEventListener === 'function') {
+          themeMediaQuery.removeEventListener('change', onSystemThemeChange);
+          themeMediaQuery.addEventListener('change', onSystemThemeChange);
+        } else if (typeof themeMediaQuery.addListener === 'function') {
+          themeMediaQuery.removeListener(onSystemThemeChange);
+          themeMediaQuery.addListener(onSystemThemeChange);
+        }
+      } else {
+        if (typeof themeMediaQuery.removeEventListener === 'function') {
+          themeMediaQuery.removeEventListener('change', onSystemThemeChange);
+        } else if (typeof themeMediaQuery.removeListener === 'function') {
+          themeMediaQuery.removeListener(onSystemThemeChange);
+        }
+      }
+    } catch (_) {}
+  }
+  function applyNativeTheme(theme) {
+    if (typeof theme !== 'string') return;
+    var normalized = theme.trim().toLowerCase();
+    if (normalized !== 'light' && normalized !== 'dark' && normalized !== 'system') return;
+    themeMode = normalized;
+    if (normalized === 'system') {
+      setSystemThemeTracking(true);
+      post({ type: 'setTheme', theme: 'system', resolved: readSystemDark() ? 'dark' : 'light' });
+    } else {
+      setSystemThemeTracking(false);
+      post({ type: 'setTheme', theme: normalized });
+    }
+  }
   window.hi0Native = {
     isDesktopShell: true,
     platform: 'windows',
@@ -308,17 +364,12 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
       }
     },
     setTheme: function(theme) {
-      if (typeof theme === 'string' && theme) {
-        post({ type: 'setTheme', theme: theme });
-      }
+      applyNativeTheme(theme);
     },
     quitForUpdate: function() { post({ type: 'quitForUpdate' }); },
     requestAttention: function() { post({ type: 'requestAttention' }); }
   };
-  try {
-    var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    post({ type: 'setTheme', theme: sysDark ? 'dark' : 'light' });
-  } catch (_) {}
+  applyNativeTheme('system');
   var origErr = console.error;
   console.error = function() {
     post({ type: 'log', message: 'console.error: ' + Array.prototype.slice.call(arguments).map(String).join(' ') });
@@ -339,6 +390,28 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
   document.addEventListener('DOMContentLoaded', markShell, { once: true });
 })();
 "#;
+
+fn resolve_ipc_theme_is_dark(theme: &str, resolved: Option<&str>, system_dark: bool) -> bool {
+    let mode = theme.trim();
+    if mode.eq_ignore_ascii_case("dark") {
+        return true;
+    }
+    if mode.eq_ignore_ascii_case("light") {
+        return false;
+    }
+    if mode.eq_ignore_ascii_case("system") {
+        if let Some(resolved_mode) = resolved.map(str::trim) {
+            if resolved_mode.eq_ignore_ascii_case("dark") {
+                return true;
+            }
+            if resolved_mode.eq_ignore_ascii_case("light") {
+                return false;
+            }
+        }
+        return system_dark;
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainFrameNavPolicy {
@@ -1342,7 +1415,8 @@ fn main() {
 
     #[cfg(windows)]
     {
-        apply_window_chrome(window.hwnd(), false);
+        let initial_dark = window.theme() == tao::window::Theme::Dark;
+        apply_window_chrome(window.hwnd(), initial_dark);
     }
 
     let ipc_proxy = proxy.clone();
@@ -1783,8 +1857,10 @@ fn main() {
                             item_quit.set_text(s.quit_hi0);
                         }
                     }
-                    IpcMessage::SetTheme { theme } => {
-                        let is_dark = theme.trim().eq_ignore_ascii_case("dark");
+                    IpcMessage::SetTheme { theme, resolved } => {
+                        let system_dark = window.theme() == tao::window::Theme::Dark;
+                        let is_dark =
+                            resolve_ipc_theme_is_dark(&theme, resolved.as_deref(), system_dark);
                         #[cfg(windows)]
                         {
                             set_window_dark_mode(window.hwnd(), is_dark);
@@ -2496,5 +2572,37 @@ mod tests {
             Some("sess-1")
         ));
         assert!(should_apply_shell_wake(&forced, true, false, false, None));
+    }
+
+    #[test]
+    fn resolves_ipc_theme_modes_and_system_tracking() {
+        assert!(resolve_ipc_theme_is_dark("dark", None, false));
+        assert!(resolve_ipc_theme_is_dark(" DARK ", Some("light"), false));
+        assert!(!resolve_ipc_theme_is_dark("light", Some("dark"), true));
+        assert!(resolve_ipc_theme_is_dark("system", Some("dark"), false));
+        assert!(!resolve_ipc_theme_is_dark("system", Some("light"), true));
+        assert!(resolve_ipc_theme_is_dark("system", None, true));
+        assert!(!resolve_ipc_theme_is_dark("system", None, false));
+        assert!(!resolve_ipc_theme_is_dark("unknown", None, true));
+
+        let msg_explicit: IpcMessage =
+            serde_json::from_str(r#"{"type":"setTheme","theme":"dark"}"#)
+                .expect("explicit setTheme should deserialize");
+        assert!(matches!(
+            msg_explicit,
+            IpcMessage::SetTheme { ref theme, resolved: None } if theme == "dark"
+        ));
+
+        let msg_system: IpcMessage =
+            serde_json::from_str(r#"{"type":"setTheme","theme":"system","resolved":"dark"}"#)
+                .expect("system setTheme with resolved should deserialize");
+        assert!(matches!(
+            msg_system,
+            IpcMessage::SetTheme { ref theme, resolved: Some(ref r) } if theme == "system" && r == "dark"
+        ));
+
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("applyNativeTheme('system')"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("addEventListener('change', onSystemThemeChange)"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("removeEventListener('change', onSystemThemeChange)"));
     }
 }

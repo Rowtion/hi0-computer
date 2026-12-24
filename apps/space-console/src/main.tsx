@@ -33,7 +33,7 @@ function applyInitialTheme(): void {
   document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.hi0Theme = resolved;
   document.documentElement.style.colorScheme = resolved;
-  window.hi0Native?.setTheme?.(resolved);
+  window.hi0Native?.setTheme?.(pref);
 }
 
 if (typeof document !== 'undefined' && typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)) {
