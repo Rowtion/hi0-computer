@@ -5,6 +5,8 @@ mod runtime;
 mod win32;
 
 use std::env;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -293,6 +295,7 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
   window.hi0Native = {
     isDesktopShell: true,
     platform: 'windows',
+    secretStorageBackend: 'windows-dpapi',
     startWindowDrag: function() { post({ type: 'drag' }); },
     toggleWindowZoom: function() { post({ type: 'zoom' }); },
     minimizeWindow: function() { post({ type: 'minimize' }); },
@@ -1266,8 +1269,106 @@ fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
     guard.job = None;
 }
 
+fn is_valid_vault_account(account: &str) -> bool {
+    !account.is_empty()
+        && account.len() <= 128
+        && !account.starts_with('.')
+        && !account.contains("..")
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn resolve_vault_blob_path(account: &str, data_dir_override: Option<&str>) -> Option<PathBuf> {
+    if !is_valid_vault_account(account) {
+        return None;
+    }
+    let base = if let Some(dir) = data_dir_override {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            runtime::app_data_dir()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    } else {
+        runtime::app_data_dir()
+    };
+    Some(base.join("vault").join(format!("{account}.dpapi")))
+}
+
+/// Handles `--hi0-vault get|set|delete <account> [--data-dir <dir>]` invoked by `wland-hub`.
+/// Secrets are read strictly from stdin for `set` and protected via Windows DPAPI (`CryptProtectData`).
+fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
+    if cli_args.len() < 4 || cli_args[1] != "--hi0-vault" {
+        return None;
+    }
+    let action = cli_args[2].as_str();
+    let account = cli_args[3].as_str();
+    let mut data_dir_override: Option<&str> = None;
+    let mut idx = 4;
+    while idx + 1 < cli_args.len() {
+        if cli_args[idx] == "--data-dir" {
+            data_dir_override = Some(cli_args[idx + 1].as_str());
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    let Some(blob_path) = resolve_vault_blob_path(account, data_dir_override) else {
+        return Some(1);
+    };
+
+    match action {
+        "get" => {
+            let Ok(ciphertext) = fs::read(&blob_path) else {
+                return Some(2);
+            };
+            let Ok(plaintext) = win32::dpapi_unprotect(&ciphertext) else {
+                return Some(1);
+            };
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(&plaintext);
+            Some(0)
+        }
+        "set" => {
+            use std::io::Read;
+            let mut raw = String::new();
+            if std::io::stdin().read_to_string(&mut raw).is_err() {
+                return Some(1);
+            }
+            let secret = raw.trim();
+            if secret.is_empty() {
+                return Some(1);
+            }
+            let Ok(protected) = win32::dpapi_protect(secret.as_bytes()) else {
+                return Some(1);
+            };
+            if let Some(parent) = blob_path.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    return Some(1);
+                }
+            }
+            if fs::write(&blob_path, protected).is_err() {
+                return Some(1);
+            }
+            Some(0)
+        }
+        "delete" => {
+            if blob_path.exists() {
+                let _ = fs::remove_file(&blob_path);
+            }
+            Some(0)
+        }
+        _ => Some(1),
+    }
+}
+
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
+
+    if let Some(code) = try_handle_vault_cli(&cli_args) {
+        std::process::exit(code);
+    }
 
     let mut single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX, WINDOW_TITLE) {
         Some(guard) => Some(guard),

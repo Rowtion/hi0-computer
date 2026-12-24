@@ -4,17 +4,24 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardCopy,
   Copy,
   Download,
   ExternalLink,
   FolderOpen,
   RotateCw,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
-import { classifyWorkspaceFile, extractFileExtension, IMAGE_EXTS } from '../lib/file-types';
+import {
+  BINARY_OFFICE_EXTS,
+  classifyWorkspaceFile,
+  extractFileExtension,
+  IMAGE_EXTS,
+} from '../lib/file-types';
 import { detectClientHostOs } from '../lib/host-platform';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel, toWorkspaceDisplayPath } from '../lib/outputs-model';
@@ -30,7 +37,7 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button } from '../ui';
+import { Button, Dialog, DialogContent } from '../ui';
 import './space-quick-look.css';
 
 export interface QuickLookOriginRect {
@@ -51,6 +58,7 @@ export interface SpaceQuickLookOverlayProps {
   canvasBackdrop?: boolean;
   onClose: () => void;
   onSelectPath?: (relPath: string) => void;
+  onOutputDeleted?: (relPath: string, mode: 'gallery' | 'disk') => void;
 }
 
 // Fast critically damped spring matching Kites Motion moodboard spec (response ~0.35s, zero overshoot)
@@ -86,6 +94,31 @@ function resolveQuickLookKind(name: string): QuickLookKind {
   if (ext === '.csv' || ext === '.tsv') return 'data';
   if (classifyWorkspaceFile(name).isCode) return 'code';
   return 'doc';
+}
+
+/**
+ * Returns true when a file supports raw text content copying in Quick Look.
+ * Binary files (images, PDFs, OOXML spreadsheets, archives, videos, etc.) return false.
+ */
+export function isTextReadableQuickLookFile(name: string, kind?: QuickLookKind): boolean {
+  const resolvedKind = kind ?? resolveQuickLookKind(name);
+  if (
+    resolvedKind === 'image' ||
+    resolvedKind === 'pdf' ||
+    resolvedKind === 'spreadsheet'
+  ) {
+    return false;
+  }
+  if (
+    resolvedKind === 'markdown' ||
+    resolvedKind === 'code' ||
+    resolvedKind === 'data' ||
+    resolvedKind === 'html'
+  ) {
+    return true;
+  }
+  const cls = classifyWorkspaceFile(name);
+  return cls.kind === 'editor' && !BINARY_OFFICE_EXTS.has(cls.ext);
 }
 
 function buildQuickLookFileUrl(relPath: string, mtimeMs?: number, download = false): string {
@@ -272,6 +305,7 @@ export function SpaceQuickLookOverlay({
   canvasBackdrop = false,
   onClose,
   onSelectPath,
+  onOutputDeleted,
 }: SpaceQuickLookOverlayProps) {
   const { t } = useI18n();
   const hostOs = detectClientHostOs();
@@ -284,6 +318,11 @@ export function SpaceQuickLookOverlay({
   const reducedMotion = useReducedMotion() ?? false;
 
   const [copiedPath, setCopiedPath] = useState(false);
+  const [copiedContent, setCopiedContent] = useState(false);
+  const [copyingContent, setCopyingContent] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deletingMode, setDeletingMode] = useState<'gallery' | 'disk' | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [docState, setDocState] = useState<{
     path: string;
@@ -357,9 +396,15 @@ export function SpaceQuickLookOverlay({
   const activeKind = activeMeta?.kind ?? null;
   const activeMtimeMs = activeMeta?.mtimeMs ?? 0;
 
-  // Reset active sheet index whenever target file changes
+  // Reset ephemeral toolbar/dialog states whenever target file changes
   useEffect(() => {
     setActiveSheetIdx(0);
+    setCopiedPath(false);
+    setCopiedContent(false);
+    setCopyingContent(false);
+    setDeleteConfirmOpen(false);
+    setDeletingMode(null);
+    setDeleteError(null);
   }, [normRel]);
 
   // Request an isolated separate-origin URL from Hub's workspace-preview server for HTML files.
@@ -576,6 +621,7 @@ export function SpaceQuickLookOverlay({
   useEffect(() => {
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (deleteConfirmOpen) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -636,7 +682,16 @@ export function SpaceQuickLookOverlay({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('message', onMessage);
     };
-  }, [activeMeta, canStepPrev, canStepNext, currentIdx, browsableList, onClose, onSelectPath]);
+  }, [
+    activeMeta,
+    canStepPrev,
+    canStepNext,
+    currentIdx,
+    browsableList,
+    deleteConfirmOpen,
+    onClose,
+    onSelectPath,
+  ]);
 
   const fileUrl = activeMeta ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs) : '';
   const downloadUrl = activeMeta
@@ -1054,6 +1109,69 @@ export function SpaceQuickLookOverlay({
             transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
             onClick={(ev) => ev.stopPropagation()}
           >
+            <a
+              href={downloadUrl}
+              download={activeMeta.name}
+              className="hi0-ql-tool-btn"
+              data-tone="primary"
+              data-action="ql-download"
+              style={{ textDecoration: 'none' }}
+            >
+              <Download size={13} aria-hidden="true" />
+              <span>{t('quickLook.download')}</span>
+            </a>
+            {isTextReadableQuickLookFile(activeMeta.name, activeMeta.kind) ? (
+              <button
+                type="button"
+                className="hi0-ql-tool-btn"
+                data-action="ql-copy-content"
+                disabled={copyingContent}
+                onClick={() => {
+                  void (async () => {
+                    if (!activeMeta) return;
+                    setCopyingContent(true);
+                    try {
+                      let rawText: string | null =
+                        docState.path === activeMeta.rel && docState.text !== null
+                          ? docState.text
+                          : activeMeta.kind === 'html' &&
+                              htmlPreview.path === activeMeta.rel &&
+                              htmlPreview.fallbackText !== null
+                            ? htmlPreview.fallbackText
+                            : null;
+                      if (rawText === null) {
+                        const res = await hubFetch(
+                          `/api/space/text?path=${encodeURIComponent(activeMeta.rel)}`,
+                        );
+                        const body = (await res.json().catch(() => null)) as {
+                          ok?: boolean;
+                          content?: string;
+                        } | null;
+                        if (res.ok && body?.ok && typeof body.content === 'string') {
+                          rawText = body.content;
+                        }
+                      }
+                      if (rawText !== null) {
+                        await navigator.clipboard?.writeText(rawText);
+                        setCopiedContent(true);
+                        window.setTimeout(() => setCopiedContent(false), 1400);
+                      }
+                    } catch {
+                      // Non-fatal clipboard failure
+                    } finally {
+                      setCopyingContent(false);
+                    }
+                  })();
+                }}
+              >
+                {copiedContent ? (
+                  <Check size={13} aria-hidden="true" />
+                ) : (
+                  <ClipboardCopy size={13} aria-hidden="true" />
+                )}
+                <span>{copiedContent ? t('common.copied') : t('quickLook.copyContent')}</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className="hi0-ql-tool-btn"
@@ -1083,7 +1201,6 @@ export function SpaceQuickLookOverlay({
               <button
                 type="button"
                 className="hi0-ql-tool-btn"
-                data-tone="primary"
                 onClick={() =>
                   isolatedHtmlUrl
                     ? openQuickLookExternalUrl(isolatedHtmlUrl)
@@ -1094,7 +1211,125 @@ export function SpaceQuickLookOverlay({
                 <span>{t('quickLook.openBrowser')}</span>
               </button>
             ) : null}
+            <button
+              type="button"
+              className="hi0-ql-tool-btn"
+              data-tone="danger"
+              data-action="ql-delete"
+              onClick={() => {
+                setDeleteError(null);
+                setDeleteConfirmOpen(true);
+              }}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              <span>{t('quickLook.delete')}</span>
+            </button>
           </motion.div>
+
+          <Dialog
+            open={deleteConfirmOpen}
+            onOpenChange={(nextOpen) => {
+              if (!deletingMode) {
+                setDeleteConfirmOpen(nextOpen);
+                if (!nextOpen) setDeleteError(null);
+              }
+            }}
+          >
+            <DialogContent
+              title={t('quickLook.deleteDialogTitle')}
+              description={t('quickLook.deleteDialogDescription', { name: activeMeta.title })}
+              closeLabel={t('common.cancel')}
+            >
+              {deleteError ? (
+                <p className="hi0-ql-delete-error" role="alert">
+                  {deleteError}
+                </p>
+              ) : null}
+              <div className="hi0-ql-delete-actions">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={Boolean(deletingMode)}
+                  onClick={() => {
+                    setDeleteConfirmOpen(false);
+                    setDeleteError(null);
+                  }}
+                >
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-action="ql-confirm-remove-gallery"
+                  disabled={Boolean(deletingMode)}
+                  onClick={() => {
+                    void (async () => {
+                      setDeletingMode('gallery');
+                      setDeleteError(null);
+                      try {
+                        const res = await hubFetch(
+                          `/api/outputs?path=${encodeURIComponent(activeMeta.rel)}`,
+                          { method: 'DELETE' },
+                        );
+                        const body = (await res.json().catch(() => null)) as {
+                          ok?: boolean;
+                          error?: string;
+                        } | null;
+                        if (!res.ok || !body?.ok) {
+                          setDeleteError(body?.error || t('quickLook.deleteFailed'));
+                          return;
+                        }
+                        setDeleteConfirmOpen(false);
+                        onOutputDeleted?.(activeMeta.rel, 'gallery');
+                        onClose();
+                      } catch {
+                        setDeleteError(t('quickLook.deleteFailed'));
+                      } finally {
+                        setDeletingMode(null);
+                      }
+                    })();
+                  }}
+                >
+                  {t('quickLook.removeFromGallery')}
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  data-action="ql-confirm-delete-disk"
+                  disabled={Boolean(deletingMode)}
+                  onClick={() => {
+                    void (async () => {
+                      setDeletingMode('disk');
+                      setDeleteError(null);
+                      try {
+                        const res = await hubFetch(
+                          `/api/space/file?path=${encodeURIComponent(activeMeta.rel)}`,
+                          { method: 'DELETE' },
+                        );
+                        const body = (await res.json().catch(() => null)) as {
+                          ok?: boolean;
+                          error?: string;
+                        } | null;
+                        if (!res.ok || !body?.ok) {
+                          setDeleteError(body?.error || t('quickLook.deleteFailed'));
+                          return;
+                        }
+                        setDeleteConfirmOpen(false);
+                        onOutputDeleted?.(activeMeta.rel, 'disk');
+                        onClose();
+                      } catch {
+                        setDeleteError(t('quickLook.deleteFailed'));
+                      } finally {
+                        setDeletingMode(null);
+                      }
+                    })();
+                  }}
+                >
+                  {t('quickLook.deleteFromDisk')}
+                </Button>
+              </div>
+            </DialogContent>
+          </Dialog>
         </motion.div>
       ) : null}
     </AnimatePresence>

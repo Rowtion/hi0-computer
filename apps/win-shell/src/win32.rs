@@ -48,8 +48,8 @@ mod imp {
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
-        LPARAM, LRESULT, WPARAM,
+        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+        INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
     use windows_sys::Win32::Graphics::Dwm::{
@@ -57,7 +57,8 @@ mod imp {
         DWMWCP_ROUND,
     };
     use windows_sys::Win32::Security::Cryptography::{
-        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        BCryptGenRandom, CryptProtectData, CryptUnprotectData, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -317,6 +318,66 @@ mod imp {
             res == IDYES
         }
     }
+
+    pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        unsafe {
+            let mut in_buf = plaintext.to_vec();
+            let in_blob = CRYPT_INTEGER_BLOB {
+                cbData: in_buf.len() as u32,
+                pbData: in_buf.as_mut_ptr(),
+            };
+            let mut out_blob = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: std::ptr::null_mut(),
+            };
+            let ok = CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            );
+            if ok == 0 || out_blob.pbData.is_null() {
+                return Err(format!("CryptProtectData failed (error {})", GetLastError()));
+            }
+            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let protected = slice.to_vec();
+            LocalFree(out_blob.pbData as _);
+            Ok(protected)
+        }
+    }
+
+    pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        unsafe {
+            let mut in_buf = ciphertext.to_vec();
+            let in_blob = CRYPT_INTEGER_BLOB {
+                cbData: in_buf.len() as u32,
+                pbData: in_buf.as_mut_ptr(),
+            };
+            let mut out_blob = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: std::ptr::null_mut(),
+            };
+            let ok = CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            );
+            if ok == 0 || out_blob.pbData.is_null() {
+                return Err(format!("CryptUnprotectData failed (error {})", GetLastError()));
+            }
+            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let plaintext = slice.to_vec();
+            LocalFree(out_blob.pbData as _);
+            Ok(plaintext)
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -374,13 +435,21 @@ mod imp {
     {
         false
     }
+
+    pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        Err("DPAPI is only available on Windows".to_string())
+    }
+
+    pub fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        Err("DPAPI is only available on Windows".to_string())
+    }
 }
 
 #[allow(unused_imports)]
 pub use imp::{
-    apply_window_chrome, detect_system_locale, fill_random_bytes, install_end_session_handler,
-    request_window_attention, set_window_dark_mode, show_error_yes_no_dialog,
-    show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
+    apply_window_chrome, detect_system_locale, dpapi_protect, dpapi_unprotect, fill_random_bytes,
+    install_end_session_handler, request_window_attention, set_window_dark_mode,
+    show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {

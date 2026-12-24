@@ -1,0 +1,159 @@
+export type RuntimeBootstrapPhase =
+  | 'idle'
+  | 'checking'
+  | 'need_container_cli'
+  | 'starting_engine'
+  | 'downloading'
+  | 'verifying'
+  | 'importing'
+  | 'starting_vm'
+  | 'ready'
+  | 'error';
+
+export interface RuntimeBootstrapSnapshot {
+  phase: RuntimeBootstrapPhase;
+  ready: boolean;
+  hostPlatform?: string;
+  runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
+  needsReboot?: boolean;
+  containerCliInstalled?: boolean | null;
+  imagePresent?: boolean | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBps: number;
+  containerDownloadUrl?: string;
+  error: string | null;
+  errorCode?: string | null;
+}
+
+export type BootstrapStartResult =
+  | { ok: true; bootstrap: RuntimeBootstrapSnapshot | null }
+  | { ok: false; error: string };
+
+export interface BootstrapStartResponseLike {
+  ok: boolean;
+  json: () => Promise<unknown>;
+}
+
+export type BootstrapStartFetch = (
+  input: string,
+  init?: RequestInit,
+) => Promise<BootstrapStartResponseLike>;
+
+export interface OnboardingErrorVisibility {
+  isReady: boolean;
+  isError: boolean;
+  errorBarMessage: string | null;
+  hidePrimaryFooterCta: boolean;
+  hideWorkspaceFooter: boolean;
+  showWorkspaceError: boolean;
+}
+
+/**
+ * Parses a POST /api/system/bootstrap/start response.
+ * Requires both HTTP 2xx (`responseOk`) and `{ ok: true }` in the payload.
+ * Accepts VM-only `{ ok: true }` responses that omit `bootstrap`.
+ */
+export function parseBootstrapStartResponse(
+  responseOk: boolean,
+  payload: unknown,
+  fallbackError: string,
+): BootstrapStartResult {
+  const data =
+    payload && typeof payload === 'object'
+      ? (payload as { ok?: unknown; bootstrap?: unknown; error?: unknown })
+      : null;
+
+  if (responseOk && data?.ok === true) {
+    const bootstrap =
+      data.bootstrap && typeof data.bootstrap === 'object'
+        ? (data.bootstrap as RuntimeBootstrapSnapshot)
+        : null;
+    return { ok: true, bootstrap };
+  }
+
+  const rawError = typeof data?.error === 'string' ? data.error.trim() : '';
+  return {
+    ok: false,
+    error: rawError || fallbackError,
+  };
+}
+
+/**
+ * Triggers POST /api/system/bootstrap/start and always resolves to an explicit
+ * result rather than throwing or silently ignoring failed responses.
+ */
+export async function requestBootstrapStart(
+  fetchFn: BootstrapStartFetch,
+  fallbackError: string,
+): Promise<BootstrapStartResult> {
+  try {
+    const res = await fetchFn('/api/system/bootstrap/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ forceRetry: true }),
+    });
+    const payload = await res.json().catch(() => null);
+    return parseBootstrapStartResponse(res.ok, payload, fallbackError);
+  } catch (err) {
+    const rawError = err instanceof Error ? err.message.trim() : '';
+    return {
+      ok: false,
+      error: rawError || fallbackError,
+    };
+  }
+}
+
+/**
+ * Returns true when a polled bootstrap snapshot represents active progress or
+ * readiness and should clear any stale bootstrap start error.
+ */
+export function shouldClearBootstrapStartError(
+  snapshot: Pick<RuntimeBootstrapSnapshot, 'phase' | 'ready'> | null | undefined,
+): boolean {
+  if (!snapshot) return false;
+  if (snapshot.ready || snapshot.phase === 'ready') return true;
+  return (
+    snapshot.phase !== 'idle' &&
+    snapshot.phase !== 'error' &&
+    snapshot.phase !== 'need_container_cli'
+  );
+}
+
+/**
+ * Computes error and footer CTA visibility for onboarding so failed bootstrap
+ * start or retry attempts always keep an error message and action button visible.
+ */
+export function computeOnboardingErrorVisibility(input: {
+  reconfigureMode: boolean;
+  confirmed: boolean;
+  bootstrap: Pick<RuntimeBootstrapSnapshot, 'phase' | 'ready' | 'error'> | null;
+  bootstrapStartError: string | null;
+  wsError: string | null;
+  setupStep: string;
+}): OnboardingErrorVisibility {
+  const { reconfigureMode, confirmed, bootstrap, bootstrapStartError, wsError, setupStep } = input;
+  const isReady =
+    reconfigureMode || (confirmed && Boolean(bootstrap?.ready || bootstrap?.phase === 'ready'));
+  const isError =
+    !reconfigureMode &&
+    confirmed &&
+    !isReady &&
+    (bootstrap?.phase === 'error' || Boolean(bootstrapStartError));
+  const errorBarMessage = isError ? (bootstrapStartError ?? bootstrap?.error ?? null) : null;
+  const hidePrimaryFooterCta =
+    (confirmed && !isReady && !isError) ||
+    (isReady && setupStep !== 'byo-agent' && setupStep !== 'byo-agent-handoff');
+  const hideWorkspaceFooter = confirmed;
+  const showWorkspaceError = !isReady && !hideWorkspaceFooter && Boolean(wsError);
+
+  return {
+    isReady,
+    isError,
+    errorBarMessage,
+    hidePrimaryFooterCta,
+    hideWorkspaceFooter,
+    showWorkspaceError,
+  };
+}
