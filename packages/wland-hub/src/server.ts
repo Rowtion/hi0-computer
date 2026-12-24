@@ -3061,7 +3061,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           manifestUrl: safeManifestUrl,
           forceRetry: body?.forceRetry !== false,
         })
-        .catch(() => null);
+        .catch((err) => {
+          console.error('[hi0-hub] Unexpected runtime bootstrap rejection:', err);
+        });
       // Warm up pinned Chrome for Testing in parallel with container image bootstrap
       void options.cftInstaller?.ensureInstalled().catch(() => null);
       sendJson(res, 200, { ok: true, bootstrap: options.bootstrap.getSnapshot() });
