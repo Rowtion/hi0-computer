@@ -1,4 +1,13 @@
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { deflateSync, inflateSync } from 'node:zlib';
+import {
+  cropRgbaImage,
+  encodeJPEG,
+  type CropRegion,
+  type RgbaBufferImage,
+} from './image-codec.js';
 
 export const REDACTED_VALUE = '[redacted]';
 
@@ -592,4 +601,377 @@ export function encodeRgbaToPng(image: {
     makePngChunk('IDAT', compressed),
     makePngChunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+function clampRedactRects(
+  width: number,
+  height: number,
+  regions: readonly RedactRect[],
+  pad: number,
+): Array<{ x0: number; y0: number; x1: number; y1: number }> {
+  const clampedRects: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+  for (const r of regions) {
+    if (
+      !Number.isFinite(r.x) ||
+      !Number.isFinite(r.y) ||
+      !Number.isFinite(r.width) ||
+      !Number.isFinite(r.height)
+    ) {
+      continue;
+    }
+    if (r.width <= 0 || r.height <= 0) continue;
+    const x0 = Math.max(0, Math.floor(r.x) - pad);
+    const y0 = Math.max(0, Math.floor(r.y) - pad);
+    const x1 = Math.min(width, Math.ceil(r.x + r.width) + pad);
+    const y1 = Math.min(height, Math.ceil(r.y + r.height) + pad);
+    if (x1 > x0 && y1 > y0) {
+      clampedRects.push({ x0, y0, x1, y1 });
+    }
+  }
+  return clampedRects;
+}
+
+/**
+ * Masks sensitive rectangles directly in-place on an RGBA image buffer.
+ * Returns the number of overlapping rectangles masked.
+ */
+function maskRgbaRegions(
+  image: RgbaBufferImage,
+  regions: readonly RedactRect[],
+  options: { pad?: number } = {},
+): number {
+  if (regions.length === 0) return 0;
+  const { width, height, data } = image;
+  const pad = Math.max(0, Math.round(options.pad ?? 2));
+  const clampedRects = clampRedactRects(width, height, regions, pad);
+  if (clampedRects.length === 0) return 0;
+
+  const stride = width * 4;
+  for (const rect of clampedRects) {
+    const rw = rect.x1 - rect.x0;
+    const rh = rect.y1 - rect.y0;
+    const barY0 = rect.y0 + Math.floor(rh / 2) - 1;
+    const barY1 = Math.min(rect.y1 - 2, barY0 + 2);
+    const barX0 = rect.x0 + Math.max(4, Math.floor(rw * 0.25));
+    const barX1 = rect.x1 - Math.max(4, Math.floor(rw * 0.25));
+    for (let y = rect.y0; y < rect.y1; y += 1) {
+      const isBorderY = y === rect.y0 || y === rect.y1 - 1;
+      for (let x = rect.x0; x < rect.x1; x += 1) {
+        const isBorder = isBorderY || x === rect.x0 || x === rect.x1 - 1;
+        const idx = y * stride + x * 4;
+        if (isBorder) {
+          data[idx] = 51;
+          data[idx + 1] = 65;
+          data[idx + 2] = 85;
+          data[idx + 3] = 255;
+        } else if (rw >= 16 && rh >= 10 && y >= barY0 && y <= barY1 && x >= barX0 && x <= barX1) {
+          data[idx] = 100;
+          data[idx + 1] = 116;
+          data[idx + 2] = 139;
+          data[idx + 3] = 255;
+        } else {
+          data[idx] = 17;
+          data[idx + 1] = 24;
+          data[idx + 2] = 39;
+          data[idx + 3] = 255;
+        }
+      }
+    }
+  }
+  return clampedRects.length;
+}
+
+export interface RedactAndCropPngOptions {
+  regions?: readonly RedactRect[];
+  pad?: number;
+  cropRegion: CropRegion;
+  viewport?: { width: number; height: number };
+  outputFormat: 'png' | 'jpeg';
+  quality?: number;
+}
+
+export interface RedactAndCropPngResult {
+  data: Buffer;
+  format: 'png' | 'jpeg';
+  redactedCount: number;
+}
+
+/**
+ * Synchronous single-pass PNG decode -> RGBA redaction -> region crop -> PNG/JPEG encode.
+ * Always preserves PNG output whenever `redactedCount > 0`, even if JPEG was requested.
+ */
+export function redactAndCropPngSync(
+  png: Buffer,
+  options: RedactAndCropPngOptions,
+): RedactAndCropPngResult {
+  const decoded = decodePngToRgba(png);
+  if (!decoded) {
+    return { data: png, format: 'png', redactedCount: 0 };
+  }
+  const regions = options.regions ?? [];
+  const redactedCount =
+    regions.length > 0 ? maskRgbaRegions(decoded, regions, { pad: options.pad }) : 0;
+
+  const vp = options.viewport;
+  const scaleX = vp && vp.width > 0 ? decoded.width / vp.width : 1;
+  const scaleY = vp && vp.height > 0 ? decoded.height / vp.height : 1;
+  const { image: cropped } = cropRgbaImage(decoded, {
+    x: options.cropRegion.x * scaleX,
+    y: options.cropRegion.y * scaleY,
+    width: options.cropRegion.width * scaleX,
+    height: options.cropRegion.height * scaleY,
+  });
+
+  if (options.outputFormat === 'png' || redactedCount > 0) {
+    return {
+      data: encodeRgbaToPng(cropped),
+      format: 'png',
+      redactedCount,
+    };
+  }
+  return {
+    data: encodeJPEG(cropped, options.quality ?? 82),
+    format: 'jpeg',
+    redactedCount,
+  };
+}
+
+interface PngWorkerReply {
+  id: number;
+  ok: boolean;
+  buffer?: ArrayBuffer;
+  format?: 'png' | 'jpeg';
+  redactedCount?: number;
+  error?: string;
+}
+
+let pngWorker: Worker | null = null;
+let pngWorkerSeq = 0;
+let pngWorkerIdleTimer: ReturnType<typeof setTimeout> | null = null;
+const pngWorkerPending = new Map<
+  number,
+  {
+    resolve: (reply: { buffer: ArrayBuffer; format?: 'png' | 'jpeg'; redactedCount: number }) => void;
+    reject: (err: Error) => void;
+  }
+>();
+
+function resolvePngWorkerUrl(): URL | null {
+  try {
+    const sibling = new URL('./png-worker.js', import.meta.url);
+    if (existsSync(fileURLToPath(sibling))) {
+      return sibling;
+    }
+    const compiled = new URL('../dist/png-worker.js', import.meta.url);
+    if (existsSync(fileURLToPath(compiled))) {
+      return compiled;
+    }
+  } catch {
+    // Ignore non-file URLs
+  }
+  return null;
+}
+
+function teardownPngWorker(err?: Error): void {
+  if (pngWorkerIdleTimer) {
+    clearTimeout(pngWorkerIdleTimer);
+    pngWorkerIdleTimer = null;
+  }
+  const w = pngWorker;
+  pngWorker = null;
+  if (w) {
+    void w.terminate().catch(() => null);
+  }
+  if (err) {
+    for (const entry of pngWorkerPending.values()) {
+      entry.reject(err);
+    }
+    pngWorkerPending.clear();
+  }
+}
+
+function schedulePngWorkerIdle(): void {
+  if (pngWorkerIdleTimer) {
+    clearTimeout(pngWorkerIdleTimer);
+    pngWorkerIdleTimer = null;
+  }
+  if (!pngWorker || pngWorkerPending.size > 0) return;
+  pngWorker.unref();
+  pngWorkerIdleTimer = setTimeout(() => {
+    if (pngWorkerPending.size === 0) {
+      teardownPngWorker();
+    }
+  }, 30_000);
+  pngWorkerIdleTimer.unref();
+}
+
+export function shutdownPngWorker(): void {
+  teardownPngWorker(new Error('PNG worker shut down'));
+}
+
+function getOrSpawnPngWorker(workerUrl: URL): Worker {
+  if (!pngWorker) {
+    const w = new Worker(workerUrl);
+    w.on('message', (msg: PngWorkerReply) => {
+      const entry = pngWorkerPending.get(msg.id);
+      if (!entry) return;
+      pngWorkerPending.delete(msg.id);
+      schedulePngWorkerIdle();
+      if (msg.ok && msg.buffer) {
+        entry.resolve({
+          buffer: msg.buffer,
+          format: msg.format,
+          redactedCount: msg.redactedCount ?? 0,
+        });
+      } else {
+        entry.reject(new Error(msg.error || 'PNG worker failed'));
+      }
+    });
+    w.on('error', (err) => {
+      if (pngWorker === w) {
+        teardownPngWorker(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    w.on('exit', (code) => {
+      if (pngWorker === w) {
+        teardownPngWorker(new Error(`PNG worker exited (code ${code})`));
+      }
+    });
+    pngWorker = w;
+  }
+  if (pngWorkerIdleTimer) {
+    clearTimeout(pngWorkerIdleTimer);
+    pngWorkerIdleTimer = null;
+  }
+  pngWorker.ref();
+  return pngWorker;
+}
+
+function clonePlainRegions(regions: readonly RedactRect[]): RedactRect[] {
+  return regions.map((r) => ({
+    x: r.x,
+    y: r.y,
+    width: r.width,
+    height: r.height,
+  }));
+}
+
+/**
+ * Off-main-thread PNG redaction via a lazily-spawned Node `worker_threads` worker so
+ * synchronous inflateSync/scanline-unfilter/deflateSync never stalls the 120 FPS DisplayMux loop.
+ * Transparently falls back to synchronous `redactPngRegions` if the compiled worker script is unavailable.
+ */
+export async function redactPngRegionsAsync(
+  png: Buffer,
+  regions: readonly RedactRect[],
+  options: { pad?: number } = {},
+): Promise<{ png: Buffer; redactedCount: number }> {
+  if (regions.length === 0 || png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
+    return { png, redactedCount: 0 };
+  }
+  const workerUrl = resolvePngWorkerUrl();
+  if (!workerUrl) {
+    return redactPngRegions(png, regions, options);
+  }
+  try {
+    const w = getOrSpawnPngWorker(workerUrl);
+    const id = ++pngWorkerSeq;
+    const copy = new Uint8Array(png.byteLength);
+    copy.set(png);
+    const reply = await new Promise<{
+      buffer: ArrayBuffer;
+      format?: 'png' | 'jpeg';
+      redactedCount: number;
+    }>((resolve, reject) => {
+      pngWorkerPending.set(id, { resolve, reject });
+      try {
+        w.postMessage(
+          {
+            id,
+            op: 'redact',
+            buffer: copy.buffer,
+            regions: clonePlainRegions(regions),
+            pad: options.pad,
+          },
+          [copy.buffer],
+        );
+      } catch (err) {
+        pngWorkerPending.delete(id);
+        schedulePngWorkerIdle();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    return {
+      png: Buffer.from(reply.buffer),
+      redactedCount: reply.redactedCount,
+    };
+  } catch {
+    return redactPngRegions(png, regions, options);
+  }
+}
+
+/**
+ * Off-main-thread fused PNG decode -> RGBA redaction -> region crop -> PNG/JPEG encode.
+ * Avoids double inflate/deflate on redacted CDP region crops and keeps the main event loop free.
+ * Transparently falls back to `redactAndCropPngSync` if the compiled worker script is unavailable.
+ */
+export async function redactAndCropPngAsync(
+  png: Buffer,
+  options: RedactAndCropPngOptions,
+): Promise<RedactAndCropPngResult> {
+  if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
+    return { data: png, format: 'png', redactedCount: 0 };
+  }
+  const workerUrl = resolvePngWorkerUrl();
+  if (!workerUrl) {
+    return redactAndCropPngSync(png, options);
+  }
+  try {
+    const w = getOrSpawnPngWorker(workerUrl);
+    const id = ++pngWorkerSeq;
+    const copy = new Uint8Array(png.byteLength);
+    copy.set(png);
+    const regions = options.regions ?? [];
+    const reply = await new Promise<{
+      buffer: ArrayBuffer;
+      format?: 'png' | 'jpeg';
+      redactedCount: number;
+    }>((resolve, reject) => {
+      pngWorkerPending.set(id, { resolve, reject });
+      try {
+        w.postMessage(
+          {
+            id,
+            op: 'redactAndCrop',
+            buffer: copy.buffer,
+            regions: clonePlainRegions(regions),
+            pad: options.pad,
+            cropRegion: {
+              x: options.cropRegion.x,
+              y: options.cropRegion.y,
+              width: options.cropRegion.width,
+              height: options.cropRegion.height,
+            },
+            viewport: options.viewport
+              ? { width: options.viewport.width, height: options.viewport.height }
+              : undefined,
+            outputFormat: options.outputFormat,
+            quality: options.quality,
+          },
+          [copy.buffer],
+        );
+      } catch (err) {
+        pngWorkerPending.delete(id);
+        schedulePngWorkerIdle();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    return {
+      data: Buffer.from(reply.buffer),
+      format: reply.format ?? 'png',
+      redactedCount: reply.redactedCount,
+    };
+  } catch {
+    return redactAndCropPngSync(png, options);
+  }
 }
