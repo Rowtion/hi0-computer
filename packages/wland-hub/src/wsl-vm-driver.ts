@@ -422,14 +422,16 @@ export function buildWslInstallPowerShellScript(options: {
     '    $method = "existing-wsl-service"',
     '  }',
     '',
-    '  if (-not $kernelOk -and $preDownloadedMsi.Length -gt 0 -and (Test-Path $preDownloadedMsi)) {',
+    '  if (-not $kernelOk -and $preDownloadedMsi.Length -gt 0 -and (Test-Path -LiteralPath $preDownloadedMsi)) {',
     '    try {',
-    '      Add-Log ("==> Verifying pre-downloaded WSL 2 MSI: " + $preDownloadedMsi)',
-    '      $actualHash = (Get-FileHash -Path $preDownloadedMsi -Algorithm SHA256).Hash.ToLowerInvariant()',
+    '      Add-Log ("==> Staging and verifying pre-downloaded WSL 2 MSI: " + $preDownloadedMsi)',
+    '      Copy-Item -LiteralPath $preDownloadedMsi -Destination $msiPath -Force -ErrorAction Stop',
+    '      $actualHash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()',
     '      if ($actualHash -ne $modernMsiSha256.ToLowerInvariant()) {',
     '        Add-Log ("Pre-downloaded MSI SHA-256 mismatch: " + $actualHash)',
     '      } else {',
-    '        $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $preDownloadedMsi + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '        $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
+    '        $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '        $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '        Add-Log ("pre-downloaded WSL msiexec exit code: " + $mCode)',
     '        if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -443,6 +445,8 @@ export function buildWslInstallPowerShellScript(options: {
     '    } catch {',
     '      Add-Log ("Pre-downloaded WSL MSI install failed: " + $_.Exception.Message)',
     '      $finalCode = 1',
+    '    } finally {',
+    '      if (Test-Path -LiteralPath $msiPath) { Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue }',
     '    }',
     '  }',
     '',
@@ -451,13 +455,14 @@ export function buildWslInstallPowerShellScript(options: {
     '      Add-Log ("==> Downloading official Microsoft WSL 2 MSI: " + $url)',
     '      if (Download-FileFast $url $msiPath) {',
     '        try {',
-    '          $actualHash = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()',
+    '          $actualHash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()',
     '          if ($actualHash -ne $modernMsiSha256.ToLowerInvariant()) {',
     '            Add-Log ("SHA-256 mismatch for " + $url + ": " + $actualHash)',
-    '            Remove-Item -Force $msiPath -ErrorAction SilentlyContinue',
+    '            Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue',
     '            continue',
     '          }',
-    '          $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
+    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
     '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
     '          Add-Log ("modern WSL msiexec exit code: " + $mCode)',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
@@ -1333,17 +1338,18 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   ): GuestExecSpec {
     const requestedUser = options?.user ?? 'root';
     const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
+    const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
     const args = [
       '-d',
       this.distroName,
       '-u',
       'root',
       '--cd',
-      options?.cwd || '/workspace',
+      options?.cwd || defaultCwd,
       '--',
     ];
     if (targetUser === 'root') {
-      args.push('python3', ...pythonArgs);
+      args.push('python3', '-I', ...pythonArgs);
     } else {
       args.push(...buildWslCgroupCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }

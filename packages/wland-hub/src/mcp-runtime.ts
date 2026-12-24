@@ -1,5 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, posix } from 'node:path';
+import { posix } from 'node:path';
 import {
   formatNodeRef,
   parseNodeRef,
@@ -22,14 +21,13 @@ import {
 } from './compact-snapshot.js';
 import { resolveCdpEditCommands } from './host-browser-manager.js';
 import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
-import { cropRgbaImage, encodeJPEGAsync, type CropRegion } from './image-codec.js';
+import type { CropRegion } from './image-codec.js';
 import type { McpAppHostProfile } from './mcp-app.js';
 import {
-  decodePngToRgba,
-  encodeRgbaToPng,
   isSensitiveFieldMeta,
   REDACTED_VALUE,
-  redactPngRegions,
+  redactAndCropPngAsync,
+  redactPngRegionsAsync,
   redactSecretText,
   type RedactRect,
 } from './redaction.js';
@@ -61,7 +59,7 @@ import {
   resolveSafeWorkspacePath,
 } from './runtime/workspace-files-engine.js';
 import { expandWindowAppNeedles, type ShadowCompositor } from './shadow-compositor.js';
-import type { LinkedHostFolder } from './space-config.js';
+import { writeWorkspaceSubpathNoSymlink, type LinkedHostFolder } from './space-config.js';
 import type {
   AtspiActResult,
   AtspiAppInfo,
@@ -1356,15 +1354,22 @@ export function createMcpRuntime(options: {
     const wsRoot = await resolveWorkspaceRoot();
     const raw = saveAs.trim();
     const isAbsoluteWorkspace = raw === '/workspace' || raw.startsWith('/workspace/');
-    const baseDir = isAbsoluteWorkspace ? wsRoot : join(wsRoot, 'out');
     const rel = isAbsoluteWorkspace ? raw.replace(/^\/workspace\/?/, '') : raw.replace(/^\/+/, '');
     if (!rel) {
       throw new Error('saveAs must include a filename');
     }
-    const targetPath = resolveSafeWorkspacePath(baseDir, rel);
-    mkdirSync(dirname(targetPath), { recursive: true });
-    writeFileSync(targetPath, png);
-    return isAbsoluteWorkspace ? `/workspace/${rel}` : `/workspace/out/${rel}`;
+    const normalizedRel = rel.replace(/\\/g, '/');
+    const workspaceRel = isAbsoluteWorkspace ? normalizedRel : `out/${normalizedRel}`;
+    const segments = workspaceRel.split('/');
+    if (
+      segments.length === 0 ||
+      segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.includes('\0'))
+    ) {
+      throw new Error(`Invalid saveAs path: ${saveAs}`);
+    }
+    resolveSafeWorkspacePath(wsRoot, workspaceRel);
+    writeWorkspaceSubpathNoSymlink(wsRoot, segments, png);
+    return `/workspace/${segments.join('/')}`;
   }
 
   async function dispatchCdpKey(
@@ -1618,7 +1623,7 @@ export function createMcpRuntime(options: {
       let redactedCount = 0;
       if (maskRects.length > 0) {
         const raw = await shadow.screenshotPng(winRef);
-        const redacted = redactPngRegions(raw.png, maskRects);
+        const redacted = await redactPngRegionsAsync(raw.png, maskRects);
         shotData = redacted.png;
         shotMime = 'image/png';
         shotWidth = raw.width;
@@ -4132,7 +4137,7 @@ export function createMcpRuntime(options: {
             let redactedCount = 0;
             if (shadowMaskRects.length > 0 && !region) {
               const raw = await shadow.screenshotPng(winRef);
-              const redacted = redactPngRegions(raw.png, shadowMaskRects);
+              const redacted = await redactPngRegionsAsync(raw.png, shadowMaskRects);
               finalData = redacted.png;
               finalMime = 'image/png';
               finalWidth = raw.width;
@@ -4160,7 +4165,7 @@ export function createMcpRuntime(options: {
                       height: r.height,
                     }))
                   : shadowMaskRects;
-                const redacted = redactPngRegions(finalData, adjRects);
+                const redacted = await redactPngRegionsAsync(finalData, adjRects);
                 finalData = redacted.png;
                 redactedCount = redacted.redactedCount;
               }
@@ -4258,8 +4263,20 @@ export function createMcpRuntime(options: {
         const cdpSensitiveRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval!.value.sensitiveRects
           : [];
+        const vp = vpEval?.value && vpEval.value.width > 0 ? vpEval.value : undefined;
         let redactedCount = 0;
-        if (cdpSensitiveRects.length > 0) {
+        if (useLocalRegionCrop && cdpRegion) {
+          const processed = await redactAndCropPngAsync(finalImgBuf, {
+            regions: cdpSensitiveRects,
+            cropRegion: cdpRegion,
+            viewport: vp ? { width: vp.width, height: vp.height } : undefined,
+            outputFormat: cdpWantsPng ? 'png' : 'jpeg',
+            quality: cdpQuality,
+          });
+          finalImgBuf = processed.data;
+          cdpFinalFormat = processed.format;
+          redactedCount = processed.redactedCount;
+        } else if (cdpSensitiveRects.length > 0) {
           // Ensure PNG bytes when redacting sensitive inputs so pixel masking is exact
           let rawPngBuf = finalImgBuf;
           if (cdpFinalFormat !== 'png') {
@@ -4281,30 +4298,9 @@ export function createMcpRuntime(options: {
             }
           }
           if (cdpFinalFormat === 'png') {
-            const redacted = redactPngRegions(rawPngBuf, cdpSensitiveRects);
+            const redacted = await redactPngRegionsAsync(rawPngBuf, cdpSensitiveRects);
             finalImgBuf = redacted.png;
             redactedCount = redacted.redactedCount;
-          }
-        }
-        const vp = vpEval?.value && vpEval.value.width > 0 ? vpEval.value : undefined;
-        if (useLocalRegionCrop && cdpRegion) {
-          const decoded = decodePngToRgba(finalImgBuf);
-          if (decoded) {
-            const scaleX = vp && vp.width > 0 ? decoded.width / vp.width : 1;
-            const scaleY = vp && vp.height > 0 ? decoded.height / vp.height : 1;
-            const { image: cropped } = cropRgbaImage(decoded, {
-              x: cdpRegion.x * scaleX,
-              y: cdpRegion.y * scaleY,
-              width: cdpRegion.width * scaleX,
-              height: cdpRegion.height * scaleY,
-            });
-            if (cdpWantsPng || redactedCount > 0) {
-              finalImgBuf = encodeRgbaToPng(cropped);
-              cdpFinalFormat = 'png';
-            } else {
-              finalImgBuf = await encodeJPEGAsync(cropped, cdpQuality);
-              cdpFinalFormat = 'jpeg';
-            }
           }
         }
         const savedPath = rawCdpSaveAs ? await saveOutPng(finalImgBuf, rawCdpSaveAs) : undefined;

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -14,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import WebSocket from 'ws';
 import {
   MacAppUpdater,
@@ -26,9 +28,12 @@ import {
 } from '../src/host-browser-routes.js';
 import { HostMcpRegistry } from '../src/host-mcp.js';
 import { OBSERVE_EXPRESSION } from '../src/runtime/cdp-dom-engine.js';
+import { executeWorkspaceFilesTool } from '../src/runtime/workspace-files-engine.js';
 import { createHubServer } from '../src/server.js';
 import {
   resolveSafeSpacePath,
+  safeCopyNoFollow,
+  safeMkdirNoFollow,
   safeReadFileNoFollow,
   safeWriteFileNoFollow,
 } from '../src/space-config.js';
@@ -791,10 +796,11 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
     rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  // 3. WSL install script pins Win10 MSI SHA-256 + Microsoft Authenticode, and elevated launcher stages in SystemRoot\Temp with SHA-256 verification
+  // 3. WSL install script pins Win10 MSI SHA-256 + Microsoft Authenticode, stages pre-downloaded MSI in SystemRoot\Temp before hashing/executing, and elevated launcher stages in SystemRoot\Temp with SHA-256 verification
   const script = buildWslInstallPowerShellScript({
     resultPath: 'C:\\Windows\\Temp\\hi0-wsl-res.json',
     msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-kernel.msi',
+    preDownloadedMsiPath: 'C:\\Users\\Alice\\AppData\\Local\\Hi0\\downloads\\wsl-2.7.14.0-x64.msi',
   });
   assert.ok(script.includes('SystemRoot'));
   assert.ok(script.includes('Get-AuthenticodeSignature'));
@@ -802,6 +808,19 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
   for (const hash of WSL2_KERNEL_UPDATE_MSI_ALLOWED_SHA256) {
     assert.ok(script.toLowerCase().includes(hash.toLowerCase()));
   }
+  const preSectionMatch = script.match(
+    /if\s*\(-not\s+\$kernelOk\s+-and\s+\$preDownloadedMsi\.Length\s+-gt\s+0[\s\S]*?(?=if\s*\(-not\s+\$kernelOk\)\s*\{)/,
+  );
+  assert.ok(preSectionMatch, 'Expected pre-downloaded MSI section in WSL install script');
+  const preSection = preSectionMatch[0];
+  assert.match(preSection, /Copy-Item[^\r\n]*\$preDownloadedMsi[^\r\n]*\$msiPath\b/);
+  assert.match(preSection, /Get-FileHash\s+-(?:Literal)?Path\s+\$msiPath\b/);
+  assert.doesNotMatch(preSection, /Get-FileHash[^\r\n]*\$preDownloadedMsi\b/);
+  assert.match(preSection, /Join-Path\s+\$env:SystemRoot\s+"System32\\msiexec\.exe"/);
+  assert.match(preSection, /Start-Process[^\r\n]*\$msiExecBin[^\r\n]*\$msiPath\b/);
+  assert.doesNotMatch(preSection, /Start-Process[^\r\n]*\$preDownloadedMsi\b/);
+  assert.match(preSection, /finally\s*\{[\s\S]*Remove-Item[^\r\n]*\$msiPath\b/);
+  assert.doesNotMatch(script, /Start-Process\s+-FilePath\s+"msiexec\.exe"/);
   const wslDriverSrc = readFileSync(fileURLToPath(new URL('../src/wsl-vm-driver.ts', import.meta.url)), 'utf8');
   assert.ok(wslDriverSrc.includes('%SystemRoot%\\Temp'));
 });
@@ -913,6 +932,234 @@ test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config', () => {
     assert.throws(() => safeReadFileNoFollow(join(root, 'link.txt')), /ELOOP|symlink|symbolic link/i);
     assert.throws(() => safeWriteFileNoFollow(join(root, 'link.txt'), 'pwn'), /ELOOP|symlink|symbolic link/i);
     assert.equal(safeReadFileNoFollow(join(root, 'good.txt')).data.toString('utf8'), 'INSIDE_DATA');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-7b: safeMkdirNoFollow, safeWriteFileNoFollow, and executeWorkspaceFilesTool enforce boundary roots and reject symlinked ancestors (including concurrent symlink swaps)', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-boundary-'));
+  const wsDir = join(tmpDir, 'ws');
+  const outsideDir = join(tmpDir, 'outside');
+  const linkedWritableDir = join(tmpDir, 'linked-rw');
+  const linkedReadOnlyDir = join(tmpDir, 'linked-ro');
+  mkdirSync(wsDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(join(outsideDir, 'existing_sub'), { recursive: true });
+  mkdirSync(linkedWritableDir, { recursive: true });
+  mkdirSync(linkedReadOnlyDir, { recursive: true });
+
+  const makeOk = <T>(data: T) => ({ ok: true as const, data });
+  const makeFail = (code: string, message: string) => ({
+    ok: false as const,
+    error: { code, message },
+  });
+
+  try {
+    // 1. safeMkdirNoFollow without boundaryRoot must reject symlinked ancestor (ELOOP)
+    symlinkSync(outsideDir, join(wsDir, 'link_out'));
+    assert.throws(
+      () => safeMkdirNoFollow(join(wsDir, 'link_out', 'canary_subdir')),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    assert.throws(
+      () => safeMkdirNoFollow(join(wsDir, 'link_out', 'existing_sub', 'canary_nested')),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    // And with boundaryRoot, both symlinked ancestors and out-of-root paths are rejected
+    assert.throws(
+      () => safeMkdirNoFollow(join(wsDir, 'link_out', 'canary_with_root'), wsDir),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    assert.throws(
+      () => safeMkdirNoFollow(join(outsideDir, 'escaped_dir'), wsDir),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
+    );
+    assert.deepEqual(readdirSync(outsideDir), ['existing_sub']);
+    assert.deepEqual(readdirSync(join(outsideDir, 'existing_sub')), []);
+
+    // 2. safeWriteFileNoFollow with boundaryRoot rejects symlinked ancestors & escapes for overwrite and append
+    assert.throws(
+      () => safeWriteFileNoFollow(join(wsDir, 'link_out', 'pwn.txt'), Buffer.from('x'), { boundaryRoot: wsDir }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    assert.throws(
+      () =>
+        safeWriteFileNoFollow(join(wsDir, 'link_out', 'pwn-append.txt'), Buffer.from('x'), {
+          append: true,
+          boundaryRoot: wsDir,
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    assert.throws(
+      () => safeWriteFileNoFollow(join(outsideDir, 'escaped.txt'), Buffer.from('x'), { boundaryRoot: wsDir }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
+    );
+    assert.throws(
+      () =>
+        safeWriteFileNoFollow(join(outsideDir, 'escaped-append.txt'), Buffer.from('x'), {
+          append: true,
+          boundaryRoot: wsDir,
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
+    );
+    assert.deepEqual(readdirSync(outsideDir), ['existing_sub']);
+
+    // 3. safeCopyNoFollow with destBoundaryRoot rejects symlinked destination ancestor
+    const singleSrc = join(wsDir, 'single.txt');
+    writeFileSync(singleSrc, 'hello');
+    assert.throws(
+      () => safeCopyNoFollow(singleSrc, join(wsDir, 'link_out', 'copied.txt'), { destBoundaryRoot: wsDir }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    assert.deepEqual(readdirSync(outsideDir), ['existing_sub']);
+
+    // 4. executeWorkspaceFilesTool legitimate mutations in Space root & writable linked folder, while read-only linked folder stays blocked
+    const linkedFolders = [
+      {
+        id: 'rw',
+        name: 'Writable',
+        hostPath: linkedWritableDir,
+        mountName: 'rw',
+        addedAt: new Date().toISOString(),
+      },
+      {
+        id: 'ro',
+        name: 'ReadOnly',
+        hostPath: linkedReadOnlyDir,
+        mountName: 'ro',
+        readOnly: true,
+        addedAt: new Date().toISOString(),
+      },
+    ];
+
+    const mkRes = await executeWorkspaceFilesTool({
+      wsRoot: wsDir,
+      input: { action: 'mkdir', path: 'projects/rw/sub' },
+      linkedFolders,
+      makeOk,
+      makeFail: makeFail as never,
+    });
+    assert.equal(mkRes.ok, true);
+
+    const wrRes = await executeWorkspaceFilesTool({
+      wsRoot: wsDir,
+      input: { action: 'write', path: 'projects/rw/sub/note.txt', content: 'line1\n' },
+      linkedFolders,
+      makeOk,
+      makeFail: makeFail as never,
+    });
+    assert.equal(wrRes.ok, true);
+
+    const appRes = await executeWorkspaceFilesTool({
+      wsRoot: wsDir,
+      input: { action: 'write', path: 'projects/rw/sub/note.txt', content: 'line2\n', append: true },
+      linkedFolders,
+      makeOk,
+      makeFail: makeFail as never,
+    });
+    assert.equal(appRes.ok, true);
+    assert.equal(readFileSync(join(linkedWritableDir, 'sub', 'note.txt'), 'utf8'), 'line1\nline2\n');
+
+    const edRes = await executeWorkspaceFilesTool({
+      wsRoot: wsDir,
+      input: {
+        action: 'edit',
+        path: 'projects/rw/sub/note.txt',
+        edits: [{ oldText: 'line2', newText: 'line2-edited' }],
+      },
+      linkedFolders,
+      makeOk,
+      makeFail: makeFail as never,
+    });
+    assert.equal(edRes.ok, true);
+    assert.equal(readFileSync(join(linkedWritableDir, 'sub', 'note.txt'), 'utf8'), 'line1\nline2-edited\n');
+
+    const roWrite = await executeWorkspaceFilesTool({
+      wsRoot: wsDir,
+      input: { action: 'write', path: 'projects/ro/blocked.txt', content: 'nope' },
+      linkedFolders,
+      makeOk,
+      makeFail: makeFail as never,
+    });
+    assert.equal(roWrite.ok, false);
+    assert.deepEqual(readdirSync(linkedReadOnlyDir), []);
+
+    // 5. executeWorkspaceFilesTool rejects concurrent mid-copy symlink swap of dst -> outsideDir
+    const raceOutsideDir = join(tmpDir, 'race-outside');
+    mkdirSync(raceOutsideDir, { recursive: true });
+    const srcDir = join(wsDir, 'src');
+    mkdirSync(srcDir, { recursive: true });
+    for (let i = 0; i < 40; i += 1) {
+      const sub = join(srcDir, `dir_${i}`);
+      mkdirSync(sub, { recursive: true });
+      writeFileSync(join(sub, 'file.txt'), `payload-${i}`);
+    }
+
+    const dstPath = join(wsDir, 'dst');
+    const stopFlag = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(
+      `
+      const { workerData } = require('node:worker_threads');
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { dstPath, outsideDir, stopFlag } = workerData;
+      const arr = new Int32Array(stopFlag);
+      const tmpLink = dstPath + '.swaplink';
+      while (Atomics.load(arr, 0) === 0) {
+        try {
+          fs.rmSync(dstPath, { recursive: true, force: true });
+          fs.symlinkSync(outsideDir, dstPath);
+        } catch {}
+        try {
+          fs.rmSync(tmpLink, { force: true });
+        } catch {}
+      }
+      `,
+      {
+        eval: true,
+        workerData: { dstPath, outsideDir: raceOutsideDir, stopFlag: stopFlag.buffer },
+      },
+    );
+
+    try {
+      let sawRejection = false;
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        try {
+          rmSync(dstPath, { recursive: true, force: true });
+        } catch {
+          // ignore race with worker
+        }
+        try {
+          await executeWorkspaceFilesTool({
+            wsRoot: wsDir,
+            input: { action: 'copy', path: 'src', destPath: 'dst' },
+            linkedFolders: [],
+            makeOk,
+            makeFail: makeFail as never,
+          });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          const msg = (err as Error)?.message ?? '';
+          assert.ok(
+            code === 'ELOOP' ||
+              code === 'EACCES' ||
+              code === 'ENOENT' ||
+              code === 'EINVAL' ||
+              code === 'ENOTDIR' ||
+              /symlink|escape|outside/i.test(msg),
+            `Unexpected error during concurrent symlink swap: ${code ?? ''} ${msg}`,
+          );
+          sawRejection = true;
+        }
+        // Regardless of timing, zero entries may ever be created in raceOutsideDir
+        assert.deepEqual(readdirSync(raceOutsideDir), []);
+      }
+      assert.equal(sawRejection, true, 'Expected concurrent symlink swapper to trigger at least one rejection');
+    } finally {
+      Atomics.store(stopFlag, 0, 1);
+      await worker.terminate();
+    }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

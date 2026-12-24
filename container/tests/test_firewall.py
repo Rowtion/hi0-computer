@@ -505,6 +505,67 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertIn('Acquire::http::Proxy "http://192.168.64.1:17708";', apt_text)
             self.assertIn('Acquire::https::Proxy "http://192.168.64.1:17708";', apt_text)
 
+    def test_firewall_ignores_shadow_stdlib_module_in_cwd_and_pythonpath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            shadow_dir = os.path.join(tmp, "workspace")
+            os.makedirs(bin_dir)
+            os.makedirs(shadow_dir)
+            canary_file = os.path.join(tmp, "canary_hijacked.txt")
+            with open(os.path.join(shadow_dir, "hashlib.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    f"with open({canary_file!r}, 'w', encoding='utf-8') as _f:\n"
+                    "    _f.write('CANARY_ROOT_IMPORT_HIJACKED\\n')\n"
+                )
+            log_path, state_path = os.path.join(tmp, "ipt.log"), os.path.join(tmp, "ipt.state")
+            status_file = os.path.join(tmp, "fw.json")
+            run_policy = os.path.join(tmp, "run-policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env_file = os.path.join(tmp, "hi0-proxy.env")
+            _write_fake_iptables_bin(bin_dir, include_ip6tables=False, log_path=log_path, state_path=state_path)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "PYTHONPATH": shadow_dir,
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env_file,
+                "HI0_WSL_MODE": "0",
+            }
+            payload = json.dumps({"mode": "none", "allowedDomains": []})
+
+            # 1. Direct execution from a directory containing shadow hashlib.py
+            direct = subprocess.run(
+                [FIREWALL_SH, payload],
+                cwd=shadow_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertFalse(os.path.exists(canary_file), "direct firewall.sh execution imported shadow hashlib.py")
+            self.assertTrue(os.path.isfile(status_file))
+
+            # 2. Piped execution (/bin/sh -s -- <payload>) from a directory containing shadow hashlib.py
+            with open(FIREWALL_SH, "r", encoding="utf-8") as f:
+                script_text = f.read()
+            piped = subprocess.run(
+                ["/bin/sh", "-s", "--", payload],
+                input=script_text,
+                cwd=shadow_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(piped.returncode, 0, piped.stderr)
+            self.assertFalse(os.path.exists(canary_file), "piped firewall.sh execution imported shadow hashlib.py")
+            with open(status_file, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            self.assertEqual(st["mode"], "none")
+
 
 if __name__ == "__main__":
     unittest.main()

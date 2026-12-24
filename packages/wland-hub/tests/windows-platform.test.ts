@@ -246,6 +246,7 @@ test('WslVmDriver inspects distros, handles reboot diagnostics, imports rootfs, 
       '/workspace',
       '--',
       'python3',
+      '-I',
       '/usr/local/lib/hi0/hi0_docker_proxy.py',
     ]);
 
@@ -615,23 +616,18 @@ test('buildWslInstallPowerShellScript quotes spaced/apostrophe MSI paths, allows
     ),
   );
 
-  // All three msiexec.exe invocations pass a single double-quoted argument string, never an unquoted array
+  // Pre-downloaded MSI is staged into $msiPath via -LiteralPath before hashing/execution
+  assert.ok(
+    script.includes('Copy-Item -LiteralPath $preDownloadedMsi -Destination $msiPath -Force -ErrorAction Stop'),
+  );
+
+  // All three msiexec.exe invocations use $msiExecBin and a single double-quoted argument string, never an unquoted array
   assert.doesNotMatch(script, /-ArgumentList\s+@\(\s*"\/i"/);
-  assert.ok(
-    script.includes(
-      'Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $preDownloadedMsi + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    ),
+  assert.doesNotMatch(script, /Start-Process\s+-FilePath\s+"msiexec\.exe"/);
+  const quotedMsiExecMatches = script.match(
+    /Start-Process -FilePath \$msiExecBin -ArgumentList \('\/i "' \+ \$msiPath \+ '" \/qn \/norestart'\) -Wait -PassThru -WindowStyle Hidden/g,
   );
-  assert.ok(
-    script.includes(
-      'Start-Process -FilePath "msiexec.exe" -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    ),
-  );
-  assert.ok(
-    script.includes(
-      'Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    ),
-  );
+  assert.equal(quotedMsiExecMatches?.length, 3);
 
   // No premature $preMsiHandled gate blocking fallback to modern MSI download on pre-downloaded MSI failure
   assert.ok(!script.includes('$preMsiHandled'));
