@@ -50,7 +50,12 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
     });
     assert.deepEqual(normalizeUserIdentity('cursor'), {
       id: 'cursor',
-      displayName: 'Grok Build',
+      displayName: 'Cursor',
+      color: '#3b82f6',
+    });
+    assert.deepEqual(normalizeUserIdentity('grok-build'), {
+      id: 'cursor',
+      displayName: 'Cursor',
       color: '#3b82f6',
     });
 
@@ -119,9 +124,33 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
 
     // Persistence survives reload (and no fake users/<id> directories created)
     mgr.close();
+    // Legacy persisted 'Grok Build' displayName for id 'cursor' normalizes to 'Cursor' on load
+    const persistedJson = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      version: number;
+      users: Array<Record<string, unknown>>;
+    };
+    persistedJson.users.push({
+      id: 'cursor',
+      name: 'Grok Build',
+      displayName: 'Grok Build',
+      role: 'agent',
+      source: 'mcp-host',
+      enabled: true,
+      readonly: false,
+      color: '#3b82f6',
+      trustLevel: 'collaborator',
+      permissions: { desktopControl: true, shellExec: true, systemAdmin: false },
+      token: 'hi0_u_legacy_cursor_token_0001',
+      tokenPreview: 'hi0_u_lega…0001',
+      createdAt: Date.now(),
+      lastSeenAt: null,
+      actionCount: 0,
+    });
+    writeFileSync(storePath, JSON.stringify(persistedJson, null, 2));
     const reloaded = new OsUserManager({ storePath });
     assert.equal(reloaded.get('claude-code')?.enabled, false);
     assert.equal(reloaded.get('claude-code')?.readonly, true);
+    assert.equal(reloaded.get('cursor')?.displayName, 'Cursor');
     reloaded.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -192,7 +221,7 @@ test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.
     assert.equal(initial.length, 6);
     const byId = new Map(initial.map((c) => [c.id, c]));
     assert.equal(byId.get('codex')?.name, 'ChatGPT · Codex');
-    assert.equal(byId.get('cursor')?.name, 'Grok Build');
+    assert.equal(byId.get('cursor')?.name, 'Cursor');
     assert.equal(byId.get('gemini-cli')?.name, 'Gemini CLI');
     for (const id of HOST_MCP_CLIENT_IDS) {
       assert.equal(byId.get(id)?.detected, true, `${id} should be detected`);

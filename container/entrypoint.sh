@@ -390,6 +390,29 @@ link_persist_file() {
   fi
   chown -h guiuser:guiuser "$dst" 2>/dev/null || true
 }
+seed_and_link_persist_dir() {
+  src="$1"
+  dst="$2"
+  parent="$(dirname "$dst")"
+  if ! path_has_no_symlinks "$src" || ! path_has_no_symlinks "$parent"; then
+    return 0
+  fi
+  safe_mkdir "$src" "$parent"
+  if [ -L "$dst" ]; then
+    ln -sfn "$src" "$dst"
+  elif [ -d "$dst" ]; then
+    if path_has_no_symlinks "$dst"; then
+      if [ -z "$(ls -A "$src" 2>/dev/null || true)" ] && [ -n "$(ls -A "$dst" 2>/dev/null || true)" ]; then
+        cp -a -P "$dst/." "$src/" 2>/dev/null || true
+      fi
+      rm -rf "$dst" 2>/dev/null || true
+      ln -sfn "$src" "$dst"
+    fi
+  elif [ ! -e "$dst" ]; then
+    ln -s "$src" "$dst"
+  fi
+  chown -h guiuser:guiuser "$dst" 2>/dev/null || true
+}
 
 link_persist_dir /workspace/downloads /home/guiuser/Downloads
 link_persist_dir /opt/hi0-apps/user/applications /home/guiuser/.local/share/applications
@@ -422,6 +445,45 @@ if [ -d /home/guiuser/.config ] && [ ! -L /home/guiuser/.config ] && path_has_no
   fi
   chown -hRP guiuser:guiuser /home/guiuser/.config || true
 fi
+
+# Persistent host-backed user state (browser profiles & desktop configs) across soft restarts and quota changes
+if [ -L /var/lib/hi0-state ]; then
+  rm -f /var/lib/hi0-state
+fi
+safe_mkdir \
+  /var/lib/hi0-state \
+  /var/lib/hi0-state/browser-profile \
+  /var/lib/hi0-state/config \
+  /var/lib/hi0-state/config/chromium \
+  /var/lib/hi0-state/config/gtk-3.0 \
+  /var/lib/hi0-state/config/gtk-4.0 \
+  /var/lib/hi0-state/config/foot \
+  /var/lib/hi0-state/local-share
+safe_chown guiuser:guiuser \
+  /var/lib/hi0-state \
+  /var/lib/hi0-state/browser-profile \
+  /var/lib/hi0-state/config \
+  /var/lib/hi0-state/config/chromium \
+  /var/lib/hi0-state/config/gtk-3.0 \
+  /var/lib/hi0-state/config/gtk-4.0 \
+  /var/lib/hi0-state/config/foot \
+  /var/lib/hi0-state/local-share
+safe_chmod 0755 \
+  /var/lib/hi0-state \
+  /var/lib/hi0-state/config \
+  /var/lib/hi0-state/config/chromium \
+  /var/lib/hi0-state/config/gtk-3.0 \
+  /var/lib/hi0-state/config/gtk-4.0 \
+  /var/lib/hi0-state/config/foot \
+  /var/lib/hi0-state/local-share
+safe_chmod 0700 /var/lib/hi0-state/browser-profile
+
+seed_and_link_persist_dir /var/lib/hi0-state/browser-profile /var/lib/hi0-browser-profile
+seed_and_link_persist_dir /var/lib/hi0-state/config/chromium /home/guiuser/.config/chromium
+seed_and_link_persist_dir /var/lib/hi0-state/config/gtk-3.0 /home/guiuser/.config/gtk-3.0
+seed_and_link_persist_dir /var/lib/hi0-state/config/gtk-4.0 /home/guiuser/.config/gtk-4.0
+seed_and_link_persist_dir /var/lib/hi0-state/config/foot /home/guiuser/.config/foot
+seed_and_link_persist_dir /var/lib/hi0-state/local-share /home/guiuser/.local/share/hi0-desktop
 
 # Align supplementary group with optional HI0_HOST_GID and mounted directory GIDs (never gid 0).
 ensure_host_group() {
