@@ -1192,6 +1192,48 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
   }
 });
 
+test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped runtime node teardown, and runtime upgrade cleanup', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
+  const readme = readFileSync(join(repoRoot, 'apps', 'win-installer', 'README.md'), 'utf8');
+
+  // Startup AppMutex dead-end must be removed so CloseApplications / Restart Manager can run interactively
+  assert.doesNotMatch(iss, /^\s*AppMutex\s*=/m);
+  assert.match(iss, /^\s*CloseApplications=yes\s*$/m);
+  assert.match(iss, /^\s*CloseApplicationsFilter=\*\.exe,\*\.dll,\*\.node\s*$/m);
+
+  // [InstallDelete] must clear {app}\runtime on in-place upgrades
+  const installDeleteMatch = iss.match(/\[InstallDelete\]([\s\S]*?)\n\[/);
+  assert.ok(installDeleteMatch, 'expected [InstallDelete] section');
+  assert.match(installDeleteMatch[1], /Type:\s*filesandordirs;\s*Name:\s*"\{app\}\\runtime"/);
+
+  // [UninstallRun] must still run hi0-cli.js uninstall --yes before [UninstallDelete]
+  assert.match(iss, /\[UninstallRun\][\s\S]*hi0-cli\.js""\s+uninstall\s+--yes[\s\S]*\[UninstallDelete\]/);
+
+  // Bilingual wizard messages and silent /RELAUNCH de-elevated launch remain intact
+  assert.match(iss, /english\.LaunchHi0=/);
+  assert.match(iss, /chinesesimplified\.LaunchHi0=/);
+  assert.match(iss, /Flags:\s*nowait\s+runasoriginaluser\s+skipifnotsilent;\s*Check:\s*ShouldRelaunchAfterSilentInstall/);
+  assert.match(iss, /\/RELAUNCH/);
+
+  // Silent teardown + mutex release wait + scoped {app}\runtime node.exe teardown in both setup & uninstall
+  assert.match(iss, /Hi0SingleInstanceMutex\s*=\s*'Local\\Hi0ComputerSingleInstanceMutex'/);
+  assert.match(iss, /CheckForMutexes\(Hi0SingleInstanceMutex\)/);
+  assert.match(iss, /procedure\s+StopBundledRuntimeNodeProcesses/);
+  assert.match(iss, /ExpandConstant\('\{app\}\\runtime'\)/);
+  assert.match(iss, /StartsWith\(\$prefix,\s*\[System\.StringComparison\]::OrdinalIgnoreCase\)/);
+  assert.match(iss, /if\s+WizardSilent\s+then[\s\S]*StopRunningHi0Processes/);
+  assert.match(iss, /if\s+UninstallSilent\s+then[\s\S]*StopRunningHi0Processes/);
+  assert.match(iss, /procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses/);
+  assert.match(iss, /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses/);
+
+  // README documents Restart Manager shutdown, scoped runtime\node.exe teardown, and {app}\runtime cleanup
+  assert.match(readme, /Restart Manager/i);
+  assert.match(readme, /WM_QUERYENDSESSION/);
+  assert.match(readme, /WM_ENDSESSION/);
+  assert.match(readme, /\{app\}\\runtime/);
+});
+
 function dirOr(p: string): string {
   return p;
 }
