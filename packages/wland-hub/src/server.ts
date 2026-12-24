@@ -354,6 +354,7 @@ export type VmController = McpVmController & {
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
+  getCachedVmRunning?: () => boolean | undefined;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
@@ -385,6 +386,8 @@ export interface HubServerOptions {
   /** Idle grace period (ms) before external MCP AGENT_CONTROL auto-yields back to unlocked Idle state. */
   externalAgentIdleYieldMs?: number;
   vm?: VmController;
+  /** Optional initial VM running-state snapshot from startup probing (avoids redundant vm.status() CLI probe when known). */
+  initialVmRunning?: boolean;
   bootstrap?: RuntimeBootstrapManager;
   appleContainerInstaller?: AppleContainerInstaller;
   /** Optional pinned Chrome for Testing installer (enabled in production CLI; omitted in hermetic tests). */
@@ -4650,12 +4653,23 @@ export async function createHubServer(options: HubServerOptions = {}) {
       options.vm.setEgressProxyEndpoint?.(gwEndpoint);
     }
     if (options.vm.applyNetworkEgressPolicy) {
-      const st = await options.vm.status().catch(() => null);
-      if (st?.vmRunning === true) {
+      const knownRunning =
+        options.initialVmRunning !== undefined
+          ? options.initialVmRunning
+          : options.vm.getCachedVmRunning?.();
+      if (knownRunning === true) {
         await applyAndRecordEgressPolicy({
           mode: systemPreferences.network.mode,
           allowedDomains: systemPreferences.network.allowedDomains,
         }).catch(() => undefined);
+      } else if (knownRunning === undefined) {
+        const st = await options.vm.status().catch(() => null);
+        if (st?.vmRunning === true) {
+          await applyAndRecordEgressPolicy({
+            mode: systemPreferences.network.mode,
+            allowedDomains: systemPreferences.network.allowedDomains,
+          }).catch(() => undefined);
+        }
       }
     }
   }

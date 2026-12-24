@@ -138,6 +138,8 @@ export interface RuntimeBootstrapDriver {
   readonly supportsGzipArchive?: boolean;
   checkContainerCli(): Promise<boolean>;
   getEngineDiagnostics?(): Promise<EngineDiagnostics>;
+  isEngineKnownActive?(): boolean;
+  invalidateProbeCache?(opts?: { keepEngine?: boolean }): void;
   ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   hasImage(imageRef?: string): Promise<boolean>;
   loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
@@ -708,6 +710,9 @@ export class RuntimeBootstrapManager {
       this.cancelBackgroundUpdate();
       await this.backgroundUpdatePromise.catch(() => undefined);
     }
+    if (opts.forceRetry) {
+      this.driver.invalidateProbeCache?.();
+    }
     const gen = ++this.runGeneration;
     const controller = new AbortController();
     this.activeAbortController = controller;
@@ -779,41 +784,77 @@ export class RuntimeBootstrapManager {
         return this.getSnapshot();
       }
 
-      // 2. Ensure container/VM engine is started & initialized
+      // 2 & 3. Ensure container/VM engine is started & check local image presence.
+      // When the engine is already active (or on WSL2 where `--list --quiet` does not depend on
+      // `--set-default-version 2`), overlap both read-only checks in parallel.
       this.patch({ phase: 'starting_engine' });
-      try {
-        await this.driver.ensureSystemStarted(signal);
-      } catch (err) {
-        if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
-          errorCode: 'ENGINE_START_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
-      }
-      if (isStale()) return this.getSnapshot();
-
-      // 3. Check local image presence & offline-safe remote manifest freshness
       let imageExists: boolean;
-      try {
-        imageExists = await this.driver.hasImage(this.driver.image);
-      } catch (err) {
+      const canOverlapImageCheck =
+        Boolean(this.driver.isEngineKnownActive?.()) || this.state.runtimeEngine === 'wsl2';
+      if (canOverlapImageCheck) {
+        const [engineRes, imageRes] = await Promise.allSettled([
+          this.driver.ensureSystemStarted(signal),
+          this.driver.hasImage(this.driver.image),
+        ]);
         if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `检查本地运行环境镜像失败：${formatErrorMessage(err)}`,
-          errorCode: 'ENGINE_START_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
+        if (engineRes.status === 'rejected') {
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(engineRes.reason)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        if (imageRes.status === 'rejected') {
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `检查本地运行环境镜像失败：${formatErrorMessage(imageRes.reason)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        imageExists = imageRes.value;
+      } else {
+        try {
+          await this.driver.ensureSystemStarted(signal);
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        if (isStale()) return this.getSnapshot();
+
+        try {
+          imageExists = await this.driver.hasImage(this.driver.image);
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `检查本地运行环境镜像失败：${formatErrorMessage(err)}`,
+            errorCode: 'ENGINE_START_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
       }
       if (isStale()) return this.getSnapshot();
       this.patch({ imagePresent: imageExists });
