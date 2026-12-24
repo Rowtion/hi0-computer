@@ -608,6 +608,158 @@ hi0.result({"written": ${N}})
   }
 });
 
+test('CodeModeDispatcher pre-warmed Python zygote and Node standby isolate PIDs, env, globals, FDs, and handle concurrent fallback', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-zygote-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    // 1. Eager warmup pre-boots dispatcher before first execute()
+    await dispatcher.warmup();
+    assert.deepEqual(dispatcher.stats(), { spawns: 1, executions: 0, alive: true });
+
+    // 2. Sequential Python runs via zygote: distinct PIDs, zero env/global leakage, no leaked FDs > 2
+    const py1 = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      extraEnv: { HI0_RUN_TAG: 'py-run-1' },
+      code: `
+import os, sys
+os.environ["HI0_PY_LEAK"] = "secret-1"
+hi0._test_leaked_attr = "leaked-global"
+open_fds = []
+for d in ("/proc/self/fd", "/dev/fd"):
+    if os.path.isdir(d):
+        open_fds = sorted(int(n) for n in os.listdir(d) if n.isdigit())
+        break
+hi0.result({
+    "pid": os.getpid(),
+    "pgrp": os.getpgrp(),
+    "tag": os.environ.get("HI0_RUN_TAG"),
+    "extraFds": [fd for fd in open_fds if fd > 2],
+})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(py1.ok, true, `py1 failed: ${py1.stderrTail} ${py1.error?.message}`);
+    const py1Data = py1.result as { pid: number; pgrp: number; tag: string; extraFds: number[] };
+    assert.equal(py1Data.tag, 'py-run-1');
+    assert.equal(py1Data.pgrp, py1Data.pid, 'Forked Python child must run in its own session/process group');
+    // Only std FDs (0,1,2) should be open before RPC connects (listdir closes its own dir fd; allow at most 1 transient fd on macOS/Linux)
+    assert.ok(py1Data.extraFds.length <= 1, `Unexpected inherited FDs in zygote child: ${JSON.stringify(py1Data.extraFds)}`);
+
+    const py2 = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import os
+hi0.result({
+    "pid": os.getpid(),
+    "pgrp": os.getpgrp(),
+    "leakEnv": os.environ.get("HI0_PY_LEAK"),
+    "tag": os.environ.get("HI0_RUN_TAG"),
+    "leakAttr": getattr(hi0, "_test_leaked_attr", None),
+})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(py2.ok, true, `py2 failed: ${py2.stderrTail} ${py2.error?.message}`);
+    const py2Data = py2.result as { pid: number; pgrp: number; leakEnv: string | null; tag: string | null; leakAttr: string | null };
+    assert.notEqual(py2Data.pid, py1Data.pid);
+    assert.equal(py2Data.pgrp, py2Data.pid);
+    assert.equal(py2Data.leakEnv, null);
+    assert.equal(py2Data.tag, null);
+    assert.equal(py2Data.leakAttr, null);
+
+    // 3. Sequential JavaScript runs via single-use Node standby: distinct PIDs, zero env/globalThis leakage
+    // Give background standby a moment to finish booting if needed
+    await new Promise((r) => setTimeout(r, 150));
+    const js1 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      extraEnv: { HI0_JS_TAG: 'js-run-1' },
+      code: `
+process.env.HI0_JS_LEAK = 'secret-js';
+globalThis.__HI0_LEAKED_GLOBAL__ = 'leaked-js';
+return { pid: process.pid, tag: process.env.HI0_JS_TAG, rpc: await hi0.app.list() };
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: { ok: true } }),
+    });
+    assert.equal(js1.ok, true, `js1 failed: ${js1.stderrTail} ${js1.error?.message}`);
+    const js1Data = js1.result as { pid: number; tag: string; rpc: { ok: boolean } };
+    assert.equal(js1Data.tag, 'js-run-1');
+    assert.equal(js1Data.rpc.ok, true);
+
+    await new Promise((r) => setTimeout(r, 150));
+    const js2 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+return {
+  pid: process.pid,
+  leakEnv: process.env.HI0_JS_LEAK ?? null,
+  tag: process.env.HI0_JS_TAG ?? null,
+  leakGlobal: globalThis.__HI0_LEAKED_GLOBAL__ ?? null,
+};
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(js2.ok, true, `js2 failed: ${js2.stderrTail} ${js2.error?.message}`);
+    const js2Data = js2.result as { pid: number; leakEnv: string | null; tag: string | null; leakGlobal: string | null };
+    assert.notEqual(js2Data.pid, js1Data.pid);
+    assert.equal(js2Data.leakEnv, null);
+    assert.equal(js2Data.tag, null);
+    assert.equal(js2Data.leakGlobal, null);
+
+    // 4. Concurrent fallback: 3 simultaneous Python runs + 2 simultaneous JS runs all succeed with distinct PIDs
+    const concurrent = await Promise.all([
+      ...([1, 2, 3] as const).map((n) =>
+        dispatcher.execute({
+          language: 'python',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          extraEnv: { CONC_ID: `py-${n}` },
+          code: `
+import os, time
+time.sleep(0.08)
+hi0.result({"pid": os.getpid(), "id": os.environ.get("CONC_ID")})
+`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+        }),
+      ),
+      ...([1, 2] as const).map((n) =>
+        dispatcher.execute({
+          language: 'javascript',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          extraEnv: { CONC_ID: `js-${n}` },
+          code: `
+await new Promise((r) => setTimeout(r, 80));
+return { pid: process.pid, id: process.env.CONC_ID };
+`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+        }),
+      ),
+    ]);
+    const pids = new Set<number>();
+    const ids: string[] = [];
+    for (const res of concurrent) {
+      assert.equal(res.ok, true, `Concurrent run failed: ${res.stderrTail} ${res.error?.message}`);
+      const d = res.result as { pid: number; id: string };
+      pids.add(d.pid);
+      ids.push(d.id);
+    }
+    assert.equal(pids.size, 5, 'Every concurrent run must have a distinct OS PID');
+    assert.deepEqual(ids, ['py-1', 'py-2', 'py-3', 'js-1', 'js-2']);
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('recordKernelToolActivity computes async workspaceDiff and emits it on action.result and activity.done', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-kernel-diff-'));
   mkdirSync(join(tmp, 'out'), { recursive: true });

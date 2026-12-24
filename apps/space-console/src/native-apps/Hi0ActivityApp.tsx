@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, LayoutGroup, m, useReducedMotion } from 'motion/react';
 import {
   Activity,
   ArrowUpRight,
@@ -11,8 +11,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Tooltip } from '../ui';
-import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import { Button, Tooltip } from '../ui';
+import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
 import { OutputsGalleryView } from './OutputsGalleryView';
@@ -33,6 +33,8 @@ import {
   formatDurationMs,
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
+import { OutputThumbnail } from '../components/OutputThumbnail';
+import { StatusBadge, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -69,6 +71,7 @@ export interface Hi0ActivityAppProps {
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onOpenOutputs?: () => void;
   onUploadFiles?: () => void;
   uploadingFiles?: boolean;
   onOpenMcpSettings?: () => void;
@@ -104,6 +107,7 @@ interface RunStory {
   deliverables: RunDeliverable[];
 }
 
+const RUN_DELIVERABLES_PREVIEW_LIMIT = 8;
 const RAIL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 36, mass: 0.8 };
 const PILL_SPRING = { type: 'spring' as const, stiffness: 480, damping: 35, mass: 0.72 };
 const EXPAND_SPRING = { type: 'spring' as const, stiffness: 380, damping: 34, mass: 0.78 };
@@ -195,6 +199,7 @@ export function Hi0ActivityApp({
   initialManagedSessionId = null,
   searchFocusSignal = 0,
   onOpenOutput,
+  onOpenOutputs,
   onUploadFiles,
   uploadingFiles = false,
   onOpenMcpSettings,
@@ -223,6 +228,7 @@ export function Hi0ActivityApp({
   const [autoNarrow, setAutoNarrow] = useState(false);
 
   const [expandedHistoryRuns, setExpandedHistoryRuns] = useState<Record<string, boolean>>({});
+  const [expandedDeliverableRuns, setExpandedDeliverableRuns] = useState<Record<string, boolean>>({});
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1500);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -582,9 +588,18 @@ export function Hi0ActivityApp({
       };
     });
 
+    const isDeliverablesExpanded = Boolean(expandedDeliverableRuns[story.traceId]);
+    const visibleDeliverables = isDeliverablesExpanded
+      ? story.deliverables
+      : story.deliverables.slice(0, RUN_DELIVERABLES_PREVIEW_LIMIT);
+    const hiddenDeliverablesCount = Math.max(
+      0,
+      story.deliverables.length - visibleDeliverables.length,
+    );
+
     return (
       <div className="hi0-act-deliverables">
-        {story.deliverables.slice(0, 8).map((item) => (
+        {visibleDeliverables.map((item) => (
           <button
             key={item.relPath}
             type="button"
@@ -602,10 +617,10 @@ export function Hi0ActivityApp({
           >
             {item.isImage ? (
               <span className="hi0-act-deliverable__thumb">
-                <img
+                <OutputThumbnail
                   src={buildOutputThumbUrl(item.relPath, item.mtimeMs, 160)}
-                  alt=""
-                  loading="lazy"
+                  name={item.name}
+                  iconSize={14.5}
                 />
               </span>
             ) : (
@@ -622,6 +637,26 @@ export function Hi0ActivityApp({
             <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
           </button>
         ))}
+        {hiddenDeliverablesCount > 0 ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="hi0-act-deliverable hi0-act-deliverable--overflow"
+            data-action="deliverables-overflow"
+            onClick={() => {
+              if (onOpenOutputs) {
+                onOpenOutputs();
+              } else {
+                setExpandedDeliverableRuns((prev) => ({ ...prev, [story.traceId]: true }));
+              }
+            }}
+          >
+            <span className="hi0-act-deliverable__overflow-label">
+              {tp('activity.run.moreDeliverables', hiddenDeliverablesCount)}
+            </span>
+            <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
+          </Button>
+        ) : null}
       </div>
     );
   }
@@ -752,7 +787,7 @@ export function Hi0ActivityApp({
 
         <AnimatePresence initial={false}>
           {open ? (
-            <motion.div
+            <m.div
               key={`hist-body-${story.traceId}`}
               className="hi0-act-history-item__body"
               initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
@@ -779,7 +814,7 @@ export function Hi0ActivityApp({
                   onCopy={triggerCopy}
                 />
               </div>
-            </motion.div>
+            </m.div>
           ) : null}
         </AnimatePresence>
       </div>
@@ -836,7 +871,7 @@ export function Hi0ActivityApp({
       onClick={opts.onClick}
     >
       {opts.active ? (
-        <motion.span
+        <m.span
           layoutId="hi0-act-rail-active-pill"
           className="hi0-act-rail__pill"
           transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
@@ -846,14 +881,18 @@ export function Hi0ActivityApp({
 
       <span className="hi0-act-rail__icon-wrap">
         {opts.icon}
+        {railCollapsed ? <VisuallyHidden>{opts.label}</VisuallyHidden> : null}
         {railCollapsed && opts.live ? (
-          <span className="hi0-act-rail__pip hi0-act-rail__pip--overlay" aria-hidden="true" />
+          <StatusBadge
+            className="hi0-act-rail__pip hi0-act-rail__pip--overlay"
+            label={t('activity.rail.liveStatus')}
+          />
         ) : null}
       </span>
 
       <AnimatePresence initial={false}>
         {!railCollapsed ? (
-          <motion.span
+          <m.span
             key="label"
             className="hi0-act-rail__label-row"
             initial={reducedMotion ? false : { opacity: 0, x: -6 }}
@@ -862,8 +901,13 @@ export function Hi0ActivityApp({
             transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
           >
             <span className="hi0-act-rail__label">{opts.label}</span>
-            {opts.live ? <span className="hi0-act-rail__pip" aria-hidden="true" /> : null}
-          </motion.span>
+            {opts.live ? (
+              <StatusBadge
+                className="hi0-act-rail__pip"
+                label={t('activity.rail.liveStatus')}
+              />
+            ) : null}
+          </m.span>
         ) : null}
       </AnimatePresence>
     </button>
@@ -871,7 +915,7 @@ export function Hi0ActivityApp({
 
   return (
     <div ref={shellRef} className="hi0-act-shell" data-collapsed={railCollapsed}>
-      <motion.aside
+      <m.aside
         className="hi0-act-rail"
         aria-label={t('activity.historyPanel.title')}
         initial={false}
@@ -1002,7 +1046,7 @@ export function Hi0ActivityApp({
                         }}
                       >
                         {isActive ? (
-                          <motion.span
+                          <m.span
                             layoutId="hi0-act-rail-active-pill"
                             className="hi0-act-rail__pill"
                             transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
@@ -1083,7 +1127,7 @@ export function Hi0ActivityApp({
             ) : null}
           </nav>
         </LayoutGroup>
-      </motion.aside>
+      </m.aside>
 
       <main
         className="hi0-act-sheet"
@@ -1098,7 +1142,7 @@ export function Hi0ActivityApp({
         ) : (
         <div className="hi0-act-sheet__scroll">
           <AnimatePresence mode="wait" initial={false}>
-            <motion.div
+            <m.div
               key={
                 managedViewId !== null
                   ? `pane-managed-${managedViewId}`
@@ -1184,7 +1228,7 @@ export function Hi0ActivityApp({
                   </div>
                 </div>
               )}
-            </motion.div>
+            </m.div>
           </AnimatePresence>
         </div>
         )}
