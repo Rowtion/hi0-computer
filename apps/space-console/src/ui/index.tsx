@@ -56,10 +56,12 @@ export type {
   TextareaProps,
 };
 export {
+  ChromeButton,
   VisuallyHidden,
   StatusBadge,
   ToggleButton,
   ResourceMeter,
+  type ChromeButtonProps,
   type VisuallyHiddenProps,
   type StatusBadgeProps,
   type ToggleButtonProps,

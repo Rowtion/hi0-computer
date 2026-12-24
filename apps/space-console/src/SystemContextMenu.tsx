@@ -22,12 +22,44 @@ export interface ContextMenuState {
   x: number;
   y: number;
   items: ContextMenuEntry[];
+  triggerEl?: HTMLElement | null;
   ariaLabel?: string;
 }
 
 export interface SystemContextMenuProps {
   menu: ContextMenuState | null;
   onClose: () => void;
+}
+
+export function getNextEnabledMenuIndex(
+  enabledFlags: readonly boolean[],
+  currentIndex: number,
+  key: 'ArrowDown' | 'ArrowUp' | 'Home' | 'End',
+): number {
+  const count = enabledFlags.length;
+  if (count === 0) return -1;
+
+  if (key === 'Home') {
+    for (let i = 0; i < count; i++) {
+      if (enabledFlags[i]) return i;
+    }
+    return -1;
+  }
+
+  if (key === 'End') {
+    for (let i = count - 1; i >= 0; i--) {
+      if (enabledFlags[i]) return i;
+    }
+    return -1;
+  }
+
+  const step = key === 'ArrowDown' ? 1 : -1;
+  const start = currentIndex < 0 || currentIndex >= count ? (step === 1 ? -1 : count) : currentIndex;
+  for (let offset = 1; offset <= count; offset++) {
+    const idx = (start + step * offset + count * 2) % count;
+    if (enabledFlags[idx]) return idx;
+  }
+  return -1;
 }
 
 export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
@@ -65,6 +97,53 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
 
   const menuLabel = menu.ariaLabel ?? t('menu.context.aria');
 
+  const contentNode = (
+    <DropdownMenu.Content
+      ref={contentRef}
+      forceMount
+      className="hi0-ctx-menu arc-ui"
+      aria-label={menuLabel}
+      side="bottom"
+      align="start"
+      collisionPadding={10}
+      style={{ zIndex: 5400 }}
+      onContextMenu={(ev) => ev.preventDefault()}
+      onCloseAutoFocus={(ev) => {
+        ev.preventDefault();
+        const preferred =
+          (menu.triggerEl && menu.triggerEl.isConnected ? menu.triggerEl : null) ??
+          (previousFocusRef.current && previousFocusRef.current.isConnected
+            ? previousFocusRef.current
+            : null);
+        if (!selectedRef.current && preferred) {
+          preferred.focus({ preventScroll: true });
+        }
+      }}
+    >
+      {menu.items.map((entry) => {
+        if (entry.type === 'separator') {
+          return <DropdownMenu.Separator key={entry.id} className="hi0-ctx-menu__sep" />;
+        }
+        return (
+          <DropdownMenu.Item
+            key={entry.id}
+            className="hi0-ctx-menu__item"
+            data-tone={entry.tone ?? 'default'}
+            disabled={entry.disabled}
+            onSelect={() => {
+              selectedRef.current = true;
+              onClose();
+              entry.onSelect();
+            }}
+          >
+            {entry.icon ? <span className="hi0-ctx-menu__icon">{entry.icon}</span> : null}
+            <span className="hi0-ctx-menu__label">{entry.label}</span>
+          </DropdownMenu.Item>
+        );
+      })}
+    </DropdownMenu.Content>
+  );
+
   return (
     <DropdownMenu.Root
       open
@@ -86,46 +165,7 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
           }}
         />
       </DropdownMenu.Trigger>
-      <DropdownMenu.Portal>
-        <DropdownMenu.Content
-          ref={contentRef}
-          className="hi0-ctx-menu arc-ui"
-          aria-label={menuLabel}
-          side="bottom"
-          align="start"
-          collisionPadding={10}
-          style={{ zIndex: 5400 }}
-          onContextMenu={(ev) => ev.preventDefault()}
-          onCloseAutoFocus={(ev) => {
-            ev.preventDefault();
-            if (!selectedRef.current && previousFocusRef.current?.isConnected) {
-              previousFocusRef.current.focus({ preventScroll: true });
-            }
-          }}
-        >
-          {menu.items.map((entry) => {
-            if (entry.type === 'separator') {
-              return <DropdownMenu.Separator key={entry.id} className="hi0-ctx-menu__sep" />;
-            }
-            return (
-              <DropdownMenu.Item
-                key={entry.id}
-                className="hi0-ctx-menu__item"
-                data-tone={entry.tone ?? 'default'}
-                disabled={entry.disabled}
-                onSelect={() => {
-                  selectedRef.current = true;
-                  onClose();
-                  entry.onSelect();
-                }}
-              >
-                {entry.icon ? <span className="hi0-ctx-menu__icon">{entry.icon}</span> : null}
-                <span className="hi0-ctx-menu__label">{entry.label}</span>
-              </DropdownMenu.Item>
-            );
-          })}
-        </DropdownMenu.Content>
-      </DropdownMenu.Portal>
+      {typeof document === 'undefined' ? contentNode : <DropdownMenu.Portal>{contentNode}</DropdownMenu.Portal>}
     </DropdownMenu.Root>
   );
 }
