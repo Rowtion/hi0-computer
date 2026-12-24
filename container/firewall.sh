@@ -3,7 +3,7 @@ set -eu
 
 cd /
 exec python3 -I - "$@" <<'PY'
-import hashlib, ipaddress, json, os, pwd, re, shlex, shutil, struct, subprocess, sys, urllib.parse
+import concurrent.futures, hashlib, ipaddress, json, os, pwd, re, shlex, shutil, struct, subprocess, sys, threading, urllib.parse
 try:
     import fcntl
 except ImportError:
@@ -30,6 +30,7 @@ IPV6_BLOCKED = ["fc00::/7", "fe80::/10", "::ffff:0:0/96", "64:ff9b::/96", "2002:
 BLOCKED_V4, BLOCKED_V6 = [ipaddress.ip_network(c) for c in IPV4_BLOCKED], [ipaddress.ip_network(c) for c in IPV6_BLOCKED]
 DOMAIN_RE = re.compile(r"^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _WAIT_UNSUPPORTED = set()
+_WAIT_UNSUPPORTED_LOCK = threading.Lock()
 
 def _port(raw, default=None):
     try:
@@ -133,12 +134,15 @@ def read_nameservers(is_v6):
 
 def _run(tool, args, stdin_text=None):
     t = 10 if stdin_text is not None else 8
-    if tool not in _WAIT_UNSUPPORTED:
+    with _WAIT_UNSUPPORTED_LOCK:
+        wait_unsupported = tool in _WAIT_UNSUPPORTED
+    if not wait_unsupported:
         res = subprocess.run([tool, "-w", "5", *args], input=stdin_text, capture_output=True, text=True, timeout=t)
         low = (res.stderr or "").lower()
         if res.returncode == 0 or not (("-w" in low or "wait" in low) and any(k in low for k in ("unknown", "unrecognized", "invalid", "bad argument"))):
             return res
-        _WAIT_UNSUPPORTED.add(tool)
+        with _WAIT_UNSUPPORTED_LOCK:
+            _WAIT_UNSUPPORTED.add(tool)
     return subprocess.run([tool, *args], input=stdin_text, capture_output=True, text=True, timeout=t)
 
 def _wsl_specs(cg_path):
@@ -243,19 +247,14 @@ def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ip
         if staged:
             remove_hooks(tool, STAGE_CHAIN_NAME, wsl_mode, cg_path); _run(tool, ["-F", STAGE_CHAIN_NAME]); _run(tool, ["-X", STAGE_CHAIN_NAME])
 
-def sync_proxy_env_files(proxy_host, proxy_port):
+def _proxy_config(proxy_host, proxy_port):
     if not proxy_host or not proxy_port:
-        if APT_PROXY_FILE and os.path.isfile(APT_PROXY_FILE) and not os.path.islink(APT_PROXY_FILE):
-            try:
-                os.remove(APT_PROXY_FILE)
-            except OSError:
-                pass
-        return
+        return None
     try:
         ip = ipaddress.ip_address(str(proxy_host).split("%", 1)[0])
         host_fmt = f"[{ip}]" if ip.version == 6 else str(ip)
     except ValueError:
-        return
+        return None
     proxy_url = f"http://{host_fmt}:{int(proxy_port)}"
     no_proxy = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,.localhost").strip()
     if not no_proxy or any(ord(c) < 32 or ord(c) == 127 for c in no_proxy):
@@ -271,6 +270,74 @@ def sync_proxy_env_files(proxy_host, proxy_port):
         ("NO_PROXY", no_proxy),
         ("no_proxy", no_proxy),
     ]
+    return proxy_url, pairs
+
+def _parent_writable(path):
+    parent = os.path.dirname(path) or "."
+    while parent and not os.path.exists(parent):
+        nxt = os.path.dirname(parent)
+        if nxt == parent:
+            break
+        parent = nxt
+    return os.access(parent or ".", os.W_OK)
+
+def proxy_files_match(proxy_host, proxy_port):
+    cfg = _proxy_config(proxy_host, proxy_port)
+    if cfg is None:
+        if not proxy_host or not proxy_port:
+            if APT_PROXY_FILE and os.path.isfile(APT_PROXY_FILE) and not os.path.islink(APT_PROXY_FILE) and _parent_writable(APT_PROXY_FILE):
+                return False
+        return True
+    proxy_url, pairs = cfg
+    proxy_keys = {k for k, _ in pairs}
+    if PROXY_ENV_FILE and not os.path.islink(PROXY_ENV_FILE):
+        expected_sh = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in pairs)
+        try:
+            with open(PROXY_ENV_FILE, "r", encoding="utf-8") as f:
+                if f.read() != expected_sh and _parent_writable(PROXY_ENV_FILE):
+                    return False
+        except OSError:
+            if _parent_writable(PROXY_ENV_FILE):
+                return False
+    if ETC_ENV_FILE and not os.path.islink(ETC_ENV_FILE):
+        expected_map = dict(pairs)
+        try:
+            actual_map = {}
+            with open(ETC_ENV_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "=" in line:
+                        k, v = line.rstrip("\r\n").split("=", 1)
+                        ks = k.strip()
+                        if ks in proxy_keys:
+                            actual_map[ks] = v
+            if actual_map != expected_map and _parent_writable(ETC_ENV_FILE):
+                return False
+        except OSError:
+            if _parent_writable(ETC_ENV_FILE):
+                return False
+    if APT_PROXY_FILE and not os.path.islink(APT_PROXY_FILE):
+        expected_apt = f'Acquire::http::Proxy "{proxy_url}";\nAcquire::https::Proxy "{proxy_url}";\n'
+        try:
+            with open(APT_PROXY_FILE, "r", encoding="utf-8") as f:
+                if f.read() != expected_apt and _parent_writable(APT_PROXY_FILE):
+                    return False
+        except OSError:
+            if _parent_writable(APT_PROXY_FILE):
+                return False
+    return True
+
+def sync_proxy_env_files(proxy_host, proxy_port):
+    if not proxy_host or not proxy_port:
+        if APT_PROXY_FILE and os.path.isfile(APT_PROXY_FILE) and not os.path.islink(APT_PROXY_FILE):
+            try:
+                os.remove(APT_PROXY_FILE)
+            except OSError:
+                pass
+        return
+    cfg = _proxy_config(proxy_host, proxy_port)
+    if cfg is None:
+        return
+    proxy_url, pairs = cfg
     proxy_keys = {k for k, _ in pairs}
     if PROXY_ENV_FILE and not os.path.islink(PROXY_ENV_FILE):
         try:
@@ -343,20 +410,31 @@ def _run_locked():
             atomic_write_json(POLICY_RUN_FILE, {"mode": mode, "allowedDomains": allowed, "egressProxyHost": proxy_host, "egressProxyPort": proxy_port, "extraAllowedIps": extra_v4 + extra_v6})
         except OSError:
             pass
-    sync_proxy_env_files(proxy_host, proxy_port)
     if not shutil.which("iptables"):
+        sync_proxy_env_files(proxy_host, proxy_port)
         return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "blockedCidrs": [], "error": "iptables binary not installed"})
     v4_ns, v6_ns = (read_nameservers(False), read_nameservers(True)) if mode == "all" else ([], [])
     rhash = hashlib.sha256(json.dumps({"v": 4, "mode": mode, "wsl": wsl_mode, "cg": cg_path, "dp": dp, "lp": lp, "ph": proxy_host, "pp": proxy_port, "v4n": v4_ns, "v6n": v6_ns, "e4": extra_v4, "e6": extra_v6, "b4": IPV4_BLOCKED, "b6": IPV6_BLOCKED}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     has_v6 = bool(shutil.which("ip6tables"))
-    if refresh and (prev := read_json_dict(STATUS_FILE)).get("firewallActive") is True and prev.get("rulesHash") == rhash and hooks_intact("iptables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement")) and (not has_v6 or prev.get("ipv6Active") is not True or hooks_intact("ip6tables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement"))):
+    if refresh and (prev := read_json_dict(STATUS_FILE)).get("firewallActive") is True and prev.get("rulesHash") == rhash and proxy_files_match(proxy_host, proxy_port) and hooks_intact("iptables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement")) and (not has_v6 or prev.get("ipv6Active") is not True or hooks_intact("ip6tables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement"))):
         return _emit({**prev, "ok": True, "firewallActive": True, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "applyMethod": "unchanged", "unchanged": True})
-    ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
+    sync_proxy_env_files(proxy_host, proxy_port)
+    if has_v6:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut4 = pool.submit(apply_chain, "iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
+            fut6 = pool.submit(apply_chain, "ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True)
+            ok4, err4, method4, wsl_conf = fut4.result()
+            try:
+                ok6, err6, _, _ = fut6.result()
+            except Exception as exc:
+                ok6, err6 = False, str(exc)
+    else:
+        ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
+        ok6, err6 = False, ""
     if not ok4:
         return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "ipv6Active": False, "blockedCidrs": [], "error": f"iptables failed: {err4}", **({"wslConfinement": wsl_conf} if wsl_mode and wsl_conf else {})})
     cidrs, v6_ok, v6_err = list(IPV4_BLOCKED), False, None
     if has_v6:
-        ok6, err6, _, _ = apply_chain("ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True)
         if ok6:
             v6_ok, cidrs = True, [*cidrs, *IPV6_BLOCKED]
         elif err6:

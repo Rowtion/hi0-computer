@@ -22,6 +22,7 @@ import {
   type EngineDiagnostics,
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
+  type GuestRootSpawnOptions,
   type VmDriverOptions,
   type VmStatus,
 } from './vm-driver.js';
@@ -1576,6 +1577,26 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return {
       command: this.activeWslBin(),
       args,
+      env: this.wslEnv(),
+    };
+  }
+
+  buildGuestRootSpawnSpec(
+    argv: readonly string[],
+    options?: GuestRootSpawnOptions,
+  ): GuestExecSpec {
+    return {
+      command: this.activeWslBin(),
+      args: [
+        '-d',
+        this.distroName,
+        '-u',
+        'root',
+        '--cd',
+        options?.cwd || '/',
+        '--',
+        ...argv,
+      ],
       env: this.wslEnv(),
     };
   }

@@ -636,7 +636,57 @@ test('Root Python isolation: Apple, Docker, and WSL drivers default root cwd to 
   }
 });
 
-test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy passes -w / and python3 -I and never imports /workspace/hashlib.py', async (t) => {
+test('Root exec isolation: buildGuestRootSpawnSpec executes argv directly as root with -w / or --cd / across Apple, Docker, and WSL drivers', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-root-spawn-spec-'));
+  const workspaceDir = join(dir, 'workspace');
+  mkdirSync(workspaceDir, { recursive: true });
+  try {
+    const drivers = [
+      {
+        name: 'AppleContainerVmDriver',
+        cwdFlag: '-w',
+        hasInteractiveFlag: true,
+        driver: new AppleContainerVmDriver({ baseDataDir: dir, workspaceDir }),
+      },
+      {
+        name: 'DockerVmDriver',
+        cwdFlag: '-w',
+        hasInteractiveFlag: true,
+        driver: new DockerVmDriver({ baseDataDir: dir, workspaceDir }),
+      },
+      {
+        name: 'WslVmDriver',
+        cwdFlag: '--cd',
+        hasInteractiveFlag: false,
+        driver: new WslVmDriver({ baseDataDir: dir, workspaceDir }),
+      },
+    ] as const;
+
+    for (const { name, cwdFlag, hasInteractiveFlag, driver: d } of drivers) {
+      const shSpec = d.buildGuestRootSpawnSpec(['/bin/sh', '-s', '--', '{}'], {
+        cwd: '/',
+        interactive: true,
+      });
+      const cwdIdx = shSpec.args.indexOf(cwdFlag);
+      assert.ok(cwdIdx >= 0, `${name}: root spawn spec must include ${cwdFlag}`);
+      assert.equal(shSpec.args[cwdIdx + 1], '/', `${name}: root spawn spec must default to /`);
+      assert.equal(shSpec.args.includes('python3'), false, `${name}: /bin/sh root exec must not wrap in python3 trampoline`);
+      assert.equal(shSpec.args.includes('setpriv'), false, `${name}: root spawn spec must not wrap in unprivileged setpriv`);
+      const shIdx = shSpec.args.indexOf('/bin/sh');
+      assert.ok(shIdx > cwdIdx, `${name}: /bin/sh must follow ${cwdFlag} /`);
+      assert.deepEqual(shSpec.args.slice(shIdx), ['/bin/sh', '-s', '--', '{}']);
+      if (hasInteractiveFlag) {
+        assert.ok(shSpec.args.includes('-i'), `${name}: interactive root spawn spec must include -i`);
+        const nonInteractive = d.buildGuestRootSpawnSpec(['/bin/sh', '-c', 'true']);
+        assert.equal(nonInteractive.args.includes('-i'), false, `${name}: non-interactive root spawn spec must omit -i`);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy runs /bin/sh -s directly with -w /, keeps python3 -I for python3 commands, and never imports /workspace/hashlib.py', async (t) => {
   if (process.platform === 'win32') {
     t.skip('POSIX shell docker shim test runs on Linux/macOS');
     return;
@@ -721,9 +771,22 @@ test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy passes -w /
     const wIdx = loggedArgs.indexOf('-w');
     assert.ok(wIdx >= 0, 'docker exec must include -w');
     assert.equal(loggedArgs[wIdx + 1], '/', 'docker exec root command must use -w /');
-    const pyIdx = loggedArgs.indexOf('python3');
-    assert.ok(pyIdx > wIdx, 'docker exec root command must invoke python3');
-    assert.equal(loggedArgs[pyIdx + 1], '-I', 'docker exec root python3 must pass -I');
+    assert.equal(loggedArgs.includes('python3'), false, 'docker exec for /bin/sh must not wrap in python3 trampoline');
+    const shIdx = loggedArgs.indexOf('/bin/sh');
+    assert.ok(shIdx > wIdx, 'docker exec root command must invoke /bin/sh directly');
+    assert.deepEqual(loggedArgs.slice(shIdx, shIdx + 3), ['/bin/sh', '-s', '--']);
+
+    // When argv[0] is python3, execGuestRootCommand must still pass -w / and python3 -I
+    const pyRes = await driver.execGuestRootCommand(['python3', '-c', 'import hashlib; print("isolated-ok")']);
+    assert.equal(pyRes.ok, true, `python3 root exec failed: ${pyRes.stderr}`);
+    assert.equal(pyRes.stdout.trim(), 'isolated-ok');
+    assert.equal(existsSync(canaryFile), false, 'shadow /workspace/hashlib.py must NEVER be imported by root python3');
+    const pyLoggedArgs = readFileSync(argsLogPath, 'utf8').trim().split('\n');
+    const pyWIdx = pyLoggedArgs.indexOf('-w');
+    assert.equal(pyLoggedArgs[pyWIdx + 1], '/', 'docker exec root python3 must use -w /');
+    const pyIdx = pyLoggedArgs.indexOf('python3');
+    assert.ok(pyIdx > pyWIdx, 'docker exec root python3 must invoke python3');
+    assert.equal(pyLoggedArgs[pyIdx + 1], '-I', 'docker exec root python3 must pass -I');
   } finally {
     if (prevPath === undefined) delete process.env.PATH;
     else process.env.PATH = prevPath;
