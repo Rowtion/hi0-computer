@@ -1459,6 +1459,40 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
     /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses[\s\S]*RunUnifiedUninstallCleanup/,
   );
 
+  // Interactive uninstall must stop Hi0.exe unconditionally in usUninstall (with retry + warning),
+  // while InitializeUninstall stays guarded by UninstallSilent so canceling leaves Hi0.exe running.
+  const initUninstallMatch = iss.match(/function\s+InitializeUninstall:\s*Boolean;([\s\S]*?)\r?\nend;/);
+  assert.ok(initUninstallMatch, 'expected InitializeUninstall function');
+  assert.match(initUninstallMatch[1], /if\s+UninstallSilent\s+then[\s\S]*StopRunningHi0Processes/);
+
+  const curUninstallMatch = iss.match(
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\);([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(curUninstallMatch, 'expected CurUninstallStepChanged procedure');
+  const curUninstallBody = curUninstallMatch[1];
+  assert.doesNotMatch(curUninstallBody, /\bUninstallSilent\b/);
+  assert.doesNotMatch(curUninstallBody, /CheckForMutexes\(Hi0SingleInstanceMutex\)/);
+  assert.match(
+    curUninstallBody,
+    /StopRunningHi0Processes;[\s\S]*if\s+not\s+WaitForHi0MutexRelease\(5000\)\s+then[\s\S]*StopRunningHi0Processes;[\s\S]*Log\([\s\S]*StopBundledRuntimeNodeProcesses;[\s\S]*RunUnifiedUninstallCleanup;/,
+  );
+
+  // Interactive upgrades wait for Restart Manager graceful shutdown first, then enforce fallback teardown regardless of WizardSilent
+  const curStepMatch = iss.match(/procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\);([\s\S]*?)\r?\nend;/);
+  assert.ok(curStepMatch, 'expected CurStepChanged procedure');
+  const curStepBody = curStepMatch[1];
+  assert.doesNotMatch(curStepBody, /\bWizardSilent\b/);
+  assert.match(
+    curStepBody,
+    /WaitForHi0MutexRelease\(5000\);[\s\S]*if\s+CheckForMutexes\(Hi0SingleInstanceMutex\)\s+then[\s\S]*StopRunningHi0Processes;[\s\S]*WaitForHi0MutexRelease\(5000\)[\s\S]*StopBundledRuntimeNodeProcesses;/,
+  );
+
+  // Windows E2E smoke test verifies live-process uninstall and checks CurUninstallStepChanged contract
+  const smokeScript = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+  assert.match(smokeScript, /Relaunching Hi0\.exe/);
+  assert.match(smokeScript, /CurUninstallStepChanged/);
+  assert.match(smokeScript, /UninstallSilent/);
+
   // README documents Restart Manager shutdown, scoped runtime\node.exe teardown, and {app}\runtime cleanup
   assert.match(readme, /Restart Manager/i);
   assert.match(readme, /WM_QUERYENDSESSION/);
