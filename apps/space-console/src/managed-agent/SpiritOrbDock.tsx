@@ -702,7 +702,7 @@ export function SpiritOrbDock({
   onOpenAgentSettings,
   onOpenSystemSettings,
 }: SpiritOrbDockProps) {
-  const { t, locale } = useI18n();
+  const { t, locale, formatNumber } = useI18n();
   const reducedMotion = useReducedMotion();
   const spatialDeliverables = useSpatialDeliverables();
   const orbDefaultInteraction = useOrbDefaultInteraction();
@@ -1983,7 +1983,7 @@ export function SpiritOrbDock({
         const bubbleLabel =
           trimmed ||
           (snippets.length > 0
-            ? t('managed.orb.pastedTextChip', { count: totalSnippetChars.toLocaleString() })
+            ? t('managed.orb.pastedTextChip', { count: formatNumber(totalSnippetChars) })
             : readyFiles.length > 0
               ? readyFiles.map((f) => f.name).join(', ')
               : t('managed.orb.imagePromptFallback'));
@@ -2762,7 +2762,7 @@ export function SpiritOrbDock({
                     <FileText size={11.5} aria-hidden="true" />
                     <span className="hi0-spirit-file-chip__name tabular-nums">
                       {t('managed.orb.pastedTextChip', {
-                        count: snippet.charCount.toLocaleString(),
+                        count: formatNumber(snippet.charCount),
                       })}
                     </span>
                     <button
@@ -2900,7 +2900,7 @@ export function SpiritOrbDock({
           data-stage={stage}
           data-tone={isAbyssOrRevealing ? 'dark' : isLightOrb ? 'light' : 'dark'}
           data-busy={isRunning}
-          aria-label="Hi0 Agent"
+          aria-label={t('managed.orb.agentAria')}
           style={
             stage === 'orb' && dragOffset && !isAbyssOrRevealing
               ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
@@ -3320,7 +3320,7 @@ export function SpiritOrbDock({
                           <FileText size={11.5} aria-hidden="true" />
                           <span className="hi0-spirit-file-chip__name tabular-nums">
                             {t('managed.orb.pastedTextChip', {
-                              count: snippet.charCount.toLocaleString(),
+                              count: formatNumber(snippet.charCount),
                             })}
                           </span>
                           <button

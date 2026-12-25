@@ -414,7 +414,9 @@ export function OnboardingModelSystemStep({
           {!isGemini && showVoiceInput ? (
             <div className="hi0-os-ob__msys-voice-box">
               <div className="hi0-os-ob__field-head">
-                <span className="hi0-agset__field-label">Gemini API Key</span>
+                <span className="hi0-agset__field-label">
+                  {t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
+                </span>
                 <button
                   type="button"
                   className="hi0-os-ob__key-link"
@@ -435,7 +437,7 @@ export function OnboardingModelSystemStep({
                   autoComplete="off"
                   spellCheck={false}
                   placeholder="AIzaSy…"
-                  aria-label="Gemini API Key"
+                  aria-label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
                   onChange={(ev) => {
                     setVoiceKeyDraft(ev.target.value);
                     if (submitError) setSubmitError(null);

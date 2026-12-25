@@ -3211,7 +3211,9 @@ export function Hi0Onboarding({
                     >
                       <div className="hi0-os-ob__field-group">
                         <div className="hi0-os-ob__field-head">
-                          <span className="hi0-agset__field-label">Gemini API Key</span>
+                          <span className="hi0-agset__field-label">
+                            {t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
+                          </span>
                           <button
                             type="button"
                             className="hi0-os-ob__key-link"
