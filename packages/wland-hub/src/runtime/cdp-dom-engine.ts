@@ -106,57 +106,73 @@ const DOM_DEEP_TRAVERSAL_SNIPPET = `
     }
     return last;
   };
-  const deepQueryAllWithScopes = (rootDoc, selector, maxScanned = 6000) => {
+  const deepQueryAllWithScopes = (rootDoc, matcher, maxScanned = 6000) => {
     const out = [];
     const scopes = [];
     const seenEls = new Set();
     const seenRoots = new Set();
+    const isPredicate = typeof matcher === 'function';
+    const selector = !isPredicate && typeof matcher === 'string' ? matcher : '';
     let scanned = 0;
     const visit = (root, ox, oy, depth) => {
       if (!root || depth > MAX_TRAVERSE_DEPTH || seenRoots.has(root) || scanned >= maxScanned) return;
       seenRoots.add(root);
       scopes.push({ root, offsetX: ox, offsetY: oy });
+      let all = null;
       try {
-        const matched = root.querySelectorAll(selector);
-        for (const el of matched) {
-          if (!seenEls.has(el)) {
-            seenEls.add(el);
-            out.push({ el, offsetX: ox, offsetY: oy });
-          }
-        }
-      } catch {}
-      let all = [];
-      try {
-        all = root.querySelectorAll('*');
+        all =
+          typeof root.getElementsByTagName === 'function'
+            ? root.getElementsByTagName('*')
+            : root.querySelectorAll('*');
       } catch {
         return;
       }
-      for (const el of all) {
+      if (!all) return;
+      const nestedRoots = [];
+      for (let i = 0, len = all.length; i < len; i++) {
+        const el = all[i];
+        const upperTag = el && el.tagName ? el.tagName.toUpperCase() : '';
+        let matched = false;
+        if (isPredicate) {
+          matched = Boolean(matcher(el, upperTag));
+        } else if (selector) {
+          try {
+            matched = typeof el.matches === 'function' && el.matches(selector);
+          } catch {}
+        }
+        if (matched && !seenEls.has(el)) {
+          seenEls.add(el);
+          out.push({ el, offsetX: ox, offsetY: oy });
+        }
         scanned += 1;
         if (scanned >= maxScanned) break;
         if (el.shadowRoot) {
-          visit(el.shadowRoot, ox, oy, depth + 1);
+          nestedRoots.push({ root: el.shadowRoot, ox, oy });
         }
-        const t = el.tagName ? el.tagName.toUpperCase() : '';
-        if (t === 'IFRAME' || t === 'FRAME') {
+        if (upperTag === 'IFRAME' || upperTag === 'FRAME') {
           try {
             const fdoc = el.contentDocument;
             if (fdoc) {
               const r = el.getBoundingClientRect();
               if (r.width > 0 && r.height > 0) {
                 const fo = getFrameContentOffset(el);
-                visit(fdoc, ox + fo.x, oy + fo.y, depth + 1);
+                nestedRoots.push({ root: fdoc, ox: ox + fo.x, oy: oy + fo.y });
               }
             }
           } catch {}
         }
       }
+      for (let i = 0; i < nestedRoots.length; i++) {
+        if (scanned >= maxScanned) break;
+        const child = nestedRoots[i];
+        visit(child.root, child.ox, child.oy, depth + 1);
+      }
     };
     visit(rootDoc, 0, 0, 0);
     return { entries: out, scopes };
   };
-  const deepQueryAllWithOffsets = (rootDoc, selector, maxScanned = 6000) =>
-    deepQueryAllWithScopes(rootDoc, selector, maxScanned).entries;
+  const deepQueryAllWithOffsets = (rootDoc, matcher, maxScanned = 6000) =>
+    deepQueryAllWithScopes(rootDoc, matcher, maxScanned).entries;
 `;
 
 const DOM_IDENTITY_HELPERS_SNIPPET = `
@@ -248,9 +264,37 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
 export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSample = true) => {
   const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
-  const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
+  const OBSERVE_TAGS = new Set(['BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'H1', 'H2', 'H3', 'CANVAS', 'SVG']);
+  const OBSERVE_ROLES = new Set([
+    'button',
+    'link',
+    'textbox',
+    'checkbox',
+    'radio',
+    'option',
+    'tab',
+    'menuitem',
+    'menubar',
+    'treeitem',
+    'row',
+    'listitem',
+    'combobox',
+    'switch',
+    'gridcell',
+    'status',
+    'alert',
+    'heading',
+    'dialog',
+  ]);
+  const isObserveElement = (el, upperTag) => {
+    if (OBSERVE_TAGS.has(upperTag)) return true;
+    if (upperTag === 'A' && el.hasAttribute('href')) return true;
+    const role = el.getAttribute('role');
+    if (role && OBSERVE_ROLES.has(role)) return true;
+    return el.hasAttribute('aria-live');
+  };
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
-  const { entries, scopes } = deepQueryAllWithScopes(document, selector);
+  const { entries, scopes } = deepQueryAllWithScopes(document, isObserveElement);
   if (queryNeedle) {
     const queryTokens = queryNeedle.split(/\\s+/).filter(Boolean);
     const seenEls = new Set(entries.map((entry) => entry.el));
@@ -1133,7 +1177,12 @@ export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
     const sx = fullPage ? (window.scrollX || 0) : 0;
     const sy = fullPage ? (window.scrollY || 0) : 0;
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
-    for (const entry of deepQueryAllWithOffsets(document, 'input,textarea,[data-hi0-secret],[data-secret="true"]')) {
+    const isSensitiveCandidate = (el, upperTag) =>
+      upperTag === 'INPUT' ||
+      upperTag === 'TEXTAREA' ||
+      el.hasAttribute('data-hi0-secret') ||
+      el.getAttribute('data-secret') === 'true';
+    for (const entry of deepQueryAllWithOffsets(document, isSensitiveCandidate)) {
       const el = entry.el;
       const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       const style = elWin.getComputedStyle(el);

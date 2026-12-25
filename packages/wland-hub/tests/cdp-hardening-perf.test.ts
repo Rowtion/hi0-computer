@@ -17,6 +17,7 @@ import {
 } from '../src/mcp-runtime.js';
 import {
   buildObserveHelperKey,
+  buildSensitiveRectsProbeExpression,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
@@ -1001,7 +1002,7 @@ test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on include
       body: fakeBody,
       documentElement: fakeBody,
       querySelectorAll: (sel: string) => {
-        if (sel === '*') return [];
+        if (sel === '*') return opts.interactiveNodes ? [fakeButton] : [];
         return opts.interactiveNodes ? [fakeButton] : [];
       },
       querySelector: () => null,
@@ -1740,3 +1741,387 @@ test('ui_observe caches versioned helper lazily per isolated world, recovers on 
   assert.equal(evalLog[evalLog.length - 1].contextId, undefined);
   assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
 });
+
+test('OBSERVE_EXPRESSION and buildSensitiveRectsProbeExpression use single-pass traversal across light DOM, nested Shadow DOM, SVG, and same-origin iframes', () => {
+  type RichFakeEl = {
+    tagName: string;
+    id: string;
+    textContent: string;
+    innerText: string;
+    children: unknown[];
+    ownerDocument: RichFakeRoot;
+    shadowRoot?: RichFakeRoot;
+    contentDocument?: RichFakeRoot;
+    getAttribute: (name: string) => string | null;
+    hasAttribute: (name: string) => boolean;
+    getBoundingClientRect: () => {
+      left: number;
+      top: number;
+      right: number;
+      bottom: number;
+      width: number;
+      height: number;
+    };
+    getRootNode: () => RichFakeRoot;
+  };
+  type RichFakeRoot = {
+    title?: string;
+    body?: null;
+    documentElement?: null;
+    defaultView?: {
+      getComputedStyle: (el: RichFakeEl) => Record<string, string | undefined>;
+    };
+    tagScanCount: number;
+    starQsaCount: number;
+    selectorQsaCount: number;
+    getElementsByTagName?: (tag: string) => RichFakeEl[];
+    querySelector: (sel: string) => RichFakeEl | null;
+    querySelectorAll: (sel: string) => RichFakeEl[];
+    getElementById: () => null;
+  };
+
+  const makeRichEl = (opts: {
+    tagName: string;
+    text?: string;
+    attrs?: Record<string, string>;
+    rect?: { left: number; top: number; width: number; height: number };
+    ownerDocument: RichFakeRoot;
+    rootNode?: RichFakeRoot;
+    shadowRoot?: RichFakeRoot;
+    contentDocument?: RichFakeRoot;
+  }): RichFakeEl => {
+    const attrs = opts.attrs ?? {};
+    const rect = opts.rect ?? { left: 10, top: 10, width: 100, height: 30 };
+    return {
+      tagName: opts.tagName,
+      id: attrs.id ?? '',
+      textContent: opts.text ?? '',
+      innerText: opts.text ?? '',
+      children: [],
+      ownerDocument: opts.ownerDocument,
+      ...(opts.shadowRoot ? { shadowRoot: opts.shadowRoot } : {}),
+      ...(opts.contentDocument ? { contentDocument: opts.contentDocument } : {}),
+      getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getBoundingClientRect: () => ({
+        left: rect.left,
+        top: rect.top,
+        right: rect.left + rect.width,
+        bottom: rect.top + rect.height,
+        width: rect.width,
+        height: rect.height,
+      }),
+      getRootNode: () => opts.rootNode ?? opts.ownerDocument,
+    };
+  };
+
+  const makeRichRoot = (opts: {
+    isDocument: boolean;
+    elements: RichFakeEl[];
+    styleFor?: (el: RichFakeEl) => Record<string, string | undefined>;
+  }): RichFakeRoot => {
+    const root: RichFakeRoot = {
+      title: 'Single Pass Test',
+      body: null,
+      documentElement: null,
+      tagScanCount: 0,
+      starQsaCount: 0,
+      selectorQsaCount: 0,
+      defaultView: {
+        getComputedStyle: (el: RichFakeEl) =>
+          opts.styleFor?.(el) ?? { display: 'block', visibility: 'visible', opacity: '1' },
+      },
+      ...(opts.isDocument
+        ? {
+            getElementsByTagName: (tag: string) => {
+              assert.equal(tag, '*');
+              root.tagScanCount += 1;
+              return opts.elements;
+            },
+          }
+        : {}),
+      querySelector: () => null,
+      getElementById: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel === '*') {
+          root.starQsaCount += 1;
+          return opts.elements;
+        }
+        root.selectorQsaCount += 1;
+        return [];
+      },
+    };
+    return root;
+  };
+
+  const topEls: RichFakeEl[] = [];
+  const shadow1Els: RichFakeEl[] = [];
+  const nestedShadowEls: RichFakeEl[] = [];
+  const iframeEls: RichFakeEl[] = [];
+
+  const nestedShadowRoot = makeRichRoot({ isDocument: false, elements: nestedShadowEls });
+  const shadow1Root = makeRichRoot({ isDocument: false, elements: shadow1Els });
+  const iframeDoc = makeRichRoot({ isDocument: true, elements: iframeEls });
+  const topDoc = makeRichRoot({
+    isDocument: true,
+    elements: topEls,
+    styleFor: (el) =>
+      el.tagName.toUpperCase() === 'IFRAME'
+        ? {
+            display: 'block',
+            visibility: 'visible',
+            borderLeftWidth: '2px',
+            paddingLeft: '4px',
+            borderTopWidth: '3px',
+            paddingTop: '5px',
+          }
+        : { display: 'block', visibility: 'visible', opacity: '1' },
+  });
+
+  // Top document elements: parent-root entries must precede shadow & iframe entries
+  const topBtn = makeRichEl({
+    tagName: 'BUTTON',
+    text: 'Top Submit',
+    rect: { left: 10, top: 20, width: 100, height: 30 },
+    ownerDocument: topDoc,
+  });
+  const skippedOption = makeRichEl({
+    tagName: 'OPTION',
+    text: 'Ignored Option',
+    rect: { left: 10, top: 60, width: 100, height: 20 },
+    ownerDocument: topDoc,
+  });
+  const roleOption = makeRichEl({
+    tagName: 'DIV',
+    text: 'Custom Option',
+    attrs: { role: 'option' },
+    rect: { left: 10, top: 90, width: 100, height: 20 },
+    ownerDocument: topDoc,
+  });
+  const linkWithHref = makeRichEl({
+    tagName: 'A',
+    text: 'Docs Link',
+    attrs: { href: '/docs' },
+    rect: { left: 10, top: 120, width: 80, height: 20 },
+    ownerDocument: topDoc,
+  });
+  const bareAnchor = makeRichEl({
+    tagName: 'A',
+    text: 'No Href Anchor',
+    rect: { left: 10, top: 150, width: 80, height: 20 },
+    ownerDocument: topDoc,
+  });
+  const roleAnchor = makeRichEl({
+    tagName: 'A',
+    text: 'Role Anchor',
+    attrs: { role: 'button' },
+    rect: { left: 10, top: 180, width: 80, height: 20 },
+    ownerDocument: topDoc,
+  });
+  const liveRegion = makeRichEl({
+    tagName: 'SPAN',
+    text: 'Status Live',
+    attrs: { 'aria-live': 'polite' },
+    rect: { left: 10, top: 210, width: 100, height: 20 },
+    ownerDocument: topDoc,
+  });
+  // Lowercase SVG tagName (as exposed by SVG DOM / XML)
+  const svgChart = makeRichEl({
+    tagName: 'svg',
+    text: '',
+    attrs: { 'aria-label': 'Revenue Chart' },
+    rect: { left: 20, top: 240, width: 160, height: 90 },
+    ownerDocument: topDoc,
+  });
+  const secretDiv = makeRichEl({
+    tagName: 'DIV',
+    text: 'Top Secret Token',
+    attrs: { 'data-secret': 'true' },
+    rect: { left: 15, top: 340, width: 120, height: 24 },
+    ownerDocument: topDoc,
+  });
+  const shadowHost1 = makeRichEl({
+    tagName: 'DIV',
+    ownerDocument: topDoc,
+    shadowRoot: shadow1Root,
+  });
+  const iframeEl = makeRichEl({
+    tagName: 'iframe',
+    rect: { left: 100, top: 200, width: 300, height: 150 },
+    ownerDocument: topDoc,
+    contentDocument: iframeDoc,
+  });
+  // Trailing top-level button placed AFTER shadow host and iframe in DOM order:
+  // must still appear in parent-root entries BEFORE shadow/iframe entries
+  const trailingTopHeading = makeRichEl({
+    tagName: 'H2',
+    text: 'Footer Heading',
+    rect: { left: 10, top: 380, width: 140, height: 24 },
+    ownerDocument: topDoc,
+  });
+  topEls.push(
+    topBtn,
+    skippedOption,
+    roleOption,
+    linkWithHref,
+    bareAnchor,
+    roleAnchor,
+    liveRegion,
+    svgChart,
+    secretDiv,
+    shadowHost1,
+    iframeEl,
+    trailingTopHeading,
+  );
+
+  // Level-1 Shadow DOM elements
+  const shadowPwd = makeRichEl({
+    tagName: 'input',
+    attrs: { type: 'password', placeholder: 'Shadow Password' },
+    rect: { left: 30, top: 40, width: 140, height: 28 },
+    ownerDocument: topDoc,
+    rootNode: shadow1Root,
+  });
+  const nestedShadowHost = makeRichEl({
+    tagName: 'DIV',
+    ownerDocument: topDoc,
+    rootNode: shadow1Root,
+    shadowRoot: nestedShadowRoot,
+  });
+  shadow1Els.push(shadowPwd, nestedShadowHost);
+
+  // Level-2 Nested Shadow DOM elements
+  const nestedShadowBtn = makeRichEl({
+    tagName: 'BUTTON',
+    text: 'Nested Shadow Button',
+    rect: { left: 40, top: 80, width: 120, height: 28 },
+    ownerDocument: topDoc,
+    rootNode: nestedShadowRoot,
+  });
+  const nestedSecretArea = makeRichEl({
+    tagName: 'textarea',
+    attrs: { 'data-hi0-secret': '' },
+    rect: { left: 40, top: 120, width: 150, height: 40 },
+    ownerDocument: topDoc,
+    rootNode: nestedShadowRoot,
+  });
+  nestedShadowEls.push(nestedShadowBtn, nestedSecretArea);
+
+  // Same-origin iframe elements
+  const iframeBtn = makeRichEl({
+    tagName: 'BUTTON',
+    text: 'Iframe Action',
+    rect: { left: 10, top: 20, width: 100, height: 20 },
+    ownerDocument: iframeDoc,
+  });
+  const iframePin = makeRichEl({
+    tagName: 'INPUT',
+    attrs: { type: 'password', name: 'pin' },
+    rect: { left: 10, top: 50, width: 80, height: 20 },
+    ownerDocument: iframeDoc,
+  });
+  iframeEls.push(iframeBtn, iframePin);
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    scrollX: 0,
+    scrollY: 0,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  // 1. Run OBSERVE_EXPRESSION
+  const observeFn = new Function(
+    'window',
+    'document',
+    'location',
+    'CSS',
+    'NodeFilter',
+    'Node',
+    `return (${OBSERVE_EXPRESSION});`,
+  )(
+    fakeWindow,
+    topDoc,
+    { href: 'https://example.test/single-pass', pathname: '/single-pass' },
+    { escape: (s: string) => s },
+    { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+    { ELEMENT_NODE: 1 },
+  ) as (
+    snapId: string,
+    maxNodes: number,
+    rawQuery: string,
+    includeTextSample?: boolean,
+  ) => { nodes: Array<{ tag: string; role: string; name: string; x: number; y: number }> };
+
+  const obsRes = observeFn('snap-sp', 60, '', false);
+
+  // Document roots must use getElementsByTagName('*') once and never call querySelectorAll
+  assert.equal(topDoc.tagScanCount, 1);
+  assert.equal(topDoc.starQsaCount, 0);
+  assert.equal(topDoc.selectorQsaCount, 0);
+  assert.equal(iframeDoc.tagScanCount, 1);
+  assert.equal(iframeDoc.starQsaCount, 0);
+  assert.equal(iframeDoc.selectorQsaCount, 0);
+
+  // ShadowRoot instances must fall back to querySelectorAll('*') once and never call selector QSA
+  assert.equal(shadow1Root.starQsaCount, 1);
+  assert.equal(shadow1Root.selectorQsaCount, 0);
+  assert.equal(nestedShadowRoot.starQsaCount, 1);
+  assert.equal(nestedShadowRoot.selectorQsaCount, 0);
+
+  // Verify exact node set, parent-before-child ordering, SVG casing, option omission, and iframe offsets
+  assert.deepEqual(
+    obsRes.nodes.map((n) => ({ tag: n.tag, role: n.role, name: n.name, x: n.x, y: n.y })),
+    [
+      { tag: 'button', role: 'button', name: 'Top Submit', x: 60, y: 35 },
+      { tag: 'div', role: 'option', name: 'Custom Option', x: 60, y: 100 },
+      { tag: 'a', role: 'link', name: 'Docs Link', x: 50, y: 130 },
+      { tag: 'a', role: 'button', name: 'Role Anchor', x: 50, y: 190 },
+      { tag: 'span', role: 'span', name: 'Status Live', x: 60, y: 220 },
+      { tag: 'svg', role: 'chart', name: 'Revenue Chart', x: 100, y: 285 },
+      { tag: 'h2', role: 'heading', name: 'Footer Heading', x: 80, y: 392 },
+      // Level-1 Shadow DOM
+      { tag: 'input', role: 'input', name: 'Shadow Password', x: 100, y: 54 },
+      // Level-2 Nested Shadow DOM
+      { tag: 'button', role: 'button', name: 'Nested Shadow Button', x: 100, y: 94 },
+      { tag: 'textarea', role: 'textarea', name: '', x: 115, y: 140 },
+      // Same-origin iframe (offset: x = 100 + 2 + 4 = 106, y = 200 + 3 + 5 = 208)
+      { tag: 'button', role: 'button', name: 'Iframe Action', x: 166, y: 238 },
+      { tag: 'input', role: 'input', name: 'pin', x: 156, y: 268 },
+    ],
+  );
+
+  // 2. Run buildSensitiveRectsProbeExpression on the same DOM hierarchy
+  const sensRes = new Function(
+    'window',
+    'document',
+    `return (${buildSensitiveRectsProbeExpression(false)});`,
+  )(fakeWindow, topDoc) as {
+    sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>;
+  };
+
+  // Exactly one additional scan per root, still zero selector QSA calls
+  assert.equal(topDoc.tagScanCount, 2);
+  assert.equal(topDoc.starQsaCount, 0);
+  assert.equal(topDoc.selectorQsaCount, 0);
+  assert.equal(iframeDoc.tagScanCount, 2);
+  assert.equal(iframeDoc.starQsaCount, 0);
+  assert.equal(iframeDoc.selectorQsaCount, 0);
+  assert.equal(shadow1Root.starQsaCount, 2);
+  assert.equal(shadow1Root.selectorQsaCount, 0);
+  assert.equal(nestedShadowRoot.starQsaCount, 2);
+  assert.equal(nestedShadowRoot.selectorQsaCount, 0);
+
+  assert.deepEqual(sensRes.sensitiveRects, [
+    // Top-level [data-secret="true"]
+    { x: 15, y: 340, width: 120, height: 24 },
+    // Level-1 Shadow DOM password input
+    { x: 30, y: 40, width: 140, height: 28 },
+    // Level-2 Nested Shadow DOM [data-hi0-secret] textarea
+    { x: 40, y: 120, width: 150, height: 40 },
+    // Same-origin iframe password input with frame offset (106, 208)
+    { x: 116, y: 258, width: 80, height: 20 },
+  ]);
+});
+
