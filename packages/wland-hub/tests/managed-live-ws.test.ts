@@ -6833,6 +6833,258 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     wsB.close();
   });
 
+  it('rebinds transport sessionId on session.switch for WebSocket and WebRTC tool calls and queues mid-connect voice.switch without teardownClient', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-rebind-base-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'hi0-live-rebind-ws-'));
+    closers.push(async () => {
+      rmSync(baseDir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    });
+
+    const executedTools: Array<{ name: string; sessionId: string }> = [];
+    const sharedCapabilities = {
+      toLiveFunctionSpecs: () => [
+        {
+          name: 'hub_session_probe',
+          description: 'Probe active sessionId passed from transport',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+      get: (name: string) =>
+        name === 'hub_session_probe' ? { name, exposure: 'both' as const } : undefined,
+      execute: async (name: string, _args: Record<string, unknown>, ctx: { sessionId: string }) => {
+        executedTools.push({ name, sessionId: ctx.sessionId });
+        return { ok: true, sessionId: ctx.sessionId };
+      },
+    };
+
+    let releaseFirstWsHandshake: (() => void) | null = null;
+    let activeUpstreamSocket: WebSocket | null = null;
+    const seenWsVoices: string[] = [];
+    let wsConnCount = 0;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      wsConnCount += 1;
+      const myConn = wsConnCount;
+      activeUpstreamSocket = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          const genCfg = parsed.generation_config as
+            | { speech_config?: Array<{ voice?: string }> }
+            | undefined;
+          const voice = genCfg?.speech_config?.[0]?.voice ?? '';
+          seenWsVoices.push(voice);
+          if (myConn === 1) {
+            releaseFirstWsHandshake = () => {
+              sock.send(
+                JSON.stringify({
+                  event_type: 'interaction.created',
+                  interaction: { id: 'int_hub_ws_1' },
+                }),
+              );
+            };
+          } else {
+            sock.send(
+              JSON.stringify({
+                event_type: 'interaction.created',
+                interaction: { id: `int_hub_ws_${myConn}` },
+              }),
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstreamWss.close(() => upstreamHttp.close(() => resolve()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyHubRebindTestKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'Session A' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Session B' });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+    const port = (testHttp.address() as AddressInfo).port;
+
+    const ctrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => port,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      sharedCapabilities: sharedCapabilities as never,
+      fetchImpl: (async (url) => {
+        const u = String(url);
+        if (u.endsWith('/interactions')) {
+          return new Response(JSON.stringify({ id: 'int_hub_rtc_1' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes(':webrtc')) {
+          return new Response(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\ns=google-answer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+    });
+    closers.push(async () => {
+      await ctrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // Part A: WebSocket mid-connect voice.switch + session.switch tool rebinding
+    const wsMsgs: Array<Record<string, unknown>> = [];
+    let wsClosedUnexpectedly = false;
+    const wsClient = new WebSocket(
+      `ws://127.0.0.1:${port}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}&transport=websocket&model=gemini-live-1&voice=Aoede`,
+      { headers: { Origin: `http://127.0.0.1:${port}` } },
+    );
+    closers.push(async () => {
+      if (wsClient.readyState === WebSocket.OPEN) wsClient.close();
+    });
+    wsClient.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      wsMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    wsClient.on('close', () => {
+      wsClosedUnexpectedly = true;
+    });
+    await new Promise<void>((resolve) => wsClient.once('open', resolve));
+
+    await waitForCondition(
+      () => releaseFirstWsHandshake !== null,
+      2_000,
+      'initial upstream WS handshake in flight',
+    );
+
+    // Send voice.switch while attach() is still connecting
+    wsClient.send(JSON.stringify({ type: 'voice.switch', voice: 'Kore', announce: false }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Release initial handshake -> attach() must succeed without attach_failed or teardownClient
+    releaseFirstWsHandshake!();
+    await waitForCondition(
+      () => wsMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'live.ready emitted after mid-connect voice.switch',
+    );
+    await waitForCondition(
+      () => seenWsVoices.includes('Kore'),
+      2_000,
+      'queued Kore voice switch drained after attach()',
+    );
+    assert.equal(wsClosedUnexpectedly, false, 'Client WS must not be torn down');
+    assert.equal(
+      wsMsgs.some((m) => m.type === 'live.error' && m.code === 'attach_failed'),
+      false,
+      'attach_failed must not be emitted',
+    );
+
+    // Switch session A -> B and trigger tool call from upstream WS
+    wsClient.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () => wsMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionB.id),
+      2_000,
+      'session.switched to sessionB (WS)',
+    );
+    activeUpstreamSocket!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'call_hub_ws_1',
+        name: 'hub_session_probe',
+        arguments: {},
+      }),
+    );
+    await waitForCondition(
+      () => executedTools.length === 1,
+      2_000,
+      'shared capability executed after WS session.switch',
+    );
+    assert.equal(executedTools[0]?.sessionId, sessionB.id);
+    wsClosedUnexpectedly = false;
+    wsClient.close();
+
+    // Part B: WebRTC session.switch tool rebinding
+    const rtcMsgs: Array<Record<string, unknown>> = [];
+    const rtcClient = new WebSocket(
+      `ws://127.0.0.1:${port}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}&transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      { headers: { Origin: `http://127.0.0.1:${port}` } },
+    );
+    closers.push(async () => {
+      if (rtcClient.readyState === WebSocket.OPEN) rtcClient.close();
+    });
+    rtcClient.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      rtcMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => rtcClient.once('open', resolve));
+
+    rtcClient.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(() => rtcMsgs.some((m) => m.type === 'webrtc.answer'), 2_000, 'webrtc.answer');
+    rtcClient.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_hub_rtc_1' }));
+    await waitForCondition(() => rtcMsgs.some((m) => m.type === 'live.ready'), 2_000, 'live.ready (RTC)');
+
+    rtcClient.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () => rtcMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionB.id),
+      2_000,
+      'session.switched to sessionB (RTC)',
+    );
+    rtcClient.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: {
+          event_type: 'function_call',
+          call_id: 'call_hub_rtc_1',
+          name: 'hub_session_probe',
+          arguments: {},
+        },
+      }),
+    );
+    await waitForCondition(
+      () => executedTools.length === 2,
+      2_000,
+      'shared capability executed after WebRTC session.switch',
+    );
+    assert.equal(executedTools[1]?.sessionId, sessionB.id);
+    rtcClient.close();
+  });
+
   it('guards binary PCM and JSON audio.input message handlers when transport.sendAudioFrame throws synchronously', async (t) => {
     const baseDir = makeTempDir('hub-audio-send-throw');
     const workspaceDir = makeTempDir('ws-audio-send-throw');

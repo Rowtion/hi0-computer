@@ -13,6 +13,8 @@ import {
   type ControlState,
   type HubClientCommand,
   type HubServerEvent,
+  type RuntimeBootstrapReadiness,
+  type RuntimeVmReadiness,
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -393,8 +395,12 @@ export type VmController = McpVmController & {
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   invalidateStatusCache?: () => void;
+  onStatusChange?: (listener: (status: VmStatus) => void) => () => void;
+  peekCachedStatus?: () => VmStatus | null;
   resetShellDispatcher?: () => void;
+  warmupShellDispatcher?: () => Promise<void>;
   closeShellDispatcher?: () => void;
+  isPaused?: () => boolean;
   pause?: () => Promise<VmStatus>;
   resume?: () => Promise<VmStatus>;
   createSnapshot?: (options: CreateVmSnapshotOptions) => Promise<VmSnapshotInfo>;
@@ -867,6 +873,112 @@ export async function createHubServer(options: HubServerOptions = {}) {
         : {}),
     };
   }
+
+  function extractVmReadiness(status: VmStatus): RuntimeVmReadiness {
+    const vmRunning = Boolean(status.vmRunning);
+    const waylandReady = Boolean(status.waylandReady);
+    const lifecycleState: RuntimeVmReadiness['lifecycleState'] =
+      status.lifecycleState === 'running' ||
+      status.lifecycleState === 'paused' ||
+      status.lifecycleState === 'stopped'
+        ? status.lifecycleState
+        : vmRunning
+          ? 'running'
+          : 'stopped';
+    return { vmRunning, waylandReady, lifecycleState };
+  }
+
+  function extractBootstrapReadiness(snap: RuntimeBootstrapSnapshot): RuntimeBootstrapReadiness {
+    return {
+      phase: snap.phase,
+      ready: Boolean(snap.ready),
+      percent: typeof snap.percent === 'number' && Number.isFinite(snap.percent) ? snap.percent : 0,
+      needsReboot: Boolean(snap.needsReboot),
+      error: snap.error ?? null,
+      errorCode: snap.errorCode ?? null,
+    };
+  }
+
+  function sameVmReadiness(a: RuntimeVmReadiness | null, b: RuntimeVmReadiness | null): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.vmRunning === b.vmRunning &&
+      a.waylandReady === b.waylandReady &&
+      a.lifecycleState === b.lifecycleState
+    );
+  }
+
+  function sameBootstrapReadiness(
+    a: RuntimeBootstrapReadiness | null,
+    b: RuntimeBootstrapReadiness | null,
+  ): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.phase === b.phase &&
+      a.ready === b.ready &&
+      a.percent === b.percent &&
+      a.needsReboot === b.needsReboot &&
+      a.error === b.error &&
+      a.errorCode === b.errorCode
+    );
+  }
+
+  const initialCachedVmStatus = options.vm?.peekCachedStatus?.() ?? null;
+  let lastVmReadiness: RuntimeVmReadiness | null = initialCachedVmStatus
+    ? extractVmReadiness(initialCachedVmStatus)
+    : null;
+  let lastBootstrapReadiness: RuntimeBootstrapReadiness | null = options.bootstrap
+    ? extractBootstrapReadiness(options.bootstrap.getSnapshot())
+    : null;
+
+  function makeReadinessEvent(): Extract<HubServerEvent, { type: 'runtime.readiness' }> | null {
+    if (!lastVmReadiness) {
+      const cached = options.vm?.peekCachedStatus?.() ?? null;
+      if (cached) {
+        lastVmReadiness = extractVmReadiness(cached);
+      }
+    }
+    if (!lastBootstrapReadiness && options.bootstrap) {
+      lastBootstrapReadiness = extractBootstrapReadiness(options.bootstrap.getSnapshot());
+    }
+    if (!lastVmReadiness && !lastBootstrapReadiness) return null;
+    seq += 1;
+    return {
+      type: 'runtime.readiness',
+      seq,
+      ...(lastVmReadiness ? { vm: { ...lastVmReadiness } } : {}),
+      ...(lastBootstrapReadiness ? { bootstrap: { ...lastBootstrapReadiness } } : {}),
+    };
+  }
+
+  function pushVmReadiness(status: VmStatus): void {
+    const next = extractVmReadiness(status);
+    if (sameVmReadiness(lastVmReadiness, next)) return;
+    lastVmReadiness = next;
+    const event = makeReadinessEvent();
+    if (event) {
+      broadcastControlEvent(event);
+    }
+  }
+
+  function pushBootstrapReadiness(snap: RuntimeBootstrapSnapshot): void {
+    const next = extractBootstrapReadiness(snap);
+    if (sameBootstrapReadiness(lastBootstrapReadiness, next)) return;
+    lastBootstrapReadiness = next;
+    const event = makeReadinessEvent();
+    if (event) {
+      broadcastControlEvent(event);
+    }
+  }
+
+  const unsubVmStatus = options.vm?.onStatusChange?.((status) => {
+    pushVmReadiness(status);
+  });
+  const unsubBootstrap = options.bootstrap?.subscribe?.((snap) => {
+    pushBootstrapReadiness(snap);
+  });
 
   const shellRuns = new ShellRunRegistry({
     onEvent: (ev) => {
@@ -2186,7 +2298,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     codeModeDispatcher?.reset();
     void getOrCreateCodeModeDispatcher()?.warmup();
     options.vm?.invalidateStatusCache?.();
-    options.vm?.resetShellDispatcher?.();
+    void options.vm?.warmupShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -2953,6 +3065,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           };
       if (options.bootstrap && options.vm) {
         options.bootstrap.reconcileVmStatus?.(vm);
+      }
+      if (options.vm) {
+        pushVmReadiness(vm);
       }
       const hbEnabled = hostBrowserRoutes.isEnabled();
       const hbStatus = hostBrowserInstance?.getStatus() ?? null;
@@ -4784,6 +4899,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ? { ...makeStateEvent(), consoleBuildId }
       : makeStateEvent();
     ws.send(JSON.stringify(initialControlState));
+    const initialReadiness = makeReadinessEvent();
+    if (initialReadiness && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(initialReadiness));
+    }
 
     ws.on('message', async (raw) => {
       let rawObj: unknown;
@@ -5165,6 +5284,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
+  let startupVmKnownRunning = false;
   if (options.vm) {
     let gwEndpoint: ContainerEgressProxyEndpoint | null = null;
     try {
@@ -5180,58 +5300,62 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (gwEndpoint) {
       options.vm.setEgressProxyEndpoint?.(gwEndpoint);
     }
-    if (options.vm.applyNetworkEgressPolicy) {
-      const knownRunning =
-        options.initialVmRunning !== undefined
-          ? options.initialVmRunning
-          : options.vm.getCachedVmRunning?.();
-      let st: Awaited<ReturnType<VmController['status']>> | null = null;
-      if (knownRunning === undefined) {
-        try {
-          st = await options.vm.status();
-        } catch (err) {
-          recordDegradedStartup('options.vm.status', err);
-        }
+    const knownRunning =
+      options.initialVmRunning !== undefined
+        ? options.initialVmRunning
+        : options.vm.getCachedVmRunning?.();
+    let st: Awaited<ReturnType<VmController['status']>> | null = null;
+    if (options.vm.applyNetworkEgressPolicy && knownRunning === undefined) {
+      try {
+        st = await options.vm.status();
+      } catch (err) {
+        recordDegradedStartup('options.vm.status', err);
       }
-      if (knownRunning === true || st?.vmRunning === true) {
-        try {
-          const applyStatus = await applyAndRecordEgressPolicy({
-            mode: systemPreferences.network.mode,
-            allowedDomains: systemPreferences.network.allowedDomains,
-          });
-          if (!applyStatus.ok) {
-            const msg = recordDegradedStartup(
-              'applyAndRecordEgressPolicy',
-              applyStatus.error ?? 'Failed to apply network egress policy',
-            );
-            lastEgressStatus = {
-              ...applyStatus,
-              ok: false,
-              error: msg,
-            };
-          } else if (egressProxyStartupErrors.length > 0) {
-            lastEgressStatus = {
-              ...applyStatus,
-              ok: false,
-              error: egressProxyStartupErrors.join('; '),
-            };
-          }
-        } catch (err) {
-          const msg = recordDegradedStartup('applyAndRecordEgressPolicy', err);
+    }
+    startupVmKnownRunning =
+      options.vm.localMode === true ||
+      (!options.vm.isPaused?.() && (knownRunning === true || st?.vmRunning === true));
+    if (options.vm.applyNetworkEgressPolicy && (knownRunning === true || st?.vmRunning === true)) {
+      try {
+        const applyStatus = await applyAndRecordEgressPolicy({
+          mode: systemPreferences.network.mode,
+          allowedDomains: systemPreferences.network.allowedDomains,
+        });
+        if (!applyStatus.ok) {
+          const msg = recordDegradedStartup(
+            'applyAndRecordEgressPolicy',
+            applyStatus.error ?? 'Failed to apply network egress policy',
+          );
           lastEgressStatus = {
+            ...applyStatus,
             ok: false,
-            firewallActive: false,
-            mode: systemPreferences.network.mode,
-            allowedDomains: [...systemPreferences.network.allowedDomains],
             error: msg,
-            appliedAt: Date.now(),
+          };
+        } else if (egressProxyStartupErrors.length > 0) {
+          lastEgressStatus = {
+            ...applyStatus,
+            ok: false,
+            error: egressProxyStartupErrors.join('; '),
           };
         }
+      } catch (err) {
+        const msg = recordDegradedStartup('applyAndRecordEgressPolicy', err);
+        lastEgressStatus = {
+          ok: false,
+          firewallActive: false,
+          mode: systemPreferences.network.mode,
+          allowedDomains: [...systemPreferences.network.allowedDomains],
+          error: msg,
+          appliedAt: Date.now(),
+        };
       }
     }
   }
 
   void getOrCreateCodeModeDispatcher()?.warmup();
+  if (startupVmKnownRunning) {
+    void options.vm?.warmupShellDispatcher?.();
+  }
 
   let closePromise: Promise<void> | null = null;
 
@@ -5253,6 +5377,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (!closePromise) {
         closePromise = runIsolatedTeardown(
           [
+            { name: 'readinessSubscriptions.dispose', run: () => { unsubVmStatus?.(); unsubBootstrap?.(); } },
             { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
             { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
             { name: 'connectorSubsystem.close', run: () => connectorSubsystem.close() },
