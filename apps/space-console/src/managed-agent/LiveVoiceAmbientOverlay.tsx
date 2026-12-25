@@ -2,12 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useReducedMotion } from 'motion/react';
 import type { SpiritOrbAnchor } from './SpiritOrbDock';
-import type { LiveVoiceStatus } from './useLiveDuplexVoice';
+import type { LiveVoiceLevelChannel, LiveVoiceStatus } from './useLiveDuplexVoice';
 
 export interface LiveVoiceAmbientOverlayProps {
   active: boolean;
   status: LiveVoiceStatus;
-  voiceLevel: number;
+  voiceLevel?: number;
+  voiceLevelChannel?: LiveVoiceLevelChannel;
   originX: number;
   originY: number;
   anchor: SpiritOrbAnchor;
@@ -302,6 +303,7 @@ export function LiveVoiceAmbientOverlay({
   active,
   status,
   voiceLevel,
+  voiceLevelChannel,
   originX,
   originY,
   anchor,
@@ -312,14 +314,25 @@ export function LiveVoiceAmbientOverlay({
   const reducedMotion = Boolean(useReducedMotion());
   const [mounted, setMounted] = useState<boolean>(active);
   const [webglReady, setWebglReady] = useState<boolean>(true);
+  const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const renderOnceRef = useRef<(() => void) | null>(null);
 
   const activeRef = useRef(active);
   activeRef.current = active;
   const statusRef = useRef(status);
   statusRef.current = status;
-  const voiceLevelRef = useRef(0);
-  voiceLevelRef.current = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
+  const controlledVoiceLevelRef = useRef<number | undefined>(voiceLevel);
+  controlledVoiceLevelRef.current = voiceLevel;
+  const voiceLevelChannelRef = useRef<LiveVoiceLevelChannel | undefined>(voiceLevelChannel);
+  voiceLevelChannelRef.current = voiceLevelChannel;
+  const readVoiceLevel = (): number => {
+    const raw =
+      controlledVoiceLevelRef.current !== undefined
+        ? controlledVoiceLevelRef.current
+        : voiceLevelChannelRef.current?.current;
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+  };
   const originRef = useRef({ x: originX, y: originY });
   originRef.current = { x: originX, y: originY };
   const topEdgeRef = useRef(anchor.startsWith('top'));
@@ -478,8 +491,12 @@ export function LiveVoiceAmbientOverlay({
         spread += (targetSpread - spread) * Math.min(1, dt * (isActive ? 9.5 : 13.5));
       }
 
-      const targetVoice = voiceLevelRef.current;
-      voiceMix += (targetVoice - voiceMix) * Math.min(1, dt * (targetVoice > voiceMix ? 15 : 7.0));
+      const targetVoice = readVoiceLevel();
+      if (isReduced) {
+        voiceMix = targetVoice;
+      } else {
+        voiceMix += (targetVoice - voiceMix) * Math.min(1, dt * (targetVoice > voiceMix ? 15 : 7.0));
+      }
       speakingMix += ((curStatus === 'speaking' ? 1 : 0) - speakingMix) * Math.min(1, dt * 6.0);
       darkMix += ((themeRef.current === 'dark' ? 1 : 0) - darkMix) * Math.min(1, dt * 8.0);
 
@@ -547,9 +564,15 @@ export function LiveVoiceAmbientOverlay({
       }
     };
 
+    renderOnceRef.current = () => {
+      if (!reducedMotionRef.current || rafId) return;
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+
     rafId = window.requestAnimationFrame(renderFrame);
 
     return () => {
+      renderOnceRef.current = null;
       window.removeEventListener('resize', onResize);
       if (rafId) {
         window.cancelAnimationFrame(rafId);
@@ -563,17 +586,42 @@ export function LiveVoiceAmbientOverlay({
     };
   }, [mounted]);
 
+  // In reduced-motion WebGL mode, schedule a single redraw when voice level updates
+  useEffect(() => {
+    if (!mounted || !webglReady || !reducedMotion) return;
+    renderOnceRef.current?.();
+    if (voiceLevel !== undefined || !voiceLevelChannel) return;
+    return voiceLevelChannel.subscribe(() => {
+      renderOnceRef.current?.();
+    });
+  }, [mounted, reducedMotion, voiceLevel, voiceLevelChannel, webglReady]);
+
+  // In non-WebGL CSS fallback mode, imperatively update `--hi0-voice-level` on the container
+  useEffect(() => {
+    if (!mounted || webglReady) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const applyLevel = (level: number) => {
+      const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+      el.style.setProperty('--hi0-voice-level', clamped.toFixed(3));
+    };
+    applyLevel(readVoiceLevel());
+    if (voiceLevel !== undefined || !voiceLevelChannel) return;
+    return voiceLevelChannel.subscribe(applyLevel);
+  }, [mounted, voiceLevel, voiceLevelChannel, webglReady]);
+
   if (!mounted) {
     return null;
   }
 
   const effectiveStatus: LiveVoiceStatus =
     active && (status === 'idle' || status === 'error') ? 'listening' : status;
-  const clampedLevel = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
+  const clampedLevel = readVoiceLevel();
   const verticalZone = anchor.startsWith('top') ? 'top' : 'bottom';
 
   const overlayNode = (
     <div
+      ref={containerRef}
       className="hi0-voice-ambient"
       data-active={active ? 'true' : 'false'}
       data-status={effectiveStatus}

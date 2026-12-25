@@ -2948,3 +2948,301 @@ test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until
     'onReadyToListen must send bootstrap.audio_ready when both live.ready and interaction.connected are true',
   );
 });
+
+test('createVoiceLevelChannel clamps values, deduplicates updates, and manages listener lifecycles cleanly', async () => {
+  const { createVoiceLevelChannel } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const ch = createVoiceLevelChannel(0.25);
+  assert.equal(ch.current, 0.25);
+
+  const receivedA: number[] = [];
+  const receivedB: number[] = [];
+  const unsubA = ch.subscribe((lvl) => receivedA.push(lvl));
+  ch.subscribe((lvl) => receivedB.push(lvl));
+
+  // Identical value is a no-op
+  ch.set(0.25);
+  assert.deepEqual(receivedA, []);
+  assert.deepEqual(receivedB, []);
+
+  // Clamping [0, 1] and non-finite fallback to 0
+  ch.set(1.8);
+  assert.equal(ch.current, 1);
+  ch.set(-0.5);
+  assert.equal(ch.current, 0);
+  ch.set(0.64);
+  assert.equal(ch.current, 0.64);
+  ch.set(Number.NaN);
+  assert.equal(ch.current, 0);
+
+  assert.deepEqual(receivedA, [1, 0, 0.64, 0]);
+  assert.deepEqual(receivedB, [1, 0, 0.64, 0]);
+
+  // Individual unsubscribe stops only that listener
+  unsubA();
+  ch.set(0.42);
+  assert.deepEqual(receivedA, [1, 0, 0.64, 0]);
+  assert.deepEqual(receivedB, [1, 0, 0.64, 0, 0.42]);
+
+  // clearListeners removes all remaining subscribers
+  ch.clearListeners();
+  ch.set(0.9);
+  assert.equal(ch.current, 0.9);
+  assert.deepEqual(receivedB, [1, 0, 0.64, 0, 0.42]);
+});
+
+test('LiveOutputFrameBatcher coalesces non-final deltas per animation frame, flushes immediately on final/terminal status, and cancels cleanly', async () => {
+  const {
+    applyLiveOutputUpdate,
+    LiveOutputFrameBatcher,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  type Update = Parameters<typeof applyLiveOutputUpdate>[1];
+  type Output = ReturnType<typeof applyLiveOutputUpdate>;
+
+  const rafQueue: Array<{ id: number; cb: () => void }> = [];
+  const cancelledIds: number[] = [];
+  let nextRafId = 1;
+  let flushCount = 0;
+  const resultBox: { state: Output } = { state: null };
+
+  const batcher = new LiveOutputFrameBatcher({
+    onFlush: (updates) => {
+      flushCount += 1;
+      resultBox.state = updates.reduce(applyLiveOutputUpdate, resultBox.state);
+    },
+    scheduleFrame: (cb) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb });
+      return id;
+    },
+    cancelFrame: (id) => {
+      cancelledIds.push(id);
+      const idx = rafQueue.findIndex((entry) => entry.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    },
+  });
+
+  // 1. Burst of 12 non-final deltas in the same frame schedules exactly 1 rAF and flushes once
+  const burst: Update[] = Array.from({ length: 12 }, (_, idx) => ({
+    outputId: 'out_1',
+    kind: 'html',
+    title: idx === 0 ? 'Live Report' : undefined,
+    fullText: '',
+    deltaText: `chunk-${idx} `,
+    final: false,
+    updatedAt: 1000 + idx,
+  }));
+  for (const item of burst) {
+    batcher.enqueue(item);
+  }
+  assert.equal(flushCount, 0, 'non-final deltas must wait for the animation frame');
+  assert.equal(rafQueue.length, 1, 'burst must schedule at most one animation frame');
+
+  const frame1 = rafQueue.shift();
+  assert.ok(frame1);
+  frame1.cb();
+
+  assert.equal(flushCount, 1, 'single animation frame must trigger exactly one state flush');
+  assert.equal(resultBox.state?.outputId, 'out_1');
+  assert.equal(resultBox.state?.title, 'Live Report');
+  assert.equal(resultBox.state?.text, burst.map((b) => b.deltaText).join(''));
+  assert.equal(resultBox.state?.final, false);
+
+  // 2. Pending non-final deltas followed by final: true flush immediately and cancel the queued rAF
+  batcher.enqueue({
+    outputId: 'out_1',
+    fullText: '',
+    deltaText: 'penultimate ',
+    final: false,
+    updatedAt: 2000,
+  });
+  assert.equal(rafQueue.length, 1);
+  const queuedIdForFinal = rafQueue[0]!.id;
+
+  batcher.enqueue({
+    outputId: 'out_1',
+    fullText: '',
+    deltaText: 'done!',
+    final: true,
+    updatedAt: 2001,
+  });
+  assert.equal(flushCount, 2, 'final: true must flush immediately without waiting for rAF');
+  assert.equal(rafQueue.length, 0, 'immediate final flush must cancel the pending rAF');
+  assert.ok(cancelledIds.includes(queuedIdForFinal));
+  assert.equal(resultBox.state?.final, true);
+  assert.ok(resultBox.state?.text.endsWith('penultimate done!'));
+
+  // 3. Terminal status events (completed / cancelled / error) also flush immediately
+  for (const terminalStatus of ['completed', 'cancelled', 'error'] as const) {
+    const beforeFlushes: number = flushCount;
+    batcher.enqueue({
+      outputId: `out_${terminalStatus}`,
+      fullText: '',
+      deltaText: 'part-a ',
+      final: false,
+      updatedAt: 3000,
+    });
+    assert.equal(flushCount, beforeFlushes);
+    assert.equal(rafQueue.length, 1);
+
+    batcher.enqueue({
+      outputId: `out_${terminalStatus}`,
+      fullText: '',
+      deltaText: 'part-b',
+      outputStatus: terminalStatus,
+      final: false,
+      updatedAt: 3001,
+    });
+    assert.equal(flushCount, beforeFlushes + 1, `status=${terminalStatus} must flush immediately`);
+    assert.equal(rafQueue.length, 0, `status=${terminalStatus} must cancel queued rAF`);
+    assert.equal(resultBox.state?.status, terminalStatus);
+    assert.equal(resultBox.state?.text, 'part-a part-b');
+  }
+
+  // 4. cancel() drops pending deltas and cancels the scheduled rAF without flushing
+  const flushesBeforeCancel = flushCount;
+  batcher.enqueue({
+    outputId: 'out_cancelled_raf',
+    fullText: 'should never commit',
+    deltaText: '',
+    final: false,
+    updatedAt: 4000,
+  });
+  assert.equal(rafQueue.length, 1);
+  const cancelledRafId = rafQueue[0]!.id;
+  batcher.cancel();
+  assert.equal(rafQueue.length, 0);
+  assert.ok(cancelledIds.includes(cancelledRafId));
+  assert.equal(flushCount, flushesBeforeCancel);
+});
+
+test('Imperative voiceLevelChannel powers ZeroSpiritOrb and LiveVoiceAmbientOverlay without SpiritOrbDock voiceLevel React state', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { createVoiceLevelChannel } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { LiveVoiceAmbientOverlay } = await import('../src/managed-agent/LiveVoiceAmbientOverlay');
+  const { ZeroSpiritOrb } = await import('../src/managed-agent/ZeroSpiritOrb');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  // 1. LiveVoiceAmbientOverlay reads initial --hi0-voice-level from voiceLevelChannel when uncontrolled
+  const channel = createVoiceLevelChannel(0.62);
+  const channelOverlayHtml = renderToStaticMarkup(
+    React.createElement(LiveVoiceAmbientOverlay, {
+      active: true,
+      status: 'speaking',
+      voiceLevelChannel: channel,
+      originX: 640,
+      originY: 820,
+      anchor: 'bottom-center',
+      wakePulseSeq: 1,
+      docTheme: 'dark',
+      usePortal: false,
+    }),
+  );
+  assert.match(channelOverlayHtml, /--hi0-voice-level:0\.620/);
+
+  // 2. Controlled voiceLevel prop takes precedence over voiceLevelChannel (including 0)
+  const controlledOverlayHtml = renderToStaticMarkup(
+    React.createElement(LiveVoiceAmbientOverlay, {
+      active: true,
+      status: 'speaking',
+      voiceLevel: 0,
+      voiceLevelChannel: channel,
+      originX: 640,
+      originY: 820,
+      anchor: 'bottom-center',
+      wakePulseSeq: 1,
+      docTheme: 'dark',
+      usePortal: false,
+    }),
+  );
+  assert.match(controlledOverlayHtml, /--hi0-voice-level:0\.000/);
+
+  // 3. ZeroSpiritOrb renders cleanly with voiceLevelChannel and with controlled voiceLevel
+  const orbChannelHtml = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'speaking',
+      liveVoiceActive: true,
+      voiceLevelChannel: channel,
+    }),
+  );
+  assert.match(orbChannelHtml, /class="zero-orb"/);
+
+  // 4. SpiritOrbDock preserves controlled voiceLevel override for previews/tests
+  const dockControlledHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      liveVoiceActive: true,
+      liveVoiceStatus: 'speaking',
+      voiceLevel: 0.77,
+      useSubtitlePortal: false,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(dockControlledHtml, /--hi0-voice-level:0\.770/);
+
+  // 5. Structural guardrails ensuring 22 Hz vocal RMS updates never trigger React state renders
+  const here = dirname(fileURLToPath(import.meta.url));
+  const voiceSrc = readFileSync(
+    resolve(here, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  const dockSrc = readFileSync(
+    resolve(here, '../src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  const orbSrc = readFileSync(
+    resolve(here, '../src/managed-agent/ZeroSpiritOrb.tsx'),
+    'utf8',
+  );
+  const ambientSrc = readFileSync(
+    resolve(here, '../src/managed-agent/LiveVoiceAmbientOverlay.tsx'),
+    'utf8',
+  );
+
+  assert.doesNotMatch(
+    voiceSrc,
+    /const\s*\[\s*voiceLevel\s*,\s*setVoiceLevel\s*\]\s*=\s*useState/,
+    'useLiveDuplexVoice must not store voiceLevel in React useState',
+  );
+  assert.ok(
+    voiceSrc.includes('voiceLevelChannel.set(quantized)'),
+    'tickMeter must publish quantized vocal RMS through voiceLevelChannel.set',
+  );
+  assert.ok(
+    voiceSrc.includes('voiceLevelChannel.clearListeners()'),
+    'useLiveDuplexVoice must clear channel listeners on unmount',
+  );
+  assert.ok(
+    voiceSrc.includes('liveOutputBatcherRef.current?.cancel()'),
+    'useLiveDuplexVoice must cancel pending liveOutput rAF flushes on stop/clear/unmount',
+  );
+  assert.ok(
+    dockSrc.includes('liveVoice.voiceLevelChannel'),
+    'SpiritOrbDock must pass liveVoice.voiceLevelChannel to visual consumers',
+  );
+  assert.ok(
+    !dockSrc.includes('liveVoice.voiceLevel,') && !dockSrc.includes('liveVoice.voiceLevel;'),
+    'SpiritOrbDock must not read reactive liveVoice.voiceLevel state',
+  );
+  assert.ok(
+    orbSrc.includes('voiceLevelChannel.subscribe('),
+    'ZeroSpiritOrb must subscribe to voiceLevelChannel for paused/reduced-motion redraws',
+  );
+  assert.ok(
+    ambientSrc.includes("el.style.setProperty('--hi0-voice-level'"),
+    'LiveVoiceAmbientOverlay must imperatively update --hi0-voice-level in non-WebGL fallback mode',
+  );
+});
+

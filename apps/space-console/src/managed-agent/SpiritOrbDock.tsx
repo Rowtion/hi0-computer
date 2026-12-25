@@ -1192,7 +1192,26 @@ export function SpiritOrbDock({
     },
     [],
   );
-  const effectiveVoiceLevel = controlledVoiceLevel ?? liveVoice.voiceLevel;
+  const liveVoiceLevelChannel =
+    controlledVoiceLevel === undefined ? liveVoice.voiceLevelChannel : undefined;
+  const initialClusterVoiceLevel =
+    controlledVoiceLevel !== undefined
+      ? Number.isFinite(controlledVoiceLevel)
+        ? Math.max(0, Math.min(1, controlledVoiceLevel))
+        : 0
+      : liveVoice.voiceLevelChannel.current;
+
+  useEffect(() => {
+    if (!effectiveLiveVoiceActive || stage !== 'orb' || !liveVoiceLevelChannel) return;
+    const applyLevel = (level: number) => {
+      const el = orbClusterRef.current;
+      if (!el) return;
+      const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+      el.style.setProperty('--hi0-voice-level', clamped.toFixed(3));
+    };
+    applyLevel(liveVoiceLevelChannel.current);
+    return liveVoiceLevelChannel.subscribe(applyLevel);
+  }, [effectiveLiveVoiceActive, liveVoiceLevelChannel, stage]);
   const effectiveLiveVoiceStatus: LiveVoiceStatus =
     controlledLiveVoiceStatus ??
     (effectiveLiveVoiceActive && liveVoice.status === 'idle' ? 'listening' : liveVoice.status);
@@ -2722,7 +2741,8 @@ export function SpiritOrbDock({
       <LiveVoiceAmbientOverlay
         active={effectiveLiveVoiceActive && !isAbyssOrRevealing}
         status={effectiveLiveVoiceStatus}
-        voiceLevel={effectiveVoiceLevel}
+        voiceLevel={controlledVoiceLevel}
+        voiceLevelChannel={liveVoiceLevelChannel}
         originX={safePoint.x + (dragOffset?.x ?? 0)}
         originY={
           bootstrapPhase === 'abyss'
@@ -3302,7 +3322,7 @@ export function SpiritOrbDock({
                 data-voice-status={effectiveLiveVoiceActive ? effectiveLiveVoiceStatus : undefined}
                 style={
                   effectiveLiveVoiceActive
-                    ? ({ '--hi0-voice-level': effectiveVoiceLevel.toFixed(3) } as React.CSSProperties)
+                    ? ({ '--hi0-voice-level': initialClusterVoiceLevel.toFixed(3) } as React.CSSProperties)
                     : undefined
                 }
                 initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
@@ -3406,7 +3426,8 @@ export function SpiritOrbDock({
                     state={orbVisualState}
                     orbStyle={resolvedOrbStyle}
                     hovered={orbHovered}
-                    voiceLevel={effectiveVoiceLevel}
+                    voiceLevel={controlledVoiceLevel}
+                    voiceLevelChannel={liveVoiceLevelChannel}
                     liveVoiceActive={effectiveLiveVoiceActive}
                     voiceWakePulse={voiceWakePulseSeq}
                     backdropOccluded={effectiveBackdropOccluded}
