@@ -3,7 +3,7 @@ set -eu
 
 cd /
 exec python3 -I - "$@" <<'PY'
-import concurrent.futures, hashlib, ipaddress, json, os, pwd, re, shlex, shutil, struct, subprocess, sys, threading, urllib.parse
+import hashlib, ipaddress, json, os, pwd, re, shlex, shutil, struct, subprocess, sys, threading, urllib.parse
 try:
     import fcntl
 except ImportError:
@@ -31,6 +31,11 @@ BLOCKED_V4, BLOCKED_V6 = [ipaddress.ip_network(c) for c in IPV4_BLOCKED], [ipadd
 DOMAIN_RE = re.compile(r"^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _WAIT_UNSUPPORTED = set()
 _WAIT_UNSUPPORTED_LOCK = threading.Lock()
+PROXY_KEYS = frozenset({
+    "HI0_EGRESS_PROXY_URL",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
 
 def _port(raw, default=None):
     try:
@@ -285,6 +290,16 @@ def proxy_files_match(proxy_host, proxy_port):
     cfg = _proxy_config(proxy_host, proxy_port)
     if cfg is None:
         if not proxy_host or not proxy_port:
+            if PROXY_ENV_FILE and os.path.exists(PROXY_ENV_FILE) and not os.path.islink(PROXY_ENV_FILE) and _parent_writable(PROXY_ENV_FILE):
+                return False
+            if ETC_ENV_FILE and os.path.isfile(ETC_ENV_FILE) and not os.path.islink(ETC_ENV_FILE) and _parent_writable(ETC_ENV_FILE):
+                try:
+                    with open(ETC_ENV_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            if "=" in line and line.split("=", 1)[0].strip() in PROXY_KEYS:
+                                return False
+                except OSError:
+                    pass
             if APT_PROXY_FILE and os.path.isfile(APT_PROXY_FILE) and not os.path.islink(APT_PROXY_FILE) and _parent_writable(APT_PROXY_FILE):
                 return False
         return True
@@ -328,6 +343,29 @@ def proxy_files_match(proxy_host, proxy_port):
 
 def sync_proxy_env_files(proxy_host, proxy_port):
     if not proxy_host or not proxy_port:
+        if PROXY_ENV_FILE and os.path.exists(PROXY_ENV_FILE) and not os.path.islink(PROXY_ENV_FILE):
+            try:
+                os.unlink(PROXY_ENV_FILE)
+            except OSError:
+                pass
+        if ETC_ENV_FILE and os.path.isfile(ETC_ENV_FILE) and not os.path.islink(ETC_ENV_FILE):
+            try:
+                kept, changed = [], False
+                with open(ETC_ENV_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        k = line.split("=", 1)[0].strip() if "=" in line else ""
+                        if k in PROXY_KEYS:
+                            changed = True
+                        else:
+                            kept.append(line.rstrip("\r\n"))
+                if changed:
+                    tmp_env = f"{ETC_ENV_FILE}.tmp.{os.getpid()}"
+                    with open(tmp_env, "w", encoding="utf-8") as f:
+                        f.write(("\n".join(kept) + "\n") if kept else "")
+                    os.chmod(tmp_env, 0o644)
+                    os.replace(tmp_env, ETC_ENV_FILE)
+            except OSError:
+                pass
         if APT_PROXY_FILE and os.path.isfile(APT_PROXY_FILE) and not os.path.islink(APT_PROXY_FILE):
             try:
                 os.remove(APT_PROXY_FILE)
@@ -420,14 +458,28 @@ def _run_locked():
         return _emit({**prev, "ok": True, "firewallActive": True, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "applyMethod": "unchanged", "unchanged": True})
     sync_proxy_env_files(proxy_host, proxy_port)
     if has_v6:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            fut4 = pool.submit(apply_chain, "iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
-            fut6 = pool.submit(apply_chain, "ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True)
-            ok4, err4, method4, wsl_conf = fut4.result()
+        v4_res, v6_res = {}, {}
+        def _run_v4():
             try:
-                ok6, err6, _, _ = fut6.result()
+                v4_res["val"] = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
             except Exception as exc:
-                ok6, err6 = False, str(exc)
+                v4_res["err"] = exc
+        def _run_v6():
+            try:
+                v6_res["val"] = apply_chain("ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True)
+            except Exception as exc:
+                v6_res["err"] = exc
+        t4 = threading.Thread(target=_run_v4)
+        t6 = threading.Thread(target=_run_v6)
+        t4.start(); t6.start()
+        t4.join(); t6.join()
+        if "err" in v4_res:
+            raise v4_res["err"]
+        ok4, err4, method4, wsl_conf = v4_res["val"]
+        if "err" in v6_res:
+            ok6, err6 = False, str(v6_res["err"])
+        else:
+            ok6, err6, _, _ = v6_res["val"]
     else:
         ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
         ok6, err6 = False, ""
