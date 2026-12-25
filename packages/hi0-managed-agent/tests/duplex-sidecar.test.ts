@@ -7,6 +7,8 @@ import {
   classifyRunningInputIntent,
   createSqliteDurability,
   formatLiveExecutionSnapshot,
+  GOOGLE_ROUTED_FAST_MODEL,
+  GOOGLE_ROUTED_FRONTIER_MODEL,
   ManagedDuplexSidecar,
   ManagedFxDriver,
   ManagedSessionStore,
@@ -930,5 +932,439 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       await sidecar.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('rotates fresh memory() durability per generation across session, byte, and idle budgets and closes retired agents', async () => {
+    let fakeNow = 1_000_000;
+    const createdAgents: Array<{
+      id: number;
+      durability: unknown;
+      closed: boolean;
+      closeCount: number;
+      sessions: number;
+    }> = [];
+
+    const largeBase64Screenshot = 'A'.repeat(4_096);
+    const largeHtmlOutput = `<!DOCTYPE html><html><body>${'x'.repeat(4_096)}</body></html>`;
+
+    const sidecar = new ManagedDuplexSidecar({
+      maxSessionsPerGeneration: 3,
+      maxBytesPerGeneration: 4_000,
+      idleReclaimMs: 60_000,
+      now: () => fakeNow,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-generation-rotation',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: (opts) => {
+        const record = {
+          id: createdAgents.length,
+          durability: opts.durability,
+          closed: false,
+          closeCount: 0,
+          sessions: 0,
+        };
+        createdAgents.push(record);
+        return {
+          newSessionId: async () => {
+            record.sessions += 1;
+            return `eph_gen_${record.id}_${record.sessions}`;
+          },
+          session: () => ({
+            prompt: (payload: unknown) => {
+              const isUi = typeof payload === 'string' && payload.includes('Build a chart');
+              const reply = isUi ? largeHtmlOutput : 'ok';
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: reply };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {
+            record.closed = true;
+            record.closeCount += 1;
+          },
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    // 1. Session-count rotation: 3 tiny asks exhaust maxSessionsPerGeneration=3 and close generation #0
+    for (let i = 0; i < 3; i += 1) {
+      const res = await sidecar.askWhileRunning({
+        sessionId: 'sess_stress',
+        question: `tiny q ${i}?`,
+        includeStageFrame: false,
+      });
+      assert.equal(res.ok, true);
+    }
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]!.sessions, 3);
+    assert.equal(
+      createdAgents[0]!.closed,
+      true,
+      'Generation #0 must close automatically once it reaches session limit and drains to 0 active queries',
+    );
+    assert.equal(createdAgents[0]!.closeCount, 1);
+
+    // 2. Payload-byte rotation with base64 screenshot: 1 call exceeds maxBytesPerGeneration=4000
+    const imgRes = await sidecar.askWhileRunning({
+      sessionId: 'sess_stress',
+      question: 'what is on screen?',
+      includeStageFrame: false,
+      images: [{ mimeType: 'image/png', data: largeBase64Screenshot }],
+    });
+    assert.equal(imgRes.ok, true);
+    assert.equal(createdAgents.length, 2);
+    assert.equal(
+      createdAgents[1]!.closed,
+      true,
+      'Generation #1 must close automatically after large base64 screenshot exceeds byte budget',
+    );
+    assert.equal(createdAgents[1]!.closeCount, 1);
+
+    // 3. Payload-byte rotation with synthesizeIntelligentUi output
+    const uiRes = await sidecar.synthesizeIntelligentUi({
+      sessionId: 'sess_stress',
+      goal: 'Build a chart',
+    });
+    assert.equal(uiRes.ok, true);
+    assert.equal(createdAgents.length, 3);
+    assert.equal(
+      createdAgents[2]!.closed,
+      true,
+      'Generation #2 must close automatically after large UI synthesis output exceeds byte budget',
+    );
+    assert.equal(createdAgents[2]!.closeCount, 1);
+
+    // 4. Idle reclamation rotation: 1 small ask stays open, advancing clock past idleReclaimMs rotates & closes it
+    await sidecar.askWhileRunning({
+      sessionId: 'sess_stress',
+      question: 'small idle test?',
+      includeStageFrame: false,
+    });
+    assert.equal(createdAgents.length, 4);
+    assert.equal(createdAgents[3]!.closed, false, 'Under-budget generation stays warm while active');
+
+    fakeNow += 65_000;
+    await sidecar.askWhileRunning({
+      sessionId: 'sess_stress',
+      question: 'post-idle question?',
+      includeStageFrame: false,
+    });
+    assert.equal(createdAgents.length, 5);
+    assert.equal(
+      createdAgents[3]!.closed,
+      true,
+      'Idle generation #3 must rotate and close once idle reclamation window elapses',
+    );
+    assert.equal(createdAgents[3]!.closeCount, 1);
+    assert.equal(createdAgents[4]!.closed, false);
+
+    // Every generation must have received a distinct memory() durability backend instance
+    const uniqueDurabilities = new Set(createdAgents.map((a) => a.durability));
+    assert.equal(
+      uniqueDurabilities.size,
+      createdAgents.length,
+      'Each FxAgent generation must receive its own fresh memory() durability instance',
+    );
+    for (const a of createdAgents) {
+      assert.ok(a.durability, 'Each FxAgent generation must be configured with a durability backend');
+    }
+
+    await sidecar.close();
+    assert.equal(createdAgents[4]!.closed, true);
+    assert.equal(createdAgents[4]!.closeCount, 1);
+  });
+
+  it('prevents close() from racing with pending buildSnapshot or resolveProviderConfig to leak a new FxAgent', async () => {
+    let releaseSnapshot!: () => void;
+    let snapshotEntered!: () => void;
+    const snapshotEnteredPromise = new Promise<void>((r) => {
+      snapshotEntered = r;
+    });
+    const snapshotGate = new Promise<void>((r) => {
+      releaseSnapshot = r;
+    });
+
+    let releaseConfig!: () => void;
+    let configEntered!: () => void;
+    const configEnteredPromise = new Promise<void>((r) => {
+      configEntered = r;
+    });
+    const configGate = new Promise<void>((r) => {
+      releaseConfig = r;
+    });
+
+    let createAgentCalls = 0;
+
+    // Case 1: close() called while buildSnapshot is pending
+    const sidecarA = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-close-race-a',
+      }),
+      buildSnapshot: async (sessionId) => {
+        snapshotEntered();
+        await snapshotGate;
+        return { sessionId, isRunning: true, recentMessages: [] };
+      },
+      createAgent: () => {
+        createAgentCalls += 1;
+        return {
+          newSessionId: async () => 'eph_never',
+          session: () => ({ prompt: () => { throw new Error('unexpected'); } }),
+          close: async () => {},
+        } as never;
+      },
+    });
+
+    const pendingAskA = sidecarA.askWhileRunning({
+      sessionId: 'sess_race_a',
+      question: 'status?',
+      includeStageFrame: false,
+    });
+    await snapshotEnteredPromise;
+
+    const closeA = sidecarA.close();
+    releaseSnapshot();
+    await closeA;
+    await assert.rejects(() => pendingAskA, /closed|cancelled/i);
+    assert.equal(
+      createAgentCalls,
+      0,
+      'close() during pending buildSnapshot must never instantiate an FxAgent',
+    );
+
+    // Subsequent calls after close() must reject immediately without instantiating an agent
+    await assert.rejects(
+      () =>
+        sidecarA.askWhileRunning({
+          sessionId: 'sess_race_a',
+          question: 'after close?',
+          includeStageFrame: false,
+        }),
+      /closed/i,
+    );
+    assert.equal(createAgentCalls, 0);
+
+    // Case 2: close() called while resolveProviderConfig is pending (both ask & UI synthesis)
+    const sidecarB = new ManagedDuplexSidecar({
+      resolveProviderConfig: async () => {
+        configEntered();
+        await configGate;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-close-race-b',
+        };
+      },
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: () => {
+        createAgentCalls += 1;
+        return {
+          newSessionId: async () => 'eph_never',
+          session: () => ({ prompt: () => { throw new Error('unexpected'); } }),
+          close: async () => {},
+        } as never;
+      },
+    });
+
+    const pendingUiB = sidecarB.synthesizeIntelligentUi({
+      sessionId: 'sess_race_b',
+      goal: 'Create dashboard',
+    });
+    await configEnteredPromise;
+
+    const closeB = sidecarB.close();
+    releaseConfig();
+    await closeB;
+    await assert.rejects(() => pendingUiB, /closed|cancelled/i);
+    assert.equal(
+      createAgentCalls,
+      0,
+      'close() during pending resolveProviderConfig must never instantiate an FxAgent',
+    );
+  });
+
+  it('routes HTML smoke-test repair to the frontier Gemini model even during concurrent fast Q&A traffic', async () => {
+    const brokenHtml = [
+      '<!DOCTYPE html><html><head><title>Board</title></head><body>',
+      '<canvas id="board"></canvas>',
+      '<script>',
+      'const grid = [];',
+      'function draw() { const ctx = document.getElementById("board").getContext("2d"); if (grid[0][0]) ctx.fillRect(0,0,1,1); }',
+      'function init() { grid.push([0]); draw(); }',
+      'draw();',
+      'init();',
+      '</script></body></html>',
+    ].join('\n');
+
+    const fixedHtml = [
+      '<!DOCTYPE html><html><head><title>Board</title></head><body>',
+      '<canvas id="board"></canvas>',
+      '<script>',
+      'const grid = [];',
+      'function draw() { const ctx = document.getElementById("board").getContext("2d"); if (grid[0][0]) ctx.fillRect(0,0,1,1); }',
+      'function init() { grid.push([0]); draw(); }',
+      'init();',
+      '</script></body></html>',
+    ].join('\n');
+
+    const makeGoogleInteractionsSse = (text: string): Response => {
+      const interId = `inter_${Math.random().toString(36).slice(2, 10)}`;
+      const events = [
+        {
+          event_type: 'interaction.created',
+          interaction: { id: interId, status: 'in_progress' },
+        },
+        {
+          event_type: 'step.start',
+          index: 0,
+          step: { type: 'model_output', content: [] },
+        },
+        {
+          event_type: 'step.delta',
+          index: 0,
+          delta: { type: 'text', text },
+        },
+        {
+          event_type: 'step.stop',
+          index: 0,
+        },
+        {
+          event_type: 'interaction.completed',
+          interaction: {
+            id: interId,
+            status: 'completed',
+            usage: { total_input_tokens: 16, total_output_tokens: 16, total_tokens: 32 },
+          },
+        },
+      ];
+      const sseBody = events
+        .map((ev) => `event: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
+        .join('');
+      return new Response(sseBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      });
+    };
+
+    let releaseQaFetch!: () => void;
+    let qaFetchStarted!: () => void;
+    let initialUiFetchStarted!: () => void;
+    const qaFetchStartedPromise = new Promise<void>((r) => {
+      qaFetchStarted = r;
+    });
+    const initialUiFetchStartedPromise = new Promise<void>((r) => {
+      initialUiFetchStarted = r;
+    });
+    const qaFetchGate = new Promise<void>((r) => {
+      releaseQaFetch = r;
+    });
+
+    const recordedRequests: Array<{ kind: 'qa' | 'initial_ui' | 'repair_ui'; model: string }> = [];
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        routingMode: 'official_google',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakeConcurrentRepairKey_01',
+        effortMode: 'auto_fast',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      fetchImpl: async (_input: unknown, init?: { body?: unknown }) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const wireModel = String(body.model ?? '');
+        const serialized = JSON.stringify(body);
+
+        if (serialized.includes('<live_execution_snapshot>')) {
+          recordedRequests.push({ kind: 'qa', model: wireModel });
+          qaFetchStarted();
+          await qaFetchGate;
+          return makeGoogleInteractionsSse('Worker is compiling.');
+        }
+
+        if (serialized.includes('<startup_error>')) {
+          recordedRequests.push({ kind: 'repair_ui', model: wireModel });
+          releaseQaFetch();
+          return makeGoogleInteractionsSse(fixedHtml);
+        }
+
+        // Initial HTML synthesis waits until concurrent fast Q&A is in flight so
+        // activeGoogleWireModels holds GOOGLE_ROUTED_FAST_MODEL when smoke-test repair runs.
+        recordedRequests.push({ kind: 'initial_ui', model: wireModel });
+        initialUiFetchStarted();
+        await qaFetchStartedPromise;
+        return makeGoogleInteractionsSse(brokenHtml);
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    const synthPromise = sidecar.synthesizeIntelligentUi({
+      sessionId: 'sess_concurrent_repair',
+      goal: 'Interactive playable board',
+      kind: 'app',
+      theme: 'dark',
+    });
+    await initialUiFetchStartedPromise;
+
+    const qaPromise = sidecar.askWhileRunning({
+      sessionId: 'sess_concurrent_repair',
+      question: 'What is happening right now?',
+      includeStageFrame: false,
+    });
+
+    const [synth] = await Promise.all([synthPromise, qaPromise]);
+    assert.equal(synth.ok, true);
+
+    const initialReq = recordedRequests.find((r) => r.kind === 'initial_ui');
+    const qaReq = recordedRequests.find((r) => r.kind === 'qa');
+    const repairReq = recordedRequests.find((r) => r.kind === 'repair_ui');
+
+    assert.ok(initialReq, 'Expected initial UI synthesis request');
+    assert.ok(qaReq, 'Expected concurrent Q&A request');
+    assert.ok(repairReq, 'Expected HTML smoke-test repair request');
+
+    assert.equal(
+      initialReq.model,
+      GOOGLE_ROUTED_FRONTIER_MODEL,
+      'Initial HTML synthesis must route to the frontier Gemini model',
+    );
+    assert.equal(
+      qaReq.model,
+      GOOGLE_ROUTED_FAST_MODEL,
+      'Concurrent Q&A must route to the fast Gemini model',
+    );
+    assert.equal(
+      repairReq.model,
+      GOOGLE_ROUTED_FRONTIER_MODEL,
+      'HTML smoke-test repair must stay routed to the frontier Gemini model during concurrent fast Q&A',
+    );
   });
 });
