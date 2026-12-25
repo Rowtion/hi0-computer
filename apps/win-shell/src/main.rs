@@ -1540,11 +1540,6 @@ fn stop_hub_for_restart_if_generation(
     Some(next_gen)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn stop_hub_for_restart(hub_state: &Arc<Mutex<HubState>>) -> u64 {
-    stop_hub_for_restart_if_generation(hub_state, None).expect("unconditional restart stop")
-}
-
 /// Hold a single synchronized `HubState` critical section across checking `guard.child`,
 /// re-checking port availability, spawning the hub process, incrementing `hub_generation`, and
 /// recording the new child handle so concurrent bootstrap triggers never spawn duplicate processes.
@@ -3556,7 +3551,7 @@ mod tests {
         is_allowed_ipc_request, is_trusted_ipc_sender_uri, is_trusted_media_permission_uri,
         plan_ensure_webview_loaded, plan_hub_crash_recovery, plan_webview_failure_action,
         should_apply_shell_wake, should_label_hide, should_reclaim_existing_hub,
-        should_show_window_on_launch, shutdown_hub, startup_error_html, stop_hub_for_restart,
+        should_show_window_on_launch, shutdown_hub, startup_error_html,
         stop_hub_for_restart_if_generation, wait_for_hub_readiness, ActiveErrorPage,
         EnsureWebViewAction, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
         HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage, MainFrameNavPolicy,
@@ -3566,12 +3561,11 @@ mod tests {
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
         classify_hub_status_probe, generate_hub_session_token,
-        load_persisted_theme_preference_from, load_theme_preference_from, parse_hub_status_probe,
-        parse_shell_wake_command, prepare_staged_updater_runner_from, resolve_hub_session_token,
-        resolve_space_config_path, resolve_updates_root_dir, save_theme_preference_to,
-        system32_exe, system_powershell_exe, validate_pending_update_handoff, HubListeningSignal,
-        HubProbeResult, HubStatusProbe, ResolvedRuntime, ShellWakeCommand, ThemePreference,
-        HI0_SHELL_CMD_PREFIX,
+        load_persisted_theme_preference_from, parse_shell_wake_command,
+        prepare_staged_updater_runner_from, resolve_hub_session_token, resolve_space_config_path,
+        resolve_updates_root_dir, save_theme_preference_to, system32_exe, system_powershell_exe,
+        validate_pending_update_handoff, HubListeningSignal, HubProbeResult, HubStatusProbe,
+        ResolvedRuntime, ShellWakeCommand, ThemePreference, HI0_SHELL_CMD_PREFIX,
     };
     use crate::win32::JobObjectGuard;
     use crate::win32::{build_single_instance_pipe_name, is_valid_wake_payload, MonitorWorkArea};
@@ -3629,8 +3623,8 @@ mod tests {
         // Ready + initialized -> stay quiet in tray
         let steady = r#"{"ok":true,"appVersion":"0.3.0","authRequired":true,"control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;
         assert_eq!(
-            parse_hub_status_probe(steady, "0.3.0", false),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(steady, "0.3.0", false),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: false,
                 auth_required: true,
             })
@@ -3638,16 +3632,16 @@ mod tests {
         // Transient checking phase after initialized -> stay quiet in tray
         let checking = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"starting_vm"}}"#;
         assert_eq!(
-            parse_hub_status_probe(checking, "0.3.0", false),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(checking, "0.3.0", false),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: false,
                 auth_required: false,
             })
         );
         // First-run uninitialized (no space.json yet) -> auto-show onboarding window
         assert_eq!(
-            parse_hub_status_probe(checking, "0.3.0", true),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(checking, "0.3.0", true),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: true,
                 auth_required: false,
             })
@@ -3655,14 +3649,13 @@ mod tests {
         // Missing WSL 2 / downloading / error -> auto-show onboarding window
         let need_wsl = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"need_container_cli"}}"#;
         assert_eq!(
-            parse_hub_status_probe(need_wsl, "0.3.0", false),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(need_wsl, "0.3.0", false),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: true,
                 auth_required: false,
             })
         );
         // Version mismatch -> reject stale Hub from previous version
-        assert_eq!(parse_hub_status_probe(steady, "0.3.1", false), None);
         assert_eq!(
             classify_hub_status_probe(steady, "0.3.1", false),
             HubProbeResult::StaleVersion {
@@ -4234,12 +4227,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let pref_path = base.join("theme-preference");
 
-        // Missing file safely falls back to System
+        // Missing file returns None
         assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
-        assert_eq!(
-            load_theme_preference_from(&pref_path),
-            ThemePreference::System
-        );
 
         // Save and reload each preference
         for pref in [
@@ -4249,16 +4238,11 @@ mod tests {
         ] {
             save_theme_preference_to(&pref_path, pref).unwrap();
             assert_eq!(load_persisted_theme_preference_from(&pref_path), Some(pref));
-            assert_eq!(load_theme_preference_from(&pref_path), pref);
         }
 
-        // Corrupt file safely falls back to System
+        // Corrupt file returns None
         std::fs::write(&pref_path, "corrupt-value").unwrap();
         assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
-        assert_eq!(
-            load_theme_preference_from(&pref_path),
-            ThemePreference::System
-        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4768,7 +4752,8 @@ mod tests {
         );
         assert!(hub_state.lock().unwrap().child.is_some());
 
-        let gen2 = stop_hub_for_restart(&hub_state);
+        let gen2 = stop_hub_for_restart_if_generation(&hub_state, None)
+            .expect("unconditional restart stop");
         assert_eq!(gen2, gen1.wrapping_add(1));
         {
             let g = hub_state.lock().unwrap();
@@ -4865,7 +4850,8 @@ mod tests {
 
         // Simulate the old port becoming occupied again right before retry
         hub_state.lock().unwrap().port = occupied_port;
-        let after_stop_gen = stop_hub_for_restart(&hub_state);
+        let after_stop_gen = stop_hub_for_restart_if_generation(&hub_state, None)
+            .expect("unconditional restart stop");
         assert!(after_stop_gen > first_gen);
 
         let second = ensure_hub_child_started(
@@ -5129,7 +5115,8 @@ mod tests {
         let state_for_restart = Arc::clone(&hub_state);
         let restart_thread = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
-            stop_hub_for_restart(&state_for_restart);
+            stop_hub_for_restart_if_generation(&state_for_restart, None)
+                .expect("unconditional restart stop");
         });
         let start_restart = Instant::now();
         let restart_outcome = wait_for_hub_readiness(
