@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import test from 'node:test';
 import type { ActivityEntry, HubServerEvent } from '@hi0/protocol';
+import { WebSocketServer } from 'ws';
 import {
   type ActivityStreamEvent,
   diffWorkspaceTree,
@@ -12,6 +14,7 @@ import {
 } from '../src/activity.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
+import { HostBrowserManager } from '../src/host-browser-manager.js';
 import {
   cropRgbaImage,
   encodeJPEG,
@@ -1467,6 +1470,299 @@ test('getLiveToolActivity is zero-I/O sync by default and uses bounded async I/O
   } finally {
     await host.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('multi-URL __hi0_browser_open_sources__ loop reuses tab state and drops Page.getNavigationHistory RPCs from O(K*N) to O(K)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-multi-url-loop-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+  const targets = new Map<string, { targetId: string; title: string; url: string }>();
+  for (let i = 1; i <= 10; i += 1) {
+    targets.set(`T${i}`, {
+      targetId: `T${i}`,
+      title: `Existing Tab ${i}`,
+      url: `https://existing-${i}.example/`,
+    });
+  }
+  let targetCounter = 10;
+  let historyRpcCount = 0;
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as {
+        id?: number;
+        method?: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === 'Target.getTargets') {
+        const infos = [...targets.values()].map((t) => ({
+          targetId: t.targetId,
+          type: 'page',
+          title: t.title,
+          url: t.url,
+        }));
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        targetCounter += 1;
+        const tid = `T${targetCounter}`;
+        const sid = `S-${tid}`;
+        targets.set(tid, { targetId: tid, title: `Tab ${targetCounter}`, url: 'about:blank' });
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: sid,
+              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url: 'about:blank' },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Page.navigate') {
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? '';
+        const nextUrl = String(msg.params?.url ?? 'about:blank');
+        const entry = targets.get(tid);
+        if (entry) {
+          entry.url = nextUrl;
+          entry.title = `Title ${nextUrl}`;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { frameId: `F-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        historyRpcCount += 1;
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? 'T1';
+        const url = targets.get(tid)?.url ?? 'about:blank';
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex: 0, entries: [{ id: 1, url, title: targets.get(tid)?.title ?? '' }] },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Runtime.evaluate') {
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? 'T1';
+        const entry = targets.get(tid);
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              result: {
+                value: {
+                  url: entry?.url ?? 'about:blank',
+                  title: entry?.title ?? 'Page',
+                  readyState: 'complete',
+                  headings: ['Loaded'],
+                  topItems: ['Loaded item'],
+                  organicLinks: [],
+                  textPreview: 'Loaded page content for benchmark',
+                },
+              },
+            },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33448,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const controlEvents: HubServerEvent[] = [];
+  let directListTabsCalls = 0;
+
+  // Proxy HostBrowserManager so we count direct browser.listTabs() calls from mcp-action-runner
+  // independently of internal this.listTabs() calls inside newTab/activateTab.
+  const trackedBrowser = new Proxy(mgr, {
+    get(target, prop, receiver) {
+      if (prop === 'listTabs') {
+        return () => {
+          directListTabsCalls += 1;
+          return target.listTabs();
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+
+  try {
+    await mgr.ensureStarted();
+    const initial = await mgr.listTabs();
+    assert.equal(initial.tabs.length, 10);
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: root,
+      arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+      osUsers: new OsUserManager(),
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => root }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        ({
+          execute: async () => ({
+            ok: true,
+            data: {},
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+          }),
+        }) as unknown as ReturnType<typeof createMcpRuntime>,
+      getHostBrowser: () => trackedBrowser,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: root,
+        defaultSpaceDir: root,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => controlEvents.length + 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: (ev) => {
+        controlEvents.push(ev);
+      },
+      broadcastActivityEvent: () => {},
+    });
+
+    const urls = [
+      'https://source-1.example/',
+      'https://source-2.example/',
+      'https://source-3.example/',
+      'https://source-4.example/',
+      'https://source-5.example/',
+    ];
+
+    // Pass 1: Open 5 brand-new URLs across 10 existing clean tabs.
+    directListTabsCalls = 0;
+    historyRpcCount = 0;
+    const t0 = performance.now();
+    const res1 = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `return await hi0.app.openSources(${JSON.stringify(urls)});`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    const openMs = performance.now() - t0;
+    console.log(
+      `[bench:multi-url-open-new] elapsedMs=${openMs.toFixed(2)} directListTabsCalls=${directListTabsCalls} historyRpcCount=${historyRpcCount}`,
+    );
+    assert.equal(res1.ok, true, JSON.stringify(res1));
+    assert.equal(
+      directListTabsCalls,
+      2,
+      `Expected listTabsNow() to run only once for the loop preamble (+1 finalState = 2, not K+1 = 6), got ${directListTabsCalls}`,
+    );
+    assert.ok(
+      historyRpcCount <= urls.length,
+      `Expected <= ${urls.length} Page.getNavigationHistory RPCs (O(K)) for 5 new URLs across 10 open tabs, got ${historyRpcCount}`,
+    );
+
+    // Pass 2: Re-open the same 5 URLs (all reuse_tab hits, all tabs unchanged).
+    directListTabsCalls = 0;
+    historyRpcCount = 0;
+    const t1 = performance.now();
+    const res2 = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `return await hi0.app.openSources(${JSON.stringify(urls)});`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    const reuseMs = performance.now() - t1;
+    console.log(
+      `[bench:multi-url-reuse] elapsedMs=${reuseMs.toFixed(2)} directListTabsCalls=${directListTabsCalls} historyRpcCount=${historyRpcCount}`,
+    );
+    assert.equal(res2.ok, true, JSON.stringify(res2));
+    assert.equal(
+      directListTabsCalls,
+      2,
+      `Expected listTabsNow() to run only once for the loop preamble (+1 finalState = 2) on reuse pass, got ${directListTabsCalls}`,
+    );
+    assert.equal(
+      historyRpcCount,
+      0,
+      `Expected 0 Page.getNavigationHistory RPCs when reusing 5 unchanged tabs, got ${historyRpcCount}`,
+    );
+  } finally {
+    dispatcher.close();
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
