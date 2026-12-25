@@ -3715,11 +3715,20 @@ import guest_launcher
 forbidden = [
     "concurrent.futures",
     "importlib.metadata",
-    "hi0_guest",
+    "hi0_guest.auth_proxy",
     "hi0_guest.atspi_bridge",
     "hi0_guest.dev_ports",
     "hi0_guest.theme_sync",
     "gi",
+    "http.client",
+    "http.server",
+    "email.parser",
+    "ssl",
+    "argparse",
+    "hashlib",
+    "shutil",
+    "urllib.parse",
+    "ctypes",
 ]
 initial_loaded = [m for m in forbidden if m in sys.modules]
 has_header_parser_binding = "HeaderParser" in guest_launcher.__dict__
@@ -4241,6 +4250,112 @@ print(json.dumps({{
             self.assertFalse(os.path.exists(tok_file))
 
             # Closing write end of shutdown pipe must cause --auth-proxy to exit cleanly
+            os.close(w_fd)
+            w_fd = -1
+            rc = proc.wait(timeout=5.0)
+            self.assertEqual(rc, 0)
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+    def test_standalone_auth_proxy_cold_import_no_new_privs_and_shutdown_eof(
+        self,
+    ) -> None:
+        import socket
+        import subprocess
+        import time
+
+        # 1. Cold import of hi0_guest.auth_proxy must not load heavy stdlib or guest_launcher
+        probe_auth = f"""
+import json, sys
+sys.path.insert(0, {CONTAINER_DIR!r})
+import hi0_guest.auth_proxy as auth_proxy
+
+forbidden = [
+    "guest_launcher",
+    "http.client",
+    "http.server",
+    "email.parser",
+    "ssl",
+    "argparse",
+    "hashlib",
+    "shutil",
+    "urllib.parse",
+    "ctypes",
+    "hi0_guest.atspi_bridge",
+    "hi0_guest.dev_ports",
+    "hi0_guest.theme_sync",
+]
+loaded = [m for m in forbidden if m in sys.modules]
+print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthProxyHandler")}}))
+"""
+        proc_probe = subprocess.run(
+            [sys.executable, "-B", "-I", "-c", probe_auth],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        probe_data = json.loads(proc_probe.stdout)
+        self.assertEqual(probe_data["loaded"], [])
+        self.assertTrue(probe_data["has_handler"])
+
+        # 2. _ensure_no_new_privs skips ctypes when /proc/self/status already has NoNewPrivs: 1
+        from hi0_guest import auth_proxy
+
+        with (
+            mock.patch.object(auth_proxy, "_has_no_new_privs", return_value=True),
+            mock.patch.dict(sys.modules, {"ctypes": None}),
+        ):
+            self.assertTrue(auth_proxy._ensure_no_new_privs())
+
+        # 3. Standalone auth_proxy.py subprocess starts, unlinks token, and exits cleanly on pipe EOF
+        tok_file = os.path.join(self.tmp.name, "standalone-eof.token")
+        with open(tok_file, "w", encoding="utf-8") as f:
+            f.write("standalone-auth-proxy-token-5678\n")
+        os.chmod(tok_file, 0o600)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(r_fd, True)
+        env = {k: v for k, v in os.environ.items() if k != "HI0_LAUNCHER_TOKEN"}
+        env["HI0_GUEST_LAUNCHER_PORT"] = str(port)
+        env["HI0_LAUNCHER_TOKEN_FILE"] = tok_file
+        env["HI0_LAUNCHER_TOKEN_UNLINK"] = "1"
+        env["HI0_AUTH_PROXY_SHUTDOWN_FD"] = str(r_fd)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                os.path.join(CONTAINER_DIR, "hi0_guest", "auth_proxy.py"),
+                "--backend-socket",
+                os.path.join(self.tmp.name, "unused-standalone-backend.sock"),
+            ],
+            env=env,
+            pass_fds=(r_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        os.close(r_fd)
+        try:
+            deadline = time.monotonic() + 5.0
+            listening = False
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        listening = True
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            self.assertTrue(listening, "standalone auth_proxy.py failed to start")
+            self.assertFalse(os.path.exists(tok_file))
+
             os.close(w_fd)
             w_fd = -1
             rc = proc.wait(timeout=5.0)
