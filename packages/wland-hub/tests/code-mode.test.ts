@@ -2148,3 +2148,295 @@ time.sleep(30)
   }
 });
 
+test('CodeModeDispatcher multiplexes concurrent warm Python zygote runs, isolates I/O and exit codes, aborts via os.killpg, leaves zero zombies, and tears down RPC listeners immediately', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-zygote-conc-'));
+  const dispatcher = new CodeModeDispatcher(
+    (runnerPyCode, cwd) => {
+      const spec = localPythonSpawnSpec(runnerPyCode, cwd);
+      return {
+        ...spec,
+        env: { ...(spec.env ?? process.env), HI0_NODE_STANDBY_POOL_SIZE: '0' },
+      };
+    },
+    { idleTimeoutMs: 60_000 },
+  );
+  try {
+    await dispatcher.warmup();
+
+    // Establish warm zygote PID
+    const probe = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `
+import os
+hi0.result({"pid": os.getpid(), "ppid": os.getppid()})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(probe.ok, true, probe.stderrTail);
+    const zygotePid = (probe.result as { pid: number; ppid: number }).ppid;
+    assert.ok(Number.isInteger(zygotePid) && zygotePid > 0);
+
+    // 1. Run 4 overlapping Python jobs: one sleeping (450ms) + three fast runs with distinct stdout/stderr/exit codes/RPC
+    const completionOrder: string[] = [];
+    const tStart = Date.now();
+    const slowPromise = dispatcher
+      .execute({
+        language: 'python',
+        cwd: tmp,
+        timeoutMs: 15_000,
+        code: `
+import os, sys, time
+print("slow-stdout")
+sys.stderr.write("slow-stderr\\n")
+time.sleep(0.45)
+info = hi0.app.list()
+hi0.result({"name": "slow", "ppid": os.getppid(), "tag": info.get("tag")})
+`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: { tag: 'slow-rpc' } }),
+      })
+      .then((res) => {
+        completionOrder.push('slow');
+        return res;
+      });
+
+    // Give the slow run a brief head start so it is actively sleeping in the zygote child
+    await new Promise((r) => setTimeout(r, 40));
+
+    const fastPromises = [
+      { name: 'fast-0', exitCode: 0 },
+      { name: 'fast-7', exitCode: 7 },
+      { name: 'fast-42', exitCode: 42 },
+    ].map(({ name, exitCode }) =>
+      dispatcher
+        .execute({
+          language: 'python',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          code: `
+import os, sys
+print("${name}-stdout")
+sys.stderr.write("${name}-stderr\\n")
+info = hi0.app.list()
+hi0.result({"name": "${name}", "ppid": os.getppid(), "tag": info.get("tag")})
+${exitCode !== 0 ? `sys.exit(${exitCode})` : ''}
+`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: { tag: `${name}-rpc` } }),
+        })
+        .then((res) => {
+          completionOrder.push(name);
+          return res;
+        }),
+    );
+
+    const [slowRes, fast0Res, fast7Res, fast42Res] = await Promise.all([slowPromise, ...fastPromises]);
+    const totalMs = Date.now() - tStart;
+
+    // Fast runs must complete BEFORE the 450ms sleeping run finishes (proving parallel warm execution)
+    assert.equal(completionOrder[completionOrder.length - 1], 'slow', `Expected slow to finish last, got ${completionOrder.join(',')}`);
+    assert.ok(totalMs < 3_000, `Expected concurrent runs to overlap, took ${totalMs}ms`);
+
+    // Verify all 4 runs were forked from the same warm zygote (zero cold Python fallbacks)
+    if (process.platform !== 'win32') {
+      assert.equal((slowRes.result as { ppid: number }).ppid, zygotePid);
+      assert.equal((fast0Res.result as { ppid: number }).ppid, zygotePid);
+      assert.equal((fast7Res.result as { ppid: number }).ppid, zygotePid);
+      assert.equal((fast42Res.result as { ppid: number }).ppid, zygotePid);
+    }
+
+    // Verify accurate exit codes and isolated stdout/stderr/RPC results
+    assert.equal(slowRes.ok, true);
+    assert.equal(slowRes.exitCode, 0);
+    assert.match(slowRes.stdoutTail, /slow-stdout/);
+    assert.doesNotMatch(slowRes.stdoutTail, /fast-/);
+    assert.match(slowRes.stderrTail, /slow-stderr/);
+    assert.equal((slowRes.result as { tag: string }).tag, 'slow-rpc');
+
+    assert.equal(fast0Res.ok, true);
+    assert.equal(fast0Res.exitCode, 0);
+    assert.match(fast0Res.stdoutTail, /fast-0-stdout/);
+    assert.doesNotMatch(fast0Res.stdoutTail, /slow-stdout|fast-7|fast-42/);
+    assert.match(fast0Res.stderrTail, /fast-0-stderr/);
+    assert.equal((fast0Res.result as { tag: string }).tag, 'fast-0-rpc');
+
+    assert.equal(fast7Res.ok, false);
+    assert.equal(fast7Res.exitCode, 7);
+    assert.match(fast7Res.stdoutTail, /fast-7-stdout/);
+    assert.match(fast7Res.stderrTail, /fast-7-stderr/);
+    assert.equal((fast7Res.result as { tag: string }).tag, 'fast-7-rpc');
+
+    assert.equal(fast42Res.ok, false);
+    assert.equal(fast42Res.exitCode, 42);
+    assert.match(fast42Res.stdoutTail, /fast-42-stdout/);
+    assert.match(fast42Res.stderrTail, /fast-42-stderr/);
+    assert.equal((fast42Res.result as { tag: string }).tag, 'fast-42-rpc');
+
+    // 2. Abort one sleeping run (with a sleeping grandchild) while a sibling concurrent run succeeds
+    const grandPidFile = join(tmp, 'concurrent-grandchild.pid');
+    const ac = new AbortController();
+    const abortedRunPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: ac.signal,
+      code: `
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open(${JSON.stringify(grandPidFile)}, "w", encoding="utf-8") as f:
+    f.write(str(p.pid))
+time.sleep(30)
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+    const siblingPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import os, time
+time.sleep(0.2)
+hi0.result({"sibling": True, "ppid": os.getppid()})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+
+    setTimeout(() => ac.abort(), 50);
+    const [abortedRes, siblingRes] = await Promise.all([abortedRunPromise, siblingPromise]);
+    assert.equal(abortedRes.ok, false);
+    assert.equal(abortedRes.aborted, true);
+    assert.equal(abortedRes.error?.code, 'HUMAN_IN_CONTROL');
+    assert.equal(siblingRes.ok, true, siblingRes.stderrTail);
+    assert.equal((siblingRes.result as { sibling: boolean }).sibling, true);
+    if (process.platform !== 'win32') {
+      assert.equal((siblingRes.result as { ppid: number }).ppid, zygotePid);
+    }
+
+    if (existsSync(grandPidFile)) {
+      const grandPid = Number(readFileSync(grandPidFile, 'utf8').trim());
+      if (Number.isInteger(grandPid) && grandPid > 0) {
+        let alive = true;
+        for (let i = 0; i < 15; i += 1) {
+          try {
+            process.kill(grandPid, 0);
+            await new Promise((r) => setTimeout(r, 25));
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        assert.equal(alive, false, `Expected grandchild PID ${grandPid} to be killed by os.killpg`);
+      }
+    }
+
+    // 3. On Linux, verify zero zombie children under the zygote process and immediate RPC thread teardown
+    if (process.platform === 'linux') {
+      await new Promise((r) => setTimeout(r, 50));
+      const zombies: number[] = [];
+      for (const entry of readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        try {
+          const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+          const rparen = stat.lastIndexOf(')');
+          const fields = stat.slice(rparen + 2).split(' ');
+          const state = fields[0];
+          const ppid = Number(fields[1]);
+          if (ppid === zygotePid && state === 'Z') {
+            zombies.push(Number(entry));
+          }
+        } catch {
+          // Process exited while scanning /proc
+        }
+      }
+      assert.deepEqual(zombies, [], `Expected zero zombie children under zygote PID ${zygotePid}`);
+
+      // Verify dispatcher process has no lingering rpc_server threads
+      const zygoteStatus = readFileSync(`/proc/${zygotePid}/status`, 'utf8');
+      const dispMatch = zygoteStatus.match(/^PPid:\s+(\d+)/m);
+      if (dispMatch) {
+        const dispPid = Number(dispMatch[1]);
+        let threadCount = Number.POSITIVE_INFINITY;
+        for (let attempt = 0; attempt < 15; attempt += 1) {
+          const dispStatus = readFileSync(`/proc/${dispPid}/status`, 'utf8');
+          const threadsMatch = dispStatus.match(/^Threads:\s+(\d+)/m);
+          if (threadsMatch) {
+            threadCount = Number(threadsMatch[1]);
+            if (threadCount <= 3) break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        // Dispatcher main thread + zygote reader thread = 2 threads when idle
+        assert.ok(threadCount <= 3, `Expected rpc_server threads to exit promptly, found ${threadCount} threads`);
+      }
+    }
+
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher recovers cleanly when Python zygote crashes mid-run without hanging in-flight waiters', async () => {
+  if (process.platform === 'win32') return;
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-zygote-crash-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+
+    const probe = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import os; hi0.result({"ppid": os.getppid()})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(probe.ok, true, probe.stderrTail);
+    const oldZygotePid = (probe.result as { ppid: number }).ppid;
+
+    // Start two concurrent sleeping runs, then SIGKILL the zygote process mid-run
+    const run1 = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import time; time.sleep(10)`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    const run2 = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import time; time.sleep(10)`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+    process.kill(oldZygotePid, 'SIGKILL');
+
+    const [r1, r2] = await Promise.all([run1, run2]);
+    assert.equal(r1.ok, false);
+    assert.equal(r1.exitCode, -1);
+    assert.equal(r2.ok, false);
+    assert.equal(r2.exitCode, -1);
+
+    // Wait briefly for background zygote respawn, then verify subsequent runs succeed on the new zygote
+    await new Promise((r) => setTimeout(r, 250));
+    const after = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import os; hi0.result({"recovered": True, "ppid": os.getppid()})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(after.ok, true, after.stderrTail);
+    assert.equal((after.result as { recovered: boolean }).recovered, true);
+    assert.notEqual((after.result as { ppid: number }).ppid, oldZygotePid);
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
