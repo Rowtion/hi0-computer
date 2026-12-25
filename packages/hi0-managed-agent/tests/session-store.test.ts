@@ -1491,3 +1491,309 @@ test('ManagedSessionStore.promoteSchedule atomically commits task + schedule met
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ManagedSessionStore binds FTS5 rowid to message seq across append, update, delete, and search', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const hasFts = Boolean(
+      store.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'")
+        .get(),
+    );
+    if (!hasFts) return;
+
+    const getSeq = (messageId: string): number =>
+      (
+        store.db
+          .prepare('SELECT seq FROM managed_messages WHERE id = ?')
+          .get(messageId) as { seq: number }
+      ).seq;
+
+    const s1 = store.createSession({ title: 'Session One' });
+    const s2 = store.createSession({ title: 'Session Two' });
+
+    // Insert a sidecar message first so seq=1 is skipped in FTS5 and subsequent seq values
+    // would diverge from implicit FTS5 auto-assigned rowids if rowid were not explicitly bound.
+    const sidecarMsg = store.appendMessage({
+      sessionId: s1.id,
+      role: 'user',
+      text: 'sidecar invisible query',
+      sidecar: true,
+    });
+    const m1 = store.appendMessage({
+      sessionId: s1.id,
+      role: 'user',
+      text: 'alpha draft architecture notes',
+    });
+    const m2 = store.appendMessage({
+      sessionId: s2.id,
+      role: 'assistant',
+      text: 'beta baseline 東京ホテル予約',
+    });
+    const sidecarSeq = getSeq(sidecarMsg.id);
+    const m1Seq = getSeq(m1.id);
+    const m2Seq = getSeq(m2.id);
+
+    const ftsRows = (
+      store.db
+        .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq, session_id FROM managed_messages_fts ORDER BY rowid ASC')
+        .all() as Array<{ rowid: number; message_seq: number; session_id: string }>
+    ).map((r) => ({ rowid: r.rowid, message_seq: r.message_seq, session_id: r.session_id }));
+    assert.deepEqual(ftsRows, [
+      { rowid: m1Seq, message_seq: m1Seq, session_id: s1.id },
+      { rowid: m2Seq, message_seq: m2Seq, session_id: s2.id },
+    ]);
+    assert.ok(ftsRows.every((r) => r.rowid !== sidecarSeq));
+
+    // Update message text: old FTS entry deleted by rowid and reinserted with same rowid = seq
+    store.updateMessage(m1.id, { text: 'omega finalized 架构设计' });
+    assert.equal(store.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
+    const omegaHits = store.searchMessageHistory({ query: 'omega', limit: 5 });
+    assert.equal(omegaHits.length, 1);
+    assert.equal(omegaHits[0]!.messageId, m1.id);
+    const cjkHits = store.searchMessageHistory({ query: '架构设计', limit: 5 });
+    assert.equal(cjkHits.length, 1);
+    assert.equal(cjkHits[0]!.messageId, m1.id);
+
+    const rowAfterUpdate = store.db
+      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
+      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
+    assert.deepEqual(
+      rowAfterUpdate ? { rowid: rowAfterUpdate.rowid, message_seq: rowAfterUpdate.message_seq } : undefined,
+      { rowid: m1Seq, message_seq: m1Seq },
+    );
+
+    // Updating to punctuation-only removes the FTS row; updating again reinserts with rowid = seq
+    store.updateMessage(m1.id, { text: '...' });
+    assert.equal(
+      store.db.prepare('SELECT rowid FROM managed_messages_fts WHERE rowid = ?').get(m1Seq),
+      undefined,
+    );
+    store.updateMessage(m1.id, { text: 'restored searchable payload' });
+    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 1);
+    const rowAfterRestore = store.db
+      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
+      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
+    assert.deepEqual(
+      rowAfterRestore ? { rowid: rowAfterRestore.rowid, message_seq: rowAfterRestore.message_seq } : undefined,
+      { rowid: m1Seq, message_seq: m1Seq },
+    );
+
+    // Delete s1: purges s1 FTS rows by rowid while leaving s2 intact
+    assert.equal(store.deleteSession(s1.id), true);
+    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 0);
+    const remainingFts = (
+      store.db
+        .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq, session_id FROM managed_messages_fts')
+        .all() as Array<{ rowid: number; message_seq: number; session_id: string }>
+    ).map((r) => ({ rowid: r.rowid, message_seq: r.message_seq, session_id: r.session_id }));
+    assert.deepEqual(remainingFts, [{ rowid: m2Seq, message_seq: m2Seq, session_id: s2.id }]);
+    assert.equal(store.searchMessageHistory({ query: 'beta', limit: 5 }).length, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup and skips rebuild thereafter', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-fts-migrate-'));
+  const dbPath = join(dir, 'legacy-fts.sqlite');
+  try {
+    const seedStore = new ManagedSessionStore({ dbPath });
+    let s1Id: string;
+    let s2Id: string;
+    let m1Id: string;
+    let m1Seq: number;
+    let m2Seq: number;
+    try {
+      const hasFts = Boolean(
+        seedStore.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'")
+          .get(),
+      );
+      if (!hasFts) return;
+
+      const s1 = seedStore.createSession({ title: 'Legacy One' });
+      const s2 = seedStore.createSession({ title: 'Legacy Two' });
+      s1Id = s1.id;
+      s2Id = s2.id;
+
+      seedStore.appendMessage({
+        sessionId: s1.id,
+        role: 'user',
+        text: 'sidecar ignored note',
+        sidecar: true,
+      });
+      const m1 = seedStore.appendMessage({
+        sessionId: s1.id,
+        role: 'user',
+        text: 'legacy searchable alpha 东京酒店',
+      });
+      const m2 = seedStore.appendMessage({
+        sessionId: s2.id,
+        role: 'assistant',
+        text: 'legacy searchable beta',
+      });
+      m1Id = m1.id;
+      m1Seq = (
+        seedStore.db.prepare('SELECT seq FROM managed_messages WHERE id = ?').get(m1.id) as {
+          seq: number;
+        }
+      ).seq;
+      m2Seq = (
+        seedStore.db.prepare('SELECT seq FROM managed_messages WHERE id = ?').get(m2.id) as {
+          seq: number;
+        }
+      ).seq;
+
+      // Simulate a legacy DB: clear migration marker and insert unaligned FTS5 rowids
+      seedStore.db.prepare("DELETE FROM managed_settings WHERE key = 'fts5_rowid_seq_version'").run();
+      seedStore.db.exec('DELETE FROM managed_messages_fts');
+      seedStore.db
+        .prepare(
+          `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(m1Seq + 500, 'legacy searchable alpha', m1Seq, s1.id, 'user', Date.now());
+      seedStore.db
+        .prepare(
+          `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(m2Seq + 500, 'legacy searchable beta', m2Seq, s2.id, 'assistant', Date.now());
+    } finally {
+      seedStore.close();
+    }
+
+    // First open triggers one-time migration inside savepoint and sets version marker
+    const migratedStore = new ManagedSessionStore({ dbPath });
+    let markerUpdatedAt = 0;
+    try {
+      const marker = migratedStore.db
+        .prepare("SELECT value, updated_at FROM managed_settings WHERE key = 'fts5_rowid_seq_version'")
+        .get() as { value: string; updated_at: number } | undefined;
+      assert.equal(marker?.value, '1');
+      markerUpdatedAt = marker!.updated_at;
+
+      const alignedRows = (
+        migratedStore.db
+          .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts ORDER BY rowid ASC')
+          .all() as Array<{ rowid: number; message_seq: number }>
+      ).map((r) => ({ rowid: r.rowid, message_seq: r.message_seq }));
+      assert.deepEqual(alignedRows, [
+        { rowid: m1Seq, message_seq: m1Seq },
+        { rowid: m2Seq, message_seq: m2Seq },
+      ]);
+
+      // Search, update, and delete all work on migrated rows
+      assert.equal(migratedStore.searchMessageHistory({ query: '东京酒店', limit: 5 }).length, 1);
+      migratedStore.updateMessage(m1Id, { text: 'updated after migration gamma' });
+      assert.equal(migratedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 1);
+      assert.equal(migratedStore.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
+
+      // Insert an unindexed tail row directly into managed_messages to test incremental MAX(rowid) backfill
+      migratedStore.db
+        .prepare(
+          `INSERT INTO managed_messages (id, session_id, role, text, is_sidecar, created_at)
+           VALUES (?, ?, 'user', 'incremental tail delta', 0, ?)`,
+        )
+        .run('mmsg_tail_delta', s2Id, Date.now());
+    } finally {
+      migratedStore.close();
+    }
+
+    // Second open skips full rebuild (marker updated_at unchanged) and backfills only the new tail row
+    const reopenedStore = new ManagedSessionStore({ dbPath });
+    try {
+      const markerAfter = reopenedStore.db
+        .prepare("SELECT value, updated_at FROM managed_settings WHERE key = 'fts5_rowid_seq_version'")
+        .get() as { value: string; updated_at: number } | undefined;
+      assert.equal(markerAfter?.value, '1');
+      assert.equal(markerAfter?.updated_at, markerUpdatedAt);
+
+      const deltaHits = reopenedStore.searchMessageHistory({ query: 'incremental tail delta', limit: 5 });
+      assert.equal(deltaHits.length, 1);
+      assert.equal(deltaHits[0]!.messageId, 'mmsg_tail_delta');
+
+      assert.equal(reopenedStore.deleteSession(s1Id), true);
+      assert.equal(reopenedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 0);
+      assert.equal(reopenedStore.searchMessageHistory({ query: 'beta', limit: 5 }).length, 1);
+    } finally {
+      reopenedStore.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unindexed full-table scans', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const hasFts = Boolean(
+      store.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'")
+        .get(),
+    );
+    if (!hasFts) return;
+
+    const getPlanDetails = (sql: string): string[] =>
+      (
+        store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail?: string }>
+      ).map((row) => row.detail ?? '');
+
+    // 1. Startup backfill MAX(rowid)
+    const backfillPlan = getPlanDetails(
+      'SELECT COALESCE(MAX(rowid), 0) AS max_seq FROM managed_messages_fts',
+    );
+    assert.ok(backfillPlan.length > 0);
+    assert.equal(
+      backfillPlan.some((d) => /VIRTUAL TABLE INDEX 0:$/.test(d)),
+      false,
+      `Expected indexed MAX(rowid) lookup, got: ${JSON.stringify(backfillPlan)}`,
+    );
+
+    // 2. Message update delete by rowid
+    const updateDeletePlan = getPlanDetails('DELETE FROM managed_messages_fts WHERE rowid = ?');
+    assert.ok(
+      updateDeletePlan.some((d) => d.includes('VIRTUAL TABLE INDEX 0:=')),
+      `Expected rowid equality lookup, got: ${JSON.stringify(updateDeletePlan)}`,
+    );
+    assert.equal(
+      updateDeletePlan.some((d) => /VIRTUAL TABLE INDEX 0:$/.test(d)),
+      false,
+    );
+
+    // 3. Session delete by rowid IN (SELECT seq FROM managed_messages WHERE session_id = ?)
+    const sessionDeletePlan = getPlanDetails(
+      'DELETE FROM managed_messages_fts WHERE rowid IN (SELECT seq FROM managed_messages WHERE session_id = ?)',
+    );
+    assert.ok(
+      sessionDeletePlan.some((d) => d.includes('VIRTUAL TABLE INDEX 0:=')),
+      `Expected rowid equality lookup, got: ${JSON.stringify(sessionDeletePlan)}`,
+    );
+    assert.ok(
+      sessionDeletePlan.some((d) => d.includes('idx_managed_messages_session_seq')),
+      `Expected idx_managed_messages_session_seq covering index, got: ${JSON.stringify(sessionDeletePlan)}`,
+    );
+    assert.equal(
+      sessionDeletePlan.some((d) => /VIRTUAL TABLE INDEX 0:$/.test(d)),
+      false,
+    );
+
+    // 4. Search join on m.seq = f.rowid
+    const searchPlan = getPlanDetails(
+      `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+       FROM managed_messages_fts f
+       JOIN managed_messages m ON m.seq = f.rowid
+       LEFT JOIN managed_sessions s ON s.id = m.session_id
+       WHERE managed_messages_fts MATCH ? AND m.is_sidecar = 0
+       ORDER BY bm25(managed_messages_fts) ASC, m.seq DESC
+       LIMIT ?`,
+    );
+    assert.ok(
+      searchPlan.some((d) => d.includes('SEARCH m USING INTEGER PRIMARY KEY')),
+      `Expected INTEGER PRIMARY KEY lookup on managed_messages, got: ${JSON.stringify(searchPlan)}`,
+    );
+  } finally {
+    store.close();
+  }
+});

@@ -356,7 +356,11 @@ test(
       assert.ok(islandToastState.toastTray.top > 78, `Island-offset toast (top=${islandToastState.toastTray.top}) must clear collapsed Windows Dynamic Island`);
 
       // Fullscreen Windows mode keeps top live subtitles at their inline offset without extra caption margin
-      await cdp.evaluate(`document.documentElement.setAttribute('data-hi0-fullscreen', 'true')`);
+      await cdp.evaluate(`(() => {
+        const sub = document.querySelector('.hi0-live-subtitles');
+        if (sub) sub.style.transition = 'none';
+        document.documentElement.setAttribute('data-hi0-fullscreen', 'true');
+      })()`);
       const winFullscreenState = await measure();
       assert.equal(winFullscreenState.liveSubtitles.top, 16);
       await cdp.evaluate(`document.documentElement.removeAttribute('data-hi0-fullscreen')`);

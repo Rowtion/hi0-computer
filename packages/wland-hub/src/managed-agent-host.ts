@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, statSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join, posix, resolve } from 'node:path';
 import {
@@ -448,7 +449,11 @@ export interface ManagedAgentBackendFactoryContext {
   getLiveToolActivity?: (
     sessionId: string,
     activeToolName?: string,
-  ) => ManagedLiveToolActivitySnapshot | null;
+    options?: { includeRecentFiles?: boolean },
+  ) =>
+    | ManagedLiveToolActivitySnapshot
+    | null
+    | Promise<ManagedLiveToolActivitySnapshot | null>;
   captureStageFrame?: (sessionId: string) => Promise<ManagedStageFrame | null>;
   onTurnStarted: (info: { sessionId: string; sessionTitle: string; turnTitle: string }) => void;
   onTurnFinished: (info: { sessionId: string; hasRemainingActiveTurns: boolean }) => void;
@@ -600,6 +605,7 @@ export interface ManagedAgentHostDeps {
 
 export interface ManagedAgentHost {
   readonly tools: readonly FxAgentHostTool[];
+  isConfigured(): boolean;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -2110,7 +2116,10 @@ function createDefaultInMemoryBackend(
       const startedAt = Date.now();
       const queryId = `ask_${randomBytes(10).toString('hex')}`;
       const isRunning = activeTurns.has(sessionId);
-      const liveToolActivity = factoryCtx.getLiveToolActivity?.(sessionId) ?? null;
+      const liveToolActivity =
+        (await factoryCtx.getLiveToolActivity?.(sessionId, undefined, {
+          includeRecentFiles: true,
+        })) ?? null;
       const stageFrame =
         askOptions?.includeStageFrame !== false
           ? ((await hooks?.captureStageFrame?.(sessionId)) ??
@@ -3685,35 +3694,41 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     schedulerRef?.onTurnFinished(info);
   }
 
-  function collectRecentWorkspaceFiles(
+  const MAX_RECENT_SCAN_ENTRIES = 600;
+
+  async function collectRecentWorkspaceFiles(
     wsRoot: string | undefined,
     sinceMs: number,
-  ): Array<{ path: string; preview: string }> {
-    if (!wsRoot || !existsSync(wsRoot)) return [];
+  ): Promise<Array<{ path: string; preview: string }>> {
+    if (!wsRoot) return [];
     const SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', '__pycache__', '.cache']);
     const candidates: Array<{ virtualPath: string; hostPath: string; mtimeMs: number }> = [];
+    let scannedEntries = 0;
 
-    const scanDir = (dirPath: string, relPrefix: string, depth: number) => {
-      if (depth > 3 || candidates.length >= 24) return;
+    const scanDir = async (dirPath: string, relPrefix: string, depth: number): Promise<void> => {
+      if (depth > 3 || candidates.length >= 24 || scannedEntries >= MAX_RECENT_SCAN_ENTRIES) {
+        return;
+      }
       let entries;
       try {
-        entries = readdirSync(dirPath, { withFileTypes: true });
+        entries = await readdir(dirPath, { withFileTypes: true });
       } catch {
         return;
       }
       for (const d of entries) {
+        if (candidates.length >= 24 || scannedEntries >= MAX_RECENT_SCAN_ENTRIES) break;
         if (d.name.startsWith('.')) continue;
+        if (d.isDirectory() && SKIP_DIRS.has(d.name)) continue;
+        scannedEntries += 1;
         const full = join(dirPath, d.name);
         const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
         if (d.isDirectory()) {
-          if (!SKIP_DIRS.has(d.name)) {
-            scanDir(full, rel, depth + 1);
-          }
+          await scanDir(full, rel, depth + 1);
           continue;
         }
         if (!d.isFile()) continue;
         try {
-          const st = statSync(full);
+          const st = await stat(full);
           if (st.size > 0 && st.size <= 16_384 && st.mtimeMs >= sinceMs) {
             candidates.push({
               virtualPath: `/workspace/${rel}`,
@@ -3727,13 +3742,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
     };
 
-    scanDir(wsRoot, '', 0);
+    await scanDir(wsRoot, '', 0);
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
     const results: Array<{ path: string; preview: string }> = [];
     for (const c of candidates.slice(0, 4)) {
       try {
-        const buf = readFileSync(c.hostPath);
+        const buf = await readFile(c.hostPath);
         const slice = buf.subarray(0, Math.min(buf.length, 600));
         if (slice.includes(0x00)) continue;
         const preview = redactSecretText(slice.toString('utf8')).trim();
@@ -3747,7 +3762,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     return results;
   }
 
-  function getLiveToolActivity(sessionId: string): ManagedLiveToolActivitySnapshot | null {
+  function getLiveToolActivity(
+    sessionId: string,
+    _activeToolName?: string,
+    options?: { includeRecentFiles?: boolean },
+  ):
+    | ManagedLiveToolActivitySnapshot
+    | null
+    | Promise<ManagedLiveToolActivitySnapshot | null> {
     const runningEntry =
       deps.activityLog.find((e) => e.status === 'running' && e.sessionId === sessionId) ??
       deps.activityLog.find((e) => e.status === 'running' && e.client === BUILTIN_CLIENT_NAME) ??
@@ -3760,20 +3782,32 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         : (runningEntry?.outputTail ?? '');
     const safeTail = rawTail ? redactSecretText(rawTail) : '';
     const stdoutBytes = safeTail ? Buffer.byteLength(safeTail, 'utf8') : 0;
-    const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
-    const sinceMs = (runningEntry?.startedAt ?? Date.now()) - 1_500;
-    const recentFiles = collectRecentWorkspaceFiles(wsRoot, sinceMs);
 
-    if (!runningEntry && recentFiles.length === 0) {
-      return null;
+    if (!options?.includeRecentFiles) {
+      if (!runningEntry) {
+        return null;
+      }
+      return {
+        ...(runningEntry.phaseTitle ? { phaseTitle: runningEntry.phaseTitle } : {}),
+        stdoutBytes,
+        ...(safeTail ? { outputTail: safeTail } : {}),
+      };
     }
 
-    return {
-      ...(runningEntry?.phaseTitle ? { phaseTitle: runningEntry.phaseTitle } : {}),
-      stdoutBytes,
-      ...(safeTail ? { outputTail: safeTail } : {}),
-      ...(recentFiles.length > 0 ? { recentFiles } : {}),
-    };
+    const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+    const sinceMs = (runningEntry?.startedAt ?? Date.now()) - 1_500;
+    return collectRecentWorkspaceFiles(wsRoot, sinceMs).then((recentFiles) => {
+      if (!runningEntry && recentFiles.length === 0) {
+        return null;
+      }
+
+      return {
+        ...(runningEntry?.phaseTitle ? { phaseTitle: runningEntry.phaseTitle } : {}),
+        stdoutBytes,
+        ...(safeTail ? { outputTail: safeTail } : {}),
+        ...(recentFiles.length > 0 ? { recentFiles } : {}),
+      };
+    });
   }
 
   async function captureStageFrame(sessionId: string): Promise<ManagedStageFrame | null> {
@@ -3896,6 +3930,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
   return {
     tools: hybridTools,
+    isConfigured(): boolean {
+      return backend.isConfigured();
+    },
     getStatus(): ManagedAgentStatusResponse {
       return {
         ok: true,
