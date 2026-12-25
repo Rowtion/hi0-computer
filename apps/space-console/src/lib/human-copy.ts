@@ -1,7 +1,8 @@
 import type { TechnicalDetailEntry } from '../components/TechnicalDetailsDisclosure';
-import { t, tDynamic, type LocaleId, type MessageKey } from '../i18n';
+import { t, tDynamic, type LocaleId, type MessageKey, type MessageVars } from '../i18n';
 import {
   extractAdviceCommands,
+  localizeDoctorCheck,
   type DoctorCheckItem,
   type DoctorReport,
 } from '../settings/diagnostics-helpers';
@@ -249,9 +250,33 @@ export function formatApprovalPreviewLines(
   item: ApprovalPresentationInput,
   locale?: LocaleId,
 ): string[] {
+  const isHanLocale = /[\u4e00-\u9fff]/.test(t('humanCopy.connector.default', undefined, locale));
+  const hasStructuredArgs =
+    Boolean(item.args && typeof item.args === 'object' && Object.keys(item.args).length > 0);
+  const rawTool = (item.toolName || item.tool || '').trim().toLowerCase();
+
   for (const candidate of [item.summary, item.description, item.argsPreview]) {
     if (typeof candidate === 'string' && candidate.trim() && !looksLikeRawTechnicalPreview(candidate)) {
-      return [truncateText(candidate, 180)];
+      const cleanCandidate = candidate.trim();
+      // Backend connector `summarizeCall` generates English-only summaries; on Han locales, prefer
+      // localized structured `item.args` fields whenever available.
+      if (isHanLocale && hasStructuredArgs && !/[\u4e00-\u9fff]/.test(cleanCandidate)) {
+        break;
+      }
+      const out = [truncateText(cleanCandidate, 180)];
+      if (
+        hasStructuredArgs &&
+        (rawTool.startsWith('slack_post_') || rawTool.startsWith('telegram_send_'))
+      ) {
+        for (const msgKey of ['text', 'message', 'caption'] as const) {
+          const msgVal = formatArgValue(item.args![msgKey]);
+          if (msgVal && !cleanCandidate.includes(msgVal)) {
+            out.push(`${formatApprovalFieldLabel(msgKey, locale)}: ${msgVal}`);
+            break;
+          }
+        }
+      }
+      return out;
     }
   }
 
@@ -267,7 +292,6 @@ export function formatApprovalPreviewLines(
     ...keys.filter((k) => !PREFERRED_APPROVAL_ARG_ORDER.includes(k)),
   ];
 
-  const rawTool = (item.toolName || item.tool || '').trim().toLowerCase();
   const titleIncludesNumber =
     extractItemNumber(item.args) !== null &&
     (rawTool === 'github_comment_issue' ||
@@ -476,7 +500,7 @@ export function formatRuntimeEnvironmentSummary(
   );
 }
 
-export interface PresentedDoctorCheck {
+interface PresentedDoctorCheck {
   title: string;
   summary: string;
   guidance?: string;
@@ -544,12 +568,20 @@ export function presentDoctorCheck(
   const detail = normalizeStaleTabName(item.detail).trim();
   const advice = normalizeStaleTabName(item.advice).trim();
   const lowerDetail = detail.toLowerCase();
+  const code = item.code?.trim();
+  const params = item.params ?? {};
+  const translate = (key: MessageKey, vars?: MessageVars) =>
+    t(key, vars, locale);
 
   switch (item.id) {
     case 'node-version': {
       const title = t('settings.diagnostics.check.nodeVersion.title', undefined, locale);
-      if (item.status === 'pass') {
-        const majorMatch = detail.match(/v?(\d+)/);
+      if (item.status === 'pass' || code === 'node_ok') {
+        const versionStr =
+          typeof params.version === 'string' && params.version.trim()
+            ? params.version.trim()
+            : detail;
+        const majorMatch = versionStr.match(/v?(\d+)/);
         const summary = majorMatch
           ? t('settings.diagnostics.check.nodeVersion.pass', { major: majorMatch[1] }, locale)
           : t('settings.diagnostics.check.nodeVersion.passGeneric', undefined, locale);
@@ -565,19 +597,44 @@ export function presentDoctorCheck(
 
     case 'vm-runtime': {
       const title = t('settings.diagnostics.check.vmRuntime.title', undefined, locale);
-      if (item.status === 'pass') {
+      if (
+        item.status === 'pass' ||
+        code === 'vm_apple_ready' ||
+        code === 'vm_wsl2_ready' ||
+        code === 'vm_cli_ready'
+      ) {
         return {
           title,
           summary: t('settings.diagnostics.check.vmRuntime.pass', undefined, locale),
           technicalDetails: [],
         };
       }
+      if (code === 'vm_cli_not_installed' || code === 'vm_cli_daemon_unreachable') {
+        const localized = localizeDoctorCheck(item, translate);
+        return {
+          title,
+          summary: localized.detail,
+          guidance: localized.advice
+            ? localized.advice.replace(URL_RE, '').replace(/\s+/g, ' ').trim()
+            : undefined,
+          technicalDetails: buildDoctorTechnicalDetails(item, locale, true),
+        };
+      }
       let summary: string;
-      if (item.status === 'fail') {
+      if (
+        item.status === 'fail' ||
+        code === 'vm_apple_not_installed' ||
+        code === 'vm_wsl2_unavailable'
+      ) {
         summary = t('settings.diagnostics.check.vmRuntime.fail', undefined, locale);
-      } else if (lowerDetail.includes('daemon')) {
+      } else if (code === 'vm_apple_daemon_stopped' || lowerDetail.includes('daemon')) {
         summary = t('settings.diagnostics.check.vmRuntime.warnDaemon', undefined, locale);
-      } else if (lowerDetail.includes('image') || lowerDetail.includes('distro')) {
+      } else if (
+        code === 'vm_apple_image_missing' ||
+        code === 'vm_wsl2_distro_missing' ||
+        lowerDetail.includes('image') ||
+        lowerDetail.includes('distro')
+      ) {
         summary = t('settings.diagnostics.check.vmRuntime.warnImage', undefined, locale);
       } else {
         summary = t('settings.diagnostics.check.vmRuntime.warn', undefined, locale);
@@ -592,7 +649,7 @@ export function presentDoctorCheck(
 
     case 'hub-health': {
       const title = t('settings.diagnostics.check.hubHealth.title', undefined, locale);
-      if (item.status === 'pass') {
+      if (item.status === 'pass' || code === 'hub_ready') {
         return {
           title,
           summary: t('settings.diagnostics.check.hubHealth.pass', undefined, locale),
@@ -600,9 +657,9 @@ export function presentDoctorCheck(
         };
       }
       const summary =
-        item.status === 'fail'
+        item.status === 'fail' || code === 'hub_http_error'
           ? t('settings.diagnostics.check.hubHealth.fail', undefined, locale)
-          : lowerDetail.includes('not running')
+          : code === 'hub_unreachable' || lowerDetail.includes('not running')
             ? t('settings.diagnostics.check.hubHealth.warnOffline', undefined, locale)
             : t('settings.diagnostics.check.hubHealth.warnStarting', undefined, locale);
       return {
@@ -615,6 +672,60 @@ export function presentDoctorCheck(
 
     case 'mcp-clients': {
       const title = t('settings.diagnostics.check.mcpClients.title', undefined, locale);
+      if (code === 'mcp_none_detected') {
+        return {
+          title,
+          summary: t('settings.diagnostics.check.mcpClients.noneDetected', undefined, locale),
+          guidance: t('settings.diagnostics.check.mcpClients.noneDetectedAdvice', undefined, locale),
+          action: 'openMcpSettings',
+          technicalDetails: buildDoctorTechnicalDetails(item, locale, true),
+        };
+      }
+      if (code === 'mcp_none_connected') {
+        const count = Number(params.detected ?? 0);
+        const names = String(params.names ?? '').trim();
+        const summary =
+          count === 1
+            ? t('settings.diagnostics.check.mcpClients.noneConnectedOne', { names }, locale)
+            : t(
+                'settings.diagnostics.check.mcpClients.noneConnected',
+                { count: String(count), names },
+                locale,
+              );
+        return {
+          title,
+          summary,
+          guidance: t('settings.diagnostics.check.mcpClients.noneConnectedAdvice', undefined, locale),
+          action: 'openMcpSettings',
+          technicalDetails: buildDoctorTechnicalDetails(item, locale, true),
+        };
+      }
+      if (code === 'mcp_partial_connected' || code === 'mcp_all_connected') {
+        const connected = String(params.connected ?? 0);
+        const total = String(params.detected ?? params.total ?? connected);
+        const names = String(params.names ?? '').trim();
+        const hasUnconnected = code === 'mcp_partial_connected';
+        return {
+          title,
+          summary: hasUnconnected
+            ? t(
+                'settings.diagnostics.check.mcpClients.partialConnected',
+                { connected, total, names },
+                locale,
+              )
+            : t(
+                'settings.diagnostics.check.mcpClients.allConnected',
+                { connected, total, names },
+                locale,
+              ),
+          guidance: hasUnconnected
+            ? t('settings.diagnostics.check.mcpClients.partialConnectedAdvice', undefined, locale)
+            : undefined,
+          action: hasUnconnected ? 'openMcpSettings' : undefined,
+          technicalDetails: hasUnconnected ? buildDoctorTechnicalDetails(item, locale, true) : [],
+        };
+      }
+
       const detectedZeroMatch = detail.match(/^(\d+)\s+detected\s*\(([^)]+)\),\s*0\s+connected/i);
       if (detectedZeroMatch) {
         const count = Number(detectedZeroMatch[1]);
@@ -674,16 +785,17 @@ export function presentDoctorCheck(
 
     case 'agent-skill': {
       const title = t('settings.diagnostics.check.agentSkill.title', undefined, locale);
-      if (item.status === 'pass') {
+      if (item.status === 'pass' || code === 'skill_installed') {
         return {
           title,
           summary: t('settings.diagnostics.check.agentSkill.pass', undefined, locale),
           technicalDetails: [],
         };
       }
-      const summary = lowerDetail.includes('partially')
-        ? t('settings.diagnostics.check.agentSkill.warnPartial', undefined, locale)
-        : t('settings.diagnostics.check.agentSkill.warnMissing', undefined, locale);
+      const summary =
+        code === 'skill_partial' || lowerDetail.includes('partially')
+          ? t('settings.diagnostics.check.agentSkill.warnPartial', undefined, locale)
+          : t('settings.diagnostics.check.agentSkill.warnMissing', undefined, locale);
       return {
         title,
         summary,
@@ -698,7 +810,11 @@ export function presentDoctorCheck(
         extractAdviceCommands(advice).length > 0 ||
         extractUrls(detail).length > 0 ||
         extractUrls(advice).length > 0;
-      const cleanSummary = detail.replace(URL_RE, '').replace(/\s+/g, ' ').trim();
+      const cleanSummary = detail
+        .replace(URL_RE, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\s+\b(?:at|on|via|from|to|in)$/i, '');
       const cleanGuidance =
         advice && !hasTech ? advice : undefined;
       return {

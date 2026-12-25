@@ -1,5 +1,11 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ActivitySummaryI18n, ControlState, HubServerEvent } from '@hi0/protocol';
+import {
+  isSettingsRouteId,
+  type ActivitySummaryI18n,
+  type ControlState,
+  type HubServerEvent,
+  type SettingsRouteId,
+} from '@hi0/protocol';
 import type { WindowEntry, Wland } from 'wland/client';
 import {
   ExternalLink,
@@ -68,6 +74,7 @@ import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
+import type { HubMutationResult } from './lib/hub-mutation';
 import { useDocumentTitle } from './lib/use-document-title';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
@@ -84,6 +91,7 @@ import {
 import {
   AgentActivityDrawer,
   DesktopToastLayer,
+  countNeedsYouDecisions,
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
 } from './agent-island';
@@ -102,7 +110,6 @@ import {
 } from './SystemContextMenu';
 import { HostFolderApprovalBanner } from './security/HostFolderApprovalBanner';
 import { HandoffBanner } from './security/HandoffBanner';
-import type { SettingsRouteId } from './settings/SettingsModal';
 import {
   ACTIVITY_OUTPUTS_TARGET,
   mapRuntimeIdToNativeApp,
@@ -113,6 +120,7 @@ import {
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
+  evaluateAbyssBootstrapPoll,
   stripOnboardingQueryParam,
   type VoiceBootstrapPhase,
 } from './onboarding/voice-bootstrap-state';
@@ -174,6 +182,13 @@ import {
   useActivitySummaryMeta,
   useLiveHierarchies,
 } from './stores/activity-store';
+import {
+  allowBlockedDomain,
+  decideApprovalWithResult,
+  dismissBlockedDomain,
+  useApprovalsPollingLifecycle,
+  useApprovalsStore,
+} from './stores/approvals-store';
 import {
   getHubStatusSnapshot,
   isWaylandSystemWaking,
@@ -486,6 +501,14 @@ export function App() {
   const apps = hubStatus.apps;
   const needsOnboardingReset = hubStatus.needsOnboardingReset;
   const recentLaunchIssues = hubStatus.recentLaunchIssues;
+  const egressMode = hubStatus.egressMode;
+
+  useApprovalsPollingLifecycle({
+    enabled: !embedMode,
+    pollEgress: !embedMode && egressMode !== 'all',
+    pollApprovals: !embedMode,
+  });
+  const approvalsState = useApprovalsStore();
 
   const [hubOffline, setHubOffline] = useState(false);
   const [retryingOffline, setRetryingOffline] = useState(false);
@@ -990,6 +1013,7 @@ export function App() {
             liveVoice?: {
               voice?: string;
               model?: string;
+              orbDefaultInteraction?: string;
               subtitles?: Record<string, unknown>;
             };
           };
@@ -1001,6 +1025,9 @@ export function App() {
         }
         if (lv.model === 'gemini-live-duplex-1' || lv.model === 'gemini-live-1') {
           writePersistedLiveVoiceModel(lv.model);
+        }
+        if (lv.orbDefaultInteraction === 'voice' || lv.orbDefaultInteraction === 'text') {
+          setOrbDefaultInteraction(lv.orbDefaultInteraction);
         }
         if (lv.subtitles && typeof lv.subtitles === 'object' && !Array.isArray(lv.subtitles)) {
           patchLiveSubtitleStyle(lv.subtitles);
@@ -1225,14 +1252,7 @@ export function App() {
             } else if (ext.type === 'ui.open_settings' && !mcpEmbedMode) {
               if (ext.route === 'close') {
                 setSettingsOpen(false);
-              } else if (
-                ext.route === 'general' ||
-                ext.route === 'appearance' ||
-                ext.route === 'agent' ||
-                ext.route === 'connectors' ||
-                ext.route === 'mcp' ||
-                ext.route === 'resources'
-              ) {
+              } else if (isSettingsRouteId(ext.route)) {
                 openSettingsAt(ext.route);
               }
             } else if (ext.type === 'ui.stage_control') {
@@ -2894,9 +2914,23 @@ export function App() {
     [controlState, launchApp, openNativeApp],
   );
 
+  const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
+    if (onboardingWakeExitTimerRef.current !== null) {
+      window.clearTimeout(onboardingWakeExitTimerRef.current);
+      onboardingWakeExitTimerRef.current = null;
+    }
+    spiritOrbDockRef.current?.stopBootstrapVoice();
+    setVoiceBootstrapPhase('inactive');
+    setVoiceBootstrapRuntime({ ready: false, percent: 0 });
+    setOnboardingStepReq((prev) => ({ ...prev, seq: prev.seq + 1, reconfigure: false }));
+    setOsOnboardingOpen(true);
+    void refreshStatus();
+  }, [refreshStatus, setOsOnboardingOpen]);
+
   // Poll real runtime readiness while in Act 1 (`abyss`) so SpiritOrbDock can render the 1px SVG
-  // progress arc and strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with 1 auto-retry
-  // on transient VM error and zero redundant App re-renders when state is unchanged).
+  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with 1 auto-retry
+  // on transient VM error and zero redundant App re-renders when state is unchanged), and route late
+  // WSL2/runtime failures back to Hi0Onboarding recovery UI.
   useEffect(() => {
     if (voiceBootstrapPhase !== 'abyss') return;
     if (waylandReady || voiceBootstrapRuntime.ready) {
@@ -2913,35 +2947,38 @@ export function App() {
         if (!res.ok || cancelled) return;
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
-          bootstrap?: { ready?: boolean; phase?: string; percent?: number };
+          bootstrap?: {
+            ready?: boolean;
+            phase?: string;
+            percent?: number;
+            needsReboot?: boolean;
+            error?: string | null;
+          };
         } | null;
         if (cancelled || !data?.ok || !data.bootstrap) return;
-        if (data.bootstrap.phase === 'error') {
-          if (!retriedErrorOnce) {
-            retriedErrorOnce = true;
-            void hubFetch('/api/system/bootstrap/start', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ forceRetry: true }),
-            }).catch(() => null);
-            return;
-          }
-          // Do not trap the user indefinitely on a black screen if container retry also fails
-          setVoiceBootstrapRuntime((prev) =>
-            prev.ready && prev.percent === 100 ? prev : { ready: true, percent: 100 },
-          );
+        if (
+          data.bootstrap.phase === 'error' &&
+          !data.bootstrap.needsReboot &&
+          !retriedErrorOnce
+        ) {
+          retriedErrorOnce = true;
+          void hubFetch('/api/system/bootstrap/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ forceRetry: true }),
+          }).catch(() => null);
           return;
         }
-        const isBootReady = Boolean(data.bootstrap.ready || data.bootstrap.phase === 'ready');
-        const pct = isBootReady
-          ? 100
-          : typeof data.bootstrap.percent === 'number' && Number.isFinite(data.bootstrap.percent)
-            ? data.bootstrap.percent
-            : 12;
+        const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
+        if (outcome.kind === 'recover') {
+          cancelled = true;
+          handleAbortVoiceBootstrapToOnboarding();
+          return;
+        }
         setVoiceBootstrapRuntime((prev) =>
-          prev.ready === isBootReady && prev.percent === pct
+          prev.ready === outcome.ready && prev.percent === outcome.percent
             ? prev
-            : { ready: isBootReady, percent: pct },
+            : { ready: outcome.ready, percent: outcome.percent },
         );
       } catch {
         // Retry next interval
@@ -2955,15 +2992,22 @@ export function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [voiceBootstrapPhase, voiceBootstrapRuntime.ready, waylandReady]);
+  }, [
+    handleAbortVoiceBootstrapToOnboarding,
+    voiceBootstrapPhase,
+    voiceBootstrapRuntime.ready,
+    waylandReady,
+  ]);
 
   const handleCompleteVoiceBootstrap = useCallback(() => {
     setVoiceBootstrapPhase('inactive');
     spiritOrbDockRef.current?.completeBootstrap();
-    try {
-      localStorage.setItem('hi0.onboarding.v1.done', 'true');
-    } catch {
-      // Ignore storage errors
+    if (waylandReady || voiceBootstrapRuntime.ready) {
+      try {
+        localStorage.setItem('hi0.onboarding.v1.done', 'true');
+      } catch {
+        // Ignore storage errors
+      }
     }
     if (typeof window !== 'undefined') {
       const cleaned = stripOnboardingQueryParam(window.location.href);
@@ -2980,15 +3024,10 @@ export function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ completedAt: new Date().toISOString() }),
     }).catch(() => null);
-  }, []);
+  }, [voiceBootstrapRuntime.ready, waylandReady]);
 
   const handleStartVoiceBootstrap = useCallback(
     (opts: { runtimeReady: boolean; silent?: boolean }) => {
-      try {
-        localStorage.setItem('hi0.onboarding.v1.done', 'true');
-      } catch {
-        // Ignore storage errors
-      }
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
@@ -3249,6 +3288,34 @@ export function App() {
     return null;
   }, [managedAgent.stageSession?.messages]);
 
+  const handleDrawerOpenNetworkSettings = useCallback(() => {
+    openSettingsAt('network');
+  }, [openSettingsAt]);
+
+  const handleAllowBlockedDomain = useCallback(
+    async (domain: string) => {
+      const ok = await allowBlockedDomain(domain, locale);
+      if (!ok) {
+        notifyWarning(t('feedback.allowDomainFailed'), domain);
+      }
+    },
+    [locale, notifyWarning, t],
+  );
+
+  const handleDismissBlockedDomain = useCallback((domain: string) => {
+    dismissBlockedDomain(domain);
+  }, []);
+
+  const handleDecideApproval = useCallback(
+    async (
+      id: string,
+      decision: 'approve' | 'deny',
+    ): Promise<HubMutationResult<Record<string, unknown>>> => {
+      return decideApprovalWithResult(id, decision, t('drawer.needsYou.approvalError'));
+    },
+    [t],
+  );
+
   const spatialTaskWindowData = useMemo<SpatialTaskWindowData | null>(() => {
     if (embedMode || setupModalOpen || !taskWindowState || !taskWindowState.visible) {
       return null;
@@ -3276,7 +3343,15 @@ export function App() {
           managedPendingQuestion?.sessionId,
         ),
       takeoverReason,
+      pendingApprovals: approvalsState.pendingApprovals,
+      decidingApprovalId: approvalsState.decidingApprovalId,
+      onDecideApproval: handleDecideApproval,
       blockedNotice,
+      blockedEgressDomain: approvalsState.activeBlockedDomain,
+      allowingDomain: approvalsState.allowingDomain,
+      onAllowDomain: (domain) => void handleAllowBlockedDomain(domain),
+      onDismissDomain: handleDismissBlockedDomain,
+      onOpenNetworkSettings: handleDrawerOpenNetworkSettings,
       onDismissBlocked: () => setBlockedNotice(null),
       onHandback: handleHandback,
       onUnlockHuman: handleUnlockHuman,
@@ -3292,10 +3367,18 @@ export function App() {
     };
   }, [
     activityEntries,
+    approvalsState.activeBlockedDomain,
+    approvalsState.allowingDomain,
+    approvalsState.decidingApprovalId,
+    approvalsState.pendingApprovals,
     blockedNotice,
     controlLocked,
     controlState,
     embedMode,
+    handleAllowBlockedDomain,
+    handleDecideApproval,
+    handleDismissBlockedDomain,
+    handleDrawerOpenNetworkSettings,
     handleHandback,
     handleOpenWorkspaceOutput,
     handleUnlockHuman,
@@ -3310,10 +3393,13 @@ export function App() {
     takeoverReason,
     taskWindowState,
   ]);
-  const fallbackNeedsYouCount =
-    (managedPendingQuestion ? 1 : 0) +
-    (controlState === 'AWAITING_HUMAN' ? 1 : 0) +
-    (blockedNotice && controlState === 'HUMAN_TAKEOVER' ? 1 : 0);
+  const fallbackNeedsYouCount = countNeedsYouDecisions({
+    pendingQuestion: managedPendingQuestion,
+    awaitingHuman: controlState === 'AWAITING_HUMAN',
+    blockedNotice: controlState === 'HUMAN_TAKEOVER' ? blockedNotice : null,
+    blockedEgressDomain: approvalsState.activeBlockedDomain,
+    pendingApprovals: approvalsState.pendingApprovals,
+  });
   const stageNeedsYouCount = islandNeedsYouCount ?? fallbackNeedsYouCount;
 
   const [, setMcpPresenceExpiryTick] = useState(0);
@@ -3554,10 +3640,6 @@ export function App() {
   const handleDrawerAgentChanged = useCallback(() => {
     void refreshMcpClients();
   }, []);
-
-  const handleDrawerOpenNetworkSettings = useCallback(() => {
-    openSettingsAt('network');
-  }, [openSettingsAt]);
 
   const handleDrawerDismissBlocked = useCallback(() => {
     setBlockedNotice(null);
@@ -3962,7 +4044,14 @@ export function App() {
             }
             onNeedsYouCountChange={setIslandNeedsYouCount}
             takeoverReason={takeoverReason}
+            pendingApprovals={approvalsState.pendingApprovals}
+            decidingApprovalId={approvalsState.decidingApprovalId}
+            onDecideApproval={handleDecideApproval}
             blockedNotice={blockedNotice}
+            blockedEgressDomain={approvalsState.activeBlockedDomain}
+            allowingDomain={approvalsState.allowingDomain}
+            onQuickAllowDomain={handleAllowBlockedDomain}
+            onDismissDomain={handleDismissBlockedDomain}
             onOpenNetworkSettings={handleDrawerOpenNetworkSettings}
             onDismissBlocked={handleDrawerDismissBlocked}
             onHandback={handleHandback}
@@ -4078,6 +4167,7 @@ export function App() {
         bootstrapRuntimePercent={waylandReady ? 100 : voiceBootstrapRuntime.percent}
         onBootstrapPhaseChange={setVoiceBootstrapPhase}
         onCompleteVoiceBootstrap={handleCompleteVoiceBootstrap}
+        onAbortVoiceBootstrapToOnboarding={handleAbortVoiceBootstrapToOnboarding}
         onLaunchBootstrapMission={handleLaunchBootstrapMission}
         dockHandleRef={spiritOrbDockRef}
         topBannerVisible={topBannerVisible}
@@ -4698,6 +4788,10 @@ export function App() {
             onAgentChanged={() => {
               void refreshMcpClients();
               void managedAgent.refreshStatus();
+            }}
+            onOpenMcpConnect={() => {
+              setSettingsOpen(false);
+              openDynamicIslandConnect();
             }}
             onOpenOnboarding={openOnboardingSetup}
             onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
