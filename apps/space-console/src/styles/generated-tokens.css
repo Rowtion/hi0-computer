@@ -360,8 +360,8 @@
   --hi0-ink-secondary: #92A2B4;
   --hi0-ink-tertiary: #8596A9;
   --hi0-border-subtle: rgba(196, 226, 248, 0.06);
-  --hi0-border: rgba(196, 226, 248, 0.11);
-  --hi0-border-strong: rgba(196, 226, 248, 0.18);
+  --hi0-border: rgba(196, 226, 248, 0.42);
+  --hi0-border-strong: rgba(196, 226, 248, 0.62);
   --hi0-accent: #2474DB;
   --hi0-accent-hover: #1E66C4;
   --hi0-accent-text: #58A0F8;

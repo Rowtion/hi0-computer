@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { Alert, Badge, Button } from '../ui';
+import { Alert, Badge, Button, IconButton } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
@@ -391,15 +391,16 @@ export function AgentModelsSettingsSection({
                       <span>{t('settings.agent.cardTestAction')}</span>
                     </Button>
 
-                    <Button
+                    <IconButton
                       size="sm"
                       variant="ghost"
                       data-action="remove-provider"
                       loading={removingId === card.id}
+                      aria-label={t('settings.agent.removeProviderAria', { name: displayName })}
                       onClick={() => void handleRemoveCard(card)}
                     >
                       <Trash2 size={12.5} aria-hidden="true" />
-                    </Button>
+                    </IconButton>
                   </div>
                 </div>
                 {cardErr ? (

@@ -269,8 +269,14 @@ export async function openExternalUrlOnHost(
 export interface KillProcessTreeOptions {
   /** Whether the child was spawned with `detached: true` on POSIX (has its own process group). */
   detached?: boolean;
-  /** Grace period in ms between SIGTERM and SIGKILL on POSIX (default: 1500). */
+  /** Grace period in ms between SIGTERM and SIGKILL on POSIX, or taskkill fallback timeout on win32 (default: 1500). */
   graceMs?: number;
+  /** Optional spawn override for testing win32 taskkill behavior. */
+  spawnFn?: typeof spawn;
+  /** Optional environment override for resolving %SystemRoot% on win32. */
+  env?: NodeJS.ProcessEnv;
+  /** Optional logger override for structured spawn error diagnostics. */
+  logger?: (message: string) => void;
 }
 
 export function killProcessTree(
@@ -280,13 +286,59 @@ export function killProcessTree(
 ): void {
   const pid = child.pid;
   if (platform === 'win32' && typeof pid === 'number' && pid > 0) {
+    const isChildAlive = (): boolean => child.exitCode === null && child.signalCode === null;
+    const graceMs = Math.max(0, options?.graceMs ?? 1500);
+    const env = options?.env ?? process.env;
+    const sysRoot = env.SystemRoot || env.WINDIR || 'C:\\Windows';
+    const taskkillBin = win32.join(sysRoot, 'System32', 'taskkill.exe');
+
+    let fallbackTriggered = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const detachChildExit = (): void => {
+      if (typeof child.off === 'function') {
+        child.off('exit', onChildExit);
+      } else if (typeof child.removeListener === 'function') {
+        child.removeListener('exit', onChildExit);
+      }
+    };
+
+    const clearFallbackTimer = (): void => {
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      detachChildExit();
+    };
+
+    const onChildExit = (): void => {
+      clearFallbackTimer();
+    };
+
+    const triggerFallbackKill = (): void => {
+      if (fallbackTriggered) return;
+      fallbackTriggered = true;
+      clearFallbackTimer();
+      if (!isChildAlive()) return;
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+    };
+
     try {
-      spawnDetachedSafely(
-        'taskkill',
+      const taskkillProc = spawnDetachedSafely(
+        taskkillBin,
         ['/PID', String(pid), '/T', '/F'],
         {
           stdio: 'ignore',
           windowsHide: true,
+          spawnFn: options?.spawnFn,
+          logger: options?.logger,
+          onError: () => {
+            triggerFallbackKill();
+          },
         },
         {
           subsystem: 'platform',
@@ -294,13 +346,31 @@ export function killProcessTree(
           detail: `pid=${pid}`,
         },
       );
+
+      if (taskkillProc.exitCode !== null || taskkillProc.signalCode !== null) {
+        if (taskkillProc.exitCode !== 0 || taskkillProc.signalCode !== null) {
+          triggerFallbackKill();
+        }
+        return;
+      }
+
+      if (isChildAlive()) {
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          triggerFallbackKill();
+        }, graceMs);
+        fallbackTimer.unref();
+        child.once('exit', onChildExit);
+      }
+
+      taskkillProc.once('exit', (code, signal) => {
+        clearFallbackTimer();
+        if ((code !== 0 || signal !== null) && isChildAlive()) {
+          triggerFallbackKill();
+        }
+      });
     } catch {
-      // Fallback below
-    }
-    try {
-      child.kill();
-    } catch {
-      // Ignore
+      triggerFallbackKill();
     }
     return;
   }

@@ -120,16 +120,16 @@ const LIQUID_CARD_OPTICS_DARK: GlassOptics = {
   rimShine: 0.68,
   tintColor: '#0f172a',
   borderColor: '#ffffff',
-  borderAlpha: 0.16,
+  borderAlpha: 0.42,
   outlineColor: '#000000',
-  outlineAlpha: 0.18,
+  outlineAlpha: 0.24,
   dark: {
     tintColor: '#0f172a',
-    tint: 0.08,
+    tint: 0.72,
     borderColor: '#ffffff',
-    borderAlpha: 0.16,
+    borderAlpha: 0.42,
     outlineColor: '#000000',
-    outlineAlpha: 0.18,
+    outlineAlpha: 0.24,
   },
 };
 
@@ -138,10 +138,10 @@ const LIQUID_CARD_OPTICS_LIGHT: GlassOptics = {
   dispersion: 0.5,
   rimShine: 0.92,
   tintColor: '#ffffff',
-  borderColor: '#ffffff',
-  borderAlpha: 0.34,
+  borderColor: '#0f172a',
+  borderAlpha: 0.46,
   outlineColor: '#000000',
-  outlineAlpha: 0.06,
+  outlineAlpha: 0.12,
 };
 
 export interface DesktopRecentTaskCardItem {
@@ -750,7 +750,7 @@ export function DesktopEntryLayer({
   const launchpadLabel = t('dock.launchpad');
   const hasMoreApps = allDesktopApps.length > 4;
   const visibleApps = hasMoreApps ? allDesktopApps.slice(0, 3) : allDesktopApps.slice(0, 4);
-  const glassTint = 0.08;
+  const glassTint = wallpaperTone === 'light' ? 0.85 : 0.72;
   const glassOptics = wallpaperTone === 'light' ? LIQUID_CARD_OPTICS_LIGHT : LIQUID_CARD_OPTICS_DARK;
 
   const markThumbFailed = (relPath: string) => {
@@ -950,7 +950,10 @@ export function DesktopEntryLayer({
             type="button"
             className="hi0-dcard__head"
             data-action="open-launchpad"
-            aria-label={launchpadLabel}
+            aria-label={t('managed.desktopCard.openAppsAria', {
+              apps: appsLabel,
+              launchpad: launchpadLabel,
+            })}
             onClick={() => {
               if (isClickSuppressed()) return;
               onOpenLaunchpad();
