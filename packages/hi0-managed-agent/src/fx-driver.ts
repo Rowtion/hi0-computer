@@ -30,6 +30,7 @@ import {
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
+import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import { estimateUsageCostUsd } from './pricing.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
@@ -193,6 +194,8 @@ export interface ManagedFxDriverOptions {
     providerId: 'codex' | 'grok',
     credentials: ManagedOAuthCredentials,
   ) => void | Promise<void>;
+  /** Optional shared per-provider OAuth refresh coordinator. */
+  oauthCoordinator?: ManagedOAuthRefreshCoordinator;
   /** Host tools (6 sandbox kernel primitives + 5 Hi0 Whole-Computer primitives). `ask_user_questions` is added automatically. */
   tools?:
     | readonly FxAgentHostTool[]
@@ -239,7 +242,12 @@ export interface ManagedFxDriverOptions {
   getLiveToolActivity?: (
     sessionId: string,
     activeToolName?: string,
-  ) => ManagedLiveToolActivitySnapshot | null | undefined;
+    options?: { includeRecentFiles?: boolean },
+  ) =>
+    | ManagedLiveToolActivitySnapshot
+    | null
+    | undefined
+    | Promise<ManagedLiveToolActivitySnapshot | null | undefined>;
   /** Optional lookup for per-session budget caps and cumulative step/spend totals. */
   getSessionBudgetState?: (
     sessionId: string,
@@ -434,6 +442,7 @@ export class ManagedFxDriver {
   >();
   private readonly listeners = new Set<(event: ManagedDriverEvent) => void>();
   private readonly sessionEmitChains = new Map<string, Promise<void>>();
+  private readonly unsubscribeOAuth?: () => void;
   private localSeq = 0;
 
   constructor(options: ManagedFxDriverOptions) {
@@ -444,6 +453,11 @@ export class ManagedFxDriver {
     this.decisionRouter =
       options.decisionRouter ?? new GeminiDecisionRouter({ fetchImpl: options.fetchImpl });
     this.createAgentFn = options.createAgent ?? ((opts) => createFxAgent(opts));
+    this.unsubscribeOAuth = options.oauthCoordinator?.subscribe((providerId, creds) => {
+      if (this.latestConfig?.providerId === providerId) {
+        this.latestConfig = { ...this.latestConfig, oauth: creds };
+      }
+    });
   }
 
   getDecisionRouter(): GeminiDecisionRouter {
@@ -492,7 +506,7 @@ export class ManagedFxDriver {
     return this.activeTurnIds.get(sessionId) ?? this.activeRuns.get(sessionId)?.turnId ?? null;
   }
 
-  getActiveTurnTelemetry(sessionId: string): ManagedActiveTurnTelemetry | null {
+  async getActiveTurnTelemetry(sessionId: string): Promise<ManagedActiveTurnTelemetry | null> {
     const run = this.activeRuns.get(sessionId);
     if (!run || run.cancelled) {
       return null;
@@ -511,7 +525,9 @@ export class ManagedFxDriver {
     if (this.options.getLiveToolActivity) {
       try {
         liveToolActivity =
-          this.options.getLiveToolActivity(sessionId, latestTool?.toolName) ?? null;
+          (await this.options.getLiveToolActivity(sessionId, latestTool?.toolName, {
+            includeRecentFiles: true,
+          })) ?? null;
       } catch {
         liveToolActivity = null;
       }
@@ -1154,6 +1170,7 @@ export class ManagedFxDriver {
       fetchImpl: this.options.fetchImpl,
       resilientFetch: this.options.resilientFetch,
       getLatestConfig: () => this.latestConfig,
+      oauthCoordinator: this.options.oauthCoordinator,
       onOAuthCredentialsRefreshed: async (providerId, refreshed) => {
         if (this.latestConfig?.providerId === providerId) {
           this.latestConfig = { ...this.latestConfig, oauth: refreshed };
@@ -1174,7 +1191,18 @@ export class ManagedFxDriver {
     tools: readonly FxAgentHostTool[],
     requestingSessionId?: string,
   ): Promise<FxAgent> {
-    this.latestConfig = config;
+    if (
+      this.options.oauthCoordinator &&
+      (config.providerId === 'codex' || config.providerId === 'grok')
+    ) {
+      const preferred = this.options.oauthCoordinator.getPreferredCredentials(
+        config.providerId,
+        config.oauth,
+      );
+      this.latestConfig = preferred ? { ...config, oauth: preferred } : config;
+    } else {
+      this.latestConfig = config;
+    }
 
     let releaseLock!: () => void;
     const prevLock = this.agentSwitchLock;
@@ -1640,7 +1668,15 @@ export class ManagedFxDriver {
       if (phase === 'executing_tool' && latestTool) {
         let live: ManagedLiveToolActivitySnapshot | null | undefined;
         try {
-          live = this.options.getLiveToolActivity?.(sessionId, latestTool.toolName);
+          const rawLive = this.options.getLiveToolActivity?.(sessionId, latestTool.toolName, {
+            includeRecentFiles: false,
+          });
+          if (rawLive && typeof (rawLive as PromiseLike<unknown>).then === 'function') {
+            live = null;
+            void Promise.resolve(rawLive).catch(() => {});
+          } else {
+            live = rawLive as ManagedLiveToolActivitySnapshot | null | undefined;
+          }
         } catch {
           live = null;
         }
@@ -2182,6 +2218,7 @@ export class ManagedFxDriver {
   }
 
   async close(): Promise<void> {
+    this.unsubscribeOAuth?.();
     for (const sessionId of [...this.activeRuns.keys()]) {
       await this.cancelSession(sessionId);
     }

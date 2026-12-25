@@ -374,3 +374,87 @@ export class LiveTransportSupervisor {
     this.clearRetryTimer();
   }
 }
+
+type WebSocketReadinessState = 'pending' | 'open' | 'failed';
+
+/**
+ * Tracks active-attempt WebSocket startup readiness across automatic retries.
+ * Unlike a single-shot latch, transient disconnects during retry keep waiters
+ * pending until either a retried attempt opens or a terminal failure occurs.
+ */
+export class WebSocketReadinessTracker {
+  private attemptId = 0;
+  private state: WebSocketReadinessState = 'pending';
+  private waiters: Array<(ready: boolean) => void> = [];
+
+  get currentAttempt(): number {
+    return this.attemptId;
+  }
+
+  get currentState(): WebSocketReadinessState {
+    return this.state;
+  }
+
+  /** Starts a new connection attempt and resets readiness to pending (unless terminally failed). */
+  beginAttempt(): number {
+    if (this.state === 'failed') {
+      return this.attemptId;
+    }
+    this.attemptId += 1;
+    this.state = 'pending';
+    return this.attemptId;
+  }
+
+  /** Marks the given attempt as open and resolves all pending waiters with `true`. */
+  markOpened(attempt: number): boolean {
+    if (this.state === 'failed' || attempt !== this.attemptId) {
+      return false;
+    }
+    this.state = 'open';
+    this.flushWaiters(true);
+    return true;
+  }
+
+  /**
+   * Marks the given attempt as transiently disconnected while a retry is pending.
+   * Keeps waiters pending so a subsequent retried attempt can satisfy readiness.
+   */
+  markRetrying(attempt: number): boolean {
+    if (this.state === 'failed' || attempt !== this.attemptId) {
+      return false;
+    }
+    this.state = 'pending';
+    return true;
+  }
+
+  /** Marks startup readiness as terminally failed and resolves all pending waiters with `false`. */
+  markTerminalFailure(): void {
+    if (this.state === 'failed') return;
+    this.state = 'failed';
+    this.flushWaiters(false);
+  }
+
+  /**
+   * Resolves `true` once the active attempt is open, or `false` if startup
+   * terminates (retries exhausted, fatal error, normal close, or session disposed).
+   */
+  waitUntilReady(): Promise<boolean> {
+    if (this.state === 'open') {
+      return Promise.resolve(true);
+    }
+    if (this.state === 'failed') {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      this.waiters.push(resolve);
+    });
+  }
+
+  private flushWaiters(ready: boolean): void {
+    if (this.waiters.length === 0) return;
+    const pending = this.waiters.splice(0, this.waiters.length);
+    for (const resolve of pending) {
+      resolve(ready);
+    }
+  }
+}

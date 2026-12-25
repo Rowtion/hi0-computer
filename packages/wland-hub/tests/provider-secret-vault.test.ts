@@ -502,3 +502,122 @@ process.exit(1);
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('ProviderSecretVault.warmupAsync backs off locked-keychain reads, recovers asynchronously after backoff, and keeps writes fail-closed', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-provider-vault-backoff-'));
+  const helperPath = join(root, 'switchable-delay-helper.mjs');
+  const statePath = join(root, 'state.json');
+
+  const storedPayload = JSON.stringify({
+    apiKeys: { openai: 'sk-openai-warmup-recovered-1111' },
+    oauth: { codex: { accessToken: 'codex-warmup-recovered-2222' } },
+  });
+
+  writeFileSync(
+    statePath,
+    JSON.stringify({ failGet: true, delayMs: 60, getCalls: 0, setCalls: 0, stored: storedPayload }),
+    'utf8',
+  );
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  state.getCalls += 1;
+  writeFileSync(statePath, JSON.stringify(state));
+  setTimeout(() => {
+    if (state.failGet) process.exit(1);
+    if (!state.stored) process.exit(2);
+    process.stdout.write(state.stored);
+    process.exit(0);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  state.setCalls += 1;
+  state.stored = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const readState = () =>
+    JSON.parse(readFileSync(statePath, 'utf8')) as {
+      failGet: boolean;
+      delayMs: number;
+      getCalls: number;
+      setCalls: number;
+      stored: string | null;
+    };
+
+  try {
+    const vault = new ProviderSecretVault({
+      baseDataDir: join(root, 'data'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      failureBackoffBaseMs: 50,
+      failureBackoffMaxMs: 200,
+    });
+
+    // 1. Start non-blocking warmup; concurrent reads return immediately without spawning execFileSync
+    const warmupPromise = vault.warmupAsync();
+    const readStart = performance.now();
+    assert.equal(vault.getApiKey('openai'), null);
+    assert.equal(vault.getOAuth('codex'), null);
+    assert.ok(performance.now() - readStart < 25, 'reads during in-flight warmup must not block');
+    await warmupPromise;
+    assert.equal(readState().getCalls, 1);
+
+    // 2. Repeated reads within failure backoff window trigger ZERO additional helper spawns
+    for (let i = 0; i < 12; i++) {
+      assert.equal(vault.getApiKey('openai'), null);
+      assert.equal(vault.getOAuth('codex'), null);
+    }
+    assert.equal(readState().getCalls, 1, 'reads inside backoff window must not spawn helper');
+
+    // 3. Writes and deletes still fail closed with VAULT_UNAVAILABLE and never overwrite stored payload
+    assert.throws(
+      () => vault.setApiKey('anthropic', 'sk-ant-should-not-overwrite'),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.name === 'GeminiVaultError' &&
+        (err as { code?: string }).code === 'VAULT_UNAVAILABLE',
+    );
+    assert.throws(
+      () => vault.deleteApiKey('openai'),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.name === 'GeminiVaultError' &&
+        (err as { code?: string }).code === 'VAULT_UNAVAILABLE',
+    );
+    assert.equal(readState().setCalls, 0, 'blocked mutations must never call native set');
+
+    // 4. Unlock helper and wait for backoff expiry -> next read triggers one async refresh and recovers secrets
+    const unlocked = readState();
+    unlocked.failGet = false;
+    unlocked.delayMs = 15;
+    writeFileSync(statePath, JSON.stringify(unlocked), 'utf8');
+
+    await new Promise((r) => setTimeout(r, 220));
+    const callsBeforeRecovery = readState().getCalls;
+    assert.equal(vault.getApiKey('openai'), null);
+    await vault.refreshAsync();
+    assert.equal(readState().getCalls, callsBeforeRecovery + 1);
+    assert.equal(vault.getApiKey('openai'), 'sk-openai-warmup-recovered-1111');
+    assert.equal(vault.getOAuth('codex')?.accessToken, 'codex-warmup-recovered-2222');
+
+    // 5. Once loaded, subsequent reads serve purely from memory
+    const callsAfterRecovery = readState().getCalls;
+    assert.equal(vault.getApiKey('openai'), 'sk-openai-warmup-recovered-1111');
+    assert.equal(vault.getOAuth('codex')?.accessToken, 'codex-warmup-recovered-2222');
+    assert.equal(readState().getCalls, callsAfterRecovery);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

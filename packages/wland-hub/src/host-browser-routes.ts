@@ -19,6 +19,7 @@ import {
   type HostBrowserInputEvent,
   type HostBrowserMouseButton,
   type HostBrowserNavigateResult,
+  type HostBrowserNavigationEvent,
   type HostBrowserNavigationUrlOptions,
   type HostBrowserNetworkQuery,
   type HostBrowserNetworkResult,
@@ -34,6 +35,7 @@ import type { OffscreenPageVerificationResult } from './deliverable-quality-gate
 import type {
   CdpBatchCommand,
   CdpBatchResult,
+  CdpCallOptions,
   CdpCommandResult,
   CdpTarget,
   LaunchAppResult,
@@ -43,6 +45,8 @@ const MAX_WS_INCOMING_BYTES = 64 * 1024;
 const MAX_WS_BACKPRESSURE_BYTES = 512 * 1024;
 const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
 const MAX_CLIENT_FRAMES_IN_FLIGHT = 2;
+const MAX_CLIENT_INPUT_IN_FLIGHT = 4;
+const CLIENT_RESIZE_DEBOUNCE_MS = 50;
 const BROWSER_APP_ALIASES = new Set(['chromium', 'chromium-browser', 'chrome', 'browser']);
 const VALID_MOUSE_EVENT_TYPES = new Set(['mouseMoved', 'mousePressed', 'mouseReleased']);
 const VALID_MOUSE_BUTTONS = new Set(['none', 'left', 'middle', 'right', 'back', 'forward']);
@@ -131,18 +135,25 @@ export interface HostBrowserLike {
   notifyFrameSubscriberReady?(): void;
   ensureScreencast?(): Promise<void>;
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void;
+  subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
   dispatchInput(
     inputEvent: HostBrowserInputEvent,
     targetId?: string,
   ): Promise<{ ok: boolean; error?: string }>;
   hasTrackedTarget?(targetId: string): boolean;
-  cdpTargets(): Promise<CdpTarget[]>;
+  getMainFrameId?(targetId?: string): string | null;
+  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
-  cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  cdpBatch(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+    options?: CdpCallOptions,
+  ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
@@ -169,13 +180,20 @@ export interface HostBrowserRuntimeBridge {
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
   shouldRouteDefaultCdp(): boolean;
   hasTrackedTarget?(targetId: string): boolean;
-  cdpTargets(): Promise<CdpTarget[]>;
+  getMainFrameId?(targetId?: string): string | null;
+  subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
+  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
-  cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  cdpBatch(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+    options?: CdpCallOptions,
+  ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
@@ -514,7 +532,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
   const wsClients = new Map<
     WebSocket,
-    { clientId: string; stateOnly: boolean; framesInFlight: number }
+    { clientId: string; stateOnly: boolean; framesInFlight: number; cleanup: () => void }
   >();
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
@@ -919,37 +937,35 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
   const createClientInputQueue = (clientId: string) => {
     const queue: HostBrowserInputEvent[] = [];
-    let inFlight = false;
+    let inFlightCount = 0;
     let cleared = false;
 
-    const drain = async (): Promise<void> => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        while (!cleared && queue.length > 0) {
-          const next = queue.shift()!;
-          if (closed || !hostBrowser || !isEnabled() || !canForwardInput(clientId)) {
-            queue.length = 0;
-            break;
-          }
-          if (
-            next.type === 'mouse' &&
-            next.eventType === 'mousePressed' &&
-            lastActiveSurface !== 'host-browser'
-          ) {
-            setActiveSurface('host-browser');
-          }
-          try {
-            await hostBrowser.dispatchInput(next);
-          } catch {
+    const pump = (): void => {
+      while (!cleared && inFlightCount < MAX_CLIENT_INPUT_IN_FLIGHT && queue.length > 0) {
+        if (closed || !hostBrowser || !isEnabled() || !canForwardInput(clientId)) {
+          queue.length = 0;
+          break;
+        }
+        const next = queue.shift()!;
+        if (
+          next.type === 'mouse' &&
+          next.eventType === 'mousePressed' &&
+          lastActiveSurface !== 'host-browser'
+        ) {
+          setActiveSurface('host-browser');
+        }
+        inFlightCount += 1;
+        void hostBrowser
+          .dispatchInput(next)
+          .catch(() => {
             // Ignore transient input dispatch errors
-          }
-        }
-      } finally {
-        inFlight = false;
-        if (!cleared && queue.length > 0) {
-          void drain();
-        }
+          })
+          .finally(() => {
+            inFlightCount -= 1;
+            if (!cleared && queue.length > 0) {
+              pump();
+            }
+          });
       }
     };
 
@@ -982,8 +998,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         queue.push(event);
       }
 
-      if (!inFlight) {
-        void drain();
+      if (inFlightCount < MAX_CLIENT_INPUT_IN_FLIGHT) {
+        pump();
       }
     };
 
@@ -995,10 +1011,97 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     return { enqueue, clear };
   };
 
+  type ClientResizeTarget = { width: number; height: number; dpr?: number };
+
+  const createClientResizeCoalescer = () => {
+    let inFlight = false;
+    let inBurst = false;
+    let cleared = false;
+    let pending: ClientResizeTarget | null = null;
+    let lastExecuted: ClientResizeTarget | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearDebounceTimer = (): void => {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+    };
+
+    const isSameTarget = (a: ClientResizeTarget | null, b: ClientResizeTarget | null): boolean =>
+      a !== null && b !== null && a.width === b.width && a.height === b.height && a.dpr === b.dpr;
+
+    const armTrailingTimer = (): void => {
+      clearDebounceTimer();
+      if (cleared) return;
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (cleared || inFlight) return;
+        if (!pending) {
+          inBurst = false;
+          lastExecuted = null;
+          return;
+        }
+        const next = pending;
+        pending = null;
+        if (isSameTarget(next, lastExecuted)) {
+          inBurst = false;
+          lastExecuted = null;
+          return;
+        }
+        execute(next);
+      }, CLIENT_RESIZE_DEBOUNCE_MS);
+      debounceTimer.unref?.();
+    };
+
+    const execute = (target: ClientResizeTarget): void => {
+      if (cleared || closed || !hostBrowser || !isEnabled()) {
+        inBurst = false;
+        pending = null;
+        lastExecuted = null;
+        return;
+      }
+      inFlight = true;
+      inBurst = true;
+      lastExecuted = target;
+      void hostBrowser
+        .resizeViewport(target.width, target.height, target.dpr)
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+          if (cleared) return;
+          armTrailingTimer();
+        });
+    };
+
+    const schedule = (target: ClientResizeTarget): void => {
+      if (cleared || closed || !hostBrowser || !isEnabled()) return;
+      if (!inFlight && !inBurst) {
+        execute(target);
+        return;
+      }
+      pending = target;
+      if (!inFlight) {
+        armTrailingTimer();
+      }
+    };
+
+    const clear = (): void => {
+      cleared = true;
+      inBurst = false;
+      pending = null;
+      lastExecuted = null;
+      clearDebounceTimer();
+    };
+
+    return { schedule, clear };
+  };
+
   const handleClientWsMessage = async (
     clientId: string,
     raw: string,
     enqueueInput: (event: HostBrowserInputEvent) => void,
+    scheduleResize: (target: ClientResizeTarget) => void,
   ): Promise<void> => {
     if (!hostBrowser || !isEnabled()) return;
     let parsed: unknown;
@@ -1062,7 +1165,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
       const dpr =
         typeof msg.dpr === 'number' && Number.isFinite(msg.dpr) ? msg.dpr : undefined;
-      await hostBrowser.resizeViewport(width, targetHeight, dpr).catch(() => undefined);
+      scheduleResize({
+        width,
+        height: targetHeight,
+        ...(dpr !== undefined ? { dpr } : {}),
+      });
       return;
     }
 
@@ -1195,8 +1302,13 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       rawFrames === 'false';
 
     const hadDesktopBefore = hasDesktopFrameClients();
-    wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
     const inputQueue = createClientInputQueue(clientId);
+    const resizeCoalescer = createClientResizeCoalescer();
+    const cleanupClient = () => {
+      inputQueue.clear();
+      resizeCoalescer.clear();
+    };
+    wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0, cleanup: cleanupClient });
     ensureSubscriptions();
     if (!stateOnly) {
       hostBrowser.notifyFrameSubscriberReady?.();
@@ -1214,11 +1326,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ? Buffer.concat(data)
           : Buffer.from(data as ArrayBuffer);
       if (buf.length > MAX_WS_INCOMING_BYTES) return;
-      void handleClientWsMessage(clientId, buf.toString('utf8'), inputQueue.enqueue);
+      void handleClientWsMessage(
+        clientId,
+        buf.toString('utf8'),
+        inputQueue.enqueue,
+        resizeCoalescer.schedule,
+      );
     });
 
     const detach = () => {
-      inputQueue.clear();
+      cleanupClient();
       const removed = wsClients.get(ws);
       if (!removed || !wsClients.delete(ws)) return;
       teardownSubscriptionsIfIdle();
@@ -1877,14 +1994,25 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     shouldRouteDefaultCdp: () => isEnabled(),
     hasTrackedTarget: (targetId: string) =>
       isEnabled() && Boolean(hostBrowser?.isRunning() && hostBrowser.hasTrackedTarget?.(targetId)),
-    cdpTargets: async () => {
+    getMainFrameId: (targetId?: string) => {
+      if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
+      return hostBrowser.getMainFrameId?.(targetId) ?? null;
+    },
+    subscribeNavigation: (cb: (event: HostBrowserNavigationEvent) => void) => {
+      if (!isEnabled() || !hostBrowser?.subscribeNavigation) {
+        return () => undefined;
+      }
+      return hostBrowser.subscribeNavigation(cb);
+    },
+    cdpTargets: async (options?: CdpCallOptions) => {
       if (!isEnabled() || !hostBrowser) return [];
-      return hostBrowser.cdpTargets();
+      return hostBrowser.cdpTargets(options);
     },
     cdpCommand: async <T = unknown>(
       method: string,
       params?: Record<string, unknown>,
       targetId?: string,
+      options?: CdpCallOptions,
     ): Promise<CdpCommandResult<T>> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -1900,11 +2028,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (shouldCdpMethodClaimActiveSurface(method)) {
         setActiveSurface('host-browser');
       }
-      return hostBrowser.cdpCommand<T>(method, params, targetId);
+      return hostBrowser.cdpCommand<T>(method, params, targetId, options);
     },
     cdpBatch: async (
       commands: readonly CdpBatchCommand[],
       targetId?: string,
+      options?: CdpCallOptions,
     ): Promise<CdpBatchResult> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -1932,7 +2061,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (shouldClaimSurface) {
         setActiveSurface('host-browser');
       }
-      return hostBrowser.cdpBatch(commands, targetId);
+      return hostBrowser.cdpBatch(commands, targetId, options);
     },
   };
 
@@ -1981,7 +2110,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     lastFrameTargetId = null;
     lastFrameViewportSig = null;
 
-    for (const client of Array.from(wsClients.keys())) {
+    for (const [client, meta] of Array.from(wsClients.entries())) {
+      meta.cleanup();
       try {
         client.close(1001, 'Hub closing');
       } catch {

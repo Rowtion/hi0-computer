@@ -624,7 +624,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         webView.allowsBackForwardNavigationGestures = false
         webView.autoresizingMask = [.width, .height]
         webView.wantsLayer = true
-        webView.setValue(false, forKey: "drawsBackground")
         webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
 
         containerView = FullBleedContainerView(frame: initialRect)
@@ -1991,7 +1990,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.webViewLoadedHub = false
                 self.webViewLoadInFlight = false
                 self.hideUnloadWorkItem = nil
-                self.webView.load(URLRequest(url: URL(string: "about:blank")!))
+                self.webView.loadHTMLString(
+                    "<!doctype html><meta name=\"color-scheme\" content=\"light dark\"><style>html,body{margin:0;height:100%;background:#F9F9FA}@media(prefers-color-scheme:dark){html,body{background:#05070A}}</style>",
+                    baseURL: nil
+                )
                 self.logShell("unloaded hidden WebView after 60s grace window")
             }
             hideUnloadWorkItem = work
@@ -3276,9 +3278,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func checkStatus(timeout: TimeInterval = 1.0, _ completion: @escaping (HubStatusProbeResult) -> Void) {
-        let statusURL = hubURL.appendingPathComponent("api/status")
+        let healthURL = hubURL.appendingPathComponent("api/health")
         let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
-        var req = URLRequest(url: statusURL)
+        var req = URLRequest(url: healthURL)
         req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
@@ -3287,12 +3289,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                let data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (json["ok"] as? Bool) == true,
-               json["control"] != nil {
+               (json["control"] != nil || json["degradedSubsystems"] != nil) {
                 let foundVersion = (json["appVersion"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if let expectedVersion, foundVersion != expectedVersion {
+                if let expectedVersion, (foundVersion != expectedVersion || json["control"] == nil) {
                     result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
-                } else {
+                } else if json["control"] != nil {
                     let authRequired = (json["authRequired"] as? Bool) ?? false
                     var needsOnboarding = false
                     let spaceUninitialized: Bool
@@ -3302,7 +3304,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         spaceUninitialized = self?.isFirstRunUninitialized() ?? false
                     }
                     let vmObj = json["vm"] as? [String: Any]
-                    let vmWaylandReady = (vmObj?["waylandReady"] as? Bool) ?? false
+                    let vmWaylandReady = (json["vmWaylandReady"] as? Bool)
+                        ?? (vmObj?["waylandReady"] as? Bool)
+                        ?? false
                     if spaceUninitialized {
                         needsOnboarding = true
                     } else if !vmWaylandReady,

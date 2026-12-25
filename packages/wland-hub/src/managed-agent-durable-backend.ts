@@ -17,6 +17,7 @@ import {
   MANAGED_PROVIDER_PRESETS,
   ManagedDuplexSidecar,
   ManagedFxDriver,
+  ManagedOAuthRefreshCoordinator,
   ManagedOAuthSessionManager,
   ManagedSessionStore,
   ManagedStepScreenshotStore,
@@ -153,16 +154,56 @@ export function createDurableManagedAgentBackend(
   const effortPolicy = new AdaptiveEffortPolicy();
   const hooks = options.hooks;
 
+  const persistRefreshedOAuth = (
+    providerId: 'codex' | 'grok',
+    refreshed: {
+      accessToken: string;
+      refreshToken?: string;
+      accountId?: string;
+      expiresAt?: number;
+    },
+  ): void => {
+    const prev = store.getProviderCredentials(providerId);
+    store.setOAuthCredentials(providerId, {
+      accessToken: refreshed.accessToken,
+      ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+      ...(refreshed.accountId || prev.oauth?.accountLabel
+        ? { accountLabel: refreshed.accountId ?? prev.oauth?.accountLabel }
+        : {}),
+      ...(refreshed.expiresAt !== undefined ? { expiresAt: refreshed.expiresAt } : {}),
+      setActive: false,
+      source: 'refresh',
+    });
+  };
+
+  const oauthCoordinator = new ManagedOAuthRefreshCoordinator({
+    fetchImpl: options.fetchImpl,
+    loadCredentials: (providerId) => {
+      const saved = store.getProviderCredentials(providerId);
+      if (!saved.oauth?.accessToken) return null;
+      return {
+        accessToken: saved.oauth.accessToken,
+        ...(saved.oauth.refreshToken ? { refreshToken: saved.oauth.refreshToken } : {}),
+        ...(saved.oauth.accountLabel ? { accountId: saved.oauth.accountLabel } : {}),
+        ...(saved.oauth.expiresAt !== undefined ? { expiresAt: saved.oauth.expiresAt } : {}),
+      };
+    },
+    onCredentialsRefreshed: persistRefreshedOAuth,
+  });
+
   const oauthManager = new ManagedOAuthSessionManager({
     fetchImpl: options.fetchImpl,
+    coordinator: oauthCoordinator,
     sink: {
-      saveOAuthCredentials: (providerId, creds) => {
+      saveOAuthCredentials: (providerId, creds, meta) => {
+        const isRefresh = meta?.source === 'refresh';
         store.setOAuthCredentials(providerId, {
           accessToken: creds.accessToken,
           ...(creds.refreshToken ? { refreshToken: creds.refreshToken } : {}),
           accountLabel: creds.accountId ?? `${providerId}-plan`,
           ...(creds.expiresAt !== undefined ? { expiresAt: creds.expiresAt } : {}),
-          setActive: true,
+          setActive: !isRefresh,
+          source: isRefresh ? 'refresh' : 'sign_in',
         });
       },
       clearOAuthCredentials: (providerId) => {
@@ -669,27 +710,6 @@ export function createDurableManagedAgentBackend(
     return null;
   };
 
-  const persistRefreshedOAuth = (
-    providerId: 'codex' | 'grok',
-    refreshed: {
-      accessToken: string;
-      refreshToken?: string;
-      accountId?: string;
-      expiresAt?: number;
-    },
-  ): void => {
-    const prev = store.getProviderCredentials(providerId);
-    store.setOAuthCredentials(providerId, {
-      accessToken: refreshed.accessToken,
-      ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
-      ...(refreshed.accountId || prev.oauth?.accountLabel
-        ? { accountLabel: refreshed.accountId ?? prev.oauth?.accountLabel }
-        : {}),
-      ...(refreshed.expiresAt !== undefined ? { expiresAt: refreshed.expiresAt } : {}),
-      setActive: false,
-    });
-  };
-
   // Session-pinned user context snapshots so multi-turn libfx sessions never invalidate Prompt Prefix Caching
   const pinnedUserContextBySession = new Map<string, string>();
 
@@ -757,8 +777,8 @@ export function createDurableManagedAgentBackend(
     ...(options.heartbeatIntervalMs !== undefined
       ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
       : {}),
-    getLiveToolActivity: (sessionId, activeToolName) =>
-      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName) ?? null,
+    getLiveToolActivity: (sessionId, activeToolName, activityOptions) =>
+      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName, activityOptions) ?? null,
     getSessionBudgetState: (sessionId) => {
       const sess = store.getSession(sessionId);
       if (!sess) return null;
@@ -773,6 +793,7 @@ export function createDurableManagedAgentBackend(
       store.updateSessionBudget(sessionId, budget, true);
     },
     resolveProviderConfig: resolveSessionProviderConfig,
+    oauthCoordinator,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
     instructions: ({ sessionId }) => {
       const sess = store.getSession(sessionId);
@@ -797,63 +818,109 @@ export function createDurableManagedAgentBackend(
     },
   });
 
-  const buildLiveSnapshot = async (
+  const buildLiveSnapshotMetadata = async (
     sessionId: string,
-    snapOpts?: { includeStageFrame?: boolean },
+    snapOpts?: { includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot> => {
     const sess = store.getSession(sessionId);
-    const recentMessages = store.listMessages(sessionId).slice(-6);
+    const recentMessages =
+      snapOpts?.includeRecentMessages !== false ? store.listRecentMessages(sessionId, 6) : [];
     const isRunning = fxDriver.isSessionRunning(sessionId);
-    const activeTurn = fxDriver.getActiveTurnTelemetry(sessionId);
-    const stageFrame =
-      snapOpts?.includeStageFrame !== false
-        ? ((await hooks?.captureStageFrame?.(sessionId)) ??
-            (await factoryCtx.captureStageFrame?.(sessionId)) ??
-            null)
-        : null;
+    const activeTurn = await fxDriver.getActiveTurnTelemetry(sessionId);
     return {
       sessionId,
       ...(sess?.title ? { sessionTitle: sess.title } : {}),
       isRunning,
       recentMessages,
       activeTurn,
+      stageFrame: null,
+    };
+  };
+
+  const captureStageFrame = async (sessionId: string) => {
+    return (
+      (await hooks?.captureStageFrame?.(sessionId)) ??
+      (await factoryCtx.captureStageFrame?.(sessionId)) ??
+      null
+    );
+  };
+
+  const buildLiveSnapshot = async (
+    sessionId: string,
+    snapOpts?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
+  ): Promise<ManagedLiveExecutionSnapshot> => {
+    const metadata = await buildLiveSnapshotMetadata(sessionId, snapOpts);
+    if (snapOpts?.includeStageFrame === false) {
+      return metadata;
+    }
+    const stageFrame = await captureStageFrame(sessionId);
+    return {
+      ...metadata,
       stageFrame,
     };
+  };
+
+  let storeClosed = false;
+  const sidecarPersistQueues = new Map<string, Promise<void>>();
+
+  const enqueueSidecarPersistence = (
+    sessionId: string,
+    task: () => void,
+  ): Promise<void> => {
+    const prev = sidecarPersistQueues.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(() => {
+        if (storeClosed) return;
+        task();
+      });
+    sidecarPersistQueues.set(sessionId, next);
+    void next.finally(() => {
+      if (sidecarPersistQueues.get(sessionId) === next) {
+        sidecarPersistQueues.delete(sessionId);
+      }
+    });
+    return next;
   };
 
   const duplexSidecar = new ManagedDuplexSidecar({
     fetchImpl: options.fetchImpl,
     resolveProviderConfig: resolveSessionProviderConfig,
+    oauthCoordinator,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
     buildSnapshot: buildLiveSnapshot,
+    captureStageFrame,
     emitEvent: (sessionId, payload) => {
       handleDriverEvent(sessionId, payload);
     },
-    onCompleted: (outcome) => {
-      if (!store.getSession(outcome.sessionId)) return;
-      const workerBusy = fxDriver.isSessionRunning(outcome.sessionId);
-      store.appendMessage({
-        id: `mmsg_ask_u_${outcome.queryId}`,
-        sessionId: outcome.sessionId,
-        role: 'user',
-        text: outcome.question,
-        mode: 'ask',
-        sidecar: true,
-        queryId: outcome.queryId,
-        updateSessionPreview: !workerBusy,
-      });
-      store.appendMessage({
-        id: `mmsg_ask_a_${outcome.queryId}`,
-        sessionId: outcome.sessionId,
-        role: 'assistant',
-        text: outcome.answer,
-        mode: 'ask',
-        sidecar: true,
-        queryId: outcome.queryId,
-        stopReason: 'sidecar',
-        updateSessionPreview: !workerBusy,
-      });
-    },
+    onCompleted: (outcome) =>
+      enqueueSidecarPersistence(outcome.sessionId, () => {
+        if (!store.getSession(outcome.sessionId)) return;
+        const workerBusy = fxDriver.isSessionRunning(outcome.sessionId);
+        store.appendMessages([
+          {
+            id: `mmsg_ask_u_${outcome.queryId}`,
+            sessionId: outcome.sessionId,
+            role: 'user',
+            text: outcome.question,
+            mode: 'ask',
+            sidecar: true,
+            queryId: outcome.queryId,
+            updateSessionPreview: !workerBusy,
+          },
+          {
+            id: `mmsg_ask_a_${outcome.queryId}`,
+            sessionId: outcome.sessionId,
+            role: 'assistant',
+            text: outcome.answer,
+            mode: 'ask',
+            sidecar: true,
+            queryId: outcome.queryId,
+            stopReason: 'sidecar',
+            updateSessionPreview: !workerBusy,
+          },
+        ]);
+      }),
   });
 
   let closed = false;
@@ -889,6 +956,7 @@ export function createDurableManagedAgentBackend(
     presets: MANAGED_PROVIDER_PRESETS,
     hooks,
     fetchImpl: options.fetchImpl,
+    oauthCoordinator,
     getActiveProvider: () => store.getPublicConfig().activeProvider,
     getPublicConfig: () => store.getPublicConfig(),
     syncCatalog: async (refresh) => {
@@ -918,6 +986,10 @@ export function createDurableManagedAgentBackend(
       };
     },
     saveRefreshedOAuthCredentials: (targetProvider, refreshed) => {
+      if (targetProvider === 'codex' || targetProvider === 'grok') {
+        persistRefreshedOAuth(targetProvider, refreshed);
+        return;
+      }
       const saved = store.getProviderCredentials(targetProvider);
       store.setOAuthCredentials(targetProvider, {
         accessToken: refreshed.accessToken,
@@ -927,6 +999,7 @@ export function createDurableManagedAgentBackend(
           : {}),
         ...(refreshed.expiresAt !== undefined ? { expiresAt: refreshed.expiresAt } : {}),
         setActive: false,
+        source: 'refresh',
       });
     },
     recordProbeResult: (targetProvider, result) => {
@@ -945,11 +1018,19 @@ export function createDurableManagedAgentBackend(
       return formatOAuthStartResult(providerId, started);
     },
     saveHookOAuthAuthorized: (providerId, accountLabel) => {
+      const accessToken = `oauth_hook_token_${randomBytes(8).toString('hex')}`;
+      const label = accountLabel ?? `${providerId}-plan`;
       store.setOAuthCredentials(providerId, {
-        accessToken: `oauth_hook_token_${randomBytes(8).toString('hex')}`,
-        accountLabel: accountLabel ?? `${providerId}-plan`,
+        accessToken,
+        accountLabel: label,
         setActive: true,
+        source: 'sign_in',
       });
+      oauthCoordinator.setCredentials(
+        providerId,
+        { accessToken, accountId: label },
+        { source: 'sign_in' },
+      );
     },
     completeNativeOAuth: async (input) => {
       const completed = await oauthManager.complete(input.flowId, {
@@ -1528,6 +1609,10 @@ export function createDurableManagedAgentBackend(
       return store.markScheduleDispatched(scheduleId, info);
     },
 
+    promoteSchedule(scheduleId, input) {
+      return store.promoteSchedule(scheduleId, input);
+    },
+
     deleteSchedule(scheduleId) {
       return store.deleteSchedule(scheduleId);
     },
@@ -1554,23 +1639,23 @@ export function createDurableManagedAgentBackend(
       store.setActiveSessionId(sessionId);
       const messageId = `mmsg_${randomBytes(12).toString('hex')}`;
       activeTurnSessions.add(sessionId);
-      const userMsg = store.appendMessage({
-        id: messageId,
-        sessionId,
-        role: 'user',
-        text: prompt,
-        mode: 'prompt',
-      });
-      persistedUserMessages.set(messageId, userMsg);
-      const activeCreds = store.getProviderCredentials();
-      store.updateSession(sessionId, {
-        status: 'running',
-        provider: activeCreds.provider,
-        model: activeCreds.model,
-        pendingQuestion: null,
-        emitEvent: false,
-      });
       try {
+        const userMsg = store.appendMessage({
+          id: messageId,
+          sessionId,
+          role: 'user',
+          text: prompt,
+          mode: 'prompt',
+        });
+        persistedUserMessages.set(messageId, userMsg);
+        const activeCreds = store.getProviderCredentials();
+        store.updateSession(sessionId, {
+          status: 'running',
+          provider: activeCreds.provider,
+          model: activeCreds.model,
+          pendingQuestion: null,
+          emitEvent: false,
+        });
         await fxDriver.submitInput(sessionId, prompt, {
           mode: 'prompt',
           ...(queuedImages ? { images: queuedImages } : {}),
@@ -1578,11 +1663,16 @@ export function createDurableManagedAgentBackend(
         });
       } catch (err) {
         activeTurnSessions.delete(sessionId);
-        store.updateSession(sessionId, {
-          status: 'error',
-          pendingQuestion: null,
-          emitEvent: true,
-        });
+        persistedUserMessages.delete(messageId);
+        try {
+          store.updateSession(sessionId, {
+            status: 'error',
+            pendingQuestion: null,
+            emitEvent: true,
+          });
+        } catch {
+          // Session may have been deleted concurrently or store may be unavailable
+        }
         throw err;
       }
     },
@@ -1593,8 +1683,11 @@ export function createDurableManagedAgentBackend(
       activeTurnSessions.clear();
       existingSessionIds.clear();
       await duplexSidecar.close();
+      await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
+      sidecarPersistQueues.clear();
       await fxDriver.close();
       await worldInstance.close();
+      storeClosed = true;
       store.close();
       try {
         db.close();

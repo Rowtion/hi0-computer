@@ -8,14 +8,32 @@ export const SHELL_STDOUT_PREFIX = '__HI0_SH_STDOUT__ ';
 export const SHELL_STDERR_PREFIX = '__HI0_SH_STDERR__ ';
 export const SHELL_EXIT_PREFIX = '__HI0_SH_EXIT__ ';
 
-const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 12_000;
 const DEFAULT_PROXY_ENV_PATH = '/run/hi0-proxy.env';
 const MAX_LINE_BUF_CHARS = 4 * 1024 * 1024;
 const STDIN_CHUNK_BYTES = 64 * 1024;
 
+interface RefableHandle {
+  ref?: () => void;
+  unref?: () => void;
+}
+
+const activeShellDispatchers = new Set<ShellDispatcher>();
+let shellExitHookRegistered = false;
+
+function registerShellDispatcherExitHook(): void {
+  if (shellExitHookRegistered) return;
+  shellExitHookRegistered = true;
+  process.once('exit', () => {
+    for (const disp of Array.from(activeShellDispatchers)) {
+      disp.close();
+    }
+  });
+}
+
 export interface ShellDispatcherOptions {
-  /** Idle inactivity timeout before reaping the persistent supervisor (default: 5 minutes). */
+  /** Idle inactivity timeout before reaping the persistent supervisor (default: 30 minutes). */
   idleTimeoutMs?: number;
   /** Startup timeout waiting for supervisor ready frame (default: 12 seconds). */
   bootTimeoutMs?: number;
@@ -530,8 +548,25 @@ export class ShellDispatcher {
     }
   }
 
+  private syncChildRef(): void {
+    const child = this.child;
+    if (!child) return;
+    if (this.runs.size > 0) {
+      child.ref();
+      (child.stdin as unknown as RefableHandle | null)?.ref?.();
+      (child.stdout as unknown as RefableHandle | null)?.ref?.();
+      (child.stderr as unknown as RefableHandle | null)?.ref?.();
+    } else {
+      child.unref();
+      (child.stdin as unknown as RefableHandle | null)?.unref?.();
+      (child.stdout as unknown as RefableHandle | null)?.unref?.();
+      (child.stderr as unknown as RefableHandle | null)?.unref?.();
+    }
+  }
+
   private scheduleIdleReap(): void {
     this.clearIdleTimer();
+    this.syncChildRef();
     if (this.closed || this.runs.size > 0 || !this.child || this.idleTimeoutMs <= 0) return;
     this.idleTimer = setTimeout(() => {
       if (this.runs.size === 0) {
@@ -575,6 +610,9 @@ export class ShellDispatcher {
     }
     if (child) {
       killSupervisorHard(child);
+    }
+    if (!this.child) {
+      activeShellDispatchers.delete(this);
     }
   }
 
@@ -733,6 +771,23 @@ export class ShellDispatcher {
     }
   }
 
+  /**
+   * Eagerly boots the persistent shell supervisor in the background so the first
+   * `execShell` call avoids cold-start latency. Swallows startup errors so background
+   * warmup never crashes the hub.
+   */
+  async warmup(): Promise<void> {
+    if (this.closed) return;
+    try {
+      await this.ensureReady();
+      if (!this.closed && this.runs.size === 0) {
+        this.scheduleIdleReap();
+      }
+    } catch {
+      // Non-fatal: next execute() will retry ensureReady() on demand
+    }
+  }
+
   private async ensureReady(): Promise<void> {
     if (this.closed) {
       throw new ShellDispatcherBootError('Shell dispatcher is closed');
@@ -757,6 +812,9 @@ export class ShellDispatcher {
     });
     this.child = child;
     this.spawnCount += 1;
+    registerShellDispatcherExitHook();
+    activeShellDispatchers.add(this);
+    this.syncChildRef();
 
     const readyPromise = new Promise<void>((resolve, reject) => {
       const bootTimer = setTimeout(() => {
@@ -977,6 +1035,7 @@ export class ShellDispatcher {
       }
 
       this.runs.set(runId, run);
+      this.syncChildRef();
       const dispatchPayload = {
         type: 'run',
         runId,
@@ -993,6 +1052,7 @@ export class ShellDispatcher {
           .then(() => {
             if (run.settled) return;
             this.runs.set(runId, run);
+            this.syncChildRef();
             sent = this.writeStdin(dispatchPayload);
             if (!sent) {
               run.finish(null, 'Failed to dispatch shell command after respawn');

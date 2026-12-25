@@ -1,6 +1,8 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  createReadStream,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -12,6 +14,8 @@ import {
 } from 'node:fs';
 import { release, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import {
   decodeWslOutput,
   execHostCommand,
@@ -22,11 +26,14 @@ import {
 } from './platform.js';
 import {
   BaseHttpGuestVmDriver,
+  createZstdDecompressorStream,
+  detectArchiveCompression,
   VmLifecycleError,
   type EngineDiagnostics,
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
   type GuestRootSpawnOptions,
+  type RuntimeSnapshotRestoreTransaction,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
   type VmSnapshotInfo,
@@ -83,6 +90,14 @@ function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { name?: unknown; code?: unknown };
   return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+}
+
+function isVhdxGzipArchivePath(filePath: string): boolean {
+  return /\.vhdx\.(?:gz|zst)(?:\.part)?$/i.test(filePath);
+}
+
+function isVhdxRawArchivePath(filePath: string): boolean {
+  return /\.vhdx(?:\.part)?$/i.test(filePath);
 }
 
 export async function defaultExecWsl(
@@ -720,8 +735,8 @@ interface ActiveWslDistroPointer {
 
 export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
-  override readonly imageFormat = 'wsl-rootfs' as const;
   readonly supportsGzipArchive = true as const;
+  readonly supportsZstdArchive = true as const;
   readonly swapsInstanceOnImport = true as const;
   readonly wslBin: string;
 
@@ -730,6 +745,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private readonly hasExplicitInstallDir: boolean;
   private _activeDistroName: string;
   private _activeInstallDir: string;
+  private legacyWin10KernelOnly = false;
 
   private readonly execWslFn: WslExecFn;
   private readonly usesCustomExecWsl: boolean;
@@ -748,6 +764,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   } | null = null;
   private lastEntryStderr = '';
   private lastImportedArchivePath: string | null = null;
+  private pendingIsVmRunning: Promise<boolean> | null = null;
+  private launcherKnownClosedUntil = 0;
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
@@ -781,6 +799,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           stdio: ['pipe', 'ignore', 'pipe'],
           windowsHide: true,
         }));
+  }
+
+  override get imageFormat(): 'wsl-vhdx' | 'wsl-rootfs' {
+    return this.legacyWin10KernelOnly ? 'wsl-rootfs' : 'wsl-vhdx';
+  }
+
+  supportsVhdxImport(): boolean {
+    return !this.legacyWin10KernelOnly;
   }
 
   get distroName(): string {
@@ -967,6 +993,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (precheck.modernWslExePath && this.wslBin === 'wsl.exe') {
         this.resolvedRuntimeWslBin = precheck.modernWslExePath;
       }
+      this.legacyWin10KernelOnly = !precheck.hasModernWsl && precheck.hasLegacyWin10Kernel;
       if (!precheck.hasModernWsl && !precheck.hasLegacyWin10Kernel) {
         return {
           available: false,
@@ -1060,14 +1087,6 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
     if (!diag.available) {
       throw new Error(diag.message || 'WSL2 尚未就绪，请先启用 WSL2 后重试。');
-    }
-    try {
-      await this.execWslFn(['--set-default-version', '2'], 15_000, signal);
-    } catch (err) {
-      if (signal?.aborted || isAbortError(err)) {
-        throw err;
-      }
-      // Non-fatal if WSL2 is already default or policy restricts changing default version
     }
   }
 
@@ -1262,7 +1281,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return { distroName: candidateName, installDir: candidateDir };
   }
 
+  override invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
+    super.invalidateProbeCache(opts);
+    this.pendingIsVmRunning = null;
+    this.launcherKnownClosedUntil = 0;
+  }
+
   private async terminateAndUnregisterDistro(distro: string): Promise<void> {
+    this.invalidateProbeCache({ keepEngine: true });
     try {
       await this.execWslFn(['--terminate', distro], 15_000);
     } catch {
@@ -1283,6 +1309,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         // Ignore
       }
     }
+    this.invalidateProbeCache({ keepEngine: true });
   }
 
   private removeDirBestEffort(dirPath: string): void {
@@ -1323,8 +1350,149 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
-  async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
-    if (this.localMode) return;
+  private async prepareStagedVhdx(
+    archivePath: string,
+    targetVhdxPath: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const compression = detectArchiveCompression(archivePath);
+    if (compression === 'zstd') {
+      await pipeline(
+        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+        createZstdDecompressorStream(),
+        createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
+        { signal },
+      );
+      return;
+    }
+    if (compression === 'gzip' || isVhdxGzipArchivePath(archivePath)) {
+      await pipeline(
+        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+        createGunzip(),
+        createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
+        { signal },
+      );
+      return;
+    }
+    await pipeline(
+      createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+      createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
+      { signal },
+    );
+  }
+
+  private async importStagedArchive(
+    distroName: string,
+    installDir: string,
+    archivePath: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (detectArchiveCompression(archivePath) !== 'zstd') {
+      await this.execWslFn(
+        ['--import', distroName, installDir, archivePath, '--version', '2'],
+        300_000,
+        signal,
+      );
+      return;
+    }
+
+    // Stream decompressed rootfs tar bytes directly into `wsl.exe --import <distro> <dir> - --version 2` stdin
+    // so `.tar.zst` archives never write an intermediate uncompressed `.tar` file to disk.
+    const timeoutMs = 300_000;
+    const child = this.spawnWslFn(
+      this.activeWslBin(),
+      ['--import', distroName, installDir, '-', '--version', '2'],
+      this.wslEnv(),
+    );
+    if (!child.stdin) {
+      child.kill('SIGKILL');
+      throw new Error('wsl.exe --import process missing writable stdin');
+    }
+
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderrBytes < 32_768) {
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+        stderrChunks.push(buf);
+        stderrBytes += buf.byteLength;
+      }
+    });
+    child.stdout?.resume();
+
+    let timedOut = false;
+    let aborted = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
+      },
+    );
+
+    let pipeError: Error | null = null;
+    try {
+      await pipeline(
+        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+        createZstdDecompressorStream(),
+        child.stdin,
+        ...(signal ? [{ signal }] : []),
+      );
+    } catch (err) {
+      pipeError = err instanceof Error ? err : new Error(String(err));
+      if (child.exitCode === null && !child.killed) {
+        killProcessTree(child, process.platform, { graceMs: 200 });
+      }
+    }
+
+    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
+    try {
+      exitResult = await exitPromise;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (aborted || signal?.aborted) {
+      throw createAbortError(signal?.reason);
+    }
+    if (timedOut) {
+      throw new Error(`wsl.exe --import timed out after ${timeoutMs}ms`);
+    }
+    if (exitResult.code !== 0) {
+      const stderr = decodeWslOutput(Buffer.concat(stderrChunks)).trim();
+      const detail =
+        stderr ||
+        pipeError?.message ||
+        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
+      throw new Error(`wsl.exe --import failed: ${detail}`);
+    }
+    if (pipeError) {
+      throw pipeError;
+    }
+  }
+
+  private async stageImportImageArchive(
+    archivePath: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    previousDistro: string;
+    previousInstallDir: string;
+    stagedDistro: string;
+    stagedInstallDir: string;
+    existingDistros: string[];
+    listSucceeded: boolean;
+  }> {
     if (signal?.aborted) {
       throw createAbortError(signal.reason);
     }
@@ -1352,30 +1520,61 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     const existingDistrosLower = new Set(existingDistros.map((d) => d.toLowerCase()));
     let staged = this.allocateStagedSlot(existingDistrosLower);
+    const isVhdxImport = isVhdxGzipArchivePath(archivePath) || isVhdxRawArchivePath(archivePath);
 
-    try {
+    const runImport = async (
+      slot: { distroName: string; installDir: string },
+      preStagedVhdxPath?: string,
+    ): Promise<void> => {
+      if (!isVhdxImport) {
+        await this.importStagedArchive(slot.distroName, slot.installDir, archivePath, signal);
+        return;
+      }
+      const targetVhdxPath = join(slot.installDir, 'ext4.vhdx');
+      if (!preStagedVhdxPath || !existsSync(targetVhdxPath)) {
+        await this.prepareStagedVhdx(archivePath, targetVhdxPath, signal);
+      }
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
       await this.execWslFn(
-        ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
+        ['--import-in-place', slot.distroName, targetVhdxPath],
         300_000,
         signal,
       );
+    };
+
+    try {
+      await runImport(staged);
     } catch (err) {
       const msg = (err as Error)?.message ?? String(err);
-      await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
       if (signal?.aborted || isAbortError(err)) {
+        await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
         throw err;
       }
       if (!/ERROR_FILE_EXISTS|install location is already in use/i.test(msg)) {
+        await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
         throw err;
       }
       existingDistrosLower.add(staged.distroName.toLowerCase());
+      const failedStaged = staged;
       staged = this.allocateStagedSlot(existingDistrosLower);
+      let movedVhdxPath: string | undefined;
+      if (isVhdxImport) {
+        const oldVhdx = join(failedStaged.installDir, 'ext4.vhdx');
+        const nextVhdx = join(staged.installDir, 'ext4.vhdx');
+        if (existsSync(oldVhdx)) {
+          try {
+            renameSync(oldVhdx, nextVhdx);
+            movedVhdxPath = nextVhdx;
+          } catch {
+            // Fall back to re-decompressing into the new slot
+          }
+        }
+      }
+      await this.cleanupFailedStagedImport(failedStaged.distroName, failedStaged.installDir);
       try {
-        await this.execWslFn(
-          ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
-          300_000,
-          signal,
-        );
+        await runImport(staged, movedVhdxPath);
       } catch (retryErr) {
         await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
         throw retryErr;
@@ -1393,12 +1592,30 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this._activeInstallDir = staged.installDir;
     this.invalidateProbeCache({ keepEngine: true });
 
+    return {
+      previousDistro,
+      previousInstallDir,
+      stagedDistro: staged.distroName,
+      stagedInstallDir: staged.installDir,
+      existingDistros,
+      listSucceeded,
+    };
+  }
+
+  private async retireOldDistrosAfterSwap(staged: {
+    previousDistro: string;
+    previousInstallDir: string;
+    stagedDistro: string;
+    stagedInstallDir: string;
+    existingDistros: string[];
+    listSucceeded: boolean;
+  }): Promise<void> {
     // Best-effort retire old managed distros and orphaned timestamped directories
     const toRetireMap = new Map<string, string>();
-    for (const d of existingDistros) {
+    for (const d of staged.existingDistros) {
       const lower = d.toLowerCase();
       if (
-        lower !== staged.distroName.toLowerCase() &&
+        lower !== staged.stagedDistro.toLowerCase() &&
         this.isManagedDistroName(d) &&
         !toRetireMap.has(lower)
       ) {
@@ -1406,34 +1623,66 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (
-      !listSucceeded &&
-      previousDistro.toLowerCase() !== staged.distroName.toLowerCase() &&
-      this.isManagedDistroName(previousDistro) &&
-      !toRetireMap.has(previousDistro.toLowerCase())
+      !staged.listSucceeded &&
+      staged.previousDistro.toLowerCase() !== staged.stagedDistro.toLowerCase() &&
+      this.isManagedDistroName(staged.previousDistro) &&
+      !toRetireMap.has(staged.previousDistro.toLowerCase())
     ) {
-      toRetireMap.set(previousDistro.toLowerCase(), previousDistro);
+      toRetireMap.set(staged.previousDistro.toLowerCase(), staged.previousDistro);
     }
 
     for (const distro of toRetireMap.values()) {
       await this.terminateAndUnregisterDistro(distro);
     }
 
-    this.cleanupOrphanedInstallDirs(staged.installDir, previousInstallDir);
+    this.cleanupOrphanedInstallDirs(staged.stagedInstallDir, staged.previousInstallDir);
   }
 
-  async isVmRunning(): Promise<boolean> {
+  async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
+    if (this.localMode) return;
+    const staged = await this.stageImportImageArchive(archivePath, signal);
+    await this.retireOldDistrosAfterSwap(staged);
+  }
+
+  private hasActiveGuestEntryProcess(): boolean {
+    return Boolean(this.guestEntryProc && this.guestEntryProc.exitCode === null);
+  }
+
+  async isVmRunning(opts?: { bypassCache?: boolean }): Promise<boolean> {
     if (this.localMode) {
       return (await this.fetchGuestHealth()) !== null;
     }
-    try {
-      const { stdout } = await this.execWslFn(['--list', '--running', '--quiet'], 10_000);
-      const running = parseWslDistroList(stdout);
-      const isRunning = running.some((name) => name.toLowerCase() === this.distroName.toLowerCase());
-      this.setCachedVmRunning(isRunning);
-      return isRunning;
-    } catch {
-      return false;
+    if (!opts?.bypassCache) {
+      const cached = this.getCachedVmRunning();
+      if (cached !== undefined) {
+        return cached;
+      }
+      if (this.pendingIsVmRunning) {
+        return this.pendingIsVmRunning;
+      }
     }
+    const runProbe = async (): Promise<boolean> => {
+      try {
+        const { stdout } = await this.execWslFn(['--list', '--running', '--quiet'], 10_000);
+        const running = parseWslDistroList(stdout);
+        const isRunning = running.some(
+          (name) => name.toLowerCase() === this.distroName.toLowerCase(),
+        );
+        if (this.pendingIsVmRunning === job) {
+          this.setCachedVmRunning(isRunning);
+        }
+        return isRunning;
+      } catch {
+        return false;
+      }
+    };
+    const job = runProbe().finally(() => {
+      if (this.pendingIsVmRunning === job) {
+        this.pendingIsVmRunning = null;
+      }
+    });
+    this.pendingIsVmRunning = job;
+    return job;
   }
 
   async inspectRunningMappedPorts(): Promise<{
@@ -1448,21 +1697,55 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         audioPort: this.audioPort,
       };
     }
+    let probedCurrentPort = false;
     if (this.activeMappedPorts) {
+      probedCurrentPort = true;
       const health = await this.fetchGuestHealth();
-      if (health !== null) return this.activeMappedPorts;
+      if (health !== null) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return this.activeMappedPorts;
+      }
     }
     const persisted = this.readPersistedPorts();
-    if (persisted && (await this.probeLauncherPort(persisted.launcherPort))) {
-      return persisted;
+    if (persisted && persisted.launcherPort === this.launcherPort) {
+      if (!probedCurrentPort && (await this.probeLauncherPort(persisted.launcherPort))) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return persisted;
+      }
+    } else if (persisted) {
+      const [persistedOk, currentOk] = await Promise.all([
+        this.probeLauncherPort(persisted.launcherPort),
+        probedCurrentPort ? Promise.resolve(false) : this.probeLauncherPort(this.launcherPort),
+      ]);
+      if (persistedOk) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return persisted;
+      }
+      if (currentOk) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        };
+      }
+    } else if (!probedCurrentPort) {
+      if (await this.probeLauncherPort(this.launcherPort)) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        };
+      }
     }
-    const health = await this.fetchGuestHealth();
-    if (health !== null) {
-      return {
-        displayPort: this.displayPort,
-        launcherPort: this.launcherPort,
-        audioPort: this.audioPort,
-      };
+    if (!this.hasActiveGuestEntryProcess() && this.probeCacheTtlMs > 0) {
+      this.launcherKnownClosedUntil = Date.now() + this.probeCacheTtlMs;
     }
     return null;
   }
@@ -1519,25 +1802,37 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
-    const health = await this.fetchGuestHealth();
-    if (health?.waylandReady) {
-      this.activeMappedPorts = {
-        displayPort: this.displayPort,
-        launcherPort: this.launcherPort,
-        audioPort: this.audioPort,
-      };
-      this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
-      return { recreated: false };
+    const cachedRunning = this.getCachedVmRunning();
+    const skipPreLaunchHealthProbe =
+      (cachedRunning === false || this.isProbeCacheFresh(this.launcherKnownClosedUntil)) &&
+      this.activeMappedPorts === null;
+
+    if (!skipPreLaunchHealthProbe) {
+      const health = await this.fetchGuestHealth();
+      if (health?.waylandReady) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        this.activeMappedPorts = {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        };
+        this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
+        return { recreated: false };
+      }
     }
 
     // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
-    if (await this.isVmRunning()) {
+    if (cachedRunning !== false && (await this.isVmRunning())) {
+      this.invalidateProbeCache({ keepEngine: true });
       try {
         await this.execWslFn(['--terminate', this.distroName], 15_000);
       } catch {
         // Ignore
       }
     }
+
+    this.invalidateProbeCache({ keepEngine: true });
 
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
@@ -1556,6 +1851,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       proc.stdin.end(`${this.launcherToken}\n`);
     }
     this.guestEntryProc = proc;
+    this.invalidateProbeCache({ keepEngine: true });
     this.activeMappedPorts = {
       displayPort: this.displayPort,
       launcherPort: this.launcherPort,
@@ -1574,6 +1870,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (this.guestEntryProc === proc) {
         this.guestEntryProc = null;
         this.clearCachedStatus();
+        this.invalidateProbeCache({ keepEngine: true });
         this.resetShellDispatcher();
       }
       if (typeof code === 'number' && code !== 0 && this.lastEntryStderr.trim()) {
@@ -1630,7 +1927,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   protected async restoreRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<void> {
+  ): Promise<RuntimeSnapshotRestoreTransaction> {
     const archivePath = join(snapshotDir, manifest.artifactRef);
     if (!existsSync(archivePath)) {
       throw new VmLifecycleError(
@@ -1639,9 +1936,61 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         404,
       );
     }
-    // Stage import into a fresh WSL2 distro slot before atomically swapping the active distro pointer.
-    await this.loadImageArchive(archivePath);
-    await this.ensureGuestStartedUnlocked();
+    const wasRunning = await this.isVmRunning();
+    // Stage import into a fresh WSL2 distro slot without unregistering the previous distro until commit().
+    const staged = await this.stageImportImageArchive(archivePath);
+
+    let finalized = false;
+    const performRollback = async (): Promise<void> => {
+      if (finalized) return;
+      finalized = true;
+      try {
+        await this.stopAndRemoveGuestUnlocked();
+      } catch {
+        // Ignore
+      }
+      await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
+      this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
+      this._activeDistroName = staged.previousDistro;
+      this._activeInstallDir = staged.previousInstallDir;
+      this.invalidateProbeCache({ keepEngine: true });
+      if (wasRunning) {
+        try {
+          await this.ensureGuestStartedUnlocked();
+        } catch {
+          // Best-effort restart of previous distro
+        }
+      }
+    };
+
+    try {
+      // Stop (do not unregister) the previous distro so the restored distro binds launcher ports cleanly.
+      if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
+        killProcessTree(this.guestEntryProc);
+        this.guestEntryProc = null;
+      }
+      this.activeMappedPorts = null;
+      try {
+        await this.execWslFn(['--terminate', staged.previousDistro], 20_000);
+      } catch {
+        // Ignore if previous distro was already stopped
+      }
+      await this.ensureGuestStartedUnlocked();
+    } catch (err) {
+      await performRollback();
+      throw err;
+    }
+
+    return {
+      commit: async () => {
+        if (finalized) return;
+        finalized = true;
+        await this.retireOldDistrosAfterSwap(staged);
+      },
+      rollback: async () => {
+        await performRollback();
+      },
+    };
   }
 
   protected async deleteRuntimeSnapshotUnlocked(
@@ -1691,6 +2040,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       await this.execWslFn(['--terminate', this.distroName], 20_000);
     } catch {
       // Ignore if already stopped
+    } finally {
+      this.invalidateProbeCache({ keepEngine: true });
     }
   }
 

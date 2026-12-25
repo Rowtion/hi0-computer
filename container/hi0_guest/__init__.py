@@ -3,46 +3,9 @@
 from __future__ import annotations
 
 import sys
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from .atspi_bridge import (
-        _ATSPI_ALIAS_GROUPS,
-        _ATSPI_REVERSE_DNS_TLDS,
-        AtspiBridge,
-        _atspi_app_matches,
-        _atspi_candidate_tokens,
-        _atspi_title_matches,
-        _normalize_atspi_title,
-        _normalize_atspi_token,
-        _strip_atspi_suffixes,
-    )
-    from .dev_ports import (
-        _DEV_PORT_RESERVED,
-        DEV_TUNNEL_IDLE_TIMEOUT_SEC,
-        PROC_NET_TCP_PATHS,
-        _is_allowed_dev_port,
-        _map_inodes_to_processes,
-        _parse_proc_net_bind_ip,
-        _parse_proc_net_listen_inodes,
-        _relay_bidirectional_sockets,
-        _slugify_dev_alias,
-        discover_dev_ports,
-    )
-    from .theme_sync import (
-        DEFAULT_THEMES_DIR,
-        LOCAL_THEMES_DIR,
-        _copy_theme_asset,
-        _discover_foot_ptys,
-        _parse_foot_osc_palette,
-        _resolve_theme_asset,
-        _sync_foot_ptys_osc,
-        _update_gtk_ini_dark,
-        apply_theme,
-    )
 
 
-def launcher_attr(name: str, default: Any = None) -> Any:
+def launcher_attr(name: str, default=None):
     """Resolve an attribute through `guest_launcher` when loaded so unit test monkeypatches apply seamlessly."""
     mod = sys.modules.get("guest_launcher")
     if mod is not None and hasattr(mod, name):
@@ -50,7 +13,7 @@ def launcher_attr(name: str, default: Any = None) -> Any:
     return default
 
 
-def set_launcher_attr(name: str, value: Any) -> None:
+def set_launcher_attr(name: str, value) -> None:
     """Synchronize shared runtime state back to `guest_launcher` when loaded."""
     mod = sys.modules.get("guest_launcher")
     if mod is not None:
@@ -59,8 +22,10 @@ def set_launcher_attr(name: str, value: Any) -> None:
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "_ATSPI_ALIAS_GROUPS": ("atspi_bridge", "_ATSPI_ALIAS_GROUPS"),
+    "_ATSPI_ERRORS": ("atspi_bridge", "_ATSPI_ERRORS"),
     "_ATSPI_REVERSE_DNS_TLDS": ("atspi_bridge", "_ATSPI_REVERSE_DNS_TLDS"),
     "AtspiBridge": ("atspi_bridge", "AtspiBridge"),
+    "AtspiBridgeError": ("atspi_bridge", "AtspiBridgeError"),
     "_atspi_app_matches": ("atspi_bridge", "_atspi_app_matches"),
     "_atspi_candidate_tokens": ("atspi_bridge", "_atspi_candidate_tokens"),
     "_atspi_title_matches": ("atspi_bridge", "_atspi_title_matches"),
@@ -89,7 +54,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str):
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -112,9 +77,11 @@ __all__ = [
     "LOCAL_THEMES_DIR",
     "PROC_NET_TCP_PATHS",
     "_ATSPI_ALIAS_GROUPS",
+    "_ATSPI_ERRORS",
     "_ATSPI_REVERSE_DNS_TLDS",
     "_DEV_PORT_RESERVED",
     "AtspiBridge",
+    "AtspiBridgeError",
     "_atspi_app_matches",
     "_atspi_candidate_tokens",
     "_atspi_title_matches",
