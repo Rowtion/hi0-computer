@@ -951,6 +951,7 @@ export abstract class BaseHttpGuestVmDriver {
   private pendingStatus: Promise<VmStatus> | null = null;
   private cachedStatus: VmStatus | null = null;
   private cachedStatusAt = 0;
+  private readonly statusListeners = new Set<(status: VmStatus) => void>();
   private shellDispatcher: ShellDispatcher | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
   protected paused = false;
@@ -1809,9 +1810,27 @@ export abstract class BaseHttpGuestVmDriver {
     return this.ensureRunningUnlocked();
   }
 
+  onStatusChange(listener: (status: VmStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  peekCachedStatus(): VmStatus | null {
+    return this.cachedStatus;
+  }
+
   protected recordCachedStatus(status: VmStatus): VmStatus {
     this.cachedStatus = status;
     this.cachedStatusAt = Date.now();
+    for (const listener of this.statusListeners) {
+      try {
+        listener(status);
+      } catch {
+        // Isolate subscriber errors from VM lifecycle operations
+      }
+    }
     return status;
   }
 

@@ -3952,4 +3952,368 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     await transport.detach();
   });
+
+  it('guards synchronous ws.send errors in sendAudioFrame and sendVideoFrame across interactions_live, bidi, and webrtc modes', async () => {
+    const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    const pcmFrame = {
+      pcm16: new Uint8Array(Buffer.alloc(640, 0x1a)),
+      sampleRateHz: 16_000,
+      channels: 1 as const,
+      timestamp: Date.now(),
+    };
+
+    const createThrowingSocketFactory = (mode: 'interactions_live' | 'bidi') => {
+      let shouldThrow = false;
+      let throwCount = 0;
+      const factory = () => {
+        const listeners = new Map<string, Set<(ev: unknown) => void>>();
+        const emit = (type: string, ev: unknown) => {
+          for (const fn of [...(listeners.get(type) ?? [])]) {
+            fn(ev);
+          }
+        };
+        const sock = {
+          readyState: 0,
+          binaryType: 'arraybuffer',
+          addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          },
+          removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+          send(data: string | Uint8Array | ArrayBuffer) {
+            if (shouldThrow) {
+              throwCount += 1;
+              throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+            }
+            const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+            if (mode === 'interactions_live' && parsed.event_type === 'interaction.create') {
+              queueMicrotask(() => {
+                if (sock.readyState === 1) {
+                  emit('message', {
+                    data: JSON.stringify({
+                      interaction_id: 'int_close_race_test',
+                      event_type: 'interaction.created',
+                    }),
+                  });
+                }
+              });
+            } else if (mode === 'bidi' && 'setup' in parsed) {
+              queueMicrotask(() => {
+                if (sock.readyState === 1) {
+                  emit('message', { data: JSON.stringify({ setupComplete: {} }) });
+                }
+              });
+            }
+          },
+          close() {
+            sock.readyState = 3;
+          },
+        };
+        queueMicrotask(() => {
+          if (sock.readyState === 0) {
+            sock.readyState = 1;
+            emit('open', {});
+          }
+        });
+        return sock;
+      };
+      return {
+        factory,
+        enableThrow: () => {
+          shouldThrow = true;
+        },
+        getThrowCount: () => throwCount,
+      };
+    };
+
+    // 1. interactions_live mode
+    const ilMock = createThrowingSocketFactory('interactions_live');
+    const ilTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCloseRaceTestIL_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: ilMock.factory,
+    });
+    cleanups.push(() => ilTransport.detach());
+    await ilTransport.attach({ sessionId: 'msess_close_race_il' }, () => ({
+      sessionId: 'msess_close_race_il',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    ilMock.enableThrow();
+    assert.doesNotThrow(() => ilTransport.sendAudioFrame(pcmFrame));
+    assert.equal(
+      ilTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
+      false,
+    );
+    assert.equal(ilTransport.notifySystemEvent('close race check'), false);
+    assert.equal(ilMock.getThrowCount(), 3);
+    await ilTransport.detach();
+
+    // 2. bidi mode
+    const bidiMock = createThrowingSocketFactory('bidi');
+    const bidiTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'bidi',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCloseRaceTestBidi_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: bidiMock.factory,
+    });
+    cleanups.push(() => bidiTransport.detach());
+    await bidiTransport.attach({ sessionId: 'msess_close_race_bidi' }, () => ({
+      sessionId: 'msess_close_race_bidi',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    bidiMock.enableThrow();
+    assert.doesNotThrow(() => bidiTransport.sendAudioFrame(pcmFrame));
+    assert.equal(
+      bidiTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
+      false,
+    );
+    assert.equal(bidiTransport.notifySystemEvent('close race check'), false);
+    assert.equal(bidiMock.getThrowCount(), 3);
+    await bidiTransport.detach();
+
+    // 3. webrtc mode externalEventSender throw
+    const webrtcTransport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCloseRaceTestWebRtc_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+    });
+    cleanups.push(() => webrtcTransport.detach());
+    webrtcTransport.attachWebRtcDataChannelBridge(
+      () => {
+        throw new Error('RTCDataChannel is closing');
+      },
+      { emitReady: false },
+    );
+    assert.equal(
+      webrtcTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
+      false,
+    );
+    await webrtcTransport.detach();
+  });
+
+  it('stops flushing pre-connect audio queue immediately when ws.send throws without discarding remaining queued chunks', async () => {
+    let failNextPreConnectChunk = true;
+    let preConnectSendAttempts = 0;
+    const deliveredAudioBase64: string[] = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyPreConnectThrowTest_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: () => {
+        const listeners = new Map<string, Set<(ev: unknown) => void>>();
+        const emit = (type: string, ev: unknown) => {
+          for (const fn of [...(listeners.get(type) ?? [])]) {
+            fn(ev);
+          }
+        };
+        const sock = {
+          readyState: 0,
+          binaryType: 'arraybuffer',
+          addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          },
+          removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+          send(data: string | Uint8Array | ArrayBuffer) {
+            const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+            if (parsed.event_type === 'interaction.create') {
+              queueMicrotask(() => {
+                if (sock.readyState === 1) {
+                  emit('message', {
+                    data: JSON.stringify({
+                      interaction_id: 'int_preconnect_throw',
+                      event_type: 'interaction.created',
+                    }),
+                  });
+                }
+              });
+              return;
+            }
+            if (
+              parsed.event_type === 'input.audio.append' &&
+              typeof parsed.data === 'string' &&
+              parsed.data !== GEMINI_LIVE_VAD_PRIME_40MS_BASE64
+            ) {
+              preConnectSendAttempts += 1;
+              if (failNextPreConnectChunk) {
+                throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+              }
+              deliveredAudioBase64.push(parsed.data);
+            }
+          },
+          close() {
+            sock.readyState = 3;
+          },
+        };
+        queueMicrotask(() => {
+          if (sock.readyState === 0) {
+            sock.readyState = 1;
+            emit('open', {});
+          }
+        });
+        return sock;
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    // Enqueue 3 chunks worth of pre-connect audio (6 * 640B = 3,840B; chunk size is 1,280B)
+    const preConnectFrames = [
+      Buffer.alloc(640, 0x11),
+      Buffer.alloc(640, 0x12),
+      Buffer.alloc(640, 0x21),
+      Buffer.alloc(640, 0x22),
+      Buffer.alloc(640, 0x31),
+      Buffer.alloc(640, 0x32),
+    ];
+    for (let i = 0; i < preConnectFrames.length; i += 1) {
+      transport.sendAudioFrame({
+        pcm16: new Uint8Array(preConnectFrames[i]!),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + i * 20,
+      });
+    }
+
+    await transport.attach({ sessionId: 'msess_preconnect_throw' }, () => ({
+      sessionId: 'msess_preconnect_throw',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    // Flushing must stop immediately after the first failed chunk rather than draining chunks 2 and 3
+    assert.equal(preConnectSendAttempts, 1);
+    assert.equal(deliveredAudioBase64.length, 0);
+
+    // Once sends succeed again, the remaining 2 queued chunks (plus the new live frame) flush intact
+    failNextPreConnectChunk = false;
+    const liveTail = Buffer.alloc(640, 0x41);
+    transport.sendAudioFrame({
+      pcm16: new Uint8Array(liveTail),
+      sampleRateHz: 16_000,
+      channels: 1,
+      timestamp: Date.now() + 200,
+    });
+
+    const flushedBytes = Buffer.concat(
+      deliveredAudioBase64.map((b64) => Buffer.from(b64, 'base64')),
+    );
+    const expectedRemaining = Buffer.concat([
+      preConnectFrames[2]!,
+      preConnectFrames[3]!,
+      preConnectFrames[4]!,
+      preConnectFrames[5]!,
+      liveTail,
+    ]);
+    assert.equal(
+      Buffer.compare(flushedBytes, expectedRemaining),
+      0,
+      'Remaining pre-connect chunks must not be discarded when an earlier chunk fails to send',
+    );
+    await transport.detach();
+  });
+
+  it('deliverInitialStageFrameAsync completes quietly without uncaught exception when ws.send throws in microtask', async () => {
+    const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    let videoSendAttempts = 0;
+    const uncaughtErrors: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaughtErrors.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      const transport = new GeminiLiveDuplexTransport({
+        preferredMode: 'interactions_live',
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyStageMicrotaskThrow_01',
+          baseUrl: 'https://mock.local/v1beta',
+        }),
+        createWebSocket: () => {
+          const listeners = new Map<string, Set<(ev: unknown) => void>>();
+          const emit = (type: string, ev: unknown) => {
+            for (const fn of [...(listeners.get(type) ?? [])]) {
+              fn(ev);
+            }
+          };
+          const sock = {
+            readyState: 0,
+            binaryType: 'arraybuffer',
+            addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+              if (!listeners.has(type)) listeners.set(type, new Set());
+              listeners.get(type)!.add(fn);
+            },
+            removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+              listeners.get(type)?.delete(fn);
+            },
+            send(data: string | Uint8Array | ArrayBuffer) {
+              const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+              if (parsed.event_type === 'interaction.create') {
+                queueMicrotask(() => {
+                  if (sock.readyState === 1) {
+                    emit('message', {
+                      data: JSON.stringify({
+                        interaction_id: 'int_stage_microtask_throw',
+                        event_type: 'interaction.created',
+                      }),
+                    });
+                  }
+                });
+                return;
+              }
+              if (parsed.event_type === 'input.video.append') {
+                videoSendAttempts += 1;
+                throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+              }
+            },
+            close() {
+              sock.readyState = 3;
+            },
+          };
+          queueMicrotask(() => {
+            if (sock.readyState === 0) {
+              sock.readyState = 1;
+              emit('open', {});
+            }
+          });
+          return sock;
+        },
+      });
+      cleanups.push(() => transport.detach());
+
+      await transport.attach({ sessionId: 'msess_stage_microtask_throw' }, () => ({
+        sessionId: 'msess_stage_microtask_throw',
+        isRunning: false,
+        recentMessages: [],
+        stageFrame: { mimeType: 'image/jpeg', data: tinyJpegB64 },
+      }));
+
+      await waitForCondition(
+        () => videoSendAttempts >= 1,
+        500,
+        'deliverInitialStageFrameAsync microtask attempted sendVideoFrame',
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(videoSendAttempts, 1);
+      assert.equal(uncaughtErrors.length, 0);
+      await transport.detach();
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
 });
