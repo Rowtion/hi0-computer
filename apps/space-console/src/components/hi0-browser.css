@@ -2626,6 +2626,11 @@
   animation: hi0BuildingSweep 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+.hi0-spatial-deliverable__building-bar--determinate {
+  animation: none;
+  transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .hi0-spatial-deliverable__building-hint {
   margin: 0;
   max-width: 280px;

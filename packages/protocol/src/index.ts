@@ -379,6 +379,10 @@ export type HubServerEvent =
       kind: 'hi0-ui' | 'html' | 'image';
       title?: string;
       status: 'synthesizing' | 'streaming' | 'completed';
+      phase?: 'generating' | 'validating' | 'repairing' | 'revalidating';
+      milestone?: 'markup' | 'styles' | 'logic';
+      charsReceived?: number;
+      attempt?: number;
       delta?: string;
       text?: string;
       html?: string;

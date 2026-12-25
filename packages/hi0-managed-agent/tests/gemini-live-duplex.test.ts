@@ -2348,6 +2348,140 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await sidecar.close();
   });
 
+  it('synthesizeIntelligentUi emits phased progress across generation, validation, and repair, returns safeHtml, and blocks unvalidated scripts', async () => {
+    const progressEvents: Array<{
+      phase: string;
+      milestone?: string;
+      charsReceived?: number;
+      attempt?: number;
+    }> = [];
+    const brokenDraftChunks = [
+      '<!DOCTYPE html><html><head>',
+      '<style>body{margin:0;}</style>',
+      '</head><body><canvas id="c"></canvas><iframe src="https://evil.invalid"></iframe>',
+      '<script src="https://evil.invalid/steal.js"></script>',
+      '<script>function boot(){ missingState.x = 1; } boot();</script></body></html>',
+    ];
+    const repairedDraftChunks = [
+      '<!DOCTYPE html><html><head>',
+      '<style>body{margin:0;}</style>',
+      '</head><body><canvas id="c"></canvas><iframe src="https://evil.invalid"></iframe>',
+      '<script src="https://evil.invalid/steal.js"></script>',
+      '<script>const state={x:0}; function boot(){ state.x = 1; } boot();</script></body></html>',
+    ];
+
+    let turnIndex = 0;
+    const makeFakeAgent = (turns: string[][]) => ({
+      newSessionId: async () => `ephem_prog_${turnIndex + 1}`,
+      session: () => ({
+        prompt: () => {
+          const chunks = turns[turnIndex] ?? turns[turns.length - 1] ?? [];
+          turnIndex += 1;
+          const iter = (async function* () {
+            for (const chunk of chunks) {
+              yield { type: 'text_delta', delta: chunk };
+            }
+          })();
+          return Object.assign(iter, {
+            result: Promise.resolve({ stopReason: 'end_turn' as const }),
+          });
+        },
+      }),
+      close: async () => {},
+    });
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakeProgressKey_01',
+        effortMode: 'auto_fast',
+      }),
+      buildSnapshot: () => ({
+        sessionId: 'msess_prog',
+        isRunning: false,
+        recentMessages: [],
+      }),
+      createAgent: () =>
+        makeFakeAgent([brokenDraftChunks, repairedDraftChunks]) as unknown as ReturnType<
+          typeof import('libfx/node').createFxAgent
+        >,
+    });
+
+    const synth = await sidecar.synthesizeIntelligentUi({
+      sessionId: 'msess_prog',
+      goal: 'Interactive physics simulator',
+      kind: 'app',
+      theme: 'dark',
+      progressThrottleMs: 0,
+      onProgress: (ev) => {
+        progressEvents.push({
+          phase: ev.phase,
+          ...(ev.milestone ? { milestone: ev.milestone } : {}),
+          ...(typeof ev.charsReceived === 'number' ? { charsReceived: ev.charsReceived } : {}),
+          ...(typeof ev.attempt === 'number' ? { attempt: ev.attempt } : {}),
+        });
+      },
+    });
+
+    const phases = progressEvents.map((e) => e.phase);
+    assert.ok(phases.includes('generating'), 'Must emit generating phase');
+    assert.ok(phases.includes('validating'), 'Must emit validating phase');
+    assert.ok(phases.includes('repairing'), 'Must emit repairing phase when smoke test fails');
+    assert.ok(phases.includes('revalidating'), 'Must emit revalidating phase after repair');
+    const milestones = progressEvents
+      .filter((e) => e.phase === 'generating')
+      .map((e) => e.milestone);
+    assert.ok(milestones.includes('markup'), 'Must detect markup milestone');
+    assert.ok(milestones.includes('styles'), 'Must detect styles milestone');
+    assert.ok(milestones.includes('logic'), 'Must detect logic milestone');
+
+    assert.equal(typeof synth.safeHtml, 'string');
+    assert.ok(synth.safeHtml && synth.safeHtml.length > 0, 'Must return pre-sanitized safeHtml');
+    assert.match(synth.safeHtml, /Content-Security-Policy/);
+    assert.match(synth.safeHtml, /connect-src 'none'/);
+    assert.doesNotMatch(synth.safeHtml, /evil\.invalid/, 'Must strip external scripts and nested iframes');
+    assert.doesNotMatch(synth.safeHtml, /<iframe\b/i, 'Must strip nested iframes');
+
+    // Security check: if both initial and repair drafts fail smoke testing with unvalidated <script>,
+    // safeHtml must be empty so unvalidated scripts never reach the client iframe.
+    turnIndex = 0;
+    const unvalidatedSidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakeProgressKey_02',
+        effortMode: 'auto_fast',
+      }),
+      buildSnapshot: () => ({
+        sessionId: 'msess_unval',
+        isRunning: false,
+        recentMessages: [],
+      }),
+      createAgent: () =>
+        makeFakeAgent([brokenDraftChunks, brokenDraftChunks]) as unknown as ReturnType<
+          typeof import('libfx/node').createFxAgent
+        >,
+    });
+
+    const failedSynth = await unvalidatedSidecar.synthesizeIntelligentUi({
+      sessionId: 'msess_unval',
+      goal: 'Broken simulator',
+      kind: 'app',
+      theme: 'dark',
+    });
+    assert.equal(
+      failedSynth.safeHtml,
+      '',
+      'Unvalidated <script> that fails both smoke test and repair must yield empty safeHtml',
+    );
+
+    await sidecar.close();
+    await unvalidatedSidecar.close();
+  });
+
   it('smokeTestInteractiveHtmlApp does not block the event loop and respects AbortSignal', async () => {
     const infiniteLoopHtml =
       '<!DOCTYPE html><html><body><script>document.addEventListener("DOMContentLoaded", () => { while (true) {} });</script></body></html>';

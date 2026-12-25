@@ -976,6 +976,7 @@ export function createManagedLiveWebSocketController(
         title?: string;
       }
     >();
+    const saveGenerationByOutputId = new Map<string, number>();
     const MAX_CONCURRENT_UI_SYNTHESES = 4;
     const emitTerminalUiSynthesisFrame = (params: {
       sessionId: string;
@@ -2075,13 +2076,52 @@ export function createManagedLiveWebSocketController(
                   ...synthReq,
                   outputId,
                   signal: synthAbort.signal,
+                  onProgress: (progress) => {
+                    if (
+                      cleanedUp ||
+                      synthAbort.signal.aborted ||
+                      clientWs.readyState !== WebSocket.OPEN
+                    ) {
+                      return;
+                    }
+                    sendClientJson(
+                      {
+                        type: 'live.output',
+                        sessionId: synthesisSessionId,
+                        outputId,
+                        kind: 'html',
+                        ...(cleanTitle ? { title: cleanTitle } : {}),
+                        status: 'streaming',
+                        phase: progress.phase,
+                        ...(progress.milestone ? { milestone: progress.milestone } : {}),
+                        ...(typeof progress.charsReceived === 'number'
+                          ? { charsReceived: progress.charsReceived }
+                          : {}),
+                        ...(typeof progress.attempt === 'number'
+                          ? { attempt: progress.attempt }
+                          : {}),
+                        delta: '',
+                        final: false,
+                        timestamp: Date.now(),
+                      },
+                      'droppable',
+                    );
+                  },
                 });
                 if (cleanedUp || synthAbort.signal.aborted) return;
-                const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
-                if (extractedHtml) {
-                  const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
-                  if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
-                    safeHtml = hardened;
+                const preSanitized =
+                  typeof synthRes.safeHtml === 'string' ? synthRes.safeHtml : undefined;
+                if (preSanitized !== undefined) {
+                  if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(preSanitized)) {
+                    safeHtml = preSanitized;
+                  }
+                } else {
+                  const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
+                  if (extractedHtml) {
+                    const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
+                    if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
+                      safeHtml = hardened;
+                    }
                   }
                 }
               } catch {
@@ -2097,38 +2137,6 @@ export function createManagedLiveWebSocketController(
               }
 
               if (safeHtml) {
-                let savedPath: string | undefined;
-                let previewUrl: string | undefined;
-                if (deps.saveLiveOutput) {
-                  const saved = await deps
-                    .saveLiveOutput({
-                      title: cleanTitle || cleanGoal.slice(0, 72),
-                      content: safeHtml,
-                      filename: buildHtmlAppFilename(cleanTitle || cleanGoal, outputId),
-                      sessionId: synthesisSessionId,
-                    })
-                    .catch(() => null);
-                  if (saved?.path) {
-                    savedPath = saved.path;
-                  }
-                  if (saved?.previewUrl) {
-                    previewUrl = saved.previewUrl;
-                  }
-                }
-
-                try {
-                  const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
-                  deps.host.appendLiveMessage?.(synthesisSessionId, {
-                    role: 'assistant',
-                    text: savedPath
-                      ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
-                      : `Interactive app ready on canvas: ${historyLabel}`,
-                    titleHint: historyLabel,
-                  });
-                } catch {
-                  // Non-fatal persistence safeguard
-                }
-
                 streamedOutputState = { id: outputId, emittedText: safeHtml };
                 rememberCompletedCanvasArtifact({
                   outputId,
@@ -2148,6 +2156,7 @@ export function createManagedLiveWebSocketController(
                   emitLiveActivity('idle');
                 }
 
+                // Deliver validated HTML immediately before awaiting disk or SQLite persistence
                 sendClientJson({
                   type: 'live.output',
                   sessionId: synthesisSessionId,
@@ -2158,9 +2167,7 @@ export function createManagedLiveWebSocketController(
                   delta: '',
                   text: '',
                   html: safeHtml,
-                  ...(previewUrl ? { previewUrl } : {}),
                   final: true,
-                  ...(savedPath ? { savedOutputPath: savedPath } : {}),
                   timestamp: Date.now(),
                 });
 
@@ -2169,6 +2176,59 @@ export function createManagedLiveWebSocketController(
                     ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
                     : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
                 );
+
+                // Persist HTML file and live history asynchronously after delivery, then attach saved metadata
+                const saveGen = (saveGenerationByOutputId.get(outputId) ?? 0) + 1;
+                saveGenerationByOutputId.set(outputId, saveGen);
+                const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
+                const savePromise = deps.saveLiveOutput
+                  ? deps
+                      .saveLiveOutput({
+                        title: cleanTitle || cleanGoal.slice(0, 72),
+                        content: safeHtml,
+                        filename: buildHtmlAppFilename(cleanTitle || cleanGoal, outputId),
+                        sessionId: synthesisSessionId,
+                      })
+                      .catch(() => null)
+                  : Promise.resolve(null);
+
+                void savePromise.then((saved) => {
+                  const savedPath = saved?.path || undefined;
+                  const previewUrl = saved?.previewUrl || undefined;
+                  try {
+                    deps.host.appendLiveMessage?.(synthesisSessionId, {
+                      role: 'assistant',
+                      text: savedPath
+                        ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
+                        : `Interactive app ready on canvas: ${historyLabel}`,
+                      titleHint: historyLabel,
+                    });
+                  } catch {
+                    // Non-fatal persistence safeguard
+                  }
+                  if (
+                    (savedPath || previewUrl) &&
+                    !cleanedUp &&
+                    !synthAbort.signal.aborted &&
+                    !activeUiSyntheses.has(outputId) &&
+                    saveGenerationByOutputId.get(outputId) === saveGen &&
+                    clientWs.readyState === WebSocket.OPEN
+                  ) {
+                    sendClientJson({
+                      type: 'live.output',
+                      sessionId: synthesisSessionId,
+                      outputId,
+                      kind: 'html',
+                      ...(cleanTitle ? { title: cleanTitle } : {}),
+                      status: 'completed',
+                      delta: '',
+                      ...(previewUrl ? { previewUrl } : {}),
+                      ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                      final: true,
+                      timestamp: Date.now(),
+                    });
+                  }
+                });
                 return;
               }
             }

@@ -1317,6 +1317,10 @@ export function App() {
                 kind?: unknown;
                 title?: unknown;
                 status?: unknown;
+                phase?: unknown;
+                milestone?: unknown;
+                charsReceived?: unknown;
+                attempt?: unknown;
                 delta?: unknown;
                 text?: unknown;
                 html?: unknown;
@@ -1348,6 +1352,19 @@ export function App() {
                           item !== null,
                       )
                   : undefined;
+                const phase =
+                  deliv.phase === 'generating' ||
+                  deliv.phase === 'validating' ||
+                  deliv.phase === 'repairing' ||
+                  deliv.phase === 'revalidating'
+                    ? deliv.phase
+                    : undefined;
+                const milestone =
+                  deliv.milestone === 'markup' ||
+                  deliv.milestone === 'styles' ||
+                  deliv.milestone === 'logic'
+                    ? deliv.milestone
+                    : undefined;
                 upsertSpatialDeliverableFromLiveOutput({
                   outputId,
                   kind:
@@ -1364,6 +1381,12 @@ export function App() {
                   deliv.status === 'completed'
                     ? { status: deliv.status }
                     : {}),
+                  ...(phase ? { phase } : {}),
+                  ...(milestone ? { milestone } : {}),
+                  ...(typeof deliv.charsReceived === 'number'
+                    ? { charsReceived: deliv.charsReceived }
+                    : {}),
+                  ...(typeof deliv.attempt === 'number' ? { attempt: deliv.attempt } : {}),
                   ...(typeof deliv.delta === 'string' ? { delta: deliv.delta } : {}),
                   ...(typeof deliv.text === 'string' ? { text: deliv.text } : {}),
                   ...(typeof deliv.html === 'string' ? { html: deliv.html } : {}),
