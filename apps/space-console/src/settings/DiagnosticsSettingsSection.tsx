@@ -3,6 +3,7 @@ import {
   Bug,
   Check,
   Copy,
+  Download,
   ExternalLink,
   FolderOpen,
   RefreshCw,
@@ -16,9 +17,9 @@ import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { Badge, Button, useLiveAnnouncer } from '../ui';
 import {
+  buildPrefilledIssueUrl,
   formatDoctorReportText,
   HI0_DOCS_URL,
-  HI0_ISSUES_URL,
   resolvePlatformLogPath,
   type DoctorCheckStatus,
   type DoctorReport,
@@ -43,6 +44,7 @@ export function DiagnosticsSettingsSection({
   const { announce } = useLiveAnnouncer();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exportingBundle, setExportingBundle] = useState(false);
   const [error, setError] = useState<{ message?: string } | null>(null);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
@@ -109,6 +111,46 @@ export function DiagnosticsSettingsSection({
     [copyKey],
   );
 
+  const handleExportSupportBundle = useCallback(async () => {
+    setExportingBundle(true);
+    try {
+      const res = await hubFetch('/api/system/support-bundle');
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errBody?.error || t('settings.diagnostics.exportSupportBundleError'));
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get('content-disposition') ?? '';
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const filename = filenameMatch?.[1]?.trim() || 'hi0-support-bundle.json';
+
+      if (typeof document !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const objectUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        window.setTimeout(() => {
+          URL.revokeObjectURL(objectUrl);
+        }, 1000);
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : t('settings.diagnostics.exportSupportBundleError');
+      announce(message, {
+        politeness: 'assertive',
+        dedupeKey: 'diagnostics:support-bundle-error',
+      });
+    } finally {
+      setExportingBundle(false);
+    }
+  }, [announce, t]);
+
   const canOpenNativeLogs =
     typeof window !== 'undefined' && typeof window.hi0Native?.openLogsFolder === 'function';
   const fallbackLogPath = resolvePlatformLogPath(report?.platform);
@@ -143,6 +185,19 @@ export function DiagnosticsSettingsSection({
                 </span>
               </Button>
             ) : null}
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={exportingBundle}
+              onClick={() => void handleExportSupportBundle()}
+            >
+              <Download size={13} aria-hidden="true" />
+              <span>
+                {exportingBundle
+                  ? t('settings.diagnostics.exportingSupportBundle')
+                  : t('settings.diagnostics.exportSupportBundle')}
+              </span>
+            </Button>
             <Button
               size="sm"
               variant="primary"
@@ -311,7 +366,7 @@ export function DiagnosticsSettingsSection({
           <button
             type="button"
             className="hi0-macset__row hi0-macset__row--drill"
-            onClick={() => void openUpdateExternalUrl(HI0_ISSUES_URL)}
+            onClick={() => void openUpdateExternalUrl(buildPrefilledIssueUrl(report))}
           >
             <span className="hi0-macset__row-text">
               <span className="hi0-macset__row-title-line">

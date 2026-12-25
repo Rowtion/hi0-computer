@@ -206,7 +206,7 @@ export function resolvePlatformLogPath(platform?: string): string {
     return '~/Library/Logs/Hi0';
   }
   if (normalized === 'win32' || normalized === 'windows' || normalized.includes('win')) {
-    return '%LOCALAPPDATA%\\Hi0Computer\\logs';
+    return '%LOCALAPPDATA%\\Hi0\\logs';
   }
   if (normalized === 'linux' || normalized.includes('linux')) {
     return '~/.local/share/hi0-computer/logs';
@@ -214,7 +214,7 @@ export function resolvePlatformLogPath(platform?: string): string {
   if (typeof navigator !== 'undefined') {
     const ua = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase();
     if (ua.includes('mac')) return '~/Library/Logs/Hi0';
-    if (ua.includes('win')) return '%LOCALAPPDATA%\\Hi0Computer\\logs';
+    if (ua.includes('win')) return '%LOCALAPPDATA%\\Hi0\\logs';
   }
   return '~/.local/share/hi0-computer/logs';
 }
@@ -239,6 +239,182 @@ export function formatDoctorReportText(report: DoctorReport): string {
     if (item.advice) {
       lines.push(`  Advice: ${item.advice}`);
     }
+  }
+
+  return lines.join('\n');
+}
+
+interface PrefilledIssueOptions {
+  setupError?: string | null;
+  title?: string;
+  appVersion?: string;
+  platform?: string;
+  arch?: string;
+  runtimeKind?: string;
+}
+
+interface SetupErrorDiagnosticsInput {
+  errorMessage: string;
+  technicalDetail?: string | null;
+  report?: DoctorReport | null;
+  platform?: string;
+  userAgent?: string;
+}
+
+function sanitizeDiagnosticText(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[REDACTED]:[REDACTED]@')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(hi0_session=)[^\s;,"']{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|hi0_u_[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9._-]{16,}|1\/\/[A-Za-z0-9._-]{24,})/g, '[REDACTED]')
+    .replace(
+      /(\b(?:api[_-]?key|secret|password|passwd|token|access[_-]?token|refresh[_-]?token|session[_-]?token|viewer[_-]?token)["']?\s*[:=]\s*["']?)[^\s"'&,;}\r\n]{6,}/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/\/Users\/[^/\s"']+(?=\/|$)/g, '~')
+    .replace(/\/home\/[^/\s"']+(?=\/|$)/g, '~')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"']+(?=\\|$)/g, '%USERPROFILE%');
+}
+
+const MAX_PREFILLED_ISSUE_URL_LENGTH = 3950;
+const ISSUE_TRUNCATION_SUFFIX = '\n\n...(truncated)';
+
+function resolveBrowserPlatformSummary(explicitPlatform?: string): string {
+  if (explicitPlatform?.trim()) return explicitPlatform.trim();
+  if (typeof navigator !== 'undefined') {
+    const navPlatform = navigator.platform?.trim();
+    if (navPlatform) return navPlatform;
+    const ua = navigator.userAgent?.trim();
+    if (ua) return ua;
+  }
+  return 'unknown';
+}
+
+function buildDefaultIssueTitle(
+  report: DoctorReport | null | undefined,
+  setupError?: string | null,
+): string {
+  const cleanedError = setupError?.trim();
+  if (cleanedError) {
+    const firstLine = cleanedError.split(/\r?\n/, 1)[0]?.trim() ?? '';
+    const snippet = firstLine.length > 72 ? `${firstLine.slice(0, 69)}...` : firstLine;
+    return snippet ? `Setup error: ${snippet}` : 'Setup error during onboarding';
+  }
+  if (report?.version) {
+    return `Bug report: Hi0 Computer v${report.version}`;
+  }
+  return 'Bug report: Hi0 Computer';
+}
+
+/**
+ * Builds a GitHub issue creation URL with URL-encoded `title` and `body`
+ * pre-filled with environment details, doctor summary, and optional setup error,
+ * strictly capped under 4000 characters.
+ */
+export function buildPrefilledIssueUrl(
+  report?: DoctorReport | null,
+  options?: PrefilledIssueOptions,
+): string {
+  const version = report?.version || options?.appVersion || 'unknown';
+  const platform = report?.platform || resolveBrowserPlatformSummary(options?.platform);
+  const arch = report?.arch || options?.arch || 'unknown';
+  const runtimeKind = report?.runtimeKind || options?.runtimeKind || 'unknown';
+  const setupError = sanitizeDiagnosticText(options?.setupError?.trim() || '');
+
+  const rawTitle = sanitizeDiagnosticText(
+    options?.title?.trim() || buildDefaultIssueTitle(report, setupError),
+  ).slice(
+    0,
+    120,
+  );
+
+  const sections: string[] = [
+    '### Environment',
+    `- App version: ${version === 'unknown' ? 'unknown' : `v${version}`}`,
+    `- Platform: ${platform}`,
+    `- Architecture: ${arch}`,
+    `- Runtime backend: ${runtimeKind}`,
+  ];
+
+  if (setupError) {
+    sections.push('', '### Setup Error', '```text', setupError, '```');
+  }
+
+  if (report) {
+    sections.push(
+      '',
+      '### Doctor Summary',
+      '```text',
+      sanitizeDiagnosticText(formatDoctorReportText(report)),
+      '```',
+    );
+  }
+
+  sections.push('', '### Steps to Reproduce', '1. ');
+
+  const fullBody = sections.join('\n');
+
+  const encodeUrl = (bodyText: string): string => {
+    const url = new URL(HI0_ISSUES_URL);
+    url.searchParams.set('title', rawTitle);
+    url.searchParams.set('body', bodyText);
+    return url.toString();
+  };
+
+  const fullUrl = encodeUrl(fullBody);
+  if (fullUrl.length <= MAX_PREFILLED_ISSUE_URL_LENGTH) {
+    return fullUrl;
+  }
+
+  // Binary search the maximum body prefix whose encoded URL stays within the cap.
+  let lo = 0;
+  let hi = fullBody.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${fullBody.slice(0, mid)}${ISSUE_TRUNCATION_SUFFIX}`;
+    if (encodeUrl(candidate).length <= MAX_PREFILLED_ISSUE_URL_LENGTH) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const trimmed = lo > 0 ? `${fullBody.slice(0, lo)}${ISSUE_TRUNCATION_SUFFIX}` : '';
+  return encodeUrl(trimmed);
+}
+
+/**
+ * Formats onboarding setup error diagnostics, combining the setup error with
+ * `formatDoctorReportText` when `/api/system/doctor` succeeds, or falling back
+ * to browser platform metadata when doctor is unavailable.
+ */
+export function formatSetupErrorDiagnostics(input: SetupErrorDiagnosticsInput): string {
+  const safeError = sanitizeDiagnosticText(input.errorMessage.trim()) || 'Unknown setup error';
+  const lines: string[] = [
+    'Hi0 Computer Setup Diagnostics',
+    `Error: ${safeError}`,
+  ];
+
+  const detail = sanitizeDiagnosticText(input.technicalDetail?.trim() || '');
+  if (detail && detail !== safeError) {
+    lines.push('', 'Technical Details:', detail);
+  }
+
+  if (input.report) {
+    lines.push('', sanitizeDiagnosticText(formatDoctorReportText(input.report)));
+  } else {
+    const platform = resolveBrowserPlatformSummary(input.platform);
+    const ua =
+      input.userAgent?.trim() ||
+      (typeof navigator !== 'undefined' ? navigator.userAgent?.trim() : '');
+    lines.push(
+      '',
+      `Platform: ${platform}`,
+      ...(ua ? [`User Agent: ${ua}`] : []),
+      `Logs Path: ${resolvePlatformLogPath(input.platform)}`,
+      'Diagnostics: /api/system/doctor unavailable',
+    );
   }
 
   return lines.join('\n');

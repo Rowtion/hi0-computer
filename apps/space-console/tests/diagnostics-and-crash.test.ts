@@ -3,8 +3,10 @@ import test from 'node:test';
 import { t } from '../src/i18n/index.js';
 import { formatCrashDetails } from '../src/lib/crash-report.js';
 import {
+  buildPrefilledIssueUrl,
   extractAdviceCommands,
   formatDoctorReportText,
+  formatSetupErrorDiagnostics,
   HI0_DOCS_URL,
   HI0_ISSUES_URL,
   localizeDoctorCheck,
@@ -36,8 +38,8 @@ test('extractAdviceCommands parses backticked and fallback CLI commands', () => 
 test('resolvePlatformLogPath maps macOS, Windows, and Linux platforms cleanly', () => {
   assert.equal(resolvePlatformLogPath('darwin'), '~/Library/Logs/Hi0');
   assert.equal(resolvePlatformLogPath('macos'), '~/Library/Logs/Hi0');
-  assert.equal(resolvePlatformLogPath('win32'), '%LOCALAPPDATA%\\Hi0Computer\\logs');
-  assert.equal(resolvePlatformLogPath('windows'), '%LOCALAPPDATA%\\Hi0Computer\\logs');
+  assert.equal(resolvePlatformLogPath('win32'), '%LOCALAPPDATA%\\Hi0\\logs');
+  assert.equal(resolvePlatformLogPath('windows'), '%LOCALAPPDATA%\\Hi0\\logs');
   assert.equal(resolvePlatformLogPath('linux'), '~/.local/share/hi0-computer/logs');
 });
 
@@ -197,4 +199,104 @@ test('localizeDoctorCheck translates all five doctor checks in zh-Hans/en, prese
     detail: 'Some future detail',
     advice: 'Run `hi0 doctor`',
   });
+});
+
+test('buildPrefilledIssueUrl encodes title/body with environment details and caps URL under 4000 chars', () => {
+  const report: DoctorReport = {
+    ok: false,
+    version: '0.4.0',
+    platform: 'darwin',
+    arch: 'arm64',
+    runtimeKind: 'apple-container',
+    hubUrl: 'http://127.0.0.1:1108',
+    checks: [
+      {
+        id: 'vm-runtime',
+        label: 'VM Runtime (Apple container)',
+        status: 'fail',
+        detail: 'container daemon not running & needs start',
+        advice: 'Run `container system start`',
+      },
+    ],
+  };
+
+  const urlStr = buildPrefilledIssueUrl(report, {
+    setupError: 'Bootstrap failed: exit=1 & timeout',
+  });
+  assert.ok(urlStr.startsWith(`${HI0_ISSUES_URL}?`));
+  assert.ok(urlStr.length < 4000);
+
+  const parsed = new URL(urlStr);
+  assert.equal(parsed.origin + parsed.pathname, HI0_ISSUES_URL);
+  assert.equal(
+    parsed.searchParams.get('title'),
+    'Setup error: Bootstrap failed: exit=1 & timeout',
+  );
+  const body = parsed.searchParams.get('body') ?? '';
+  assert.match(body, /App version: v0\.4\.0/);
+  assert.match(body, /Platform: darwin/);
+  assert.match(body, /Architecture: arm64/);
+  assert.match(body, /Runtime backend: apple-container/);
+  assert.match(body, /Bootstrap failed: exit=1 & timeout/);
+  assert.match(body, /\[FAIL\] VM Runtime \(Apple container\)/);
+
+  // Fallback when doctor report is unavailable
+  const fallbackUrl = buildPrefilledIssueUrl(null, {
+    setupError: 'Hub unreachable',
+    platform: 'linux',
+  });
+  const parsedFallback = new URL(fallbackUrl);
+  assert.match(parsedFallback.searchParams.get('body') ?? '', /Platform: linux/);
+  assert.match(parsedFallback.searchParams.get('body') ?? '', /Hub unreachable/);
+
+  // Extremely long setup error + checks must still stay strictly under 4000 chars
+  const hugeError = `Error: ${'x=1&y=2\n'.repeat(1200)}`;
+  const cappedUrl = buildPrefilledIssueUrl(report, { setupError: hugeError });
+  assert.ok(cappedUrl.length < 4000, `Expected capped URL < 4000, got ${cappedUrl.length}`);
+  const cappedBody = new URL(cappedUrl).searchParams.get('body') ?? '';
+  assert.match(cappedBody, /\.\.\.\(truncated\)$/);
+});
+
+test('formatSetupErrorDiagnostics combines doctor report when available and falls back cleanly', () => {
+  const report: DoctorReport = {
+    ok: false,
+    version: '0.4.0',
+    platform: 'linux',
+    arch: 'x64',
+    runtimeKind: 'docker',
+    hubUrl: 'http://127.0.0.1:1108',
+    checks: [
+      {
+        id: 'vm-runtime',
+        label: 'VM Runtime (docker)',
+        status: 'fail',
+        detail: 'docker daemon not reachable',
+      },
+    ],
+  };
+
+  const withReport = formatSetupErrorDiagnostics({
+    errorMessage: 'Desktop startup failed.',
+    technicalDetail: 'ECONNREFUSED 127.0.0.1:1108',
+    report,
+  });
+  assert.match(withReport, /Hi0 Computer Setup Diagnostics/);
+  assert.match(withReport, /Error: Desktop startup failed\./);
+  assert.match(withReport, /Technical Details:\nECONNREFUSED 127\.0\.0\.1:1108/);
+  assert.match(withReport, /Hi0 Computer Diagnostics Report/);
+  assert.match(withReport, /\[FAIL\] VM Runtime \(docker\): docker daemon not reachable/);
+
+  const withoutReport = formatSetupErrorDiagnostics({
+    errorMessage: 'Desktop startup failed.',
+    technicalDetail: 'Timed out waiting for Hub',
+    report: null,
+    platform: 'darwin',
+    userAgent: 'Hi0Test/1.0',
+  });
+  assert.match(withoutReport, /Error: Desktop startup failed\./);
+  assert.match(withoutReport, /Technical Details:\nTimed out waiting for Hub/);
+  assert.match(withoutReport, /Platform: darwin/);
+  assert.match(withoutReport, /User Agent: Hi0Test\/1\.0/);
+  assert.match(withoutReport, /Logs Path: ~\/Library\/Logs\/Hi0/);
+  assert.match(withoutReport, /\/api\/system\/doctor unavailable/);
 });

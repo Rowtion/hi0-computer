@@ -1,14 +1,18 @@
 import { execFile } from 'node:child_process';
 import {
+  closeSync,
   createReadStream,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
+  readSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
 import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
@@ -22,7 +26,8 @@ import type {
   NetworkEgressMode,
   NetworkEgressPolicy,
 } from '../network-egress.js';
-import { openExternalUrlOnHost } from '../platform.js';
+import { openExternalUrlOnHost, resolvePlatformLogsDir } from '../platform.js';
+import { redactSecretText, redactStructuredValue } from '../redaction.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import type { ShadowCompositor } from '../shadow-compositor.js';
 import type { SpaceConfigManager, SpaceState } from '../space-config.js';
@@ -43,6 +48,107 @@ import type { VmStatus } from '../vm-driver.js';
 const execFileAsync = promisify(execFile);
 
 const MAX_WALLPAPER_BYTES = 35 * 1024 * 1024;
+const DOCTOR_TIMEOUT_MS = 12_000;
+const SUPPORT_BUNDLE_LOG_FILES = ['hi0-shell.log', 'hi0-hub.log'] as const;
+const MAX_SUPPORT_LOG_TAIL_BYTES = 64 * 1024;
+
+interface SupportBundleLogEntry {
+  file: string;
+  available: boolean;
+  truncated?: boolean;
+  bytesRead?: number;
+  totalBytes?: number;
+  tail: string | null;
+  note?: string;
+}
+
+function anonymizeSupportBundleText(text: string, homeDir?: string): string {
+  let out = redactSecretText(text);
+  const candidateHomes = [homeDir?.trim(), homedir().trim()].filter(
+    (h): h is string => Boolean(h && h.length > 1 && h !== '/'),
+  );
+  for (const h of candidateHomes) {
+    const clean = h.replace(/[\\/]+$/, '');
+    if (clean.length > 1) {
+      out = out.split(clean).join('~');
+    }
+  }
+  out = out
+    .replace(/\/Users\/[^/\s"']+(?=\/|$)/g, '~')
+    .replace(/\/home\/[^/\s"']+(?=\/|$)/g, '~')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"']+(?=\\|$)/g, '%USERPROFILE%');
+  return out;
+}
+
+function readRedactedLogTail(
+  logsDir: string,
+  fileName: string,
+  homeDir?: string,
+): SupportBundleLogEntry {
+  const filePath = join(logsDir, fileName);
+  let fd: number | null = null;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) {
+      return {
+        file: fileName,
+        available: false,
+        tail: null,
+        note: `${fileName} is not a regular file`,
+      };
+    }
+    const totalBytes = st.size;
+    const readLen = Math.min(totalBytes, MAX_SUPPORT_LOG_TAIL_BYTES);
+    const startOffset = Math.max(0, totalBytes - readLen);
+    const truncated = startOffset > 0;
+    let rawText = '';
+    if (readLen > 0) {
+      fd = openSync(filePath, 'r');
+      const buf = Buffer.allocUnsafe(readLen);
+      let filled = 0;
+      while (filled < readLen) {
+        const n = readSync(fd, buf, filled, readLen - filled, startOffset + filled);
+        if (n <= 0) break;
+        filled += n;
+      }
+      rawText = buf.subarray(0, filled).toString('utf8');
+      if (truncated) {
+        const firstNewline = rawText.indexOf('\n');
+        if (firstNewline >= 0 && firstNewline < rawText.length - 1) {
+          rawText = rawText.slice(firstNewline + 1);
+        }
+      }
+    }
+    return {
+      file: fileName,
+      available: true,
+      truncated,
+      bytesRead: readLen,
+      totalBytes,
+      tail: anonymizeSupportBundleText(rawText, homeDir),
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const note =
+      code === 'ENOENT'
+        ? `${fileName} not found in logs directory`
+        : `${fileName} unavailable (${code || 'read error'})`;
+    return {
+      file: fileName,
+      available: false,
+      tail: null,
+      note,
+    };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+}
 const WALLPAPER_MIME_BY_EXT: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -357,6 +463,7 @@ export function createSystemRouteHandler(deps: {
   checkForUpdate?: typeof checkForHi0Update;
   runDoctor?: typeof runDoctor;
   getDoctorDeps?: () => Hi0CliDeps;
+  logsDir?: string | null;
   egressProxy: HostEgressProxy | null;
   spaceConfig: SpaceConfigManager | null;
   bootstrap?: RuntimeBootstrapManager;
@@ -639,13 +746,12 @@ export function createSystemRouteHandler(deps: {
       return true;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/system/doctor') {
-      const DOCTOR_TIMEOUT_MS = 12_000;
+    const executeDoctorWithTimeout = async () => {
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
         const doctorFn = deps.runDoctor ?? runDoctor;
         const doctorDeps = deps.getDoctorDeps?.() ?? {};
-        const report = await Promise.race([
+        return await Promise.race([
           doctorFn(doctorDeps),
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
@@ -653,13 +759,57 @@ export function createSystemRouteHandler(deps: {
             }, DOCTOR_TIMEOUT_MS);
           }),
         ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    if (req.method === 'GET' && url.pathname === '/api/system/doctor') {
+      try {
+        const report = await executeDoctorWithTimeout();
         deps.sendJson(res, 200, report);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const status = msg.includes('timed out') ? 504 : 500;
         deps.sendJson(res, status, { ok: false, error: msg });
-      } finally {
-        if (timer) clearTimeout(timer);
+      }
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/system/support-bundle') {
+      try {
+        const doctorDeps = deps.getDoctorDeps?.() ?? {};
+        const report = await executeDoctorWithTimeout();
+        const logsDir =
+          deps.logsDir ?? resolvePlatformLogsDir({ homeDir: doctorDeps.homeDir });
+        const logs: Record<string, SupportBundleLogEntry> = {};
+        for (const fileName of SUPPORT_BUNDLE_LOG_FILES) {
+          logs[fileName] = readRedactedLogTail(logsDir, fileName, doctorDeps.homeDir);
+        }
+        const generatedAt = new Date().toISOString();
+        const fileTimestamp = generatedAt.replace(/[:.]/g, '-');
+        const bundle = {
+          ok: true,
+          schemaVersion: 1,
+          generatedAt,
+          redacted: true,
+          doctor: redactStructuredValue(report, {
+            sensitiveKeyPattern: /(?:token|secret|password|passwd|api[_-]?key|authorization|cookie)/i,
+            scrubString: (val) => anonymizeSupportBundleText(val, doctorDeps.homeDir),
+          }),
+          logs,
+        };
+        const payload = `${JSON.stringify(bundle, null, 2)}\n`;
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="hi0-support-bundle-${fileTimestamp}.json"`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(payload);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = msg.includes('timed out') ? 504 : 500;
+        deps.sendJson(res, status, { ok: false, error: redactSecretText(msg) });
       }
       return true;
     }
