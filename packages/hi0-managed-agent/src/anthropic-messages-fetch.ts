@@ -864,7 +864,16 @@ function translateAnthropicSseStream(
     streamOptions.streamIdleTimeoutMs !== undefined
       ? Math.max(0, streamOptions.streamIdleTimeoutMs)
       : DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS;
-  const safeUrl = streamOptions.urlForLog ?? 'anthropic:/v1/messages';
+  const safeUrl = streamOptions.urlForLog
+    ? sanitizeUrlForLog(streamOptions.urlForLog)
+    : 'anthropic:/v1/messages';
+  const emitStreamDiagnostic = (event: ResilientFetchDiagnosticEvent) => {
+    try {
+      streamOptions.onDiagnostic?.(event);
+    } catch {
+      // Ignore diagnostic hook errors.
+    }
+  };
 
   let messageId = `chatcmpl_${Date.now()}`;
   let model = fallbackModel;
@@ -872,6 +881,7 @@ function translateAnthropicSseStream(
   let emittedRole = false;
   let nextToolCallIndex = 0;
   let stopReason: string | null = null;
+  let sawMessageStop = false;
   let finalized = false;
 
   let inputTokens = 0;
@@ -969,12 +979,31 @@ function translateAnthropicSseStream(
   ) => {
     const trimmed = rawData.trim();
     if (!trimmed || trimmed === '[DONE]') return;
-    let payload: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      payload = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      return;
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      const parseMessage = err instanceof Error ? err.message : String(err);
+      emitStreamDiagnostic({
+        type: 'json_parse_error',
+        url: safeUrl,
+        status: 200,
+        error: parseMessage,
+        bodyLength: trimmed.length,
+      });
+      throw new Error(`Invalid JSON in Anthropic SSE frame: ${parseMessage}`);
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      emitStreamDiagnostic({
+        type: 'json_parse_error',
+        url: safeUrl,
+        status: 200,
+        error: 'Expected JSON object payload',
+        bodyLength: trimmed.length,
+      });
+      throw new Error('Invalid JSON object in Anthropic SSE frame');
+    }
+    const payload = parsed as Record<string, unknown>;
 
     const type = typeof payload.type === 'string' ? payload.type : eventType;
     if (type === 'ping') return;
@@ -1167,6 +1196,20 @@ function translateAnthropicSseStream(
     }
 
     if (type === 'message_stop') {
+      sawMessageStop = true;
+      if (activeBlocks.size > 0) {
+        const openBlockCount = activeBlocks.size;
+        emitStreamDiagnostic({
+          type: 'stream_truncated',
+          url: safeUrl,
+          reason: 'message_stop_with_open_content_blocks',
+          openBlockCount,
+          sawMessageStop: true,
+        });
+        throw new Error(
+          `Anthropic SSE stream received message_stop with ${openBlockCount} unclosed content block(s)`,
+        );
+      }
       finalizeMessage(controller);
     }
   };
@@ -1226,20 +1269,36 @@ function translateAnthropicSseStream(
           signal: streamOptions.signal,
           label: safeUrl,
           onTimeout: () => {
-            try {
-              streamOptions.onDiagnostic?.({
-                type: 'stream_idle_timeout',
-                url: safeUrl,
-                timeoutMs: idleTimeoutMs,
-              });
-            } catch {
-              // Ignore diagnostic hook errors.
-            }
+            emitStreamDiagnostic({
+              type: 'stream_idle_timeout',
+              url: safeUrl,
+              timeoutMs: idleTimeoutMs,
+            });
           },
         });
         if (done) {
           buffer += decoder.decode();
           drainLines(true, controller);
+          if (!sawMessageStop || activeBlocks.size > 0) {
+            const openBlockCount = activeBlocks.size;
+            const reason = !sawMessageStop
+              ? openBlockCount > 0
+                ? 'eof_before_message_stop_with_open_blocks'
+                : 'eof_before_message_stop'
+              : 'eof_with_open_content_blocks';
+            emitStreamDiagnostic({
+              type: 'stream_truncated',
+              url: safeUrl,
+              reason,
+              openBlockCount,
+              sawMessageStop,
+            });
+            throw new Error(
+              !sawMessageStop
+                ? `Anthropic SSE stream ended prematurely before message_stop (${openBlockCount} open content block(s))`
+                : `Anthropic SSE stream ended with ${openBlockCount} unclosed content block(s)`,
+            );
+          }
           finalizeMessage(controller);
           controller.close();
           return;
