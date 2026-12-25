@@ -774,6 +774,11 @@ export function createMcpRuntime(options: {
     invalidateCdpSnapshots,
   } = snapshotStore;
 
+  let unsubscribeHostBrowserNavigation: (() => void) | undefined =
+    hostBrowser?.subscribeNavigation?.((event) => {
+      invalidateCdpSnapshots(event.targetId);
+    });
+
   let atspiAppsCache: { commitSeq: number; fetchedAt: number; apps: AtspiAppInfo[] } | null = null;
   const ATSPI_APPS_CACHE_TTL_MS = 500;
 
@@ -1046,24 +1051,65 @@ export function createMcpRuntime(options: {
       isolatedWorlds.delete(initialKey);
     }
     const cdp = await requireCdp();
-    const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
-      'Page.getFrameTree',
-      {},
-      targetId,
-      cdpPort,
-    ).catch(() => null);
-    const frameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+    let frameId: string | undefined;
+    let resolvedTid: string | null | undefined = targetId;
+    let usedTrackedFrameId = false;
+    if (cdpPort === undefined && hostBrowser?.getMainFrameId) {
+      const useHostBrowser = await resolveUseHostBrowserForCdp(cdpPort, targetId);
+      if (useHostBrowser) {
+        const trackedFrameId = hostBrowser.getMainFrameId(targetId);
+        if (trackedFrameId) {
+          frameId = trackedFrameId;
+          usedTrackedFrameId = true;
+          if (!resolvedTid) {
+            resolvedTid = hostBrowser.getActiveTabId?.() ?? undefined;
+          }
+        }
+      }
+    }
+    if (!frameId) {
+      const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
+        'Page.getFrameTree',
+        {},
+        targetId,
+        cdpPort,
+      ).catch(() => null);
+      frameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+      resolvedTid = ft?.targetId ?? targetId;
+    }
     if (!frameId || typeof frameId !== 'string') {
       return null;
     }
-    const resolvedTid = ft?.targetId ?? targetId;
-    const iw = await cdp<{ executionContextId?: number }>(
+    let iw = await cdp<{ executionContextId?: number }>(
       'Page.createIsolatedWorld',
       { frameId, worldName: 'hi0_isolated' },
       resolvedTid ?? undefined,
       cdpPort,
     ).catch(() => null);
-    const contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    let contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    if (
+      usedTrackedFrameId &&
+      (typeof contextId !== 'number' || !Number.isFinite(contextId) || contextId <= 0)
+    ) {
+      const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
+        'Page.getFrameTree',
+        {},
+        targetId,
+        cdpPort,
+      ).catch(() => null);
+      const fallbackFrameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+      if (!fallbackFrameId || typeof fallbackFrameId !== 'string') {
+        return null;
+      }
+      resolvedTid = ft?.targetId ?? targetId;
+      iw = await cdp<{ executionContextId?: number }>(
+        'Page.createIsolatedWorld',
+        { frameId: fallbackFrameId, worldName: 'hi0_isolated' },
+        resolvedTid ?? undefined,
+        cdpPort,
+      ).catch(() => null);
+      contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    }
     if (typeof contextId !== 'number' || !Number.isFinite(contextId) || contextId <= 0) {
       return null;
     }
@@ -4769,6 +4815,13 @@ export function createMcpRuntime(options: {
   }
 
   function close(): void {
+    const unsub = unsubscribeHostBrowserNavigation;
+    unsubscribeHostBrowserNavigation = undefined;
+    try {
+      unsub?.();
+    } catch {
+      // Ignore cleanup errors
+    }
     shellJobManager.close();
   }
 
