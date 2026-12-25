@@ -209,7 +209,7 @@
   "onboarding.os.handoffOpeningClient": "Opening…",
   "onboarding.os.handoffContinueDesktop": "Continue to Desktop",
   "onboarding.os.geminiKeyGateTitle": "Wake your Hi0",
-  "onboarding.os.geminiKeyGateSubtitle": "Hi0 is a full-stack Google Gemini AI app. Enter your Gemini API key, or connect another agent to use it as an isolated computer.",
+  "onboarding.os.geminiKeyGateSubtitle": "Choose an AI provider to wake Hi0 — use Gemini for built-in live voice, connect Anthropic, OpenAI, or local models like Ollama, or attach an external MCP agent.",
   "onboarding.os.geminiKeyPlaceholder": "Paste your Gemini API key (AIzaSy…)",
   "onboarding.os.geminiKeyVerifyCta": "Continue",
   "onboarding.os.geminiKeyAlreadyConfigured": "Gemini API key verified",

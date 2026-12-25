@@ -3347,3 +3347,179 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
 
   resetManagedAgentStoreForTest();
 });
+
+test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyless local Ollama, and persisted Skip for now', async () => {
+  const { I18nProvider, setLocale } = await import('../src/i18n');
+  const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
+  const { OnboardingByokBrainForm } = await import('../src/onboarding/OnboardingByokBrainForm');
+  const {
+    refreshManagedStatus,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS } = await import('../src/managed-agent/types');
+
+  resetManagedAgentStoreForTest();
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  // Reset managed store to unconfigured first-run state
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: false,
+        config: {
+          activeProvider: 'gemini',
+          model: 'auto',
+          effortMode: 'auto_fast',
+          hasApiKey: false,
+          configuredProviders: {},
+          customProfiles: [],
+        },
+        presets: DEFAULT_MANAGED_PROVIDER_PRESETS,
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+
+  // 1. First-run Act 0 renders primary providers, expandable secondary providers (including Ollama),
+  //    Gemini voice/silent wake fast path, external MCP link, and visible Skip for now footer action.
+  const firstRunAct0Html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0Onboarding, {
+        open: true,
+        workspaceDir: '',
+        defaultSpaceDir: '/tmp/hi0-first-run',
+        spaceInitialized: false,
+        reconfigureMode: false,
+        initialStep: 'login',
+        onSpaceInitialized: () => undefined,
+        onComplete: () => undefined,
+      }),
+    ),
+  );
+
+  for (const label of [
+    'Gemini',
+    'Anthropic',
+    'OpenAI',
+    'ChatGPT',
+    'More…',
+    'OpenRouter',
+    'DeepSeek',
+    'Ollama',
+    'LM Studio',
+    'Gemini API Key',
+    'Skip for now',
+  ]) {
+    assert.ok(firstRunAct0Html.includes(label), `First-run Act 0 missing "${label}"`);
+  }
+  assert.match(firstRunAct0Html, /data-action="verify-gemini-key"/);
+  assert.match(firstRunAct0Html, /data-action="verify-gemini-key-silent"/);
+  assert.match(firstRunAct0Html, /data-action="open-gemini-guide"/);
+  assert.match(firstRunAct0Html, /data-action="open-external-mcp-flow"/);
+  assert.match(firstRunAct0Html, /data-action="skip-onboarding"/);
+  assert.equal(
+    (firstRunAct0Html.match(/<form\b/g) ?? []).length,
+    1,
+    'Act 0 with Gemini selected must render exactly one <form> (no nested forms)',
+  );
+
+  // 2. Reconfigure mode (from Settings or unconfigured SpiritOrbDock) renders multi-provider view + Back to Desktop without duplicate footer Skip
+  const reconfigureAct0Html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0Onboarding, {
+        open: true,
+        workspaceDir: '/tmp/hi0-space',
+        spaceInitialized: true,
+        reconfigureMode: true,
+        initialStep: 'login',
+        onSpaceInitialized: () => undefined,
+        onComplete: () => undefined,
+        onClose: () => undefined,
+      }),
+    ),
+  );
+  for (const label of ['Gemini', 'Anthropic', 'OpenAI', 'ChatGPT', 'Ollama', 'Back to Desktop']) {
+    assert.ok(reconfigureAct0Html.includes(label), `Reconfigure Act 0 missing "${label}"`);
+  }
+  assert.match(reconfigureAct0Html, /data-action="close-onboarding"/);
+  assert.match(reconfigureAct0Html, /data-action="open-byo-flow"/);
+  assert.doesNotMatch(reconfigureAct0Html, /data-action="skip-onboarding"/);
+
+  // 3. When a local provider (Ollama) is selected in OnboardingByokBrainForm with renderGeminiPanel,
+  //    it renders the Base URL input and Verify & Continue button WITHOUT requiring an API key.
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: {
+          activeProvider: 'ollama',
+          model: 'llama3.2',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          effortMode: 'auto_fast',
+          hasApiKey: false,
+          configuredProviders: {
+            ollama: {
+              provider: 'ollama',
+              model: 'llama3.2',
+              baseUrl: 'http://127.0.0.1:11434/v1',
+              hasApiKey: false,
+            },
+          },
+          customProfiles: [],
+        },
+        presets: DEFAULT_MANAGED_PROVIDER_PRESETS,
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+
+  const ollamaFormHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingByokBrainForm, {
+        active: false,
+        onSavedBrain: () => undefined,
+        renderGeminiPanel: () => React.createElement('div', { 'data-testid': 'gemini-fast-path' }),
+      }),
+    ),
+  );
+  assert.doesNotMatch(ollamaFormHtml, /data-testid="gemini-fast-path"/);
+  assert.match(ollamaFormHtml, /http:\/\/127\.0\.0\.1:11434\/v1/);
+  assert.match(ollamaFormHtml, /data-action="save-onboarding-brain"/);
+  assert.doesNotMatch(ollamaFormHtml, /type="password"/, 'Ollama must not require a cloud API key');
+
+  // 4. App.tsx routes unconfigured SpiritOrbDock directly to multi-provider login setup and strips ?onboarding=1 on complete
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /onOpenAgentSettings=\{\(\) =>\s*managedAgent\.configured \? openSettingsAt\('agent'\) : openOnboardingSetup\('login'\)\s*\}/,
+  );
+  const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
+  assert.ok(onCompleteIdx >= 0);
+  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 700);
+  assert.ok(onCompleteSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
+  assert.ok(onCompleteSlice.includes('stripOnboardingQueryParam'));
+
+  // 5. Hi0Onboarding wires Act 0 non-Gemini saves through directWakeAllowed / abyss silent bootstrap or handleEnterDesktop
+  const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+  const act0SavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
+  assert.ok(act0SavedIdx >= 0);
+  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 900);
+  assert.ok(act0SavedSlice.includes('await awaitAgentChangedRefresh(onAgentChanged)'));
+  assert.ok(act0SavedSlice.includes('!directWakeAllowed'));
+  assert.ok(act0SavedSlice.includes('handleEnterDesktop()'));
+
+  resetManagedAgentStoreForTest();
+});
+

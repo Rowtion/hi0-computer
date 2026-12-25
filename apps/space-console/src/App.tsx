@@ -570,7 +570,6 @@ export function App() {
   });
 
   const [orbObstacleRect, setOrbObstacleRect] = useState<ViewportObstacleBox | null>(null);
-  const [spiritOrbVoiceActive, setSpiritOrbVoiceActive] = useState(false);
   const [hoveredStageUrl, setHoveredStageUrl] = useState<string | null>(null);
   const handleOrbObstacleRectChange = useCallback((next: ViewportObstacleBox | null) => {
     setOrbObstacleRect((prev) => {
@@ -3912,7 +3911,7 @@ export function App() {
         spatialTaskWindow={spatialTaskWindowData}
         onFilesUploaded={handleSpaceFilesUploaded}
         onWindowsChange={handleStageWindowsChange}
-        spiritOrbVoiceActive={spiritOrbVoiceActive}
+        spiritOrbVoiceActive={liveVoiceActive}
       />
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
@@ -4210,7 +4209,6 @@ export function App() {
         requestedStage={orbRequestedStage}
         autoStartVoiceSeq={autoStartVoiceSeq}
         onObstacleRectChange={handleOrbObstacleRectChange}
-        onLiveVoiceActiveChange={setSpiritOrbVoiceActive}
         onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
         liveActivityTail={managedLiveTail}
@@ -4226,7 +4224,9 @@ export function App() {
           setLauncherOpen(false);
           openNativeApp('activity', `managed:${sessionId}`);
         }}
-        onOpenAgentSettings={() => openSettingsAt('agent')}
+        onOpenAgentSettings={() =>
+          managedAgent.configured ? openSettingsAt('agent') : openOnboardingSetup('login')
+        }
         onOpenSystemSettings={() => setSettingsOpen(true)}
       />
       </SurfaceErrorBoundary>
@@ -4902,6 +4902,21 @@ export function App() {
                   localStorage.setItem('hi0.onboarding.v1.done', 'true');
                 } catch {
                   // Ignore
+                }
+                void hubFetch('/api/space/voice-bootstrap/complete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ completedAt: new Date().toISOString() }),
+                }).catch(() => null);
+                if (typeof window !== 'undefined') {
+                  const cleaned = stripOnboardingQueryParam(window.location.href);
+                  if (cleaned) {
+                    try {
+                      window.history.replaceState(window.history.state, '', cleaned);
+                    } catch {
+                      // Ignore history API restrictions
+                    }
+                  }
                 }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);
