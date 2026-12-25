@@ -1,5 +1,9 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import type { ControlState } from '@hi0/protocol';
+import type {
+  ControlState,
+  RuntimeBootstrapReadiness,
+  RuntimeVmReadiness,
+} from '@hi0/protocol';
 import type { GuestAppInfo } from '../app-catalog';
 import { DEFAULT_GUEST_APPS } from '../app-catalog';
 import { hubFetch } from '../lib/hub-auth';
@@ -220,6 +224,9 @@ let pollTimer: number | null = null;
 let inflight: Promise<HubStatusPayload | null> | null = null;
 let visibilityWired = false;
 let prefsSeeded = false;
+let readinessPushRevision = 0;
+let readyMetadataLoaded = false;
+let pendingPostReadyRefresh = false;
 
 function emit(): void {
   syncAppSliceSnapshot();
@@ -390,8 +397,97 @@ export function setHubControlPatch(patch: {
   emit();
 }
 
-export function applyHubStatusPayload(data: HubStatusPayload): void {
+export function applyHubReadinessPatch(patch: {
+  vm?: RuntimeVmReadiness;
+  bootstrap?: RuntimeBootstrapReadiness;
+}): void {
+  if (!patch.vm && !patch.bootstrap) return;
+  readinessPushRevision += 1;
+
+  const prevWaylandReady = snapshot.waylandReady;
+  const nextVmRunning =
+    patch.vm?.vmRunning !== undefined ? Boolean(patch.vm.vmRunning) : snapshot.vmRunning;
+  const nextWaylandReady =
+    patch.vm?.waylandReady !== undefined ? Boolean(patch.vm.waylandReady) : snapshot.waylandReady;
+  const nextVmLifecycleState: VmLifecycleState =
+    patch.vm?.lifecycleState === 'running' ||
+    patch.vm?.lifecycleState === 'paused' ||
+    patch.vm?.lifecycleState === 'stopped'
+      ? patch.vm.lifecycleState
+      : patch.vm !== undefined
+        ? nextVmRunning
+          ? 'running'
+          : snapshot.vmLifecycleState === 'paused' && patch.vm.vmRunning === false
+            ? 'paused'
+            : 'stopped'
+        : snapshot.vmLifecycleState;
+  const nextBootstrapPhase =
+    patch.bootstrap !== undefined
+      ? typeof patch.bootstrap.phase === 'string'
+        ? patch.bootstrap.phase
+        : null
+      : snapshot.bootstrapPhase;
+
+  let rawIssue: StageBootstrapIssue | null = snapshot.bootstrapIssue;
+  if (nextWaylandReady) {
+    rawIssue = null;
+  } else if (patch.bootstrap !== undefined) {
+    if (patch.bootstrap.phase === 'error' || patch.bootstrap.phase === 'need_container_cli') {
+      rawIssue = {
+        phase: patch.bootstrap.phase,
+        runtimeEngine: snapshot.bootstrapIssue?.runtimeEngine,
+        needsReboot: Boolean(patch.bootstrap.needsReboot),
+        error: patch.bootstrap.error ?? null,
+        errorCode: patch.bootstrap.errorCode ?? null,
+        containerDownloadUrl: snapshot.bootstrapIssue?.containerDownloadUrl,
+      };
+    } else {
+      rawIssue = null;
+    }
+  }
+  const nextBootstrapIssue = shallowEqualBootstrapIssue(snapshot.bootstrapIssue, rawIssue)
+    ? snapshot.bootstrapIssue
+    : rawIssue;
+
+  if (!nextWaylandReady) {
+    readyMetadataLoaded = false;
+  }
+
+  const changed =
+    snapshot.vmRunning !== nextVmRunning ||
+    snapshot.waylandReady !== nextWaylandReady ||
+    snapshot.vmLifecycleState !== nextVmLifecycleState ||
+    snapshot.bootstrapPhase !== nextBootstrapPhase ||
+    snapshot.bootstrapIssue !== nextBootstrapIssue;
+
+  if (changed) {
+    snapshot = {
+      ...snapshot,
+      vmRunning: nextVmRunning,
+      waylandReady: nextWaylandReady,
+      vmLifecycleState: nextVmLifecycleState,
+      bootstrapPhase: nextBootstrapPhase,
+      bootstrapIssue: nextBootstrapIssue,
+    };
+    emit();
+  }
+
+  if (!prevWaylandReady && nextWaylandReady && !readyMetadataLoaded) {
+    if (inflight) {
+      pendingPostReadyRefresh = true;
+    } else {
+      void refreshHubStatus();
+    }
+  }
+}
+
+export function applyHubStatusPayload(
+  data: HubStatusPayload,
+  options?: { readinessRevision?: number },
+): void {
   if (data.ok === false) return;
+  const preservePushedReadiness =
+    options?.readinessRevision !== undefined && options.readinessRevision < readinessPushRevision;
   const vm = data.vm;
   const nextControlState = data.control?.state ?? snapshot.controlState;
   const nextControlLocked =
@@ -407,19 +503,28 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
         ? data.externalTakeoverDeadlineAt
         : null
       : snapshot.externalTakeoverDeadlineAt;
-  const nextVmRunning = vm?.vmRunning !== undefined ? Boolean(vm.vmRunning) : snapshot.vmRunning;
-  const nextWaylandReady =
-    vm?.waylandReady !== undefined ? Boolean(vm.waylandReady) : snapshot.waylandReady;
-  const nextVmLifecycleState: VmLifecycleState =
-    vm?.lifecycleState === 'running' || vm?.lifecycleState === 'paused' || vm?.lifecycleState === 'stopped'
+  const nextVmRunning = preservePushedReadiness
+    ? snapshot.vmRunning
+    : vm?.vmRunning !== undefined
+      ? Boolean(vm.vmRunning)
+      : snapshot.vmRunning;
+  const nextWaylandReady = preservePushedReadiness
+    ? snapshot.waylandReady
+    : vm?.waylandReady !== undefined
+      ? Boolean(vm.waylandReady)
+      : snapshot.waylandReady;
+  const nextVmLifecycleState: VmLifecycleState = preservePushedReadiness
+    ? snapshot.vmLifecycleState
+    : vm?.lifecycleState === 'running' || vm?.lifecycleState === 'paused' || vm?.lifecycleState === 'stopped'
       ? vm.lifecycleState
       : nextVmRunning
         ? 'running'
         : snapshot.vmLifecycleState === 'paused' && vm?.vmRunning === false
           ? 'paused'
           : 'stopped';
-  const nextBootstrapPhase =
-    data.bootstrap !== undefined
+  const nextBootstrapPhase = preservePushedReadiness
+    ? snapshot.bootstrapPhase
+    : data.bootstrap !== undefined
       ? typeof data.bootstrap?.phase === 'string'
         ? data.bootstrap.phase
         : null
@@ -452,19 +557,21 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
   }
   const nextApps = shallowEqualApps(snapshot.apps, candidateApps) ? snapshot.apps : candidateApps;
 
-  const rawIssue: StageBootstrapIssue | null =
-    !nextWaylandReady &&
-    data.bootstrap &&
-    (data.bootstrap.phase === 'error' || data.bootstrap.phase === 'need_container_cli')
-      ? {
-          phase: data.bootstrap.phase,
-          runtimeEngine: data.bootstrap.runtimeEngine,
-          needsReboot: Boolean(data.bootstrap.needsReboot),
-          error: data.bootstrap.error ?? null,
-          errorCode: data.bootstrap.errorCode ?? null,
-          containerDownloadUrl: data.bootstrap.containerDownloadUrl,
-        }
-      : null;
+  const rawIssue: StageBootstrapIssue | null = nextWaylandReady
+    ? null
+    : preservePushedReadiness
+      ? snapshot.bootstrapIssue
+      : data.bootstrap &&
+          (data.bootstrap.phase === 'error' || data.bootstrap.phase === 'need_container_cli')
+        ? {
+            phase: data.bootstrap.phase,
+            runtimeEngine: data.bootstrap.runtimeEngine,
+            needsReboot: Boolean(data.bootstrap.needsReboot),
+            error: data.bootstrap.error ?? null,
+            errorCode: data.bootstrap.errorCode ?? null,
+            containerDownloadUrl: data.bootstrap.containerDownloadUrl,
+          }
+        : null;
   const nextBootstrapIssue = shallowEqualBootstrapIssue(snapshot.bootstrapIssue, rawIssue)
     ? snapshot.bootstrapIssue
     : rawIssue;
@@ -482,6 +589,12 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
   const nextLaunchIssues = shallowEqualLaunchIssues(snapshot.recentLaunchIssues, rawLaunchIssues)
     ? snapshot.recentLaunchIssues
     : rawLaunchIssues;
+
+  if (!preservePushedReadiness) {
+    readyMetadataLoaded = Boolean(vm?.waylandReady);
+  } else if (vm?.waylandReady === true) {
+    readyMetadataLoaded = true;
+  }
 
   const changed =
     !snapshot.loaded ||
@@ -533,13 +646,14 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
 export async function refreshHubStatus(): Promise<HubStatusPayload | null> {
   if (typeof fetch !== 'function') return null;
   if (inflight) return inflight;
+  const requestStartRevision = readinessPushRevision;
   inflight = (async () => {
     try {
       const res = await hubFetch('/api/status');
       if (!res.ok) return null;
       const data = (await res.json()) as HubStatusPayload;
       if (data.ok) {
-        applyHubStatusPayload(data);
+        applyHubStatusPayload(data, { readinessRevision: requestStartRevision });
         return data;
       }
       return null;
@@ -547,6 +661,10 @@ export async function refreshHubStatus(): Promise<HubStatusPayload | null> {
       return null;
     } finally {
       inflight = null;
+      if (pendingPostReadyRefresh) {
+        pendingPostReadyRefresh = false;
+        void refreshHubStatus();
+      }
     }
   })();
   return inflight;

@@ -95,6 +95,8 @@ export const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
 const VALID_EFFORT_MODES = new Set<string>(MANAGED_EFFORT_MODES);
 const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
 const VALID_TASK_PRIORITIES = new Set<string>(MANAGED_TASK_PRIORITIES);
+const FTS5_ROWID_MIGRATION_KEY = 'fts5_rowid_seq_version';
+const FTS5_ROWID_MIGRATION_VERSION = '1';
 
 const PRIORITY_ORDER_SQL =
   "CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END";
@@ -712,8 +714,40 @@ export class ManagedSessionStore {
 
   private backfillMessageSearchIndex(): void {
     if (!this.fts5Enabled) return;
+
+    if (this.getSetting(FTS5_ROWID_MIGRATION_KEY) !== FTS5_ROWID_MIGRATION_VERSION) {
+      this.runInSavepoint(() => {
+        this.db.exec('DELETE FROM managed_messages_fts');
+        const allMessages = this.db
+          .prepare(
+            `SELECT seq, session_id, role, text, created_at
+             FROM managed_messages
+             WHERE is_sidecar = 0
+             ORDER BY seq ASC`,
+          )
+          .all() as Array<{
+          seq: number;
+          session_id: string;
+          role: string;
+          text: string;
+          created_at: number;
+        }>;
+        const insertFts = this.db.prepare(
+          `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of allMessages) {
+          const indexed = tokenizeForCjkFts(row.text);
+          if (!indexed) continue;
+          insertFts.run(row.seq, indexed, row.seq, row.session_id, row.role, row.created_at);
+        }
+        this.setSetting(FTS5_ROWID_MIGRATION_KEY, FTS5_ROWID_MIGRATION_VERSION);
+      });
+      return;
+    }
+
     const maxRow = this.db
-      .prepare('SELECT COALESCE(MAX(CAST(message_seq AS INTEGER)), 0) AS max_seq FROM managed_messages_fts')
+      .prepare('SELECT COALESCE(MAX(rowid), 0) AS max_seq FROM managed_messages_fts')
       .get() as { max_seq?: number } | undefined;
     const maxIndexedSeq = typeof maxRow?.max_seq === 'number' ? maxRow.max_seq : 0;
     const pending = this.db
@@ -734,13 +768,13 @@ export class ManagedSessionStore {
 
     this.runInSavepoint(() => {
       const insertFts = this.db.prepare(
-        `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       );
       for (const row of pending) {
         const indexed = tokenizeForCjkFts(row.text);
         if (!indexed) continue;
-        insertFts.run(indexed, row.seq, row.session_id, row.role, row.created_at);
+        insertFts.run(row.seq, indexed, row.seq, row.session_id, row.role, row.created_at);
       }
     });
   }
@@ -2518,7 +2552,11 @@ export class ManagedSessionStore {
       }
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
       if (this.fts5Enabled) {
-        this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
+        this.db
+          .prepare(
+            'DELETE FROM managed_messages_fts WHERE rowid IN (SELECT seq FROM managed_messages WHERE session_id = ?)',
+          )
+          .run(sessionId);
       }
       const res = this.db.prepare('DELETE FROM managed_sessions WHERE id = ?').run(sessionId);
       if (this.getSetting('active_session_id') === sessionId) {
@@ -2643,12 +2681,13 @@ export class ManagedSessionStore {
       if (!isSidecar && this.fts5Enabled) {
         const indexed = tokenizeForCjkFts(safeText);
         if (indexed) {
+          const msgSeq = Number(insertRes.lastInsertRowid);
           this.db
             .prepare(
-              `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
-               VALUES (?, ?, ?, ?, ?)`,
+              `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
             )
-            .run(indexed, Number(insertRes.lastInsertRowid), input.sessionId, input.role, now);
+            .run(msgSeq, indexed, msgSeq, input.sessionId, input.role, now);
         }
       }
 
@@ -2759,15 +2798,22 @@ export class ManagedSessionStore {
         );
 
       if (patch.text !== undefined && !existing.is_sidecar && this.fts5Enabled) {
-        this.db.prepare('DELETE FROM managed_messages_fts WHERE message_seq = ?').run(existing.seq);
+        this.db.prepare('DELETE FROM managed_messages_fts WHERE rowid = ?').run(existing.seq);
         const indexed = tokenizeForCjkFts(nextText);
         if (indexed) {
           this.db
             .prepare(
-              `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
-               VALUES (?, ?, ?, ?, ?)`,
+              `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
             )
-            .run(indexed, existing.seq, existing.session_id, existing.role, existing.created_at);
+            .run(
+              existing.seq,
+              indexed,
+              existing.seq,
+              existing.session_id,
+              existing.role,
+              existing.created_at,
+            );
         }
       }
 
@@ -3157,7 +3203,7 @@ export class ManagedSessionStore {
           .prepare(
             `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
              FROM managed_messages_fts f
-             JOIN managed_messages m ON m.seq = CAST(f.message_seq AS INTEGER)
+             JOIN managed_messages m ON m.seq = f.rowid
              LEFT JOIN managed_sessions s ON s.id = m.session_id
              WHERE ${clauses.join(' AND ')}
              ORDER BY bm25(managed_messages_fts) ASC, m.seq DESC
