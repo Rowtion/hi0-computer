@@ -1025,7 +1025,10 @@ export function ZeroSpiritOrb({
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const hostSize = rootRef.current?.clientWidth || 62;
       const scale = renderScaleRef.current;
-      const targetPx = Math.max(92, Math.min(640, Math.round(hostSize * scale * 1.86 * dpr)));
+      // 384px exceeds 2x Retina native resolution for a 2.5x scaled 62px orb (310 physical px)
+      // while cutting multi-FBM fragment shader load by 64% vs 640x640 during awakening.
+      const maxBackingPx = scale > 1.05 ? 384 : 640;
+      const targetPx = Math.max(92, Math.min(maxBackingPx, Math.round(hostSize * scale * 1.86 * dpr)));
       if (canvas.width !== targetPx || canvas.height !== targetPx) {
         canvas.width = targetPx;
         canvas.height = targetPx;
@@ -1763,7 +1766,9 @@ export function ZeroSpiritOrb({
           ref={shadowGroupRef}
           className="zero-orb__eyes-shadow"
           filter={`url(#${filterId})`}
-          style={{ opacity: isDormantInitial ? 0 : FLOAT_DEPTH }}
+          style={{
+            opacity: isDormantInitial ? 0 : normalizedRenderScale > 1.2 ? 0.24 : FLOAT_DEPTH,
+          }}
         >
           <rect
             ref={shRectLRef}
