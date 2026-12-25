@@ -174,6 +174,7 @@ import {
 import {
   APPLE_CONTAINER_RELEASES_URL,
   type RuntimeBootstrapManager,
+  type RuntimeBootstrapPhase,
   type RuntimeBootstrapSnapshot,
 } from './runtime-bootstrap.js';
 import { ShadowCompositor } from './shadow-compositor.js';
@@ -386,6 +387,7 @@ export type VmController = McpVmController & {
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
+  isPaused?: () => boolean;
   getCachedVmRunning?: () => boolean | undefined;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
@@ -5220,7 +5222,37 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
-  void getOrCreateCodeModeDispatcher()?.warmup();
+  const initialBootstrapSnapshot = options.bootstrap?.getSnapshot?.() ?? null;
+  const isVmPausedForWarmup = (snapshot?: RuntimeBootstrapSnapshot | null): boolean =>
+    Boolean(snapshot?.vmPaused) || Boolean(options.vm?.isPaused?.());
+
+  const shouldWarmupCodeModeImmediately =
+    !options.vm ||
+    options.vm.localMode === true ||
+    (!isVmPausedForWarmup(initialBootstrapSnapshot) &&
+      (options.initialVmRunning === true ||
+        (initialBootstrapSnapshot?.phase === 'ready' && initialBootstrapSnapshot.ready === true)));
+
+  if (shouldWarmupCodeModeImmediately) {
+    void getOrCreateCodeModeDispatcher()?.warmup();
+  }
+
+  let unsubscribeBootstrapWarmup: (() => void) | null = null;
+  if (options.bootstrap && typeof options.bootstrap.subscribe === 'function') {
+    let lastBootstrapPhase: RuntimeBootstrapPhase | null = initialBootstrapSnapshot?.phase ?? null;
+    unsubscribeBootstrapWarmup = options.bootstrap.subscribe((snapshot) => {
+      const prevPhase = lastBootstrapPhase;
+      lastBootstrapPhase = snapshot.phase;
+      if (
+        prevPhase !== 'ready' &&
+        snapshot.phase === 'ready' &&
+        snapshot.ready === true &&
+        !isVmPausedForWarmup(snapshot)
+      ) {
+        void getOrCreateCodeModeDispatcher()?.warmup();
+      }
+    });
+  }
 
   let closePromise: Promise<void> | null = null;
 
@@ -5251,6 +5283,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
             { name: 'workspacePreview.close', run: () => workspacePreview.close() },
             { name: 'egressProxy.stop', run: () => egressProxy.stop() },
+            {
+              name: 'bootstrapWarmup.unsubscribe',
+              run: () => {
+                unsubscribeBootstrapWarmup?.();
+                unsubscribeBootstrapWarmup = null;
+              },
+            },
             { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
             { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
             { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },

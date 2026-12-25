@@ -2504,3 +2504,97 @@ test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 red
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('RuntimeBootstrapManager.subscribe supports multiple listeners, unsubscribe, onChange, error isolation, and vmPaused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-sub-'));
+  let failEnsureRunning = false;
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      if (failEnsureRunning) {
+        return { vmRunning: false, waylandReady: false };
+      }
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+
+  try {
+    const onChangePhases: string[] = [];
+    const listenerAPhases: string[] = [];
+    const listenerCPhases: string[] = [];
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      onChange: (snap) => {
+        onChangePhases.push(snap.phase);
+      },
+    });
+
+    const unsubA = mgr.subscribe((snap) => {
+      listenerAPhases.push(snap.phase);
+    });
+    const unsubThrowing = mgr.subscribe(() => {
+      throw new Error('subscriber failure should be isolated');
+    });
+    let unsubC: (() => void) | null = null;
+    unsubC = mgr.subscribe((snap) => {
+      listenerCPhases.push(snap.phase);
+      if (snap.phase === 'checking') {
+        unsubC?.();
+      }
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(snap.vmPaused, false);
+    assert.equal(onChangePhases.at(-1), 'ready');
+    assert.deepEqual(listenerAPhases, onChangePhases);
+    assert.deepEqual(listenerCPhases, ['checking']);
+
+    unsubA();
+    unsubThrowing();
+
+    const countBeforeReset = listenerAPhases.length;
+    mgr.resetToIdle();
+    assert.equal(listenerAPhases.length, countBeforeReset, 'Unsubscribed listener must not fire');
+    assert.equal(onChangePhases.at(-1), 'idle', 'Constructor onChange must continue firing');
+
+    // Verify reconcileVmStatus sets vmPaused=true for paused VM and vmPaused=false for running VM
+    failEnsureRunning = true;
+    const errSnap = await mgr.start();
+    assert.equal(errSnap.phase, 'error');
+    assert.equal(errSnap.errorCode, 'VM_START_FAILED');
+
+    const observedPaused: Array<{ phase: string; vmPaused?: boolean }> = [];
+    const unsubPaused = mgr.subscribe((s) => {
+      observedPaused.push({ phase: s.phase, vmPaused: s.vmPaused });
+    });
+    mgr.reconcileVmStatus({ vmRunning: false, waylandReady: false, lifecycleState: 'paused' });
+    assert.equal(mgr.getSnapshot().phase, 'ready');
+    assert.equal(mgr.getSnapshot().vmPaused, true);
+    assert.deepEqual(observedPaused, [{ phase: 'ready', vmPaused: true }]);
+
+    // Drop back to error, then reconcile as unpaused running VM
+    mgr.reconcileVmStatus({ vmRunning: false, waylandReady: false });
+    assert.equal(mgr.getSnapshot().phase, 'error');
+    assert.equal(mgr.getSnapshot().vmPaused, false);
+
+    mgr.reconcileVmStatus({ vmRunning: true, waylandReady: true, lifecycleState: 'running' });
+    assert.equal(mgr.getSnapshot().phase, 'ready');
+    assert.equal(mgr.getSnapshot().vmPaused, false);
+    assert.deepEqual(observedPaused.at(-1), { phase: 'ready', vmPaused: false });
+    unsubPaused();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
