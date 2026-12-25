@@ -17,16 +17,12 @@ Design highlights:
 
 from __future__ import annotations
 
-import argparse
 import base64
 import contextlib
-import ctypes
-import ctypes.util
 import hashlib
 import json
 import os
 import selectors
-import shutil
 import signal
 import socket
 import struct
@@ -36,7 +32,10 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    import ctypes
 
 DEFAULT_AUDIO_HOST = "0.0.0.0"
 DEFAULT_AUDIO_PORT = 48082
@@ -69,6 +68,24 @@ OPUS_SIGNAL_MUSIC = 3002
 def _log(msg: str) -> None:
     sys.stderr.write(f"[hi0-audio] {msg}\n")
     sys.stderr.flush()
+
+
+def _which(name: str) -> str | None:
+    """Lightweight POSIX PATH lookup avoiding eager shutil import."""
+    if not name:
+        return None
+    if os.sep in name:
+        return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
+    path_env = os.environ.get("PATH")
+    if path_env is None:
+        path_env = os.defpath
+    if not path_env:
+        return None
+    for directory in path_env.split(os.pathsep):
+        candidate = os.path.join(directory or ".", name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def pack_audio_frame(
@@ -158,8 +175,19 @@ class LibOpusEncoder:
         channels: int = DEFAULT_CHANNELS,
         bitrate: int = DEFAULT_BITRATE_BPS,
     ) -> None:
-        lib_name = ctypes.util.find_library("opus") or "libopus.so.0"
-        self._lib = ctypes.CDLL(lib_name)
+        import ctypes
+
+        try:
+            self._lib = ctypes.CDLL("libopus.so.0")
+        except OSError:
+            import ctypes.util
+
+            lib_name = ctypes.util.find_library("opus")
+            if not lib_name:
+                raise
+            self._lib = ctypes.CDLL(lib_name)
+
+        self._create_string_buffer = ctypes.create_string_buffer
         self._lib.opus_encoder_create.argtypes = [
             ctypes.c_int32,
             ctypes.c_int,
@@ -210,7 +238,7 @@ class LibOpusEncoder:
         expected = frame_size * self._channels * 2
         if len(pcm) < expected:
             pcm = pcm + b"\x00" * (expected - len(pcm))
-        pcm_buf = ctypes.create_string_buffer(pcm[:expected], expected)
+        pcm_buf = self._create_string_buffer(pcm[:expected], expected)
         nbytes = int(
             self._lib.opus_encode(
                 self._state,
@@ -442,6 +470,8 @@ class DesktopAudioStreamer:
         client_send_queue_size: int = DEFAULT_CLIENT_SEND_QUEUE_SIZE,
         ws_frame_timeout: float = DEFAULT_WS_FRAME_TIMEOUT_S,
         capture_read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
+        sink_setup_max_wait_sec: float = 10.0,
+        sink_setup_retry_sec: float = 0.25,
     ) -> None:
         self.host = host
         self.port = port
@@ -454,6 +484,8 @@ class DesktopAudioStreamer:
         self._client_send_queue_size = max(1, client_send_queue_size)
         self._ws_frame_timeout_s = max(0.1, ws_frame_timeout)
         self._capture_read_timeout_s = max(0.05, capture_read_timeout)
+        self._sink_setup_max_wait_sec = sink_setup_max_wait_sec
+        self._sink_setup_retry_sec = sink_setup_retry_sec
         self._encoder_factory = encoder_factory or (
             lambda: LibOpusEncoder(sample_rate=sample_rate, channels=channels)
         )
@@ -471,6 +503,9 @@ class DesktopAudioStreamer:
         self._clients: set[_WsClient] = set()
         self._has_clients_event = threading.Event()
         self._capture_active = threading.Event()
+        self._default_sink_ensured = threading.Event()
+        self._sink_lock = threading.Lock()
+        self._sink_init_thread: threading.Thread | None = None
         self._server_sock: socket.socket | None = None
         self._bound_port: int = port
         self._capture_thread: threading.Thread | None = None
@@ -678,6 +713,38 @@ class DesktopAudioStreamer:
         finally:
             self._remove_client(client)
 
+    def _ensure_default_sink_once(self) -> bool:
+        if self._default_sink_ensured.is_set():
+            return True
+        with self._sink_lock:
+            if self._default_sink_ensured.is_set():
+                return True
+            if ensure_default_virtual_sink(self.sink_name):
+                self._default_sink_ensured.set()
+                return True
+            return False
+
+    def _start_sink_setup(self) -> threading.Thread:
+        def _worker() -> None:
+            deadline = time.monotonic() + self._sink_setup_max_wait_sec
+            while not self._stop_event.is_set():
+                if self._ensure_default_sink_once():
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                step = min(self._sink_setup_retry_sec, remaining)
+                if self._stop_event.wait(step):
+                    return
+
+        thread = threading.Thread(
+            target=_worker,
+            name="hi0-audio-sink-init",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
     def _capture_loop(self) -> None:
         start_monotonic = time.monotonic()
         while not self._stop_event.is_set():
@@ -685,6 +752,9 @@ class DesktopAudioStreamer:
                 continue
             if self._stop_event.is_set() or self.client_count == 0:
                 continue
+
+            if not self._default_sink_ensured.is_set():
+                self._ensure_default_sink_once()
 
             encoder: OpusEncoderProtocol | None = None
             capture: CaptureStreamProtocol | None = None
@@ -751,6 +821,8 @@ class DesktopAudioStreamer:
         self._server_sock = srv
         self._bound_port = int(srv.getsockname()[1])
 
+        self._sink_init_thread = self._start_sink_setup()
+
         self._capture_thread = threading.Thread(
             target=self._capture_loop,
             name="hi0-audio-capture",
@@ -815,12 +887,14 @@ class DesktopAudioStreamer:
             accept_thread.join(timeout=2.0)
             if self._capture_thread is not None:
                 self._capture_thread.join(timeout=2.0)
+            if self._sink_init_thread is not None:
+                self._sink_init_thread.join(timeout=1.0)
         return 0
 
 
 def ensure_default_virtual_sink(sink_name: str = DEFAULT_SINK_NAME) -> bool:
     """Best-effort ensure the virtual sink is marked default in WirePlumber/PipeWire."""
-    wpctl = shutil.which("wpctl")
+    wpctl = _which("wpctl")
     if not wpctl:
         return False
     try:
@@ -851,29 +925,71 @@ def ensure_default_virtual_sink(sink_name: str = DEFAULT_SINK_NAME) -> bool:
     return False
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Hi0 guest PipeWire Opus audio WebSocket streamer"
-    )
-    parser.add_argument(
-        "--host",
-        default=os.environ.get("HI0_AUDIO_HOST", DEFAULT_AUDIO_HOST),
-        help="Bind host address (default: 0.0.0.0)",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("HI0_AUDIO_PORT", str(DEFAULT_AUDIO_PORT))),
-        help="TCP port for audio WebSocket server (default: 48082)",
-    )
-    parser.add_argument(
-        "--sink",
-        default=os.environ.get("HI0_AUDIO_SINK", DEFAULT_SINK_NAME),
-        help="PipeWire virtual sink name (default: hi0_virtual_sink)",
-    )
-    args = parser.parse_args(argv)
+class _AudioStreamerArgs:
+    __slots__ = ("host", "port", "sink")
 
-    ensure_default_virtual_sink(args.sink)
+    def __init__(self) -> None:
+        self.host: str = os.environ.get("HI0_AUDIO_HOST", DEFAULT_AUDIO_HOST)
+        self.port: int = int(os.environ.get("HI0_AUDIO_PORT", str(DEFAULT_AUDIO_PORT)))
+        self.sink: str = os.environ.get("HI0_AUDIO_SINK", DEFAULT_SINK_NAME)
+
+
+_HELP_TEXT = """usage: audio_streamer.py [-h] [--host HOST] [--port PORT] [--sink SINK]
+
+Hi0 guest PipeWire Opus audio WebSocket streamer
+
+options:
+  -h, --help   show this help message and exit
+  --host HOST  Bind host address (default: 0.0.0.0)
+  --port PORT  TCP port for audio WebSocket server (default: 48082)
+  --sink SINK  PipeWire virtual sink name (default: hi0_virtual_sink)
+"""
+
+
+def _parse_args(argv: list[str] | None = None) -> _AudioStreamerArgs:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    args = _AudioStreamerArgs()
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        token = tokens[idx]
+        if token in ("-h", "--help"):
+            sys.stdout.write(_HELP_TEXT)
+            raise SystemExit(0)
+        if "=" in token and token.startswith("--"):
+            flag, value = token.split("=", 1)
+            idx += 1
+        elif token.startswith("--"):
+            flag = token
+            if idx + 1 >= total:
+                sys.stderr.write(f"error: argument {flag}: expected one argument\n")
+                raise SystemExit(2)
+            value = tokens[idx + 1]
+            idx += 2
+        else:
+            sys.stderr.write(f"error: unrecognized arguments: {token}\n")
+            raise SystemExit(2)
+
+        if flag == "--host":
+            args.host = value
+        elif flag == "--port":
+            try:
+                args.port = int(value)
+            except ValueError:
+                sys.stderr.write(
+                    f"error: argument {flag}: invalid int value: {value!r}\n"
+                )
+                raise SystemExit(2) from None
+        elif flag == "--sink":
+            args.sink = value
+        else:
+            sys.stderr.write(f"error: unrecognized arguments: {flag}\n")
+            raise SystemExit(2)
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
     streamer = DesktopAudioStreamer(host=args.host, port=args.port, sink_name=args.sink)
 
     def _handle_signal(_signum: int, _frame: object) -> None:
