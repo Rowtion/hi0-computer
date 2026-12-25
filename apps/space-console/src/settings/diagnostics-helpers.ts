@@ -160,8 +160,9 @@ export interface DoctorReport {
   };
 }
 
-export const HI0_DOCS_URL = 'https://hi0.app';
-export const HI0_ISSUES_URL = 'https://github.com/Rowtion/hi0-computer/issues/new';
+import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-links';
+
+export { HI0_DOCS_URL, HI0_ISSUES_URL };
 
 const INLINE_BACKTICK_RE = /`([^`\r\n]+)`/g;
 const KNOWN_CLI_FALLBACK_RE =

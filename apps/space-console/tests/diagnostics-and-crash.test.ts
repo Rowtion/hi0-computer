@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { t } from '../src/i18n/index.js';
+import { loadI18nNamespace, t } from '../src/i18n/index.js';
 import { formatCrashDetails } from '../src/lib/crash-report.js';
 import {
   buildPrefilledIssueUrl,
@@ -103,7 +103,11 @@ test('formatCrashDetails formats version, locale, error message, and trimmed sta
   assert.match(text, /Component Stack:\n {4}at SettingsModal/);
 });
 
-test('localizeDoctorCheck translates all five doctor checks in zh-Hans/en, preserves CLI commands, and falls back on unknown codes', () => {
+test('localizeDoctorCheck translates all five doctor checks in zh-Hans/en, preserves CLI commands, and falls back on unknown codes', async () => {
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const sampleChecks: DoctorCheckItem[] = [
     {
       id: 'node-version',

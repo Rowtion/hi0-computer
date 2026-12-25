@@ -44,7 +44,7 @@ import {
   useInAppUpdater,
   type Hi0UpdateInfo,
 } from '../lib/use-in-app-updater';
-import { useI18n, type LocaleId, type MessageKey } from '../i18n';
+import { useI18n, useI18nNamespace, type LocaleId, type MessageKey } from '../i18n';
 import {
   useOrbDefaultInteraction,
   usePreferredLiveVoice,
@@ -230,6 +230,7 @@ export function SettingsModal({
   onUninstalled,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales, formatDate } = useI18n();
+  useI18nNamespace('settings');
   const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
   const preferredVoice = usePreferredLiveVoice();

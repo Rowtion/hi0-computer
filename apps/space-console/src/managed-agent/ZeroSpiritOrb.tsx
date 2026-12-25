@@ -6,7 +6,7 @@ import {
   resolveThemeAwareOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
-import type { LiveVoiceLevelChannel } from './useLiveDuplexVoice';
+import type { LiveVoiceLevelChannel } from './live-voice-preferences';
 
 export type ZeroOrbState =
   | 'dormant'

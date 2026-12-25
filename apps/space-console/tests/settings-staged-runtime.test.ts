@@ -49,8 +49,10 @@ function makeBootstrapSnapshot(
 
 test('SettingsModal displays staged runtime update banner when stagedUpdateReady is true and hides it when false', async () => {
   const { SettingsModal } = await import('../src/settings/SettingsModal');
-  const { I18nProvider } = await import('../src/i18n');
+  const { I18nProvider, loadI18nNamespace } = await import('../src/i18n');
   const { LiveAnnouncerProvider } = await import('../src/ui');
+
+  await loadI18nNamespace('settings', 'en');
 
   const renderModal = (initialBootstrapSnapshot: RuntimeBootstrapSnapshot) =>
     renderToStaticMarkup(

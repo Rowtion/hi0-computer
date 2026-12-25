@@ -7,11 +7,13 @@
 
 import {
   cleanStateKey,
+  createStreamingHi0UiCompiler,
   type Hi0UiDocument,
   type Hi0UiNode,
   type Hi0UiStateMap,
   type Hi0UiStateValue,
 } from '@hi0/protocol/intelligent-ui';
+import { registerHi0UiCompiler } from './hi0-ui-compiler-registry';
 
 export * from '@hi0/protocol/intelligent-ui';
 
@@ -333,3 +335,8 @@ export function classifyHi0UiDocumentSize(
 export function resetHi0UiStateStoreForTest(): void {
   stateScopes.clear();
 }
+
+registerHi0UiCompiler({
+  createStreamingHi0UiCompiler,
+  resolveInlineHi0UiScopeKey,
+});
