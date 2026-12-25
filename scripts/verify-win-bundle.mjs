@@ -366,6 +366,6 @@ export async function verifyWindowsEmbeddedCliBoot({
       child.kill('SIGKILL');
       await waitForChildExit(child, 2000);
     }
-    rmSync(tmpRoot, { recursive: true, force: true });
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
