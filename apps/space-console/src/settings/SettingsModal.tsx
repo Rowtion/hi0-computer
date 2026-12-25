@@ -419,7 +419,16 @@ export function SettingsModal({
         onEscapeKeyDown={(ev) => ev.preventDefault()}
         onPointerDownOutside={(ev) => {
           const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
-          if (target?.closest?.('.hi0-overlay-drag-strip')) {
+          if (
+            target?.closest?.('.hi0-overlay-drag-strip') ||
+            target?.closest?.('.hi0-stmp__popover')
+          ) {
+            ev.preventDefault();
+          }
+        }}
+        onInteractOutside={(ev) => {
+          const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
+          if (target?.closest?.('.hi0-stmp__popover')) {
             ev.preventDefault();
           }
         }}

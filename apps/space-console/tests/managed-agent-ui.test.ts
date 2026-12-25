@@ -1064,8 +1064,15 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   );
   assert.match(settingsCardsHtml, /Live Duplex Voice/);
   assert.match(settingsCardsHtml, /Active/);
-  assert.match(settingsCardsHtml, /Change/);
+  assert.match(settingsCardsHtml, /Add provider/);
+  assert.match(settingsCardsHtml, /data-action="stage-model-trigger"/);
+  assert.match(settingsCardsHtml, />Auto</);
+  assert.match(settingsCardsHtml, />Standard</);
+  assert.match(settingsCardsHtml, />Deep</);
   assert.match(settingsCardsHtml, /data-action="open-onboarding-byok"/);
+  assert.doesNotMatch(settingsCardsHtml, /data-action="open-onboarding-models"/);
+  assert.match(settingsCardsHtml, /data-action="update-gemini-voice-key"/);
+  assert.match(settingsCardsHtml, /data-action="remove-gemini-voice-key"/);
   assert.match(settingsCardsHtml, /data-action="use-provider"/);
   assert.match(settingsCardsHtml, /data-action="test-provider"/);
   assert.match(settingsCardsHtml, /data-action="remove-provider"/);
@@ -3008,3 +3015,179 @@ test('Hi0BrowserWindow and SpiritOrbDock obey React Rules of Hooks with zero hoo
     }
   }
 });
+
+test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover within viewport, and Settings exposes single-provider and Gemini Voice controls inline', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+  const { computeStagePopoverPosition } = await import('../src/managed-agent/StageModelPopover');
+  const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');
+  const {
+    refreshManagedStatus,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  // 1. Viewport clamping helper keeps popover within bounds for right-docked header, bottom trigger, and narrow viewports
+  const rightDockedPos = computeStagePopoverPosition({
+    triggerRect: { left: 1080, right: 1210, top: 64, bottom: 88 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    preferredPlacement: 'bottom',
+  });
+  assert.equal(rightDockedPos.hAlign, 'right');
+  assert.equal(rightDockedPos.placement, 'bottom');
+  assert.ok(rightDockedPos.left >= 12);
+  assert.ok(rightDockedPos.left + rightDockedPos.width <= 1280 - 12);
+  assert.ok((rightDockedPos.top ?? 0) >= 12);
+
+  const bottomEdgePos = computeStagePopoverPosition({
+    triggerRect: { left: 400, right: 540, top: 730, bottom: 754 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    preferredPlacement: 'bottom',
+  });
+  assert.equal(bottomEdgePos.placement, 'top');
+  assert.ok((bottomEdgePos.bottom ?? 0) >= 12);
+
+  const narrowPos = computeStagePopoverPosition({
+    triggerRect: { left: 260, right: 360, top: 50, bottom: 74 },
+    viewportWidth: 380,
+    viewportHeight: 640,
+    preferredPlacement: 'bottom',
+  });
+  assert.ok(narrowPos.left >= 12);
+  assert.ok(narrowPos.left + narrowPos.width <= 380 - 12);
+
+  // 2. Single-provider setup in store
+  const singleProviderConfig = {
+    activeProvider: 'anthropic' as const,
+    model: 'claude-sonnet-5-5',
+    baseUrl: 'https://api.anthropic.com/v1',
+    effortMode: 'medium' as const,
+    hasApiKey: true,
+    oauthConnected: false,
+    configuredProviders: {
+      anthropic: {
+        model: 'claude-sonnet-5-5',
+        baseUrl: 'https://api.anthropic.com/v1',
+        hasApiKey: true,
+        oauthConnected: false,
+        lastLatencyMs: 142,
+      },
+    },
+  };
+
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: singleProviderConfig,
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200 },
+    ),
+  );
+
+  // 3. SpiritOrbDock panel stage mounts StageModelPopover trigger when configured
+  const panelConfiguredHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'panel',
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(panelConfiguredHtml, /hi0-spirit-panel__header/);
+  assert.match(panelConfiguredHtml, /data-action="stage-model-trigger"/);
+  assert.match(panelConfiguredHtml, /claude-sonnet-5-5/);
+
+  // 4. SpiritOrbDock panel stage omits StageModelPopover when unconfigured
+  const panelUnconfiguredHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: false,
+      initialStage: 'panel',
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.doesNotMatch(panelUnconfiguredHtml, /data-action="stage-model-trigger"/);
+
+  // 5. AgentModelsSettingsSection renders single connected provider card with Test & Remove + inline model & effort controls
+  const singleSettingsHtml = renderToStaticMarkup(
+    React.createElement(AgentModelsSettingsSection, {
+      active: false,
+    }),
+  );
+  assert.match(singleSettingsHtml, /data-action="stage-model-trigger"/);
+  assert.match(singleSettingsHtml, /claude-sonnet-5-5/);
+  assert.match(singleSettingsHtml, />Auto</);
+  assert.match(singleSettingsHtml, />Standard</);
+  assert.match(singleSettingsHtml, />Deep</);
+  assert.match(singleSettingsHtml, /Add provider/);
+  assert.match(singleSettingsHtml, /data-action="open-onboarding-byok"/);
+  assert.doesNotMatch(singleSettingsHtml, /data-action="open-onboarding-models"/);
+  assert.match(singleSettingsHtml, /data-provider-id="anthropic"/);
+  assert.match(singleSettingsHtml, /api\.anthropic\.com/);
+  assert.match(singleSettingsHtml, /142 ms/);
+  assert.match(singleSettingsHtml, /data-action="test-provider"/);
+  assert.match(singleSettingsHtml, /data-action="remove-provider"/);
+  assert.match(singleSettingsHtml, />Remove</);
+  assert.doesNotMatch(singleSettingsHtml, /data-action="update-gemini-voice-key"/);
+
+  // 6. AgentModelsSettingsSection with geminiVoiceReady renders Update key and Remove actions alongside Ready
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: {
+          ...singleProviderConfig,
+          configuredProviders: {
+            ...singleProviderConfig.configuredProviders,
+            gemini: {
+              model: 'gemini-4-carbon',
+              baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+              hasApiKey: true,
+              oauthConnected: false,
+            },
+          },
+        },
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200 },
+    ),
+  );
+  const voiceReadySettingsHtml = renderToStaticMarkup(
+    React.createElement(AgentModelsSettingsSection, {
+      active: false,
+    }),
+  );
+  assert.match(voiceReadySettingsHtml, />Ready</);
+  assert.match(voiceReadySettingsHtml, /data-action="update-gemini-voice-key"/);
+  assert.match(voiceReadySettingsHtml, />Update key</);
+  assert.match(voiceReadySettingsHtml, /data-action="remove-gemini-voice-key"/);
+
+  resetManagedAgentStoreForTest();
+});
+
