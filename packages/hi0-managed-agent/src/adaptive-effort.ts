@@ -14,6 +14,8 @@ export interface ResolveAdaptiveEffortInput {
   promptText: string;
   /** True for background / unwatched runs (uses `effort: 'high'`). */
   background?: boolean;
+  /** Number of attached input images on this turn. */
+  imageCount?: number;
 }
 
 const COMPLEX_PROMPT_PATTERNS: readonly RegExp[] = [
@@ -30,6 +32,19 @@ export function isComplexEngineeringPrompt(promptText: string): boolean {
     return true;
   }
   return COMPLEX_PROMPT_PATTERNS.some((re) => re.test(trimmed));
+}
+
+function isSimpleGeminiPrompt(promptText: string, imageCount = 0): boolean {
+  if (imageCount > 0) return false;
+  const trimmed = promptText.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 240 || trimmed.split(/\r?\n/).length > 4) {
+    return false;
+  }
+  if (/```/.test(trimmed)) {
+    return false;
+  }
+  return !isComplexEngineeringPrompt(trimmed);
 }
 
 export function isUnsupportedModelCapabilityCode(code: unknown): code is
@@ -95,14 +110,15 @@ export class AdaptiveEffortPolicy {
       desiredEffort = input.effortMode;
     } else if (input.background) {
       desiredEffort = 'high';
+    } else if (sessionState.escalated || sessionState.consecutiveToolErrors >= 2) {
+      desiredEffort = input.providerId === 'gemini' ? 'medium' : 'high';
     } else if (input.providerId === 'gemini') {
       // On Google `/v1beta/interactions`, `thinking_level: "high"` (or `'default'`) causes 25-33s
-      // silent stalls before tool-call JSON finishes streaming, especially on quick script retries.
-      // Keep foreground `auto_fast` Gemini turns at `'medium'` (users who explicitly want `'high'`
-      // can pick `effortMode: 'high'` or run in background).
-      desiredEffort = 'medium';
-    } else if (sessionState.escalated || sessionState.consecutiveToolErrors >= 2) {
-      desiredEffort = 'high';
+      // silent stalls before tool-call JSON finishes streaming. Use `'low'` for brief, simple
+      // non-image foreground prompts and `'medium'` for complex, image, or escalated prompts (never `'high'` in foreground `auto_fast`).
+      desiredEffort = isSimpleGeminiPrompt(input.promptText, input.imageCount ?? 0)
+        ? 'low'
+        : 'medium';
     } else if (isComplexEngineeringPrompt(input.promptText)) {
       desiredEffort = 'medium';
     } else {

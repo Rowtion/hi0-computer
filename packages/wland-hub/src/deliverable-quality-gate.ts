@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { redactSecretText } from './redaction.js';
 
@@ -48,7 +48,7 @@ export async function verifyDeliverableFileBeforePresent(
   const label = options?.relOrDisplayPath || absPath;
   let size = 0;
   try {
-    const st = statSync(absPath);
+    const st = await stat(absPath);
     if (st.isDirectory()) {
       return { ok: false, reason: `Deliverable path is a directory: ${label}` };
     }
@@ -79,7 +79,7 @@ export async function verifyDeliverableFileBeforePresent(
 
   let raw = '';
   try {
-    raw = readFileSync(absPath, 'utf8');
+    raw = await readFile(absPath, 'utf8');
   } catch {
     return { ok: true };
   }

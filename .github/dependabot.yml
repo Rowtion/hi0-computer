@@ -22,10 +22,17 @@ updates:
     commit-message:
       prefix: "chore"
     ignore:
-      # Keep @types/node aligned with the pinned/bundled Node.js 22.14.0 runtime (.node-version).
+      # Keep @types/node aligned with the pinned/bundled Node.js 22.15.0 runtime (.node-version).
       - dependency-name: "@types/node"
         versions:
           - ">= 23.0.0"
+      # Vite 8 switches from Rollup to Rolldown and requires a dedicated vite.config.ts manualChunks migration.
+      - dependency-name: "vite"
+        versions:
+          - ">= 8.0.0"
+      - dependency-name: "@vitejs/plugin-react"
+        versions:
+          - ">= 6.0.0"
     groups:
       vite-stack:
         patterns:

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import * as net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
+import { AudioMux } from '../src/audio-mux.ts';
 import { createHubServer } from '../src/server.ts';
 
 function connectExpectStatus(
@@ -143,5 +145,270 @@ test('/ws/audio forwards binary Opus frames and disconnects upstream when all vi
   } finally {
     await hub.close();
     await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+  }
+});
+
+test('/ws/audio suppresses consecutive redundant FLAG_SILENCE frames and resumes on sound', async () => {
+  const upstreamWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+  const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+
+  const makeFrame = (seq: number, flags: number, payload: number[]) => {
+    const buf = Buffer.alloc(16 + payload.length);
+    buf.write('HI0A', 0, 'ascii');
+    buf.writeUInt8(1, 4); // version
+    buf.writeUInt8(1, 5); // desktop channel
+    buf.writeUInt8(1, 6); // opus codec
+    buf.writeUInt8(flags, 7);
+    buf.writeUInt32BE(seq, 8);
+    buf.writeUInt32BE(seq * 20, 12);
+    Buffer.from(payload).copy(buf, 16);
+    return buf;
+  };
+
+  const f1Sound = makeFrame(1, 0x00, [0xaa, 0x01]);
+  const f2Silence = makeFrame(2, 0x01, []);
+  const f3SilenceDup = makeFrame(3, 0x01, []);
+  const f4SilenceDup = makeFrame(4, 0x01, [0x00]);
+  const f5SoundResume = makeFrame(5, 0x00, [0xbb, 0x02]);
+
+  upstreamWss.on('connection', (sock) => {
+    sock.send(f1Sound, { binary: true });
+    sock.send(f2Silence, { binary: true });
+    sock.send(f3SilenceDup, { binary: true });
+    sock.send(f4SilenceDup, { binary: true });
+    sock.send(f5SoundResume, { binary: true });
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    upstreamAudioWsUrl: `ws://127.0.0.1:${upstreamPort}/ws`,
+  });
+
+  try {
+    const wsUrl = `${hub.url.replace('http', 'ws')}/ws/audio?sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const viewer = new WebSocket(wsUrl);
+    viewer.binaryType = 'nodebuffer';
+
+    const receivedSeqs: Array<{ seq: number; flags: number }> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for filtered frames')), 3000);
+      viewer.on('message', (data, isBinary) => {
+        if (!isBinary) return;
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+        receivedSeqs.push({ seq: buf.readUInt32BE(8), flags: buf.readUInt8(7) });
+        if (receivedSeqs.length === 3) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      viewer.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    // Give a brief moment to verify no extra suppressed frames arrive
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(receivedSeqs, [
+      { seq: 1, flags: 0x00 },
+      { seq: 2, flags: 0x01 },
+      { seq: 5, flags: 0x00 },
+    ]);
+    viewer.close();
+  } finally {
+    await hub.close();
+    await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+  }
+});
+
+async function waitForAudioCondition(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for AudioMux condition`);
+    }
+    await new Promise<void>((r) => setTimeout(r, 10));
+  }
+}
+
+test('AudioMux enforces handshakeTimeout against a stalled upstream TCP server', async () => {
+  let closedServerSockets = 0;
+  const acceptedSockets: net.Socket[] = [];
+  const stalledServer = net.createServer((socket) => {
+    acceptedSockets.push(socket);
+    socket.resume();
+    socket.once('close', () => {
+      closedServerSockets += 1;
+    });
+  });
+  await new Promise<void>((r) => stalledServer.listen(0, '127.0.0.1', r));
+  const stalledPort = (stalledServer.address() as AddressInfo).port;
+
+  const mux = new AudioMux({
+    upstreamWsUrl: `ws://127.0.0.1:${stalledPort}/ws`,
+    handshakeTimeoutMs: 80,
+  });
+
+  const frontWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as AddressInfo).port;
+  frontWss.on('connection', (ws) => mux.attachViewer(ws));
+
+  const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+  try {
+    await new Promise<void>((resolve) => viewer.once('open', resolve));
+    const t0 = Date.now();
+    await waitForAudioCondition(() => closedServerSockets >= 1, 1500);
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 1500, `AudioMux handshake timeout should abort promptly, took ${elapsedMs}ms`);
+    assert.equal(mux.hasUpstreamConnection, false, 'Timed-out upstream must not remain connected');
+  } finally {
+    viewer.terminate();
+    mux.close();
+    for (const s of acceptedSockets) s.destroy();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => stalledServer.close(() => r()));
+  }
+});
+
+test('AudioMux clears stale lastConfigText across disconnect and reconnect', async () => {
+  let upstreamSockets: WebSocket[] = [];
+  let sendConfigOnConnect = true;
+  let currentConfig = JSON.stringify({ type: 'audio.config', codec: 'opus', sampleRate: 48000 });
+
+  const upstreamWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => upstreamWss.once('listening', r));
+  const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+
+  upstreamWss.on('connection', (sock) => {
+    upstreamSockets.push(sock);
+    if (sendConfigOnConnect) {
+      sock.send(currentConfig);
+    }
+  });
+
+  const mux = new AudioMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upstreamPort}/ws`,
+  });
+
+  const frontWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as AddressInfo).port;
+  frontWss.on('connection', (ws) => mux.attachViewer(ws));
+
+  const viewer1 = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+  let viewer2: WebSocket | null = null;
+  let viewer3: WebSocket | null = null;
+  try {
+    // 1. Viewer 1 receives initial config v1
+    const v1Config = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for v1 config')), 2000);
+      viewer1.once('message', (d) => {
+        clearTimeout(timer);
+        resolve(d.toString('utf8'));
+      });
+    });
+    assert.equal(JSON.parse(v1Config).sampleRate, 48000);
+
+    // 2. Upstream drops (onUpstreamDown) -> lastConfigText must be cleared
+    sendConfigOnConnect = false;
+    upstreamSockets[0]!.terminate();
+    await waitForAudioCondition(() => !mux.hasUpstreamConnection);
+
+    // Attach viewer 2 while upstream is down / before fresh config arrives -> must NOT receive stale v1 config
+    const v2Messages: string[] = [];
+    viewer2 = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    viewer2.on('message', (d) => v2Messages.push(d.toString('utf8')));
+    await new Promise<void>((resolve) => viewer2!.once('open', resolve));
+    await new Promise<void>((r) => setTimeout(r, 80));
+    assert.deepEqual(v2Messages, [], 'Late-joining viewer must not receive stale config after onUpstreamDown');
+
+    // 3. After upstream reconnects and sends fresh config v2, viewers receive v2
+    await waitForAudioCondition(() => upstreamSockets.length >= 2);
+    currentConfig = JSON.stringify({ type: 'audio.config', codec: 'opus', sampleRate: 24000 });
+    upstreamSockets[1]!.send(currentConfig);
+    await waitForAudioCondition(() => v2Messages.length >= 1);
+    assert.equal(JSON.parse(v2Messages[0]!).sampleRate, 24000);
+
+    // 4. All viewers disconnect (disconnectUpstream) -> lastConfigText must also be cleared
+    viewer1.close();
+    viewer2.close();
+    await waitForAudioCondition(() => mux.viewerCount === 0 && !mux.hasUpstreamConnection);
+
+    const v3Messages: string[] = [];
+    viewer3 = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    viewer3.on('message', (d) => v3Messages.push(d.toString('utf8')));
+    await new Promise<void>((resolve) => viewer3!.once('open', resolve));
+    await new Promise<void>((r) => setTimeout(r, 80));
+    assert.deepEqual(v3Messages, [], 'Viewer joining after disconnectUpstream must not receive stale config');
+  } finally {
+    viewer1.terminate();
+    viewer2?.terminate();
+    viewer3?.terminate();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => upstreamWss.close(() => r()));
+  }
+});
+
+test('AudioMux.setUpstreamWsUrl cancels reconnect backoff and reconnects immediately', async () => {
+  // Reserve and close a port so initial connectUpstream fails and enters reconnect backoff
+  const closedServer = net.createServer();
+  await new Promise<void>((r) => closedServer.listen(0, '127.0.0.1', r));
+  const deadPort = (closedServer.address() as AddressInfo).port;
+  await new Promise<void>((r) => closedServer.close(() => r()));
+
+  // Live replacement upstream
+  const liveWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => liveWss.once('listening', r));
+  const livePort = (liveWss.address() as AddressInfo).port;
+  liveWss.on('connection', (sock) => {
+    sock.send(JSON.stringify({ type: 'audio.config', codec: 'opus', sampleRate: 48000, source: 'new-url' }));
+  });
+
+  const mux = new AudioMux({
+    upstreamWsUrl: `ws://127.0.0.1:${deadPort}/ws`,
+  });
+
+  const frontWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as AddressInfo).port;
+  frontWss.on('connection', (ws) => mux.attachViewer(ws));
+
+  const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+  try {
+    await new Promise<void>((resolve) => viewer.once('open', resolve));
+
+    // Wait until initial connection fails and mux enters backoff (upstream === null, reconnectTimer !== null)
+    const internals = mux as unknown as {
+      reconnectTimer: ReturnType<typeof setTimeout> | null;
+      reconnectDelayMs: number;
+    };
+    await waitForAudioCondition(() => !mux.hasUpstreamConnection && internals.reconnectTimer !== null);
+
+    // Update URL during backoff: must cancel reconnectTimer, reset delay, and connect immediately
+    const t0 = Date.now();
+    const receivedPromise = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Did not reconnect immediately after setUpstreamWsUrl')), 1500);
+      viewer.once('message', (d) => {
+        clearTimeout(timer);
+        resolve(d.toString('utf8'));
+      });
+    });
+
+    mux.setUpstreamWsUrl(`ws://127.0.0.1:${livePort}/ws`);
+    assert.equal(internals.reconnectTimer, null, 'Backoff reconnectTimer must be cleared on setUpstreamWsUrl');
+    assert.equal(internals.reconnectDelayMs, 400, 'reconnectDelayMs must be reset to initial delay');
+
+    const msg = await receivedPromise;
+    const elapsedMs = Date.now() - t0;
+    assert.equal(JSON.parse(msg).source, 'new-url');
+    assert.ok(elapsedMs < 350, `Expected immediate reconnect before backoff delay, took ${elapsedMs}ms`);
+  } finally {
+    viewer.terminate();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => liveWss.close(() => r()));
   }
 });

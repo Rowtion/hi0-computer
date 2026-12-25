@@ -111,28 +111,70 @@ export function isAudioAutoplayBlockedError(err: unknown): boolean {
 }
 
 /**
- * Retries blocked WebRTC `<audio>` playback and resumes any suspended `AudioContext`s
- * synchronously within a user-gesture click handler before awaiting completion.
+ * Retries blocked `<audio>` playback on active WebRTC / loopback sinks and resumes any
+ * suspended/interrupted `AudioContext`s synchronously within a user-gesture click handler
+ * before awaiting completion. Returns `true` only when active sinks play and all resumed
+ * `AudioContext` instances reach `running`.
  */
 export async function resumeBlockedVoicePlayback(opts: {
-  webrtcSink: Pick<WebRtcAudioPlaybackSink, 'resumePlayback'> | null;
+  webrtcSink?: Pick<WebRtcAudioPlaybackSink, 'resumePlayback'> | null;
+  fallbackSink?: Pick<LoopbackWebRtcPcmSink, 'resumePlayback'> | null;
   audioContexts?: ReadonlyArray<Pick<AudioContext, 'state' | 'resume'> | null | undefined>;
 }): Promise<boolean> {
   const resumePromises: Promise<unknown>[] = [];
+  const resumedContexts: Array<Pick<AudioContext, 'state' | 'resume'>> = [];
   if (opts.audioContexts) {
     for (const ctx of opts.audioContexts) {
-      if (ctx && ctx.state === 'suspended') {
+      if (ctx && (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted')) {
+        resumedContexts.push(ctx);
         try {
           resumePromises.push(Promise.resolve(ctx.resume()).catch(() => undefined));
         } catch {
-          // Ignore synchronous AudioContext resume race
+          // Ignore synchronous AudioContext resume race; state check below will reflect failure
         }
       }
     }
   }
-  const sinkPromise = opts.webrtcSink ? opts.webrtcSink.resumePlayback() : Promise.resolve(true);
-  const [played] = await Promise.all([sinkPromise, Promise.all(resumePromises)]);
-  return played;
+  const webrtcPromise = opts.webrtcSink
+    ? opts.webrtcSink.resumePlayback()
+    : Promise.resolve(true);
+  const fallbackPromise = opts.fallbackSink
+    ? opts.fallbackSink.resumePlayback()
+    : Promise.resolve(true);
+  const [webrtcPlayed, fallbackPlayed] = await Promise.all([
+    webrtcPromise,
+    fallbackPromise,
+    Promise.all(resumePromises),
+  ]);
+  const contextsRunning = resumedContexts.every((ctx) => ctx.state === 'running');
+  return webrtcPlayed && fallbackPlayed && contextsRunning;
+}
+
+/**
+ * Attempts to resume a stalled `AudioContext` and reports `true` if it fails to reach
+ * `running` (including when a browser leaves a non-gesture `resume()` promise pending).
+ */
+export async function probeStalledAudioContext(
+  ctx: Pick<AudioContext, 'state' | 'resume'>,
+  timeoutMs = 150,
+): Promise<boolean> {
+  if (ctx.state === 'closed') return false;
+  if (ctx.state === 'running') return false;
+  let resumePromise: Promise<unknown>;
+  try {
+    resumePromise = Promise.resolve(ctx.resume()).catch(() => undefined);
+  } catch {
+    return (ctx.state as string) !== 'running' && (ctx.state as string) !== 'closed';
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  await Promise.race([resumePromise, timeoutPromise]);
+  if (timer) {
+    clearTimeout(timer);
+  }
+  return (ctx.state as string) !== 'running' && (ctx.state as string) !== 'closed';
 }
 
 /**
@@ -419,6 +461,7 @@ export interface LoopbackWebRtcPcmSinkOptions {
   audioCtx: AudioContext;
   initialVolume: number;
   onPlaybackActiveChange?: (active: boolean) => void;
+  onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
 }
 
 /**
@@ -430,6 +473,7 @@ export interface LoopbackWebRtcPcmSinkOptions {
 export class LoopbackWebRtcPcmSink {
   private readonly ctx: AudioContext;
   private readonly onPlaybackActiveChange?: (active: boolean) => void;
+  private readonly onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
   private readonly masterVolumeGain: GainNode;
   private readonly analyser: AnalyserNode;
   private readonly analyserBuf: Float32Array;
@@ -442,15 +486,21 @@ export class LoopbackWebRtcPcmSink {
   private pc2: RTCPeerConnection | null = null;
   private audioEl: HTMLAudioElement | null = null;
   private activeRoute: LiveAudioOutputRoute = 'direct_destination';
+  private outputRouteReady = false;
+  private cancelPendingLoopback: (() => void) | null = null;
   private playbackActive = false;
+  private playbackBlocked = false;
   private disposed = false;
   private volume: number;
   private fallbackNextPlaySec = 0;
   private readonly fallbackSources = new Set<AudioBufferSourceNode>();
+  private ctxStateChangeListener: (() => void) | null = null;
+  private audioPlayingListener: (() => void) | null = null;
 
   constructor(options: LoopbackWebRtcPcmSinkOptions) {
     this.ctx = options.audioCtx;
     this.onPlaybackActiveChange = options.onPlaybackActiveChange;
+    this.onPlaybackBlockedChange = options.onPlaybackBlockedChange;
     this.volume = clampVolume(options.initialVolume);
 
     this.masterVolumeGain = this.ctx.createGain();
@@ -462,6 +512,7 @@ export class LoopbackWebRtcPcmSink {
     this.analyserBuf = new Float32Array(this.analyser.fftSize);
 
     this.masterVolumeGain.connect(this.analyser);
+    this.attachCtxStateListener();
   }
 
   get route(): LiveAudioOutputRoute {
@@ -470,6 +521,162 @@ export class LoopbackWebRtcPcmSink {
 
   get currentVolume(): number {
     return this.volume;
+  }
+
+  get isPlaybackBlocked(): boolean {
+    return this.playbackBlocked;
+  }
+
+  get audioElement(): HTMLAudioElement | null {
+    return this.audioEl;
+  }
+
+  private setPlaybackBlocked(blocked: boolean, error?: unknown): void {
+    if (this.playbackBlocked === blocked) return;
+    this.playbackBlocked = blocked;
+    this.onPlaybackBlockedChange?.(blocked, error);
+  }
+
+  private attachCtxStateListener(): void {
+    if (typeof this.ctx.addEventListener !== 'function') return;
+    const onStateChange = () => {
+      if (this.disposed || !this.playbackBlocked || this.ctx.state !== 'running') return;
+      if (!this.audioEl) {
+        this.setPlaybackBlocked(false);
+        return;
+      }
+      if (this.audioEl.paused === false) {
+        this.setPlaybackBlocked(false);
+        return;
+      }
+      try {
+        const playRes = this.audioEl.play();
+        if (playRes && typeof playRes.then === 'function') {
+          void playRes.then(
+            () => {
+              if (!this.disposed && this.ctx.state === 'running') {
+                this.setPlaybackBlocked(false);
+              }
+            },
+            () => undefined,
+          );
+        } else if (!this.disposed && this.ctx.state === 'running') {
+          this.setPlaybackBlocked(false);
+        }
+      } catch {
+        // Remain blocked until user gesture unlocks playback
+      }
+    };
+    this.ctxStateChangeListener = onStateChange;
+    try {
+      this.ctx.addEventListener('statechange', onStateChange);
+    } catch {
+      this.ctxStateChangeListener = null;
+    }
+  }
+
+  private detachCtxStateListener(): void {
+    if (this.ctxStateChangeListener && typeof this.ctx.removeEventListener === 'function') {
+      try {
+        this.ctx.removeEventListener('statechange', this.ctxStateChangeListener);
+      } catch {
+        // Ignore
+      }
+    }
+    this.ctxStateChangeListener = null;
+  }
+
+  private attachAudioPlayingListener(audioEl: HTMLAudioElement): void {
+    if (typeof audioEl.addEventListener !== 'function') return;
+    const onPlaying = () => {
+      if (!this.disposed && this.playbackBlocked && this.ctx.state === 'running') {
+        this.setPlaybackBlocked(false);
+      }
+    };
+    this.audioPlayingListener = onPlaying;
+    try {
+      audioEl.addEventListener('playing', onPlaying);
+    } catch {
+      this.audioPlayingListener = null;
+    }
+  }
+
+  private detachAudioPlayingListener(audioEl: HTMLAudioElement | null): void {
+    if (
+      audioEl &&
+      this.audioPlayingListener &&
+      typeof audioEl.removeEventListener === 'function'
+    ) {
+      try {
+        audioEl.removeEventListener('playing', this.audioPlayingListener);
+      } catch {
+        // Ignore
+      }
+    }
+    this.audioPlayingListener = null;
+  }
+
+  /**
+   * Retries `audioEl.play()` and resumes the underlying `AudioContext` synchronously
+   * within a user click gesture. Clears blocked state only when playback succeeds and
+   * `AudioContext` reaches `running`.
+   */
+  async resumePlayback(): Promise<boolean> {
+    if (this.disposed || this.isCtxClosed()) return false;
+
+    let ctxResumePromise: Promise<unknown> | null = null;
+    if (this.ctx.state !== 'running') {
+      try {
+        ctxResumePromise = Promise.resolve(this.ctx.resume()).catch(() => undefined);
+      } catch {
+        ctxResumePromise = null;
+      }
+    }
+
+    let playPromise: Promise<unknown> | null = null;
+    let playSyncFailed = false;
+    let playSyncErr: unknown = null;
+    if (this.audioEl) {
+      try {
+        const playRes = this.audioEl.play();
+        if (playRes && typeof playRes.then === 'function') {
+          playPromise = playRes;
+        }
+      } catch (err: unknown) {
+        playSyncFailed = true;
+        playSyncErr = err;
+      }
+    }
+
+    if (playSyncFailed) {
+      if (ctxResumePromise) await ctxResumePromise;
+      if (!this.disposed && isAudioAutoplayBlockedError(playSyncErr)) {
+        this.setPlaybackBlocked(true, playSyncErr);
+      }
+      return false;
+    }
+
+    try {
+      if (playPromise) {
+        await playPromise;
+      }
+      if (ctxResumePromise) {
+        await ctxResumePromise;
+      }
+      if (!this.disposed && !this.isCtxClosed() && this.ctx.state === 'running') {
+        this.setPlaybackBlocked(false);
+        return true;
+      }
+      return false;
+    } catch (err: unknown) {
+      if (ctxResumePromise) {
+        await ctxResumePromise;
+      }
+      if (!this.disposed && isAudioAutoplayBlockedError(err)) {
+        this.setPlaybackBlocked(true, err);
+      }
+      return false;
+    }
   }
 
   isOutputActive(): boolean {
@@ -489,17 +696,47 @@ export class LoopbackWebRtcPcmSink {
       return this.activeRoute;
     }
 
-    const loopbackReady = await this.setupLocalWebRtcLoopback();
-    if (!loopbackReady && !this.disposed && !this.isCtxClosed()) {
+    const [loopbackReady] = await Promise.all([
+      this.setupLocalWebRtcLoopback(),
+      this.setupPlayerWorklet(),
+    ]);
+
+    if (this.disposed || this.isCtxClosed()) {
+      this.pendingBeforeWorklet.length = 0;
+      this.outputRouteReady = false;
+      if (this.workletNode) {
+        try {
+          this.workletNode.port.onmessage = null;
+          this.workletNode.disconnect();
+        } catch {
+          // Ignore
+        }
+        this.workletNode = null;
+      }
+      this.teardownLoopbackOnly();
+      return this.activeRoute;
+    }
+
+    if (!loopbackReady) {
       this.activeRoute = 'direct_destination';
       try {
         this.analyser.connect(this.ctx.destination);
       } catch {
         // Ignore
       }
+      if (
+        !this.disposed &&
+        (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')
+      ) {
+        const stalled = await probeStalledAudioContext(this.ctx);
+        if (!this.disposed && stalled) {
+          this.setPlaybackBlocked(true);
+        }
+      }
     }
 
-    await this.setupPlayerWorklet();
+    this.outputRouteReady = true;
+    this.drainPendingPcm();
     return this.activeRoute;
   }
 
@@ -512,6 +749,14 @@ export class LoopbackWebRtcPcmSink {
       this.analyser.connect(this.ctx.destination);
     } catch {
       // Ignore
+    }
+    if (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted') {
+      void probeStalledAudioContext(this.ctx).then((stalled) => {
+        if (this.disposed || this.isCtxClosed()) return;
+        this.setPlaybackBlocked(stalled);
+      });
+    } else {
+      this.setPlaybackBlocked(false);
     }
   }
 
@@ -549,6 +794,7 @@ export class LoopbackWebRtcPcmSink {
       }
       this.pc2 = null;
     }
+    this.detachAudioPlayingListener(this.audioEl);
     disposeLiveAudioElement(this.audioEl);
     this.audioEl = null;
   }
@@ -569,13 +815,51 @@ export class LoopbackWebRtcPcmSink {
     let pc2: RTCPeerConnection | null = null;
     let audioEl: HTMLAudioElement | null = null;
     let mediaDest: MediaStreamAudioDestinationNode | null = null;
+    let cancelLoopbackWait: () => void = () => undefined;
+    const cleanupLocalLoopback = () => {
+      if (pc1) {
+        try {
+          pc1.onicecandidate = null;
+          pc1.oniceconnectionstatechange = null;
+          pc1.close();
+        } catch {
+          // Ignore
+        }
+      }
+      if (pc2) {
+        try {
+          pc2.onicecandidate = null;
+          pc2.oniceconnectionstatechange = null;
+          pc2.ontrack = null;
+          pc2.close();
+        } catch {
+          // Ignore
+        }
+      }
+      if (mediaDest) {
+        try {
+          for (const track of mediaDest.stream.getTracks()) {
+            track.stop();
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      disposeLiveAudioElement(audioEl);
+    };
     try {
       mediaDest = this.ctx.createMediaStreamDestination();
       const tracks = mediaDest.stream.getAudioTracks();
-      if (tracks.length === 0) return false;
+      if (tracks.length === 0) {
+        cleanupLocalLoopback();
+        return false;
+      }
 
       audioEl = createAttachedLiveAudioElement(1.0); // Volume already applied via `masterVolumeGain`
-      if (!audioEl) return false;
+      if (!audioEl) {
+        cleanupLocalLoopback();
+        return false;
+      }
 
       pc1 = new RTCPeerConnection({ iceServers: [] });
       pc2 = new RTCPeerConnection({ iceServers: [] });
@@ -598,28 +882,36 @@ export class LoopbackWebRtcPcmSink {
         return ice === 'connected' || ice === 'completed' || conn === 'connected';
       };
 
-      // Require BOTH `ontrack` AND real ICE media connection (when ICE state is implemented)
-      // plus successful `audioEl.play()`, so silent mDNS/autoplay stalls fall back cleanly.
-      const loopbackReady = new Promise<boolean>((resolve) => {
+      // Require BOTH `ontrack` AND real ICE media connection (when ICE state is implemented).
+      // Treat autoplay `NotAllowedError` from `audioEl.play()` separately from ICE/setup failures
+      // so Chromium retains the `webrtc_loopback` AEC3 route and surfaces the unlock prompt.
+      const loopbackReady = new Promise<{ ok: boolean; blockedError?: unknown }>((resolve) => {
         let settled = false;
         let hasTrack = false;
         let playAttempted = false;
         let playOk = false;
-        const finish = (ok: boolean) => {
+        let autoplayBlockedError: unknown = undefined;
+        const finish = (result: { ok: boolean; blockedError?: unknown }) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          resolve(ok);
+          if (this.cancelPendingLoopback === cancel) {
+            this.cancelPendingLoopback = null;
+          }
+          resolve(result);
         };
+        const cancel = () => finish({ ok: false });
+        cancelLoopbackWait = cancel;
+        this.cancelPendingLoopback = cancel;
         const maybeResolve = () => {
           if (!hasTrack || !playAttempted || !playOk) return;
           const supportsIceState =
             typeof pc1?.iceConnectionState === 'string' && pc1.iceConnectionState.length > 0;
           if (!supportsIceState || isIceConnected(pc1) || isIceConnected(pc2)) {
-            finish(true);
+            finish({ ok: true, blockedError: autoplayBlockedError });
           }
         };
-        const timer = setTimeout(() => finish(false), 1_200);
+        const timer = setTimeout(() => finish({ ok: false }), 1_200);
         const onIceChange = () => {
           if (
             pc1?.iceConnectionState === 'failed' ||
@@ -627,7 +919,7 @@ export class LoopbackWebRtcPcmSink {
             pc1?.connectionState === 'failed' ||
             pc2?.connectionState === 'failed'
           ) {
-            finish(false);
+            finish({ ok: false });
             return;
           }
           maybeResolve();
@@ -638,7 +930,7 @@ export class LoopbackWebRtcPcmSink {
           hasTrack = true;
           const remoteStream = ev.streams?.[0] ?? new MediaStream([ev.track]);
           if (!audioEl) {
-            finish(false);
+            finish({ ok: false });
             return;
           }
           audioEl.srcObject = remoteStream;
@@ -649,22 +941,36 @@ export class LoopbackWebRtcPcmSink {
                 .then(() => {
                   playAttempted = true;
                   playOk = true;
+                  autoplayBlockedError = undefined;
                   maybeResolve();
                 })
-                .catch(() => {
+                .catch((err: unknown) => {
                   playAttempted = true;
-                  playOk = false;
-                  finish(false);
+                  if (isAudioAutoplayBlockedError(err)) {
+                    playOk = true;
+                    autoplayBlockedError = err;
+                    maybeResolve();
+                  } else {
+                    playOk = false;
+                    finish({ ok: false });
+                  }
                 });
             } else {
               playAttempted = true;
               playOk = true;
+              autoplayBlockedError = undefined;
               maybeResolve();
             }
-          } catch {
+          } catch (err: unknown) {
             playAttempted = true;
-            playOk = false;
-            finish(false);
+            if (isAudioAutoplayBlockedError(err)) {
+              playOk = true;
+              autoplayBlockedError = err;
+              maybeResolve();
+            } else {
+              playOk = false;
+              finish({ ok: false });
+            }
           }
         };
       });
@@ -680,19 +986,13 @@ export class LoopbackWebRtcPcmSink {
       await pc2.setLocalDescription(answer);
       await pc1.setRemoteDescription(answer);
 
-      const ok = await loopbackReady;
-      if (!ok || this.disposed || this.ctx.state === 'closed') {
-        try {
-          pc1.close();
-        } catch {
-          // Ignore
-        }
-        try {
-          pc2.close();
-        } catch {
-          // Ignore
-        }
-        disposeLiveAudioElement(audioEl);
+      if (this.disposed || this.isCtxClosed()) {
+        cancelLoopbackWait?.();
+      }
+
+      const result = await loopbackReady;
+      if (!result.ok || this.disposed || this.isCtxClosed()) {
+        cleanupLocalLoopback();
         return false;
       }
 
@@ -711,21 +1011,16 @@ export class LoopbackWebRtcPcmSink {
       this.pc1 = pc1;
       this.pc2 = pc2;
       this.audioEl = audioEl;
+      this.attachAudioPlayingListener(audioEl);
       this.analyser.connect(mediaDest);
       this.activeRoute = 'webrtc_loopback';
+      if (result.blockedError !== undefined) {
+        this.setPlaybackBlocked(true, result.blockedError);
+      }
       return true;
     } catch {
-      try {
-        pc1?.close();
-      } catch {
-        // Ignore
-      }
-      try {
-        pc2?.close();
-      } catch {
-        // Ignore
-      }
-      disposeLiveAudioElement(audioEl);
+      cancelLoopbackWait?.();
+      cleanupLocalLoopback();
       return false;
     }
   }
@@ -736,12 +1031,6 @@ export class LoopbackWebRtcPcmSink {
     }
     if (!this.ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
       this.workletUnavailable = true;
-      if (this.pendingBeforeWorklet.length > 0) {
-        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
-        for (const item of queued) {
-          this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
-        }
-      }
       return;
     }
 
@@ -765,26 +1054,27 @@ export class LoopbackWebRtcPcmSink {
       };
       node.connect(this.masterVolumeGain);
       this.workletNode = node;
-
-      if (this.pendingBeforeWorklet.length > 0) {
-        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
-        for (const item of queued) {
-          this.postPcmToWorklet(item.samples, item.sampleRateHz);
-        }
-      }
     } catch {
       // Fallback BufferSource path handles enqueuePcm transparently if AudioWorklet is unavailable
       this.workletUnavailable = true;
-      if (this.disposed || this.isCtxClosed()) {
-        this.pendingBeforeWorklet.length = 0;
-        return;
+    }
+  }
+
+  private drainPendingPcm(): void {
+    if (this.disposed || this.isCtxClosed()) {
+      this.pendingBeforeWorklet.length = 0;
+      return;
+    }
+    if (this.pendingBeforeWorklet.length === 0) return;
+    const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
+    if (this.workletNode) {
+      for (const item of queued) {
+        this.postPcmToWorklet(item.samples, item.sampleRateHz);
       }
-      if (this.pendingBeforeWorklet.length > 0) {
-        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
-        for (const item of queued) {
-          this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
-        }
-      }
+      return;
+    }
+    for (const item of queued) {
+      this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
     }
   }
 
@@ -834,8 +1124,14 @@ export class LoopbackWebRtcPcmSink {
 
   enqueuePcm(samples: Float32Array, sampleRateHz: number): void {
     if (this.disposed || this.ctx.state === 'closed' || samples.length === 0) return;
-    if (this.ctx.state !== 'running') {
+    if (this.ctx.state !== 'running' && !this.playbackBlocked) {
       void this.ctx.resume().catch(() => undefined);
+    }
+    if (!this.outputRouteReady) {
+      if (this.pendingBeforeWorklet.length < 256) {
+        this.pendingBeforeWorklet.push({ samples, sampleRateHz });
+      }
+      return;
     }
     if (this.workletNode) {
       this.postPcmToWorklet(samples, sampleRateHz);
@@ -900,6 +1196,12 @@ export class LoopbackWebRtcPcmSink {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.outputRouteReady = false;
+    this.cancelPendingLoopback?.();
+    this.cancelPendingLoopback = null;
+    this.detachCtxStateListener();
+    this.detachAudioPlayingListener(this.audioEl);
+    this.setPlaybackBlocked(false);
     this.flush();
     if (this.workletNode) {
       try {
@@ -1049,10 +1351,10 @@ export function encodePcm16FramesToWavBase64(
  */
 export class WebRtcPreRollAudioBridge {
   private readonly ctx: AudioContext;
-  private readonly rawMicStream: MediaStream;
+  private rawMicStream: MediaStream;
   private readonly onEarlySpeechReady?: (payload: WebRtcPreRollEarlySpeechPayload) => void;
   private readonly replaySafetyTimeoutMs?: number;
-  private readonly micSource: MediaStreamAudioSourceNode;
+  private micSource: MediaStreamAudioSourceNode;
   private readonly analyser: AnalyserNode;
   private readonly analyserBuf: Float32Array;
   private readonly frames: Array<{ pcm: Int16Array; rms: number }> = [];
@@ -1116,6 +1418,51 @@ export class WebRtcPreRollAudioBridge {
 
   get outboundStream(): MediaStream {
     return this.txDest?.stream ?? this.rawMicStream;
+  }
+
+  get isPreRollOutboundActive(): boolean {
+    return !this.disposed && this.txDest !== null;
+  }
+
+  private getLiveRawMicTrack(): MediaStreamTrack | null {
+    const tracks = this.rawMicStream.getAudioTracks();
+    for (const track of tracks) {
+      if (track && track.readyState !== 'ended') {
+        return track;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Rebinds the pre-roll bridge to a replacement microphone stream after hardware
+   * disconnect or `devicechange` recovery without creating a new `AudioContext`.
+   */
+  replaceRawMicStream(nextStream: MediaStream): void {
+    if (this.disposed || this.ctx.state === 'closed') return;
+    if (this.rawMicStream === nextStream) return;
+    this.rawMicStream = nextStream;
+
+    let nextMicSource: MediaStreamAudioSourceNode;
+    try {
+      nextMicSource = this.ctx.createMediaStreamSource(nextStream);
+    } catch {
+      return;
+    }
+
+    const prevMicSource = this.micSource;
+    this.micSource = nextMicSource;
+    this.micCapture?.replaceSource(nextMicSource);
+    try {
+      prevMicSource.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      nextMicSource.connect(this.analyser);
+    } catch {
+      // Ignore
+    }
   }
 
   private pushCapturedFrame(pcm: Int16Array, rms: number): void {
@@ -1274,7 +1621,7 @@ export class WebRtcPreRollAudioBridge {
     this.stopPreRollCapture();
 
     const captured = this.frames.splice(0, this.frames.length);
-    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
+    const rawMicTrack = this.getLiveRawMicTrack();
     if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
       void sender.replaceTrack(rawMicTrack).catch(() => undefined);
     }
@@ -1318,12 +1665,12 @@ export class WebRtcPreRollAudioBridge {
     this.stopPreRollCapture();
 
     const captured = this.frames.splice(0, this.frames.length);
-    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
     let swapped = false;
     const swapToRawMic = () => {
       if (swapped || this.disposed) return;
       swapped = true;
       this.clearReplaySafetyTimer();
+      const rawMicTrack = this.getLiveRawMicTrack();
       if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
         void sender.replaceTrack(rawMicTrack).catch(() => undefined);
       }

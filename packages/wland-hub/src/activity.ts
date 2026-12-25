@@ -587,6 +587,7 @@ export function formatToolResultPreview(tool: McpToolName, data: unknown): strin
 
 const MAX_SCAN_ENTRIES = 600;
 const MAX_SCAN_DEPTH = 3;
+const STAT_CONCURRENCY = 16;
 const IGNORED_OUTPUT_DIRS = new Set([
   'node_modules',
   '__pycache__',
@@ -603,6 +604,7 @@ export async function snapshotWorkspaceTree(
   const map = new Map<string, { mtimeMs: number; size: number }>();
   if (!workspaceDir) return map;
   let scanned = 0;
+  const fileJobs: Array<{ absPath: string; relPath: string }> = [];
 
   const walk = async (absDir: string, relPrefix: string, depth: number): Promise<void> => {
     if (depth > MAX_SCAN_DEPTH || scanned >= MAX_SCAN_ENTRIES) return;
@@ -612,28 +614,54 @@ export async function snapshotWorkspaceTree(
     } catch {
       return;
     }
+    const subdirWalks: Array<Promise<void>> = [];
     for (const ent of entries) {
       if (scanned >= MAX_SCAN_ENTRIES) break;
       if (ent.name.startsWith('.')) continue;
-      if (ent.isDirectory() && IGNORED_OUTPUT_DIRS.has(ent.name)) continue;
-      const absPath = join(absDir, ent.name);
-      const relPath = posix.join('/workspace', relPrefix, ent.name);
-      scanned += 1;
-      try {
-        const st = await stat(absPath);
-        if (ent.isDirectory()) {
-          await walk(absPath, posix.join(relPrefix, ent.name), depth + 1);
-        } else if (ent.isFile()) {
-          map.set(relPath, { mtimeMs: Math.round(st.mtimeMs), size: st.size });
+      if (ent.isDirectory()) {
+        if (IGNORED_OUTPUT_DIRS.has(ent.name)) continue;
+        scanned += 1;
+        if (depth < MAX_SCAN_DEPTH && scanned < MAX_SCAN_ENTRIES) {
+          subdirWalks.push(walk(join(absDir, ent.name), posix.join(relPrefix, ent.name), depth + 1));
         }
-      } catch {
-        // Ignore transient files
+      } else if (ent.isFile()) {
+        scanned += 1;
+        fileJobs.push({
+          absPath: join(absDir, ent.name),
+          relPath: posix.join('/workspace', relPrefix, ent.name),
+        });
       }
+    }
+    if (subdirWalks.length > 0) {
+      await Promise.all(subdirWalks);
     }
   };
 
-  await walk(join(workspaceDir, 'out'), 'out', 0);
-  await walk(join(workspaceDir, 'downloads'), 'downloads', 0);
+  await Promise.all([
+    walk(join(workspaceDir, 'out'), 'out', 0),
+    walk(join(workspaceDir, 'downloads'), 'downloads', 0),
+  ]);
+
+  if (fileJobs.length > 0) {
+    let nextIdx = 0;
+    const workerCount = Math.min(STAT_CONCURRENCY, fileJobs.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx;
+        if (idx >= fileJobs.length) return;
+        nextIdx = idx + 1;
+        const job = fileJobs[idx]!;
+        try {
+          const st = await stat(job.absPath);
+          map.set(job.relPath, { mtimeMs: Math.round(st.mtimeMs), size: st.size });
+        } catch {
+          // Ignore transient files
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
   return map;
 }
 

@@ -2,16 +2,19 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import {
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -21,6 +24,8 @@ import { ensureSpaceSubdirs } from '../src/space-config.js';
 import {
   AppleContainerVmDriver,
   assertSafeSnapshotId,
+  copyDirectoryTreeSafe,
+  restoreDirectoryTreeStaged,
   sanitizeSnapshotName,
   VmLifecycleError,
 } from '../src/vm-driver.js';
@@ -56,11 +61,12 @@ async function startFakeGuestLauncher(
   };
 }
 
-test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshots, and staged restore rollback', async () => {
+test('AppleContainerVmDriver: pause, resume, local OCI create/list/restore/delete snapshots without image save/load, and staged restore rollback', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-snap-'));
   let guestHealthy = true;
   let containerRunning = true;
-  let failNextImageLoad = false;
+  let failNextRun = false;
+  const committedImages = new Set<string>();
   const calls: string[][] = [];
   const launcher = await startFakeGuestLauncher(() => guestHealthy);
 
@@ -97,27 +103,38 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
           return '';
         }
         if (args[0] === 'run') {
+          if (failNextRun) {
+            throw new Error('apple container run failed');
+          }
           containerRunning = true;
           guestHealthy = true;
           return '';
         }
         if (args[0] === 'commit') {
           assert.equal(args[1], vm.vmName);
-          assert.ok(args[2]?.startsWith('hi0-snapshot:'), 'commit must tag hi0-snapshot:<id>');
+          assert.ok(
+            args[2]?.startsWith('hi0-snapshot:') || args[2]?.startsWith('hi0-rollback:'),
+            'commit must tag hi0-snapshot:<id> or hi0-rollback:<token>',
+          );
+          committedImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          const ref = args[2]!;
+          if (committedImages.has(ref)) {
+            return JSON.stringify([{ name: ref, size: 8192 }]);
+          }
+          throw new Error('image not found');
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          committedImages.delete(args[args.length - 1]!);
           return '';
         }
         if (args[0] === 'image' && args[1] === 'save') {
-          const outIdx = args.indexOf('-o');
-          const outPath = outIdx >= 0 ? args[outIdx + 1] : '';
-          assert.ok(outPath, 'image save must specify -o path');
-          writeFileSync(outPath, 'fake-apple-oci-image-tar-payload', 'utf8');
-          return '';
+          throw new Error('image save must not be called for local OCI snapshots');
         }
         if (args[0] === 'image' && args[1] === 'load') {
-          if (failNextImageLoad) {
-            throw new Error('corrupt archive load failure');
-          }
-          return '';
+          throw new Error('image load must not be called when local OCI image exists');
         }
         return '';
       },
@@ -129,6 +146,9 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
       allowedDomains: policy.allowedDomains,
       appliedAt: Date.now(),
     });
+    vm.loadImageArchive = async () => {
+      throw new Error('loadImageArchive must not be called when hasImage is true');
+    };
 
     // Seed initialized Hi0 workspace and userState files (including relative internal symlink & outside-escaping symlink)
     ensureSpaceSubdirs(vm.workspaceDir);
@@ -165,16 +185,50 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
     assert.equal(calls.some((c) => c[0] === 'run'), false, 'resume must not recreate container');
     assert.equal(calls.some((c) => c[0] === 'delete'), false, 'resume must not delete container');
 
-    // 3. Create checkpoint including workspace (via container commit + container image save)
+    // 3. Create checkpoint including workspace (via container commit only, no container image save)
     calls.length = 0;
     const snap = await vm.createSnapshot({ name: 'Before risky edit', includeWorkspace: true });
     assert.equal(snap.name, 'Before risky edit');
     assert.equal(snap.runtime, 'apple-container');
     assert.equal(snap.artifactType, 'oci-image');
+    assert.equal(snap.artifactRef, `hi0-snapshot:${snap.id.toLowerCase()}`);
     assert.equal(snap.includesWorkspace, true);
-    assert.ok(snap.sizeBytes > 0);
-    assert.ok(calls.some((c) => c[0] === 'commit' && c[1] === vm.vmName));
-    assert.ok(calls.some((c) => c[0] === 'image' && c[1] === 'save'));
+    const snapDirForSize = join(vm.getSnapshotsRootDir(), snap.id);
+    const sumRegularFiles = (root: string): number => {
+      if (!existsSync(root)) return 0;
+      let total = 0;
+      const walk = (p: string): void => {
+        for (const entry of readdirSync(p)) {
+          const full = join(p, entry);
+          const st = lstatSync(full);
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) walk(full);
+          else if (st.isFile()) total += st.size;
+        }
+      };
+      walk(root);
+      return total;
+    };
+    const expectedHostBytes =
+      sumRegularFiles(join(snapDirForSize, 'user-state')) +
+      sumRegularFiles(join(snapDirForSize, 'workspace'));
+    assert.ok(expectedHostBytes > 0);
+    assert.equal(snap.sizeBytes, expectedHostBytes + 8192);
+    assert.ok(
+      calls.some(
+        (c) => c[0] === 'commit' && c[1] === vm.vmName && c[2]?.startsWith('hi0-snapshot:'),
+      ),
+    );
+    assert.equal(
+      calls.some((c) => c[0] === 'image' && c[1] === 'save'),
+      false,
+      'createSnapshot must not call container image save',
+    );
+    assert.equal(
+      existsSync(join(vm.getSnapshotsRootDir(), snap.id, 'image.oci.tar')),
+      false,
+      'no image.oci.tar archive should be created',
+    );
 
     const listed = await vm.listSnapshots();
     assert.equal(listed.length, 1);
@@ -184,15 +238,10 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
     writeFileSync(join(vm.workspaceDir, 'notes.txt'), 'mutated-v2', 'utf8');
     writeFileSync(join(vm.userStateDir, 'prefs.json'), '{"v":2}', 'utf8');
 
-    // 4. Staged restore failure: if image load fails, active container is NOT deleted and host files roll back
+    // 4. Staged restore failure: if container run fails, host files roll back
     calls.length = 0;
-    failNextImageLoad = true;
-    await assert.rejects(() => vm.restoreSnapshot(snap.id), /corrupt archive load failure/);
-    assert.equal(
-      calls.some((c) => c[0] === 'delete'),
-      false,
-      'failed staged load must not destroy active container',
-    );
+    failNextRun = true;
+    await assert.rejects(() => vm.restoreSnapshot(snap.id), /apple container run failed/);
     assert.equal(
       readFileSync(join(vm.workspaceDir, 'notes.txt'), 'utf8'),
       'mutated-v2',
@@ -204,13 +253,22 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
       'failed restore must roll back userStateDir',
     );
 
-    // 5. Successful restore reverts workspace and userState to saved checkpoint, boots from hi0-snapshot:<id>, and preserves internal relative symlinks while stripping outside symlinks
-    failNextImageLoad = false;
+    // 5. Successful restore checks hasImage(imageRef), skips loadImageArchive, boots from hi0-snapshot:<id>, and preserves internal relative symlinks while stripping outside symlinks
+    failNextRun = false;
     calls.length = 0;
     const restoredStatus = await vm.restoreSnapshot(snap.id);
     assert.equal(restoredStatus.vmRunning, true);
     assert.equal(restoredStatus.waylandReady, true);
     assert.equal(restoredStatus.lifecycleState, 'running');
+    assert.ok(
+      calls.some((c) => c[0] === 'image' && c[1] === 'inspect' && c[2] === snap.artifactRef),
+      'restore must check hasImage(imageRef)',
+    );
+    assert.equal(
+      calls.some((c) => c[0] === 'image' && c[1] === 'load'),
+      false,
+      'restore must not call image load when local image exists',
+    );
     const appleRunCall = calls.find((c) => c[0] === 'run');
     assert.ok(appleRunCall, 'restore must run restored container');
     assert.equal(
@@ -225,7 +283,7 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
     assert.equal(readlinkSync(binSymlinkPath), '../pkg/cli.js');
     assert.equal(existsSync(join(vm.workspaceDir, 'escape-link')), false);
 
-    // 6. Delete checkpoint removes metadata and rootfs archive from disk
+    // 6. Delete checkpoint removes metadata from disk
     const snapDir = join(vm.getSnapshotsRootDir(), snap.id);
     assert.equal(existsSync(snapDir), true);
     const delRes = await vm.deleteSnapshot(snap.id);
@@ -242,6 +300,7 @@ test('DockerVmDriver: pause/resume, commit snapshot, staged rename-swap restore 
   const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-snap-'));
   let guestHealthy = true;
   let containerRunning = true;
+  let containerPaused = false;
   let failNextRun = false;
   const committedImages = new Set<string>();
   const calls: string[][] = [];
@@ -257,7 +316,11 @@ test('DockerVmDriver: pause/resume, commit snapshot, staged rename-swap restore 
         if (args[0] === 'inspect') {
           return JSON.stringify([
             {
-              State: { Running: containerRunning },
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
               NetworkSettings: {
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
@@ -267,13 +330,25 @@ test('DockerVmDriver: pause/resume, commit snapshot, staged rename-swap restore 
             },
           ]);
         }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
         if (args[0] === 'stop') {
           containerRunning = false;
+          containerPaused = false;
           guestHealthy = false;
           return '';
         }
         if (args[0] === 'start') {
           containerRunning = true;
+          containerPaused = false;
           guestHealthy = true;
           return '';
         }
@@ -300,6 +375,7 @@ test('DockerVmDriver: pause/resume, commit snapshot, staged rename-swap restore 
             throw new Error('docker run failed');
           }
           containerRunning = true;
+          containerPaused = false;
           guestHealthy = true;
           return '';
         }
@@ -318,14 +394,16 @@ test('DockerVmDriver: pause/resume, commit snapshot, staged rename-swap restore 
     mkdirSync(vm.userStateDir, { recursive: true });
     writeFileSync(join(vm.userStateDir, 'state.txt'), 'state-v1', 'utf8');
 
-    // Pause & resume
+    // Pause & resume via native cgroup pause/unpause
     const paused = await vm.pause();
     assert.equal(paused.lifecycleState, 'paused');
+    assert.ok(calls.some((c) => c[0] === 'pause' && c[1] === vm.vmName));
     assert.equal(calls.some((c) => c[0] === 'rm'), false);
     calls.length = 0;
     const resumed = await vm.resume();
     assert.equal(resumed.lifecycleState, 'running');
-    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c[0] === 'unpause' && c[1] === vm.vmName));
+    assert.equal(calls.some((c) => c[0] === 'start'), false);
     assert.equal(calls.some((c) => c[0] === 'run'), false);
 
     // Create snapshot via docker commit
@@ -448,11 +526,18 @@ test('WslVmDriver: pause/resume without unregistering, wsl --export snapshot, an
     assert.equal(resumed.lifecycleState, 'running');
     assert.equal(wslCalls.some((c) => c[0] === '--import'), false);
 
-    // 3. Create snapshot via wsl --export
+    // 3. Create snapshot via wsl --export and verify sizeBytes does not double-count distro.tar
+    mkdirSync(driver.userStateDir, { recursive: true });
+    writeFileSync(join(driver.userStateDir, 'wsl-state.txt'), 'abcde', 'utf8');
     wslCalls.length = 0;
     const snap = await driver.createSnapshot({ name: 'WSL Baseline' });
     assert.equal(snap.artifactType, 'wsl-tar');
     assert.equal(snap.artifactRef, 'distro.tar');
+    assert.equal(
+      snap.sizeBytes,
+      Buffer.byteLength('abcde') + Buffer.byteLength('fake-wsl-distro-tar'),
+      'WslVmDriver snapshot sizeBytes must sum host bytes + distro.tar without double-counting',
+    );
     assert.ok(wslCalls.some((c) => c[0] === '--export' && c[1] === driver.distroName));
 
     // 4. Failed staged --import preserves active distro name & VHDX
@@ -502,10 +587,10 @@ test('BaseHttpGuestVmDriver: localMode guards, snapshot ID/name sanitization, re
       maxSnapshots: 1,
       execCli: async (args) => {
         if (args[0] === 'info') return '27.0.0';
-        if (args[0] === 'stop') {
-          events.push('stop:start');
+        if (args[0] === 'pause') {
+          events.push('pause:start');
           await new Promise((r) => setTimeout(r, 25));
-          events.push('stop:end');
+          events.push('pause:end');
           return '';
         }
         if (args[0] === 'commit') {
@@ -525,7 +610,7 @@ test('BaseHttpGuestVmDriver: localMode guards, snapshot ID/name sanitization, re
     ]);
     assert.equal(pauseRes.lifecycleState, 'paused');
     assert.equal(snap1.name, 'First');
-    assert.deepEqual(events, ['stop:start', 'stop:end', 'commit:start', 'commit:end']);
+    assert.deepEqual(events, ['pause:start', 'pause:end', 'commit:start', 'commit:end']);
 
     // Second snapshot rejected by maxSnapshots=1 cap
     await assert.rejects(
@@ -543,6 +628,7 @@ test('Hub server: authenticated pause, resume, and snapshot HTTP routes enforce 
   const sessionToken = 'b'.repeat(64);
   let guestHealthy = true;
   let containerRunning = true;
+  let containerPaused = false;
   const committedImages = new Set<string>();
   const reconfiguringEvents: boolean[] = [];
   const launcher = await startFakeGuestLauncher(() => guestHealthy);
@@ -555,7 +641,11 @@ test('Hub server: authenticated pause, resume, and snapshot HTTP routes enforce 
       if (args[0] === 'inspect') {
         return JSON.stringify([
           {
-            State: { Running: containerRunning },
+            State: {
+              Running: containerRunning,
+              Paused: containerPaused,
+              Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+            },
             NetworkSettings: {
               Ports: {
                 '48080/tcp': [{ HostPort: String(vm.displayPort) }],
@@ -565,13 +655,25 @@ test('Hub server: authenticated pause, resume, and snapshot HTTP routes enforce 
           },
         ]);
       }
+      if (args[0] === 'pause') {
+        containerPaused = true;
+        guestHealthy = false;
+        return '';
+      }
+      if (args[0] === 'unpause') {
+        containerPaused = false;
+        guestHealthy = true;
+        return '';
+      }
       if (args[0] === 'stop') {
         containerRunning = false;
+        containerPaused = false;
         guestHealthy = false;
         return '';
       }
       if (args[0] === 'start' || args[0] === 'run') {
         containerRunning = true;
+        containerPaused = false;
         guestHealthy = true;
         return '';
       }
@@ -730,6 +832,1464 @@ test('Hub server: authenticated pause, resume, and snapshot HTTP routes enforce 
     assert.equal(reconfiguringEvents[reconfiguringEvents.length - 1], false);
   } finally {
     await hub.close();
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('restoreDirectoryTreeStaged: rollback after commit or missing backupDir leaves resolvedTarget untouched', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-staged-dir-tx-'));
+  try {
+    const srcDir = join(dir, 'src');
+    const targetDir = join(dir, 'target');
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(srcDir, 'data.txt'), 'restored-v1', 'utf8');
+    writeFileSync(join(targetDir, 'data.txt'), 'live-v2', 'utf8');
+
+    // 1. Calling rollback() after commit() must be a safe no-op and leave resolvedTarget untouched
+    const tx1 = await restoreDirectoryTreeStaged(srcDir, targetDir);
+    assert.equal(readFileSync(join(targetDir, 'data.txt'), 'utf8'), 'restored-v1');
+    await tx1.commit();
+    await tx1.rollback();
+    await tx1.commit();
+    assert.equal(existsSync(targetDir), true);
+    assert.equal(readFileSync(join(targetDir, 'data.txt'), 'utf8'), 'restored-v1');
+
+    // 2. Calling rollback() when hadExisting=true and backupDir was externally removed must leave resolvedTarget untouched
+    writeFileSync(join(targetDir, 'data.txt'), 'live-v3', 'utf8');
+    const tx2 = await restoreDirectoryTreeStaged(srcDir, targetDir);
+    assert.equal(readFileSync(join(targetDir, 'data.txt'), 'utf8'), 'restored-v1');
+    // Remove any .hi0-restore-backup-* directory in parent to simulate missing backupDir
+    const entries = readdirSync(dir);
+    for (const entry of entries) {
+      if (entry.startsWith('.hi0-restore-backup-')) {
+        rmSync(join(dir, entry), { recursive: true, force: true });
+      }
+    }
+    await tx2.rollback();
+    assert.equal(existsSync(targetDir), true);
+    assert.equal(readFileSync(join(targetDir, 'data.txt'), 'utf8'), 'restored-v1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: post-restore guest readiness timeout and container run failure roll back VM and host dirs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-tx-rollback-'));
+  let guestHealthy = true;
+  let containerRunning = true;
+  let failNextRunImage: string | null = null;
+  const committedImages = new Set<string>();
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'stop' || args[0] === 'delete') {
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'commit') {
+          committedImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          const ref = args[2]!;
+          if (committedImages.has(ref)) {
+            return JSON.stringify([{ name: ref, size: 4096 }]);
+          }
+          throw new Error('image not found');
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          committedImages.delete(args[args.length - 1]!);
+          return '';
+        }
+        if (args[0] === 'run') {
+          const image = args[args.length - 1]!;
+          if (failNextRunImage && image === failNextRunImage) {
+            throw new Error('apple container run failed');
+          }
+          containerRunning = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    ensureSpaceSubdirs(vm.workspaceDir);
+    mkdirSync(vm.userStateDir, { recursive: true });
+    writeFileSync(join(vm.workspaceDir, 'work.txt'), 'v1-snapshot', 'utf8');
+    writeFileSync(join(vm.userStateDir, 'state.json'), '{"v":1}', 'utf8');
+
+    const snap = await vm.createSnapshot({ name: 'Apple Baseline', includeWorkspace: true });
+
+    // Mutate live host directories after snapshot
+    writeFileSync(join(vm.workspaceDir, 'work.txt'), 'v2-live', 'utf8');
+    writeFileSync(join(vm.userStateDir, 'state.json'), '{"v":2}', 'utf8');
+
+    // Case 1: container run fails -> recreates previous VM from hi0-rollback:<token>, deletes temp tag, rolls back host dirs
+    calls.length = 0;
+    failNextRunImage = `hi0-snapshot:${snap.id.toLowerCase()}`;
+    await assert.rejects(() => vm.restoreSnapshot(snap.id), /apple container run failed/);
+    failNextRunImage = null;
+
+    const rollbackCommit1 = calls.find(
+      (c) => c[0] === 'commit' && c[2]?.startsWith('hi0-rollback:'),
+    );
+    assert.ok(rollbackCommit1, 'restore must commit active container to hi0-rollback:<token>');
+    const rollbackTag1 = rollbackCommit1[2]!;
+    assert.ok(
+      calls.some((c) => c[0] === 'run' && c[c.length - 1] === rollbackTag1),
+      'run failure must recreate previous VM from hi0-rollback:<token>',
+    );
+    assert.ok(
+      calls.some((c) => c[0] === 'image' && c[1] === 'rm' && c.includes(rollbackTag1)),
+      'temporary rollback tag must be deleted after rollback',
+    );
+    assert.equal(committedImages.has(rollbackTag1), false);
+    assert.equal(readFileSync(join(vm.workspaceDir, 'work.txt'), 'utf8'), 'v2-live');
+    assert.equal(readFileSync(join(vm.userStateDir, 'state.json'), 'utf8'), '{"v":2}');
+
+    // Case 2: waitForGuestReadyUnlocked rejects -> rolls back runtime via hi0-rollback:<token> and preserves host dirs
+    calls.length = 0;
+    const origWaitReady = (
+      vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+    ).waitForGuestReadyUnlocked.bind(vm);
+    (
+      vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+    ).waitForGuestReadyUnlocked = async () => {
+      throw new Error('Guest readiness timed out');
+    };
+    try {
+      await assert.rejects(() => vm.restoreSnapshot(snap.id), /Guest readiness timed out/);
+    } finally {
+      (
+        vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+      ).waitForGuestReadyUnlocked = origWaitReady;
+    }
+
+    const rollbackCommit2 = calls.find(
+      (c) => c[0] === 'commit' && c[2]?.startsWith('hi0-rollback:'),
+    );
+    assert.ok(rollbackCommit2);
+    const rollbackTag2 = rollbackCommit2[2]!;
+    assert.ok(
+      calls.some((c) => c[0] === 'run' && c[c.length - 1] === rollbackTag2),
+      'readiness timeout must recreate previous VM from hi0-rollback:<token>',
+    );
+    assert.equal(committedImages.has(rollbackTag2), false);
+    assert.equal(readFileSync(join(vm.workspaceDir, 'work.txt'), 'utf8'), 'v2-live');
+    assert.equal(readFileSync(join(vm.userStateDir, 'state.json'), 'utf8'), '{"v":2}');
+
+    // Case 3: waitForGuestReadyUnlocked resolves with waylandReady:false (non-throwing 30s timeout return) -> throws SNAPSHOT_RESTORE_UNHEALTHY and rolls back
+    calls.length = 0;
+    (
+      vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+    ).waitForGuestReadyUnlocked = async () => ({
+      runtime: 'apple-container',
+      vmName: vm.vmName,
+      image: vm.image,
+      vmRunning: true,
+      waylandReady: false,
+      lifecycleState: 'running',
+      workspaceDir: vm.workspaceDir,
+      apps: [],
+    });
+    try {
+      await assert.rejects(
+        () => vm.restoreSnapshot(snap.id),
+        (err: unknown) => err instanceof VmLifecycleError && err.code === 'SNAPSHOT_RESTORE_UNHEALTHY',
+      );
+    } finally {
+      (
+        vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+      ).waitForGuestReadyUnlocked = origWaitReady;
+    }
+    assert.ok(calls.some((c) => c[0] === 'run' && c[c.length - 1]?.startsWith('hi0-rollback:')));
+    assert.equal(readFileSync(join(vm.workspaceDir, 'work.txt'), 'utf8'), 'v2-live');
+    assert.equal(readFileSync(join(vm.userStateDir, 'state.json'), 'utf8'), '{"v":2}');
+
+    // Case 4: when previous container was stopped (wasRunning=false), rollback removes hi0-rollback:<token> without starting it
+    containerRunning = false;
+    calls.length = 0;
+    failNextRunImage = `hi0-snapshot:${snap.id.toLowerCase()}`;
+    await assert.rejects(() => vm.restoreSnapshot(snap.id), /apple container run failed/);
+    failNextRunImage = null;
+    assert.equal(
+      calls.some((c) => c[0] === 'run' && c[c.length - 1]?.startsWith('hi0-rollback:')),
+      false,
+      'rollback must not boot rollback container when VM was previously stopped',
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: post-restore guest readiness timeout rolls back container, restarts it, and preserves host dirs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-tx-rollback-'));
+  let containerRunning = true;
+  const committedImages = new Set<string>();
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => true);
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          return JSON.stringify([
+            {
+              State: { Running: containerRunning },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'start' || args[0] === 'run') {
+          containerRunning = true;
+          return '';
+        }
+        if (args[0] === 'commit') {
+          committedImages.add(args[2]!);
+          return 'sha256:snap';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          const ref = args[args.length - 1]!;
+          if (args.includes('--format')) return '1024';
+          if (committedImages.has(ref)) return JSON.stringify([{ Id: 'sha256:snap' }]);
+          throw new Error('No such image');
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          committedImages.delete(args[args.length - 1]!);
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    ensureSpaceSubdirs(vm.workspaceDir);
+    mkdirSync(vm.userStateDir, { recursive: true });
+    writeFileSync(join(vm.workspaceDir, 'doc.txt'), 'v1-snap', 'utf8');
+    writeFileSync(join(vm.userStateDir, 'prefs.txt'), 'prefs-v1', 'utf8');
+
+    const snap = await vm.createSnapshot({ name: 'Docker Baseline', includeWorkspace: true });
+
+    writeFileSync(join(vm.workspaceDir, 'doc.txt'), 'v2-live', 'utf8');
+    writeFileSync(join(vm.userStateDir, 'prefs.txt'), 'prefs-v2', 'utf8');
+
+    calls.length = 0;
+    const origWaitReady = (
+      vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+    ).waitForGuestReadyUnlocked.bind(vm);
+    (
+      vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+    ).waitForGuestReadyUnlocked = async () => {
+      throw new Error('Docker guest readiness timed out');
+    };
+    try {
+      await assert.rejects(() => vm.restoreSnapshot(snap.id), /Docker guest readiness timed out/);
+    } finally {
+      (
+        vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+      ).waitForGuestReadyUnlocked = origWaitReady;
+    }
+
+    // Rollback container was NOT deleted before readiness; instead failed container removed, rollback renamed back, and restarted
+    const renameCalls = calls.filter((c) => c[0] === 'rename');
+    assert.equal(renameCalls.length, 2, 'must rename active container to rollback and back');
+    const rollbackName = renameCalls[0]?.[2];
+    assert.ok(rollbackName?.startsWith(`${vm.vmName}-rollback-`));
+    assert.equal(renameCalls[1]?.[1], rollbackName);
+    assert.equal(renameCalls[1]?.[2], vm.vmName);
+    assert.equal(
+      calls.some((c) => c[0] === 'rm' && c.includes(rollbackName)),
+      false,
+      'rollback container must not be deleted on failed readiness',
+    );
+    assert.ok(
+      calls.some((c) => c[0] === 'rm' && c.includes(vm.vmName)),
+      'failed restored container must be removed',
+    );
+    assert.ok(
+      calls.some((c) => c[0] === 'start' && c[1] === vm.vmName),
+      'previous running container must be restarted on rollback',
+    );
+    assert.equal(readFileSync(join(vm.workspaceDir, 'doc.txt'), 'utf8'), 'v2-live');
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.txt'), 'utf8'), 'prefs-v2');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: post-restore guest readiness timeout reverts distroName, restarts previous distro, and preserves host dirs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-tx-rollback-'));
+  let runningDistro: string | null = null;
+  let guestHealthy = true;
+  const wslCalls: string[][] = [];
+  const spawnedDistros: string[] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: runningDistro ? `${runningDistro}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${driver.distroName}\n`, stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          if (runningDistro === args[1]) {
+            runningDistro = null;
+            guestHealthy = false;
+          }
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--export') {
+          writeFileSync(args[2]!, 'fake-wsl-tar', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          mkdirSync(args[2]!, { recursive: true });
+          writeFileSync(join(args[2]!, 'ext4.vhdx'), 'restored-vhdx', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: (_bin, args) => {
+        const dIdx = args.indexOf('-d');
+        const distro = dIdx >= 0 ? (args[dIdx + 1] ?? '') : '';
+        spawnedDistros.push(distro);
+        runningDistro = distro;
+        guestHealthy = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 54322,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    mkdirSync(driver.wslInstallDir, { recursive: true });
+    writeFileSync(join(driver.wslInstallDir, 'ext4.vhdx'), 'original-vhdx', 'utf8');
+    ensureSpaceSubdirs(driver.workspaceDir);
+    mkdirSync(driver.userStateDir, { recursive: true });
+    writeFileSync(join(driver.workspaceDir, 'file.txt'), 'wsl-v1', 'utf8');
+    writeFileSync(join(driver.userStateDir, 'state.txt'), 'wsl-state-v1', 'utf8');
+
+    const originalDistro = driver.distroName;
+    runningDistro = originalDistro;
+
+    const snap = await driver.createSnapshot({ name: 'WSL Tx Baseline', includeWorkspace: true });
+
+    writeFileSync(join(driver.workspaceDir, 'file.txt'), 'wsl-v2-live', 'utf8');
+    writeFileSync(join(driver.userStateDir, 'state.txt'), 'wsl-state-v2-live', 'utf8');
+
+    wslCalls.length = 0;
+    spawnedDistros.length = 0;
+    const origWaitReady = (
+      driver as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+    ).waitForGuestReadyUnlocked.bind(driver);
+    (
+      driver as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+    ).waitForGuestReadyUnlocked = async () => {
+      throw new Error('WSL guest readiness timed out');
+    };
+    try {
+      await assert.rejects(() => driver.restoreSnapshot(snap.id), /WSL guest readiness timed out/);
+    } finally {
+      (
+        driver as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
+      ).waitForGuestReadyUnlocked = origWaitReady;
+    }
+
+    // Original distro was NEVER unregistered, driver reverted to originalDistro, and originalDistro was restarted
+    assert.equal(driver.distroName, originalDistro);
+    assert.equal(
+      wslCalls.some((c) => c[0] === '--unregister' && c[1] === originalDistro),
+      false,
+      'previous WSL distro must not be unregistered on failed restore',
+    );
+    const importCall = wslCalls.find((c) => c[0] === '--import');
+    assert.ok(importCall);
+    const stagedDistro = importCall[1]!;
+    assert.ok(
+      wslCalls.some((c) => c[0] === '--unregister' && c[1] === stagedDistro),
+      'failed staged WSL distro must be unregistered on rollback',
+    );
+    assert.equal(
+      spawnedDistros[spawnedDistros.length - 1],
+      originalDistro,
+      'previous running WSL distro must be restarted on rollback',
+    );
+    assert.equal(readFileSync(join(driver.workspaceDir, 'file.txt'), 'utf8'), 'wsl-v2-live');
+    assert.equal(readFileSync(join(driver.userStateDir, 'state.txt'), 'utf8'), 'wsl-state-v2-live');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createSnapshot error cleanup: removes committed OCI image and snapshotDir on budget overflow', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-snap-create-cleanup-'));
+  try {
+    // 1. Docker: copyDirectoryTreeSafe throws SNAPSHOT_STORAGE_LIMIT_REACHED -> removes committed hi0-snapshot:<id> and snapshotDir
+    const dockerImages = new Set<string>();
+    const dockerVm = new DockerVmDriver({
+      baseDataDir: join(dir, 'docker'),
+      maxSnapshotTotalBytes: 2048,
+      execCli: async (args) => {
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'commit') {
+          dockerImages.add(args[2]!);
+          return 'sha256:dock';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect' && args.includes('--format')) {
+          return '1024';
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          dockerImages.delete(args[args.length - 1]!);
+          return '';
+        }
+        return '';
+      },
+    });
+    mkdirSync(dockerVm.userStateDir, { recursive: true });
+    writeFileSync(join(dockerVm.userStateDir, 'big.bin'), Buffer.alloc(4096, 0x41));
+
+    await assert.rejects(
+      () => dockerVm.createSnapshot({ name: 'Too Large' }),
+      (err: unknown) =>
+        err instanceof VmLifecycleError && err.code === 'SNAPSHOT_STORAGE_LIMIT_REACHED',
+    );
+    assert.equal(dockerImages.size, 0, 'committed Docker snapshot image must be deleted on budget error');
+    assert.equal(
+      existsSync(dockerVm.getSnapshotsRootDir())
+        ? readdirSync(dockerVm.getSnapshotsRootDir()).length
+        : 0,
+      0,
+      'partial snapshotDir must be removed on budget error',
+    );
+
+    // 2. Apple Container: copyDirectoryTreeSafe throws SNAPSHOT_STORAGE_LIMIT_REACHED -> removes committed hi0-snapshot:<id> and snapshotDir
+    const appleImages = new Set<string>();
+    const appleVm = new AppleContainerVmDriver({
+      baseDataDir: join(dir, 'apple'),
+      maxSnapshotTotalBytes: 2048,
+      execContainer: async (args) => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'commit') {
+          appleImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          return JSON.stringify([{ name: args[2], size: 1024 }]);
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          appleImages.delete(args[args.length - 1]!);
+          return '';
+        }
+        return '';
+      },
+    });
+    mkdirSync(appleVm.userStateDir, { recursive: true });
+    writeFileSync(join(appleVm.userStateDir, 'big.bin'), Buffer.alloc(4096, 0x41));
+
+    await assert.rejects(
+      () => appleVm.createSnapshot({ name: 'Apple Too Large' }),
+      (err: unknown) =>
+        err instanceof VmLifecycleError && err.code === 'SNAPSHOT_STORAGE_LIMIT_REACHED',
+    );
+    assert.equal(
+      appleImages.size,
+      0,
+      'committed Apple Container snapshot image must be deleted on budget error',
+    );
+    assert.equal(
+      existsSync(appleVm.getSnapshotsRootDir())
+        ? readdirSync(appleVm.getSnapshotsRootDir()).length
+        : 0,
+      0,
+      'partial snapshotDir must be removed on budget error',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Orphan OCI image sweep prunes untracked hi0-snapshot:* and hi0-rollback:* without removing tracked or active images', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-orphan-sweep-'));
+  try {
+    // 1. Apple Container orphan sweep
+    const appleRemoved: string[] = [];
+    const appleVm = new AppleContainerVmDriver({
+      baseDataDir: join(dir, 'apple'),
+      execContainer: async (args) => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'image' && args[1] === 'ls') {
+          return [
+            'NAME          TAG            DIGEST',
+            'hi0-runtime   v1             sha256:base',
+            'hi0-snapshot  tracked-1      sha256:1',
+            'hi0-snapshot  active-img     sha256:2',
+            'hi0-snapshot  orphan-snap    sha256:3',
+            'hi0-rollback  stale-token    sha256:4',
+          ].join('\n');
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          appleRemoved.push(args[args.length - 1]!);
+          return '';
+        }
+        return '';
+      },
+    });
+    // Create a tracked manifest.json for tracked-1 and set activeImageOverride to active-img
+    const appleTrackedDir = join(appleVm.getSnapshotsRootDir(), 'tracked-1');
+    mkdirSync(appleTrackedDir, { recursive: true });
+    writeFileSync(
+      join(appleTrackedDir, 'manifest.json'),
+      JSON.stringify({
+        id: 'tracked-1',
+        name: 'Tracked',
+        runtime: 'apple-container',
+        vmName: appleVm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 100,
+        includesWorkspace: false,
+        artifactType: 'oci-image',
+        artifactRef: 'hi0-snapshot:tracked-1',
+      }),
+      'utf8',
+    );
+    (appleVm as unknown as { activeImageOverride: string | null }).activeImageOverride =
+      'hi0-snapshot:active-img';
+
+    const prunedApple = await appleVm.pruneOrphanSnapshotImages();
+    assert.deepEqual(prunedApple.sort(), ['hi0-rollback:stale-token', 'hi0-snapshot:orphan-snap']);
+    assert.deepEqual(appleRemoved.sort(), ['hi0-rollback:stale-token', 'hi0-snapshot:orphan-snap']);
+
+    // 2. Docker / Podman orphan sweep (including localhost/ prefix)
+    const podmanRemoved: string[] = [];
+    const podmanRmCalls: string[][] = [];
+    const podmanVm = new DockerVmDriver({
+      baseDataDir: join(dir, 'podman'),
+      cliBin: 'podman',
+      execCli: async (args) => {
+        if (args[0] === 'images') {
+          return [
+            'localhost/hi0-runtime:v1',
+            'localhost/hi0-snapshot:tracked-2',
+            'localhost/hi0-snapshot:active-podman',
+            'localhost/hi0-snapshot:orphan-podman',
+            'hi0-rollback:orphan-rb',
+          ].join('\n');
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          podmanRmCalls.push([...args]);
+          podmanRemoved.push(args[args.length - 1]!);
+          return '';
+        }
+        return '';
+      },
+    });
+    const podmanTrackedDir = join(podmanVm.getSnapshotsRootDir(), 'tracked-2');
+    mkdirSync(podmanTrackedDir, { recursive: true });
+    writeFileSync(
+      join(podmanTrackedDir, 'manifest.json'),
+      JSON.stringify({
+        id: 'tracked-2',
+        name: 'Tracked Podman',
+        runtime: 'podman',
+        vmName: podmanVm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 100,
+        includesWorkspace: false,
+        artifactType: 'oci-image',
+        artifactRef: 'hi0-snapshot:tracked-2',
+      }),
+      'utf8',
+    );
+    (podmanVm as unknown as { activeImageOverride: string | null }).activeImageOverride =
+      'hi0-snapshot:active-podman';
+
+    const prunedPodman = await podmanVm.pruneOrphanSnapshotImages();
+    assert.deepEqual(prunedPodman.sort(), [
+      'hi0-rollback:orphan-rb',
+      'localhost/hi0-snapshot:orphan-podman',
+    ]);
+    assert.deepEqual(podmanRemoved.sort(), [
+      'hi0-rollback:orphan-rb',
+      'localhost/hi0-snapshot:orphan-podman',
+    ]);
+    // Podman image rm must not use -f
+    for (const rmCall of podmanRmCalls) {
+      assert.equal(rmCall.includes('-f'), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: legacy archive fallback when local image tag is absent, and SNAPSHOT_IMAGE_MISSING / SNAPSHOT_ARCHIVE_MISSING rollback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-legacy-snap-'));
+  let guestHealthy = true;
+  let containerRunning = true;
+  let failNextImageLoad = false;
+  const localImages = new Set<string>();
+  const calls: string[][] = [];
+  const loadedArchives: string[] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          const ref = args[2]!;
+          if (localImages.has(ref)) {
+            return JSON.stringify([{ name: ref, size: 4096 }]);
+          }
+          throw new Error('image not found');
+        }
+        if (args[0] === 'run') {
+          containerRunning = true;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+    vm.loadImageArchive = async (tarPath) => {
+      loadedArchives.push(tarPath);
+      if (failNextImageLoad) {
+        throw new Error('corrupt legacy archive');
+      }
+    };
+
+    ensureSpaceSubdirs(vm.workspaceDir);
+    mkdirSync(vm.appsDir, { recursive: true });
+    mkdirSync(vm.userStateDir, { recursive: true });
+    writeFileSync(join(vm.workspaceDir, 'doc.txt'), 'live-workspace', 'utf8');
+    writeFileSync(join(vm.userStateDir, 'prefs.json'), '{"live":true}', 'utf8');
+
+    // 1. Local OCI manifest whose image tag was pruned and has no archive -> SNAPSHOT_IMAGE_MISSING without touching active container or host dirs
+    const missingLocalId = 'snap-missing-local';
+    const missingLocalDir = join(vm.getSnapshotsRootDir(), missingLocalId);
+    mkdirSync(join(missingLocalDir, 'user-state'), { recursive: true });
+    ensureSpaceSubdirs(join(missingLocalDir, 'workspace'));
+    writeFileSync(join(missingLocalDir, 'user-state', 'prefs.json'), '{"old":true}', 'utf8');
+    writeFileSync(join(missingLocalDir, 'workspace', 'doc.txt'), 'old-workspace', 'utf8');
+    writeFileSync(
+      join(missingLocalDir, 'manifest.json'),
+      JSON.stringify({
+        id: missingLocalId,
+        name: 'Pruned Local',
+        runtime: 'apple-container',
+        vmName: vm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 100,
+        includesWorkspace: true,
+        artifactType: 'oci-image',
+        artifactRef: `hi0-snapshot:${missingLocalId}`,
+        stateDir: 'user-state',
+        workspaceDir: 'workspace',
+      }),
+      'utf8',
+    );
+
+    calls.length = 0;
+    await assert.rejects(
+      () => vm.restoreSnapshot(missingLocalId),
+      (err: unknown) => err instanceof VmLifecycleError && err.code === 'SNAPSHOT_IMAGE_MISSING',
+    );
+    assert.equal(calls.some((c) => c[0] === 'delete' || c[0] === 'stop'), false);
+    assert.equal(readFileSync(join(vm.workspaceDir, 'doc.txt'), 'utf8'), 'live-workspace');
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"live":true}');
+
+    // 2. Legacy manifest (artifactRef: 'image.oci.tar') with neither local tag nor archive -> SNAPSHOT_ARCHIVE_MISSING without touching active container or host dirs
+    const missingArchiveId = 'snap-missing-archive';
+    const missingArchiveDir = join(vm.getSnapshotsRootDir(), missingArchiveId);
+    mkdirSync(join(missingArchiveDir, 'user-state'), { recursive: true });
+    writeFileSync(join(missingArchiveDir, 'user-state', 'prefs.json'), '{"old":true}', 'utf8');
+    writeFileSync(
+      join(missingArchiveDir, 'manifest.json'),
+      JSON.stringify({
+        id: missingArchiveId,
+        name: 'Missing Legacy Archive',
+        runtime: 'apple-container',
+        vmName: vm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 100,
+        includesWorkspace: false,
+        artifactType: 'oci-image',
+        artifactRef: 'image.oci.tar',
+        stateDir: 'user-state',
+      }),
+      'utf8',
+    );
+
+    calls.length = 0;
+    await assert.rejects(
+      () => vm.restoreSnapshot(missingArchiveId),
+      (err: unknown) => err instanceof VmLifecycleError && err.code === 'SNAPSHOT_ARCHIVE_MISSING',
+    );
+    assert.equal(calls.some((c) => c[0] === 'delete' || c[0] === 'stop'), false);
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"live":true}');
+
+    // 3. Legacy manifest with local tag pruned and image.oci.tar present:
+    //    a) failed loadImageArchive rolls back host dirs without destroying container
+    //    b) successful loadImageArchive restores snapshot cleanly
+    const legacyId = 'snap-legacy-tar';
+    const legacyDir = join(vm.getSnapshotsRootDir(), legacyId);
+    mkdirSync(join(legacyDir, 'user-state'), { recursive: true });
+    ensureSpaceSubdirs(join(legacyDir, 'workspace'));
+    writeFileSync(join(legacyDir, 'user-state', 'prefs.json'), '{"legacy":1}', 'utf8');
+    writeFileSync(join(legacyDir, 'workspace', 'doc.txt'), 'legacy-workspace', 'utf8');
+    writeFileSync(join(legacyDir, 'image.oci.tar'), 'fake-legacy-oci-tar', 'utf8');
+    writeFileSync(
+      join(legacyDir, 'manifest.json'),
+      JSON.stringify({
+        id: legacyId,
+        name: 'Legacy Tar Snapshot',
+        runtime: 'apple-container',
+        vmName: vm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 200,
+        includesWorkspace: true,
+        artifactType: 'oci-image',
+        artifactRef: 'image.oci.tar',
+        stateDir: 'user-state',
+        workspaceDir: 'workspace',
+      }),
+      'utf8',
+    );
+
+    calls.length = 0;
+    loadedArchives.length = 0;
+    failNextImageLoad = true;
+    await assert.rejects(() => vm.restoreSnapshot(legacyId), /corrupt legacy archive/);
+    assert.equal(loadedArchives.length, 1);
+    assert.equal(calls.some((c) => c[0] === 'delete' || c[0] === 'stop'), false);
+    assert.equal(readFileSync(join(vm.workspaceDir, 'doc.txt'), 'utf8'), 'live-workspace');
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"live":true}');
+
+    failNextImageLoad = false;
+    calls.length = 0;
+    loadedArchives.length = 0;
+    const restored = await vm.restoreSnapshot(legacyId);
+    assert.equal(restored.vmRunning, true);
+    assert.equal(loadedArchives.length, 1);
+    assert.equal(loadedArchives[0], join(legacyDir, 'image.oci.tar'));
+    assert.equal(readFileSync(join(vm.workspaceDir, 'doc.txt'), 'utf8'), 'legacy-workspace');
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"legacy":1}');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('copyDirectoryTreeSafe & restoreDirectoryTreeStaged: uses COPYFILE_FICLONE with fallback, enforces symlink/skipPaths/maxBytes guards, and stays non-blocking', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-reflink-async-'));
+  try {
+    const srcDir = join(dir, 'src');
+    const skipDir = join(srcDir, 'skipped');
+    mkdirSync(join(srcDir, 'nested'), { recursive: true });
+    mkdirSync(skipDir, { recursive: true });
+    writeFileSync(join(srcDir, 'a.txt'), 'alpha', 'utf8');
+    writeFileSync(join(srcDir, 'nested', 'b.txt'), 'bravo', 'utf8');
+    writeFileSync(join(skipDir, 'ignored.txt'), 'do-not-copy', 'utf8');
+    symlinkSync('./a.txt', join(srcDir, 'rel-link'));
+    symlinkSync('../outside-target', join(srcDir, 'escape-rel-link'));
+    symlinkSync('/etc/hosts', join(srcDir, 'escape-abs-link'));
+
+    // 1. Verify COPYFILE_FICLONE is passed and every unsupported reflink errno falls back transparently
+    for (const errnoCode of ['ENOTSUP', 'EXDEV', 'ENOSYS', 'EPERM', 'EINVAL'] as const) {
+      const destDir = join(dir, `dest-${errnoCode}`);
+      const copyCalls: Array<{ mode: number | undefined }> = [];
+      const usedBytesRef = { total: 0 };
+
+      const mockCopyFile: typeof fsp.copyFile = async (src, dest, mode) => {
+        copyCalls.push({ mode });
+        if (mode === fsConstants.COPYFILE_FICLONE) {
+          throw Object.assign(new Error(`reflink unsupported: ${errnoCode}`), { code: errnoCode });
+        }
+        await fsp.copyFile(src, dest);
+      };
+
+      await copyDirectoryTreeSafe(srcDir, destDir, {
+        skipPaths: [skipDir],
+        usedBytesRef,
+        copyFile: mockCopyFile,
+      });
+
+      assert.equal(readFileSync(join(destDir, 'a.txt'), 'utf8'), 'alpha');
+      assert.equal(readFileSync(join(destDir, 'nested', 'b.txt'), 'utf8'), 'bravo');
+      assert.equal(existsSync(join(destDir, 'skipped')), false);
+      assert.equal(lstatSync(join(destDir, 'rel-link')).isSymbolicLink(), true);
+      assert.equal(readlinkSync(join(destDir, 'rel-link')), './a.txt');
+      assert.equal(existsSync(join(destDir, 'escape-rel-link')), false);
+      assert.equal(existsSync(join(destDir, 'escape-abs-link')), false);
+      assert.equal(usedBytesRef.total, Buffer.byteLength('alpha') + Buffer.byteLength('bravo'));
+      assert.ok(
+        copyCalls.some((c) => c.mode === fsConstants.COPYFILE_FICLONE),
+        `must attempt COPYFILE_FICLONE before ${errnoCode} fallback`,
+      );
+      assert.ok(
+        copyCalls.some((c) => c.mode === undefined),
+        `must fall back to standard async copyFile on ${errnoCode}`,
+      );
+    }
+
+    // 2. Verify maxBytes budget enforcement throws SNAPSHOT_STORAGE_LIMIT_REACHED
+    await assert.rejects(
+      () =>
+        copyDirectoryTreeSafe(srcDir, join(dir, 'dest-over-budget'), {
+          skipPaths: [skipDir],
+          maxBytes: 4,
+        }),
+      (err: unknown) => err instanceof VmLifecycleError && err.code === 'SNAPSHOT_STORAGE_LIMIT_REACHED',
+    );
+
+    // 3. Verify event-loop responsiveness while restoreDirectoryTreeStaged copies many files asynchronously
+    const bulkSrc = join(dir, 'bulk-src');
+    const bulkTarget = join(dir, 'bulk-target');
+    mkdirSync(bulkSrc, { recursive: true });
+    mkdirSync(bulkTarget, { recursive: true });
+    writeFileSync(join(bulkTarget, 'existing.txt'), 'before-restore', 'utf8');
+    for (let i = 0; i < 40; i += 1) {
+      writeFileSync(join(bulkSrc, `file-${i}.bin`), Buffer.alloc(1024, i % 256));
+    }
+
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks += 1;
+    }, 5);
+    const slowAsyncCopy: typeof fsp.copyFile = async (src, dest, mode) => {
+      await new Promise((resolve) => setTimeout(resolve, 6));
+      await fsp.copyFile(src, dest, mode);
+    };
+
+    try {
+      const staged = await restoreDirectoryTreeStaged(bulkSrc, bulkTarget, {
+        concurrency: 4,
+        copyFile: slowAsyncCopy,
+      });
+      assert.ok(
+        timerTicks >= 2,
+        `expected event loop timers to fire during async staged restore (observed ${timerTicks} ticks)`,
+      );
+      assert.equal(existsSync(join(bulkTarget, 'file-39.bin')), true);
+      assert.equal(existsSync(join(bulkTarget, 'existing.txt')), false);
+
+      // Verify async rollback restores pre-existing target directory
+      await staged.rollback();
+      assert.equal(readFileSync(join(bulkTarget, 'existing.txt'), 'utf8'), 'before-restore');
+      assert.equal(existsSync(join(bulkTarget, 'file-0.bin')), false);
+    } finally {
+      clearInterval(timer);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: inspectContainerState reports paused=true, running=false and syncs status() across Hub restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-inspect-paused-'));
+  const launcher = await startFakeGuestLauncher(() => false);
+  let inspectPayload = JSON.stringify([
+    {
+      State: { Running: true, Paused: true, Status: 'paused' },
+      NetworkSettings: {
+        Ports: {
+          '48080/tcp': [{ HostPort: '48080' }],
+          '48081/tcp': [{ HostPort: String(launcher.port) }],
+        },
+      },
+    },
+  ]);
+
+  try {
+    const vm = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      probeCacheTtlMs: 0,
+      execCli: async (args) => {
+        if (args[0] === 'inspect') return inspectPayload;
+        return '';
+      },
+    });
+
+    // Docker reports State.Running: true alongside State.Paused: true (host ports stay bound)
+    const dockerPausedState = await vm.inspectContainerState({ bypassCache: true });
+    assert.deepEqual(dockerPausedState, {
+      exists: true,
+      running: false,
+      paused: true,
+      mappedPorts: {
+        displayPort: 48080,
+        launcherPort: launcher.port,
+      },
+    });
+
+    // Fresh driver instance without .vm-paused marker (simulating Hub restart) still reports lifecycleState='paused'
+    const statusAfterRestart = await vm.status();
+    assert.equal(statusAfterRestart.vmRunning, false);
+    assert.equal(statusAfterRestart.lifecycleState, 'paused');
+    assert.equal(vm.isPaused(), true);
+
+    // Podman / Status-only paused JSON also reports exists: true, running: false, paused: true
+    inspectPayload = JSON.stringify([
+      {
+        State: { Running: false, Status: 'paused' },
+      },
+    ]);
+    const statusOnlyPaused = await vm.inspectContainerState({ bypassCache: true });
+    assert.equal(statusOnlyPaused.exists, true);
+    assert.equal(statusOnlyPaused.running, false);
+    assert.equal(statusOnlyPaused.paused, true);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function getLauncherToken(vm: DockerVmDriver): string {
+  return (vm as unknown as { launcherToken: string }).launcherToken;
+}
+
+test('DockerVmDriver: native pause/unpause preserves launcherToken and enforces host-authoritative egress policy on resume', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-cgroup-pause-'));
+  let guestHealthy = true;
+  let containerPaused = false;
+  const calls: string[][] = [];
+  const egressCalls: Array<{ refreshIfChanged?: boolean; skipRunningCheck?: boolean }> = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          return JSON.stringify([
+            {
+              State: {
+                Running: true,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : 'running',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy, opts) => {
+      egressCalls.push({
+        ...(opts?.refreshIfChanged !== undefined ? { refreshIfChanged: opts.refreshIfChanged } : {}),
+        ...(opts?.skipRunningCheck !== undefined ? { skipRunningCheck: opts.skipRunningCheck } : {}),
+      });
+      return {
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        appliedAt: Date.now(),
+      };
+    };
+
+    const tokenBeforePause = getLauncherToken(vm);
+    assert.ok(tokenBeforePause, 'driver must initialize launcherToken');
+
+    const pausedStatus = await vm.pause();
+    assert.equal(pausedStatus.lifecycleState, 'paused');
+    assert.deepEqual(
+      calls.filter((c) => c[0] === 'pause'),
+      [['pause', vm.vmName]],
+    );
+    assert.equal(calls.some((c) => c[0] === 'stop'), false, 'native pause must not call stop');
+    assert.equal(getLauncherToken(vm), tokenBeforePause, 'native pause must preserve launcherToken');
+
+    calls.length = 0;
+    const resumedStatus = await vm.resume();
+    assert.equal(resumedStatus.lifecycleState, 'running');
+    assert.equal(resumedStatus.vmRunning, true);
+    assert.equal(resumedStatus.firewallActive, true);
+    assert.deepEqual(
+      calls.filter((c) => c[0] === 'unpause'),
+      [['unpause', vm.vmName]],
+    );
+    assert.equal(calls.some((c) => c[0] === 'start'), false, 'native resume must not call start');
+    assert.equal(calls.some((c) => c[0] === 'run'), false, 'native resume must not recreate container');
+    assert.equal(getLauncherToken(vm), tokenBeforePause, 'native unpause must preserve launcherToken');
+    assert.equal(egressCalls.length, 1, 'resume must run host-authoritative applyNetworkEgressPolicy');
+    assert.equal(egressCalls[0]?.refreshIfChanged, true);
+    assert.equal(egressCalls[0]?.skipRunningCheck, true);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: falls back to stop -t 5 on cgroup freezer error, remembers capability, and resumes via token rotation + start', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-freezer-fallback-'));
+  let guestHealthy = true;
+  let containerRunning = true;
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      cliBin: 'podman',
+      launcherPort: launcher.port,
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '5.0.0';
+        if (args[0] === 'inspect') {
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: false,
+                Status: containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          throw Object.assign(new Error('Command failed'), {
+            stderr: 'Error: pausing containers is not supported with cgroups v1: freezer not available',
+          });
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'start') {
+          containerRunning = true;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const tokenBeforeFallback = getLauncherToken(vm);
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+    assert.ok(calls.some((c) => c[0] === 'pause' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+
+    calls.length = 0;
+    const resumed = await vm.resume();
+    assert.equal(resumed.lifecycleState, 'running');
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    assert.equal(calls.some((c) => c[0] === 'unpause'), false);
+    assert.notEqual(
+      getLauncherToken(vm),
+      tokenBeforeFallback,
+      'cold-stop resume must rotate launcherToken before start',
+    );
+
+    // Subsequent pause remembers unsupported capability and skips `pause` directly to `stop -t 5`
+    calls.length = 0;
+    const pausedAgain = await vm.pause();
+    assert.equal(pausedAgain.lifecycleState, 'paused');
+    assert.equal(
+      calls.some((c) => c[0] === 'pause'),
+      false,
+      'subsequent pause must remember cgroup freezer is unsupported and skip pause CLI call',
+    );
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: pending quota change while paused recreates container on resume instead of unpause', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-paused-quota-'));
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  let containerPaused = false;
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerRunning = false;
+          containerPaused = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    await vm.pause();
+    vm.setResourceQuota({ cpus: 8, memoryGb: 12 });
+
+    calls.length = 0;
+    const resumed = await vm.resume();
+    assert.equal(resumed.lifecycleState, 'running');
+    assert.equal(calls.some((c) => c[0] === 'unpause'), false, 'quota change must not unpause');
+    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`), 'quota change must rm -f paused container');
+    const runCall = calls.find((c) => c[0] === 'run');
+    assert.ok(runCall, 'quota change must recreate container with run');
+    assert.equal(runCall[runCall.indexOf('--cpus') + 1], '8');
+    assert.equal(runCall[runCall.indexOf('--memory') + 1], '12G');
+
+    // Config drift (egress proxy endpoint / port change) while still paused recreates container on resume instead of unpause
+    await vm.pause();
+    vm.setEgressProxyEndpointResolver(async () => ({
+      host: 'host.docker.internal',
+      hostGatewayIp: '192.168.64.1',
+      port: 59123,
+      url: 'http://host.docker.internal:59123',
+    }));
+    calls.length = 0;
+    const resumedAfterConfigDrift = await vm.resume();
+    assert.equal(resumedAfterConfigDrift.lifecycleState, 'running');
+    assert.equal(
+      calls.some((c) => c[0] === 'unpause'),
+      false,
+      'config fingerprint drift while paused must recreate instead of unpause',
+    );
+    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+
+    // Linked-folder update while paused also removes paused container and recreates cleanly on resume
+    await vm.pause();
+    const linkedDir = join(dir, 'extra-share');
+    mkdirSync(linkedDir, { recursive: true });
+    await vm.setLinkedFolders([
+      {
+        id: 'lf-1',
+        name: 'extra',
+        mountName: 'extra',
+        hostPath: linkedDir,
+        addedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    calls.length = 0;
+    const resumedAfterMountChange = await vm.resume();
+    assert.equal(resumedAfterMountChange.lifecycleState, 'running');
+    assert.equal(calls.some((c) => c[0] === 'unpause'), false);
+    assert.ok(calls.some((c) => c[0] === 'run'));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: restart, stopAndRemove, ensureRunning, and restoreSnapshot succeed while paused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-paused-ops-'));
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  let containerPaused = false;
+  const committedImages = new Set<string>();
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
+        if (args[0] === 'stop') {
+          assert.equal(containerPaused, false, 'stop must not be called on a still-paused container');
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'start') {
+          assert.equal(containerPaused, false, 'start must not be called on a paused container');
+          containerRunning = true;
+          guestHealthy = true;
+          return '';
+        }
+        if (args[0] === 'rm') {
+          if (args[args.length - 1] === vm.vmName) {
+            containerExists = false;
+            containerRunning = false;
+            containerPaused = false;
+            guestHealthy = false;
+          }
+          return '';
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
+        if (args[0] === 'commit') {
+          committedImages.add(args[2]!);
+          return 'sha256:snap';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          const ref = args[args.length - 1]!;
+          if (args.includes('--format')) return '2048';
+          if (committedImages.has(ref)) return JSON.stringify([{ Id: 'sha256:snap' }]);
+          throw new Error('No such image');
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // 1. restart() while paused unpauses before stop + start
+    await vm.pause();
+    calls.length = 0;
+    const restarted = await vm.restart();
+    assert.equal(restarted.lifecycleState, 'running');
+    const unpauseIdx = calls.findIndex((c) => c[0] === 'unpause' && c[1] === vm.vmName);
+    const stopIdx = calls.findIndex((c) => c[0] === 'stop' && c.includes(vm.vmName));
+    const startIdx = calls.findIndex((c) => c[0] === 'start' && c[1] === vm.vmName);
+    assert.ok(unpauseIdx >= 0 && stopIdx > unpauseIdx && startIdx > stopIdx);
+
+    // 2. stopAndRemoveGuestUnlocked() while paused removes directly with rm -f without stop
+    await vm.pause();
+    calls.length = 0;
+    await (vm as unknown as { stopAndRemoveGuestUnlocked(): Promise<void> }).stopAndRemoveGuestUnlocked();
+    assert.equal(calls.some((c) => c[0] === 'stop'), false, 'stopAndRemove on paused container skips stop');
+    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`));
+
+    // 3. ensureRunning() recreates cleanly when missing, then unpauses in-place if paused with matching fingerprint
+    await vm.ensureRunning();
+    const tokenAfterCreate = getLauncherToken(vm);
+    await vm.pause();
+    calls.length = 0;
+    const ensured = await vm.ensureRunning();
+    assert.equal(ensured.lifecycleState, 'running');
+    assert.ok(calls.some((c) => c[0] === 'unpause' && c[1] === vm.vmName));
+    assert.equal(calls.some((c) => c[0] === 'run'), false);
+    assert.equal(getLauncherToken(vm), tokenAfterCreate);
+
+    // 4. restoreSnapshot() while paused unpauses before stop + rename + run
+    const snap = await vm.createSnapshot({ name: 'Before Pause Restore' });
+    await vm.pause();
+    calls.length = 0;
+    const restored = await vm.restoreSnapshot(snap.id);
+    assert.equal(restored.lifecycleState, 'running');
+    const snapUnpauseIdx = calls.findIndex((c) => c[0] === 'unpause' && c[1] === vm.vmName);
+    const snapStopIdx = calls.findIndex((c) => c[0] === 'stop' && c.includes(vm.vmName));
+    const snapRenameIdx = calls.findIndex((c) => c[0] === 'rename' && c[1] === vm.vmName);
+    assert.ok(snapUnpauseIdx >= 0 && snapStopIdx > snapUnpauseIdx && snapRenameIdx > snapStopIdx);
+  } finally {
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });
   }

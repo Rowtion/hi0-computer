@@ -13,12 +13,9 @@ via an inherited shutdown pipe.
 
 from __future__ import annotations
 
-import argparse
 import contextlib
-import dataclasses
 import os
 import select
-import shutil
 import signal
 import socket
 import subprocess
@@ -82,12 +79,30 @@ def remove_stale_wayland_socket(path: str) -> bool:
     return False
 
 
+def _which(name: str) -> str | None:
+    """Lightweight POSIX PATH lookup avoiding eager shutil import."""
+    if not name:
+        return None
+    if os.sep in name:
+        return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
+    path_env = os.environ.get("PATH")
+    if path_env is None:
+        path_env = os.defpath
+    if not path_env:
+        return None
+    for directory in path_env.split(os.pathsep):
+        candidate = os.path.join(directory or ".", name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def enable_atspi_dbus_properties(timeout: float = 2.0) -> bool:
     """Enable AT-SPI2 status properties on the session bus (best-effort).
 
     Returns True when both `IsEnabled` and `ScreenReaderEnabled` succeed.
     """
-    if not shutil.which("dbus-send"):
+    if not _which("dbus-send"):
         return False
     all_ok = True
     for prop in ("IsEnabled", "ScreenReaderEnabled"):
@@ -116,26 +131,60 @@ def enable_atspi_dbus_properties(timeout: float = 2.0) -> bool:
     return all_ok
 
 
-@dataclasses.dataclass
 class ManagedDaemon:
     """Specification and runtime state for a supervised child daemon."""
 
-    name: str
-    cmd: list[str]
-    log_path: str | None = None
-    max_restarts: int = DEFAULT_MAX_RESTARTS
-    initial_backoff: float = DEFAULT_INITIAL_BACKOFF_SEC
-    max_backoff: float = DEFAULT_MAX_BACKOFF_SEC
-    stable_reset_sec: float = DEFAULT_STABLE_RESET_SEC
-    critical: bool = True
-    pre_start: Callable[[], object] | None = None
-    post_start: Callable[[], object] | None = None
-    on_exit: Callable[[int], object] | None = None
+    __slots__ = (
+        "cmd",
+        "critical",
+        "initial_backoff",
+        "log_path",
+        "max_backoff",
+        "max_restarts",
+        "name",
+        "next_restart_at",
+        "on_exit",
+        "post_start",
+        "pre_start",
+        "proc",
+        "restart_count",
+        "stable_reset_sec",
+        "started_at",
+    )
 
-    proc: subprocess.Popen[bytes] | None = None
-    started_at: float = 0.0
-    restart_count: int = 0
-    next_restart_at: float | None = None
+    def __init__(
+        self,
+        name: str,
+        cmd: list[str],
+        log_path: str | None = None,
+        max_restarts: int = DEFAULT_MAX_RESTARTS,
+        initial_backoff: float = DEFAULT_INITIAL_BACKOFF_SEC,
+        max_backoff: float = DEFAULT_MAX_BACKOFF_SEC,
+        stable_reset_sec: float = DEFAULT_STABLE_RESET_SEC,
+        critical: bool = True,
+        pre_start: Callable[[], object] | None = None,
+        post_start: Callable[[], object] | None = None,
+        on_exit: Callable[[int], object] | None = None,
+        proc: subprocess.Popen[bytes] | None = None,
+        started_at: float = 0.0,
+        restart_count: int = 0,
+        next_restart_at: float | None = None,
+    ) -> None:
+        self.name = name
+        self.cmd = cmd
+        self.log_path = log_path
+        self.max_restarts = max_restarts
+        self.initial_backoff = initial_backoff
+        self.max_backoff = max_backoff
+        self.stable_reset_sec = stable_reset_sec
+        self.critical = critical
+        self.pre_start = pre_start
+        self.post_start = post_start
+        self.on_exit = on_exit
+        self.proc = proc
+        self.started_at = started_at
+        self.restart_count = restart_count
+        self.next_restart_at = next_restart_at
 
     def start(self) -> subprocess.Popen[bytes]:
         if self.pre_start is not None:
@@ -326,7 +375,7 @@ class SessionSupervisor:
         return False
 
     def _stop_all(self) -> None:
-        # Terminate in reverse startup order: guest-launcher, wlandr, at-spi-bus-launcher.
+        # Terminate in reverse startup order: audio daemons, guest-launcher, wlandr, at-spi-bus-launcher.
         active = [
             d
             for d in reversed(self._daemons)
@@ -376,10 +425,6 @@ class SessionSupervisor:
                 self._daemons.append(self._atspi)
                 self._atspi.start()
 
-            for audio_daemon in self._audio_daemons:
-                self._daemons.append(audio_daemon)
-                audio_daemon.start()
-
             self._daemons.append(self._wlandr)
             self._wlandr.start()
 
@@ -389,12 +434,16 @@ class SessionSupervisor:
             if self._shutdown_event.is_set():
                 return 0
 
+            self._daemons.append(self._guest_launcher)
+            self._guest_launcher.start()
+
+            for audio_daemon in self._audio_daemons:
+                self._daemons.append(audio_daemon)
+                audio_daemon.start()
+
             if self._audio_streamer is not None:
                 self._daemons.append(self._audio_streamer)
                 self._audio_streamer.start()
-
-            self._daemons.append(self._guest_launcher)
-            self._guest_launcher.start()
 
             while not self._shutdown_event.is_set():
                 if self.is_auth_proxy_dead():
@@ -463,7 +512,7 @@ def _default_atspi_post_start(
     """Enable AT-SPI2 D-Bus properties asynchronously so wlandr starts without delay."""
 
     def _worker() -> None:
-        if not shutil.which("dbus-send"):
+        if not _which("dbus-send"):
             return
         deadline = time.monotonic() + max_wait_sec
         while True:
@@ -503,67 +552,149 @@ def _parse_optional_fd(raw: str | None) -> int | None:
     return val if val >= 0 else None
 
 
+class _SupervisorArgs:
+    __slots__ = (
+        "allowed_peer_uid",
+        "atspi_bin",
+        "audio_port",
+        "audio_streamer",
+        "auth_proxy_watch_fd",
+        "display_port",
+        "guest_launcher",
+        "unix_socket",
+        "wayland_ready_timeout",
+        "wayland_socket",
+        "wlandr_bin",
+    )
+
+    def __init__(self) -> None:
+        self.wayland_socket: str = DEFAULT_WAYLAND_SOCKET
+        self.display_port: str = os.environ.get(
+            "HI0_DISPLAY_PORT", DEFAULT_DISPLAY_PORT
+        )
+        self.audio_port: str = os.environ.get("HI0_AUDIO_PORT", DEFAULT_AUDIO_PORT)
+        self.audio_streamer: str = DEFAULT_AUDIO_STREAMER_SCRIPT
+        self.unix_socket: str = DEFAULT_BACKEND_SOCKET
+        self.allowed_peer_uid: int = 1001
+        self.atspi_bin: str = DEFAULT_ATSPI_BIN
+        self.wlandr_bin: str = DEFAULT_WLANDR_BIN
+        self.guest_launcher: str = DEFAULT_GUEST_LAUNCHER_SCRIPT
+        self.wayland_ready_timeout: float = DEFAULT_WAYLAND_READY_TIMEOUT_SEC
+        self.auth_proxy_watch_fd: int | None = None
+
+
+_HELP_TEXT = """usage: session_supervisor.py [-h] [--wayland-socket WAYLAND_SOCKET]
+                             [--display-port DISPLAY_PORT]
+                             [--audio-port AUDIO_PORT]
+                             [--audio-streamer AUDIO_STREAMER]
+                             [--unix-socket UNIX_SOCKET]
+                             [--allowed-peer-uid ALLOWED_PEER_UID]
+                             [--atspi-bin ATSPI_BIN] [--wlandr-bin WLANDR_BIN]
+                             [--guest-launcher GUEST_LAUNCHER]
+                             [--wayland-ready-timeout WAYLAND_READY_TIMEOUT]
+                             [--auth-proxy-watch-fd AUTH_PROXY_WATCH_FD]
+
+Hi0 guest desktop session supervisor
+
+options:
+  -h, --help            show this help message and exit
+  --wayland-socket WAYLAND_SOCKET
+                        Path to the Wayland Unix socket created by wlandr
+  --display-port DISPLAY_PORT
+                        TCP port for wlandr
+  --audio-port AUDIO_PORT
+                        TCP port for guest Opus audio WebSocket streamer
+  --audio-streamer AUDIO_STREAMER
+                        Path to audio_streamer.py
+  --unix-socket UNIX_SOCKET
+                        AF_UNIX socket path passed to guest_launcher.py
+  --allowed-peer-uid ALLOWED_PEER_UID
+                        SO_PEERCRED peer UID passed to guest_launcher.py
+  --atspi-bin ATSPI_BIN
+                        Path to at-spi-bus-launcher binary
+  --wlandr-bin WLANDR_BIN
+                        Path or name of wlandr binary
+  --guest-launcher GUEST_LAUNCHER
+                        Path to guest_launcher.py
+  --wayland-ready-timeout WAYLAND_READY_TIMEOUT
+                        Seconds to wait for initial Wayland socket readiness before failing fast
+  --auth-proxy-watch-fd AUTH_PROXY_WATCH_FD
+                        Write-end FD of the shutdown pipe coupled to --auth-proxy
+"""
+
+
+def _parse_args(argv: list[str] | None = None) -> _SupervisorArgs:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    args = _SupervisorArgs()
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        token = tokens[idx]
+        if token in ("-h", "--help"):
+            sys.stdout.write(_HELP_TEXT)
+            raise SystemExit(0)
+        if "=" in token and token.startswith("--"):
+            flag, value = token.split("=", 1)
+            idx += 1
+        elif token.startswith("--"):
+            flag = token
+            if idx + 1 >= total:
+                sys.stderr.write(f"error: argument {flag}: expected one argument\n")
+                raise SystemExit(2)
+            value = tokens[idx + 1]
+            idx += 2
+        else:
+            sys.stderr.write(f"error: unrecognized arguments: {token}\n")
+            raise SystemExit(2)
+
+        if flag == "--wayland-socket":
+            args.wayland_socket = value
+        elif flag == "--display-port":
+            args.display_port = value
+        elif flag == "--audio-port":
+            args.audio_port = value
+        elif flag == "--audio-streamer":
+            args.audio_streamer = value
+        elif flag == "--unix-socket":
+            args.unix_socket = value
+        elif flag == "--allowed-peer-uid":
+            try:
+                args.allowed_peer_uid = int(value)
+            except ValueError:
+                sys.stderr.write(
+                    f"error: argument {flag}: invalid int value: {value!r}\n"
+                )
+                raise SystemExit(2) from None
+        elif flag == "--atspi-bin":
+            args.atspi_bin = value
+        elif flag == "--wlandr-bin":
+            args.wlandr_bin = value
+        elif flag == "--guest-launcher":
+            args.guest_launcher = value
+        elif flag == "--wayland-ready-timeout":
+            try:
+                args.wayland_ready_timeout = float(value)
+            except ValueError:
+                sys.stderr.write(
+                    f"error: argument {flag}: invalid float value: {value!r}\n"
+                )
+                raise SystemExit(2) from None
+        elif flag == "--auth-proxy-watch-fd":
+            try:
+                args.auth_proxy_watch_fd = int(value)
+            except ValueError:
+                sys.stderr.write(
+                    f"error: argument {flag}: invalid int value: {value!r}\n"
+                )
+                raise SystemExit(2) from None
+        else:
+            sys.stderr.write(f"error: unrecognized arguments: {flag}\n")
+            raise SystemExit(2)
+    return args
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Hi0 guest desktop session supervisor")
-    parser.add_argument(
-        "--wayland-socket",
-        default=DEFAULT_WAYLAND_SOCKET,
-        help="Path to the Wayland Unix socket created by wlandr",
-    )
-    parser.add_argument(
-        "--display-port",
-        default=os.environ.get("HI0_DISPLAY_PORT", DEFAULT_DISPLAY_PORT),
-        help="TCP port for wlandr",
-    )
-    parser.add_argument(
-        "--audio-port",
-        default=os.environ.get("HI0_AUDIO_PORT", DEFAULT_AUDIO_PORT),
-        help="TCP port for guest Opus audio WebSocket streamer",
-    )
-    parser.add_argument(
-        "--audio-streamer",
-        default=DEFAULT_AUDIO_STREAMER_SCRIPT,
-        help="Path to audio_streamer.py",
-    )
-    parser.add_argument(
-        "--unix-socket",
-        default=DEFAULT_BACKEND_SOCKET,
-        help="AF_UNIX socket path passed to guest_launcher.py",
-    )
-    parser.add_argument(
-        "--allowed-peer-uid",
-        type=int,
-        default=1001,
-        help="SO_PEERCRED peer UID passed to guest_launcher.py",
-    )
-    parser.add_argument(
-        "--atspi-bin",
-        default=DEFAULT_ATSPI_BIN,
-        help="Path to at-spi-bus-launcher binary",
-    )
-    parser.add_argument(
-        "--wlandr-bin",
-        default=DEFAULT_WLANDR_BIN,
-        help="Path or name of wlandr binary",
-    )
-    parser.add_argument(
-        "--guest-launcher",
-        default=DEFAULT_GUEST_LAUNCHER_SCRIPT,
-        help="Path to guest_launcher.py",
-    )
-    parser.add_argument(
-        "--wayland-ready-timeout",
-        type=float,
-        default=DEFAULT_WAYLAND_READY_TIMEOUT_SEC,
-        help="Seconds to wait for initial Wayland socket readiness before failing fast",
-    )
-    parser.add_argument(
-        "--auth-proxy-watch-fd",
-        type=int,
-        default=None,
-        help="Write-end FD of the shutdown pipe coupled to --auth-proxy",
-    )
-    args = parser.parse_args(argv)
+    args = _parse_args(argv)
 
     env_watch_fd = os.environ.pop("HI0_AUTH_PROXY_WATCH_FD", None)
     watch_fd = (
@@ -605,9 +736,9 @@ def main(argv: list[str] | None = None) -> int:
         str(args.allowed_peer_uid),
     ]
 
-    pipewire_bin = shutil.which("pipewire")
-    pipewire_pulse_bin = shutil.which("pipewire-pulse")
-    wireplumber_bin = shutil.which("wireplumber")
+    pipewire_bin = _which("pipewire")
+    pipewire_pulse_bin = _which("pipewire-pulse")
+    wireplumber_bin = _which("wireplumber")
     pipewire_cmd = [pipewire_bin] if pipewire_bin else None
     pipewire_pulse_cmd = [pipewire_pulse_bin] if pipewire_pulse_bin else None
     wireplumber_cmd = [wireplumber_bin] if wireplumber_bin else None

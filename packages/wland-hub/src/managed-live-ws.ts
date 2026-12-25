@@ -67,6 +67,10 @@ const STAGE_VISION_CDP_TIMEOUT_MS = 1_500;
 const STAGE_VISION_SHADOW_TIMEOUT_MS = 1_500;
 const STAGE_VISION_SNAPSHOT_TIMEOUT_MS = 1_500;
 const STAGE_VISION_MIN_LEASE_WATCHDOG_MS = 5_000;
+const STAGE_EXTRAS_CDP_TIMEOUT_MS = 600;
+const STAGE_PRUNE_TARGETS_TIMEOUT_MS = 800;
+const STAGE_HYDRATION_TARGETS_TIMEOUT_MS = 1_000;
+const STAGE_HYDRATION_EVAL_TIMEOUT_MS = 1_500;
 const MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
 const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_WS_HEARTBEAT_MAX_MISSED_PONGS = 2;
@@ -179,6 +183,9 @@ export interface ManagedLiveWebSocketDeps {
   stageVisionShadowTimeoutMs?: number;
   stageVisionSnapshotTimeoutMs?: number;
   stageVisionLeaseTimeoutMs?: number;
+  stageExtrasCdpTimeoutMs?: number;
+  stageHydrationTargetsTimeoutMs?: number;
+  stageHydrationEvalTimeoutMs?: number;
   /** Protocol WebSocket ping/pong heartbeat interval in ms (0 disables heartbeat; default 15_000). */
   heartbeatIntervalMs?: number;
   /** Consecutive missed WS pong intervals before terminating a half-open client (default 2). */
@@ -485,6 +492,22 @@ export function createManagedLiveWebSocketController(
     10,
     Math.floor(deps.stageVisionSnapshotTimeoutMs ?? STAGE_VISION_SNAPSHOT_TIMEOUT_MS),
   );
+  const stageExtrasCdpTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageExtrasCdpTimeoutMs ?? STAGE_EXTRAS_CDP_TIMEOUT_MS),
+  );
+  const stagePruneTargetsTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageHydrationTargetsTimeoutMs ?? STAGE_PRUNE_TARGETS_TIMEOUT_MS),
+  );
+  const stageHydrationTargetsTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageHydrationTargetsTimeoutMs ?? STAGE_HYDRATION_TARGETS_TIMEOUT_MS),
+  );
+  const stageHydrationEvalTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.stageHydrationEvalTimeoutMs ?? STAGE_HYDRATION_EVAL_TIMEOUT_MS),
+  );
 
   const bindBridgeToSession = async (
     bridge: ClientBridge,
@@ -576,10 +599,15 @@ export function createManagedLiveWebSocketController(
     if (preferHostBrowser && deps.hostBrowser) {
       for (const quality of [36, 22]) {
         const cdpShotOutcome = await raceWithTimeout(
-          deps.hostBrowser.cdpCommand<{ data?: string }>('Page.captureScreenshot', {
-            format: 'jpeg',
-            quality,
-          }),
+          deps.hostBrowser.cdpCommand<{ data?: string }>(
+            'Page.captureScreenshot',
+            {
+              format: 'jpeg',
+              quality,
+            },
+            undefined,
+            { timeoutMs: stageVisionCdpTimeoutMs },
+          ),
           stageVisionCdpTimeoutMs,
         );
         if (cdpShotOutcome.status === 'timed_out') {
@@ -646,6 +674,7 @@ export function createManagedLiveWebSocketController(
     const snap = await withTimeoutOrNull(
       deps.host.getLiveExecutionSnapshot(sessionId, {
         includeStageFrame: true,
+        includeRecentMessages: false,
       }),
       stageVisionSnapshotTimeoutMs,
     );
@@ -698,7 +727,12 @@ export function createManagedLiveWebSocketController(
       const targets =
         prefetchedHostBrowserTargets !== undefined
           ? prefetchedHostBrowserTargets
-          : await deps.hostBrowser.cdpTargets().catch(() => []);
+          : ((await withTimeoutOrNull(
+              deps.hostBrowser
+                .cdpTargets({ timeoutMs: stageExtrasCdpTimeoutMs })
+                .catch(() => []),
+              stageExtrasCdpTimeoutMs + 50,
+            )) ?? []);
       const pageTargets = targets.filter(
         (t) =>
           t.type === 'page' &&
@@ -764,7 +798,12 @@ export function createManagedLiveWebSocketController(
     const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
     const [hostBrowserTargets, rawOutputs] = await Promise.all([
       !observeBlocked && deps.hostBrowser?.isRunning()
-        ? deps.hostBrowser.cdpTargets().catch(() => [])
+        ? withTimeoutOrNull(
+            deps.hostBrowser
+              .cdpTargets({ timeoutMs: stageExtrasCdpTimeoutMs })
+              .catch(() => []),
+            stageExtrasCdpTimeoutMs + 50,
+          ).then((targets) => targets ?? [])
         : Promise.resolve<readonly CdpTarget[] | undefined>(undefined),
       (async () => (await deps.listRecentOutputs?.()) ?? [])(),
     ]);
@@ -1154,9 +1193,19 @@ export function createManagedLiveWebSocketController(
     const pruneSourcesAgainstLiveTabs = async (): Promise<boolean> => {
       if (isExplicitPrivacyTakeoverActive(deps.arbiter)) return false;
       const targets = deps.hostBrowser?.isRunning()
-        ? await deps.hostBrowser.cdpTargets().catch(() => null)
-        : deps.vm?.cdpTargets
-          ? await deps.vm.cdpTargets().catch(() => null)
+        ? await withTimeoutOrNull(
+            deps.hostBrowser
+              .cdpTargets({ timeoutMs: stagePruneTargetsTimeoutMs })
+              .catch(() => null),
+            stagePruneTargetsTimeoutMs + 50,
+          )
+        : deps.vm?.cdpTargets && !deps.vm.isCdpTargetsKnownUnsupported?.()
+          ? await withTimeoutOrNull(
+              deps.vm
+                .cdpTargets(undefined, { timeoutMs: stagePruneTargetsTimeoutMs })
+                .catch(() => null),
+              stagePruneTargetsTimeoutMs + 50,
+            )
           : null;
       if (!targets) return false;
       const alivePageTargets = targets.filter(
@@ -1310,27 +1359,47 @@ export function createManagedLiveWebSocketController(
               targets: () =>
                 prefetchedHostBrowserTargets !== undefined
                   ? Promise.resolve(prefetchedHostBrowserTargets)
-                  : deps.hostBrowser!.cdpTargets().catch(() => []),
+                  : withTimeoutOrNull(
+                      deps.hostBrowser!
+                        .cdpTargets({ timeoutMs: stageHydrationTargetsTimeoutMs })
+                        .catch(() => []),
+                      stageHydrationTargetsTimeoutMs + 50,
+                    ).then((targets) => targets ?? []),
               evalTarget: (targetId: string) =>
-                deps
-                  .hostBrowser!.cdpCommand<{ result?: { value?: RawDomPageSummary } }>(
-                    'Runtime.evaluate',
-                    { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
-                    targetId,
-                  )
-                  .catch(() => null),
-            }
-          : deps.vm?.cdpTargets && deps.vm?.cdpCommand
-            ? {
-                targets: () => deps.vm!.cdpTargets!().catch(() => []),
-                evalTarget: (targetId: string) =>
+                withTimeoutOrNull(
                   deps
-                    .vm!.cdpCommand!<{ result?: { value?: RawDomPageSummary } }>(
+                    .hostBrowser!.cdpCommand<{ result?: { value?: RawDomPageSummary } }>(
                       'Runtime.evaluate',
                       { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
                       targetId,
+                      { timeoutMs: stageHydrationEvalTimeoutMs },
                     )
                     .catch(() => null),
+                  stageHydrationEvalTimeoutMs + 50,
+                ),
+            }
+          : deps.vm?.cdpTargets && deps.vm?.cdpCommand && !deps.vm.isCdpTargetsKnownUnsupported?.()
+            ? {
+                targets: () =>
+                  withTimeoutOrNull(
+                    deps.vm!
+                      .cdpTargets!(undefined, { timeoutMs: stageHydrationTargetsTimeoutMs })
+                      .catch(() => []),
+                    stageHydrationTargetsTimeoutMs + 50,
+                  ).then((targets) => targets ?? []),
+                evalTarget: (targetId: string) =>
+                  withTimeoutOrNull(
+                    deps
+                      .vm!.cdpCommand!<{ result?: { value?: RawDomPageSummary } }>(
+                        'Runtime.evaluate',
+                        { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
+                        targetId,
+                        undefined,
+                        { timeoutMs: stageHydrationEvalTimeoutMs },
+                      )
+                      .catch(() => null),
+                    stageHydrationEvalTimeoutMs + 50,
+                  ),
               }
             : null;
 
@@ -1378,7 +1447,15 @@ export function createManagedLiveWebSocketController(
                 return;
               }
               const evalRes = await cdpRunner.evalTarget(pt.targetId);
-              const val = evalRes?.ok ? evalRes.result?.result?.value : null;
+              if (
+                !evalRes ||
+                (!evalRes.ok &&
+                  typeof evalRes.error === 'string' &&
+                  /timed?\s*out|aborted|timeout/i.test(evalRes.error))
+              ) {
+                return;
+              }
+              const val = evalRes.ok ? evalRes.result?.result?.value : null;
               if (
                 recordStagePageSummary({
                   url: val?.url || pt.url,
@@ -1764,6 +1841,7 @@ export function createManagedLiveWebSocketController(
               'Live Voice';
             const created = deps.host.createSession({ title: freshTitle });
             activeSessionId = created.id;
+            transport.setSessionId(activeSessionId);
             void bindBridgeToSession(clientBridge, activeSessionId);
             sendClientJson({
               type: 'session.switched',
@@ -1862,7 +1940,12 @@ export function createManagedLiveWebSocketController(
               isExplicitPrivacyTakeoverActive(deps.arbiter) ||
               !deps.hostBrowser?.isRunning()
                 ? undefined
-                : await deps.hostBrowser.cdpTargets().catch(() => []);
+                : ((await withTimeoutOrNull(
+                    deps.hostBrowser
+                      .cdpTargets({ timeoutMs: stageHydrationTargetsTimeoutMs })
+                      .catch(() => []),
+                    stageHydrationTargetsTimeoutMs + 50,
+                  )) ?? []);
             if (cleanedUp || synthAbort.signal.aborted) return;
 
             const browserStageSources =
@@ -2506,6 +2589,7 @@ export function createManagedLiveWebSocketController(
           title: cleanInstruction.slice(0, 48) || 'Live Voice',
         });
         activeSessionId = currentSession.id;
+        transport.setSessionId(activeSessionId);
         void bindBridgeToSession(clientBridge, activeSessionId);
         sendClientJson({
           type: 'session.switched',
@@ -2558,6 +2642,7 @@ export function createManagedLiveWebSocketController(
                 return;
               }
               activeSessionId = fresh.id;
+              transport.setSessionId(activeSessionId);
               void bindBridgeToSession(clientBridge, activeSessionId);
               sendClientJson({
                 type: 'session.switched',
@@ -3505,12 +3590,16 @@ export function createManagedLiveWebSocketController(
             }
           }
           recordRollingMicChunk(bytes);
-          transport.sendAudioFrame({
-            pcm16: bytes,
-            sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
-            channels: 1,
-            timestamp: Date.now(),
-          });
+          try {
+            transport.sendAudioFrame({
+              pcm16: bytes,
+              sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+              channels: 1,
+              timestamp: Date.now(),
+            });
+          } catch {
+            // Ignore transient send errors; upstream close handler drives reconnect and cleanup
+          }
         }
         return;
       }
@@ -3754,12 +3843,16 @@ export function createManagedLiveWebSocketController(
         if (rate === GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ) {
           recordRollingMicChunk(parsed.data);
         }
-        transport.sendAudioFrame({
-          pcm16: parsed.data,
-          sampleRateHz: rate,
-          channels: 1,
-          timestamp: Date.now(),
-        });
+        try {
+          transport.sendAudioFrame({
+            pcm16: parsed.data,
+            sampleRateHz: rate,
+            channels: 1,
+            timestamp: Date.now(),
+          });
+        } catch {
+          // Ignore transient send errors; upstream close handler drives reconnect and cleanup
+        }
       } else if (msgType === 'live.capabilities') {
         if (typeof parsed.deltaTranscript === 'boolean') {
           clientSupportsDeltaTranscript = parsed.deltaTranscript;
@@ -3902,6 +3995,7 @@ export function createManagedLiveWebSocketController(
             resetSessionState();
           }
           activeSessionId = candidateId;
+          transport.setSessionId(activeSessionId);
           void bindBridgeToSession(clientBridge, activeSessionId);
           sendClientJson({
             type: 'session.switched',

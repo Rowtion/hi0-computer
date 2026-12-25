@@ -33,21 +33,28 @@ import {
   type RedactRect,
 } from './redaction.js';
 import {
-  buildCheckSecretAndClearActiveFieldExpr,
-  buildDetectDomSecretFieldExpr,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
   classifyIrreversibleControlCommitment,
+  DETECT_DOM_SECRET_FIELD_EXPRESSION,
+  DETECT_DOM_SECRET_FIELD_HELPER_KEY,
   isProtectedSecretControlNode,
 } from './ui-commitment-guard.js';
 import {
-  buildSensitiveRectsProbeExpression,
   CDP_NAVIGATE_SETTLE_EXPRESSION,
+  CDP_NAVIGATE_SETTLE_HELPER_KEY,
   CDP_POST_ACTION_SETTLE_EXPRESSION,
+  CDP_POST_ACTION_SETTLE_HELPER_KEY,
   CDP_WAIT_CONDITION_EXPRESSION,
+  CDP_WAIT_CONDITION_HELPER_KEY,
   KEY_CODE_MAP,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  SCROLL_REF_INTO_VIEW_HELPER_KEY,
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
+  SENSITIVE_RECTS_PROBE_HELPER_KEY,
   validateWaitSelector,
 } from './runtime/cdp-dom-engine.js';
 export { validateWaitSelector };
@@ -127,6 +134,7 @@ export interface McpVmController {
   restart?(): Promise<VmStatus>;
   reset(): Promise<VmStatus>;
   cdpTargets?(cdpPort?: number): Promise<CdpTarget[]>;
+  isCdpTargetsKnownUnsupported?(): boolean;
   cdpCommand?<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -246,12 +254,20 @@ function isDirectLaunchTarget(app: string): boolean {
   );
 }
 
-async function waitForLaunchedWindow(
+export async function waitForLaunchedWindow(
   shadow: ShadowCompositor,
   app: string,
   info?: GuestAppInfo,
   timeoutMs = 3500,
-  options?: { beforeKeys?: Set<string>; args?: string[]; resolvedApp?: string },
+  options?: {
+    beforeKeys?: Set<string>;
+    args?: string[];
+    resolvedApp?: string;
+    alreadyRunning?: boolean;
+    forwardedArgs?: string[];
+    checkAbort?: () => Promise<boolean>;
+    abortCheckIntervalMs?: number;
+  },
 ) {
   const needles = buildAppWindowNeedles(app, info, options?.resolvedApp);
   const directTarget = isDirectLaunchTarget(app);
@@ -265,21 +281,33 @@ async function waitForLaunchedWindow(
     }
   }
   const beforeKeys = options?.beforeKeys;
-  const preferNewUntil = Date.now() + Math.min(1100, Math.floor(timeoutMs / 2));
+  const hasForwardedArgs = Boolean(
+    (options?.forwardedArgs && options.forwardedArgs.length > 0) ||
+      (options?.args && options.args.some((a) => a.trim().length > 0)),
+  );
+  const skipPreferNew = Boolean(options?.alreadyRunning) && !hasForwardedArgs;
+  const preferNewUntil = skipPreferNew
+    ? 0
+    : Date.now() + Math.min(1100, Math.floor(timeoutMs / 2));
 
   await shadow.ensureConnected();
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const abortCheckIntervalMs = Math.max(50, options?.abortCheckIntervalMs ?? 250);
+  let nextAbortCheckAt = options?.checkAbort
+    ? Date.now() + abortCheckIntervalMs
+    : Number.POSITIVE_INFINITY;
+
+  const matchesApp = (w: { appId: string; title: string }) => {
+    const appId = w.appId.toLowerCase();
+    const title = w.title.toLowerCase();
+    return needles.some((n) => appId.includes(n) || title.includes(n));
+  };
+  const matchesArg = (w: { title: string }) => {
+    const title = w.title.toLowerCase();
+    return argNeedles.length > 0 && argNeedles.some((n) => title.includes(n));
+  };
+  const findMatching = () => {
     const wins = shadow.windows();
-    const matchesApp = (w: { appId: string; title: string }) => {
-      const appId = w.appId.toLowerCase();
-      const title = w.title.toLowerCase();
-      return needles.some((n) => appId.includes(n) || title.includes(n));
-    };
-    const matchesArg = (w: { title: string }) => {
-      const title = w.title.toLowerCase();
-      return argNeedles.length > 0 && argNeedles.some((n) => title.includes(n));
-    };
 
     // 1. Prefer a brand-new window matching arg or app (or any newly mapped window for browser/direct launches)
     if (beforeKeys && beforeKeys.size > 0) {
@@ -297,15 +325,53 @@ async function waitForLaunchedWindow(
     const byArg = wins.find((w) => matchesArg(w));
     if (byArg) return byArg;
 
-    // 3. Fall back to existing app window once brief new-window grace period passes
+    // 3. Fall back to existing app window once brief new-window grace period passes (or immediately for reused-window launches)
     if (!beforeKeys || beforeKeys.size === 0 || Date.now() >= preferNewUntil) {
       const existing = wins.find((w) => matchesApp(w));
       if (existing) return existing;
     }
+    return undefined;
+  };
 
-    await new Promise((r) => setTimeout(r, 120));
+  while (true) {
+    const matched = findMatching();
+    if (matched) return matched;
+
+    const now = Date.now();
+    if (options?.checkAbort && now >= nextAbortCheckAt) {
+      if (await options.checkAbort()) {
+        return undefined;
+      }
+      nextAbortCheckAt = Date.now() + abortCheckIntervalMs;
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+
+    let nextWakeAt = deadline;
+    if (beforeKeys && beforeKeys.size > 0 && !skipPreferNew && preferNewUntil > Date.now()) {
+      nextWakeAt = Math.min(nextWakeAt, preferNewUntil);
+    }
+    if (nextAbortCheckAt < nextWakeAt) {
+      nextWakeAt = nextAbortCheckAt;
+    }
+    const waitMs = Math.max(1, nextWakeAt - Date.now());
+
+    const shadowWithWait = shadow as ShadowCompositor & {
+      waitForWindowChange?: ShadowCompositor['waitForWindowChange'];
+    };
+    if (typeof shadowWithWait.waitForWindowChange === 'function') {
+      const beforeWait = Date.now();
+      const changed = await shadowWithWait.waitForWindowChange(waitMs);
+      if (!changed && Date.now() - beforeWait < Math.min(waitMs, 10) && waitMs >= 10) {
+        // Compositor disconnected or stubbed waitForWindowChange returned immediately; avoid busy spin
+        await new Promise((r) => setTimeout(r, Math.min(waitMs, 120)));
+      }
+    } else {
+      await new Promise((r) => setTimeout(r, Math.min(waitMs, 120)));
+    }
   }
-  return undefined;
+  return findMatching();
 }
 
 function computeWindowVisibility(w: { x: number; y: number; width: number; height: number }): {
@@ -683,6 +749,10 @@ export function createMcpRuntime(options: {
   const { arbiter, vm, shadow, hostBrowser } = options;
   const MAX_CDP_BATCH_SLICE = 32;
 
+  function canProbeVmCdpTargets(): boolean {
+    return Boolean(vm?.cdpTargets && !vm.isCdpTargetsKnownUnsupported?.());
+  }
+
   async function resolveUseHostBrowserForCdp(
     cdpPort?: number,
     targetId?: string,
@@ -690,13 +760,13 @@ export function createMcpRuntime(options: {
     if (cdpPort !== undefined) return false;
     if (!hostBrowser?.shouldRouteDefaultCdp()) return false;
     if (hostBrowser.isRunning()) {
-      if (targetId && vm?.cdpTargets) {
+      if (targetId && canProbeVmCdpTargets()) {
         if (hostBrowser.hasTrackedTarget?.(targetId)) {
           return true;
         }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
-          const vmTargets = await vm.cdpTargets().catch(() => []);
+          const vmTargets = await vm!.cdpTargets!().catch(() => []);
           if (vmTargets.some((t) => t.targetId === targetId)) {
             return false;
           }
@@ -704,8 +774,8 @@ export function createMcpRuntime(options: {
       }
       return true;
     }
-    if (vm?.cdpTargets) {
-      const vmTargets = await vm.cdpTargets().catch(() => []);
+    if (canProbeVmCdpTargets()) {
+      const vmTargets = await vm!.cdpTargets!().catch(() => []);
       if (vmTargets.length > 0) {
         return false;
       }
@@ -731,17 +801,21 @@ export function createMcpRuntime(options: {
 
   async function listCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     if (cdpPort !== undefined) {
-      return vm?.cdpTargets ? vm.cdpTargets(cdpPort) : [];
+      return canProbeVmCdpTargets() ? vm!.cdpTargets!(cdpPort) : [];
     }
     if (hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
-      const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
-      if (!vm?.cdpTargets) return hostTargets;
-      const vmTargets = await vm.cdpTargets().catch(() => []);
+      if (!canProbeVmCdpTargets()) {
+        return hostBrowser.cdpTargets().catch(() => []);
+      }
+      const [hostTargets, vmTargets] = await Promise.all([
+        hostBrowser.cdpTargets().catch(() => []),
+        vm!.cdpTargets!().catch(() => []),
+      ]);
       if (vmTargets.length === 0) return hostTargets;
       const seen = new Set(hostTargets.map((t) => t.targetId));
       return [...hostTargets, ...vmTargets.filter((t) => !seen.has(t.targetId))];
     }
-    return vm?.cdpTargets ? vm.cdpTargets() : [];
+    return canProbeVmCdpTargets() ? vm!.cdpTargets!() : [];
   }
 
   const snapshotStore = createGuiSnapshotStore({
@@ -764,6 +838,11 @@ export function createMcpRuntime(options: {
     invalidateIsolatedWorlds,
     invalidateCdpSnapshots,
   } = snapshotStore;
+
+  let unsubscribeHostBrowserNavigation: (() => void) | undefined =
+    hostBrowser?.subscribeNavigation?.((event) => {
+      invalidateCdpSnapshots(event.targetId);
+    });
 
   let atspiAppsCache: { commitSeq: number; fetchedAt: number; apps: AtspiAppInfo[] } | null = null;
   const ATSPI_APPS_CACHE_TTL_MS = 500;
@@ -797,8 +876,10 @@ export function createMcpRuntime(options: {
     maxWaitMs = 250,
   ): Promise<{ targetId?: string | null; value: { url: string; title: string } }> {
     try {
-      return await evalPage<{ url: string; title: string }>(
-        `(${CDP_NAVIGATE_SETTLE_EXPRESSION})(${Math.round(maxWaitMs)})`,
+      return await evalPageHelper<{ url: string; title: string }>(
+        CDP_NAVIGATE_SETTLE_HELPER_KEY,
+        CDP_NAVIGATE_SETTLE_EXPRESSION,
+        [Math.round(maxWaitMs)],
         targetId,
         cdpPort,
       );
@@ -1037,24 +1118,65 @@ export function createMcpRuntime(options: {
       isolatedWorlds.delete(initialKey);
     }
     const cdp = await requireCdp();
-    const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
-      'Page.getFrameTree',
-      {},
-      targetId,
-      cdpPort,
-    ).catch(() => null);
-    const frameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+    let frameId: string | undefined;
+    let resolvedTid: string | null | undefined = targetId;
+    let usedTrackedFrameId = false;
+    if (cdpPort === undefined && hostBrowser?.getMainFrameId) {
+      const useHostBrowser = await resolveUseHostBrowserForCdp(cdpPort, targetId);
+      if (useHostBrowser) {
+        const trackedFrameId = hostBrowser.getMainFrameId(targetId);
+        if (trackedFrameId) {
+          frameId = trackedFrameId;
+          usedTrackedFrameId = true;
+          if (!resolvedTid) {
+            resolvedTid = hostBrowser.getActiveTabId?.() ?? undefined;
+          }
+        }
+      }
+    }
+    if (!frameId) {
+      const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
+        'Page.getFrameTree',
+        {},
+        targetId,
+        cdpPort,
+      ).catch(() => null);
+      frameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+      resolvedTid = ft?.targetId ?? targetId;
+    }
     if (!frameId || typeof frameId !== 'string') {
       return null;
     }
-    const resolvedTid = ft?.targetId ?? targetId;
-    const iw = await cdp<{ executionContextId?: number }>(
+    let iw = await cdp<{ executionContextId?: number }>(
       'Page.createIsolatedWorld',
       { frameId, worldName: 'hi0_isolated' },
       resolvedTid ?? undefined,
       cdpPort,
     ).catch(() => null);
-    const contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    let contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    if (
+      usedTrackedFrameId &&
+      (typeof contextId !== 'number' || !Number.isFinite(contextId) || contextId <= 0)
+    ) {
+      const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
+        'Page.getFrameTree',
+        {},
+        targetId,
+        cdpPort,
+      ).catch(() => null);
+      const fallbackFrameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+      if (!fallbackFrameId || typeof fallbackFrameId !== 'string') {
+        return null;
+      }
+      resolvedTid = ft?.targetId ?? targetId;
+      iw = await cdp<{ executionContextId?: number }>(
+        'Page.createIsolatedWorld',
+        { frameId: fallbackFrameId, worldName: 'hi0_isolated' },
+        resolvedTid ?? undefined,
+        cdpPort,
+      ).catch(() => null);
+      contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    }
     if (typeof contextId !== 'number' || !Number.isFinite(contextId) || contextId <= 0) {
       return null;
     }
@@ -1243,7 +1365,7 @@ export function createMcpRuntime(options: {
     ctx: { app?: string; win?: { appId: string; title: string } },
   ): Promise<string | undefined> {
     if (explicitTargetId) return explicitTargetId;
-    if (!hostBrowser?.shouldRouteDefaultCdp() && !vm?.cdpTargets) return undefined;
+    if (!hostBrowser?.shouldRouteDefaultCdp() && !canProbeVmCdpTargets()) return undefined;
     const shouldResolve =
       Boolean(cdpRoute.isBrowserUrl) ||
       Boolean(cdpRoute.cdpPort) ||
@@ -1273,8 +1395,8 @@ export function createMcpRuntime(options: {
     if (hint?.windowId) {
       win = shadow.findWindow({ windowId: hint.windowId });
     }
-    if (!win && vm?.cdpTargets) {
-      const targets = await vm.cdpTargets(cdpPort).catch(() => []);
+    if (!win && canProbeVmCdpTargets()) {
+      const targets = await vm!.cdpTargets!(cdpPort).catch(() => []);
       const target = resolvedTargetId
         ? targets.find((t) => t.targetId === resolvedTargetId)
         : selectCdpTargetForApp(targets, {
@@ -1422,12 +1544,18 @@ export function createMcpRuntime(options: {
       }
       try {
         const tid = await resolveCdpTargetId(undefined, route, { win: w });
-        const vpEval = await evalPage<{
+        const vpEval = await evalPageHelper<{
           width?: number;
           height?: number;
           dpr?: number;
           sensitiveRects?: RedactRect[];
-        }>(buildSensitiveRectsProbeExpression(false), tid, route.cdpPort);
+        }>(
+          SENSITIVE_RECTS_PROBE_HELPER_KEY,
+          SENSITIVE_RECTS_PROBE_EXPRESSION,
+          [false],
+          tid,
+          route.cdpPort,
+        );
         const rawRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval.value.sensitiveRects
           : [];
@@ -1473,44 +1601,44 @@ export function createMcpRuntime(options: {
     return `/workspace/${segments.join('/')}`;
   }
 
+  function buildCdpKeyCommands(keyName: string): CdpBatchCommand[] {
+    const info = parseCdpKeyCombo(keyName);
+    const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
+    const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
+    return [
+      {
+        method: 'Input.dispatchKeyEvent',
+        params: {
+          type: 'keyDown',
+          key: info.key,
+          code: info.code,
+          windowsVirtualKeyCode: info.keyCode,
+          nativeVirtualKeyCode: info.keyCode,
+          ...modField,
+          ...(editCommands ? { commands: editCommands } : {}),
+          ...(!info.modifiers && (info.key === '\r' || info.key === 'Enter') ? { text: '\r' } : {}),
+        },
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        params: {
+          type: 'keyUp',
+          key: info.key,
+          code: info.code,
+          windowsVirtualKeyCode: info.keyCode,
+          nativeVirtualKeyCode: info.keyCode,
+          ...modField,
+        },
+      },
+    ];
+  }
+
   async function dispatchCdpKey(
     keyName: string,
     targetId?: string,
     cdpPort?: number,
   ): Promise<void> {
-    const info = parseCdpKeyCombo(keyName);
-    const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
-    const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
-    await cdpBatchOrSequential(
-      [
-        {
-          method: 'Input.dispatchKeyEvent',
-          params: {
-            type: 'keyDown',
-            key: info.key,
-            code: info.code,
-            windowsVirtualKeyCode: info.keyCode,
-            nativeVirtualKeyCode: info.keyCode,
-            ...modField,
-            ...(editCommands ? { commands: editCommands } : {}),
-            ...(!info.modifiers && (info.key === '\r' || info.key === 'Enter') ? { text: '\r' } : {}),
-          },
-        },
-        {
-          method: 'Input.dispatchKeyEvent',
-          params: {
-            type: 'keyUp',
-            key: info.key,
-            code: info.code,
-            windowsVirtualKeyCode: info.keyCode,
-            nativeVirtualKeyCode: info.keyCode,
-            ...modField,
-          },
-        },
-      ],
-      targetId,
-      cdpPort,
-    );
+    await cdpBatchOrSequential(buildCdpKeyCommands(keyName), targetId, cdpPort);
   }
 
   async function dispatchCdpClick(
@@ -1582,6 +1710,8 @@ export function createMcpRuntime(options: {
       format?: 'jpeg' | 'png';
       quality?: number;
       region?: CropRegion;
+      redactRects?: readonly RedactRect[];
+      redactPad?: number;
     },
   ): Promise<{
     data: Buffer;
@@ -1591,6 +1721,7 @@ export function createMcpRuntime(options: {
     fullWidth: number;
     fullHeight: number;
     croppedRegion?: CropRegion;
+    redactedCount: number;
   }> {
     if (!shadow) {
       throw new Error('Shadow compositor is unavailable');
@@ -1599,13 +1730,34 @@ export function createMcpRuntime(options: {
       screenshotEncoded?: ShadowCompositor['screenshotEncoded'];
     };
     if (typeof shadowWithEncoded.screenshotEncoded === 'function') {
-      return await shadowWithEncoded.screenshotEncoded(winRef, {
+      const shot = await shadowWithEncoded.screenshotEncoded(winRef, {
         format: opts?.format ?? 'jpeg',
         quality: opts?.quality,
         region: opts?.region,
+        ...(opts?.redactRects && opts.redactRects.length > 0
+          ? { redactRects: opts.redactRects, redactPad: opts.redactPad }
+          : {}),
       });
+      return {
+        ...shot,
+        redactedCount: shot.redactedCount ?? 0,
+      };
     }
     const { png, width, height } = await shadow.screenshotPng(winRef);
+    if (opts?.redactRects && opts.redactRects.length > 0) {
+      const redacted = await redactPngRegionsAsync(png, opts.redactRects, {
+        pad: opts.redactPad,
+      });
+      return {
+        data: redacted.png,
+        mimeType: 'image/png',
+        width,
+        height,
+        fullWidth: width,
+        fullHeight: height,
+        redactedCount: redacted.redactedCount,
+      };
+    }
     return {
       data: png,
       mimeType: 'image/png',
@@ -1613,12 +1765,31 @@ export function createMcpRuntime(options: {
       height,
       fullWidth: width,
       fullHeight: height,
+      redactedCount: 0,
     };
   }
+
+  const TERMINAL_WINDOW_APP_RE =
+    /(?:^|[-_.\s])(foot|footclient|kitty|alacritty|wezterm|xterm|uxterm|terminal|konsole|tilix|terminator|sakura|qterminal)(?:$|[-_.\s])/i;
+
+  function isTerminalWindowAppId(appId?: string): boolean {
+    return typeof appId === 'string' && TERMINAL_WINDOW_APP_RE.test(appId);
+  }
+
+  const IN_WINDOW_CONTROL_ROLES = new Set([
+    'check box',
+    'radio button',
+    'text',
+    'entry',
+    'spin button',
+    'slider',
+    'page tab',
+  ]);
 
   async function waitForWindowDelta(
     before: ReturnType<ShadowCompositor['windows']>,
     maxMs = 150,
+    commitSeqBefore?: number,
   ): Promise<{
     opened?: Array<{
       windowId: string;
@@ -1638,12 +1809,15 @@ export function createMcpRuntime(options: {
       (list.find((w) => w.focused)?.key ?? null) !== beforeFocused;
 
     let windowsAfter = shadow.windows();
-    if (!hasChanged(windowsAfter)) {
+    if (!hasChanged(windowsAfter) && maxMs > 0) {
       const shadowWithWait = shadow as ShadowCompositor & {
         waitForWindowChange?: ShadowCompositor['waitForWindowChange'];
       };
       if (typeof shadowWithWait.waitForWindowChange === 'function') {
-        await shadowWithWait.waitForWindowChange(maxMs);
+        await shadowWithWait.waitForWindowChange(
+          maxMs,
+          commitSeqBefore !== undefined ? { sinceCommitSeq: commitSeqBefore } : undefined,
+        );
         windowsAfter = shadow.windows();
       } else {
         const deadline = Date.now() + maxMs;
@@ -1717,26 +1891,16 @@ export function createMcpRuntime(options: {
       }
       await ensureShadowSensitiveRectsInspected(actualScope, winRef);
       const maskRects = collectShadowSensitiveRects(actualScope, winRef, winBounds);
-      let shotData: Buffer;
-      let shotMime: 'image/jpeg' | 'image/png';
-      let shotWidth: number;
-      let shotHeight: number;
-      let redactedCount = 0;
-      if (maskRects.length > 0) {
-        const raw = await shadow.screenshotPng(winRef);
-        const redacted = await redactPngRegionsAsync(raw.png, maskRects);
-        shotData = redacted.png;
-        shotMime = 'image/png';
-        shotWidth = raw.width;
-        shotHeight = raw.height;
-        redactedCount = redacted.redactedCount;
-      } else {
-        const shot = await captureShadowImage(winRef, { format: 'jpeg', quality: 82 });
-        shotData = shot.data;
-        shotMime = shot.mimeType;
-        shotWidth = shot.width;
-        shotHeight = shot.height;
-      }
+      const shot = await captureShadowImage(winRef, {
+        format: 'jpeg',
+        quality: 82,
+        redactRects: maskRects,
+      });
+      const shotData = shot.data;
+      const shotMime = shot.mimeType;
+      const shotWidth = shot.width;
+      const shotHeight = shot.height;
+      const redactedCount = shot.redactedCount;
       return {
         ...res,
         data: {
@@ -2010,10 +2174,10 @@ export function createMcpRuntime(options: {
           }
         }
         const portTargetsMap = new Map<number, CdpTarget[]>();
-        if (activePorts.size > 0 && vm?.cdpTargets) {
+        if (activePorts.size > 0 && canProbeVmCdpTargets()) {
           await Promise.all(
             Array.from(activePorts).map(async (p) => {
-              const list = await vm.cdpTargets!(p).catch(() => []);
+              const list = await vm!.cdpTargets!(p).catch(() => []);
               portTargetsMap.set(p, list);
             }),
           );
@@ -2198,10 +2362,25 @@ export function createMcpRuntime(options: {
         let windowInfo: Record<string, unknown> | undefined;
         if (shadow) {
           const resApp = typeof res.app === 'string' ? res.app : undefined;
+          let detectedIncompat: LaunchCompatibilityIssue | undefined;
+          const checkIncompat = vm.getLaunchIssues
+            ? async () => {
+                const issues = await vm.getLaunchIssues!(resApp ?? app).catch(() => []);
+                const incompat = issues.find((i) => i.code === 'WAYLAND_INCOMPATIBLE');
+                if (incompat) {
+                  detectedIncompat = incompat;
+                  return true;
+                }
+                return false;
+              }
+            : undefined;
           const win = await waitForLaunchedWindow(shadow, app, appInfo, 3500, {
             beforeKeys,
             args,
             resolvedApp: resApp,
+            alreadyRunning: Boolean(res.alreadyRunning),
+            forwardedArgs: res.forwardedArgs,
+            checkAbort: checkIncompat,
           }).catch(() => undefined);
           if (win) {
             const reqLayout =
@@ -2240,9 +2419,12 @@ export function createMcpRuntime(options: {
               width: settledWin.width,
               height: settledWin.height,
             };
-          } else if (vm.getLaunchIssues) {
-            const issues = await vm.getLaunchIssues(res.app ?? app).catch(() => []);
-            const incompat = issues.find((i) => i.code === 'WAYLAND_INCOMPATIBLE');
+          } else if (detectedIncompat || vm.getLaunchIssues) {
+            const incompat =
+              detectedIncompat ??
+              (await vm.getLaunchIssues?.(res.app ?? app).catch(() => []))?.find(
+                (i) => i.code === 'WAYLAND_INCOMPATIBLE',
+              );
             if (incompat) {
               return makeFail(
                 'ACTION_BLOCKED',
@@ -3049,6 +3231,7 @@ export function createMcpRuntime(options: {
                 : null;
             if ((action === 'click' || action === 'hover') && atspiPath && vm?.atspiAct) {
               const atspiWindowsBefore = shadow ? shadow.windows() : [];
+              const atspiCommitSeqBefore = shadow?.getCommitSeq?.();
               const res = await vm.atspiAct({
                 path: atspiPath,
                 action: action === 'hover' ? 'focus' : 'click',
@@ -3056,9 +3239,11 @@ export function createMcpRuntime(options: {
                 ...(resolvedNode.name ? { expectedName: resolvedNode.name } : {}),
               });
               if (res.ok) {
+                const normalizedAtspiRole = resolvedNode.role?.trim().toLowerCase() ?? '';
+                const atspiWaitMs = IN_WINDOW_CONTROL_ROLES.has(normalizedAtspiRole) ? 0 : 120;
                 const atspiWindowDelta =
                   shadow && action === 'click'
-                    ? await waitForWindowDelta(atspiWindowsBefore, 120)
+                    ? await waitForWindowDelta(atspiWindowsBefore, atspiWaitMs, atspiCommitSeqBefore)
                     : undefined;
                 return makeOk(
                   {
@@ -3146,7 +3331,7 @@ export function createMcpRuntime(options: {
             resolvedNode.channel === 'cdp' &&
             (action === 'click' || action === 'dblclick' || action === 'hover' || action === 'fill')
           ) {
-            const scrolled = await evalPage<{
+            const scrolled = await evalPageHelper<{
               x?: number;
               y?: number;
               inViewport?: boolean;
@@ -3162,7 +3347,9 @@ export function createMcpRuntime(options: {
               url?: string;
               title?: string;
             } | null>(
-              `(${SCROLL_REF_INTO_VIEW_EXPRESSION})(${JSON.stringify(parsed.snapId)}, ${JSON.stringify(parsed.nodeId)}, ${JSON.stringify(resolvedNode.role || '')}, ${JSON.stringify(resolvedNode.name || '')})`,
+              SCROLL_REF_INTO_VIEW_HELPER_KEY,
+              SCROLL_REF_INTO_VIEW_EXPRESSION,
+              [parsed.snapId, parsed.nodeId, resolvedNode.role || '', resolvedNode.name || ''],
               targetId,
               cdpPort,
             ).catch(() => null);
@@ -3329,7 +3516,7 @@ export function createMcpRuntime(options: {
               await shadow.typeText(text, {
                 pressEnter: Boolean(input.submit || input.pressEnter || input.press_enter),
                 clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
-                terminalPaste: (targetWin?.appId ?? '').toLowerCase().includes('foot'),
+                terminalPaste: isTerminalWindowAppId(targetWin?.appId),
                 windowKey: targetWin?.key,
               });
             }
@@ -3337,9 +3524,10 @@ export function createMcpRuntime(options: {
             return makeFail('ACTION_BLOCKED', `Unsupported compositor ui_act action: ${action}`);
           }
 
+          const commitSeqAfterDispatch = shadow.getCommitSeq?.();
           const windowDelta =
             action === 'press' || action === 'click' || action === 'dblclick'
-              ? await waitForWindowDelta(windowsBefore, 140)
+              ? await waitForWindowDelta(windowsBefore, 140, commitSeqAfterDispatch)
               : undefined;
 
           return makeOk(
@@ -3450,8 +3638,10 @@ export function createMcpRuntime(options: {
                 ? scrolledRefMeta.hitProtected
                 : Boolean(
                     (
-                      await evalPage<{ protected?: boolean }>(
-                        buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
+                      await evalPageHelper<{ protected?: boolean }>(
+                        DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+                        DETECT_DOM_SECRET_FIELD_EXPRESSION,
+                        [Number.isFinite(cx) && Number.isFinite(cy) ? { x: Math.round(cx), y: Math.round(cy) } : null],
                         targetId,
                         cdpPort,
                       ).catch(() => null)
@@ -3465,8 +3655,10 @@ export function createMcpRuntime(options: {
             }
             await dispatchCdpClick(cx, cy, 'left', 1, targetId, cdpPort);
           }
-          const activeCheck = await evalPage<{ protected?: boolean }>(
-            buildCheckSecretAndClearActiveFieldExpr(),
+          const activeCheck = await evalPageHelper<{ protected?: boolean }>(
+            CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+            CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+            [],
             targetId,
             cdpPort,
           );
@@ -3484,8 +3676,10 @@ export function createMcpRuntime(options: {
             await dispatchCdpKey('Enter', targetId, cdpPort);
           }
         } else if (action === 'type') {
-          const activeSecret = await evalPage<{ protected?: boolean }>(
-            buildDetectDomSecretFieldExpr(),
+          const activeSecret = await evalPageHelper<{ protected?: boolean }>(
+            DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+            DETECT_DOM_SECRET_FIELD_EXPRESSION,
+            [null],
             targetId,
             cdpPort,
           ).catch(() => null);
@@ -3527,8 +3721,10 @@ export function createMcpRuntime(options: {
             (typeof scrolledRefMeta?.isCombobox === 'boolean'
               ? scrolledRefMeta.isCombobox
               : resolvedNode?.role === 'combobox');
-          const after = await evalPage<{ url: string; title: string }>(
-            `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(${JSON.stringify(isComboboxFill)})`,
+          const after = await evalPageHelper<{ url: string; title: string }>(
+            CDP_POST_ACTION_SETTLE_HELPER_KEY,
+            CDP_POST_ACTION_SETTLE_EXPRESSION,
+            [isComboboxFill],
             targetId,
             cdpPort,
           ).catch(() => null);
@@ -3947,8 +4143,9 @@ export function createMcpRuntime(options: {
             key: typeof input.key === 'string' ? input.key : undefined,
           });
 
+          const ptrCommitSeqAfterDispatch = trackDelta ? shadow.getCommitSeq?.() : undefined;
           const ptrWindowDelta = trackDelta
-            ? await waitForWindowDelta(ptrWindowsBefore, 140)
+            ? await waitForWindowDelta(ptrWindowsBefore, 140, ptrCommitSeqAfterDispatch)
             : undefined;
 
           return makeOk({
@@ -4115,7 +4312,7 @@ export function createMcpRuntime(options: {
               const res = await shadow.typeText(text, {
                 pressEnter: shouldPressEnter,
                 clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
-                terminalPaste: (activeWin?.appId ?? '').toLowerCase().includes('foot'),
+                terminalPaste: isTerminalWindowAppId(activeWin?.appId),
                 windowKey: activeWin?.key,
               });
               return makeOk({
@@ -4142,9 +4339,11 @@ export function createMcpRuntime(options: {
           app,
           win: activeWin,
         });
-        const cdp = await requireCdp();
-        const typeSecret = await evalPage<{ protected?: boolean }>(
-          buildDetectDomSecretFieldExpr(),
+        await requireCdp();
+        const typeSecret = await evalPageHelper<{ protected?: boolean }>(
+          DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+          DETECT_DOM_SECRET_FIELD_EXPRESSION,
+          [null],
           targetId,
           typeCdpPort,
         ).catch(() => null);
@@ -4154,27 +4353,28 @@ export function createMcpRuntime(options: {
             'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
           );
         }
+        const batchCmds: CdpBatchCommand[] = [];
         if (input.clear === true) {
           await evalPage(
             `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
             targetId,
             typeCdpPort,
           ).catch(() => null);
-          await dispatchCdpKey('Control+A', targetId, typeCdpPort);
-          await dispatchCdpKey('Backspace', targetId, typeCdpPort);
+          batchCmds.push(...buildCdpKeyCommands('Control+A'), ...buildCdpKeyCommands('Backspace'));
         }
         const cdpLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
         for (let i = 0; i < cdpLines.length; i += 1) {
           if (cdpLines[i].length > 0) {
-            await cdp('Input.insertText', { text: cdpLines[i] }, targetId, typeCdpPort);
+            batchCmds.push({ method: 'Input.insertText', params: { text: cdpLines[i] } });
           }
           if (i < cdpLines.length - 1) {
-            await dispatchCdpKey('Enter', targetId, typeCdpPort);
+            batchCmds.push(...buildCdpKeyCommands('Enter'));
           }
         }
         if (shouldPressEnter) {
-          await dispatchCdpKey('Enter', targetId, typeCdpPort);
+          batchCmds.push(...buildCdpKeyCommands('Enter'));
         }
+        await cdpBatchOrSequential(batchCmds, targetId, typeCdpPort);
         return makeOk({
           channel: 'cdp',
           ...(typeCdpPort !== undefined ? { cdpPort: typeCdpPort } : {}),
@@ -4247,57 +4447,26 @@ export function createMcpRuntime(options: {
             await ensureShadowSensitiveRectsInspected(scope, winRef);
             const shadowMaskRects = collectShadowSensitiveRects(scope, winRef, winBounds);
             const wantsPng =
-              shadowMaskRects.length > 0 ||
-              explicitFormat === 'png' ||
-              rawSaveAs.toLowerCase().endsWith('.png');
+              explicitFormat === 'png' || rawSaveAs.toLowerCase().endsWith('.png');
             const quality =
               typeof input.quality === 'number' && Number.isFinite(input.quality)
                 ? Math.max(40, Math.min(95, Math.round(input.quality)))
                 : 82;
             const region = parseRegionInput(input.region);
-            let finalData: Buffer;
-            let finalMime: 'image/jpeg' | 'image/png';
-            let finalWidth: number;
-            let finalHeight: number;
-            let croppedRegion: CropRegion | undefined;
-            let fullWidth: number | undefined;
-            let fullHeight: number | undefined;
-            let redactedCount = 0;
-            if (shadowMaskRects.length > 0 && !region) {
-              const raw = await shadow.screenshotPng(winRef);
-              const redacted = await redactPngRegionsAsync(raw.png, shadowMaskRects);
-              finalData = redacted.png;
-              finalMime = 'image/png';
-              finalWidth = raw.width;
-              finalHeight = raw.height;
-              redactedCount = redacted.redactedCount;
-            } else {
-              const shot = await captureShadowImage(winRef, {
-                format: wantsPng ? 'png' : 'jpeg',
-                quality,
-                region,
-              });
-              finalData = shot.data;
-              finalMime = shot.mimeType;
-              finalWidth = shot.width;
-              finalHeight = shot.height;
-              croppedRegion = shot.croppedRegion;
-              fullWidth = shot.fullWidth;
-              fullHeight = shot.fullHeight;
-              if (shadowMaskRects.length > 0 && finalMime === 'image/png') {
-                const adjRects = croppedRegion
-                  ? shadowMaskRects.map((r) => ({
-                      x: r.x - croppedRegion!.x,
-                      y: r.y - croppedRegion!.y,
-                      width: r.width,
-                      height: r.height,
-                    }))
-                  : shadowMaskRects;
-                const redacted = await redactPngRegionsAsync(finalData, adjRects);
-                finalData = redacted.png;
-                redactedCount = redacted.redactedCount;
-              }
-            }
+            const shot = await captureShadowImage(winRef, {
+              format: wantsPng ? 'png' : 'jpeg',
+              quality,
+              region,
+              redactRects: shadowMaskRects,
+            });
+            const finalData = shot.data;
+            const finalMime = shot.mimeType;
+            const finalWidth = shot.width;
+            const finalHeight = shot.height;
+            const croppedRegion = shot.croppedRegion;
+            const fullWidth = shot.fullWidth;
+            const fullHeight = shot.fullHeight;
+            const redactedCount = shot.redactedCount;
             const dataBase64 = finalData.toString('base64');
             const savedPath = rawSaveAs ? await saveOutPng(finalData, rawSaveAs) : undefined;
             const regionHint = croppedRegion
@@ -4386,8 +4555,10 @@ export function createMcpRuntime(options: {
           // Probe sensitive inputs before capturing so pages with secrets perform a single
           // lossless PNG capture instead of a wasted speculative JPEG + PNG recapture.
           try {
-            vpEval = await evalPage<SensitiveProbeValue>(
-              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+            vpEval = await evalPageHelper<SensitiveProbeValue>(
+              SENSITIVE_RECTS_PROBE_HELPER_KEY,
+              SENSITIVE_RECTS_PROBE_EXPRESSION,
+              [Boolean(input.fullPage)],
               targetId,
               shotCdpPort,
             );
@@ -4413,8 +4584,10 @@ export function createMcpRuntime(options: {
           // run the DOM probe and full-viewport PNG capture in parallel.
           [shot, vpEval] = await Promise.all([
             captureCdpScreenshot('png'),
-            evalPage<SensitiveProbeValue>(
-              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+            evalPageHelper<SensitiveProbeValue>(
+              SENSITIVE_RECTS_PROBE_HELPER_KEY,
+              SENSITIVE_RECTS_PROBE_EXPRESSION,
+              [Boolean(input.fullPage)],
               targetId,
               shotCdpPort,
             ).catch(() => null),
@@ -4565,8 +4738,10 @@ export function createMcpRuntime(options: {
             };
           };
           try {
-            check = await evalPage(
-              `(${CDP_WAIT_CONDITION_EXPRESSION})(${JSON.stringify(waitText)}, ${JSON.stringify(waitSelector)}, ${JSON.stringify(waitUrlContains)}, ${Math.round(remainingMs)})`,
+            check = await evalPageHelper(
+              CDP_WAIT_CONDITION_HELPER_KEY,
+              CDP_WAIT_CONDITION_EXPRESSION,
+              [waitText, waitSelector, waitUrlContains, Math.round(remainingMs)],
               targetId,
               waitCdpPort,
             );
@@ -4760,6 +4935,13 @@ export function createMcpRuntime(options: {
   }
 
   function close(): void {
+    const unsub = unsubscribeHostBrowserNavigation;
+    unsubscribeHostBrowserNavigation = undefined;
+    try {
+      unsub?.();
+    } catch {
+      // Ignore cleanup errors
+    }
     shellJobManager.close();
   }
 
