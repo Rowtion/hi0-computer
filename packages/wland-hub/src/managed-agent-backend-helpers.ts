@@ -6,6 +6,7 @@ import {
   isValidManagedProviderId,
   normalizeRelayProtocol,
   probeProviderConnection,
+  type ManagedOAuthRefreshCoordinator,
 } from '@hi0/managed-agent';
 import {
   MANAGED_EFFORT_MODES,
@@ -141,6 +142,7 @@ export interface SharedManagedProviderAdapter {
   presets: readonly ManagedProviderPreset[];
   hooks?: DefaultManagedBackendHooks;
   fetchImpl?: typeof fetch;
+  oauthCoordinator?: ManagedOAuthRefreshCoordinator;
   getActiveProvider: () => ManagedProviderId;
   getPublicConfig: () => ManagedProviderPublicConfig;
   syncCatalog: (refresh: boolean) => Promise<void> | void;
@@ -346,6 +348,7 @@ export function createSharedManagedProviderOps(adapter: SharedManagedProviderAda
           ? { verifyInference: input.verifyInference }
           : {}),
         oauthCredentials: !baseUrlOverridden ? saved.oauthCredentials : null,
+        ...(adapter.oauthCoordinator ? { oauthCoordinator: adapter.oauthCoordinator } : {}),
         ...(adapter.fetchImpl ? { fetchImpl: adapter.fetchImpl } : {}),
       });
 
