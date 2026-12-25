@@ -16,7 +16,7 @@ path = "src/updater.rs"
 
 [dependencies]
 tao = "0.30"
-wry = "0.47"
+wry = "0.57"
 tray-icon = "0.19"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
