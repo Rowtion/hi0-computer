@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createHubServer, isAllowedViewerApiRoute } from '../src/server.js';
-import { GeminiKeyVault, validateGeminiApiKey } from '../src/gemini-key-vault.js';
+import {
+  GeminiKeyVault,
+  GeminiVaultError,
+  validateGeminiApiKey,
+} from '../src/gemini-key-vault.js';
 
 function collectAllFilesRecursive(dir: string): string[] {
   const results: string[] = [];
@@ -314,5 +318,252 @@ test('isAllowedViewerApiRoute denies GET, POST, and DELETE /api/gemini/key regar
       false,
       `viewerToken (canControl=true) must be denied on ${method} /api/gemini/key`,
     );
+  }
+});
+
+test('GeminiKeyVault retries after transient native helper read failures (exit code 1 and timeout) and caches definitive not-found (exit code 2)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-vault-retry-test-'));
+  const helperPath = join(root, 'mock-retry-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const countPath = join(root, 'get-count.txt');
+  const secret = 'AIzaSyRecoveredAfterTransientFailure1234';
+
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const action = args[1];
+const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : { mode: 'not-found' };
+if (action === 'get') {
+  appendFileSync(${JSON.stringify(countPath)}, 'get\\n');
+  if (state.mode === 'exit1') {
+    process.stderr.write('Keychain is locked (errSecInteractionNotAllowed)');
+    process.exit(1);
+  }
+  if (state.mode === 'timeout') {
+    setTimeout(() => process.exit(0), 5_000);
+    // Keep event loop alive until killed by parent timeout
+  } else if (state.mode === 'not-found') {
+    process.exit(2);
+  } else if (state.mode === 'found') {
+    process.stdout.write(state.secret || '');
+    process.exit(0);
+  } else {
+    process.exit(1);
+  }
+} else if (action === 'set') {
+  const input = readFileSync(0, 'utf8').trim();
+  writeFileSync(${JSON.stringify(statePath)}, JSON.stringify({ mode: 'found', secret: input }));
+  process.exit(0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const readGetCount = (): number => {
+    try {
+      return readFileSync(countPath, 'utf8').trim().split('\n').filter(Boolean).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  try {
+    // 1. Transient exit code 1 -> returns null without latching loaded, then recovers on exit 0
+    writeFileSync(statePath, JSON.stringify({ mode: 'exit1' }));
+    const vault1 = new GeminiKeyVault({
+      baseDataDir: join(root, 'data1'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+    });
+    assert.equal(vault1.getKey(), null);
+    assert.equal(vault1.getStatus().configured, false);
+    assert.equal(readGetCount(), 2, 'transient exit code 1 must not latch loaded');
+
+    writeFileSync(statePath, JSON.stringify({ mode: 'found', secret }));
+    assert.equal(vault1.getKey(), secret);
+    assert.equal(vault1.getStatus().configured, true);
+    // Once found, loaded is latched so no further helper get calls occur
+    const countAfterFound = readGetCount();
+    assert.equal(vault1.getKey(), secret);
+    assert.equal(readGetCount(), countAfterFound);
+
+    // 2. Transient timeout -> returns null without latching loaded, then recovers on exit 0
+    writeFileSync(countPath, '');
+    writeFileSync(statePath, JSON.stringify({ mode: 'timeout' }));
+    const vault2 = new GeminiKeyVault({
+      baseDataDir: join(root, 'data2'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 400,
+    });
+    assert.equal(vault2.getKey(), null);
+    assert.equal(readGetCount(), 1);
+
+    writeFileSync(statePath, JSON.stringify({ mode: 'found', secret }));
+    assert.equal(vault2.getKey(), secret);
+    assert.equal(readGetCount(), 2, 'timeout must retry on subsequent getKey()');
+
+    // 3. Definitive not-found (exit code 2) -> latches loaded = true so later calls do not re-invoke helper
+    writeFileSync(countPath, '');
+    writeFileSync(statePath, JSON.stringify({ mode: 'not-found' }));
+    const vault3 = new GeminiKeyVault({
+      baseDataDir: join(root, 'data3'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+    });
+    assert.equal(vault3.getKey(), null);
+    assert.equal(vault3.getStatus().configured, false);
+    assert.equal(vault3.getKey(), null);
+    assert.equal(readGetCount(), 1, 'exit code 2 (not-found) must be cached');
+
+    // 4. setKey() succeeds after a prior transient read error and latches loaded = true
+    writeFileSync(countPath, '');
+    writeFileSync(statePath, JSON.stringify({ mode: 'exit1' }));
+    const vault4 = new GeminiKeyVault({
+      baseDataDir: join(root, 'data4'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+    });
+    assert.equal(vault4.getKey(), null);
+    assert.equal(readGetCount(), 1);
+
+    const replacementKey = 'AIzaSyReplacementKeyAfterReadError9999';
+    const setStatus = vault4.setKey(replacementKey);
+    assert.equal(setStatus.configured, true);
+    assert.equal(vault4.getKey(), replacementKey);
+    assert.equal(readGetCount(), 1, 'setKey() must not fail on prior read errors and must latch loaded');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/gemini/key returns structured HTTP 500 or 503 JSON on vault write failures without leaking stderr or API keys', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-vault-write-err-test-'));
+  const dataDir = join(root, 'data');
+  const workspaceDir = join(root, 'workspace');
+  const helperPath = join(root, 'mock-write-fail-helper.mjs');
+  const modePath = join(root, 'write-mode.txt');
+  const apiKey = 'AIzaSySensitiveWriteFailureKey123456789';
+  const rawStderrSentinel = 'RAW_SUBPROCESS_STDERR_DETAIL_DO_NOT_EXPOSE';
+
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { existsSync, readFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const action = args[1];
+const mode = existsSync(${JSON.stringify(modePath)}) ? readFileSync(${JSON.stringify(modePath)}, 'utf8').trim() : 'exit1';
+if (action === 'get') {
+  process.exit(2);
+}
+if (action === 'set') {
+  const secret = readFileSync(0, 'utf8').trim();
+  if (mode === 'timeout') {
+    setTimeout(() => process.exit(0), 5_000);
+  } else {
+    process.stderr.write(${JSON.stringify(rawStderrSentinel)} + ' ' + secret);
+    process.exit(1);
+  }
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: dataDir,
+    workspaceDir,
+    sessionToken: 'b'.repeat(48),
+    geminiKeyVaultOptions: {
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 600,
+    },
+  });
+
+  const authHeaders = {
+    'x-hi0-session-token': 'b'.repeat(48),
+    'Content-Type': 'application/json',
+  };
+
+  const warnLogs: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    // 1. Helper exits with code 1 -> HTTP 500 VAULT_WRITE_FAILED, no raw stderr, no API key
+    writeFileSync(modePath, 'exit1');
+    const failRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey, validate: false }),
+    });
+    assert.equal(failRes.status, 500);
+    const failText = await failRes.text();
+    assert.equal(failText.includes(apiKey), false, 'HTTP 500 response must never contain API key');
+    assert.equal(
+      failText.includes(rawStderrSentinel),
+      false,
+      'HTTP 500 response must never expose raw subprocess stderr',
+    );
+    const failJson = JSON.parse(failText) as Record<string, unknown>;
+    assert.equal(failJson.ok, false);
+    assert.equal(failJson.code, 'VAULT_WRITE_FAILED');
+    assert.equal(typeof failJson.error, 'string');
+
+    // Logged diagnostics must redact the raw API key
+    assert.ok(warnLogs.length > 0, 'expected diagnostic warning log on vault write failure');
+    for (const line of warnLogs) {
+      assert.equal(line.includes(apiKey), false, 'Diagnostic logs must redact raw API key');
+    }
+
+    // 2. Helper times out -> HTTP 503 VAULT_UNAVAILABLE, no raw subprocess error, no API key
+    writeFileSync(modePath, 'timeout');
+    const timeoutRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey, validate: false }),
+    });
+    assert.equal(timeoutRes.status, 503);
+    const timeoutText = await timeoutRes.text();
+    assert.equal(timeoutText.includes(apiKey), false, 'HTTP 503 response must never contain API key');
+    assert.equal(timeoutText.includes('ETIMEDOUT'), false, 'HTTP 503 response must not expose raw subprocess error');
+    const timeoutJson = JSON.parse(timeoutText) as Record<string, unknown>;
+    assert.equal(timeoutJson.ok, false);
+    assert.equal(timeoutJson.code, 'VAULT_UNAVAILABLE');
+    assert.equal(typeof timeoutJson.error, 'string');
+
+    // Direct vault.setKey throws typed GeminiVaultError
+    const directVault = new GeminiKeyVault({
+      baseDataDir: join(root, 'direct'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 120,
+    });
+    assert.throws(
+      () => directVault.setKey(apiKey),
+      (err: unknown) =>
+        err instanceof GeminiVaultError &&
+        err.code === 'VAULT_UNAVAILABLE' &&
+        err.status === 503 &&
+        !err.message.includes(apiKey),
+    );
+  } finally {
+    console.warn = origWarn;
+    await hub.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

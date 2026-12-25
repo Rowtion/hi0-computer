@@ -22,6 +22,7 @@ import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Badge, Button, Dialog, DialogContent, RadioGroup, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -487,33 +488,48 @@ export function SettingsModal({
             </header>
 
             <div className="hi0-macset__scroll" ref={scrollRef}>
-              <div
-                key={isDetailRoute ? currentRoute : 'unified'}
-                className="hi0-macset__stack hi0-macset__stack--enter"
+              <SurfaceErrorBoundary
+                surfaceName={
+                  isDetailRoute ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')
+                }
+                resetKey={currentRoute}
               >
-                {!isDetailRoute ? (
-                  <>
-                    {/* 1. Account & Built-in Models */}
-                    <section className="hi0-macset__section">
-                      <h3 className="hi0-macset__section-label">
-                        {t('settings.section.account')}
-                      </h3>
-                      <AgentModelsSettingsSection
-                        active={open && !isDetailRoute}
-                        onChanged={onAgentChanged}
-                        onOpenOnboarding={(step) => {
-                          onOpenChange(false);
-                          onOpenOnboarding?.(step);
-                        }}
-                      />
-                    </section>
+                <div
+                  key={isDetailRoute ? currentRoute : 'unified'}
+                  className="hi0-macset__stack hi0-macset__stack--enter"
+                >
+                  {!isDetailRoute ? (
+                    <>
+                      {/* 1. Account & Built-in Models */}
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.section.account')}
+                        </h3>
+                        <SurfaceErrorBoundary
+                          surfaceName={t('settings.section.account')}
+                          resetKey={currentRoute}
+                        >
+                          <AgentModelsSettingsSection
+                            active={open && !isDetailRoute}
+                            onChanged={onAgentChanged}
+                            onOpenOnboarding={(step) => {
+                              onOpenChange(false);
+                              onOpenOnboarding?.(step);
+                            }}
+                          />
+                        </SurfaceErrorBoundary>
+                      </section>
 
-                    {/* 2. System (External Agent Access + Language + Network & Firewall + Workspace + Updates + Licenses + Maintenance) */}
-                    <section className="hi0-macset__section">
-                      <h3 className="hi0-macset__section-label">
-                        {t('settings.section.system')}
-                      </h3>
-                      <div className="hi0-macset__group">
+                      {/* 2. System (External Agent Access + Language + Network & Firewall + Workspace + Updates + Licenses + Maintenance) */}
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.section.system')}
+                        </h3>
+                        <SurfaceErrorBoundary
+                          surfaceName={t('settings.section.system')}
+                          resetKey={currentRoute}
+                        >
+                          <div className="hi0-macset__group">
                       <ExternalAgentAccessRow
                         active={open && !isDetailRoute}
                         onChanged={onAgentChanged}
@@ -880,18 +896,24 @@ export function SettingsModal({
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
                       </button>
-                      </div>
-                    </section>
+                          </div>
+                        </SurfaceErrorBoundary>
+                      </section>
 
-                    {ENABLE_LEGACY_GUI_PREFS ? (
-                      <ResourcesSettingsSection
-                        active={open && currentRoute === 'general'}
-                        restarting={restarting}
-                        onRestartVm={onRestartVm}
-                      />
-                    ) : null}
-                  </>
-                ) : null}
+                      {ENABLE_LEGACY_GUI_PREFS ? (
+                        <SurfaceErrorBoundary
+                          surfaceName={t('settings.route.general')}
+                          resetKey={currentRoute}
+                        >
+                          <ResourcesSettingsSection
+                            active={open && currentRoute === 'general'}
+                            restarting={restarting}
+                            onRestartVm={onRestartVm}
+                          />
+                        </SurfaceErrorBoundary>
+                      ) : null}
+                    </>
+                  ) : null}
 
                 {/* Network & Firewall */}
                 {currentRoute === 'network' ? (
@@ -1331,7 +1353,8 @@ export function SettingsModal({
                     onChanged={onAgentChanged}
                   />
                 ) : null}
-              </div>
+                </div>
+              </SurfaceErrorBoundary>
             </div>
           </div>
         </div>

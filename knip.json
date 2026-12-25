@@ -5,6 +5,7 @@
     "reg.exe",
     "say",
     "espeak-ng",
+    "uv",
     "uvx"
   ],
   "workspaces": {
