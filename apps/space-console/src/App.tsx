@@ -3305,9 +3305,15 @@ export function App() {
     dismissBlockedDomain(domain);
   }, []);
 
-  const handleDecideApproval = useCallback(async (id: string, decision: 'approve' | 'deny') => {
-    await decideApproval(id, decision);
-  }, []);
+  const handleDecideApproval = useCallback(
+    async (id: string, decision: 'approve' | 'deny') => {
+      const ok = await decideApproval(id, decision);
+      if (!ok) {
+        notifyWarning(t('desktop.error.serviceUnavailable'));
+      }
+    },
+    [notifyWarning, t],
+  );
 
   const spatialTaskWindowData = useMemo<SpatialTaskWindowData | null>(() => {
     if (embedMode || setupModalOpen || !taskWindowState || !taskWindowState.visible) {

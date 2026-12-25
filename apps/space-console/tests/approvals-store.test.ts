@@ -405,3 +405,51 @@ test('App.tsx wires shared approvals store into spatialTaskWindowData, AgentActi
   assert.doesNotMatch(drawerSrc, /\/api\/system\/egress\/violations/);
   assert.doesNotMatch(drawerSrc, /\/api\/connectors\/approvals/);
 });
+
+test('decideApproval rejects HTTP 200 { ok: false } and prevents stale in-flight polls from resurrecting decided approvals', async () => {
+  resetApprovalsStore();
+
+  await refreshPendingApprovals((async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        approvals: [{ id: 'appr-race', connector: 'github', toolName: 'create_issue' }],
+      }),
+      { status: 200 },
+    )) as typeof fetch);
+  assert.equal(getApprovalsSnapshot().pendingApprovals.length, 1);
+
+  // 1. HTTP 200 { ok: false } must return false and preserve pending card
+  const rejectedOk = await decideApproval('appr-race', 'approve', (async () =>
+    new Response(JSON.stringify({ ok: false, error: 'Already expired' }), { status: 200 })) as typeof fetch);
+  assert.equal(rejectedOk, false);
+  assert.equal(getApprovalsSnapshot().pendingApprovals.length, 1);
+
+  // 2. Start a slow in-flight poll before decideApproval commits
+  let releaseSlowPoll!: () => void;
+  const slowPollGate = new Promise<void>((r) => {
+    releaseSlowPoll = r;
+  });
+  const stalePollPromise = refreshPendingApprovals((async () => {
+    await slowPollGate;
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        approvals: [{ id: 'appr-race', connector: 'github', toolName: 'create_issue' }],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch);
+
+  const committedOk = await decideApproval('appr-race', 'approve', (async () =>
+    new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch);
+  assert.equal(committedOk, true);
+  assert.equal(getApprovalsSnapshot().pendingApprovals.length, 0);
+
+  // Release the stale poll started before decideApproval — must NOT resurrect appr-race
+  releaseSlowPoll();
+  await stalePollPromise;
+  assert.equal(getApprovalsSnapshot().pendingApprovals.length, 0);
+
+  resetApprovalsStore();
+});

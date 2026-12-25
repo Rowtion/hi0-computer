@@ -9,7 +9,7 @@ export interface ApprovalsSnapshot {
   decidingApprovalId: string | null;
 }
 
-export interface ApprovalsPollingOptions {
+interface ApprovalsPollingOptions {
   enabled?: boolean;
   pollEgress?: boolean;
   pollApprovals?: boolean;
@@ -36,6 +36,7 @@ let egressTimer: number | null = null;
 let approvalsTimer: number | null = null;
 let inflightEgress: Promise<void> | null = null;
 let inflightApprovals: Promise<void> | null = null;
+let approvalsMutationEpoch = 0;
 let visibilityWired = false;
 
 function computeActiveBlockedDomain(): string | null {
@@ -182,6 +183,7 @@ export async function refreshPendingApprovals(fetchImpl: typeof fetch = hubFetch
   if (typeof fetch !== 'function' && fetchImpl === hubFetch) return;
   if (inflightApprovals) return inflightApprovals;
   inflightApprovals = (async () => {
+    const pollEpoch = approvalsMutationEpoch;
     try {
       const res = await fetchImpl('/api/connectors/approvals?status=pending');
       if (res.status === 404) {
@@ -197,6 +199,7 @@ export async function refreshPendingApprovals(fetchImpl: typeof fetch = hubFetch
         items?: Array<NeedsYouApprovalItem & { status?: string }>;
       };
       if (data?.ok === false) return;
+      if (pollEpoch !== approvalsMutationEpoch) return;
       const list = data.approvals ?? data.pending ?? data.items ?? [];
       const next = Array.isArray(list)
         ? list.filter((item) => !item.status || item.status === 'pending')
@@ -251,13 +254,14 @@ export async function decideApproval(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision }),
     });
-    if (res.ok) {
-      updateSnapshot({
-        pendingApprovals: snapshot.pendingApprovals.filter((item) => item.id !== id),
-      });
-      return true;
-    }
-    return false;
+    if (!res.ok) return false;
+    const payload = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    if (payload && payload.ok === false) return false;
+    approvalsMutationEpoch += 1;
+    updateSnapshot({
+      pendingApprovals: snapshot.pendingApprovals.filter((item) => item.id !== id),
+    });
+    return true;
   } catch {
     return false;
   } finally {
@@ -423,6 +427,7 @@ export function resetApprovalsStore(): void {
   approvalsConsumers = 0;
   inflightEgress = null;
   inflightApprovals = null;
+  approvalsMutationEpoch = 0;
   polledBlockedDomain = null;
   dismissedBlockedDomain = null;
   approvalsEndpointUnsupported = false;
