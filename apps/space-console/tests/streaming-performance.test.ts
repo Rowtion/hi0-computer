@@ -323,6 +323,7 @@ test('applyManagedEventToSnapshot preserves sessionDetails[sid] reference and av
     },
   };
 
+  const prevSessions = snap.sessions;
   const prevDetailsMap = snap.sessionDetails;
   const prevDetailS1 = snap.sessionDetails.s1;
   const prevMessages = snap.sessionDetails.s1.messages;
@@ -350,6 +351,11 @@ test('applyManagedEventToSnapshot preserves sessionDetails[sid] reference and av
 
   assert.equal(sortCalls, 0, 'sessions must not be re-sorted when ordering does not change');
   assert.equal(
+    snap.sessions,
+    prevSessions,
+    'sessions array must not be cloned on text.delta when session is already running',
+  );
+  assert.equal(
     snap.sessionDetails,
     prevDetailsMap,
     'sessionDetails map must not be cloned on text.delta',
@@ -361,7 +367,7 @@ test('applyManagedEventToSnapshot preserves sessionDetails[sid] reference and av
   );
   assert.equal(snap.sessionDetails.s1.messages, prevMessages);
   assert.equal(snap.sessions[0]?.id, 's1');
-  assert.ok(snap.sessions[0]?.lastMessagePreview?.includes('chunk-25'));
+  assert.ok(snap.streamingBySession.s1?.text.includes('chunk-25'));
 });
 
 test('ManagedMarkdown and CodeFenceBlock are wrapped in React.memo and preserve exact rendered markup', async () => {
@@ -478,4 +484,312 @@ test('renderManagedMarkdownBlocks incremental cache matches full renderToStaticM
     renderToStaticMarkup(React.createElement('div', null, switchedNodes)),
     renderToStaticMarkup(React.createElement('div', null, renderManagedMarkdownBlocks(switched))),
   );
+});
+
+test('createManagedSseEventBatcher coalesces consecutive sidecar.delta events into one frame flush and flushes in order before sidecar.completed', async () => {
+  const {
+    applyManagedEventToSnapshot,
+    createManagedSseEventBatcher,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  const baseSnap = getManagedAgentSnapshot();
+
+  const rafQueue: Array<{ id: number; cb: () => void }> = [];
+  let nextRafId = 1;
+  const timers = new Map<number, () => void>();
+  let nextTimerId = 1;
+
+  let batchedSnap = baseSnap;
+  let flushCount = 0;
+  const appliedOrder: string[] = [];
+
+  const batcher = createManagedSseEventBatcher(
+    (events) => {
+      flushCount += 1;
+      for (const ev of events) {
+        appliedOrder.push(`${ev.seq}:${ev.type}`);
+        batchedSnap = applyManagedEventToSnapshot(batchedSnap, ev);
+      }
+    },
+    {
+      requestAnimationFrame: (cb) => {
+        const id = nextRafId++;
+        rafQueue.push({ id, cb });
+        return id;
+      },
+      cancelAnimationFrame: (id) => {
+        const idx = rafQueue.findIndex((item) => item.id === id);
+        if (idx >= 0) rafQueue.splice(idx, 1);
+      },
+      setTimeout: (cb) => {
+        const id = nextTimerId++;
+        timers.set(id, cb);
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id as unknown as number);
+      },
+      isDocumentHidden: () => false,
+    },
+  );
+
+  // 1. sidecar.started flushes immediately
+  const startEv: ManagedSessionEvent = {
+    seq: 1,
+    sessionId: 's1',
+    timestamp: 1000,
+    type: 'sidecar.started',
+    queryId: 'q1',
+    question: 'Status?',
+  };
+  let unbatchedSnap = applyManagedEventToSnapshot(baseSnap, startEv);
+  batcher.push([startEv]);
+  assert.equal(flushCount, 1, 'sidecar.started must flush immediately');
+
+  // 2. Burst 20 sidecar.delta events within one frame
+  flushCount = 0;
+  for (let i = 0; i < 20; i++) {
+    const deltaEv: ManagedSessionEvent = {
+      seq: i + 2,
+      sessionId: 's1',
+      timestamp: 1001 + i,
+      type: 'sidecar.delta',
+      queryId: 'q1',
+      delta: `s${i} `,
+    };
+    unbatchedSnap = applyManagedEventToSnapshot(unbatchedSnap, deltaEv);
+    batcher.push([deltaEv]);
+  }
+  assert.equal(flushCount, 0, 'sidecar.delta events must buffer until rAF fires');
+  assert.equal(batcher.pendingCount(), 20);
+  assert.equal(rafQueue.length, 1, 'Only one rAF should be scheduled for sidecar.delta burst');
+
+  // Fire rAF once -> all 20 deltas flush in one batch
+  rafQueue.shift()!.cb();
+  assert.equal(flushCount, 1, '20 sidecar.delta events must flush in a single frame notification');
+  assert.equal(batcher.pendingCount(), 0);
+  assert.equal(timers.size, 0);
+  assert.equal(
+    batchedSnap.sidecarBySession.s1?.[0]?.answer,
+    unbatchedSnap.sidecarBySession.s1?.[0]?.answer,
+  );
+
+  // 3. Buffer more sidecar.delta tokens, then send sidecar.completed -> deltas flush strictly before completed
+  const tailDelta: ManagedSessionEvent = {
+    seq: 22,
+    sessionId: 's1',
+    timestamp: 1030,
+    type: 'sidecar.delta',
+    queryId: 'q1',
+    delta: 'done.',
+  };
+  const completeEv: ManagedSessionEvent = {
+    seq: 23,
+    sessionId: 's1',
+    timestamp: 1040,
+    type: 'sidecar.completed',
+    queryId: 'q1',
+    question: 'Status?',
+    answer: `${unbatchedSnap.sidecarBySession.s1?.[0]?.answer ?? ''}done.`,
+    durationMs: 40,
+  };
+  unbatchedSnap = applyManagedEventToSnapshot(unbatchedSnap, tailDelta);
+  unbatchedSnap = applyManagedEventToSnapshot(unbatchedSnap, completeEv);
+  batcher.push([tailDelta]);
+  assert.equal(batcher.pendingCount(), 1);
+  batcher.push([completeEv]);
+
+  assert.equal(batcher.pendingCount(), 0);
+  assert.equal(appliedOrder[appliedOrder.length - 2], '22:sidecar.delta');
+  assert.equal(appliedOrder[appliedOrder.length - 1], '23:sidecar.completed');
+  assert.deepEqual(batchedSnap, unbatchedSnap);
+  batcher.dispose();
+});
+
+test('split store slices keep shell snapshot and action references stable across text.delta, thought.delta, and sidecar.delta bursts', async () => {
+  const {
+    applyManagedEventsToStoreForTest,
+    getManagedAgentShellSnapshot,
+    getManagedAgentStreamingSnapshot,
+    MANAGED_AGENT_ACTIONS,
+    resetManagedAgentStoreForTest,
+    subscribeManagedAgentShell,
+    subscribeManagedAgentStreaming,
+    useManagedAgentActions,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+
+  let shellNotifications = 0;
+  let streamingNotifications = 0;
+  const unsubShell = subscribeManagedAgentShell(() => {
+    shellNotifications += 1;
+  });
+  const unsubStreaming = subscribeManagedAgentStreaming(() => {
+    streamingNotifications += 1;
+  });
+
+  try {
+    // Turn start updates both shell (session status) and streaming (new streaming turn)
+    applyManagedEventsToStoreForTest([
+      {
+        seq: 1,
+        sessionId: 's1',
+        timestamp: 1000,
+        type: 'turn.started',
+        turnId: 'turn_1',
+        userMessage: {
+          id: 'u1',
+          sessionId: 's1',
+          role: 'user',
+          text: 'Explain quantum computing',
+          createdAt: 1000,
+        },
+      },
+    ]);
+
+    assert.equal(shellNotifications, 1, 'turn.started must notify shell subscribers');
+    assert.equal(streamingNotifications, 1, 'turn.started must notify streaming subscribers');
+
+    const shellBeforeDeltas = getManagedAgentShellSnapshot();
+    const actionsBeforeDeltas = useManagedAgentActions();
+    assert.equal(actionsBeforeDeltas, MANAGED_AGENT_ACTIONS);
+
+    shellNotifications = 0;
+    streamingNotifications = 0;
+
+    // Burst text.delta, thought.delta, and sidecar.delta events
+    for (let i = 0; i < 30; i++) {
+      applyManagedEventsToStoreForTest([
+        { seq: 2 + i * 3, sessionId: 's1', timestamp: 1100 + i, type: 'text.delta', delta: `t${i} ` },
+      ]);
+      applyManagedEventsToStoreForTest([
+        { seq: 3 + i * 3, sessionId: 's1', timestamp: 1100 + i, type: 'thought.delta', delta: `r${i} ` },
+      ]);
+      applyManagedEventsToStoreForTest([
+        {
+          seq: 4 + i * 3,
+          sessionId: 's1',
+          timestamp: 1100 + i,
+          type: 'sidecar.delta',
+          queryId: 'q1',
+          delta: `sc${i} `,
+        },
+      ]);
+    }
+
+    assert.equal(
+      shellNotifications,
+      0,
+      'Shell subscribers must receive ZERO notifications during text.delta, thought.delta, and sidecar.delta bursts',
+    );
+    assert.equal(
+      getManagedAgentShellSnapshot(),
+      shellBeforeDeltas,
+      'Shell snapshot reference must remain identical across streaming deltas',
+    );
+    assert.equal(
+      getManagedAgentShellSnapshot().sessions,
+      shellBeforeDeltas.sessions,
+      'sessions array reference must remain identical across streaming deltas',
+    );
+    assert.equal(
+      useManagedAgentActions(),
+      actionsBeforeDeltas,
+      'Action callback bag reference must remain identical across streaming deltas',
+    );
+    assert.equal(streamingNotifications, 90, 'Streaming subscribers must receive every flushed delta');
+
+    const streamSnap = getManagedAgentStreamingSnapshot();
+    assert.ok(streamSnap.streamingBySession.s1?.text.includes('t29 '));
+    assert.ok(streamSnap.streamingBySession.s1?.thought.includes('r29 '));
+    assert.ok(streamSnap.sidecarBySession.s1?.[0]?.answer.includes('sc29 '));
+
+    // turn.completed updates shell snapshot with final lastMessagePreview and clears streaming state
+    applyManagedEventsToStoreForTest([
+      {
+        seq: 200,
+        sessionId: 's1',
+        timestamp: 2000,
+        type: 'turn.completed',
+        status: 'idle',
+        message: {
+          id: 'a1',
+          sessionId: 's1',
+          role: 'assistant',
+          text: 'Final summary answer.',
+          createdAt: 2000,
+        },
+      },
+    ]);
+
+    assert.equal(shellNotifications, 1, 'turn.completed must notify shell subscribers');
+    const shellAfterComplete = getManagedAgentShellSnapshot();
+    assert.notEqual(shellAfterComplete, shellBeforeDeltas);
+    assert.equal(shellAfterComplete.sessions[0]?.lastMessagePreview, 'Final summary answer.');
+    assert.equal(getManagedAgentStreamingSnapshot().streamingBySession.s1, undefined);
+  } finally {
+    unsubShell();
+    unsubStreaming();
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('ManagedLiveThought leaf renders streaming thought from store slice and App.tsx does not subscribe to stageStreaming or stageSidecar', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const { ManagedLiveThought } = await import('../src/managed-agent/ManagedLiveThought');
+  const {
+    applyManagedEventsToStoreForTest,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  try {
+    applyManagedEventsToStoreForTest([
+      { seq: 1, sessionId: 's_leaf', timestamp: 1000, type: 'turn.started', turnId: 't_leaf' },
+      {
+        seq: 2,
+        sessionId: 's_leaf',
+        timestamp: 1005,
+        type: 'thought.delta',
+        delta: 'Checking workspace files before editing.',
+      },
+    ]);
+
+    const bannerHtml = renderToStaticMarkup(
+      React.createElement(ManagedLiveThought, {
+        sessionId: 's_leaf',
+        running: true,
+        variant: 'banner',
+      }),
+    );
+    assert.ok(bannerHtml.includes('hi0-spatial-task-window__thought'));
+    assert.ok(bannerHtml.includes('Checking workspace files before editing.'));
+
+    const inlineFallbackHtml = renderToStaticMarkup(
+      React.createElement(ManagedLiveThought, {
+        sessionId: 's_other',
+        running: true,
+        variant: 'inline',
+        fallback: 'Thinking...',
+      }),
+    );
+    assert.equal(inlineFallbackHtml, 'Thinking...');
+
+    // Verify App.tsx uses useManagedAgentShell + useManagedAgentActions and has zero stageStreaming/stageSidecar reads
+    const appSrc = readFileSync(
+      resolve(import.meta.dirname, '../src/App.tsx'),
+      'utf8',
+    );
+    assert.ok(appSrc.includes('useManagedAgentShell(!embedMode)'));
+    assert.ok(appSrc.includes('useManagedAgentActions()'));
+    assert.equal(appSrc.includes('stageStreaming'), false, 'App.tsx must not read stageStreaming');
+    assert.equal(appSrc.includes('stageSidecar'), false, 'App.tsx must not read stageSidecar');
+  } finally {
+    resetManagedAgentStoreForTest();
+  }
 });

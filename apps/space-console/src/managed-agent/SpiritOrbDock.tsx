@@ -82,7 +82,11 @@ import type {
   ManagedToolTrace,
   ManagedTurnHeartbeat,
 } from './types';
-import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import {
+  useManagedSessionSidecar,
+  useManagedSessionStreaming,
+  type ManagedPromptImageAttachment,
+} from './useManagedAgent';
 import { uploadSingleWorkspaceInputFile } from './workspace-attachments';
 import type {
   LiveVoiceCaption,
@@ -701,7 +705,7 @@ export interface SpiritOrbDockProps {
   suppressOverheadThinkingPill?: boolean;
   orbStyle?: AgentOrbStyle | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
-  streaming: ManagedStreamingTurnState | null;
+  streaming?: ManagedStreamingTurnState | null;
   lastError: string | null;
   liveActivityTail?: readonly string[];
   heartbeat?: ManagedTurnHeartbeat | null;
@@ -772,10 +776,10 @@ export function SpiritOrbDock({
   suppressOverheadThinkingPill = false,
   orbStyle,
   session,
-  streaming,
+  streaming: streamingProp,
   lastError,
   heartbeat,
-  sidecarStream,
+  sidecarStream: sidecarStreamProp,
   pendingDecisionsCount = 0,
   liveVoiceActive: controlledLiveVoiceActive,
   voiceLevel: controlledVoiceLevel,
@@ -807,6 +811,14 @@ export function SpiritOrbDock({
   const { t, locale, formatNumber } = useI18n();
   const dormantTipId = useId();
   const reducedMotion = useReducedMotion();
+  const storeStreaming = useManagedSessionStreaming(
+    streamingProp === undefined ? (session?.id ?? null) : null,
+  );
+  const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
+  const storeSidecar = useManagedSessionSidecar(
+    sidecarStreamProp === undefined ? (session?.id ?? null) : null,
+  );
+  const sidecarStream = sidecarStreamProp !== undefined ? sidecarStreamProp : storeSidecar;
   const spatialDeliverables = useSpatialDeliverables();
   const orbDefaultInteraction = useOrbDefaultInteraction();
   const isBootstrapActive = bootstrapPhase !== 'inactive';

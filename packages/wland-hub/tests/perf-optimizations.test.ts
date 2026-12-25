@@ -890,6 +890,459 @@ test('recordKernelToolActivity computes async workspaceDiff and emits it on acti
   }
 });
 
+function createSyntheticShadow(
+  getWindows: () => Array<{
+    key: string;
+    conn: number;
+    surface: number;
+    appId: string;
+    title: string;
+    x: number;
+    y: number;
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+    z: number;
+    focused: boolean;
+    minimized: boolean;
+    maximized: boolean;
+    hidden: boolean;
+  }>,
+  onPointerAction?: (p: Record<string, unknown>) => Promise<void> | void,
+) {
+  const shadow = new ShadowCompositor({ upstreamWsUrl: 'ws://127.0.0.1:1/ws', idleDisconnectMs: 0 });
+  const internal = shadow as unknown as {
+    headless: {
+      windows: () => ReturnType<typeof getWindows>;
+      tick: () => void;
+      dispose: () => void;
+    } | null;
+    synced: boolean;
+    commitSeq: number;
+    lastCommitAt: number;
+    commitWaiters: Set<() => void>;
+    windowChangeWaiters: Set<() => void>;
+  };
+
+  internal.headless = {
+    windows: () => getWindows(),
+    tick: () => {},
+    dispose: () => {},
+  };
+  internal.synced = true;
+  internal.commitSeq = 10;
+
+  const shadowAny = shadow as unknown as {
+    ensureConnected: () => Promise<unknown>;
+    windows: () => ReturnType<typeof getWindows>;
+    findWindow: (q: { windowId?: string; app?: string }) => ReturnType<typeof getWindows>[number] | undefined;
+    windowAction: () => Promise<ReturnType<typeof getWindows>[number] | undefined>;
+    pointerAction: (p: Record<string, unknown>) => Promise<void>;
+  };
+  shadowAny.ensureConnected = async () => internal.headless;
+  shadowAny.windows = () => getWindows();
+  shadowAny.findWindow = (q) => {
+    const wins = getWindows();
+    if (q.windowId) return wins.find((w) => w.key === q.windowId);
+    if (q.app) return wins.find((w) => w.appId.toLowerCase().includes(q.app!.toLowerCase()));
+    return wins.find((w) => w.focused) ?? wins[0];
+  };
+  shadowAny.windowAction = async () => getWindows()[0];
+  shadowAny.pointerAction = async (p) => {
+    await onPointerAction?.(p);
+  };
+
+  const emitCommit = () => {
+    internal.commitSeq += 1;
+    internal.lastCommitAt = Date.now();
+    if (internal.commitWaiters.size > 0) {
+      const list = Array.from(internal.commitWaiters);
+      internal.commitWaiters.clear();
+      for (const wake of list) wake();
+    }
+  };
+
+  const emitWindowChange = () => {
+    if (internal.windowChangeWaiters.size > 0) {
+      const list = Array.from(internal.windowChangeWaiters);
+      internal.windowChangeWaiters.clear();
+      for (const wake of list) wake();
+    }
+  };
+
+  return { shadow, internal, emitCommit, emitWindowChange };
+}
+
+test('ShadowCompositor.waitForWindowChange short-circuits on frame commits, catches grace-window maps, and leaks no waiters', async () => {
+  const { shadow, internal, emitCommit, emitWindowChange } = createSyntheticShadow(() => []);
+
+  // 1. Frame commit at 10ms short-circuits a 140ms wait within commitGraceMs (15ms)
+  const seq1 = shadow.getCommitSeq();
+  const t1 = performance.now();
+  setTimeout(() => emitCommit(), 10);
+  const changed1 = await shadow.waitForWindowChange(140, { sinceCommitSeq: seq1, commitGraceMs: 15 });
+  const elapsed1 = performance.now() - t1;
+  assert.equal(changed1, false);
+  assert.ok(elapsed1 < 95, `Expected commit-short-circuited wait (<95ms), got ${elapsed1.toFixed(1)}ms`);
+  assert.equal(internal.commitWaiters.size, 0);
+  assert.equal(internal.windowChangeWaiters.size, 0);
+
+  // 2. Already-advanced commitSeq before entry caps wait to commitGraceMs immediately
+  const seqBefore = shadow.getCommitSeq();
+  emitCommit();
+  const t2 = performance.now();
+  const changed2 = await shadow.waitForWindowChange(140, { sinceCommitSeq: seqBefore, commitGraceMs: 15 });
+  const elapsed2 = performance.now() - t2;
+  assert.equal(changed2, false);
+  assert.ok(elapsed2 < 85, `Expected already-committed wait (<85ms), got ${elapsed2.toFixed(1)}ms`);
+  assert.equal(internal.commitWaiters.size, 0);
+  assert.equal(internal.windowChangeWaiters.size, 0);
+
+  // 3. Parent repaint commit followed by window map within commitGraceMs still resolves true
+  const seq3 = shadow.getCommitSeq();
+  setTimeout(() => emitCommit(), 5);
+  setTimeout(() => emitWindowChange(), 12);
+  const changed3 = await shadow.waitForWindowChange(140, { sinceCommitSeq: seq3, commitGraceMs: 30 });
+  assert.equal(changed3, true);
+  assert.equal(internal.commitWaiters.size, 0);
+  assert.equal(internal.windowChangeWaiters.size, 0);
+
+  // 4. Slow modal map without prior commit still resolves true during the full maxMs window
+  const seq4 = shadow.getCommitSeq();
+  const t4 = performance.now();
+  setTimeout(() => emitWindowChange(), 55);
+  const changed4 = await shadow.waitForWindowChange(140, { sinceCommitSeq: seq4, commitGraceMs: 15 });
+  const elapsed4 = performance.now() - t4;
+  assert.equal(changed4, true);
+  assert.ok(elapsed4 >= 45 && elapsed4 < 130, `Expected modal wakeup near 55ms, got ${elapsed4.toFixed(1)}ms`);
+  assert.equal(internal.commitWaiters.size, 0);
+  assert.equal(internal.windowChangeWaiters.size, 0);
+});
+
+test('waitForWindowDelta short-circuits on frame commits across ui_act and ui_pointer while preserving async windowDelta.opened', async () => {
+  const mainWin = {
+    key: 'c1s1',
+    conn: 1,
+    surface: 1,
+    appId: 'libreoffice-writer',
+    title: 'Draft.odt - LibreOffice Writer',
+    x: 40,
+    y: 40,
+    originX: 40,
+    originY: 40,
+    width: 1000,
+    height: 700,
+    z: 1,
+    focused: true,
+    minimized: false,
+    maximized: false,
+    hidden: false,
+  };
+  let windows = [mainWin];
+
+  let onAction: (p: Record<string, unknown>) => void = () => {};
+  const { shadow, internal, emitCommit, emitWindowChange } = createSyntheticShadow(
+    () => windows,
+    (p) => onAction(p),
+  );
+
+  const arbiter = new InputArbiter();
+  const mockVmStatus = {
+    runtime: 'apple-container' as const,
+    vmName: 'hi0-space',
+    image: 'hi0-runtime:v1',
+    vmRunning: true,
+    waylandReady: true,
+    firewallActive: true,
+    blockedCidrs: [],
+    workspaceDir: '/workspace',
+    apps: [],
+  };
+  const mockVm: McpVmController = {
+    status: async () => mockVmStatus,
+    ensureRunning: async () => mockVmStatus,
+    reset: async () => mockVmStatus,
+    launchApp: async (app) => ({ ok: true, app, pid: 123 }),
+    cdpTargets: async () => [],
+    cdpCommand: async () => ({ ok: false, error: 'no cdp' }),
+  };
+
+  const runtime = createMcpRuntime({ arbiter, vm: mockVm, shadow });
+  try {
+    // 1. 20 simulated in-window clicks with a commit at 10ms should finish far faster than the 2.8s baseline
+    onAction = () => {
+      setTimeout(() => emitCommit(), 10);
+    };
+    const batchStart = performance.now();
+    for (let i = 0; i < 10; i += 1) {
+      const r1 = await runtime.executeTool('ui_act', {
+        action: 'click',
+        channel: 'compositor',
+        windowId: 'c1s1',
+        x: 200,
+        y: 200,
+      });
+      assert.equal(r1.ok, true);
+      assert.equal((r1.data as { windowDelta?: unknown }).windowDelta, undefined);
+
+      const r2 = await runtime.executeTool('ui_pointer', {
+        action: 'click',
+        windowId: 'c1s1',
+        x: 220,
+        y: 220,
+      });
+      assert.equal(r2.ok, true);
+      assert.equal((r2.data as { windowDelta?: unknown }).windowDelta, undefined);
+    }
+    const batchElapsedMs = performance.now() - batchStart;
+    assert.ok(
+      batchElapsedMs < 1400,
+      `Expected 20 commit-short-circuited clicks to complete well under 2.8s baseline, got ${batchElapsedMs.toFixed(1)}ms`,
+    );
+    assert.equal(internal.commitWaiters.size, 0);
+    assert.equal(internal.windowChangeWaiters.size, 0);
+
+    // 2. Async modal open on compositor ui_act(press) without prior commit still emits windowDelta.opened
+    const saveModal = {
+      ...mainWin,
+      key: 'c1s2',
+      surface: 2,
+      title: 'Save Document',
+      width: 480,
+      height: 260,
+      z: 2,
+      focused: true,
+    };
+    onAction = (p) => {
+      if (p.action === 'key') {
+        setTimeout(() => {
+          windows = [{ ...mainWin, focused: false }, saveModal];
+          emitWindowChange();
+        }, 45);
+      }
+    };
+    const pressRes = await runtime.executeTool('ui_act', {
+      action: 'press',
+      channel: 'compositor',
+      windowId: 'c1s1',
+      key: 'ControlLeft+KeyS',
+    });
+    assert.equal(pressRes.ok, true);
+    const pressDelta = (pressRes.data as { windowDelta?: { opened?: Array<{ windowId: string; title: string }> } })
+      .windowDelta;
+    assert.equal(pressDelta?.opened?.[0]?.windowId, 'c1s2');
+    assert.equal(pressDelta?.opened?.[0]?.title, 'Save Document');
+    assert.equal(internal.commitWaiters.size, 0);
+    assert.equal(internal.windowChangeWaiters.size, 0);
+
+    // 3. Async modal open on compositor ui_pointer(key) still emits windowDelta.opened
+    windows = [mainWin];
+    const printModal = {
+      ...mainWin,
+      key: 'c1s3',
+      surface: 3,
+      title: 'Print',
+      width: 520,
+      height: 360,
+      z: 2,
+      focused: true,
+    };
+    onAction = (p) => {
+      if (p.action === 'key') {
+        setTimeout(() => {
+          windows = [{ ...mainWin, focused: false }, printModal];
+          emitWindowChange();
+        }, 45);
+      }
+    };
+    const ptrRes = await runtime.executeTool('ui_pointer', {
+      action: 'key',
+      windowId: 'c1s1',
+      key: 'ctrl+p',
+    });
+    assert.equal(ptrRes.ok, true);
+    const ptrDelta = (ptrRes.data as { windowDelta?: { opened?: Array<{ windowId: string; title: string }> } })
+      .windowDelta;
+    assert.equal(ptrDelta?.opened?.[0]?.windowId, 'c1s3');
+    assert.equal(ptrDelta?.opened?.[0]?.title, 'Print');
+    assert.equal(internal.commitWaiters.size, 0);
+    assert.equal(internal.windowChangeWaiters.size, 0);
+  } finally {
+    runtime.close();
+  }
+});
+
+test('AT-SPI ui_act clicks skip timer delay for in-window control roles while still reporting synchronous and async window deltas', async () => {
+  const mainWin = {
+    key: 'c2s1',
+    conn: 2,
+    surface: 1,
+    appId: 'libreoffice-calc',
+    title: 'Sheet.ods - LibreOffice Calc',
+    x: 0,
+    y: 0,
+    originX: 0,
+    originY: 0,
+    width: 1100,
+    height: 720,
+    z: 1,
+    focused: true,
+    minimized: false,
+    maximized: false,
+    hidden: false,
+  };
+  let windows = [mainWin];
+  const { shadow, internal, emitWindowChange } = createSyntheticShadow(() => windows);
+
+  let waitForWindowChangeCalls = 0;
+  const origWaitForWindowChange = shadow.waitForWindowChange.bind(shadow);
+  shadow.waitForWindowChange = async (...args) => {
+    waitForWindowChangeCalls += 1;
+    return origWaitForWindowChange(...args);
+  };
+
+  const inWindowRoles = [
+    'check box',
+    'radio button',
+    'text',
+    'entry',
+    'spin button',
+    'slider',
+    'page tab',
+  ];
+
+  const observedNodes = [
+    ...inWindowRoles.map((role, idx) => ({
+      path: [0, 0, idx],
+      role,
+      name: `Control ${idx}`,
+      description: '',
+      text: '',
+      actions: ['click'],
+      states: ['showing', 'visible', 'enabled'],
+      bounds: { x: 40 + idx * 30, y: 80, width: 24, height: 24 },
+      screenBounds: null,
+    })),
+    {
+      path: [0, 0, 99],
+      role: 'push button',
+      name: 'Export PDF',
+      description: '',
+      text: '',
+      actions: ['click'],
+      states: ['showing', 'visible', 'enabled'],
+      bounds: { x: 400, y: 80, width: 100, height: 28 },
+      screenBounds: null,
+    },
+  ];
+
+  let atspiActBehavior: (expectedRole?: string) => void = () => {};
+  const mockVmStatus = {
+    runtime: 'apple-container' as const,
+    vmName: 'hi0-space',
+    image: 'hi0-runtime:v1',
+    vmRunning: true,
+    waylandReady: true,
+    firewallActive: true,
+    blockedCidrs: [],
+    workspaceDir: '/workspace',
+    apps: [],
+  };
+  const mockVm: McpVmController = {
+    status: async () => mockVmStatus,
+    ensureRunning: async () => mockVmStatus,
+    reset: async () => mockVmStatus,
+    launchApp: async (app) => ({ ok: true, app, pid: 123 }),
+    cdpTargets: async () => [],
+    cdpCommand: async () => ({ ok: false, error: 'no cdp' }),
+    atspiObserve: async () => ({
+      ok: true,
+      appName: 'soffice',
+      windowTitle: mainWin.title,
+      windowBounds: { x: 0, y: 0, width: 1100, height: 720 },
+      nodes: observedNodes,
+    }),
+    atspiAct: async (params) => {
+      atspiActBehavior(params.expectedRole);
+      return { ok: true, method: 'atspi_do_action', actionName: 'click' };
+    },
+  };
+
+  const runtime = createMcpRuntime({ arbiter: new InputArbiter(), vm: mockVm, shadow });
+  try {
+    const obs = await runtime.executeTool('ui_observe', { windowId: 'c2s1' });
+    assert.equal(obs.ok, true);
+    const nodes = (obs.data as { nodes: Array<{ ref: string; role: string; name: string }> }).nodes;
+
+    // 1. Clicking all 8 in-window control roles returns immediately without calling waitForWindowChange
+    const start = performance.now();
+    for (const role of inWindowRoles) {
+      const node = nodes.find((n) => n.role === role);
+      assert.ok(node, `Expected observed AT-SPI node for role ${role}`);
+      const res = await runtime.executeTool('ui_act', { action: 'click', ref: node.ref });
+      assert.equal(res.ok, true);
+      assert.equal((res.data as { channel?: string }).channel, 'atspi');
+      assert.equal((res.data as { windowDelta?: unknown }).windowDelta, undefined);
+    }
+    const elapsedMs = performance.now() - start;
+    assert.equal(waitForWindowChangeCalls, 0, 'In-window AT-SPI control roles must not wait on window change timer');
+    assert.ok(elapsedMs < 100, `Expected 8 in-window AT-SPI clicks without timer delay (<100ms), got ${elapsedMs.toFixed(1)}ms`);
+
+    // 2. Synchronous window open during an in-window control click is still reported in windowDelta
+    const syncPopup = {
+      ...mainWin,
+      key: 'c2s2',
+      surface: 2,
+      title: 'Inspector',
+      width: 320,
+      height: 400,
+      z: 2,
+      focused: true,
+    };
+    const checkNode = nodes.find((n) => n.role === 'check box')!;
+    atspiActBehavior = () => {
+      windows = [{ ...mainWin, focused: false }, syncPopup];
+    };
+    const syncRes = await runtime.executeTool('ui_act', { action: 'click', ref: checkNode.ref });
+    assert.equal(syncRes.ok, true);
+    assert.equal(waitForWindowChangeCalls, 0);
+    const syncDelta = (syncRes.data as { windowDelta?: { opened?: Array<{ windowId: string }> } }).windowDelta;
+    assert.equal(syncDelta?.opened?.[0]?.windowId, 'c2s2');
+
+    // 3. Non-in-window role (push button) still awaits async modal open and reports windowDelta.opened
+    windows = [mainWin];
+    const asyncModal = {
+      ...mainWin,
+      key: 'c2s3',
+      surface: 3,
+      title: 'Export as PDF',
+      width: 500,
+      height: 420,
+      z: 2,
+      focused: true,
+    };
+    const exportBtn = nodes.find((n) => n.role === 'push button')!;
+    atspiActBehavior = () => {
+      setTimeout(() => {
+        windows = [{ ...mainWin, focused: false }, asyncModal];
+        emitWindowChange();
+      }, 40);
+    };
+    const asyncRes = await runtime.executeTool('ui_act', { action: 'click', ref: exportBtn.ref });
+    assert.equal(asyncRes.ok, true);
+    assert.equal(waitForWindowChangeCalls, 1);
+    const asyncDelta = (asyncRes.data as { windowDelta?: { opened?: Array<{ windowId: string; title: string }> } })
+      .windowDelta;
+    assert.equal(asyncDelta?.opened?.[0]?.windowId, 'c2s3');
+    assert.equal(asyncDelta?.opened?.[0]?.title, 'Export as PDF');
+    assert.equal(internal.commitWaiters.size, 0);
+    assert.equal(internal.windowChangeWaiters.size, 0);
+  } finally {
+    runtime.close();
+  }
+});
+
 test('async I/O migration keeps event loop responsive during 8 MiB sandbox writes, 50-file spill prunes, and 4 MiB deliverable checks', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-async-io-el-'));
   const measure = async (fn: () => Promise<void>) => {
@@ -1569,6 +2022,170 @@ test('getLiveToolActivity is zero-I/O sync by default and uses bounded async I/O
   } finally {
     await host.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+function createStubbedShadowCompositor(options: { throwOnType?: boolean } = {}) {
+  const typed: string[] = [];
+  const pressed: string[][] = [];
+  let ticks = 0;
+
+  const mockHeadless = {
+    focused: () => ({ key: '1:10' }),
+    window: (key: string) => ({ key, hidden: false, minimized: false }),
+    restore: () => {},
+    raise: () => {},
+    type: (s: string) => {
+      if (options.throwOnType) {
+        throw new Error('type failed');
+      }
+      typed.push(s);
+    },
+    press: (...keys: string[]) => {
+      pressed.push(keys);
+    },
+    tick: () => {
+      ticks += 1;
+    },
+  };
+
+  const shadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:0/test',
+    idleDisconnectMs: 0,
+  });
+  (shadow as unknown as { ensureConnected: () => Promise<typeof mockHeadless> }).ensureConnected =
+    async () => mockHeadless;
+
+  return {
+    shadow,
+    typed,
+    pressed,
+    getTicks: () => ticks,
+  };
+}
+
+test('ShadowCompositor.typeText pastes 20-line ASCII and 20-line Unicode blocks in one clipboard transfer with O(1) latency', async () => {
+  const { shadow, typed, pressed } = createStubbedShadowCompositor();
+  const clipboardCopies: string[] = [];
+  const clipboardCopy = async (txt: string) => {
+    clipboardCopies.push(txt);
+  };
+
+  // 1. 20-line ASCII with mixed \r\n, \r, and \n line endings -> single clipboard transfer, normalized to \n
+  const asciiLines = Array.from({ length: 20 }, (_, i) => `line-${i + 1}: hello world`);
+  const rawAscii = asciiLines
+    .map((line, i) => (i === asciiLines.length - 1 ? line : `${line}${i % 3 === 0 ? '\r\n' : i % 3 === 1 ? '\r' : '\n'}`))
+    .join('');
+  const expectedAscii = asciiLines.join('\n');
+
+  const asciiStart = performance.now();
+  const asciiRes = await shadow.typeText(rawAscii, { clipboardCopy, windowKey: '1:10' });
+  const asciiElapsedMs = performance.now() - asciiStart;
+
+  assert.equal(asciiRes.method, 'clipboard_paste');
+  assert.deepEqual(clipboardCopies, [expectedAscii]);
+  assert.deepEqual(typed, []);
+  assert.deepEqual(pressed, [['ControlLeft', 'KeyV']]);
+  assert.ok(
+    asciiElapsedMs < 400,
+    `Expected O(1) single-shot paste (~95ms, <400ms) for 20-line ASCII, got ${asciiElapsedMs.toFixed(1)}ms`,
+  );
+
+  // 2. 20-line Unicode + non-BMP emoji block -> single clipboard transfer, O(1) latency
+  clipboardCopies.length = 0;
+  pressed.length = 0;
+  const unicodeLines = Array.from({ length: 20 }, (_, i) => `行-${i + 1}: 你好世界 🚀`);
+  const rawUnicode = unicodeLines.join('\r\n');
+  const expectedUnicode = unicodeLines.join('\n');
+
+  const unicodeStart = performance.now();
+  const unicodeRes = await shadow.typeText(rawUnicode, { clipboardCopy, windowKey: '1:10' });
+  const unicodeElapsedMs = performance.now() - unicodeStart;
+
+  assert.equal(unicodeRes.method, 'clipboard_paste');
+  assert.deepEqual(clipboardCopies, [expectedUnicode]);
+  assert.deepEqual(typed, []);
+  assert.deepEqual(pressed, [['ControlLeft', 'KeyV']]);
+  assert.ok(
+    unicodeElapsedMs < 400,
+    `Expected O(1) single-shot paste (~95ms, <400ms) for 20-line Unicode, got ${unicodeElapsedMs.toFixed(1)}ms`,
+  );
+});
+
+test('ShadowCompositor.typeText preserves single-line ASCII typing, pressEnter, terminalPaste, empty input, and no-clipboard fallback', async () => {
+  // 1. Single-line ASCII stays on direct wland_type without touching clipboard
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('hello ascii 123', {
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'wland_type');
+    assert.deepEqual(typed, ['hello ascii 123']);
+    assert.deepEqual(clipboardCopies, []);
+    assert.deepEqual(pressed, []);
+  }
+
+  // 2. Single-line ASCII falls back to clipboard paste if hl.type throws
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor({ throwOnType: true });
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('fallback ascii', {
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'clipboard_paste');
+    assert.deepEqual(typed, []);
+    assert.deepEqual(clipboardCopies, ['fallback ascii']);
+    assert.deepEqual(pressed, [['ControlLeft', 'KeyV']]);
+  }
+
+  // 3. Empty input with pressEnter: true skips clipboardCopy and still presses Enter
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('', {
+      pressEnter: true,
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'wland_type');
+    assert.deepEqual(typed, []);
+    assert.deepEqual(clipboardCopies, []);
+    assert.deepEqual(pressed, [['Enter']]);
+  }
+
+  // 4. terminalPaste: true + pressEnter: true uses ControlLeft+ShiftLeft+KeyV once, then Enter
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('echo one\r\necho two', {
+      terminalPaste: true,
+      pressEnter: true,
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'clipboard_paste');
+    assert.deepEqual(typed, []);
+    assert.deepEqual(clipboardCopies, ['echo one\necho two']);
+    assert.deepEqual(pressed, [
+      ['ControlLeft', 'ShiftLeft', 'KeyV'],
+      ['Enter'],
+    ]);
+  }
+
+  // 5. Multi-line text without clipboardCopy falls back to line-by-line hl.type + Enter
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const res = await shadow.typeText('alpha\r\nbeta\rgamma', { pressEnter: true });
+    assert.equal(res.method, 'wland_type');
+    assert.deepEqual(typed, ['alpha', 'beta', 'gamma']);
+    assert.deepEqual(pressed, [['Enter'], ['Enter'], ['Enter']]);
   }
 });
 
