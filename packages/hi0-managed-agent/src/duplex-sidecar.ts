@@ -43,9 +43,11 @@ import {
   buildInteractiveHtmlAppRepairPrompt,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
+  disposeSmokeTestWorkerPool,
   inferIntelligentUiSynthesisMode,
   sanitizeInteractiveHtmlApp,
   smokeTestInteractiveHtmlApp,
+  warmSmokeTestWorkerPool,
   type IntelligentUiSynthesisMode,
   type IntelligentUiSynthesisRequest,
 } from './ui-synthesizer.js';
@@ -870,6 +872,9 @@ export class ManagedDuplexSidecar {
       const sidecarAgent = await this.ensureSidecarAgent(config);
       acquiredAgent = sidecarAgent;
       const synthesisMode = inferIntelligentUiSynthesisMode(input);
+      if (synthesisMode === 'app') {
+        warmSmokeTestWorkerPool();
+      }
       const synthesisInstructions =
         synthesisMode === 'app'
           ? composeInteractiveHtmlAppInstructions(input.theme ?? 'dark')
@@ -1065,6 +1070,7 @@ export class ManagedDuplexSidecar {
   }
 
   async close(): Promise<void> {
+    disposeSmokeTestWorkerPool();
     for (const ctrl of this.activeQueries.values()) {
       ctrl.abort();
     }
