@@ -242,10 +242,184 @@ export interface UseLiveDuplexVoiceOptions {
   onOpenAgentSettings?: () => void;
 }
 
+export interface LiveVoiceLevelChannel {
+  /** Current normalized vocal RMS level in [0..1], readable synchronously from rAF loops. */
+  readonly current: number;
+  /** Subscribe to level changes (e.g. for reduced-motion redraws, paused-loop wakeups, or CSS fallback). */
+  subscribe: (listener: (level: number) => void) => () => void;
+}
+
+interface MutableLiveVoiceLevelChannel extends LiveVoiceLevelChannel {
+  set: (level: number) => void;
+  clearListeners: () => void;
+}
+
+export function createVoiceLevelChannel(initialLevel = 0): MutableLiveVoiceLevelChannel {
+  let currentLevel = Number.isFinite(initialLevel) ? Math.max(0, Math.min(1, initialLevel)) : 0;
+  const listeners = new Set<(level: number) => void>();
+  return {
+    get current() {
+      return currentLevel;
+    },
+    set(level: number) {
+      const normalized = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+      if (normalized === currentLevel) return;
+      currentLevel = normalized;
+      for (const listener of listeners) {
+        listener(normalized);
+      }
+    },
+    subscribe(listener: (level: number) => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    clearListeners() {
+      listeners.clear();
+    },
+  };
+}
+
+interface LiveOutputUpdatePayload {
+  outputId: string;
+  kind?: 'hi0-ui' | 'html';
+  title?: string;
+  fullText: string;
+  deltaText: string;
+  htmlDoc?: string;
+  previewUrl?: string;
+  outputStatus?: string;
+  final: boolean;
+  savedOutputPath?: string;
+  updatedAt: number;
+}
+
+export function applyLiveOutputUpdate(
+  prev: LiveVoiceVisualOutput | null,
+  update: LiveOutputUpdatePayload,
+): LiveVoiceVisualOutput | null {
+  const {
+    outputId,
+    kind,
+    title,
+    fullText,
+    deltaText,
+    htmlDoc,
+    previewUrl,
+    outputStatus,
+    final: isFinal,
+    savedOutputPath,
+    updatedAt,
+  } = update;
+  const sameOutput = prev?.outputId === outputId;
+  const nextText = fullText || (sameOutput ? `${prev.text}${deltaText}` : deltaText);
+  const nextHtml = htmlDoc ?? (sameOutput ? prev.html : undefined);
+  const nextPreviewUrl = previewUrl ?? (sameOutput ? prev.previewUrl : undefined);
+  if (!nextText.trim() && !nextHtml && !nextPreviewUrl && outputStatus !== 'synthesizing') {
+    return prev;
+  }
+  const nextKind = kind ?? (sameOutput ? prev.kind : undefined);
+  return {
+    outputId,
+    ...(nextKind ? { kind: nextKind } : {}),
+    ...(title ? { title } : sameOutput && prev.title ? { title: prev.title } : {}),
+    text: nextText,
+    ...(nextHtml ? { html: nextHtml } : {}),
+    ...(nextPreviewUrl ? { previewUrl: nextPreviewUrl } : {}),
+    ...(outputStatus ? { status: outputStatus } : {}),
+    final: isFinal,
+    ...(savedOutputPath
+      ? { savedOutputPath }
+      : sameOutput && prev.savedOutputPath
+        ? { savedOutputPath: prev.savedOutputPath }
+        : {}),
+    updatedAt,
+  };
+}
+
+function isTerminalLiveOutputUpdate(update: {
+  final?: boolean;
+  outputStatus?: string;
+}): boolean {
+  return Boolean(
+    update.final ||
+      update.outputStatus === 'completed' ||
+      update.outputStatus === 'cancelled' ||
+      update.outputStatus === 'error',
+  );
+}
+
+export class LiveOutputFrameBatcher {
+  private pending: LiveOutputUpdatePayload[] = [];
+  private rafId: number | null = null;
+  private readonly onFlush: (updates: readonly LiveOutputUpdatePayload[]) => void;
+  private readonly scheduleFrame: (cb: () => void) => number;
+  private readonly cancelFrame: (id: number) => void;
+
+  constructor(opts: {
+    onFlush: (updates: readonly LiveOutputUpdatePayload[]) => void;
+    scheduleFrame?: (cb: () => void) => number;
+    cancelFrame?: (id: number) => void;
+  }) {
+    this.onFlush = opts.onFlush;
+    this.scheduleFrame =
+      opts.scheduleFrame ??
+      ((cb) => {
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          return window.requestAnimationFrame(() => cb());
+        }
+        return setTimeout(cb, 16) as unknown as number;
+      });
+    this.cancelFrame =
+      opts.cancelFrame ??
+      ((id) => {
+        if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(id);
+          return;
+        }
+        clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+      });
+  }
+
+  enqueue(update: LiveOutputUpdatePayload): void {
+    this.pending.push(update);
+    if (isTerminalLiveOutputUpdate(update)) {
+      this.flush();
+      return;
+    }
+    if (this.rafId === null) {
+      this.rafId = this.scheduleFrame(() => {
+        this.rafId = null;
+        this.flush();
+      });
+    }
+  }
+
+  flush(): void {
+    if (this.rafId !== null) {
+      this.cancelFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.pending.length === 0) return;
+    const batch = this.pending;
+    this.pending = [];
+    this.onFlush(batch);
+  }
+
+  cancel(): void {
+    if (this.rafId !== null) {
+      this.cancelFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.pending = [];
+  }
+}
+
 export interface UseLiveDuplexVoiceResult {
   status: LiveVoiceStatus;
   active: boolean;
-  voiceLevel: number;
+  voiceLevelChannel: LiveVoiceLevelChannel;
   caption: LiveVoiceCaption | null;
   userCaption: LiveVoiceCaption | null;
   assistantCaption: LiveVoiceCaption | null;
@@ -787,7 +961,11 @@ export function useLiveDuplexVoice(
   const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
-  const [voiceLevel, setVoiceLevel] = useState(0);
+  const voiceLevelChannelRef = useRef<MutableLiveVoiceLevelChannel | null>(null);
+  if (!voiceLevelChannelRef.current) {
+    voiceLevelChannelRef.current = createVoiceLevelChannel(0);
+  }
+  const voiceLevelChannel = voiceLevelChannelRef.current;
   const [caption, setCaption] = useState<LiveVoiceCaption | null>(null);
   const [userCaption, setUserCaption] = useState<LiveVoiceCaption | null>(null);
   const [assistantCaption, setAssistantCaption] = useState<LiveVoiceCaption | null>(null);
@@ -875,6 +1053,15 @@ export function useLiveDuplexVoice(
   const meterRafRef = useRef<number>(0);
   const startEpochRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
+  const liveOutputBatcherRef = useRef<LiveOutputFrameBatcher | null>(null);
+  if (!liveOutputBatcherRef.current) {
+    liveOutputBatcherRef.current = new LiveOutputFrameBatcher({
+      onFlush: (updates) => {
+        if (!mountedRef.current) return;
+        setLiveOutput((prev) => updates.reduce(applyLiveOutputUpdate, prev));
+      },
+    });
+  }
   const assistantTurnFinalRef = useRef<boolean>(false);
   const assistantTranscriptStateRef = useRef<AssistantTranscriptAccumulatorState>({
     queryId: '',
@@ -1267,6 +1454,7 @@ export function useLiveDuplexVoice(
         cancelAnimationFrame(meterRafRef.current);
         meterRafRef.current = 0;
       }
+      liveOutputBatcherRef.current?.cancel();
       if (audioDiagRef.current.tickTimer) {
         clearTimeout(audioDiagRef.current.tickTimer);
         audioDiagRef.current.tickTimer = null;
@@ -1378,11 +1566,19 @@ export function useLiveDuplexVoice(
       micRmsRef.current = 0;
       smoothedLevelRef.current = 0;
       lastReportedLevelRef.current = 0;
+      voiceLevelChannel.set(0);
     },
-    [cancelPrewarmMic, clearCaptionFadeTimers, closeAudioContextTracked, teardownWebRtcPrimaryOnly],
+    [
+      cancelPrewarmMic,
+      clearCaptionFadeTimers,
+      closeAudioContextTracked,
+      teardownWebRtcPrimaryOnly,
+      voiceLevelChannel,
+    ],
   );
 
   const clearLiveOutput = useCallback(() => {
+    liveOutputBatcherRef.current?.cancel();
     setLiveOutput(null);
     dismissSpatialDeliverable();
   }, []);
@@ -1393,7 +1589,7 @@ export function useLiveDuplexVoice(
     setLiveCanvasActivity({ phase: 'idle' });
     if (!mountedRef.current) return;
     setStatus('idle');
-    setVoiceLevel(0);
+    voiceLevelChannel.set(0);
     setCaption(null);
     setUserCaption(null);
     setAssistantCaption(null);
@@ -1402,7 +1598,7 @@ export function useLiveDuplexVoice(
     setActiveTransport(null);
     playbackBlockedRef.current = false;
     setPlaybackBlocked(false);
-  }, [releaseAllResources]);
+  }, [releaseAllResources, voiceLevelChannel]);
 
   const resumeBlockedAudio = useCallback(async (): Promise<boolean> => {
     const played = await resumeBlockedVoicePlayback({
@@ -1596,7 +1792,7 @@ export function useLiveDuplexVoice(
         abortUnfinishedSpatialDeliverable();
         setLiveCanvasActivity({ phase: 'idle' });
         setStatus('error');
-        setVoiceLevel(0);
+        voiceLevelChannel.set(0);
         setActiveTransport(null);
         setErrorCode(code);
         setError(message);
@@ -1820,7 +2016,7 @@ export function useLiveDuplexVoice(
           ) {
             lastReportedLevelRef.current = quantized;
             lastReportedLevelAtRef.current = nowMs;
-            setVoiceLevel(quantized);
+            voiceLevelChannel.set(quantized);
           }
           meterRafRef.current = window.requestAnimationFrame(tickMeter);
         };
@@ -2507,44 +2703,18 @@ export function useLiveDuplexVoice(
               ...(savedOutputPath ? { savedOutputPath } : {}),
               updatedAt: now,
             });
-            setLiveOutput((prev) => {
-              const nextText =
-                fullText ||
-                (prev && prev.outputId === outputId ? `${prev.text}${deltaText}` : deltaText);
-              const nextHtml =
-                htmlDoc ?? (prev && prev.outputId === outputId ? prev.html : undefined);
-              const nextPreviewUrl =
-                previewUrl ?? (prev && prev.outputId === outputId ? prev.previewUrl : undefined);
-              if (
-                !nextText.trim() &&
-                !nextHtml &&
-                !nextPreviewUrl &&
-                outputStatus !== 'synthesizing'
-              ) {
-                return prev;
-              }
-              const nextKind =
-                kind ?? (prev && prev.outputId === outputId ? prev.kind : undefined);
-              return {
-                outputId,
-                ...(nextKind ? { kind: nextKind } : {}),
-                ...(title
-                  ? { title }
-                  : prev?.outputId === outputId && prev.title
-                    ? { title: prev.title }
-                    : {}),
-                text: nextText,
-                ...(nextHtml ? { html: nextHtml } : {}),
-                ...(nextPreviewUrl ? { previewUrl: nextPreviewUrl } : {}),
-                ...(outputStatus ? { status: outputStatus } : {}),
-                final: isFinal,
-                ...(savedOutputPath
-                  ? { savedOutputPath }
-                  : prev?.outputId === outputId && prev.savedOutputPath
-                    ? { savedOutputPath: prev.savedOutputPath }
-                    : {}),
-                updatedAt: now,
-              };
+            liveOutputBatcherRef.current?.enqueue({
+              outputId,
+              kind,
+              title,
+              fullText,
+              deltaText,
+              htmlDoc,
+              previewUrl,
+              outputStatus,
+              final: isFinal,
+              savedOutputPath,
+              updatedAt: now,
             });
             return;
           }
@@ -2645,7 +2815,7 @@ export function useLiveDuplexVoice(
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
             setStatus('error');
-            setVoiceLevel(0);
+            voiceLevelChannel.set(0);
             setActiveTransport(null);
             setErrorCode(code);
             setError(errText);
@@ -2659,7 +2829,7 @@ export function useLiveDuplexVoice(
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
             setStatus('idle');
-            setVoiceLevel(0);
+            voiceLevelChannel.set(0);
             setActiveTransport(null);
             return;
           }
@@ -2701,7 +2871,7 @@ export function useLiveDuplexVoice(
           releaseAllResources();
           abortUnfinishedSpatialDeliverable();
           setLiveCanvasActivity({ phase: 'idle' });
-          setVoiceLevel(0);
+          voiceLevelChannel.set(0);
           setActiveTransport(null);
           setStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
         };
@@ -2844,7 +3014,7 @@ export function useLiveDuplexVoice(
           abortUnfinishedSpatialDeliverable();
           setLiveCanvasActivity({ phase: 'idle' });
           setStatus('error');
-          setVoiceLevel(0);
+          voiceLevelChannel.set(0);
           setActiveTransport(null);
           setErrorCode('mic_disconnected');
           setError(
@@ -3047,7 +3217,7 @@ export function useLiveDuplexVoice(
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
             setStatus('error');
-            setVoiceLevel(0);
+            voiceLevelChannel.set(0);
             setActiveTransport(null);
             setErrorCode('webrtc_disconnected');
             setError(`Live WebRTC connection lost (${reason}).`);
@@ -3085,6 +3255,7 @@ export function useLiveDuplexVoice(
       teardownWebRtcPrimaryOnly,
       updateAssistantCaption,
       updateUserCaption,
+      voiceLevelChannel,
     ],
   );
 
@@ -3214,8 +3385,9 @@ export function useLiveDuplexVoice(
     return () => {
       mountedRef.current = false;
       releaseAllResources({ closeAudioContext: true });
+      voiceLevelChannel.clearListeners();
     };
-  }, [releaseAllResources]);
+  }, [releaseAllResources, voiceLevelChannel]);
 
   const sendTextTurn = useCallback(
     (text: string, opts?: { muteReplyAudio?: boolean }): boolean => {
@@ -3333,7 +3505,7 @@ export function useLiveDuplexVoice(
     () => ({
       status,
       active,
-      voiceLevel,
+      voiceLevelChannel,
       caption,
       userCaption,
       assistantCaption,
@@ -3409,7 +3581,7 @@ export function useLiveDuplexVoice(
       togglePreferredModel,
       turnTranscript,
       userCaption,
-      voiceLevel,
+      voiceLevelChannel,
     ],
   );
 }

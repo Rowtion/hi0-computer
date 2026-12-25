@@ -6,6 +6,7 @@ import {
   resolveThemeAwareOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
+import type { LiveVoiceLevelChannel } from './useLiveDuplexVoice';
 
 export type ZeroOrbState =
   | 'dormant'
@@ -108,6 +109,8 @@ export interface ZeroSpiritOrbProps {
   hovered?: boolean;
   /** Smoothed real-time vocal RMS energy in [0..1] (max of mic & model speech) during Live Duplex Voice. */
   voiceLevel?: number;
+  /** Imperative vocal RMS channel used during live voice sessions to avoid React re-renders. */
+  voiceLevelChannel?: LiveVoiceLevelChannel;
   /** Whether Live Duplex Voice mode is actively connected/listening. */
   liveVoiceActive?: boolean;
   /** Monotonic counter bumped on each voice wake to drive an immediate 3D shader aurora surge. */
@@ -774,7 +777,8 @@ export function ZeroSpiritOrb({
   state,
   orbStyle,
   hovered = false,
-  voiceLevel = 0,
+  voiceLevel,
+  voiceLevelChannel,
   liveVoiceActive = false,
   voiceWakePulse = 0,
   sleepAfterMs = DEFAULT_SLEEP_MS,
@@ -851,8 +855,17 @@ export function ZeroSpiritOrb({
   const renderScaleRef = useRef<number>(normalizedRenderScale);
   renderScaleRef.current = normalizedRenderScale;
   const syncBackingSizeRef = useRef<(() => void) | null>(null);
-  const voiceLevelRef = useRef(voiceLevel);
-  voiceLevelRef.current = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
+  const controlledVoiceLevelRef = useRef<number | undefined>(voiceLevel);
+  controlledVoiceLevelRef.current = voiceLevel;
+  const voiceLevelChannelRef = useRef<LiveVoiceLevelChannel | undefined>(voiceLevelChannel);
+  voiceLevelChannelRef.current = voiceLevelChannel;
+  const readVoiceLevel = (): number => {
+    const raw =
+      controlledVoiceLevelRef.current !== undefined
+        ? controlledVoiceLevelRef.current
+        : voiceLevelChannelRef.current?.current;
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+  };
   const liveVoiceActiveRef = useRef(liveVoiceActive);
   liveVoiceActiveRef.current = Boolean(liveVoiceActive);
   const voiceWakeAtRef = useRef<number>(-10_000);
@@ -1233,7 +1246,7 @@ export function ZeroSpiritOrb({
         wantPitch = tp.pitch;
         wantRoll = tp.roll;
       } else if (isSpeak) {
-        const cadence = reducedMotion ? 0 : Math.sin(tSec * 4.8) * (0.045 + voiceLevelRef.current * 0.085);
+        const cadence = reducedMotion ? 0 : Math.sin(tSec * 4.8) * (0.045 + readVoiceLevel() * 0.085);
         const sway = reducedMotion ? 0 : Math.sin(tSec * 2.1) * 0.075;
         wantYaw = (pointerRef.current.active ? pointerRef.current.x * 0.30 : 0) + sway;
         wantPitch = -0.04 + cadence;
@@ -1289,7 +1302,7 @@ export function ZeroSpiritOrb({
       }
 
       const voiceActive = liveVoiceActiveRef.current;
-      const rawVoiceLevel = voiceLevelRef.current;
+      const rawVoiceLevel = readVoiceLevel();
       const wakeElapsedSec = Math.max(0, (now - voiceWakeAtRef.current) / 1000);
       const wakeSurge =
         voiceActive && !reducedMotion && wakeElapsedSec < 0.9
@@ -1716,6 +1729,17 @@ export function ZeroSpiritOrb({
     style.mistSoftness,
     style.auraIntensity,
   ]);
+
+  useEffect(() => {
+    if (voiceLevel !== undefined || !voiceLevelChannel) return;
+    return voiceLevelChannel.subscribe(() => {
+      if (renderOnceRef.current) {
+        renderOnceRef.current();
+      } else {
+        wakeLoopRef.current?.();
+      }
+    });
+  }, [voiceLevel, voiceLevelChannel]);
 
   const isLightOrb = perceivedLuma(style.bodyColor) > 0.55;
   const shadowColor = isLightOrb
