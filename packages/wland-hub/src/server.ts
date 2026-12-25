@@ -2961,7 +2961,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       })();
       const degradedSubsystems = getDegradedSubsystems();
       const agentConfigured = Boolean(
-        managedAgentHostRef?.getStatus()?.configured ||
+        managedAgentHostRef?.isConfigured() ||
           osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||
           recentMcpClients.size > 0,
       );
