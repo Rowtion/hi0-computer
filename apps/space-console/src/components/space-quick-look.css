@@ -7,7 +7,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 28px 68px 82px;
+  padding: 28px 68px calc(82px + var(--hi0-voice-pill-clearance, 0px));
   box-sizing: border-box;
   background: rgba(5, 7, 10, 0.68);
   font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
@@ -491,7 +491,7 @@
 .hi0-ql-toolbar {
   position: fixed;
   left: 50%;
-  bottom: 22px;
+  bottom: calc(22px + var(--hi0-voice-pill-clearance, 0px));
   z-index: 4325;
   display: inline-flex;
   align-items: center;

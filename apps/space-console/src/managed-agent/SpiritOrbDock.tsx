@@ -1192,10 +1192,19 @@ export function SpiritOrbDock({
   }, [autoStartVoiceSeq, liveStartVoice, liveVoice.active, suspendVoice, visible]);
 
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
+  const onLiveVoiceActiveChangeRef = useRef(onLiveVoiceActiveChange);
+  onLiveVoiceActiveChangeRef.current = onLiveVoiceActiveChange;
 
   useEffect(() => {
     onLiveVoiceActiveChange?.(effectiveLiveVoiceActive);
   }, [effectiveLiveVoiceActive, onLiveVoiceActiveChange]);
+
+  useEffect(
+    () => () => {
+      onLiveVoiceActiveChangeRef.current?.(false);
+    },
+    [],
+  );
   const effectiveVoiceLevel = controlledVoiceLevel ?? liveVoice.voiceLevel;
   const effectiveLiveVoiceStatus: LiveVoiceStatus =
     controlledLiveVoiceStatus ??

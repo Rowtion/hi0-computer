@@ -183,7 +183,7 @@
   min-height: 0;
   display: flex;
   overflow: hidden;
-  padding: 0 12px 12px 4px;
+  padding: 0 12px calc(12px + var(--hi0-voice-pill-clearance, 0px)) 4px;
   box-sizing: border-box;
 }
 
