@@ -2296,6 +2296,8 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
 
   const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
   assert.match(globalCss, /:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+  assert.match(globalCss, /\.hi0-focus-ring:focus-visible/);
+  assert.match(globalCss, /\.hi0-focus-ring-within:focus-within:has\(:focus-visible\)/);
   assert.match(globalCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*Highlight/s);
 
   const arcCss = readFileSync(resolve(consoleRoot, 'src/ui/arc.css'), 'utf8');
@@ -2331,6 +2333,42 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
 
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
   assert.match(settingsCss, /\.hi0-macset__range:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__inline-input\s*\{[^}]*outline:\s*none/s);
+  assert.doesNotMatch(
+    settingsCss,
+    /\.hi0-macset__wp-more-tile:focus-visible:not\(:disabled\)\s*\{[^}]*outline:\s*none/s,
+  );
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__wp-credit-link:focus-visible\s*\{[^}]*outline:\s*none/s);
+  assert.doesNotMatch(settingsCss, /\.hi0-ai-tile\s*\{[^}]*outline:\s*none/s);
+  assert.match(
+    settingsCss,
+    /\.hi0-macset__wp-card:focus-visible\s+\.hi0-macset__wp-thumb\s*\{[^}]*--hi0-focus-ring/s,
+  );
+
+  const managedStageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
+  assert.doesNotMatch(
+    managedStageCss,
+    /\.hi0-spirit-bootstrap-mission-pill:focus-visible\s*\{[^}]*outline:\s*none/s,
+  );
+  assert.doesNotMatch(
+    managedStageCss,
+    /\.hi0-spirit-bootstrap-missions__close:focus-visible\s*\{[^}]*outline:\s*none/s,
+  );
+  assert.doesNotMatch(managedStageCss, /\.hi0-iui__list-btn:focus-visible\s*\{[^}]*outline:\s*none/s);
+
+  const outputsGalleryCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/outputs-gallery.css'),
+    'utf8',
+  );
+  assert.doesNotMatch(outputsGalleryCss, /\.hi0-og-search__input\s*\{[^}]*outline:\s*none/s);
+  assert.match(outputsGalleryCss, /\.hi0-og-search__input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const agentModelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
+  assert.doesNotMatch(agentModelsCss, /\.hi0-agcat__search-input\s*\{[^}]*outline:\s*none/s);
+  assert.match(
+    agentModelsCss,
+    /\.hi0-agcat__search:focus-within:has\(:focus-visible\)\s*\{[^}]*--hi0-focus-ring/s,
+  );
 
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
   assert.match(onboardingCss, /\.hi0-os-ob__ws-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
