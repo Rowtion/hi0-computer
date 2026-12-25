@@ -35,6 +35,8 @@ import {
   DAWN_ABYSS_GREETING_BEAT_MS,
   DAWN_REVEAL_DURATION_MS,
   DOCKED_QUIET_PAUSE_MS,
+  hasCompletedBootstrapFirstTurn,
+  resolveBootstrapCapsuleSubmitAction,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
 } from '../onboarding/voice-bootstrap-state';
@@ -146,9 +148,10 @@ export function shouldOrbClickToggleVoice(opts: {
   guardUntilMs: number;
   documentHidden: boolean;
   liveVoiceActive: boolean;
+  allowPointerClick?: boolean;
 }): boolean {
   if (opts.handledByPointer) return false;
-  if (opts.detail > 0) return false;
+  if (opts.detail > 0 && !opts.allowPointerClick) return false;
   if (opts.nowMs < opts.guardUntilMs) return false;
   if (opts.documentHidden && !opts.liveVoiceActive) return false;
   return true;
@@ -989,16 +992,22 @@ export function SpiritOrbDock({
       bootstrapHasSpokenRef.current = true;
       setBootstrapSpeechStarted(true);
     }
-    if (liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1) {
-      setBootstrapFirstTurnDone(true);
-    } else if (
-      bootstrapHasSpokenRef.current &&
-      (liveVoice.status === 'listening' || liveVoice.status === 'idle')
+    if (
+      hasCompletedBootstrapFirstTurn({
+        phase: bootstrapPhase,
+        status: liveVoice.status,
+        hasSpoken: bootstrapHasSpokenRef.current,
+        assistantTurnCompletedCount: liveVoice.bootstrapSignal.assistantTurnCompletedCount,
+      })
     ) {
-      const settleTimer = window.setTimeout(() => {
+      if (liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1) {
         setBootstrapFirstTurnDone(true);
-      }, 420);
-      return () => window.clearTimeout(settleTimer);
+      } else {
+        const settleTimer = window.setTimeout(() => {
+          setBootstrapFirstTurnDone(true);
+        }, 420);
+        return () => window.clearTimeout(settleTimer);
+      }
     }
   }, [
     bootstrapPhase,
@@ -1092,12 +1101,15 @@ export function SpiritOrbDock({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isBootstrapActive, onCompleteVoiceBootstrap]);
 
-  // Focus the native bottom capsule input when entering silent abyss mode
+  // Focus the native bottom capsule input when entering silent abyss mode or when mic is denied
   useEffect(() => {
-    if (bootstrapPhase === 'abyss' && liveVoice.silentMode) {
+    if (
+      bootstrapPhase === 'abyss' &&
+      (liveVoice.silentMode || liveVoice.bootstrapSignal.micDeniedAt !== null)
+    ) {
       requestAnimationFrame(() => capsuleInputRef.current?.focus());
     }
-  }, [bootstrapPhase, liveVoice.silentMode]);
+  }, [bootstrapPhase, liveVoice.bootstrapSignal.micDeniedAt, liveVoice.silentMode]);
 
   useEffect(() => {
     if (suspendVoice && !isBootstrapActive && liveVoice.active) {
@@ -2002,7 +2014,8 @@ export function SpiritOrbDock({
 
       if (
         bootstrapPhase === 'abyss' &&
-        liveVoice.active &&
+        resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: liveVoice.active }) ===
+          'live_text_turn' &&
         trimmed &&
         imgs.length === 0 &&
         attachedPaths.length === 0 &&
@@ -2103,6 +2116,13 @@ export function SpiritOrbDock({
         sessionId: session?.id ?? null,
         ...(imgs.length > 0 ? { images: imgs } : {}),
       });
+      if (
+        bootstrapPhase === 'abyss' &&
+        resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: liveVoice.active }) ===
+          'prompt_and_exit_abyss'
+      ) {
+        onCompleteVoiceBootstrap?.();
+      }
     },
     [
       bootstrapPhase,
@@ -2111,6 +2131,7 @@ export function SpiritOrbDock({
       isRunning,
       latestAssistantMsg?.id,
       liveVoice,
+      onCompleteVoiceBootstrap,
       onOpenAgentSettings,
       onSendPrompt,
       pendingFiles,
@@ -2294,6 +2315,7 @@ export function SpiritOrbDock({
         guardUntilMs: orbVoiceGuardUntilRef.current,
         documentHidden: typeof document !== 'undefined' ? document.hidden : false,
         liveVoiceActive: effectiveLiveVoiceActive,
+        allowPointerClick: isAbyssOrRevealing,
       })
     ) {
       return;
@@ -2629,6 +2651,15 @@ export function SpiritOrbDock({
           >
             {renderNativeCapsuleForm()}
           </section>
+          {onCompleteVoiceBootstrap ? (
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-bootstrap-exit"
+              onClick={onCompleteVoiceBootstrap}
+            >
+              {t('onboarding.voice.continueToDesktop')}
+            </ChromeButton>
+          ) : null}
         </div>
       ) : null}
 
@@ -2747,14 +2778,32 @@ export function SpiritOrbDock({
                 {t('managed.voice.configureKey')}
               </button>
             ) : (
-              <button
-                type="button"
-                className="hi0-spirit-live-caption__mute"
-                aria-label={t('common.close')}
-                onClick={() => setDismissedVoiceError(visibleVoiceError)}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
+              <>
+                <ChromeButton
+                  type="button"
+                  className="hi0-spirit-live-caption__cta"
+                  onClick={handleToggleVoice}
+                >
+                  {t('managed.voice.retry')}
+                </ChromeButton>
+                {isBootstrapActive && onCompleteVoiceBootstrap ? (
+                  <ChromeButton
+                    type="button"
+                    className="hi0-spirit-live-caption__cta"
+                    onClick={onCompleteVoiceBootstrap}
+                  >
+                    {t('onboarding.voice.continueToDesktop')}
+                  </ChromeButton>
+                ) : null}
+                <button
+                  type="button"
+                  className="hi0-spirit-live-caption__mute"
+                  aria-label={t('common.close')}
+                  onClick={() => setDismissedVoiceError(visibleVoiceError)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </>
             )}
           </div>
         ) : null}
@@ -3063,6 +3112,7 @@ export function SpiritOrbDock({
         <div
           className="hi0-spirit-orb-stage-transform"
           data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
+          data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         >
         <m.section
           layout={!reducedMotion && !dragOffset && stage !== 'orb' && !isBootstrapActive}
@@ -3177,6 +3227,7 @@ export function SpiritOrbDock({
                     voiceWakePulse={voiceWakePulseSeq}
                     backdropOccluded={effectiveBackdropOccluded}
                     renderScale={isAbyssOrRevealing ? 2.5 : 1}
+                    darkSurface={isAbyssOrRevealing}
                   />
                 </button>
 

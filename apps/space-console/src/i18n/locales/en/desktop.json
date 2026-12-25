@@ -425,6 +425,7 @@
   "managed.voice.agentBadge": "Hi0",
   "managed.voice.workerBadge": "Stage",
   "managed.voice.configureKey": "Configure Gemini Key",
+  "managed.voice.retry": "Retry Voice",
   "managed.voice.error.micUnavailable": "Microphone capture is not available in this environment.",
   "managed.voice.error.audioContextFailed": "Unable to initialize audio output. Check your audio device and try again.",
   "managed.voice.error.micPermissionDenied": "Microphone access was denied. Enable microphone permission in system settings and try again.",

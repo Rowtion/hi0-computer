@@ -425,6 +425,7 @@
   "managed.voice.agentBadge": "Hi0",
   "managed.voice.workerBadge": "现场",
   "managed.voice.configureKey": "配置 Gemini 密钥",
+  "managed.voice.retry": "重试语音",
   "managed.voice.error.micUnavailable": "当前环境不支持麦克风采集。",
   "managed.voice.error.audioContextFailed": "无法初始化音频输出，请检查音频设备后重试。",
   "managed.voice.error.micPermissionDenied": "麦克风权限被拒绝，请在系统设置中开启麦克风权限后重试。",

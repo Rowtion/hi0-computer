@@ -222,6 +222,7 @@ interface LiveVoiceBootstrapSignal {
   dawnAppliedAt: number | null;
   userInteractionCount: number;
   assistantTurnCompletedCount: number;
+  micDeniedAt: number | null;
 }
 
 export interface UseLiveDuplexVoiceOptions {
@@ -281,6 +282,27 @@ const DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24_000;
 const MAX_WS_BUFFERED_BYTES = 256 * 1024;
 const WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD = 0.012;
 const WEBRTC_REMOTE_SPEECH_HANGOVER_MS = 360;
+
+/**
+ * Pure gate controlling when the browser sends `bootstrap.audio_ready` to the hub.
+ * On WebRTC, defers emission until BOTH `live.ready` and `onReadyToListen` (`interaction.connected`)
+ * have fired (and skips renegotiation). On WebSocket, emits once `live.ready` arrives.
+ */
+export function shouldSendBootstrapAudioReady(input: {
+  bootstrapActive: boolean;
+  transport: LiveVoiceTransportMode;
+  liveReady: boolean;
+  webrtcReadyToListen: boolean;
+  renegotiated?: boolean;
+}): boolean {
+  if (!input.bootstrapActive || !input.liveReady || input.renegotiated) {
+    return false;
+  }
+  if (input.transport === 'webrtc') {
+    return input.webrtcReadyToListen;
+  }
+  return true;
+}
 
 /**
  * Standard browser WebRTC AEC3 microphone constraints matching Google Gemini Live API,
@@ -935,6 +957,7 @@ export function useLiveDuplexVoice(
     dawnAppliedAt: null,
     userInteractionCount: 0,
     assistantTurnCompletedCount: 0,
+    micDeniedAt: null,
   });
 
   const isOutputCurrentlyActive = useCallback((): boolean => {
@@ -1575,6 +1598,7 @@ export function useLiveDuplexVoice(
           dawnAppliedAt: null,
           userInteractionCount: 0,
           assistantTurnCompletedCount: 0,
+          micDeniedAt: null,
         });
       }
       setError(null);
@@ -2191,7 +2215,7 @@ export function useLiveDuplexVoice(
           if (silentModeRef.current) {
             sendJsonSafe({ type: 'audio.mute_output', muted: true });
           }
-          if (bootstrapActiveRef.current) {
+          if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc') {
             sendJsonSafe({ type: 'bootstrap.audio_ready' });
           }
           if (transportModeRef.current === 'websocket') {
@@ -2343,7 +2367,14 @@ export function useLiveDuplexVoice(
               setPreferredLiveVoice(msg.voice.trim());
             }
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
-            if (bootstrapActiveRef.current) {
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: confirmedTransport,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+              })
+            ) {
               sendJsonSafe({ type: 'bootstrap.audio_ready' });
             }
             return;
@@ -2839,8 +2870,12 @@ export function useLiveDuplexVoice(
           // preserve the open Live WebSocket, speaker audio output, and subtitles so the user
           // hears the greeting and can reply via the bottom capsule composer without getting stuck.
           sendClientAudioDiag('mic_denied_bootstrap_fallback');
+          setBootstrapSignal((prev) => ({
+            ...prev,
+            micDeniedAt: Date.now(),
+          }));
           ensureVocalMeterStarted();
-          void activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
+          await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
           return;
         }
         releaseAllResources();
@@ -3018,6 +3053,17 @@ export function useLiveDuplexVoice(
               isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
             );
             if (renegotiated) return;
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: transportModeRef.current,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+                renegotiated,
+              })
+            ) {
+              sendJsonSafe({ type: 'bootstrap.audio_ready' });
+            }
             const bridge = webrtcPreRollBridgeRef.current;
             if (!bridge) return;
             const sender = webrtcClientRef.current?.getAudioSender() ?? null;

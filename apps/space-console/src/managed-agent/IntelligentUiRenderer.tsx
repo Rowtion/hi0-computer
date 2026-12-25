@@ -12,6 +12,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
 import type { EditorLanguage } from '../lib/file-types';
 import { renderHighlightedCode } from '../native-apps/editor-render';
@@ -111,6 +112,8 @@ export interface IntelligentUiRendererProps {
   titleOverride?: string;
   subtitleOverride?: string;
   badgeOverride?: string;
+  /** Optional custom fallback rendered if this generated UI tree throws during render. */
+  fallback?: ReactNode;
   onAction?: Hi0UiHostActionHandlers;
   className?: string;
 }
@@ -858,7 +861,20 @@ function renderBarChartNode(
   );
 }
 
-export function IntelligentUiRenderer({
+function resolveIntelligentUiSurfaceName(
+  document: Hi0UiDocument | null | undefined,
+  titleOverride?: string,
+): string {
+  try {
+    const candidate = (titleOverride ?? document?.title ?? '').trim();
+    if (candidate) return candidate;
+  } catch {
+    // Ignore malformed document getters so the boundary always mounts cleanly
+  }
+  return 'Interactive UI';
+}
+
+function IntelligentUiRendererInner({
   document,
   scopeKey,
   surface = 'inline',
@@ -1881,6 +1897,28 @@ export function IntelligentUiRenderer({
   );
 }
 
+export function IntelligentUiRenderer(props: IntelligentUiRendererProps) {
+  const lastDocRef = useRef<Hi0UiDocument | null | undefined>(props.document);
+  const docRevisionRef = useRef(0);
+  if (lastDocRef.current !== props.document) {
+    lastDocRef.current = props.document;
+    docRevisionRef.current += 1;
+  }
+  const surfaceName = resolveIntelligentUiSurfaceName(props.document, props.titleOverride);
+  const resetKey = `${props.scopeKey}:rev:${docRevisionRef.current}:s:${props.streaming ? 1 : 0}`;
+
+  return (
+    <SurfaceErrorBoundary
+      surfaceName={surfaceName}
+      resetKey={resetKey}
+      fallback={props.fallback}
+      presentation="inline"
+    >
+      <IntelligentUiRendererInner {...props} />
+    </SurfaceErrorBoundary>
+  );
+}
+
 const STREAMING_UI_THROTTLE_MS = 64;
 
 export function IntelligentUiMarkdownBlock({
@@ -1888,11 +1926,13 @@ export function IntelligentUiMarkdownBlock({
   fenceClosed,
   blockKey,
   fallback,
+  renderErrorFallback,
 }: {
   rawCode: string;
   fenceClosed: boolean;
   blockKey: string;
   fallback: ReactNode;
+  renderErrorFallback?: ReactNode;
 }) {
   const { t } = useI18n();
   const [throttledCode, setThrottledCode] = useState(rawCode);
@@ -2022,6 +2062,7 @@ export function IntelligentUiMarkdownBlock({
       scopeKey={scopeKey}
       surface="inline"
       streaming={compiled.ok && compiled.document ? compiled.streaming : true}
+      fallback={renderErrorFallback}
     />
   );
 }
