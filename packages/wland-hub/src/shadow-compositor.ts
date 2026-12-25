@@ -407,18 +407,25 @@ export class ShadowCompositor {
   private readonly idleDisconnectMs: number;
   private readonly frameIntervalMs: number;
   private readonly isBusy?: () => boolean;
+  private readonly createHeadlessFn: typeof createHeadless;
+  private readonly encodePngFn: typeof encodePNG;
   private lastActivityAt = Date.now();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: {
     upstreamWsUrl: string;
     onWindowsSync?: (windows: HeadlessWindow[]) => void;
     /** Auto-disconnect headless capture after this many ms of inactivity (default 45s; 0 disables). */
     idleDisconnectMs?: number;
-    /** Headless frame tick interval in ms (default 33ms; explicit hl.tick() still runs before captures). */
+    /** Scoped tick interval in ms while commit/window listeners or waiters are active (default 33ms). */
     frameIntervalMs?: number;
     /** Optional predicate returning true while an agent tool or capture is actively in flight. */
     isBusy?: () => boolean;
+    /** Optional headless factory override (primarily for deterministic unit tests). */
+    createHeadlessFn?: typeof createHeadless;
+    /** Optional PNG encoder override (primarily for deterministic unit tests). */
+    encodePngFn?: typeof encodePNG;
   }) {
     this.upstreamWsUrl = options.upstreamWsUrl;
     this.onWindowsSync = options.onWindowsSync;
@@ -431,6 +438,46 @@ export class ShadowCompositor {
         ? Math.max(16, Math.min(250, Math.round(options.frameIntervalMs)))
         : 33;
     this.isBusy = options.isBusy;
+    this.createHeadlessFn = options.createHeadlessFn ?? createHeadless;
+    this.encodePngFn = options.encodePngFn ?? encodePNG;
+  }
+
+  private hasActiveTickConsumers(): boolean {
+    return (
+      this.commitListeners.size > 0 ||
+      this.commitWaiters.size > 0 ||
+      this.windowChangeWaiters.size > 0
+    );
+  }
+
+  private stopTickTimer(): void {
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private syncTickTimer(): void {
+    if (this.headless && this.synced && this.hasActiveTickConsumers()) {
+      if (!this.tickTimer) {
+        this.tickTimer = setInterval(() => {
+          if (!this.headless || !this.synced || !this.hasActiveTickConsumers()) {
+            this.stopTickTimer();
+            return;
+          }
+          try {
+            if (typeof this.headless.tick === 'function') {
+              this.headless.tick();
+            }
+          } catch {
+            // Ignore transient tick errors if link is closing
+          }
+        }, this.frameIntervalMs);
+        this.tickTimer.unref?.();
+      }
+    } else {
+      this.stopTickTimer();
+    }
   }
 
   touchActivity(): void {
@@ -493,6 +540,7 @@ export class ShadowCompositor {
     this.windowPreviewCache.clear();
     this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
+    this.activeWindowJpegCache.clear();
     if (this.headless && this.synced) {
       try {
         this.headless.setOutput(w, h);
@@ -540,8 +588,10 @@ export class ShadowCompositor {
    */
   onCommit(listener: (seq: number) => void): () => void {
     this.commitListeners.add(listener);
+    this.syncTickTimer();
     return () => {
       this.commitListeners.delete(listener);
+      this.syncTickTimer();
     };
   }
 
@@ -564,11 +614,14 @@ export class ShadowCompositor {
     }
   >();
 
-  private prepareActiveWindowCrop(options?: {
-    windowKey?: string | null;
-    quality?: number;
-    matteTheme?: 'dark' | 'light';
-  }):
+  private prepareActiveWindowCrop(
+    options?: {
+      windowKey?: string | null;
+      quality?: number;
+      matteTheme?: 'dark' | 'light';
+    },
+    ownOutputBuffer = false,
+  ):
     | {
         kind: 'cached';
         result: NonNullable<ReturnType<ShadowCompositor['captureActiveWindowJpeg']>>;
@@ -583,6 +636,7 @@ export class ShadowCompositor {
         x0: number;
         y0: number;
         out: Uint8Array<ArrayBuffer>;
+        owned: boolean;
         windowId: string;
         title: string;
         appId: string;
@@ -619,6 +673,62 @@ export class ShadowCompositor {
     );
 
     const seqAtCapture = this.commitSeq;
+    const bgR = isLight ? 245 : 17;
+    const bgG = isLight ? 247 : 19;
+    const bgB = isLight ? 250 : 24;
+
+    // Single-window fast path: composite only the target window's layers instead of the full desktop,
+    // and alpha-matte in-place so the owned RGBA buffer can be transferred directly to the JPEG worker.
+    if (visible.length === 1 && related.length === 1) {
+      try {
+        const winRaw = this.headless.screenshot({ window: target.key, scale: 1 });
+        if (
+          winRaw.width > 0 &&
+          winRaw.height > 0 &&
+          Math.abs(winRaw.width - Math.round(target.width)) <= 2 &&
+          Math.abs(winRaw.height - Math.round(target.height)) <= 2
+        ) {
+          const out = winRaw.data;
+          for (let off = 0; off < out.length; off += 4) {
+            const a = out[off + 3];
+            if (a === 255) continue;
+            if (a === 0) {
+              out[off] = bgR;
+              out[off + 1] = bgG;
+              out[off + 2] = bgB;
+              out[off + 3] = 255;
+            } else {
+              const inv = 255 - a;
+              out[off] = (out[off] * a + bgR * inv) >> 8;
+              out[off + 1] = (out[off + 1] * a + bgG * inv) >> 8;
+              out[off + 2] = (out[off + 2] * a + bgB * inv) >> 8;
+              out[off + 3] = 255;
+            }
+          }
+          return {
+            kind: 'crop',
+            cacheKey,
+            seqAtCapture,
+            clampedQ,
+            cw: winRaw.width,
+            ch: winRaw.height,
+            x0: Math.floor(target.x),
+            y0: Math.floor(target.y),
+            out,
+            owned:
+              ownOutputBuffer &&
+              out.byteOffset === 0 &&
+              out.byteLength === out.buffer.byteLength,
+            windowId: target.key,
+            title: target.title || target.appId || target.key,
+            appId: target.appId,
+          };
+        }
+      } catch {
+        // Fall through to full-desktop crop if window screenshot is unavailable
+      }
+    }
+
     const raw = this.headless.screenshot({ scale: 1 });
     let x0 = raw.width;
     let y0 = raw.height;
@@ -638,14 +748,16 @@ export class ShadowCompositor {
     const cw = x1 - x0;
     const ch = y1 - y0;
     const needed = cw * ch * 4;
-    if (!this.windowCropScratch || this.windowCropScratch.length < needed) {
-      this.windowCropScratch = new Uint8Array(new ArrayBuffer(needed));
+    let out: Uint8Array<ArrayBuffer>;
+    if (ownOutputBuffer) {
+      out = new Uint8Array(new ArrayBuffer(needed));
+    } else {
+      if (!this.windowCropScratch || this.windowCropScratch.length < needed) {
+        this.windowCropScratch = new Uint8Array(new ArrayBuffer(needed));
+      }
+      out = this.windowCropScratch.subarray(0, needed);
     }
-    const out = this.windowCropScratch.subarray(0, needed);
     const src = raw.data;
-    const bgR = isLight ? 245 : 17;
-    const bgG = isLight ? 247 : 19;
-    const bgB = isLight ? 250 : 24;
 
     for (let row = 0; row < ch; row += 1) {
       let srcOff = ((y0 + row) * raw.width + x0) * 4;
@@ -684,6 +796,7 @@ export class ShadowCompositor {
       x0,
       y0,
       out,
+      owned: ownOutputBuffer,
       windowId: target.key,
       title: target.title || target.appId || target.key,
       appId: target.appId,
@@ -756,15 +869,13 @@ export class ShadowCompositor {
     matteTheme?: 'dark' | 'light';
   }): Promise<ReturnType<ShadowCompositor['captureActiveWindowJpeg']>> {
     try {
-      const prep = this.prepareActiveWindowCrop(options);
+      const prep = this.prepareActiveWindowCrop(options, true);
       if (!prep) return null;
       if (prep.kind === 'cached') return prep.result;
-      const pixelCopy = new Uint8Array(new ArrayBuffer(prep.out.length));
-      pixelCopy.set(prep.out);
       const data = await encodeJPEGAsync(
-        { width: prep.cw, height: prep.ch, data: pixelCopy },
+        { width: prep.cw, height: prep.ch, data: prep.out },
         prep.clampedQ,
-        { transferBuffer: true },
+        { transferBuffer: prep.owned },
       );
       return this.storeActiveWindowJpegCache(prep.cacheKey, prep.seqAtCapture, {
         data,
@@ -818,13 +929,13 @@ export class ShadowCompositor {
 
       let hl: Awaited<ReturnType<typeof createHeadless>> | null = null;
       try {
-        hl = await createHeadless({
+        hl = await this.createHeadlessFn({
           link: this.upstreamWsUrl,
           width: this.viewport.width,
           height: this.viewport.height,
-          scale: 2,
+          scale: 1,
           decorations: 'server',
-          frameInterval: this.frameIntervalMs,
+          frameInterval: 0,
           background: [0, 0, 0, 0],
           onWindowsChange: () => {
             if (myGeneration !== this.connectGeneration) return;
@@ -833,6 +944,7 @@ export class ShadowCompositor {
             if (this.windowChangeWaiters.size > 0) {
               const list = Array.from(this.windowChangeWaiters);
               this.windowChangeWaiters.clear();
+              this.syncTickTimer();
               for (const wake of list) wake();
             }
           },
@@ -846,14 +958,24 @@ export class ShadowCompositor {
               this.synced = true;
               this.arrangeStrip();
               this.touchActivity();
+              this.syncTickTimer();
               clearTimeout(timer);
               resolveSync();
             } else if (ev.type === 'commit') {
               this.commitSeq += 1;
               this.lastCommitAt = Date.now();
+              const activeHl = hl ?? this.headless;
+              if (activeHl) {
+                try {
+                  activeHl.tick();
+                } catch {
+                  // Ignore transient tick errors if link is closing
+                }
+              }
               if (this.commitWaiters.size > 0) {
                 const list = Array.from(this.commitWaiters);
                 this.commitWaiters.clear();
+                this.syncTickTimer();
                 for (const wake of list) wake();
               }
               if (this.commitListeners.size > 0) {
@@ -867,7 +989,9 @@ export class ShadowCompositor {
               }
             } else if (ev.type === 'close') {
               this.synced = false;
+              this.stopTickTimer();
               this.desktopFrameDigestCache = null;
+              this.activeWindowJpegCache.clear();
               if (hl && this.headless === hl) {
                 this.headless = null;
               }
@@ -897,6 +1021,7 @@ export class ShadowCompositor {
       }
 
       this.headless = hl;
+      this.syncTickTimer();
       try {
         await syncPromise;
       } catch (err) {
@@ -942,6 +1067,7 @@ export class ShadowCompositor {
   disconnect(): void {
     this.connectGeneration += 1;
     this.clearIdleTimer();
+    this.stopTickTimer();
     if (this.arrangeTimer) {
       clearTimeout(this.arrangeTimer);
       this.arrangeTimer = null;
@@ -951,6 +1077,7 @@ export class ShadowCompositor {
     this.windowPreviewCache.clear();
     this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
+    this.activeWindowJpegCache.clear();
     if (this.windowChangeWaiters.size > 0) {
       const list = Array.from(this.windowChangeWaiters);
       this.windowChangeWaiters.clear();
@@ -1254,6 +1381,7 @@ export class ShadowCompositor {
   async getWindowPreviewPng(windowKey: string): Promise<Buffer | null> {
     if (!this.headless || !this.synced) return null;
     this.touchActivity();
+    this.headless.tick();
     const win = this.headless.window(windowKey);
     if (!win || win.minimized || win.hidden) return null;
     const now = Date.now();
@@ -1262,7 +1390,7 @@ export class ShadowCompositor {
       return cached.png;
     }
     try {
-      const { png } = await this.screenshotPng(windowKey, { scale: 2 });
+      const { png } = await this.screenshotPng(windowKey, { scale: 1 });
       this.windowPreviewCache.set(windowKey, { seq: this.commitSeq, at: now, png });
       if (this.windowPreviewCache.size > 24) {
         const oldest = this.windowPreviewCache.keys().next().value;
@@ -1317,10 +1445,12 @@ export class ShadowCompositor {
         done = true;
         clearTimeout(timer);
         this.commitWaiters.delete(finish);
+        this.syncTickTimer();
         resolve();
       };
       const timer = setTimeout(finish, ms);
       this.commitWaiters.add(finish);
+      this.syncTickTimer();
     });
   }
 
@@ -1328,12 +1458,14 @@ export class ShadowCompositor {
     const hl = await this.ensureConnected();
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const needles = expandWindowAppNeedles(appOrTitle);
-    const findMatch = () =>
-      hl.windows().find((w) => {
+    const findMatch = () => {
+      if (typeof hl.tick === 'function') hl.tick();
+      return hl.windows().find((w) => {
         const id = w.appId.toLowerCase();
         const title = w.title.toLowerCase();
         return needles.some((n) => id.includes(n) || title.includes(n));
       });
+    };
 
     const immediate = findMatch();
     if (immediate) return immediate;
@@ -1350,12 +1482,13 @@ export class ShadowCompositor {
   }
 
   async waitForSettle(quietMs = 200, timeoutMs = 5000): Promise<boolean> {
-    await this.ensureConnected();
+    const hl = await this.ensureConnected();
     const startedAt = Date.now();
     const deadline = startedAt + Math.max(0, timeoutMs);
     const startedSeq = this.commitSeq;
     const minQuiet = Math.max(0, quietMs);
     while (true) {
+      if (typeof hl.tick === 'function') hl.tick();
       const now = Date.now();
       const elapsedSinceCommit = now - this.lastCommitAt;
       if (this.commitSeq > startedSeq && elapsedSinceCommit >= minQuiet) {
@@ -1415,15 +1548,18 @@ export class ShadowCompositor {
         done = true;
         clearTimeout(timer);
         this.windowChangeWaiters.delete(onChange);
+        this.syncTickTimer();
         resolve(true);
       };
       const timer = setTimeout(() => {
         if (done) return;
         done = true;
         this.windowChangeWaiters.delete(onChange);
+        this.syncTickTimer();
         resolve(false);
       }, maxMs);
       this.windowChangeWaiters.add(onChange);
+      this.syncTickTimer();
     });
   }
 
@@ -1811,19 +1947,24 @@ export class ShadowCompositor {
     return next;
   }
 
+  private formatWindowRefCacheKey(windowRef?: WindowRef): string {
+    if (!windowRef) return 'desktop';
+    if (typeof windowRef === 'string') return windowRef;
+    return `c${windowRef.conn}s${windowRef.surface}`;
+  }
+
   async screenshotPng(
     windowRef?: WindowRef,
     opts?: { scale?: number },
   ): Promise<{ png: Buffer; width: number; height: number }> {
-    const hl = await this.ensureConnected();
-    hl.tick();
-    const scale = opts?.scale ?? 1;
-    const img = hl.screenshot(windowRef ? { window: windowRef, scale } : { scale });
-    const bytes = await encodePNG(img);
+    const res = await this.screenshotEncoded(windowRef, {
+      scale: opts?.scale ?? 1,
+      format: 'png',
+    });
     return {
-      png: Buffer.from(bytes),
-      width: img.width,
-      height: img.height,
+      png: res.data,
+      width: res.width,
+      height: res.height,
     };
   }
 
@@ -1883,12 +2024,8 @@ export class ShadowCompositor {
             .map((r) => `${r[0]},${r[1]},${r[2]},${r[3]}`)
             .join(';')}`
         : '';
-    const winKey = !windowRef
-      ? 'desktop'
-      : typeof windowRef === 'string'
-        ? windowRef
-        : `c${windowRef.conn}s${windowRef.surface}`;
-    const cacheKey = `${winKey}:${scale}:${format}:${format === 'png' ? '' : quality}:${regionKey}:${maskKey}`;
+    const refKey = this.formatWindowRefCacheKey(windowRef);
+    const cacheKey = `${refKey}:${scale}:${format}:${format === 'png' ? '' : quality}:${regionKey}:${maskKey}`;
     const cached = this.encodedShotCache.get(cacheKey);
     if (cached && cached.seq === this.commitSeq && this.commitSeq > 0) {
       return {
@@ -1954,7 +2091,7 @@ export class ShadowCompositor {
     };
 
     if (format === 'png') {
-      const bytes = await encodePNG(targetImg);
+      const bytes = await this.encodePngFn(targetImg);
       return storeCache({
         data: Buffer.from(bytes),
         mimeType: 'image/png',
@@ -1966,7 +2103,9 @@ export class ShadowCompositor {
         redactedCount,
       });
     }
-    const jpeg = await encodeJPEGAsync(targetImg, quality);
+    const jpeg = await encodeJPEGAsync(targetImg, quality, {
+      transferBuffer: targetImg !== raw,
+    });
     return storeCache({
       data: jpeg,
       mimeType: 'image/jpeg',

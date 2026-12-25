@@ -754,6 +754,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   } | null = null;
   private lastEntryStderr = '';
   private lastImportedArchivePath: string | null = null;
+  private pendingIsVmRunning: Promise<boolean> | null = null;
+  private launcherKnownClosedUntil = 0;
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
@@ -1067,14 +1069,6 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (!diag.available) {
       throw new Error(diag.message || 'WSL2 尚未就绪，请先启用 WSL2 后重试。');
     }
-    try {
-      await this.execWslFn(['--set-default-version', '2'], 15_000, signal);
-    } catch (err) {
-      if (signal?.aborted || isAbortError(err)) {
-        throw err;
-      }
-      // Non-fatal if WSL2 is already default or policy restricts changing default version
-    }
   }
 
   /**
@@ -1268,7 +1262,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return { distroName: candidateName, installDir: candidateDir };
   }
 
+  override invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
+    super.invalidateProbeCache(opts);
+    this.pendingIsVmRunning = null;
+    this.launcherKnownClosedUntil = 0;
+  }
+
   private async terminateAndUnregisterDistro(distro: string): Promise<void> {
+    this.invalidateProbeCache({ keepEngine: true });
     try {
       await this.execWslFn(['--terminate', distro], 15_000);
     } catch {
@@ -1289,6 +1290,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         // Ignore
       }
     }
+    this.invalidateProbeCache({ keepEngine: true });
   }
 
   private removeDirBestEffort(dirPath: string): void {
@@ -1553,19 +1555,45 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await this.retireOldDistrosAfterSwap(staged);
   }
 
-  async isVmRunning(): Promise<boolean> {
+  private hasActiveGuestEntryProcess(): boolean {
+    return Boolean(this.guestEntryProc && this.guestEntryProc.exitCode === null);
+  }
+
+  async isVmRunning(opts?: { bypassCache?: boolean }): Promise<boolean> {
     if (this.localMode) {
       return (await this.fetchGuestHealth()) !== null;
     }
-    try {
-      const { stdout } = await this.execWslFn(['--list', '--running', '--quiet'], 10_000);
-      const running = parseWslDistroList(stdout);
-      const isRunning = running.some((name) => name.toLowerCase() === this.distroName.toLowerCase());
-      this.setCachedVmRunning(isRunning);
-      return isRunning;
-    } catch {
-      return false;
+    if (!opts?.bypassCache) {
+      const cached = this.getCachedVmRunning();
+      if (cached !== undefined) {
+        return cached;
+      }
+      if (this.pendingIsVmRunning) {
+        return this.pendingIsVmRunning;
+      }
     }
+    const runProbe = async (): Promise<boolean> => {
+      try {
+        const { stdout } = await this.execWslFn(['--list', '--running', '--quiet'], 10_000);
+        const running = parseWslDistroList(stdout);
+        const isRunning = running.some(
+          (name) => name.toLowerCase() === this.distroName.toLowerCase(),
+        );
+        if (this.pendingIsVmRunning === job) {
+          this.setCachedVmRunning(isRunning);
+        }
+        return isRunning;
+      } catch {
+        return false;
+      }
+    };
+    const job = runProbe().finally(() => {
+      if (this.pendingIsVmRunning === job) {
+        this.pendingIsVmRunning = null;
+      }
+    });
+    this.pendingIsVmRunning = job;
+    return job;
   }
 
   async inspectRunningMappedPorts(): Promise<{
@@ -1580,21 +1608,55 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         audioPort: this.audioPort,
       };
     }
+    let probedCurrentPort = false;
     if (this.activeMappedPorts) {
+      probedCurrentPort = true;
       const health = await this.fetchGuestHealth();
-      if (health !== null) return this.activeMappedPorts;
+      if (health !== null) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return this.activeMappedPorts;
+      }
     }
     const persisted = this.readPersistedPorts();
-    if (persisted && (await this.probeLauncherPort(persisted.launcherPort))) {
-      return persisted;
+    if (persisted && persisted.launcherPort === this.launcherPort) {
+      if (!probedCurrentPort && (await this.probeLauncherPort(persisted.launcherPort))) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return persisted;
+      }
+    } else if (persisted) {
+      const [persistedOk, currentOk] = await Promise.all([
+        this.probeLauncherPort(persisted.launcherPort),
+        probedCurrentPort ? Promise.resolve(false) : this.probeLauncherPort(this.launcherPort),
+      ]);
+      if (persistedOk) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return persisted;
+      }
+      if (currentOk) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        };
+      }
+    } else if (!probedCurrentPort) {
+      if (await this.probeLauncherPort(this.launcherPort)) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        return {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        };
+      }
     }
-    const health = await this.fetchGuestHealth();
-    if (health !== null) {
-      return {
-        displayPort: this.displayPort,
-        launcherPort: this.launcherPort,
-        audioPort: this.audioPort,
-      };
+    if (!this.hasActiveGuestEntryProcess() && this.probeCacheTtlMs > 0) {
+      this.launcherKnownClosedUntil = Date.now() + this.probeCacheTtlMs;
     }
     return null;
   }
@@ -1651,25 +1713,37 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
-    const health = await this.fetchGuestHealth();
-    if (health?.waylandReady) {
-      this.activeMappedPorts = {
-        displayPort: this.displayPort,
-        launcherPort: this.launcherPort,
-        audioPort: this.audioPort,
-      };
-      this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
-      return { recreated: false };
+    const cachedRunning = this.getCachedVmRunning();
+    const skipPreLaunchHealthProbe =
+      (cachedRunning === false || this.isProbeCacheFresh(this.launcherKnownClosedUntil)) &&
+      this.activeMappedPorts === null;
+
+    if (!skipPreLaunchHealthProbe) {
+      const health = await this.fetchGuestHealth();
+      if (health?.waylandReady) {
+        this.launcherKnownClosedUntil = 0;
+        this.setCachedVmRunning(true);
+        this.activeMappedPorts = {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        };
+        this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
+        return { recreated: false };
+      }
     }
 
     // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
-    if (await this.isVmRunning()) {
+    if (cachedRunning !== false && (await this.isVmRunning())) {
+      this.invalidateProbeCache({ keepEngine: true });
       try {
         await this.execWslFn(['--terminate', this.distroName], 15_000);
       } catch {
         // Ignore
       }
     }
+
+    this.invalidateProbeCache({ keepEngine: true });
 
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
@@ -1688,6 +1762,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       proc.stdin.end(`${this.launcherToken}\n`);
     }
     this.guestEntryProc = proc;
+    this.invalidateProbeCache({ keepEngine: true });
     this.activeMappedPorts = {
       displayPort: this.displayPort,
       launcherPort: this.launcherPort,
@@ -1706,6 +1781,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (this.guestEntryProc === proc) {
         this.guestEntryProc = null;
         this.clearCachedStatus();
+        this.invalidateProbeCache({ keepEngine: true });
         this.resetShellDispatcher();
       }
       if (typeof code === 'number' && code !== 0 && this.lastEntryStderr.trim()) {
@@ -1875,6 +1951,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       await this.execWslFn(['--terminate', this.distroName], 20_000);
     } catch {
       // Ignore if already stopped
+    } finally {
+      this.invalidateProbeCache({ keepEngine: true });
     }
   }
 

@@ -281,14 +281,19 @@ export interface ManagedSessionStoreOptions {
   recoverRunningOnOpen?: boolean;
   /** Optional external OS-vault/encrypted secret store for provider API keys (never stored in plaintext SQLite). */
   secretStore?: ProviderSecretStore;
-  /** Flush window in ms for coalescing consecutive delta events. Default `40`. */
+  /** Flush window in ms for coalescing consecutive delta events when no live subscriber is attached. Default `40`. */
   deltaCoalesceWindowMs?: number;
+  /** Flush window in ms for coalescing consecutive delta events when a live subscriber is attached. Default `16`. */
+  liveDeltaCoalesceWindowMs?: number;
   /** Max accumulated UTF-8 bytes per session before flushing coalesced deltas immediately. Default `2048`. */
   deltaCoalesceMaxBytes?: number;
 }
 
 const DEFAULT_DELTA_COALESCE_WINDOW_MS = 40;
+const DEFAULT_LIVE_DELTA_COALESCE_WINDOW_MS = 16;
 const DEFAULT_DELTA_COALESCE_MAX_BYTES = 2048;
+const TRAILING_PARTIAL_SECRET_FORMAT_RE =
+  /(?:-----BEGIN[A-Z0-9 -]*|\bAuthorization\s*[: ]*(?:(?:Bearer|Basic|Token)\s*[A-Za-z0-9._~+/=-]*)?|\bBearer\s+[A-Za-z0-9._~+/=-]*|\b(?:sk-[A-Za-z0-9_-]*|AIza[0-9A-Za-z_-]*|gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|xai-[A-Za-z0-9_-]*|vck_[A-Za-z0-9_-]*|eyJ[A-Za-z0-9_.-]*))$/;
 
 type CoalesceableDeltaEventInput = Extract<
   ManagedSessionEventInput,
@@ -413,10 +418,13 @@ export class ManagedSessionStore {
   private readonly emitter = new EventEmitter();
   private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
   private readonly pendingDeltasBySession = new Map<string, PendingSessionDeltas>();
+  private readonly lastDeltaFlushAtBySession = new Map<string, number>();
   private readonly deltaCoalesceWindowMs: number;
+  private readonly liveDeltaCoalesceWindowMs: number;
   private readonly deltaCoalesceMaxBytes: number;
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
+  private readonly stmtListRecentMessages: StatementSync;
   private rawSecretsCache: string[] | null = null;
   private txCounter = 0;
   private fts5Enabled = false;
@@ -427,6 +435,11 @@ export class ManagedSessionStore {
     this.deltaCoalesceWindowMs = Math.max(
       0,
       options.deltaCoalesceWindowMs ?? DEFAULT_DELTA_COALESCE_WINDOW_MS,
+    );
+    this.liveDeltaCoalesceWindowMs = Math.max(
+      0,
+      options.liveDeltaCoalesceWindowMs ??
+        Math.min(DEFAULT_LIVE_DELTA_COALESCE_WINDOW_MS, this.deltaCoalesceWindowMs),
     );
     this.deltaCoalesceMaxBytes = Math.max(
       1,
@@ -461,6 +474,13 @@ export class ManagedSessionStore {
     this.stmtInsertEvent = this.db.prepare(
       `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
        VALUES (?, ?, ?, ?)`,
+    );
+    this.stmtListRecentMessages = this.db.prepare(
+      `SELECT ${MESSAGE_SELECT_COLUMNS}
+       FROM managed_messages
+       WHERE session_id = ?
+       ORDER BY seq DESC
+       LIMIT ?`,
     );
     this.backfillMessageSearchIndex();
     this.seedDefaultAgentBlueprint();
@@ -2853,6 +2873,19 @@ export class ManagedSessionStore {
     return rows.map((row) => this.hydrateMessageRow(row));
   }
 
+  listRecentMessages(sessionId: string, limit: number): ManagedMessage[] {
+    const safeLimit = Math.floor(limit);
+    if (!Number.isFinite(safeLimit) || safeLimit <= 0) {
+      return [];
+    }
+    const rows = this.stmtListRecentMessages.all(
+      sessionId,
+      safeLimit,
+    ) as unknown as MessageRow[];
+    rows.reverse();
+    return rows.map((row) => this.hydrateMessageRow(row));
+  }
+
   private sanitizeEventPayload<T extends ManagedSessionEventInput>(input: T): T {
     return this.scrubStructured(input);
   }
@@ -2901,6 +2934,7 @@ export class ManagedSessionStore {
   }
 
   private discardPendingDeltas(sessionId: string): void {
+    this.lastDeltaFlushAtBySession.delete(sessionId);
     const bucket = this.pendingDeltasBySession.get(sessionId);
     if (!bucket) return;
     if (bucket.timer !== null) {
@@ -2908,6 +2942,51 @@ export class ManagedSessionStore {
       bucket.timer = null;
     }
     this.pendingDeltasBySession.delete(sessionId);
+  }
+
+  private hasLiveSubscribers(sessionId: string): boolean {
+    return (
+      this.emitter.listenerCount('event') > 0 ||
+      this.emitter.listenerCount(`session:${sessionId}`) > 0
+    );
+  }
+
+  private getEffectiveDeltaCoalesceWindowMs(sessionId: string): number {
+    return this.hasLiveSubscribers(sessionId)
+      ? this.liveDeltaCoalesceWindowMs
+      : this.deltaCoalesceWindowMs;
+  }
+
+  /**
+   * Returns `true` when `delta` ends with a non-empty proper prefix of any active secret
+   * redacted by `sanitizeEventPayload`. When `true`, leading-edge flushes are deferred so
+   * split secrets coalesce and redact before persistence and broadcast.
+   */
+  private endsWithPartialSecretPrefix(delta: string): boolean {
+    if (!delta) return false;
+    if (TRAILING_PARTIAL_SECRET_FORMAT_RE.test(delta)) {
+      return true;
+    }
+    const secrets = this.collectRawSecrets();
+    if (secrets.length === 0) return false;
+
+    for (const secret of secrets) {
+      const maxLen = Math.min(delta.length, secret.length - 1);
+      const firstChar = secret.charCodeAt(0);
+      for (let len = maxLen; len >= 1; len -= 1) {
+        const start = delta.length - len;
+        if (delta.charCodeAt(start) !== firstChar) continue;
+        let matched = true;
+        for (let i = 1; i < len; i += 1) {
+          if (delta.charCodeAt(start + i) !== secret.charCodeAt(i)) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) return true;
+      }
+    }
+    return false;
   }
 
   private getDeltaCoalesceKey(eventInput: CoalesceableDeltaEventInput): string {
@@ -2919,7 +2998,10 @@ export class ManagedSessionStore {
 
   /**
    * Coalesces consecutive `text.delta`, `thought.delta`, and `sidecar.delta` events per session
-   * and turn/query over `deltaCoalesceWindowMs` (or until `deltaCoalesceMaxBytes` is reached).
+   * and turn/query over `liveDeltaCoalesceWindowMs` (when live subscribers are attached) or
+   * `deltaCoalesceWindowMs` (otherwise), or until `deltaCoalesceMaxBytes` is reached.
+   * For idle sessions outside their coalescing cooldown window, emits the first delta immediately
+   * on the leading edge unless it ends with a partial prefix of an active secret.
    * Non-delta events are delegated synchronously to `appendEvent`.
    */
   enqueueDeltaEvent(eventInput: ManagedSessionEventInput): void {
@@ -2935,16 +3017,36 @@ export class ManagedSessionStore {
     if (this.closed) return;
 
     const deltaEvent = eventInput as CoalesceableDeltaEventInput;
-    const timestamp = deltaEvent.timestamp ?? Date.now();
+    const now = Date.now();
+    const timestamp = deltaEvent.timestamp ?? now;
     const sessionId = deltaEvent.sessionId;
-    const coalesceKey = this.getDeltaCoalesceKey(deltaEvent);
-    const deltaBytes = Buffer.byteLength(deltaEvent.delta, 'utf8');
+    const windowMs = this.getEffectiveDeltaCoalesceWindowMs(sessionId);
 
     let bucket = this.pendingDeltasBySession.get(sessionId);
     if (!bucket) {
+      const lastFlushAt = this.lastDeltaFlushAtBySession.get(sessionId);
+      const isOutsideCooldown =
+        lastFlushAt === undefined || now - lastFlushAt >= windowMs;
+      const canLeadingEdgeFlush =
+        windowMs <= 0 ||
+        (isOutsideCooldown && !this.endsWithPartialSecretPrefix(deltaEvent.delta));
+
+      if (canLeadingEdgeFlush) {
+        this.lastDeltaFlushAtBySession.set(sessionId, now);
+        const persisted = this.persistEventRow({
+          ...deltaEvent,
+          timestamp,
+        });
+        this.emitPersistedEvent(persisted);
+        return;
+      }
+
       bucket = { entries: [], bytes: 0, timer: null };
       this.pendingDeltasBySession.set(sessionId, bucket);
     }
+
+    const coalesceKey = this.getDeltaCoalesceKey(deltaEvent);
+    const deltaBytes = Buffer.byteLength(deltaEvent.delta, 'utf8');
 
     const tail = bucket.entries[bucket.entries.length - 1];
     if (tail && tail.coalesceKey === coalesceKey) {
@@ -2961,7 +3063,7 @@ export class ManagedSessionStore {
     }
     bucket.bytes += deltaBytes;
 
-    if (this.deltaCoalesceWindowMs <= 0 || bucket.bytes >= this.deltaCoalesceMaxBytes) {
+    if (windowMs <= 0 || bucket.bytes >= this.deltaCoalesceMaxBytes) {
       this.flushPendingDeltas(sessionId);
       return;
     }
@@ -2970,7 +3072,7 @@ export class ManagedSessionStore {
       bucket.timer = setTimeout(() => {
         if (this.closed) return;
         this.flushPendingDeltas(sessionId);
-      }, this.deltaCoalesceWindowMs);
+      }, windowMs);
       bucket.timer.unref?.();
     }
   }
@@ -2983,6 +3085,7 @@ export class ManagedSessionStore {
     if (this.closed) return [];
 
     const toFlush: PendingDeltaEntry[] = [];
+    const flushAt = Date.now();
     if (sessionId !== undefined) {
       const bucket = this.pendingDeltasBySession.get(sessionId);
       if (!bucket || bucket.entries.length === 0) return [];
@@ -2991,6 +3094,7 @@ export class ManagedSessionStore {
         bucket.timer = null;
       }
       this.pendingDeltasBySession.delete(sessionId);
+      this.lastDeltaFlushAtBySession.set(sessionId, flushAt);
       toFlush.push(...bucket.entries);
     } else {
       if (this.pendingDeltasBySession.size === 0) return [];
@@ -3000,7 +3104,10 @@ export class ManagedSessionStore {
           bucket.timer = null;
         }
         this.pendingDeltasBySession.delete(sid);
-        toFlush.push(...bucket.entries);
+        if (bucket.entries.length > 0) {
+          this.lastDeltaFlushAtBySession.set(sid, flushAt);
+          toFlush.push(...bucket.entries);
+        }
       }
       if (toFlush.length === 0) return [];
     }
@@ -3023,6 +3130,9 @@ export class ManagedSessionStore {
    */
   appendEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
     this.flushPendingDeltas(eventInput.sessionId);
+    if (eventInput.type === 'turn.completed' || eventInput.type === 'turn.failed') {
+      this.lastDeltaFlushAtBySession.delete(eventInput.sessionId);
+    }
     const fullEvent = this.persistEventRow(eventInput);
     this.emitPersistedEvent(fullEvent);
     return fullEvent;
@@ -3267,7 +3377,7 @@ export class ManagedSessionStore {
   // Persistent Priority Queue & Recurring Cron Schedules
   // -------------------------------------------------------------------------
 
-  enqueueTask(input: {
+  private insertQueuedTaskRow(input: {
     id?: string;
     sessionId?: string | null;
     scheduleId?: string | null;
@@ -3277,7 +3387,7 @@ export class ManagedSessionStore {
     scheduledFor?: number | null;
     queuedAt?: number;
     status?: 'queued' | 'paused';
-  }): ManagedQueuedTask {
+  }): { task: ManagedQueuedTask; now: number } {
     const prompt = this.scrubString(input.prompt).trim();
     if (!prompt) {
       const err = new Error('Task prompt must not be empty.') as Error & { statusCode?: number };
@@ -3315,7 +3425,21 @@ export class ManagedSessionStore {
       )
       .run(id, sessionId, scheduleId, title, prompt, priority, status, queuedAt, scheduledFor, now, now);
 
-    const task = this.getQueuedTask(id)!;
+    return { task: this.getQueuedTask(id)!, now };
+  }
+
+  enqueueTask(input: {
+    id?: string;
+    sessionId?: string | null;
+    scheduleId?: string | null;
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    scheduledFor?: number | null;
+    queuedAt?: number;
+    status?: 'queued' | 'paused';
+  }): ManagedQueuedTask {
+    const { task, now } = this.insertQueuedTaskRow(input);
     this.appendEvent({
       type: 'queue.updated',
       sessionId: task.sessionId ?? '__queue__',
@@ -3812,8 +3936,8 @@ export class ManagedSessionStore {
     return updated;
   }
 
-  markScheduleDispatched(
-    scheduleId: string,
+  private applyScheduleDispatchedRow(
+    existing: ManagedTaskSchedule,
     info: {
       dispatchedAt: number;
       nextRunAt: number | null;
@@ -3822,9 +3946,7 @@ export class ManagedSessionStore {
       sessionId?: string | null;
       incrementRunCount?: boolean;
     },
-  ): ManagedTaskSchedule | null {
-    const existing = this.getSchedule(scheduleId);
-    if (!existing) return null;
+  ): ManagedTaskSchedule {
     const now = info.dispatchedAt;
     const nextRunCount =
       info.incrementRunCount === false ? existing.runCount : existing.runCount + 1;
@@ -3848,17 +3970,103 @@ export class ManagedSessionStore {
         info.sessionId ?? null,
         nextRunCount,
         now,
-        scheduleId,
+        existing.id,
       );
 
-    const updated = this.getSchedule(scheduleId)!;
+    return this.getSchedule(existing.id)!;
+  }
+
+  markScheduleDispatched(
+    scheduleId: string,
+    info: {
+      dispatchedAt: number;
+      nextRunAt: number | null;
+      status: ManagedTaskScheduleStatus;
+      queuedTaskId?: string | null;
+      sessionId?: string | null;
+      incrementRunCount?: boolean;
+    },
+  ): ManagedTaskSchedule | null {
+    const existing = this.getSchedule(scheduleId);
+    if (!existing) return null;
+    const updated = this.applyScheduleDispatchedRow(existing, info);
     this.appendEvent({
       type: 'schedule.updated',
       sessionId: updated.sessionId ?? '__schedule__',
       schedule: updated,
-      timestamp: now,
+      timestamp: info.dispatchedAt,
     });
     return updated;
+  }
+
+  /**
+   * Atomically inserts a queued task for `scheduleId` and updates the schedule's
+   * dispatch metadata within a single SQLite savepoint. Rolls back both writes
+   * and suppresses pub-sub event emission if any step fails.
+   */
+  promoteSchedule(
+    scheduleId: string,
+    input: {
+      task: {
+        id?: string;
+        sessionId?: string | null;
+        title?: string;
+        prompt: string;
+        priority?: ManagedTaskPriority;
+        scheduledFor?: number | null;
+        queuedAt?: number;
+        status?: 'queued' | 'paused';
+      };
+      dispatch: {
+        dispatchedAt: number;
+        nextRunAt: number | null;
+        status: ManagedTaskScheduleStatus;
+        sessionId?: string | null;
+        incrementRunCount?: boolean;
+      };
+    },
+  ): { task: ManagedQueuedTask; schedule: ManagedTaskSchedule } | null {
+    const committed = this.runInSavepoint(() => {
+      const existing = this.getSchedule(scheduleId);
+      if (!existing) return null;
+
+      const { task, now } = this.insertQueuedTaskRow({
+        ...input.task,
+        scheduleId,
+      });
+      const schedule = this.applyScheduleDispatchedRow(existing, {
+        ...input.dispatch,
+        queuedTaskId: task.id,
+        sessionId: input.dispatch.sessionId ?? task.sessionId,
+      });
+
+      const queueEventSessionId = task.sessionId ?? '__queue__';
+      const scheduleEventSessionId = schedule.sessionId ?? '__schedule__';
+      this.flushPendingDeltas(queueEventSessionId);
+      if (scheduleEventSessionId !== queueEventSessionId) {
+        this.flushPendingDeltas(scheduleEventSessionId);
+      }
+
+      const queueEvent = this.persistEventRow({
+        type: 'queue.updated',
+        sessionId: queueEventSessionId,
+        task,
+        timestamp: now,
+      });
+      const scheduleEvent = this.persistEventRow({
+        type: 'schedule.updated',
+        sessionId: scheduleEventSessionId,
+        schedule,
+        timestamp: input.dispatch.dispatchedAt,
+      });
+
+      return { task, schedule, queueEvent, scheduleEvent };
+    });
+
+    if (!committed) return null;
+    this.emitPersistedEvent(committed.queueEvent);
+    this.emitPersistedEvent(committed.scheduleEvent);
+    return { task: committed.task, schedule: committed.schedule };
   }
 
   deleteSchedule(scheduleId: string): boolean {
@@ -3901,6 +4109,7 @@ export class ManagedSessionStore {
       }
     }
     this.pendingDeltasBySession.clear();
+    this.lastDeltaFlushAtBySession.clear();
     this.closed = true;
     this.emitter.removeAllListeners();
     if (this.ownsDb) {

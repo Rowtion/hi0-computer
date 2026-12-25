@@ -88,6 +88,8 @@ import {
   ManagedTaskScheduler,
   type ManagedScheduleCreateInput,
   type ManagedScheduleDispatchInfo,
+  type ManagedSchedulePromoteInput,
+  type ManagedSchedulePromoteResult,
   type ManagedScheduleUpdatePatch,
   type ManagedTaskEnqueueInput,
   type ManagedTaskSchedulerBackend,
@@ -380,7 +382,7 @@ export interface ManagedAgentBackend {
   } | null;
   getLiveExecutionSnapshot?(
     sessionId: string,
-    options?: { includeStageFrame?: boolean },
+    options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
   synthesizeIntelligentUi?(
     sessionId: string,
@@ -427,6 +429,10 @@ export interface ManagedAgentBackend {
     scheduleId: string,
     info: ManagedScheduleDispatchInfo,
   ): ManagedTaskSchedule | null;
+  promoteSchedule?(
+    scheduleId: string,
+    input: ManagedSchedulePromoteInput,
+  ): ManagedSchedulePromoteResult | null;
   deleteSchedule?(scheduleId: string): boolean;
   hasActiveTurn?(): boolean;
   getRunningSessionId?(): string | null;
@@ -692,7 +698,7 @@ export interface ManagedAgentHost {
   } | null;
   getLiveExecutionSnapshot(
     sessionId: string,
-    options?: { includeStageFrame?: boolean },
+    options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
   synthesizeIntelligentUi(
     sessionId: string,
@@ -2507,7 +2513,8 @@ function createDefaultInMemoryBackend(
         sessionId,
         ...(rec?.title ? { sessionTitle: rec.title } : {}),
         isRunning,
-        recentMessages: rec ? rec.messages.slice(-6) : [],
+        recentMessages:
+          snapOpts?.includeRecentMessages !== false && rec ? rec.messages.slice(-6) : [],
         activeTurn: null,
         stageFrame,
       };
@@ -2820,6 +2827,20 @@ function createDefaultInMemoryBackend(
         schedule: { ...updated },
       });
       return { ...updated };
+    },
+    promoteSchedule(scheduleId, input) {
+      const existing = taskSchedules.get(scheduleId);
+      if (!existing) return null;
+      const task = this.enqueueTask!({
+        ...input.task,
+        scheduleId,
+      });
+      const schedule = this.markScheduleDispatched!(scheduleId, {
+        ...input.dispatch,
+        queuedTaskId: task.id,
+        sessionId: input.dispatch.sessionId ?? task.sessionId,
+      })!;
+      return { task, schedule };
     },
     deleteSchedule(scheduleId) {
       const existing = taskSchedules.get(scheduleId);
@@ -4077,7 +4098,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         sessionId,
         ...(sess?.title ? { sessionTitle: sess.title } : {}),
         isRunning: sess?.status === 'running',
-        recentMessages: sess?.messages?.slice(-6) ?? [],
+        recentMessages:
+          snapOpts?.includeRecentMessages !== false ? (sess?.messages?.slice(-6) ?? []) : [],
         activeTurn: null,
         stageFrame,
       };

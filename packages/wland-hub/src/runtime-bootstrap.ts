@@ -89,6 +89,7 @@ export interface RuntimeBootstrapSnapshot {
   phase: RuntimeBootstrapPhase;
   image: string;
   ready: boolean;
+  vmPaused?: boolean;
   hostPlatform: HostPlatform;
   hostArch: string;
   runtimeEngine: VmRuntimeKind;
@@ -962,11 +963,11 @@ export class RuntimeBootstrapManager {
     };
     const snapshot = this.getSnapshot();
     this.onChange?.(snapshot);
-    for (const listener of this.listeners) {
+    for (const listener of [...this.listeners]) {
       try {
         listener(snapshot);
       } catch {
-        // Isolate subscriber errors from bootstrap state transitions
+        // Isolate subscriber errors so one failing listener cannot break bootstrap transitions
       }
     }
   }
@@ -993,6 +994,7 @@ export class RuntimeBootstrapManager {
       this.patch({
         phase: 'starting_vm',
         ready: false,
+        vmPaused: false,
         error: null,
         errorCode: null,
         canRetry: false,
@@ -1015,6 +1017,7 @@ export class RuntimeBootstrapManager {
     this.patch({
       phase: 'idle',
       ready: false,
+      vmPaused: false,
       needsReboot: false,
       containerCliInstalled:
         opts?.containerCliInstalled !== undefined
@@ -1052,36 +1055,49 @@ export class RuntimeBootstrapManager {
         this.patch({
           phase: 'ready',
           ready: true,
+          vmPaused: true,
           imagePresent: true,
           percent: 100,
           error: null,
           errorCode: null,
           canRetry: false,
         });
+      } else if (this.state.phase === 'ready' && !this.state.vmPaused) {
+        this.patch({
+          vmPaused: true,
+        });
       }
       return;
     }
-    if (
-      vmStatus.vmRunning &&
-      vmStatus.waylandReady &&
-      (this.state.phase === 'starting_vm' ||
-        (this.state.phase === 'error' && this.state.errorCode === 'VM_START_FAILED'))
-    ) {
-      this.patch({
-        phase: 'ready',
-        ready: true,
-        imagePresent: true,
-        percent: 100,
-        error: null,
-        errorCode: null,
-        canRetry: false,
-      });
-      return;
+    if (vmStatus.vmRunning && vmStatus.waylandReady) {
+      if (
+        this.state.phase === 'starting_vm' ||
+        (this.state.phase === 'error' && this.state.errorCode === 'VM_START_FAILED')
+      ) {
+        this.patch({
+          phase: 'ready',
+          ready: true,
+          vmPaused: false,
+          imagePresent: true,
+          percent: 100,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+        });
+        return;
+      }
+      if (this.state.phase === 'ready' && this.state.vmPaused === true) {
+        this.patch({
+          vmPaused: false,
+        });
+        return;
+      }
     }
     if (this.state.phase === 'ready' && (!vmStatus.vmRunning || !vmStatus.waylandReady)) {
       this.patch({
         phase: 'error',
         ready: false,
+        vmPaused: false,
         error: vmStatus.vmRunning
           ? '隔离桌面显示服务暂时离线，请点击重试恢复。'
           : '隔离容器已意外停止，请点击重试恢复。',
@@ -1841,6 +1857,7 @@ export class RuntimeBootstrapManager {
         this.patch({
           phase: 'ready',
           ready: true,
+          vmPaused: true,
           imagePresent: true,
           percent: 100,
           error: null,
@@ -1862,6 +1879,7 @@ export class RuntimeBootstrapManager {
       this.patch({
         phase: 'ready',
         ready: true,
+        vmPaused: false,
         imagePresent: true,
         percent: 100,
         error: null,

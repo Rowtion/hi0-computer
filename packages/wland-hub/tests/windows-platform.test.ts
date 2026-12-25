@@ -1853,31 +1853,22 @@ test('defaultExecWsl preserves WSL_UTF8=1, decodes UTF-16LE output, and aborts/t
 test('WslVmDriver.ensureSystemStarted and loadImageArchive forward AbortSignal, clean up staged import, and skip retry on abort', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-abort-driver-'));
   try {
-    // 1. ensureSystemStarted forwards AbortSignal to --set-default-version 2 and rejects on abort
-    let seenStartSignal: AbortSignal | undefined;
+    // 1. ensureSystemStarted honors AbortSignal without invoking --set-default-version 2
+    let statusStarted = false;
+    let resolveStatus!: (val: { stdout: string; stderr: string }) => void;
+    let sawSetDefaultVersion = false;
     const startController = new AbortController();
     const startDriver = new WslVmDriver({
       baseDataDir: dir,
-      execWsl: async (args, _timeoutMs, signal) => {
+      execWsl: async (args) => {
         if (args[0] === '--status') {
-          return { stdout: 'Default Version: 2\n', stderr: '' };
+          statusStarted = true;
+          return new Promise((resolve) => {
+            resolveStatus = resolve;
+          });
         }
         if (args[0] === '--set-default-version') {
-          seenStartSignal = signal;
-          return new Promise((_resolve, reject) => {
-            signal?.addEventListener(
-              'abort',
-              () => {
-                reject(
-                  Object.assign(new Error('The operation was aborted'), {
-                    name: 'AbortError',
-                    code: 'ABORT_ERR',
-                  }),
-                );
-              },
-              { once: true },
-            );
-          });
+          sawSetDefaultVersion = true;
         }
         return { stdout: '', stderr: '' };
       },
@@ -1885,11 +1876,12 @@ test('WslVmDriver.ensureSystemStarted and loadImageArchive forward AbortSignal, 
 
     const startPromise = startDriver.ensureSystemStarted(startController.signal);
     const startWaitDeadline = Date.now() + 2_000;
-    while (!seenStartSignal && Date.now() < startWaitDeadline) {
+    while (!statusStarted && Date.now() < startWaitDeadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    assert.equal(seenStartSignal, startController.signal);
+    assert.equal(statusStarted, true);
     startController.abort();
+    resolveStatus({ stdout: 'Default Version: 2\n', stderr: '' });
     await assert.rejects(
       () => startPromise,
       (err: unknown) => {
@@ -1897,6 +1889,7 @@ test('WslVmDriver.ensureSystemStarted and loadImageArchive forward AbortSignal, 
         return e.name === 'AbortError' || e.code === 'ABORT_ERR';
       },
     );
+    assert.equal(sawSetDefaultVersion, false, 'ensureSystemStarted must not call --set-default-version 2');
 
     // 2. loadImageArchive forwards AbortSignal, skips ERROR_FILE_EXISTS retry on abort, and cleans up staged distro
     const calls: Array<{ args: string[]; signal?: AbortSignal }> = [];

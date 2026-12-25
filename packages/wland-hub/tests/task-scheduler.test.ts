@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { ManagedSessionStore } from '@hi0/managed-agent';
+import { ManagedSessionStore, openManagedSqliteDb } from '@hi0/managed-agent';
 import type { ManagedQueuedTask, ManagedTaskSchedule } from '@hi0/protocol';
 import { InputArbiter, isExplicitPrivacyTakeoverActive } from '../src/arbiter.js';
+import { createDurableManagedAgentBackend } from '../src/managed-agent-durable-backend.js';
 import { createHubServer } from '../src/server.js';
 import { ManagedTaskScheduler, type ManagedTaskSchedulerBackend } from '../src/task-scheduler.js';
 
@@ -51,7 +52,11 @@ function createStoreBackedSchedulerHarness(options: {
   runTask: (prompt: string) => Promise<void>;
   isHumanLocked?: () => boolean;
   acquireAgentControlIfUnlocked?: () => boolean;
+  tickIntervalMs?: number;
+  maxBackoffMs?: number;
   now?: () => number;
+  logger?: (message: string) => void;
+  backendOverrides?: Partial<ManagedTaskSchedulerBackend>;
 }) {
   let runningSessionId: string | null = null;
   let schedulerRef: ManagedTaskScheduler | null = null;
@@ -70,6 +75,7 @@ function createStoreBackedSchedulerHarness(options: {
     createSchedule: (input) => options.store.createSchedule(input),
     updateSchedule: (id, patch) => options.store.updateSchedule(id, patch),
     markScheduleDispatched: (id, info) => options.store.markScheduleDispatched(id, info),
+    promoteSchedule: (id, input) => options.store.promoteSchedule(id, input),
     deleteSchedule: (id) => options.store.deleteSchedule(id),
     hasActiveTurn: () => runningSessionId !== null,
     getRunningSessionId: () => runningSessionId,
@@ -89,14 +95,17 @@ function createStoreBackedSchedulerHarness(options: {
         }
       })();
     },
+    ...options.backendOverrides,
   };
 
   schedulerRef = new ManagedTaskScheduler({
     backend,
     isHumanLocked: options.isHumanLocked ?? (() => false),
     acquireAgentControlIfUnlocked: options.acquireAgentControlIfUnlocked ?? (() => true),
-    tickIntervalMs: 60_000,
+    tickIntervalMs: options.tickIntervalMs ?? 60_000,
+    maxBackoffMs: options.maxBackoffMs,
     now: options.now,
+    logger: options.logger,
   });
 
   return { backend, scheduler: schedulerRef };
@@ -551,5 +560,349 @@ describe('wland-hub SQLite Priority Queue & Cron Scheduler', () => {
       { method: 'DELETE', headers: authHeaders },
     );
     assert.equal(delTaskRes.status, 200);
+  });
+
+  it('catches tick errors from listDueSchedules, claimNextReadyTask, and dispatchNextReadyTask with zero unhandledRejection events and bounded exponential backoff', async () => {
+    const dataDir = makeTempDir('tick-faults');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const store = new ManagedSessionStore({ dbPath });
+    const logs: string[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    closers.push(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    let failMode: 'listDue' | 'claim' | 'hasActiveTurn' | 'none' = 'listDue';
+    const { scheduler } = createStoreBackedSchedulerHarness({
+      store,
+      runTask: async () => {},
+      tickIntervalMs: 50,
+      maxBackoffMs: 250,
+      logger: (msg) => logs.push(msg),
+      backendOverrides: {
+        listDueSchedules: (now) => {
+          if (failMode === 'listDue') throw new Error('SQLITE_BUSY: listDueSchedules');
+          return store.listDueSchedules(now);
+        },
+        claimNextReadyTask: (now) => {
+          if (failMode === 'claim') throw new Error('SQLITE_IOERR: claimNextReadyTask');
+          return store.claimNextReadyTask(now);
+        },
+        hasActiveTurn: () => {
+          if (failMode === 'hasActiveTurn') throw new Error('Backend state error in dispatch');
+          return false;
+        },
+      },
+    });
+    closers.push(() => {
+      scheduler.close();
+      store.close();
+    });
+
+    // Wait for initial microtask startup tick to fail under 'listDue'
+    await waitForCondition(() => logs.length >= 1, 2_000, 'initial failing startup tick');
+    assert.equal(scheduler.getCurrentTickDelayMs(), 100);
+
+    // Consecutive failures increase backoff up to bounded cap (100 -> 200 -> 250 -> 250)
+    failMode = 'claim';
+    await scheduler.tick();
+    assert.equal(scheduler.getCurrentTickDelayMs(), 200);
+
+    failMode = 'hasActiveTurn';
+    await scheduler.tick();
+    assert.equal(scheduler.getCurrentTickDelayMs(), 250);
+
+    await scheduler.tick();
+    assert.equal(scheduler.getCurrentTickDelayMs(), 250);
+
+    // Healthy tick immediately restores normal tickIntervalMs (50ms)
+    failMode = 'none';
+    await scheduler.tick();
+    assert.equal(scheduler.getCurrentTickDelayMs(), 50);
+
+    // Flush microtasks/timers briefly and confirm zero unhandled rejections
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled.length, 0, 'Expected zero unhandledRejection events');
+    assert.ok(
+      logs.some((l) => l.includes('[hi0-hub][emitter-error]') && l.includes('SQLITE_BUSY')),
+      'Expected structured emitter error log for listDueSchedules failure',
+    );
+    assert.ok(
+      logs.some((l) => l.includes('[hi0-hub][emitter-error]') && l.includes('SQLITE_IOERR')),
+      'Expected structured emitter error log for claimNextReadyTask failure',
+    );
+  });
+
+  it('isolates per-schedule promotion errors so healthy due schedules still promote on the same tick', async () => {
+    const dataDir = makeTempDir('sched-isolation');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const store = new ManagedSessionStore({ dbPath });
+    const fakeNow = Date.UTC(2026, 3, 1, 9, 0, 0);
+    const logs: string[] = [];
+
+    const badSched = store.createSchedule({
+      title: 'Failing Schedule',
+      prompt: 'Fail on promote',
+      priority: 'HIGH',
+      scheduleType: 'once',
+      scheduledFor: fakeNow - 2_000,
+    });
+    const goodSched = store.createSchedule({
+      title: 'Healthy Schedule',
+      prompt: 'Run healthy job',
+      priority: 'MEDIUM',
+      scheduleType: 'once',
+      scheduledFor: fakeNow - 1_000,
+    });
+
+    const ranPrompts: string[] = [];
+    const { scheduler } = createStoreBackedSchedulerHarness({
+      store,
+      runTask: async (prompt) => {
+        ranPrompts.push(prompt);
+      },
+      now: () => fakeNow,
+      logger: (msg) => logs.push(msg),
+      backendOverrides: {
+        promoteSchedule: (scheduleId, input) => {
+          if (scheduleId === badSched.id) {
+            throw new Error('Injected schedule promotion error');
+          }
+          return store.promoteSchedule(scheduleId, input);
+        },
+      },
+    });
+    closers.push(() => {
+      scheduler.close();
+      store.close();
+    });
+
+    await waitForCondition(() => ranPrompts.length === 1, 5_000, 'healthy schedule to dispatch');
+    assert.deepEqual(ranPrompts, ['Run healthy job']);
+    assert.equal(store.getSchedule(goodSched.id)?.status, 'completed');
+    assert.equal(store.getSchedule(badSched.id)?.status, 'active');
+    assert.ok(
+      logs.some((l) => l.includes('promoteDueSchedules') && l.includes(badSched.id)),
+      'Expected structured error log identifying failing schedule',
+    );
+  });
+
+  it('recovers from pre-launch errors in acquireAgentControlIfUnlocked, createSession, updateQueuedTask, markScheduleDispatched, and secondary recovery failures without stranding tasks', async () => {
+    const dataDir = makeTempDir('dispatch-recovery');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const store = new ManagedSessionStore({ dbPath });
+    const logs: string[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    closers.push(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const ranPrompts: string[] = [];
+    let failAcquireOnce = true;
+    let failCreateSessionOnce = true;
+    let failSessionBindUpdateOnce = true;
+    let failMarkSchedOnce = true;
+
+    const sched = store.createSchedule({
+      title: 'Linked Schedule',
+      prompt: 'Scheduled work',
+      priority: 'LOW',
+      scheduleType: 'once',
+      scheduledFor: Date.now() + 60_000,
+    });
+
+    const t1 = store.enqueueTask({ prompt: 'Task 1 (acquire fails)', priority: 'URGENT' });
+    const t2 = store.enqueueTask({ prompt: 'Task 2 (createSession fails)', priority: 'HIGH' });
+    const t3 = store.enqueueTask({ prompt: 'Task 3 (updateQueuedTask fails)', priority: 'MEDIUM' });
+    const t4 = store.enqueueTask({
+      prompt: 'Task 4 (markScheduleDispatched fails)',
+      priority: 'LOW',
+      scheduleId: sched.id,
+    });
+    const t5 = store.enqueueTask({ prompt: 'Task 5 (healthy)', priority: 'LOW' });
+
+    const { scheduler } = createStoreBackedSchedulerHarness({
+      store,
+      runTask: async (prompt) => {
+        ranPrompts.push(prompt);
+      },
+      logger: (msg) => logs.push(msg),
+      acquireAgentControlIfUnlocked: () => {
+        if (failAcquireOnce) {
+          failAcquireOnce = false;
+          throw new Error('arbiter control error');
+        }
+        return true;
+      },
+      backendOverrides: {
+        createSession: (opts) => {
+          if (failCreateSessionOnce) {
+            failCreateSessionOnce = false;
+            throw new Error('session creation error');
+          }
+          const created = store.createSession(opts);
+          return store.getSessionDetail(created.id) ?? { ...created, messages: [] };
+        },
+        updateQueuedTask: (taskId, patch) => {
+          if (failSessionBindUpdateOnce && taskId === t3.id && patch.sessionId) {
+            failSessionBindUpdateOnce = false;
+            throw new Error('task sessionId bind error');
+          }
+          return store.updateQueuedTask(taskId, patch);
+        },
+        markScheduleDispatched: (scheduleId, info) => {
+          if (failMarkSchedOnce && scheduleId === sched.id) {
+            failMarkSchedOnce = false;
+            throw new Error('schedule dispatch update error');
+          }
+          return store.markScheduleDispatched(scheduleId, info);
+        },
+      },
+    });
+    closers.push(() => {
+      scheduler.close();
+      store.close();
+    });
+
+    await waitForCondition(() => ranPrompts.length === 1, 5_000, 'healthy Task 5 to dispatch');
+    assert.deepEqual(ranPrompts, ['Task 5 (healthy)']);
+
+    assert.equal(store.getQueuedTask(t1.id)?.status, 'failed');
+    assert.match(store.getQueuedTask(t1.id)?.error ?? '', /arbiter control error/);
+    assert.equal(store.getQueuedTask(t2.id)?.status, 'failed');
+    assert.match(store.getQueuedTask(t2.id)?.error ?? '', /session creation error/);
+    assert.equal(store.getQueuedTask(t3.id)?.status, 'failed');
+    assert.match(store.getQueuedTask(t3.id)?.error ?? '', /task sessionId bind error/);
+    assert.equal(store.getQueuedTask(t4.id)?.status, 'failed');
+    assert.match(store.getQueuedTask(t4.id)?.error ?? '', /schedule dispatch update error/);
+    assert.equal(store.getQueuedTask(t5.id)?.status, 'completed');
+
+    // Secondary recovery failure: updateQueuedTask throws inside catch block -> logs secondary error, zero unhandledRejection
+    let failRecovery = true;
+    const t6 = store.enqueueTask({ prompt: 'Task 6 (recovery also fails)', priority: 'URGENT' });
+    const h2 = createStoreBackedSchedulerHarness({
+      store,
+      runTask: async () => {},
+      logger: (msg) => logs.push(msg),
+      backendOverrides: {
+        createSession: () => {
+          throw new Error('primary dispatch error');
+        },
+        updateQueuedTask: (taskId, patch) => {
+          if (failRecovery && taskId === t6.id && patch.status === 'failed') {
+            failRecovery = false;
+            throw new Error('secondary recovery DB error');
+          }
+          return store.updateQueuedTask(taskId, patch);
+        },
+      },
+    });
+    closers.push(() => h2.scheduler.close());
+
+    await waitForCondition(
+      () => logs.some((l) => l.includes('dispatchNextReadyTask.recovery')),
+      2_000,
+      'secondary recovery log',
+    );
+    assert.equal(unhandled.length, 0);
+  });
+
+  it('releases activeTurnSessions in durable backend startQueuedTaskTurn on appendMessage and updateSession failures so subsequent tasks dispatch', async () => {
+    const dataDir = makeTempDir('durable-turn-lock');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const workspaceDir = makeTempDir('durable-turn-ws');
+
+    const backend = createDurableManagedAgentBackend(
+      {
+        tools: [],
+        baseDataDir: dataDir,
+        getSpaceDir: () => workspaceDir,
+        onTurnStarted: () => {},
+        onTurnFinished: () => {},
+      },
+      { dbPath },
+    );
+    closers.push(() => backend.close());
+
+    backend.updateProviderConfig({
+      activeProvider: 'openai',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-test-fixture-lock-release-0001',
+    });
+
+    const session1 = backend.createSession({ title: 'Session 1' });
+    const session2 = backend.createSession({ title: 'Session 2' });
+
+    const sideDb = openManagedSqliteDb(dbPath);
+    closers.push(() => sideDb.close());
+
+    // 1. Inject deleted-session / write error during store.appendMessage()
+    sideDb.exec(`
+      CREATE TRIGGER fail_append_message_s1
+      BEFORE INSERT ON managed_messages
+      WHEN NEW.session_id = '${session1.id}'
+      BEGIN
+        SELECT RAISE(ABORT, 'Session not found (deleted concurrently)');
+      END;
+    `);
+
+    await assert.rejects(
+      () => backend.startQueuedTaskTurn!(session1.id, 'Prompt 1'),
+      /Session not found/,
+    );
+    assert.equal(backend.hasActiveTurn!(), false, 'activeTurnSessions must be released after appendMessage error');
+    assert.equal(backend.getRunningSessionId!(), null);
+
+    // 2. Drop message trigger, inject failure during store.updateSession()
+    sideDb.exec('DROP TRIGGER fail_append_message_s1;');
+    sideDb.exec(`
+      CREATE TRIGGER fail_update_session_s1
+      BEFORE UPDATE ON managed_sessions
+      WHEN NEW.id = '${session1.id}' AND NEW.status = 'running'
+      BEGIN
+        SELECT RAISE(ABORT, 'SQLITE_BUSY: updateSession failed');
+      END;
+    `);
+
+    await assert.rejects(
+      () => backend.startQueuedTaskTurn!(session1.id, 'Prompt 2'),
+      /updateSession failed/,
+    );
+    assert.equal(backend.hasActiveTurn!(), false, 'activeTurnSessions must be released after updateSession error');
+    assert.equal(backend.getRunningSessionId!(), null);
+
+    // 3. Clean up trigger and verify scheduler can dispatch subsequent queued task on session2
+    sideDb.exec('DROP TRIGGER fail_update_session_s1;');
+    const dispatched: string[] = [];
+    const scheduler = new ManagedTaskScheduler({
+      backend: {
+        ...(backend as unknown as ManagedTaskSchedulerBackend),
+        startQueuedTaskTurn: async (sid, prompt) => {
+          dispatched.push(`${sid}:${prompt}`);
+          scheduler.onTurnFinished({ sessionId: sid, hasRemainingActiveTurns: false });
+        },
+      },
+      isHumanLocked: () => false,
+      acquireAgentControlIfUnlocked: () => true,
+      tickIntervalMs: 60_000,
+    });
+    closers.push(() => scheduler.close());
+
+    const task = backend.enqueueTask!({
+      sessionId: session2.id,
+      prompt: 'Subsequent healthy task',
+      priority: 'URGENT',
+    });
+    await scheduler.tick();
+    assert.deepEqual(dispatched, [`${session2.id}:Subsequent healthy task`]);
+    assert.equal(backend.getQueuedTask!(task.id)?.status, 'completed');
   });
 });

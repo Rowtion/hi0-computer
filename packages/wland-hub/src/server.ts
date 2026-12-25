@@ -389,6 +389,7 @@ export type VmController = McpVmController & {
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
   getCachedVmRunning?: () => boolean | undefined;
+  getCachedStatus?: (maxAgeMs?: number) => VmStatus | null;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
@@ -3032,7 +3033,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    // Public unauthenticated readiness/health probes (zero secrets)
+    // Public unauthenticated readiness/health probes (zero secrets, zero subprocess/network I/O)
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const degradedSubsystems = getDegradedSubsystems();
       sendJson(res, 200, {
@@ -3041,6 +3042,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         degradedSubsystems,
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
+        spaceInitialized: Boolean(currentSpaceState.initialized),
+        control: arbiter.getSnapshot(),
+        vmWaylandReady:
+          (options.vm?.peekCachedStatus
+            ? options.vm.peekCachedStatus()
+            : options.vm?.getCachedStatus?.())?.waylandReady ?? false,
+        ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
       return;
     }
@@ -5352,7 +5360,42 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
-  void getOrCreateCodeModeDispatcher()?.warmup();
+  const initialBootstrapSnapshot = options.bootstrap?.getSnapshot?.() ?? null;
+  const isVmPausedForWarmup = (snapshot?: RuntimeBootstrapSnapshot | null): boolean =>
+    Boolean(snapshot?.vmPaused) || Boolean(options.vm?.isPaused?.());
+
+  const shouldWarmupCodeModeImmediately =
+    !options.vm ||
+    options.vm.localMode === true ||
+    (!isVmPausedForWarmup(initialBootstrapSnapshot) &&
+      (startupVmKnownRunning ||
+        (initialBootstrapSnapshot?.phase === 'ready' && initialBootstrapSnapshot.ready === true)));
+
+  if (shouldWarmupCodeModeImmediately) {
+    void getOrCreateCodeModeDispatcher()?.warmup();
+  }
+
+  let unsubscribeBootstrapWarmup: (() => void) | null = null;
+  if (options.bootstrap && typeof options.bootstrap.subscribe === 'function') {
+    let lastReadyAndUnpaused = Boolean(
+      initialBootstrapSnapshot?.phase === 'ready' &&
+        initialBootstrapSnapshot.ready === true &&
+        !isVmPausedForWarmup(initialBootstrapSnapshot),
+    );
+    unsubscribeBootstrapWarmup = options.bootstrap.subscribe((snapshot) => {
+      const wasReadyAndUnpaused = lastReadyAndUnpaused;
+      const nowReadyAndUnpaused =
+        snapshot.phase === 'ready' &&
+        snapshot.ready === true &&
+        !isVmPausedForWarmup(snapshot);
+      lastReadyAndUnpaused = nowReadyAndUnpaused;
+      if (!wasReadyAndUnpaused && nowReadyAndUnpaused) {
+        void getOrCreateCodeModeDispatcher()?.warmup();
+        void options.vm?.warmupShellDispatcher?.();
+      }
+    });
+  }
+
   if (startupVmKnownRunning) {
     void options.vm?.warmupShellDispatcher?.();
   }
@@ -5387,6 +5430,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
             { name: 'workspacePreview.close', run: () => workspacePreview.close() },
             { name: 'egressProxy.stop', run: () => egressProxy.stop() },
+            {
+              name: 'bootstrapWarmup.unsubscribe',
+              run: () => {
+                unsubscribeBootstrapWarmup?.();
+                unsubscribeBootstrapWarmup = null;
+              },
+            },
             { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
             { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
             { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },
