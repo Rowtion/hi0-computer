@@ -156,22 +156,29 @@
   pointer-events: none;
   background: var(--hi0-wp-hint, var(--hi0-canvas));
   transform: scale(1);
-  filter: blur(0px) saturate(1) brightness(1);
-  will-change: transform, filter;
-  transition:
-    transform 440ms cubic-bezier(0.22, 1, 0.36, 1),
-    filter 440ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 440ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Niri-inspired scenic optical depth-of-field when Spatial Tiled Overview is active */
 .hi0-desktop-root[data-spatial-overview='true'] .hi0-wallpaper {
   transform: scale(1.075);
-  filter: blur(24px) saturate(1.14) brightness(0.82);
 }
 
-:root[data-theme='light'] .hi0-desktop-root[data-spatial-overview='true'] .hi0-wallpaper {
-  transform: scale(1.075);
+.hi0-wallpaper__blur {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  filter: blur(24px) saturate(1.14) brightness(0.82);
+  transition: opacity 440ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme='light'] .hi0-wallpaper__blur {
   filter: blur(22px) saturate(1.08) brightness(0.95);
+}
+
+.hi0-wallpaper__blur[data-visible='true'] {
+  opacity: 1;
 }
 
 .hi0-wallpaper__layer {
@@ -202,7 +209,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .hi0-wallpaper {
-    transition: filter 180ms ease;
+    transition: none;
+  }
+  .hi0-wallpaper__blur {
+    transition: opacity 180ms ease;
   }
   .hi0-desktop-root[data-spatial-overview='true'] .hi0-wallpaper {
     transform: scale(1.03);
