@@ -1,5 +1,11 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ActivitySummaryI18n, ControlState, HubServerEvent } from '@hi0/protocol';
+import {
+  isSettingsRouteId,
+  type ActivitySummaryI18n,
+  type ControlState,
+  type HubServerEvent,
+  type SettingsRouteId,
+} from '@hi0/protocol';
 import type { WindowEntry, Wland } from 'wland/client';
 import {
   ExternalLink,
@@ -102,8 +108,8 @@ import {
 } from './SystemContextMenu';
 import { HostFolderApprovalBanner } from './security/HostFolderApprovalBanner';
 import { HandoffBanner } from './security/HandoffBanner';
-import type { SettingsRouteId } from './settings/SettingsModal';
 import {
+  ACTIVITY_OUTPUTS_TARGET,
   mapRuntimeIdToNativeApp,
   NativeAppManager,
   type NativeAppId,
@@ -112,6 +118,7 @@ import {
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
+  evaluateAbyssBootstrapPoll,
   stripOnboardingQueryParam,
   type VoiceBootstrapPhase,
 } from './onboarding/voice-bootstrap-state';
@@ -599,7 +606,7 @@ export function App() {
   );
 
   const openNativeApp = useCallback(
-    (id: NativeAppId, targetPath?: string | null) => {
+    (id: NativeAppId, targetPath: string | null = null) => {
       wlandRef.current?.input.blur();
       const z = allocateWindowZ();
       setFocusedNativeApp(id);
@@ -610,7 +617,7 @@ export function App() {
           open: true,
           minimized: false,
           zIndex: z,
-          ...(targetPath !== undefined ? { targetPath } : {}),
+          targetPath,
         },
       }));
     },
@@ -648,7 +655,7 @@ export function App() {
   const closeNativeApp = useCallback((id: NativeAppId) => {
     setNativeApps((prev) => ({
       ...prev,
-      [id]: { ...prev[id], open: false, minimized: false },
+      [id]: { ...prev[id], open: false, minimized: false, targetPath: null },
     }));
     setFocusedNativeApp((curr) => (curr === id ? null : curr));
   }, []);
@@ -989,6 +996,7 @@ export function App() {
             liveVoice?: {
               voice?: string;
               model?: string;
+              orbDefaultInteraction?: string;
               subtitles?: Record<string, unknown>;
             };
           };
@@ -1000,6 +1008,9 @@ export function App() {
         }
         if (lv.model === 'gemini-live-duplex-1' || lv.model === 'gemini-live-1') {
           writePersistedLiveVoiceModel(lv.model);
+        }
+        if (lv.orbDefaultInteraction === 'voice' || lv.orbDefaultInteraction === 'text') {
+          setOrbDefaultInteraction(lv.orbDefaultInteraction);
         }
         if (lv.subtitles && typeof lv.subtitles === 'object' && !Array.isArray(lv.subtitles)) {
           patchLiveSubtitleStyle(lv.subtitles);
@@ -1224,14 +1235,7 @@ export function App() {
             } else if (ext.type === 'ui.open_settings' && !mcpEmbedMode) {
               if (ext.route === 'close') {
                 setSettingsOpen(false);
-              } else if (
-                ext.route === 'general' ||
-                ext.route === 'appearance' ||
-                ext.route === 'agent' ||
-                ext.route === 'connectors' ||
-                ext.route === 'mcp' ||
-                ext.route === 'resources'
-              ) {
+              } else if (isSettingsRouteId(ext.route)) {
                 openSettingsAt(ext.route);
               }
             } else if (ext.type === 'ui.stage_control') {
@@ -1953,7 +1957,7 @@ export function App() {
     if (id === 'files') {
       setLauncherOpen(false);
       setActivityDrawerOpen(false);
-      openNativeApp('activity');
+      openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       return;
     }
     const nativeId = mapRuntimeIdToNativeApp(id);
@@ -2810,7 +2814,7 @@ export function App() {
       onOpenOutputs: () => {
         setActivityDrawerOpen(false);
         setLauncherOpen(false);
-        openNativeApp('activity');
+        openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       },
       onOpenWallpapers: () => openSettingsAt('appearance'),
       onOpenSettings: () => setSettingsOpen(true),
@@ -2825,7 +2829,7 @@ export function App() {
         setHoveredStageUrl(url);
       },
     }),
-    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openSettingsAt, requestOrbStage],
+    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openNativeApp, openSettingsAt, requestOrbStage],
   );
 
   const filteredLauncherApps = useMemo(() => {
@@ -2893,9 +2897,23 @@ export function App() {
     [controlState, launchApp, openNativeApp],
   );
 
+  const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
+    if (onboardingWakeExitTimerRef.current !== null) {
+      window.clearTimeout(onboardingWakeExitTimerRef.current);
+      onboardingWakeExitTimerRef.current = null;
+    }
+    spiritOrbDockRef.current?.stopBootstrapVoice();
+    setVoiceBootstrapPhase('inactive');
+    setVoiceBootstrapRuntime({ ready: false, percent: 0 });
+    setOnboardingStepReq((prev) => ({ ...prev, seq: prev.seq + 1, reconfigure: false }));
+    setOsOnboardingOpen(true);
+    void refreshStatus();
+  }, [refreshStatus, setOsOnboardingOpen]);
+
   // Poll real runtime readiness while in Act 1 (`abyss`) so SpiritOrbDock can render the 1px SVG
-  // progress arc and strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with 1 auto-retry
-  // on transient VM error and zero redundant App re-renders when state is unchanged).
+  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with 1 auto-retry
+  // on transient VM error and zero redundant App re-renders when state is unchanged), and route late
+  // WSL2/runtime failures back to Hi0Onboarding recovery UI.
   useEffect(() => {
     if (voiceBootstrapPhase !== 'abyss') return;
     if (waylandReady || voiceBootstrapRuntime.ready) {
@@ -2912,35 +2930,38 @@ export function App() {
         if (!res.ok || cancelled) return;
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
-          bootstrap?: { ready?: boolean; phase?: string; percent?: number };
+          bootstrap?: {
+            ready?: boolean;
+            phase?: string;
+            percent?: number;
+            needsReboot?: boolean;
+            error?: string | null;
+          };
         } | null;
         if (cancelled || !data?.ok || !data.bootstrap) return;
-        if (data.bootstrap.phase === 'error') {
-          if (!retriedErrorOnce) {
-            retriedErrorOnce = true;
-            void hubFetch('/api/system/bootstrap/start', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ forceRetry: true }),
-            }).catch(() => null);
-            return;
-          }
-          // Do not trap the user indefinitely on a black screen if container retry also fails
-          setVoiceBootstrapRuntime((prev) =>
-            prev.ready && prev.percent === 100 ? prev : { ready: true, percent: 100 },
-          );
+        if (
+          data.bootstrap.phase === 'error' &&
+          !data.bootstrap.needsReboot &&
+          !retriedErrorOnce
+        ) {
+          retriedErrorOnce = true;
+          void hubFetch('/api/system/bootstrap/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ forceRetry: true }),
+          }).catch(() => null);
           return;
         }
-        const isBootReady = Boolean(data.bootstrap.ready || data.bootstrap.phase === 'ready');
-        const pct = isBootReady
-          ? 100
-          : typeof data.bootstrap.percent === 'number' && Number.isFinite(data.bootstrap.percent)
-            ? data.bootstrap.percent
-            : 12;
+        const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
+        if (outcome.kind === 'recover') {
+          cancelled = true;
+          handleAbortVoiceBootstrapToOnboarding();
+          return;
+        }
         setVoiceBootstrapRuntime((prev) =>
-          prev.ready === isBootReady && prev.percent === pct
+          prev.ready === outcome.ready && prev.percent === outcome.percent
             ? prev
-            : { ready: isBootReady, percent: pct },
+            : { ready: outcome.ready, percent: outcome.percent },
         );
       } catch {
         // Retry next interval
@@ -2954,15 +2975,22 @@ export function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [voiceBootstrapPhase, voiceBootstrapRuntime.ready, waylandReady]);
+  }, [
+    handleAbortVoiceBootstrapToOnboarding,
+    voiceBootstrapPhase,
+    voiceBootstrapRuntime.ready,
+    waylandReady,
+  ]);
 
   const handleCompleteVoiceBootstrap = useCallback(() => {
     setVoiceBootstrapPhase('inactive');
     spiritOrbDockRef.current?.completeBootstrap();
-    try {
-      localStorage.setItem('hi0.onboarding.v1.done', 'true');
-    } catch {
-      // Ignore storage errors
+    if (waylandReady || voiceBootstrapRuntime.ready) {
+      try {
+        localStorage.setItem('hi0.onboarding.v1.done', 'true');
+      } catch {
+        // Ignore storage errors
+      }
     }
     if (typeof window !== 'undefined') {
       const cleaned = stripOnboardingQueryParam(window.location.href);
@@ -2979,15 +3007,10 @@ export function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ completedAt: new Date().toISOString() }),
     }).catch(() => null);
-  }, []);
+  }, [voiceBootstrapRuntime.ready, waylandReady]);
 
   const handleStartVoiceBootstrap = useCallback(
     (opts: { runtimeReady: boolean; silent?: boolean }) => {
-      try {
-        localStorage.setItem('hi0.onboarding.v1.done', 'true');
-      } catch {
-        // Ignore storage errors
-      }
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
@@ -3756,7 +3779,7 @@ export function App() {
               onOpenOutputs={() => {
                 setActivityDrawerOpen(false);
                 setLauncherOpen(false);
-                openNativeApp('activity');
+                openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
               }}
               onOpenWallpapers={() => openSettingsAt('appearance')}
               onOpenSettings={() => setSettingsOpen(true)}
@@ -4077,6 +4100,7 @@ export function App() {
         bootstrapRuntimePercent={waylandReady ? 100 : voiceBootstrapRuntime.percent}
         onBootstrapPhaseChange={setVoiceBootstrapPhase}
         onCompleteVoiceBootstrap={handleCompleteVoiceBootstrap}
+        onAbortVoiceBootstrapToOnboarding={handleAbortVoiceBootstrapToOnboarding}
         onLaunchBootstrapMission={handleLaunchBootstrapMission}
         dockHandleRef={spiritOrbDockRef}
         topBannerVisible={topBannerVisible}
@@ -4299,7 +4323,7 @@ export function App() {
                 </button>
               </Tooltip>
               <ChromeButton
-                className="hi0-dock__item-menu"
+                className="hi0-dock__item-menu hi0-icon-hit-24"
                 aria-label={t('dock.itemMenuAria', { title })}
                 aria-haspopup="menu"
                 title={t('dock.itemMenuAria', { title })}
@@ -4418,7 +4442,7 @@ export function App() {
               </Tooltip>
               {!exiting ? (
                 <ChromeButton
-                  className="hi0-dock__item-menu"
+                  className="hi0-dock__item-menu hi0-icon-hit-24"
                   aria-label={t('dock.itemMenuAria', { title })}
                   aria-haspopup="menu"
                   title={t('dock.itemMenuAria', { title })}
@@ -4454,7 +4478,7 @@ export function App() {
             if (activityFullscreenOpen) {
               closeNativeApp('activity');
             } else {
-              openNativeApp('activity', null);
+              openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
             }
           }}
         />
@@ -4654,7 +4678,7 @@ export function App() {
         onClose={handleQuickLookClose}
       >
         {quickLookMounted || Boolean(quickLookPath) ? (
-          <Suspense fallback={null}>
+          <Suspense fallback={<ModalSuspenseFallback />}>
             <SpaceQuickLookOverlay
               filePath={quickLookPath}
               recentOutputs={quickLookSiblings ?? recentOutputs}
