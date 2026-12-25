@@ -1,7 +1,7 @@
 export * from './sqlite-world.js';
 export * from './session-store.js';
+export * from './step-screenshots.js';
 export * from './secret-redaction.js';
-export * from './untrusted.js';
 export * from './sandbox-kernel-tools.js';
 export * from './resilient-fetch.js';
 export * from './anthropic-messages-fetch.js';
@@ -20,6 +20,7 @@ export * from './system-voice.js';
 export * from './ui-synthesizer.js';
 export * from './desktop-customization.js';
 export * from './user-memory.js';
+export * from './tool-schemas.js';
 export * from './shared-capabilities.js';
 export * from './fx-driver.js';
 export * from './duplex-sidecar.js';

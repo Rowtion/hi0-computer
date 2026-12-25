@@ -19,6 +19,7 @@ import {
   ManagedFxDriver,
   ManagedOAuthSessionManager,
   ManagedSessionStore,
+  ManagedStepScreenshotStore,
   mintCustomProfileId,
   normalizeRelayProtocol,
   normalizeTurnUsage,
@@ -27,6 +28,9 @@ import {
   rememberUserProfileFact,
   SqliteDurableWorld,
   syncExternalModelCatalog,
+  type FxAgentHostTool,
+  type FxToolContext,
+  type FxToolResult,
   type ForgetUserProfileResult,
   type ManagedHistoryRecallItem,
   type ManagedInputImage,
@@ -43,6 +47,7 @@ import type {
   ManagedMessage,
   ManagedProviderId,
   ManagedSessionStatus,
+  ManagedToolScreenshot,
   ManagedToolTrace,
 } from '@hi0/protocol';
 import {
@@ -170,6 +175,21 @@ export function createDurableManagedAgentBackend(
   const inflightTurns = new Map<string, InflightTurnAccumulator>();
   const activeTurnIds = new Set<string>();
   const existingSessionIds = new Set<string>();
+  const screenshotStore = store.screenshotsDir
+    ? new ManagedStepScreenshotStore({ rootDir: store.screenshotsDir })
+    : null;
+  const pendingScreenshotsByCallId = new Map<
+    string,
+    { sessionId: string; screenshots: ManagedToolScreenshot[] }
+  >();
+
+  const clearPendingScreenshotsForSession = (sessionId: string): void => {
+    for (const [key, entry] of pendingScreenshotsByCallId.entries()) {
+      if (entry.sessionId === sessionId) {
+        pendingScreenshotsByCallId.delete(key);
+      }
+    }
+  };
 
   const sessionExists = (sessionId: string): boolean => {
     if (existingSessionIds.has(sessionId)) {
@@ -321,6 +341,13 @@ export function createDurableManagedAgentBackend(
         trace.isError = payload.isError;
         if (payload.outputPreview !== undefined) {
           trace.outputPreview = payload.outputPreview;
+        }
+        const savedShots = pendingScreenshotsByCallId.get(payload.callId);
+        if (savedShots && savedShots.sessionId === sessionId) {
+          pendingScreenshotsByCallId.delete(payload.callId);
+          if (savedShots.screenshots.length > 0) {
+            trace.screenshots = savedShots.screenshots;
+          }
         }
         if (!existing && acc) {
           acc.toolTraces.push(trace);
@@ -678,10 +705,48 @@ export function createDurableManagedAgentBackend(
     });
   };
 
+  const wrappedDriverTools: FxAgentHostTool[] = factoryCtx.tools.map((tool) => ({
+    ...tool,
+    execute: async (toolInput: unknown, toolCtx: FxToolContext) => {
+      const out = await tool.execute(toolInput, toolCtx);
+      if (
+        screenshotStore &&
+        out &&
+        typeof out === 'object' &&
+        Array.isArray((out as FxToolResult).images) &&
+        (out as FxToolResult).images!.length > 0
+      ) {
+        const ctxSessionId =
+          toolCtx?.context &&
+          typeof toolCtx.context === 'object' &&
+          !Array.isArray(toolCtx.context) &&
+          typeof (toolCtx.context as Record<string, unknown>).hi0SessionId === 'string'
+            ? ((toolCtx.context as Record<string, unknown>).hi0SessionId as string)
+            : toolCtx?.sessionId;
+        const callId = toolCtx?.executionId;
+        if (ctxSessionId && callId) {
+          const saved = screenshotStore.saveStepScreenshots(
+            ctxSessionId,
+            callId,
+            (out as FxToolResult).images!,
+            Date.now(),
+          );
+          if (saved.length > 0) {
+            pendingScreenshotsByCallId.set(callId, {
+              sessionId: ctxSessionId,
+              screenshots: saved,
+            });
+          }
+        }
+      }
+      return out;
+    },
+  }));
+
   fxDriver = new ManagedFxDriver({
     durability,
     agentName: 'hi0-managed',
-    tools: factoryCtx.tools,
+    tools: wrappedDriverTools,
     effortPolicy,
     fetchImpl: options.fetchImpl,
     ...(options.heartbeatIntervalMs !== undefined
@@ -998,14 +1063,20 @@ export function createDurableManagedAgentBackend(
     async deleteSession(sessionId) {
       if (!store.getSession(sessionId)) {
         existingSessionIds.delete(sessionId);
+        clearPendingScreenshotsForSession(sessionId);
         return false;
       }
       existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
+      clearPendingScreenshotsForSession(sessionId);
       await fxDriver.cancelSession(sessionId);
       const deleted = store.deleteSession(sessionId);
       existingSessionIds.delete(sessionId);
       return deleted;
+    },
+
+    readStepScreenshot(sessionId, filename) {
+      return screenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
     },
 
     async askSession(sessionId, question, askOptions): Promise<ManagedAskResponse> {

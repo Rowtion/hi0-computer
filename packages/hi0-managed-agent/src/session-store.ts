@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   MANAGED_EFFORT_MODES,
@@ -50,7 +50,8 @@ import {
   hardenSqliteFilePermissions,
   openManagedSqliteDb,
 } from './sqlite-world.js';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
+import { deleteSessionScreenshotsDir } from './step-screenshots.js';
 import {
   buildCjkFtsQueryTerms,
   tokenizeForCjkFts,
@@ -115,6 +116,8 @@ const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'stopReason',
   'queuedAs',
   'code',
+  'filename',
+  'mimeType',
 ]);
 
 export interface StoredProviderOAuthToken {
@@ -159,6 +162,8 @@ export interface ManagedSessionStoreOptions {
   db?: DatabaseSync;
   /** SQLite file path (or `':memory:'`) when opening a dedicated DB connection or hardening file perms. */
   dbPath?: string;
+  /** Optional directory where per-session step screenshots are persisted on disk. */
+  screenshotsDir?: string;
   /** Whether to reset interrupted `'running'`/`'waiting_*'` sessions to `'idle'` on startup. Default `true`. */
   recoverRunningOnOpen?: boolean;
   /** Optional external OS-vault/encrypted secret store for provider API keys (never stored in plaintext SQLite). */
@@ -289,6 +294,7 @@ function deriveSessionTitle(text: string): string {
 export class ManagedSessionStore {
   readonly db: DatabaseSync;
   readonly dbPath: string | null;
+  readonly screenshotsDir: string | null;
   private readonly ownsDb: boolean;
   private readonly secretStore?: ProviderSecretStore;
   private readonly emitter = new EventEmitter();
@@ -355,6 +361,12 @@ export class ManagedSessionStore {
     if (this.dbPath) {
       hardenSqliteFilePermissions(this.dbPath);
     }
+
+    this.screenshotsDir = options.screenshotsDir
+      ? resolve(options.screenshotsDir)
+      : this.dbPath
+        ? join(dirname(this.dbPath), 'session-screenshots')
+        : null;
   }
 
   private initSchema(): void {
@@ -2294,7 +2306,7 @@ export class ManagedSessionStore {
 
   deleteSession(sessionId: string): boolean {
     this.discardPendingDeltas(sessionId);
-    return this.runInSavepoint(() => {
+    const deleted = this.runInSavepoint(() => {
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
       if (this.fts5Enabled) {
         this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
@@ -2305,6 +2317,8 @@ export class ManagedSessionStore {
       }
       return res.changes > 0;
     });
+    deleteSessionScreenshotsDir(this.screenshotsDir, sessionId);
+    return deleted;
   }
 
   recoverInterruptedSessions(): number {

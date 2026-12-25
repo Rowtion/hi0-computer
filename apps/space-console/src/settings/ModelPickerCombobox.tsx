@@ -174,12 +174,16 @@ export function ModelPickerCombobox({
 
   useEffect(() => {
     if (!open) return;
-    const raf =
+    updatePortalPosition();
+    searchInputRef.current?.focus({ preventScroll: true });
+    const focusTimer =
       typeof window !== 'undefined'
-        ? window.requestAnimationFrame(() => {
+        ? window.setTimeout(() => {
             updatePortalPosition();
-            searchInputRef.current?.focus({ preventScroll: true });
-          })
+            if (typeof document !== 'undefined' && document.activeElement !== searchInputRef.current) {
+              searchInputRef.current?.focus({ preventScroll: true });
+            }
+          }, 0)
         : 0;
     const onPointerDown = (ev: MouseEvent) => {
       const target = ev.target as Node;
@@ -206,8 +210,8 @@ export function ModelPickerCombobox({
       window.addEventListener('resize', onScrollOrResize);
     }
     return () => {
-      if (typeof window !== 'undefined' && raf) {
-        window.cancelAnimationFrame(raf);
+      if (typeof window !== 'undefined' && focusTimer) {
+        window.clearTimeout(focusTimer);
       }
       if (typeof document !== 'undefined') {
         document.removeEventListener('mousedown', onPointerDown);

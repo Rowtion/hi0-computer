@@ -30,8 +30,8 @@ import React, {
 } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n, type MessageKey } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { formatTraceToolLabel } from '../lib/human-copy';
-import { hubFetch } from '../lib/hub-auth';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
@@ -79,6 +79,7 @@ import type {
   ManagedTurnHeartbeat,
 } from './types';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import { uploadSingleWorkspaceInputFile } from './workspace-attachments';
 import {
   useLiveDuplexVoice,
   type LiveVoiceCaption,
@@ -1134,31 +1135,17 @@ export function SpiritOrbDock({
 
   // Escape key returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
   // or exits bootstrap cleanly while keeping live voice online once ready.
-  useEffect(() => {
-    if (!isBootstrapActive) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        const action = resolveBootstrapEscapeAction({
-          bootstrapPhase,
-          bootstrapRuntimeReady,
-        });
-        if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
-          onAbortVoiceBootstrapToOnboarding();
-          return;
-        }
-        onCompleteVoiceBootstrap?.();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    bootstrapPhase,
-    bootstrapRuntimeReady,
-    isBootstrapActive,
-    onAbortVoiceBootstrapToOnboarding,
-    onCompleteVoiceBootstrap,
-  ]);
+  useEscapeLayer(isBootstrapActive, ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP, () => {
+    const action = resolveBootstrapEscapeAction({
+      bootstrapPhase,
+      bootstrapRuntimeReady,
+    });
+    if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
+      onAbortVoiceBootstrapToOnboarding();
+      return;
+    }
+    onCompleteVoiceBootstrap?.();
+  });
 
   // Focus the native bottom capsule input when entering silent abyss mode or when mic is denied
   useEffect(() => {
@@ -1192,10 +1179,19 @@ export function SpiritOrbDock({
   }, [autoStartVoiceSeq, liveStartVoice, liveVoice.active, suspendVoice, visible]);
 
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
+  const onLiveVoiceActiveChangeRef = useRef(onLiveVoiceActiveChange);
+  onLiveVoiceActiveChangeRef.current = onLiveVoiceActiveChange;
 
   useEffect(() => {
     onLiveVoiceActiveChange?.(effectiveLiveVoiceActive);
   }, [effectiveLiveVoiceActive, onLiveVoiceActiveChange]);
+
+  useEffect(
+    () => () => {
+      onLiveVoiceActiveChangeRef.current?.(false);
+    },
+    [],
+  );
   const effectiveVoiceLevel = controlledVoiceLevel ?? liveVoice.voiceLevel;
   const effectiveLiveVoiceStatus: LiveVoiceStatus =
     controlledLiveVoiceStatus ??
@@ -1831,6 +1827,22 @@ export function SpiritOrbDock({
     sidecarEntries.length,
   ]);
 
+  useEscapeLayer(
+    visible && (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply) || orbHovered),
+    ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
+    () => {
+      if (orbHovered) {
+        setOrbHovered(false);
+      }
+      if (ephemeralReply) {
+        setDismissedReplyKey(ephemeralReply.key);
+      }
+      if (stage === 'capsule' || stage === 'panel') {
+        setStage('orb');
+      }
+    },
+  );
+
   // Global Cmd+K / Ctrl+K (and Cmd+J / Ctrl+J) toggle for minimal text composer (`Q2 = Option A`)
   useEffect(() => {
     if (!visible) return;
@@ -1860,29 +1872,11 @@ export function SpiritOrbDock({
           if (prev === 'capsule' && !draft.trim() && pendingSnippets.length === 0) return 'orb';
           return 'capsule';
         });
-        return;
-      }
-      if (
-        ev.key === 'Escape' &&
-        !ev.defaultPrevented &&
-        (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply) || orbHovered)
-      ) {
-        if (document.querySelector('[role="dialog"]')) return;
-        ev.preventDefault();
-        if (orbHovered) {
-          setOrbHovered(false);
-        }
-        if (ephemeralReply) {
-          setDismissedReplyKey(ephemeralReply.key);
-        }
-        if (stage === 'capsule' || stage === 'panel') {
-          setStage('orb');
-        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [configured, draft, ephemeralReply, onOpenAgentSettings, orbHovered, pendingSnippets.length, setStage, stage, visible]);
+  }, [bootstrapPhase, configured, draft, onOpenAgentSettings, pendingSnippets.length, setStage, visible]);
 
   // Click outside on desktop collapses `capsule` -> `orb` cleanly (blurs input & arms voice cooldown guard)
   useEffect(() => {
@@ -1897,27 +1891,6 @@ export function SpiritOrbDock({
     window.addEventListener('pointerdown', onPointerDown, true);
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [setStage, stage]);
-
-  const uploadSingleWorkspaceInputFile = useCallback(async (file: File): Promise<string | null> => {
-    try {
-      const buf = await file.arrayBuffer();
-      const res = await hubFetch(
-        `/api/workspace/input?name=${encodeURIComponent(file.name || 'file')}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: buf,
-        },
-      );
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        file?: { path?: string };
-      } | null;
-      return res.ok && data?.ok && typeof data.file?.path === 'string' ? data.file.path : null;
-    } catch {
-      return null;
-    }
-  }, []);
 
   const ingestIncomingFiles = useCallback(
     (files: FileList | File[], opts?: { expandIfRestingOrb?: boolean }) => {
@@ -1974,7 +1947,7 @@ export function SpiritOrbDock({
         setStage('capsule');
       }
     },
-    [effectiveLiveVoiceActive, setStage, stage, uploadSingleWorkspaceInputFile],
+    [effectiveLiveVoiceActive, setStage, stage],
   );
 
   useEffect(() => {

@@ -27,6 +27,7 @@ import { AppIconStore, isValidAppIconId } from './app-icons.js';
 import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
 import { describeControlContext, InputArbiter } from './arbiter.js';
+import { AudioMux } from './audio-mux.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import type { CftInstallerLike } from './cft-installer.js';
@@ -125,6 +126,7 @@ import {
   isPathEqualOrInside,
   normalizeComparablePath,
   openPathInHostFileManager,
+  resolvePlatformLogsDir,
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
@@ -247,7 +249,7 @@ export function isAllowedViewerApiRoute(
   if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
     return true;
   }
-  if (pathname === '/api/browser/clear-data' || pathname === '/api/host-browser/clear-data') {
+  if (pathname === '/api/browser/clear-data') {
     return false;
   }
   if (pathname === '/api/browser' || pathname.startsWith('/api/browser/')) {
@@ -270,13 +272,21 @@ export function isAllowedViewerApiRoute(
   if (isRead && pathname === '/api/agent/stage') {
     return true;
   }
-  if (isRead && /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+)?)$/.test(pathname)) {
+  if (
+    isRead &&
+    /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+(?:\/screenshots\/[^/]+)?)?)$/.test(
+      pathname,
+    )
+  ) {
     return true;
   }
   if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
     return isRead || (m === 'POST' && pathname === '/api/outputs' && canControl);
   }
   if (m === 'POST' && pathname === '/api/workspace/input') {
+    return canControl;
+  }
+  if (m === 'GET' && pathname === '/api/clipboard') {
     return canControl;
   }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
@@ -390,8 +400,10 @@ export interface HubServerOptions {
   agentDir?: string;
   workspaceDir?: string;
   hostHomeDir?: string;
+  logsDir?: string;
   usersStorePath?: string;
   upstreamDisplayWsUrl?: string;
+  upstreamAudioWsUrl?: string;
   initialControlState?: ControlState;
   initialControlLocked?: boolean;
   initialControllerClientId?: string;
@@ -688,9 +700,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       : Number.isFinite(envExternalAgentIdleYieldMs) && envExternalAgentIdleYieldMs > 0
         ? envExternalAgentIdleYieldMs
         : undefined;
-  // Ephemeral test servers (port: 0) must never default to the live container's 18080 display socket
+  // Ephemeral test servers (port: 0) must never default to the live container's 18080/18082 sockets
   const upstreamDisplayWsUrl =
     options.upstreamDisplayWsUrl ?? (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18080/ws');
+  const upstreamAudioWsUrl =
+    options.upstreamAudioWsUrl ??
+    (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18082/ws');
   const staticDir = options.staticDir ? resolve(options.staticDir) : null;
   const consoleBuildId = (() => {
     if (!staticDir) return null;
@@ -2309,6 +2324,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hubUrl: `http://${host}:${actualPort ?? port}`,
       homeDir: options.hostHomeDir,
     }),
+    logsDir: options.logsDir ?? resolvePlatformLogsDir({ homeDir: options.hostHomeDir }),
     egressProxy,
     spaceConfig,
     bootstrap: options.bootstrap,
@@ -3575,7 +3591,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           client: installed.client,
-          user,
+          user: toPublicOsUser(user),
           skillsInstalled,
           clients: registry.listClients(),
           users: osUsers.list(),
@@ -4032,6 +4048,54 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/clipboard') {
+      const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+      const sendClipboardJson = (status: number, payload: unknown): void => {
+        const body = JSON.stringify(payload);
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+      };
+      if (hubAuth?.kind === 'viewer') {
+        const snap = arbiter.getSnapshot();
+        const isLocalPrivacyTakeover =
+          (snap.state === 'AWAITING_HUMAN' || snap.state === 'HUMAN_TAKEOVER') &&
+          !(typeof snap.controllerClientId === 'string' && snap.controllerClientId.startsWith('mcp-app:'));
+        if (isLocalPrivacyTakeover) {
+          sendClipboardJson(403, {
+            ok: false,
+            error: 'Guest clipboard is locked during owner privacy takeover',
+          });
+          return;
+        }
+      }
+      if (typeof options.vm?.getGuestClipboard !== 'function') {
+        sendClipboardJson(503, { ok: false, error: 'Guest clipboard is unavailable' });
+        return;
+      }
+      try {
+        const rawText = await options.vm.getGuestClipboard();
+        const text = typeof rawText === 'string' ? rawText : '';
+        if (Buffer.byteLength(text, 'utf8') > MAX_CLIPBOARD_BYTES) {
+          sendClipboardJson(413, {
+            ok: false,
+            error: 'Guest clipboard payload exceeds 1 MiB limit',
+          });
+          return;
+        }
+        sendClipboardJson(200, { ok: true, text });
+      } catch (err) {
+        sendClipboardJson(503, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to read guest clipboard',
+        });
+      }
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/workspace/input') {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       const rawName =
@@ -4409,11 +4473,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const controlWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const displayWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  const audioWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
+  const audioMux = new AudioMux({ upstreamWsUrl: upstreamAudioWsUrl });
+
   attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
   attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });
+  attachServerErrorGuard(audioWss, { subsystem: 'hub-server', operation: 'wss.audio' });
   attachServerErrorGuard(activityWss, { subsystem: 'hub-server', operation: 'wss.activity' });
   attachServerErrorGuard(hostBrowserWss, { subsystem: 'hub-server', operation: 'wss.host-browser' });
 
@@ -4750,6 +4818,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
       return;
     }
+    if (url.pathname === '/ws/audio') {
+      console.log(`[hi0-hub] WS upgrade /ws/audio origin=${String(req.headers.origin)}`);
+      audioWss.handleUpgrade(req, socket, head, (ws) => {
+        audioMux.attachViewer(ws);
+      });
+      return;
+    }
     if (url.pathname === '/ws/activity') {
       if (wsAuth.kind !== 'session') {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -4796,8 +4871,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     mcpRuntime.close();
     await devPortProxy.close().catch(() => undefined);
     displayMux.close();
+    audioMux.close();
     controlWss.close();
     displayWss.close();
+    audioWss.close();
     activityWss.close();
     hostBrowserWss.close();
     throw err;
@@ -5002,6 +5079,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
             },
             { name: 'controlWss.close', run: () => { controlWss.close(); } },
             { name: 'displayWss.close', run: () => { displayWss.close(); } },
+            { name: 'audioMux.close', run: () => { audioMux.close(); } },
+            { name: 'audioWss.close', run: () => { audioWss.close(); } },
             { name: 'activityWss.close', run: () => { activityWss.close(); } },
             { name: 'hostBrowserWss.close', run: () => { hostBrowserWss.close(); } },
             {

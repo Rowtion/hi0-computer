@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  isValidScreenshotFilename,
+  isValidScreenshotSessionId,
   mintCustomProfileId,
   normalizeRelayProtocol,
   type DesktopCustomizationPatch,
@@ -989,6 +991,51 @@ export function createManagedAgentRouteController(
       req.once('close', onDisconnect);
       req.once('aborted', onDisconnect);
       res.once('close', onDisconnect);
+      return true;
+    }
+
+    // Session step screenshot media route: GET /api/managed/sessions/:id/screenshots/:filename
+    const screenshotMatch = pathname.match(
+      /^\/api\/managed\/sessions\/([^/]+)\/screenshots\/([^/]+)$/,
+    );
+    if (screenshotMatch) {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+        return true;
+      }
+      let sessionId: string;
+      let filename: string;
+      try {
+        sessionId = decodeURIComponent(screenshotMatch[1]!);
+        filename = decodeURIComponent(screenshotMatch[2]!);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_PATH', error: 'Malformed screenshot path' });
+        return true;
+      }
+      if (!isValidScreenshotSessionId(sessionId) || !isValidScreenshotFilename(filename)) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_SCREENSHOT_REF',
+          error: 'Invalid session ID or screenshot filename',
+        });
+        return true;
+      }
+      const media = host.readStepScreenshot(sessionId, filename);
+      if (!media) {
+        sendJson(res, 404, {
+          ok: false,
+          code: 'NOT_FOUND',
+          error: 'Step screenshot not found',
+        });
+        return true;
+      }
+      res.writeHead(200, {
+        'Content-Type': media.mimeType,
+        'Content-Length': String(media.bytes),
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(media.data);
       return true;
     }
 

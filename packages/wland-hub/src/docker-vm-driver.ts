@@ -95,6 +95,8 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       `127.0.0.1:${this.displayPort}:48080`,
       '-p',
       `127.0.0.1:${this.launcherPort}:48081`,
+      '-p',
+      `127.0.0.1:${this.audioPort}:48082`,
       '-v',
       `${this.workspaceDir}:/workspace`,
       '-v',
@@ -164,13 +166,19 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
         };
       };
       const running = Boolean(entry?.State?.Running);
-      let mappedPorts: { displayPort: number; launcherPort: number } | null = null;
+      let mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null =
+        null;
       if (running) {
         const ports = entry?.NetworkSettings?.Ports;
         const displayPort = Number(ports?.['48080/tcp']?.[0]?.HostPort ?? 0);
         const launcherPort = Number(ports?.['48081/tcp']?.[0]?.HostPort ?? 0);
+        const audioPort = Number(ports?.['48082/tcp']?.[0]?.HostPort ?? 0);
         if (displayPort > 0 && launcherPort > 0) {
-          mappedPorts = { displayPort, launcherPort };
+          mappedPorts = {
+            displayPort,
+            launcherPort,
+            ...(audioPort > 0 ? { audioPort } : {}),
+          };
         }
       }
       return {

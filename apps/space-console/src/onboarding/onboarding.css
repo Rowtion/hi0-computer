@@ -729,6 +729,44 @@
   word-break: break-word;
 }
 
+.hi0-os-ob__error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.hi0-os-ob__error-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--ob-hairline);
+  background: var(--ob-card-bg);
+  color: var(--ob-ink);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 520;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.hi0-os-ob__error-action-btn:hover {
+  background: var(--ob-ghost-hover);
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__error-action-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 /* v0.4 First-Run Brain & Live Voice Card — Cloud & Abyss v2.2 matte surface (glassBlur: 0px) */
 .hi0-os-ob__voice-card {
   display: flex;

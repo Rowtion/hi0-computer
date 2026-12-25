@@ -12,7 +12,6 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import {
@@ -29,7 +28,6 @@ import {
   useLiveAnnouncer,
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
-import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
@@ -46,6 +44,11 @@ import {
   useOrbDefaultInteraction,
   usePreferredLiveVoice,
 } from '../managed-agent/live-subtitle-style';
+import {
+  requestBootstrapStart,
+  type RuntimeBackgroundUpdateStatus,
+  type RuntimeBootstrapSnapshot,
+} from '../onboarding/bootstrap-start';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
@@ -141,6 +144,7 @@ export interface SettingsModalProps {
   onOpenSpaceFinder?: () => void;
   onChangeSpaceDir?: () => void;
   initialUpdateInfo?: Hi0UpdateInfo | null;
+  initialBootstrapSnapshot?: RuntimeBootstrapSnapshot | null;
   onUpdateInfoChange?: (info: Hi0UpdateInfo | null) => void;
   onUninstalled?: (opts: { removedRuntime: boolean; removedAppData: boolean }) => void;
 }
@@ -170,6 +174,7 @@ export function SettingsModal({
   onOpenSpaceFinder,
   onChangeSpaceDir,
   initialUpdateInfo = null,
+  initialBootstrapSnapshot = null,
   onUpdateInfoChange,
   onUninstalled,
 }: SettingsModalProps) {
@@ -188,6 +193,10 @@ export function SettingsModal({
   const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [bootstrapSnapshot, setBootstrapSnapshot] = useState<RuntimeBootstrapSnapshot | null>(
+    initialBootstrapSnapshot,
+  );
+  const [restartingRuntimeUpdate, setRestartingRuntimeUpdate] = useState(false);
   const reducedMotion = useReducedMotion() ?? false;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -245,6 +254,99 @@ export function SettingsModal({
     void handleCheckUpdate(false);
   }, [open, updateInfo, handleCheckUpdate]);
 
+  const fetchBootstrapSnapshot = useCallback(async () => {
+    try {
+      const res = await hubFetch('/api/system/bootstrap');
+      if (!res.ok) return null;
+      const payload = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        bootstrap?: RuntimeBootstrapSnapshot;
+      } | null;
+      const next =
+        payload && typeof payload === 'object' && payload.bootstrap && typeof payload.bootstrap === 'object'
+          ? payload.bootstrap
+          : null;
+      if (next) {
+        setBootstrapSnapshot(next);
+      }
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void fetchBootstrapSnapshot();
+  }, [open, fetchBootstrapSnapshot]);
+
+  const stagedUpdateReady = Boolean(bootstrapSnapshot?.stagedUpdateReady);
+  const stagedUpdateVersion = bootstrapSnapshot?.stagedUpdateVersion?.trim() || null;
+  const backgroundUpdateStatus: RuntimeBackgroundUpdateStatus | undefined =
+    bootstrapSnapshot?.backgroundUpdateStatus;
+  const isBootstrapTransitioning =
+    bootstrapSnapshot?.phase === 'checking' ||
+    bootstrapSnapshot?.phase === 'verifying' ||
+    bootstrapSnapshot?.phase === 'importing' ||
+    bootstrapSnapshot?.phase === 'starting_vm';
+
+  useEffect(() => {
+    if (!open) return;
+    const shouldPoll =
+      restartingRuntimeUpdate ||
+      isBootstrapTransitioning ||
+      backgroundUpdateStatus === 'checking' ||
+      backgroundUpdateStatus === 'downloading' ||
+      backgroundUpdateStatus === 'verifying';
+    if (!shouldPoll) return;
+    const timer = window.setInterval(() => {
+      void fetchBootstrapSnapshot().then((next) => {
+        if (!next) return;
+        if (restartingRuntimeUpdate && next.phase === 'ready' && !next.stagedUpdateReady) {
+          setRestartingRuntimeUpdate(false);
+          announce(t('settings.update.runtimeRestartSuccess'), { politeness: 'polite' });
+        } else if (restartingRuntimeUpdate && next.phase === 'error') {
+          setRestartingRuntimeUpdate(false);
+          notifyWarning(
+            t('settings.update.runtimeRestartFailed'),
+            next.error || t('desktop.error.serviceUnavailable'),
+          );
+        }
+      });
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [
+    open,
+    restartingRuntimeUpdate,
+    isBootstrapTransitioning,
+    backgroundUpdateStatus,
+    fetchBootstrapSnapshot,
+    announce,
+    notifyWarning,
+    t,
+  ]);
+
+  const handleRestartStagedRuntime = useCallback(async () => {
+    setRestartingRuntimeUpdate(true);
+    announce(t('settings.update.runtimeApplying'), { politeness: 'polite' });
+    const result = await requestBootstrapStart(
+      hubFetch,
+      t('settings.update.runtimeRestartFailed'),
+    );
+    if (!result.ok) {
+      setRestartingRuntimeUpdate(false);
+      notifyWarning(t('settings.update.runtimeRestartFailed'), result.error);
+      return;
+    }
+    if (result.bootstrap) {
+      setBootstrapSnapshot(result.bootstrap);
+      if (result.bootstrap.phase === 'ready' && !result.bootstrap.stagedUpdateReady) {
+        setRestartingRuntimeUpdate(false);
+        announce(t('settings.update.runtimeRestartSuccess'), { politeness: 'polite' });
+      }
+    }
+  }, [announce, notifyWarning, t]);
+
   useEscapeLayer(
     open && clearBrowserConfirmOpen,
     ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
@@ -259,7 +361,20 @@ export function SettingsModal({
       if (!resetting) setResetConfirmOpen(false);
     },
   );
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => onOpenChange(false));
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (
+      activeEl?.closest(
+        '.hi0-mpick__popover, [role="listbox"], [data-open="true"].hi0-mpick__trigger, [data-expanded="true"] [role="combobox"], [aria-expanded="true"][aria-haspopup], .hi0-agset-compact__voice-input',
+      )
+    ) {
+      return false;
+    }
+    onOpenChange(false);
+  });
 
   useEffect(() => {
     if (!open) {
@@ -349,25 +464,18 @@ export function SettingsModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      {typeof document !== 'undefined' ? (
-        createPortal(<OverlayDragStrip zIndex={4452} />, document.body)
-      ) : (
-        <OverlayDragStrip zIndex={4452} />
-      )}
       <DialogContent
         layout="sheet"
         hideHeader
         title={t('settings.dialogAria')}
         aria-label={t('settings.dialogAria')}
         overlayClassName="hi0-macset-backdrop"
+        dragStripZIndex={4452}
         className="hi0-macset-shell"
         onEscapeKeyDown={(ev) => ev.preventDefault()}
         onPointerDownOutside={(ev) => {
           const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
-          if (
-            target?.closest?.('.hi0-overlay-drag-strip') ||
-            target?.closest?.('.hi0-stmp__popover')
-          ) {
+          if (target?.closest?.('.hi0-stmp__popover')) {
             ev.preventDefault();
           }
         }}
@@ -530,6 +638,14 @@ export function SettingsModal({
                       <ExternalAgentAccessRow
                         active={open && !isDetailRoute}
                         onChanged={onAgentChanged}
+                        onOpenConnectApps={
+                          onOpenMcpConnect
+                            ? () => {
+                                onOpenChange(false);
+                                onOpenMcpConnect();
+                              }
+                            : undefined
+                        }
                       />
 
                       <div className="hi0-macset__row" data-setting-row="language">
@@ -832,6 +948,45 @@ export function SettingsModal({
                             ) : null}
                             {hasAvail && updateInfo?.notes ? (
                               <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
+                            ) : null}
+                            {stagedUpdateReady || restartingRuntimeUpdate ? (
+                              <div
+                                className="hi0-macset__runtime-banner"
+                                role="status"
+                                data-testid="staged-runtime-update-banner"
+                                data-background-update-status={backgroundUpdateStatus ?? 'staged'}
+                              >
+                                <div className="hi0-macset__runtime-banner-copy">
+                                  <span className="hi0-macset__runtime-banner-title">
+                                    <span>{t('settings.update.runtimeStagedTitle')}</span>
+                                    {stagedUpdateVersion ? (
+                                      <Badge size="sm" tone="info">
+                                        v{stagedUpdateVersion}
+                                      </Badge>
+                                    ) : null}
+                                  </span>
+                                  <span className="hi0-macset__runtime-banner-desc">
+                                    {restartingRuntimeUpdate
+                                      ? t('settings.update.runtimeApplying')
+                                      : stagedUpdateVersion
+                                        ? t('settings.update.runtimeStagedVersion', {
+                                            version: stagedUpdateVersion,
+                                          })
+                                        : t('settings.update.runtimeStagedReady')}
+                                  </span>
+                                </div>
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  loading={restartingRuntimeUpdate}
+                                  disabled={restartingRuntimeUpdate || restarting || resetting}
+                                  onClick={() => void handleRestartStagedRuntime()}
+                                >
+                                  {restartingRuntimeUpdate
+                                    ? t('settings.update.runtimeRestarting')
+                                    : t('settings.update.runtimeRestartAction')}
+                                </Button>
+                              </div>
                             ) : null}
                           </div>
                         );
