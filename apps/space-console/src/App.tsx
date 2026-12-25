@@ -3644,7 +3644,6 @@ export function App() {
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
-      aria-label="Hi0 Computer workspace"
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
@@ -3677,6 +3676,7 @@ export function App() {
         id={setupModalOpen ? undefined : 'hi0-main-content'}
         role={setupModalOpen ? undefined : 'main'}
         className="hi0-desktop-main"
+        aria-label={setupModalOpen ? undefined : 'Hi0 Computer workspace'}
         tabIndex={setupModalOpen ? undefined : -1}
         aria-hidden={setupModalOpen || undefined}
         inert={setupModalOpen ? true : undefined}
@@ -4302,7 +4302,7 @@ export function App() {
                 </button>
               </Tooltip>
               <ChromeButton
-                className="hi0-dock__item-menu"
+                className="hi0-dock__item-menu hi0-icon-hit-24"
                 aria-label={t('dock.itemMenuAria', { title })}
                 aria-haspopup="menu"
                 title={t('dock.itemMenuAria', { title })}
@@ -4421,7 +4421,7 @@ export function App() {
               </Tooltip>
               {!exiting ? (
                 <ChromeButton
-                  className="hi0-dock__item-menu"
+                  className="hi0-dock__item-menu hi0-icon-hit-24"
                   aria-label={t('dock.itemMenuAria', { title })}
                   aria-haspopup="menu"
                   title={t('dock.itemMenuAria', { title })}
@@ -4753,70 +4753,83 @@ export function App() {
       ) : null}
 
       {setupModalOpen ? (
-        <Suspense fallback={<ModalSuspenseFallback />}>
-          <Hi0Onboarding
-            open
-            workspaceDir={workspaceDir}
-            defaultSpaceDir={onboardingDefaultDir}
-            spaceInitialized={onboardingDefaultDir === null}
-            reconfigureMode={onboardingStepReq.reconfigure}
-            initialStep={onboardingStepReq.step}
-            stepSeq={onboardingStepReq.seq}
-            onSpaceInitialized={(dir) => {
-              setOsOnboardingOpen(true);
-              setOnboardingDefaultDir(null);
-              setHubWorkspaceDir(dir);
-              void refreshMcpClients();
-              void refreshStatus();
-            }}
-            onAgentChanged={() => {
-              void refreshMcpClients();
-              void managedAgent.refreshStatus();
-            }}
-            onComplete={() => {
-              try {
-                localStorage.setItem('hi0.onboarding.v1.done', 'true');
-              } catch {
-                // Ignore
-              }
-              setDesktopRevealing(true);
-              window.setTimeout(() => setDesktopRevealing(false), 640);
-              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-              setOsOnboardingOpen(false);
-              void refreshMcpClients();
-              void refreshStatus();
-              void managedAgent.refreshStatus();
-            }}
-            onPrepareVoiceBootstrap={(opts) => {
-              spiritOrbDockRef.current?.prepareBootstrapAudio(opts);
-            }}
-            onCancelVoiceBootstrapPrep={() => {
-              spiritOrbDockRef.current?.cancelBootstrapAudioPrep();
-            }}
-            onStartVoiceBootstrap={handleStartVoiceBootstrap}
-            onStartVoiceSession={() => {
-              try {
-                localStorage.setItem('hi0.onboarding.v1.done', 'true');
-              } catch {
-                // Ignore
-              }
-              setDesktopRevealing(true);
-              window.setTimeout(() => setDesktopRevealing(false), 640);
-              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-              setOsOnboardingOpen(false);
-              void refreshMcpClients();
-              void refreshStatus();
-              void managedAgent.refreshStatus();
-              setAutoStartVoiceSeq((prev) => prev + 1);
-            }}
-            onClose={() => {
-              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-              setOsOnboardingOpen(false);
-              void refreshStatus();
-              void managedAgent.refreshStatus();
-            }}
-          />
-        </Suspense>
+        <SurfaceErrorBoundary
+          surfaceName={t('onboarding.os.cardTitle')}
+          presentation="overlay"
+          resetKey={`${onboardingStepReq.step}:${onboardingStepReq.seq}:${onboardingStepReq.reconfigure ? 'reconfigure' : 'setup'}`}
+          onClose={() => {
+            setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+            setOnboardingDefaultDir(null);
+            setOsOnboardingOpen(false);
+            void refreshStatus();
+            void managedAgent.refreshStatus();
+          }}
+        >
+          <Suspense fallback={<ModalSuspenseFallback />}>
+            <Hi0Onboarding
+              open
+              workspaceDir={workspaceDir}
+              defaultSpaceDir={onboardingDefaultDir}
+              spaceInitialized={onboardingDefaultDir === null}
+              reconfigureMode={onboardingStepReq.reconfigure}
+              initialStep={onboardingStepReq.step}
+              stepSeq={onboardingStepReq.seq}
+              onSpaceInitialized={(dir) => {
+                setOsOnboardingOpen(true);
+                setOnboardingDefaultDir(null);
+                setHubWorkspaceDir(dir);
+                void refreshMcpClients();
+                void refreshStatus();
+              }}
+              onAgentChanged={() => {
+                void refreshMcpClients();
+                return managedAgent.refreshStatus();
+              }}
+              onComplete={() => {
+                try {
+                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
+                } catch {
+                  // Ignore
+                }
+                setDesktopRevealing(true);
+                window.setTimeout(() => setDesktopRevealing(false), 640);
+                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+                setOsOnboardingOpen(false);
+                void refreshMcpClients();
+                void refreshStatus();
+                void managedAgent.refreshStatus();
+              }}
+              onPrepareVoiceBootstrap={(opts) => {
+                spiritOrbDockRef.current?.prepareBootstrapAudio(opts);
+              }}
+              onCancelVoiceBootstrapPrep={() => {
+                spiritOrbDockRef.current?.cancelBootstrapAudioPrep();
+              }}
+              onStartVoiceBootstrap={handleStartVoiceBootstrap}
+              onStartVoiceSession={() => {
+                try {
+                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
+                } catch {
+                  // Ignore
+                }
+                setDesktopRevealing(true);
+                window.setTimeout(() => setDesktopRevealing(false), 640);
+                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+                setOsOnboardingOpen(false);
+                void refreshMcpClients();
+                void refreshStatus();
+                void managedAgent.refreshStatus();
+                setAutoStartVoiceSeq((prev) => prev + 1);
+              }}
+              onClose={() => {
+                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+                setOsOnboardingOpen(false);
+                void refreshStatus();
+                void managedAgent.refreshStatus();
+              }}
+            />
+          </Suspense>
+        </SurfaceErrorBoundary>
       ) : null}
 
       <SystemContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />

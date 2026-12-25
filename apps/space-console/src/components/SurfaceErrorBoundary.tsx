@@ -211,6 +211,8 @@ export class SurfaceErrorBoundary extends Component<
         style={{
           width: isOverlay ? 'min(420px, calc(100vw - 32px))' : '100%',
           maxWidth: isOverlay ? '420px' : '460px',
+          minWidth: 0,
+          boxSizing: 'border-box',
           padding: '14px 16px',
           borderRadius: '12px',
           background: 'var(--hi0-card, #ffffff)',
@@ -393,6 +395,7 @@ export class SurfaceErrorBoundary extends Component<
           display: 'grid',
           placeItems: 'center',
           width: '100%',
+          minWidth: 0,
           height: '100%',
           padding: '12px',
           boxSizing: 'border-box',

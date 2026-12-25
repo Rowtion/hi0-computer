@@ -1435,6 +1435,97 @@ test('WCAG 2.2 SC 2.5.8: --hi0-target-min 24px token and hit-area expansion cove
   );
 });
 
+test('WCAG 2.2 SC 2.5.8: shared .hi0-icon-hit-24 utility and 24px hit targets cover dock, widgets, gallery, model picker, and session detail icon buttons', () => {
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  assert.match(
+    globalCss,
+    /\.hi0-icon-hit-24\s*\{[^}]*min-width:\s*var\(--hi0-target-min(?:,\s*24px)?\);[^}]*min-height:\s*var\(--hi0-target-min(?:,\s*24px)?\);/s,
+  );
+  assert.match(
+    globalCss,
+    /\.hi0-icon-hit-24--pseudo::after\s*\{[^}]*min-width:\s*var\(--hi0-target-min(?:,\s*24px)?\);[^}]*min-height:\s*var\(--hi0-target-min(?:,\s*24px)?\);/s,
+  );
+
+  // 1. Dock item menu
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-dock__item-menu\s*\{[^}]*width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*height:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(consoleCss, /\.hi0-dock__item-menu\s*\{[^}]*top:\s*-16px;[^}]*left:\s*-4px;/s);
+  const appTsx = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const dockMenuMatches = appTsx.match(/className="hi0-dock__item-menu hi0-icon-hit-24"/g) ?? [];
+  assert.equal(dockMenuMatches.length, 2, 'Both pinned and dynamic dock menu buttons must apply hi0-icon-hit-24');
+
+  // 2. Outputs gallery search clear
+  const galleryCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/outputs-gallery.css'),
+    'utf8',
+  );
+  assert.match(
+    galleryCss,
+    /\.hi0-og-search__input\s*\{[^}]*padding:\s*0\s+32px\s+0\s+28px;/s,
+  );
+  assert.match(
+    galleryCss,
+    /\.hi0-og-search__clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(galleryCss, /\.hi0-og-search__clear:focus-visible/);
+  const galleryTsx = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'),
+    'utf8',
+  );
+  assert.match(galleryTsx, /className="hi0-og-search__clear hi0-icon-hit-24"/);
+
+  // 3. Agent model picker clear
+  const modelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
+  assert.match(
+    modelsCss,
+    /\.hi0-mpick__clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(modelsCss, /\.hi0-mpick__clear:focus-visible/);
+  assert.match(modelsCss, /\.hi0-mpick__search-input\s*\{[^}]*padding-right:\s*4px;/s);
+  const modelPickerTsx = readFileSync(
+    resolve(consoleRoot, 'src/settings/ModelPickerCombobox.tsx'),
+    'utf8',
+  );
+  assert.match(modelPickerTsx, /className="hi0-mpick__clear hi0-icon-hit-24"/);
+
+  // 4. Desktop widget action buttons
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(managedStageCss, /\.hi0-dwidget__actions\s*\{[^}]*gap:\s*4px;/s);
+  assert.match(
+    managedStageCss,
+    /\.hi0-dwidget__slot-btn,\s*\.hi0-dwidget__remove\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  const widgetLayerTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/DesktopWidgetLayer.tsx'),
+    'utf8',
+  );
+  assert.match(widgetLayerTsx, /className="hi0-dwidget__slot-btn hi0-icon-hit-24"/);
+  assert.match(widgetLayerTsx, /className="hi0-dwidget__remove hi0-icon-hit-24"/);
+
+  // 5. Session detail copy buttons
+  const sessionViewCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'),
+    'utf8',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__io-copy\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(sessionViewCss, /\.hi0-msess__io-copy:focus-visible/);
+  const sessionDetailTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
+    'utf8',
+  );
+  const ioCopyMatches = sessionDetailTsx.match(/className="hi0-msess__io-copy hi0-icon-hit-24"/g) ?? [];
+  assert.equal(ioCopyMatches.length, 2, 'Both input and output copy buttons must apply hi0-icon-hit-24');
+});
+
 test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi0-fs-exit-zone stays below and gated by overlays', async () => {
   // 1. Shared z-index tokens exist in tokens.css with strict layering order below onboarding (6000) and Windows controls (6200)
   const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
@@ -2296,6 +2387,8 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
 
   const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
   assert.match(globalCss, /:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+  assert.match(globalCss, /\.hi0-focus-ring:focus-visible/);
+  assert.match(globalCss, /\.hi0-focus-ring-within:focus-within:has\(:focus-visible\)/);
   assert.match(globalCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*Highlight/s);
 
   const arcCss = readFileSync(resolve(consoleRoot, 'src/ui/arc.css'), 'utf8');
@@ -2331,6 +2424,42 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
 
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
   assert.match(settingsCss, /\.hi0-macset__range:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__inline-input\s*\{[^}]*outline:\s*none/s);
+  assert.doesNotMatch(
+    settingsCss,
+    /\.hi0-macset__wp-more-tile:focus-visible:not\(:disabled\)\s*\{[^}]*outline:\s*none/s,
+  );
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__wp-credit-link:focus-visible\s*\{[^}]*outline:\s*none/s);
+  assert.doesNotMatch(settingsCss, /\.hi0-ai-tile\s*\{[^}]*outline:\s*none/s);
+  assert.match(
+    settingsCss,
+    /\.hi0-macset__wp-card:focus-visible\s+\.hi0-macset__wp-thumb\s*\{[^}]*--hi0-focus-ring/s,
+  );
+
+  const managedStageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
+  assert.doesNotMatch(
+    managedStageCss,
+    /\.hi0-spirit-bootstrap-mission-pill:focus-visible\s*\{[^}]*outline:\s*none/s,
+  );
+  assert.doesNotMatch(
+    managedStageCss,
+    /\.hi0-spirit-bootstrap-missions__close:focus-visible\s*\{[^}]*outline:\s*none/s,
+  );
+  assert.doesNotMatch(managedStageCss, /\.hi0-iui__list-btn:focus-visible\s*\{[^}]*outline:\s*none/s);
+
+  const outputsGalleryCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/outputs-gallery.css'),
+    'utf8',
+  );
+  assert.doesNotMatch(outputsGalleryCss, /\.hi0-og-search__input\s*\{[^}]*outline:\s*none/s);
+  assert.match(outputsGalleryCss, /\.hi0-og-search__input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+
+  const agentModelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
+  assert.doesNotMatch(agentModelsCss, /\.hi0-agcat__search-input\s*\{[^}]*outline:\s*none/s);
+  assert.match(
+    agentModelsCss,
+    /\.hi0-agcat__search:focus-within:has\(:focus-visible\)\s*\{[^}]*--hi0-focus-ring/s,
+  );
 
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
   assert.match(onboardingCss, /\.hi0-os-ob__ws-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
@@ -2423,3 +2552,70 @@ test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinn
   const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
   assert.match(dialogSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
 });
+
+test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting without mutating root theme', async () => {
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const orbSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/generated-tokens.css'), 'utf8');
+  const arcFoundationCss = readFileSync(resolve(consoleRoot, 'src/components/arc/foundation.css'), 'utf8');
+
+  // 1. SpiritOrbDock scopes data-hi0-theme="dark" to the abyss bootstrap capsule during abyss/revealing
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-dock hi0-spirit-dock--abyss-capsule"[\s\S]*?data-hi0-theme="dark"/,
+    'Abyss bootstrap capsule must scope data-hi0-theme="dark" during abyss/revealing',
+  );
+
+  // 2. SpiritOrbDock scopes data-hi0-theme="dark" to orb stage transform while isAbyssOrRevealing is true
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-orb-stage-transform"[\s\S]*?data-hi0-theme=\{isAbyssOrRevealing \? 'dark' : undefined\}/,
+    'Orb stage transform must scope data-hi0-theme="dark" only while isAbyssOrRevealing is true',
+  );
+
+  // 3. SpiritOrbDock passes darkSurface={isAbyssOrRevealing} to ZeroSpiritOrb
+  assert.match(
+    dockSrc,
+    /<ZeroSpiritOrb[\s\S]*?darkSurface=\{isAbyssOrRevealing\}[\s\S]*?\/>/,
+    'SpiritOrbDock must pass darkSurface={isAbyssOrRevealing} into ZeroSpiritOrb',
+  );
+
+  // 4. ZeroSpiritOrb exposes darkSurface and applies it to both resolveThemeAwareOrbStyle and uDark uniform
+  assert.match(orbSrc, /\bdarkSurface\?:\s*boolean;/);
+  assert.match(orbSrc, /const effectiveTheme:\s*'light' \| 'dark'\s*=\s*darkSurface \? 'dark' : docTheme;/);
+  assert.match(orbSrc, /resolveThemeAwareOrbStyle\(orbStyle \?\? DEFAULT_ORB_STYLE,\s*effectiveTheme\)/);
+  assert.match(orbSrc, /const isDark = darkSurfaceRef\.current \|\| docThemeRef\.current === 'dark' \? 1\.0 : 0\.0;/);
+
+  // 5. SSR render check: ZeroSpiritOrb with preset 'auto' switches to dark tone when darkSurface is true
+  const { ZeroSpiritOrb } = await import('../src/managed-agent/ZeroSpiritOrb');
+  const { DEFAULT_ORB_STYLE } = await import('@hi0/protocol');
+  const autoOrbStyle = { ...DEFAULT_ORB_STYLE, preset: 'auto' as const };
+  const lightMarkup = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'idle',
+      orbStyle: autoOrbStyle,
+      darkSurface: false,
+    }),
+  );
+  const darkMarkup = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'idle',
+      orbStyle: autoOrbStyle,
+      darkSurface: true,
+    }),
+  );
+  assert.match(lightMarkup, /data-tone="light"/, 'Auto orb in light mode with darkSurface=false should render light tone');
+  assert.match(darkMarkup, /data-tone="dark"/, 'Auto orb in light mode with darkSurface=true should render dark tone');
+
+  // 6. generated-tokens.css and arc/foundation.css expose [data-hi0-theme="dark"] dark tokens and .arc-ui scope
+  const darkScopeBlock = tokensCss.match(/:root\[data-theme="dark"\],\s*\[data-hi0-theme="dark"\]\s*\{([\s\S]*?)\n\}/);
+  assert.ok(darkScopeBlock, 'generated-tokens.css must define [data-hi0-theme="dark"] token scope');
+  assert.match(darkScopeBlock[1], /--hi0-card:\s*#0B0E13;/);
+  assert.match(darkScopeBlock[1], /--hi0-ink-strong:\s*#FFFFFF;/);
+  assert.match(darkScopeBlock[1], /--hi0-ink-secondary:\s*#92A2B4;/);
+  assert.match(darkScopeBlock[1], /--hi0-rim:\s*rgba\(196, 226, 248, 0\.14\);/);
+  assert.match(darkScopeBlock[1], /--hi0-accent-on:\s*#FFFFFF;/);
+  assert.ok(tokensCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'generated-tokens.css must scope dark .arc-ui tokens');
+  assert.ok(arcFoundationCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'arc/foundation.css must scope dark .arc-ui rules');
+});
+

@@ -1974,6 +1974,7 @@ test('RuntimeBootstrapManager decompresses bundled gzip WSL2 rootfs and upgrades
   );
 
   let importedTar: Buffer | null = null;
+  let ensureRunningCalled = false;
   let resetCalled = false;
   let fetchCalled = false;
   const driver: RuntimeBootstrapDriver = {
@@ -1981,6 +1982,7 @@ test('RuntimeBootstrapManager decompresses bundled gzip WSL2 rootfs and upgrades
     runtime: 'wsl2',
     guestArch: 'amd64',
     imageFormat: 'wsl-rootfs',
+    swapsInstanceOnImport: true,
     async checkContainerCli() {
       return true;
     },
@@ -1992,11 +1994,12 @@ test('RuntimeBootstrapManager decompresses bundled gzip WSL2 rootfs and upgrades
       importedTar = readFileSync(tarPath);
     },
     async ensureRunning() {
-      throw new Error('reset() should be used when upgrading existing image');
+      ensureRunningCalled = true;
+      return { vmRunning: true, waylandReady: true };
     },
     async reset() {
       resetCalled = true;
-      return { vmRunning: true, waylandReady: true };
+      throw new Error('reset() must not be called when driver sets swapsInstanceOnImport=true');
     },
   };
 
@@ -2015,11 +2018,283 @@ test('RuntimeBootstrapManager decompresses bundled gzip WSL2 rootfs and upgrades
     assert.equal(snap.ready, true);
     assert.equal(snap.sourceKind, 'bundled');
     assert.equal(snap.installedImageVersion, '2.0.0');
-    assert.equal(resetCalled, true);
+    assert.equal(ensureRunningCalled, true);
+    assert.equal(resetCalled, false);
     assert.equal(fetchCalled, false);
     assert.ok(importedTar);
     assert.equal(Buffer.compare(importedTar, rawTar), 0);
     assert.equal(existsSync(join(cacheDir, 'hi0-runtime_v1-amd64.bundled.tar')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: cold-boot staged update deletes staged archive, skips reset(), and boots new distro to ready', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-staged-'));
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const rawTarV2 = Buffer.from('hi0-wsl-staged-rootfs-v2-'.repeat(512), 'utf8');
+  const gzPayloadV2 = gzipSync(rawTarV2);
+  const shaV2 = createHash('sha256').update(gzPayloadV2).digest('hex');
+  const stagedArchiveFilename = 'hi0-runtime_v1-amd64.staged.tar.gz';
+  const stagedArchivePath = join(cacheDir, stagedArchiveFilename);
+  const stagedMetaPath = join(cacheDir, STAGED_RUNTIME_UPDATE_FILENAME);
+
+  // Pretend older 1.1.0 image is installed and 1.2.0 is already staged on disk
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: 'a'.repeat(64),
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+  writeFileSync(stagedArchivePath, gzPayloadV2);
+  writeFileSync(
+    stagedMetaPath,
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.2.0',
+      sha256: shaV2,
+      archiveFilename: stagedArchiveFilename,
+      sizeBytes: gzPayloadV2.byteLength,
+      compression: 'gzip',
+      stagedAt: new Date().toISOString(),
+    }),
+  );
+
+  const wslCalls: string[][] = [];
+  const registeredDistros = new Set<string>();
+  let importArchiveExisted = false;
+  let ensureCalls = 0;
+  let resetCalls = 0;
+  let lastVmRunning = false;
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      wslCalls.push([...args]);
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--import') {
+        const distroName = args[1]!;
+        const archivePath = args[3]!;
+        importArchiveExisted = existsSync(archivePath);
+        registeredDistros.add(distroName);
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  const initialDistroName = wslDriver.distroName;
+  registeredDistros.add(initialDistroName);
+
+  const origReset = wslDriver.reset.bind(wslDriver);
+  wslDriver.reset = async () => {
+    resetCalls += 1;
+    return origReset();
+  };
+  wslDriver.ensureRunning = async () => {
+    ensureCalls += 1;
+    const vmRunning = registeredDistros.has(wslDriver.distroName);
+    lastVmRunning = vmRunning;
+    return {
+      runtime: 'wsl2',
+      vmName: wslDriver.vmName,
+      image: wslDriver.image,
+      vmRunning,
+      waylandReady: vmRunning,
+      workspaceDir: wslDriver.workspaceDir,
+      apps: [],
+    };
+  };
+
+  try {
+    assert.equal(wslDriver.swapsInstanceOnImport, true);
+
+    let networkCalls = 0;
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      fetchFn: (async () => {
+        networkCalls += 1;
+        throw new Error('cold-boot staged update must not make any network requests');
+      }) as typeof fetch,
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(lastVmRunning, true);
+    assert.equal(networkCalls, 0);
+    assert.equal(snap.installedImageVersion, '1.2.0');
+    assert.equal(snap.installedImageSha256, shaV2);
+    assert.equal(snap.stagedUpdateReady, false);
+    assert.equal(importArchiveExisted, true);
+    assert.equal(existsSync(stagedArchivePath), false, 'staged archive must be deleted after import');
+    assert.equal(existsSync(stagedMetaPath), false, 'staged metadata must be deleted after import');
+    assert.equal(ensureCalls, 1, 'ensureRunning() must be called after atomic WSL2 import');
+    assert.equal(resetCalls, 0, 'reset() must not be called when WslVmDriver swaps distro atomically');
+    assert.notEqual(wslDriver.distroName, initialDistroName, 'WslVmDriver must swap to a new timestamped distro slot');
+
+    const importCalls = wslCalls.filter((c) => c[0] === '--import');
+    assert.equal(importCalls.length, 1, 'wsl.exe --import must execute exactly once');
+
+    const unregisteredDistros = wslCalls.filter((c) => c[0] === '--unregister').map((c) => c[1]);
+    assert.ok(unregisteredDistros.includes(initialDistroName), 'old managed distro should be retired');
+    assert.equal(
+      unregisteredDistros.includes(wslDriver.distroName),
+      false,
+      'newly imported active distro must never be unregistered',
+    );
+    assert.equal(registeredDistros.has(wslDriver.distroName), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: bundled offline upgrade imports once and does not unregister active distro', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-bundled-'));
+  const bundledDir = join(dir, 'bundled-images');
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(bundledDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const rawTarV2 = Buffer.from('hi0-wsl-bundled-rootfs-v2-'.repeat(512), 'utf8');
+  const gzPayloadV2 = gzipSync(rawTarV2);
+  const gzSha = createHash('sha256').update(gzPayloadV2).digest('hex');
+  const gzName = 'hi0-runtime-v1-amd64-rootfs.tar.gz';
+  writeFileSync(join(bundledDir, gzName), gzPayloadV2);
+  writeFileSync(`${join(bundledDir, gzName)}.sha256`, `${gzSha}  ${gzName}\n`);
+  writeFileSync(
+    join(bundledDir, 'manifest.json'),
+    JSON.stringify({
+      platforms: {
+        'linux/amd64:wsl-rootfs': {
+          image: 'hi0-runtime:v1',
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          version: '2.0.0',
+          file: gzName,
+          sha256: gzSha,
+          compression: 'gzip',
+        },
+      },
+    }),
+  );
+
+  // Pretend older 1.1.0 image is already installed
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: 'a'.repeat(64),
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+
+  const wslCalls: string[][] = [];
+  const registeredDistros = new Set<string>();
+  let ensureCalls = 0;
+  let resetCalls = 0;
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      wslCalls.push([...args]);
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--import') {
+        registeredDistros.add(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  const initialDistroName = wslDriver.distroName;
+  registeredDistros.add(initialDistroName);
+
+  const origReset = wslDriver.reset.bind(wslDriver);
+  wslDriver.reset = async () => {
+    resetCalls += 1;
+    return origReset();
+  };
+  wslDriver.ensureRunning = async () => {
+    ensureCalls += 1;
+    const vmRunning = registeredDistros.has(wslDriver.distroName);
+    return {
+      runtime: 'wsl2',
+      vmName: wslDriver.vmName,
+      image: wslDriver.image,
+      vmRunning,
+      waylandReady: vmRunning,
+      workspaceDir: wslDriver.workspaceDir,
+      apps: [],
+    };
+  };
+
+  try {
+    let networkCalls = 0;
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      bundledImageDir: bundledDir,
+      fetchFn: (async () => {
+        networkCalls += 1;
+        throw new Error('bundled offline upgrade must not make any network requests');
+      }) as typeof fetch,
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(snap.sourceKind, 'bundled');
+    assert.equal(snap.installedImageVersion, '2.0.0');
+    assert.equal(networkCalls, 0);
+    assert.equal(ensureCalls, 1);
+    assert.equal(resetCalls, 0);
+    assert.notEqual(wslDriver.distroName, initialDistroName);
+
+    const importCalls = wslCalls.filter((c) => c[0] === '--import');
+    assert.equal(importCalls.length, 1, 'wsl.exe --import must execute exactly once on bundled upgrade');
+
+    const unregisteredDistros = wslCalls.filter((c) => c[0] === '--unregister').map((c) => c[1]);
+    assert.ok(unregisteredDistros.includes(initialDistroName), 'old managed distro should be retired');
+    assert.equal(
+      unregisteredDistros.includes(wslDriver.distroName),
+      false,
+      'newly imported active distro must never be unregistered',
+    );
+    assert.equal(registeredDistros.has(wslDriver.distroName), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
