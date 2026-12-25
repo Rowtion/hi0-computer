@@ -212,7 +212,7 @@ export class WslRuntimeInstaller {
     this.update({
       phase: 'error',
       msiPath,
-      needsReboot: Boolean(res.needsReboot),
+      needsReboot: false,
       error: res.output || 'WSL 2 installation failed',
     });
     return this.getSnapshot();

@@ -446,6 +446,8 @@ export function runDesignSystemChecks(opts = {}) {
       ['dark.ink.primary on darkObsidian.overlay', dark.ink.primary, ob.overlay, 4.5],
       ['dark.ink.secondary on darkObsidian.overlay', dark.ink.secondary, ob.overlay, 4.5],
       ['dark.ink.tertiary on darkObsidian.overlay', dark.ink.tertiary, ob.overlay, 4.5],
+      ['scopes.darkObsidian.border on shellSurface', ob.border, ob.shellSurface, 3.0],
+      ['scopes.darkObsidian.borderStrong on shellSurface', ob.borderStrong, ob.shellSurface, 3.0],
     ];
     for (const [label, fg, bg, min] of obChecks) {
       const ratio = contrastRatio(fg, bg);
